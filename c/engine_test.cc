@@ -2224,8 +2224,7 @@ TEST(EngineCTest, ConversationSendMessageWithUnsupportedToolChoiceFails) {
   ASSERT_NE(conversation, nullptr);
 
   // 3. Send a message that must call a function that isn't one of the tools.
-  // The FST constraints reject it because they only support "auto", and the
-  // LLGuidance constraints because the function is unknown.
+  // LLGuidance constraints reject it because the function is unknown.
   OptionalArgsPtr optional_args(CreateConversationOptionalArgs(),
                                 &litert_lm_conversation_optional_args_delete);
   ASSERT_NE(optional_args, nullptr);
@@ -2245,8 +2244,7 @@ TEST(EngineCTest, ConversationSendMessageWithUnsupportedToolChoiceFails) {
   JsonResponsePtr response_ptr(response, &litert_lm_json_response_delete);
   EXPECT_EQ(response, nullptr);
   EXPECT_THAT(litert_lm_get_last_error_message(),
-              testing::AnyOf(testing::HasSubstr("tool_choice"),
-                             testing::HasSubstr("unknown_function")));
+              testing::HasSubstr("unknown_function"));
 }
 
 TEST(EngineCTest, ConversationCloneNull) {

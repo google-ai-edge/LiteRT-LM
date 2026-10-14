@@ -26,9 +26,8 @@ def gemma_data_processor_libraries(
         visibility = None):
     """Defines `<name>` and `<name>_lite` cc_library targets for a Gemma data processor.
 
-    `<name>` builds tool call constraints with the legacy FST constraint
-    provider by default, and with LLGuidance when FST constraints are disabled.
-    `<name>_lite` links neither, so it does not support constrained decoding.
+    `<name>` builds tool call constraints with LLGuidance. `<name>_lite` does
+    not link constrained decoding support.
 
     Args:
       name: Base name of the data processor library (e.g., "gemma3_data_processor").
@@ -42,23 +41,14 @@ def gemma_data_processor_libraries(
         name = name,
         srcs = srcs,
         hdrs = hdrs,
-        defines = [enable_define] + select({
-            "//runtime/conversation/model_data_processor:litert_lm_fst_constraints_disabled": [],
-            "//conditions:default": ["LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS"],
-        }),
+        defines = [enable_define],
         visibility = visibility,
         deps = common_deps + [
+            "//runtime/components/constrained_decoding:llg_constraint_config",
+            "//runtime/components/constrained_decoding:llg_constraint_provider_or_noop",
+            "//runtime/components/constrained_decoding:llguidance_schema_utils",
             "//runtime/components/tool_use:parser_utils",
-        ] + select({
-            "//runtime/conversation/model_data_processor:litert_lm_fst_constraints_disabled": [
-                "//runtime/components/constrained_decoding:llg_constraint_config",
-                "//runtime/components/constrained_decoding:llg_constraint_provider_or_noop",
-                "//runtime/components/constrained_decoding:llguidance_schema_utils",
-            ],
-            "//conditions:default": [
-                "//runtime/components/constrained_decoding:gemma_model_constraint_provider_lib",
-            ],
-        }),
+        ],
     )
 
     cc_library(

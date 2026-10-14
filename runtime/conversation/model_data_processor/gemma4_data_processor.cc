@@ -14,14 +14,12 @@
 
 #include "runtime/conversation/model_data_processor/gemma4_data_processor.h"
 
-#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/memory/memory.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
@@ -29,12 +27,11 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "runtime/components/constrained_decoding/constraint.h"
-#if defined(LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS)
+#if !defined(LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED)
+#include <cstddef>
 #include <variant>
 
-#include "runtime/components/constrained_decoding/gemma_model_constraint_provider.h"
-#include "sentencepiece_model.pb.h"  // from @sentencepiece
-#elif !defined(LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED)
+#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/strings/ascii.h"  // from @com_google_absl
 #include "absl/strings/escaping.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
@@ -43,7 +40,7 @@
 #include "runtime/components/constrained_decoding/llg_constraint_provider.h"
 #include "runtime/components/constrained_decoding/llg_fc_tool_calls.h"
 #include "runtime/components/constrained_decoding/llguidance_schema_utils.h"
-#endif  // LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS
+#endif  // !LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED
 #include "runtime/components/constrained_decoding/tool_choice.h"
 #include "runtime/components/tool_use/parser_utils.h"
 #include "runtime/conversation/io_types.h"
@@ -58,8 +55,7 @@
 
 namespace litert::lm {
 
-#if !defined(LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS) && \
-    !defined(LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED)
+#if !defined(LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED)
 namespace {
 
 // Returns whether Lark grammars can refer to `token` as a special token.
@@ -105,8 +101,7 @@ absl::StatusOr<std::string> GetFirstSpecialToken(const Tokenizer& tokenizer,
 }
 
 }  // namespace
-#endif  // !LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS &&
-        // !LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED
+#endif  // !LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED
 
 absl::StatusOr<std::unique_ptr<Gemma4DataProcessor>>
 Gemma4DataProcessor::Create(Gemma4DataProcessorConfig config,
@@ -124,59 +119,13 @@ Gemma4DataProcessor::Create(Gemma4DataProcessorConfig config,
 
   std::string channel_start_token;
   std::string channel_end_token;
-#if defined(LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS)
-  ConstraintProviderPtr constraint_provider(
-      nullptr, &LiteRtLmGemmaModelConstraintProvider_Destroy);
-  if (enable_constrained_decoding) {
-    if (tokenizer == nullptr) {
-      return absl::InvalidArgumentError(
-          "Tokenizer must not be null when constrained decoding is enabled.");
-    }
-    if (tokenizer->GetTokenizerType() != TokenizerType::kSentencePiece) {
-      ABSL_LOG(WARNING)
-          << "Constrained decoding is only supported for SentencePiece "
-             "tokenizer.";
-    } else {
-      std::vector<const int*> stop_token_ids_ptrs;
-      std::vector<size_t> stop_token_lengths;
-      stop_token_ids_ptrs.reserve(stop_token_ids.size());
-      stop_token_lengths.reserve(stop_token_ids.size());
-      for (const auto& stop_tokens : stop_token_ids) {
-        stop_token_ids_ptrs.push_back(stop_tokens.data());
-        stop_token_lengths.push_back(stop_tokens.size());
-      }
-      auto sp_tokenizer =
-          reinterpret_cast<const SentencePieceTokenizer*>(tokenizer);
-      const auto& model_proto = sp_tokenizer->GetProcessor().model_proto();
-      if (model_proto.trainer_spec().model_prefix() ==
-          "litert_gguf_synthesized") {
-        ABSL_LOG(WARNING)
-            << "FST constrained decoding is not supported for GGUF-synthesized "
-               "SentencePiece vocabularies; continuing without FST "
-               "constraints.";
-      } else {
-        auto serialized_model_proto = model_proto.SerializeAsString();
-        LiteRtLmGemmaModelConstraintProvider* provider =
-            LiteRtLmGemmaModelConstraintProvider_Create(
-                serialized_model_proto.data(), serialized_model_proto.size(),
-                stop_token_ids_ptrs.data(), stop_token_lengths.data(),
-                stop_token_ids.size());
-        if (provider == nullptr) {
-          return absl::InternalError(
-              "Failed to create GemmaModelConstraintProvider.");
-        }
-        constraint_provider.reset(provider);
-      }
-    }
-  }
-#elif defined(LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED)
+  std::unique_ptr<ConstraintProvider> constraint_provider = nullptr;
+#if defined(LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED)
   if (enable_constrained_decoding) {
     return absl::FailedPreconditionError(
         "Constrained decoding was disabled at build time.");
   }
-  ConstraintProviderPtr constraint_provider;
 #else
-  std::unique_ptr<ConstraintProvider> constraint_provider = nullptr;
   if (enable_constrained_decoding) {
     if (tokenizer == nullptr) {
       return absl::InvalidArgumentError(
@@ -214,7 +163,7 @@ Gemma4DataProcessor::Create(Gemma4DataProcessorConfig config,
                                             /*fallback_eos_token=*/"<eos>",
                                             std::move(special_tokens)));
   }
-#endif  // LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS
+#endif  // LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED
 
   return absl::WrapUnique(new Gemma4DataProcessor(
       std::move(constraint_provider), config, preface,
@@ -284,21 +233,6 @@ Gemma4DataProcessor::CreateConstraint(
   const bool is_auto_tool_choice =
       tool_choice.has_value() &&
       std::holds_alternative<ToolChoice::Auto>(tool_choice->choice);
-#if defined(LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS)
-  if (!config_.allowed_function_names.empty()) {
-    return absl::FailedPreconditionError(
-        "allowed_function_names requires LLGuidance tool call constraints. "
-        "Build with --define=LITERT_LM_FST_CONSTRAINTS_DISABLED=1 to enable "
-        "them.");
-  }
-  // The FST path only supports the default "auto" tool choice.
-  if (tool_choice.has_value() && !is_auto_tool_choice) {
-    return absl::FailedPreconditionError(
-        "tool_choice other than \"auto\" requires LLGuidance tool call "
-        "constraints. Build with "
-        "--define=LITERT_LM_FST_CONSTRAINTS_DISABLED=1 to enable them.");
-  }
-#endif
   if (constraint_provider_ == nullptr) {
     if (config_.constraint_mode ==
             Gemma4DataProcessorConfig::ConstraintMode::kFunctionCallOnly &&
@@ -317,36 +251,6 @@ Gemma4DataProcessor::CreateConstraint(
     }
   }
 
-#if defined(LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS)
-  LiteRtLmGemmaModelConstraintOptions gemma_options = {
-      .funcall_format = kLiteRtLmGemmaFuncallFormatFcStyle,
-      .code_fence_start = config_.code_fence_start.c_str(),
-      .code_fence_end = config_.code_fence_end.c_str(),
-      .open_quote = config_.open_quote.c_str(),
-      .close_quote = config_.close_quote.c_str(),
-      .function_response_start = config_.function_response_start.c_str()};
-  switch (config_.constraint_mode) {
-    case Gemma4DataProcessorConfig::ConstraintMode::kFunctionCallOnly:
-      gemma_options.constraint_mode =
-          kLiteRtLmGemmaConstraintModeFunctionCallOnly;
-      break;
-    case Gemma4DataProcessorConfig::ConstraintMode::kTextAndOr:
-    default:
-      gemma_options.constraint_mode = kLiteRtLmGemmaConstraintModeTextAndOr;
-      break;
-  }
-  if (is_auto_tool_choice) {
-    gemma_options.constraint_mode = kLiteRtLmGemmaConstraintModeTextAndOr;
-  }
-  std::string functions_str = functions.dump();
-  LiteRtLmConstraint* constraint =
-      LiteRtLmGemmaModelConstraintProvider_CreateConstraintFromTools(
-          constraint_provider_.get(), functions_str.c_str(), &gemma_options);
-  if (constraint == nullptr) {
-    return absl::InternalError("Failed to create constraint with tools.");
-  }
-  return absl::WrapUnique(reinterpret_cast<Constraint*>(constraint));
-#else
   LlgConstraintsOptions options;
   options.funcall_format = FuncallFormat::kFc;
   options.code_fence_start = config_.code_fence_start;
@@ -377,7 +281,6 @@ Gemma4DataProcessor::CreateConstraint(
   return constraint_provider_->CreateConstraint(
       LlGuidanceConstraintArg{.constraint_type = LlgConstraintType::kLark,
                               .constraint_string = std::move(lark_grammar)});
-#endif  // LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS
 #endif  // LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED
 }
 

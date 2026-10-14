@@ -1117,32 +1117,6 @@ TEST_F(Gemma3DataProcessorTest, CreateConstraintAlternativeToolFormat) {
 
 TEST_F(Gemma3DataProcessorTest, CreateConstraintWithNonSentencePieceTokenizer) {
   FakeNonSentencePieceTokenizer fake_tokenizer;
-#if defined(LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS)
-  ASSERT_OK_AND_ASSIGN(
-      auto processor,
-      Gemma3DataProcessor::Create(Gemma3DataProcessorConfig(),
-                                  /*preface=*/std::nullopt, &fake_tokenizer,
-                                  /*stop_token_ids=*/{},
-                                  /*enable_constrained_decoding=*/true));
-  const nlohmann::ordered_json tools = nlohmann::ordered_json::parse(R"json([
-    {
-      "name": "get_weather",
-      "description": "Gets weather information.",
-      "parameters": {
-        "properties": {
-          "location": {
-            "type": "STRING",
-            "description": "Weather location."
-          }
-        },
-        "required": ["location"]
-      }
-    }
-  ])json");
-
-  ASSERT_OK_AND_ASSIGN(auto constraint, processor->CreateConstraint(tools));
-  EXPECT_EQ(constraint, nullptr);
-#else
   // LLGuidance can't create the constraints from the fake tokenizer, which has
   // no tokens. Creating the processor fails instead of decoding without them.
   EXPECT_THAT(
@@ -1151,7 +1125,6 @@ TEST_F(Gemma3DataProcessorTest, CreateConstraintWithNonSentencePieceTokenizer) {
                                   /*stop_token_ids=*/{},
                                   /*enable_constrained_decoding=*/true),
       ::testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
-#endif  // LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS
 }
 
 TEST_F(Gemma3DataProcessorTest, CloneState) {
