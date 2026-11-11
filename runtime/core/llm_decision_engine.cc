@@ -93,10 +93,10 @@ namespace {
 
 using ModelDecisionConfig = internal::LlmDecisionModelConfig;
 
-// Returns the engine's tokenizer for `TextToTokenIds`, `TokenToId` and
-// `TokenIdsToText`, which `Tokenizer` declares non-const. The engine owns a
-// non-const tokenizer, so the cast is safe; tokenizers shared through one
-// `Engine` must be thread-safe (see `HuggingFaceTokenizer`).
+// Returns the engine's tokenizer for `TokenToId` and `TokenIdsToText`, which
+// `Tokenizer` declares non-const. The engine owns a non-const tokenizer, so
+// the cast is safe; tokenizers shared through one `Engine` must be
+// thread-safe (see `HuggingFaceTokenizer`).
 support::Tokenizer& GetMutableTokenizer(Engine& engine) {
   return const_cast<support::Tokenizer&>(engine.GetTokenizer());
 }
@@ -358,7 +358,7 @@ bool SupportsStepRewind(const proto::LlmModelType& llm_model_type) {
 // in-vocabulary token hold an error, returned by `Decide()` only if a question
 // uses that label.
 std::vector<absl::StatusOr<std::string>> ComputeLabelTexts(
-    support::Tokenizer& tokenizer, bool leading_space) {
+    const support::Tokenizer& tokenizer, bool leading_space) {
   const int vocab_size = tokenizer.GetVocabSize();
   std::vector<absl::StatusOr<std::string>> label_texts;
   label_texts.reserve(kMaxChoicesPerBranch);
@@ -607,7 +607,7 @@ LlmDecisionEngine::LlmDecisionEngine(
       supports_step_rewind_(supports_step_rewind),
       model_config_(std::move(model_config)),
       label_texts_(ComputeLabelTexts(
-          GetMutableTokenizer(engine_),
+          engine_.GetTokenizer(),
           /*leading_space=*/!model_config_->assistant_prefix.empty())) {}
 
 LlmDecisionEngine::~LlmDecisionEngine() = default;
@@ -676,9 +676,8 @@ absl::StatusOr<std::vector<int>> LlmDecisionEngine::RenderAndTokenizeBranch(
     token_ids.push_back(start_token_id_);
   }
   if (!rendered_view.empty()) {
-    ABSL_ASSIGN_OR_RETURN(
-        std::vector<int> body_ids,
-        GetMutableTokenizer(engine_).TextToTokenIds(rendered_view));
+    ABSL_ASSIGN_OR_RETURN(std::vector<int> body_ids,
+                          engine_.GetTokenizer().TextToTokenIds(rendered_view));
     token_ids.insert(token_ids.end(), body_ids.begin(), body_ids.end());
   }
   if (token_ids.empty()) {

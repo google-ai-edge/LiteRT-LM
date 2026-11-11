@@ -78,7 +78,8 @@ class TestSentencePieceTokenizer : public Tokenizer {
     return tokenizer_->GetTokenizerType();
   }
 
-  absl::StatusOr<TokenIds> TextToTokenIds(absl::string_view text) override {
+  absl::StatusOr<TokenIds> TextToTokenIds(
+      absl::string_view text) const override {
     return tokenizer_->TextToTokenIds(text);
   }
 

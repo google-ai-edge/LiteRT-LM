@@ -73,7 +73,7 @@ std::string TokenToBytes(absl::string_view token) {
 // tokenizer can't encode are skipped. `token_bytes` are the tokens' bytes as
 // LLGuidance stores them (special tokens start with 0xFF).
 // TODO: Remove once LLGuidance checks tokenize_fn results itself.
-bool TokenizesVerbatim(Tokenizer& tokenizer,
+bool TokenizesVerbatim(const Tokenizer& tokenizer,
                        absl::Span<const std::string> token_bytes) {
   for (absl::string_view probe : {"a", "1", "x y", "a  b", " a", "\n"}) {
     absl::StatusOr<std::vector<int>> ids = tokenizer.TextToTokenIds(probe);
@@ -175,9 +175,8 @@ LlgConstraintProvider::Create(const Tokenizer& tokenizer,
     absl::string_view text(reinterpret_cast<const char*>(bytes), bytes_len);
 
     // The tokenizer is passed as `user_data` to tokenize_fn. It needs to be
-    // cast back into a Tokenizer*.
-    Tokenizer* tokenizer =
-        static_cast<Tokenizer*>(const_cast<void*>(user_data));
+    // cast back into a const Tokenizer*.
+    const Tokenizer* tokenizer = static_cast<const Tokenizer*>(user_data);
     auto token_ids = tokenizer->TextToTokenIds(text);
     if (!token_ids.ok()) {
       return 0;
@@ -210,7 +209,7 @@ LlgConstraintProvider::Create(const Tokenizer& tokenizer,
   };
   // Without a tokenize_fn, LLGuidance doesn't force tokens. The masks still
   // allow exactly the tokens that match the constraint.
-  if (!TokenizesVerbatim(const_cast<Tokenizer&>(tokenizer), tokens)) {
+  if (!TokenizesVerbatim(tokenizer, tokens)) {
     ABSL_LOG(WARNING) << "The tokenizer changes the text it encodes (e.g. adds "
                          "a leading space), so constrained decoding won't "
                          "force canonical tokens.";

@@ -122,7 +122,7 @@ class ExtendedTokenizer : public Tokenizer {
   }
 
   absl::StatusOr<std::vector<int>> TextToTokenIds(
-      absl::string_view text) override {
+      absl::string_view text) const override {
     std::vector<int> token_ids;
     bool is_extended_token_found = false;
     do {

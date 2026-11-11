@@ -63,7 +63,7 @@ SentencePieceTokenizer::CreateFromProto(
 
 // Encodes the given text into a TensorBuffer of token ids.
 absl::StatusOr<std::vector<int>> SentencePieceTokenizer::TextToTokenIds(
-    absl::string_view text) {
+    absl::string_view text) const {
   std::vector<int> ids;
   auto status = processor_->Encode(text, &ids);
   if (!status.ok()) {
