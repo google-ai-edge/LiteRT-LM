@@ -2421,5 +2421,42 @@ TEST(EmbeddingLiteRtCompiledModelExecutorTest,
   EXPECT_EQ(stats.GetMetricAsInt64("(e2e) Embedding num padded tokens"), 0);
 }
 
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+TEST(EmbeddingLiteRtCompiledModelExecutorTest,
+     Create_WithNpuBackend_PlumbsAppleCoreAiCacheDir) {
+  auto embedder_buf =
+      BuildDummyTfLiteModelBuffer("embedder", {1}, tflite::TensorType_FLOAT32,
+                                  {1, 1, 8}, tflite::TensorType_FLOAT32);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto embedder_model, Model::CreateFromBuffer(litert::BufferRef<uint8_t>(
+                               embedder_buf.data(), embedder_buf.size())));
+
+  auto encoder_buf = BuildDummyTfLiteModelBuffer(
+      "encoder", {1, 1, 8}, tflite::TensorType_FLOAT32, {1, 8},
+      tflite::TensorType_FLOAT32);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto encoder_model, Model::CreateFromBuffer(litert::BufferRef<uint8_t>(
+                              encoder_buf.data(), encoder_buf.size())));
+
+  ASSERT_OK_AND_ASSIGN(ModelAssets model_assets,
+                       ModelAssets::Create("dummy_model_path"));
+  ASSERT_OK_AND_ASSIGN(EmbeddingExecutorSettings settings,
+                       EmbeddingExecutorSettings::CreateDefault(
+                           model_assets, /*backend=*/Backend::NPU));
+  const std::string cache_dir =
+      absl::StrCat(::testing::TempDir(), "/npu_apple_coreai_cache/nested");
+  settings.SetCacheDir(cache_dir);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, Environment::Create(std::vector<Environment::Option>()));
+
+  auto fake_resources = std::make_unique<FakeEmbeddingModelResources>(
+      &embedder_model, &encoder_model);
+  ASSERT_OK_AND_ASSIGN(auto embedding_executor,
+                       EmbeddingLiteRtCompiledModelExecutor::Create(
+                           settings, env, std::move(fake_resources)));
+  EXPECT_EQ(embedding_executor->ExecutorBackendName(), "NPU");
+}
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
+
 }  // namespace
 }  // namespace litert::lm

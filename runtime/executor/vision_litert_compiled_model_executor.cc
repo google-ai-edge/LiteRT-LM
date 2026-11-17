@@ -408,6 +408,8 @@ VisionLiteRtCompiledModelExecutor::VisionSubmodel::Create(
       qualcomm_options.SetLogLevel(qualcomm::QualcommOptions::LogLevel::kOff);
       ABSL_RETURN_IF_ERROR(
           SetNpuOptions(vision_executor_settings.GetNpuOptions(), options));
+      ABSL_RETURN_IF_ERROR(
+          SetAppleCoreAiOptions(vision_executor_settings, options));
       options.SetHardwareAccelerators(litert::HwAccelerators::kNpu |
                                       litert::HwAccelerators::kCpu);
       break;

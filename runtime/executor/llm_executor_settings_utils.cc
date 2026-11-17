@@ -285,6 +285,8 @@ absl::StatusOr<litert::Options> CreateCompilationOptions(
                               compilation_options.GetRuntimeOptions());
       runtime_options.SetDisableDelegateClustering(
           advanced_settings.disable_delegate_clustering);
+      ABSL_RETURN_IF_ERROR(
+          SetAppleCoreAiOptions(executor_settings, compilation_options));
       compilation_options.SetHardwareAccelerators(HwAccelerators::kNpu |
                                                   HwAccelerators::kCpu);
       break;

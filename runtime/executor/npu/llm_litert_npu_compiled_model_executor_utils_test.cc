@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>  // IWYU pragma: keep  // NOLINT: Required for path manipulation.
 #include <limits>
 #include <memory>
 #include <optional>
@@ -48,6 +49,9 @@
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+#include "litert/cc/options/litert_apple_coreai_options.h"  // from @litert  // IWYU pragma: keep
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include "litert/test/matchers.h"  // from @litert
 #include "runtime/components/model_resources.h"
 #include "runtime/components/random_state.h"
@@ -697,6 +701,38 @@ TEST_F(ExecutorUtilsTest, ResolveGraphLayout_UniformNoRingbuffer) {
   EXPECT_FALSE(layout.local_cache_length.has_value());
   EXPECT_EQ(layout.sliding_window_size, 512);
 }
+
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+TEST_F(ExecutorUtilsTest, CreateLiteRtNpuOptions_SetsAppleCoreAiOptions) {
+#if defined(__APPLE__)
+  ASSERT_OK_AND_ASSIGN(auto model_assets, ModelAssets::Create("dummy_model"));
+  ASSERT_OK_AND_ASSIGN(
+      auto settings, LlmExecutorSettings::CreateDefault(std::move(model_assets),
+                                                        Backend::NPU));
+  const std::string cache_dir =
+      (std::filesystem::path(::testing::TempDir()) / "aot_npu_cache").string();
+  settings.SetCacheDir(cache_dir);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto options,
+      CreateLiteRtNpuOptions(settings, /*is_dynamic_model=*/false));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto& coreai_options,
+      options.GetOptions<::litert::apple_coreai::AppleCoreAiOptions>());
+  EXPECT_THAT(coreai_options.GetComputeUnit(),
+              ::testing::litert::IsOkAndHolds(
+                  ::litert::apple_coreai::AppleCoreAiOptions::ComputeUnit::
+                      kNeuralEngine));
+  EXPECT_THAT(coreai_options.GetModelCacheDirectory(),
+              ::testing::litert::IsOkAndHolds(cache_dir));
+  EXPECT_THAT(coreai_options.GetKeepModelCache(),
+              ::testing::litert::IsOkAndHolds(true));
+#else
+  GTEST_SKIP() << "Apple CoreAI options in CreateLiteRtNpuOptions are only set "
+                  "on Apple platforms.";
+#endif  // defined(__APPLE__)
+}
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 
 // Builds a drafter-like model with one signature per entry of `signatures`
 // (signature key -> context size). Every signature has the inputs

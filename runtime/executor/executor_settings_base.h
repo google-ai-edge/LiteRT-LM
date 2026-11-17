@@ -107,6 +107,32 @@ absl::StatusOr<ActivationDataType> GetActivationDataTypeFromString(
 absl::StatusOr<std::optional<bool>> GetUseIrModelFromString(
     absl::string_view use_ir_model);
 
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+// Compute unit that the Apple CoreAI runtime prefers when the NPU backend runs
+// a model compiled for Apple CoreAI. Mirrors
+// `litert::apple_coreai::AppleCoreAiOptions::ComputeUnit`.
+enum class AppleCoreAiComputeUnit {
+  // Leaves the choice to the CoreAI runtime.
+  AUTO,
+
+  // Prefers the CPU.
+  CPU,
+
+  // Prefers the GPU.
+  GPU,
+
+  // Prefers the Apple Neural Engine.
+  NEURAL_ENGINE,
+};
+std::ostream& operator<<(std::ostream& os,
+                         const AppleCoreAiComputeUnit& compute_unit);
+
+// Returns the compute unit named `compute_unit` ("auto", "cpu", "gpu" or
+// "neural_engine"). Case-insensitive.
+absl::StatusOr<AppleCoreAiComputeUnit> GetAppleCoreAiComputeUnitFromString(
+    absl::string_view compute_unit);
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
+
 // Fake weights mode.
 enum class FakeWeightsMode {
   // Don't use fake weights, read real weights from disk.
@@ -416,6 +442,18 @@ class ExecutorSettingsBase {
     enable_mixed_precision_ = enable;
   }
 
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+  // Apple CoreAI compute unit APIs. Only used by the NPU backend with models
+  // compiled for Apple CoreAI. If unset, the executor uses NEURAL_ENGINE.
+  const std::optional<AppleCoreAiComputeUnit>& GetAppleCoreAiComputeUnit()
+      const {
+    return apple_coreai_compute_unit_;
+  }
+  void SetAppleCoreAiComputeUnit(AppleCoreAiComputeUnit compute_unit) {
+    apple_coreai_compute_unit_ = compute_unit;
+  }
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
+
   // Should be used by consumers who want to write to a single weight cache
   // file. `suffix` is the model's name (see `GetCacheModelName()`) followed by
   // the backend suffix. Returns, in order of preference:
@@ -566,6 +604,11 @@ class ExecutorSettingsBase {
   // Optional setting to enable mixed precision. If true, it will override
   // activation data type to FP32 which underlying for mix precision.
   bool enable_mixed_precision_ = false;
+
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+  // Optional Apple CoreAI compute unit for the NPU backend.
+  std::optional<AppleCoreAiComputeUnit> apple_coreai_compute_unit_;
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 
   // Optional LoRA model assets.
   std::optional<ModelAssets> lora_model_assets_;
