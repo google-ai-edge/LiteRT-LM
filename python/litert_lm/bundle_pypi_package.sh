@@ -46,6 +46,17 @@ for arg in "$@"; do
     echo "Skipping verification suite because wheel was built for Android."
     exit 0
   fi
+  if [[ "${arg}" == "--define=wheel_platform=windows_arm64" ]]; then
+    # Skip verification if the Windows ARM64 wheel was packaged on a non-ARM64
+    # host (e.g. Windows x86_64), which cannot load ARM64 DLLs. Under x64 Git
+    # Bash on a Windows ARM64 device, PROCESSOR_ARCHITECTURE is AMD64 while
+    # PROCESSOR_ARCHITEW6432 is ARM64.
+    if [[ "${PROCESSOR_ARCHITECTURE:-}" != "ARM64" \
+      && "${PROCESSOR_ARCHITEW6432:-}" != "ARM64" ]]; then
+      echo "Skipping verification suite because wheel was built for Windows ARM64."
+      exit 0
+    fi
+  fi
 done
 # Run this Verification Suite isolated inside every target Python version
 for PY_VER in "3.11" "3.12" "3.13" "3.14"; do
