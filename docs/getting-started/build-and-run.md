@@ -135,8 +135,8 @@ $Env:MODEL_PATH = "C:\path\to\your_model.litertlm"
 Build the binary:
 
 ```powershell
-# Build litert_lm_main for Windows.
-bazelisk build //runtime/engine:litert_lm_main --config=windows
+# Build litert_lm_main for Windows x86_64.
+bazelisk build //runtime/engine:litert_lm_main --config=windows_x86_64
 ```
 
 Run the binary (make sure you run the following command in **powershell**):
@@ -147,6 +147,19 @@ bazel-bin\runtime\engine\litert_lm_main.exe `
     --backend=cpu `
     --model_path=$Env:MODEL_PATH
 ```
+
+#### Windows ARM64
+
+Build natively on Windows ARM64 or cross-compile from an x86_64 Windows host:
+
+```powershell
+bazelisk build //runtime/engine:litert_lm_main --config=windows_arm64
+```
+
+When cross-compiling on x86_64, install the *MSVC C++ ARM64/ARM64EC build tools*
+component (`Microsoft.VisualStudio.Component.VC.Tools.ARM64`) in Visual Studio
+Installer, then copy `bazel-bin\runtime\engine\litert_lm_main.exe` (and any
+adjacent `.dll` files) to the ARM64 device to run.
 
 </details>
 
