@@ -78,9 +78,8 @@ tree.
 
 ## Build Guide
 
-This project targets a modern high-performance C++ environment. Currently, the
-build system is strictly verified for the GNU toolchain on Debian-based Linux
-(e.g., Ubuntu 24.04).
+This section covers Debian-based Linux (e.g., Ubuntu 24.04) with GCC. For
+Windows ARM64 and x64 builds with MSVC and Ninja, see the Windows section below.
 
 #### Prerequisites
 
@@ -191,6 +190,94 @@ BenchmarkInfo:
 --------------------------------------------------
 --------------------------------------------------
 ```
+
+## Windows (ARM64 / x64)
+
+`litert_lm_main.exe` can be built for Windows ARM64 and Windows x64 with MSVC
+(`cl.exe`), Ninja, and the `windows-arm64` / `windows-x64` presets. CPU and
+Qualcomm NPU (text) backends are supported; the GPU backend is not yet enabled
+in the Windows CMake build.
+
+### Prerequisites
+
+-   **Visual Studio 2022** (or Build Tools) with *Desktop development with C++*
+    and, for ARM64, *MSVC C++ ARM64 build tools*
+    (`Microsoft.VisualStudio.Component.VC.Tools.ARM64`).
+-   **CMake** 3.25+, **Ninja**, **Python** 3.12+, **JDK 17+**, and **Git** on
+    `PATH` with `git config --global core.longpaths true`.
+-   **Rust** (`rustup`) with the target triple (`aarch64-pc-windows-msvc` or
+    `x86_64-pc-windows-msvc`).
+
+Run commands from a Visual Studio developer shell
+(`VC\Auxiliary\Build\vcvarsall.bat`) matching the target architecture, using a
+short build path without spaces (e.g., `-B C:\b\a64`) to stay under MSVC's
+260-character path limit.
+
+### Native build
+
+```bat
+:: ARM64 on a Windows ARM64 device (use `amd64` and `windows-x64` on x64):
+call vcvarsall.bat arm64
+cmake --preset windows-arm64 -B C:\b\a64
+cmake --build C:\b\a64
+```
+
+### Cross-compiling ARM64 on an x64 host
+
+Build host `protoc` and `flatc` for x64 first, then cross-compile ARM64 from a
+fresh `amd64_arm64` shell:
+
+```bat
+:: 1. x64 developer shell: build host tools.
+call vcvarsall.bat amd64
+cmake --preset windows-x64 -B C:\b\x64
+cmake --build C:\b\x64 --target prebuild
+```
+
+```bat
+:: 2. Fresh ARM64 cross developer shell: build LiteRT-LM.
+call vcvarsall.bat amd64_arm64
+cmake --preset windows-arm64 -B C:\b\a64 ^
+  -DLITERTLM_HOST_PROTOC=C:/b/x64/ext/protobuf/install/bin/protoc.exe ^
+  -DLITERTLM_HOST_FLATC=C:/b/x64/ext/flatbuffers/install/bin/flatc.exe
+cmake --build C:\b\a64
+```
+
+### Output and verification
+
+The binary is written to `<build-dir>\litert_lm\build\litert_lm_main.exe`
+(statically linked, using the Visual C++ Redistributable DLL CRT):
+
+```bat
+C:\b\a64\litert_lm\build\litert_lm_main.exe ^
+  --model_path=C:\path\to\model.litertlm ^
+  --backend=cpu ^
+  --input_prompt="What is the tallest building in the world?"
+```
+
+### Options
+
+| Option | Purpose |
+| --- | --- |
+| `LITERTLM_HOST_PROTOC`, `LITERTLM_HOST_FLATC` | Host tools; required when cross-compiling ARM64 on x64. |
+| `QAIRT_HEADERS_DIR` | Pre-extracted QAIRT / QNN headers (`<qairt>/include/QNN`); enables Qualcomm NPU support and builds `LiteRtDispatch_Qualcomm.dll`. |
+
+### Qualcomm NPU (QNN)
+
+Configure with `-DQAIRT_HEADERS_DIR=<qairt>/include/QNN` (requires QAIRT 2.51+
+at runtime) to build and place `LiteRtDispatch_Qualcomm.dll` next to
+`litert_lm_main.exe`:
+
+```bat
+call vcvarsall.bat arm64
+cmake --preset windows-arm64 -B C:\b\a64 -DQAIRT_HEADERS_DIR=C:/qairt/2.51/include/QNN
+cmake --build C:\b\a64
+```
+
+At run time, pass `--backend=npu --litert_dispatch_lib_dir=<dir>` with QAIRT's
+`lib\aarch64-windows-msvc` on `PATH` and `lib\hexagon-v*\unsigned` on
+`ADSP_LIBRARY_PATH`. `LiteRtDispatch_Qualcomm.dll` must be built from the same
+LiteRT revision as `litert_lm_main.exe`.
 
 <br>
 
