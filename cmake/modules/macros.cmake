@@ -117,6 +117,15 @@ macro(literlm_configure_component_interface prefix main_targets dependency_targe
 
     target_include_directories(${_target} SYSTEM INTERFACE ${include_dirs})
 
+    # MSVC/clang-cl: link.exe has no archive groups or pthread library.
+    if(MSVC)
+    target_link_libraries(${_target} INTERFACE
+            ${main_targets}
+            ${dependency_targets}
+            LiteRTLM::absl::absl
+            LiteRTLM::protobuf::libprotobuf
+    )
+    else()
     target_link_libraries(${_target} INTERFACE
         $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wl,--start-group>
             ${main_targets}
@@ -126,6 +135,7 @@ macro(literlm_configure_component_interface prefix main_targets dependency_targe
         $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wl,--end-group>
         pthread
     )
+    endif()
 endmacro()
 
 macro(add_litertlm_library target_name lib_type)

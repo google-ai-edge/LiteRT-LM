@@ -90,10 +90,24 @@ set(_cxxbridge_paths
     "${CMAKE_BINARY_DIR}/libcxxbridge1.a"
 )
 
+if(MSVC)
+    # MSVC ABI: link bridge and crate via Corrosion targets (which carry Windows
+    # system libs); only the cxx support archive is linked by path when present.
+    set(_cxxbridge_paths "${CMAKE_BINARY_DIR}/cxxbridge1.lib")
+endif()
+
 if(NOT TARGET LiteRTLM::CxxBridge::Aggregate)
     message(STATUS "[LiteRTLM] Generating CxxBridge Aggregate...")
 
     add_library(LiteRTLM::CxxBridge::Aggregate INTERFACE IMPORTED GLOBAL)
+    if(MSVC)
+    set_target_properties(LiteRTLM::CxxBridge::Aggregate PROPERTIES
+        INTERFACE_LINK_LIBRARIES
+            "litertlm_cxx_bridge;litert_lm_deps"
+        INTERFACE_INCLUDE_DIRECTORIES
+            "${ABSL_INCLUDE_DIR}"
+    )
+    else()
     set_target_properties(LiteRTLM::CxxBridge::Aggregate PROPERTIES
         INTERFACE_LINK_LIBRARIES
             "${CMAKE_BINARY_DIR}/liblitertlm_cxx_bridge.a"
@@ -102,6 +116,7 @@ if(NOT TARGET LiteRTLM::CxxBridge::Aggregate)
         INTERFACE_INCLUDE_DIRECTORIES
             "${ABSL_INCLUDE_DIR}"
     )
+    endif()
     add_dependencies(LiteRTLM::CxxBridge::Aggregate litertlm_cxx_bridge)
     get_target_property(_CXXBRIDGE_PAYLOAD LiteRTLM::CxxBridge::Aggregate INTERFACE_LINK_LIBRARIES)
 
