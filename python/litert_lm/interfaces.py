@@ -149,6 +149,7 @@ class Backend(abc.ABC):
   CPU: type[CPU]
   GPU: type[GPU]
   NPU: type[NPU]
+  CUSTOM: type[Custom]
   # pylint: enable=invalid-name
 
   def get_name(self) -> str:
@@ -281,9 +282,30 @@ class NPU(Backend):
     return self.litert_dispatch_lib_dir == other.litert_dispatch_lib_dir
 
 
+@dataclasses.dataclass(frozen=True)
+class Custom(Backend):
+  """Dynamically registered custom backend looked up by name in the registry.
+
+  Attributes:
+    name: Registered backend name (case-insensitive, e.g., 'tensor_api_cpu').
+  """
+
+  name: str
+
+  def __post_init__(self):
+    normalized = self.name.strip().lower()
+    if not normalized:
+      raise ValueError("Custom backend name must be non-empty.")
+    object.__setattr__(self, "name", normalized)
+
+  def get_name(self) -> str:
+    return self.name
+
+
 Backend.CPU = CPU
 Backend.GPU = GPU
 Backend.NPU = NPU
+Backend.CUSTOM = Custom
 
 
 class ToolEventHandler(abc.ABC):
