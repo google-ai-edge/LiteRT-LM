@@ -1264,6 +1264,18 @@ SessionConfig CreateSessionConfig(const LiteRtLmSettings& settings) {
   return session_config;
 }
 
+std::optional<ThinkingConfig> CreateThinkingConfig(
+    const LiteRtLmSettings& settings) {
+  if (!settings.enable_thinking.has_value() &&
+      !settings.thinking_token_budget.has_value()) {
+    return std::nullopt;
+  }
+  const int thinking_token_budget = settings.thinking_token_budget.value_or(-1);
+  return ThinkingConfig(
+      settings.enable_thinking.value_or(true) && thinking_token_budget != 0,
+      thinking_token_budget);
+}
+
 AggregatedLitertLmMetrics ComputeMedianMetrics(
     const std::vector<LitertLmMetrics>& metrics) {
   AggregatedLitertLmMetrics aggregated;
@@ -1525,10 +1537,10 @@ absl::Status RunLiteRtLm(const LiteRtLmSettings& settings,
       ABSL_LOG(INFO) << "Creating conversation";
       auto conversation_builder =
           ConversationConfig::Builder().SetSessionConfig(session_config);
-      if (settings.enable_thinking.has_value()) {
-        conversation_builder.SetThinkingConfig(
-            ThinkingConfig(/*enable_thinking=*/*settings.enable_thinking,
-                           /*thinking_token_budget=*/-1));
+      if (const std::optional<ThinkingConfig> thinking_config =
+              CreateThinkingConfig(settings);
+          thinking_config.has_value()) {
+        conversation_builder.SetThinkingConfig(*thinking_config);
       }
       ABSL_ASSIGN_OR_RETURN(auto conversation_config,
                             conversation_builder.Build(*engine));
