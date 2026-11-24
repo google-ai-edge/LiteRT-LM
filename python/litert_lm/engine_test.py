@@ -254,6 +254,18 @@ class EngineTest(LiteRtLmTestBase):
     with self.subTest("CPU vs GPU inequality"):
       self.assertNotEqual(cpu_4, gpu)
 
+  def test_backend_custom(self):
+    custom_a = litert_lm.Backend.CUSTOM("my_custom_cpu")
+    custom_a_upper = litert_lm.Backend.CUSTOM(" MY_CUSTOM_CPU ")
+    custom_b = litert_lm.Backend.CUSTOM("my_custom_gpu")
+    self.assertEqual(custom_a.get_name(), "my_custom_cpu")
+    self.assertEqual(custom_a, custom_a_upper)
+    self.assertNotEqual(custom_a, custom_b)
+    self.assertNotEqual(custom_a, litert_lm.Backend.CPU())
+    self.assertNotEqual(custom_b, litert_lm.Backend.GPU())
+    with self.assertRaises(ValueError):
+      litert_lm.Backend.CUSTOM("   ")
+
   def test_engine_init_with_cpu_thread_counts(self):
     lib = litert_lm._ffi._get_lib()
     orig_set_num_threads = lib.litert_lm_engine_settings_set_num_threads
