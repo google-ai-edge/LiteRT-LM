@@ -421,7 +421,11 @@ TEST(ConversationConfigTest,
   EXPECT_FALSE(config.filter_channel_content_from_kv_cache());
 }
 
-TEST(ConversationConfigTest, NoFilterChannelContentFromKvCacheOnNpu) {
+// The NPU executor rolls back more than one token, and restores its ring buffer
+// KV cache from a context saved with `SaveContext` (the NPU default, see
+// DefaultEnableRewindingByBackend), so channel content is filtered from the KV
+// cache on NPU too.
+TEST(ConversationConfigTest, FilterChannelContentFromKvCacheOnNpu) {
   ASSERT_OK_AND_ASSIGN(auto model_assets,
                        ModelAssets::Create(GetTestdataPath(kTestLlmPath)));
   ASSERT_OK_AND_ASSIGN(auto engine_settings, EngineSettings::CreateDefault(
@@ -446,7 +450,8 @@ TEST(ConversationConfigTest, NoFilterChannelContentFromKvCacheOnNpu) {
                        ConversationConfig::Builder()
                            .SetFilterChannelContentFromKvCache(true)
                            .Build(npu_engine));
-  EXPECT_FALSE(config.filter_channel_content_from_kv_cache());
+  EXPECT_TRUE(config.filter_channel_content_from_kv_cache());
+  EXPECT_FALSE(config.enable_rewinding());
 }
 
 TEST(ConversationConfigTest, OverwritePromptTemplate) {
@@ -467,6 +472,81 @@ TEST(ConversationConfigTest, OverwritePromptTemplate) {
 
   EXPECT_EQ(config.GetPromptTemplate().GetTemplateSource(),
             "overwrite template");
+}
+
+TEST(ConversationConfigTest, DefaultEnableRewindingByBackend) {
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create(GetTestdataPath(kTestLlmPath)));
+  SessionConfig session_config = SessionConfig::CreateDefault();
+  session_config.SetStartTokenId(0);
+  session_config.GetMutableStopTokenIds().push_back({1});
+  *session_config.GetMutableLlmModelType().mutable_gemma3() = {};
+
+  auto build_for_settings = [&](const EngineSettings& settings,
+                                std::optional<bool> explicit_rewinding =
+                                    std::nullopt) {
+    MockEngine mock_engine;
+    EXPECT_CALL(mock_engine, GetEngineSettings())
+        .WillRepeatedly(testing::ReturnRef(settings));
+    auto builder = ConversationConfig::Builder()
+                       .SetSessionConfig(session_config)
+                       .SetOverwritePromptTemplate(
+                           PromptTemplate(kTestJinjaPromptTemplate));
+    if (explicit_rewinding.has_value()) {
+      builder.SetEnableRewinding(*explicit_rewinding);
+    }
+    return builder.Build(mock_engine);
+  };
+
+  // CPU and GPU (LiteRT compiled model backends) default to
+  // enable_rewinding = false (SaveContext / RestoreContext), while respecting
+  // an explicit SetEnableRewinding(true) override.
+  for (Backend backend : {Backend::CPU, Backend::GPU}) {
+    ASSERT_OK_AND_ASSIGN(auto settings,
+                         EngineSettings::CreateDefault(model_assets, backend));
+    ASSERT_OK_AND_ASSIGN(auto default_config, build_for_settings(settings));
+    EXPECT_FALSE(default_config.enable_rewinding());
+    ASSERT_OK_AND_ASSIGN(auto overridden_config,
+                         build_for_settings(settings, true));
+    EXPECT_TRUE(overridden_config.enable_rewinding());
+  }
+
+  // GPU_ARTISAN defaults to enable_rewinding = true unless
+  // use_autosized_ringbuffers is enabled.
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto artisan_settings,
+        EngineSettings::CreateDefault(model_assets, Backend::GPU_ARTISAN));
+    ASSERT_OK_AND_ASSIGN(auto default_artisan_config,
+                         build_for_settings(artisan_settings));
+    EXPECT_TRUE(default_artisan_config.enable_rewinding());
+
+    ASSERT_OK_AND_ASSIGN(
+        GpuArtisanConfig gpu_artisan_config,
+        artisan_settings.GetMutableMainExecutorSettings()
+            .MutableBackendConfig<GpuArtisanConfig>());
+    gpu_artisan_config.use_autosized_ringbuffers = true;
+    artisan_settings.GetMutableMainExecutorSettings().SetBackendConfig(
+        gpu_artisan_config);
+    ASSERT_OK_AND_ASSIGN(auto ringbuffer_artisan_config,
+                         build_for_settings(artisan_settings));
+    EXPECT_FALSE(ringbuffer_artisan_config.enable_rewinding());
+  }
+
+  // NPU defaults to enable_rewinding = false (SaveContext / RestoreContext,
+  // which save and restore the NPU executor's ring buffer KV cache), while
+  // respecting an explicit SetEnableRewinding(true) override.
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto npu_settings,
+        EngineSettings::CreateDefault(model_assets, Backend::NPU));
+    ASSERT_OK_AND_ASSIGN(auto default_npu_config,
+                         build_for_settings(npu_settings));
+    EXPECT_FALSE(default_npu_config.enable_rewinding());
+    ASSERT_OK_AND_ASSIGN(auto overridden_npu_config,
+                         build_for_settings(npu_settings, true));
+    EXPECT_TRUE(overridden_npu_config.enable_rewinding());
+  }
 }
 
 struct ConversationTestParams {
