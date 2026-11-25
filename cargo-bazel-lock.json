@@ -1,5 +1,5 @@
 {
-  "checksum": "aabf2ee1bc4e8e3ad75cc220fee6f033a6e64ee7ea2bc5bd53135584e7820266",
+  "checksum": "5bdfd1c026802d7150676f62229ea493b88c43c93abe655eae37aea2b2d541aa",
   "crates": {
     "ahash 0.8.12": {
       "name": "ahash",
@@ -3652,7 +3652,7 @@
               "target": "llguidance"
             },
             {
-              "id": "minijinja 3.0.5",
+              "id": "minijinja 3.1.0",
               "target": "minijinja"
             },
             {
@@ -4023,14 +4023,14 @@
       ],
       "license_file": "LICENSE-MIT"
     },
-    "minijinja 3.0.5": {
+    "minijinja 3.1.0": {
       "name": "minijinja",
-      "version": "3.0.5",
+      "version": "3.1.0",
       "package_url": "https://github.com/mitsuhiko/minijinja",
       "repository": {
         "Http": {
-          "url": "https://static.crates.io/crates/minijinja/3.0.5/download",
-          "sha256": "00f5a04892e86ddb4fc254e9160835370b63a0d44042d3ab4725bc2dbcbab136"
+          "url": "https://static.crates.io/crates/minijinja/3.1.0/download",
+          "sha256": "509eeb2603a84eccabb4d75f6ec8ba23b46bbf441aaeb863d6b83a5887fd51e4"
         }
       },
       "targets": [
@@ -4082,7 +4082,7 @@
           "selects": {}
         },
         "edition": "2021",
-        "version": "3.0.5"
+        "version": "3.1.0"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -8855,7 +8855,7 @@
     "googletest 0.14.2",
     "indexmap 2.13.0",
     "llguidance 1.9.1",
-    "minijinja 3.0.5",
+    "minijinja 3.1.0",
     "paste 1.0.15",
     "quote 1.0.44",
     "serde 1.0.228",
