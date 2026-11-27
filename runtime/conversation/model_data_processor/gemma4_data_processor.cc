@@ -147,18 +147,26 @@ Gemma4DataProcessor::Create(Gemma4DataProcessorConfig config,
       }
       auto sp_tokenizer =
           reinterpret_cast<const SentencePieceTokenizer*>(tokenizer);
-      auto serialized_model_proto =
-          sp_tokenizer->GetProcessor().model_proto().SerializeAsString();
-      LiteRtLmGemmaModelConstraintProvider* provider =
-          LiteRtLmGemmaModelConstraintProvider_Create(
-              serialized_model_proto.data(), serialized_model_proto.size(),
-              stop_token_ids_ptrs.data(), stop_token_lengths.data(),
-              stop_token_ids.size());
-      if (provider == nullptr) {
-        return absl::InternalError(
-            "Failed to create GemmaModelConstraintProvider.");
+      const auto& model_proto = sp_tokenizer->GetProcessor().model_proto();
+      if (model_proto.trainer_spec().model_prefix() ==
+          "litert_gguf_synthesized") {
+        ABSL_LOG(WARNING)
+            << "FST constrained decoding is not supported for GGUF-synthesized "
+               "SentencePiece vocabularies; continuing without FST "
+               "constraints.";
+      } else {
+        auto serialized_model_proto = model_proto.SerializeAsString();
+        LiteRtLmGemmaModelConstraintProvider* provider =
+            LiteRtLmGemmaModelConstraintProvider_Create(
+                serialized_model_proto.data(), serialized_model_proto.size(),
+                stop_token_ids_ptrs.data(), stop_token_lengths.data(),
+                stop_token_ids.size());
+        if (provider == nullptr) {
+          return absl::InternalError(
+              "Failed to create GemmaModelConstraintProvider.");
+        }
+        constraint_provider.reset(provider);
       }
-      constraint_provider.reset(provider);
     }
   }
 #elif defined(LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED)
@@ -270,11 +278,35 @@ Gemma4DataProcessor::CreateConstraint(
       "Constrained decoding is disabled at build time, but it was requested "
       "for inference.");
 #else
-  if (constraint_provider_ == nullptr) {
-    return nullptr;
-  }
   if (!tools.is_array()) {
     return absl::InvalidArgumentError("Tools must be an array.");
+  }
+  const bool is_auto_tool_choice =
+      tool_choice.has_value() &&
+      std::holds_alternative<ToolChoice::Auto>(tool_choice->choice);
+#if defined(LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS)
+  if (!config_.allowed_function_names.empty()) {
+    return absl::FailedPreconditionError(
+        "allowed_function_names requires LLGuidance tool call constraints. "
+        "Build with --define=LITERT_LM_FST_CONSTRAINTS_DISABLED=1 to enable "
+        "them.");
+  }
+  // The FST path only supports the default "auto" tool choice.
+  if (tool_choice.has_value() && !is_auto_tool_choice) {
+    return absl::FailedPreconditionError(
+        "tool_choice other than \"auto\" requires LLGuidance tool call "
+        "constraints. Build with "
+        "--define=LITERT_LM_FST_CONSTRAINTS_DISABLED=1 to enable them.");
+  }
+#endif
+  if (constraint_provider_ == nullptr) {
+    if (config_.constraint_mode ==
+            Gemma4DataProcessorConfig::ConstraintMode::kFunctionCallOnly &&
+        !is_auto_tool_choice) {
+      return absl::FailedPreconditionError(
+          "kFunctionCallOnly requires an active constraint provider.");
+    }
+    return nullptr;
   }
   nlohmann::ordered_json functions = nlohmann::ordered_json::array();
   for (const auto& tool : tools) {
@@ -286,22 +318,6 @@ Gemma4DataProcessor::CreateConstraint(
   }
 
 #if defined(LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS)
-  if (!config_.allowed_function_names.empty()) {
-    return absl::FailedPreconditionError(
-        "allowed_function_names requires LLGuidance tool call constraints. "
-        "Build with --define=LITERT_LM_FST_CONSTRAINTS_DISABLED=1 to enable "
-        "them.");
-  }
-  // The FST path only supports the default "auto" tool choice.
-  const bool is_auto_tool_choice =
-      tool_choice.has_value() &&
-      std::holds_alternative<ToolChoice::Auto>(tool_choice->choice);
-  if (tool_choice.has_value() && !is_auto_tool_choice) {
-    return absl::FailedPreconditionError(
-        "tool_choice other than \"auto\" requires LLGuidance tool call "
-        "constraints. Build with "
-        "--define=LITERT_LM_FST_CONSTRAINTS_DISABLED=1 to enable them.");
-  }
   LiteRtLmGemmaModelConstraintOptions gemma_options = {
       .funcall_format = kLiteRtLmGemmaFuncallFormatFcStyle,
       .code_fence_start = config_.code_fence_start.c_str(),
