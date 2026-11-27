@@ -79,10 +79,12 @@
 #include "runtime/engine/engine_factory.h"
 #include "runtime/engine/engine_settings.h"
 #include "runtime/engine/io_types.h"
+#include "runtime/executor/executor_backend_registry.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/mtp_gating_policy.h"
 #include "runtime/executor/speculative_decoding_mode.h"
+#include "runtime/executor/ynnpack_mode.h"
 #include "runtime/proto/sampler_params.pb.h"
 #include "runtime/util/scoped_file.h"
 #include "runtime/util/status_macros.h"  // NOLINT
@@ -1012,6 +1014,13 @@ absl::StatusOr<EngineSettings> CreateEngineSettings(
     engine_settings.GetMutableMainExecutorSettings().SetSelectedSignatures(
         settings.selected_signatures);
   }
+  if (!settings.custom_backend_options.empty()) {
+    auto& executor_settings = engine_settings.GetMutableMainExecutorSettings();
+    for (const auto& [key, value] : settings.custom_backend_options) {
+      ABSL_RETURN_IF_ERROR(
+          executor_settings.SetCustomBackendOption(key, value));
+    }
+  }
   if (backend == Backend::CPU) {
     auto& executor_settings = engine_settings.GetMutableMainExecutorSettings();
     ABSL_ASSIGN_OR_RETURN(
@@ -1023,12 +1032,40 @@ absl::StatusOr<EngineSettings> CreateEngineSettings(
     cpu_settings.enable_ynnpack = settings.enable_ynnpack;
     cpu_settings.prefill_chunk_size = settings.prefill_chunk_size;
     executor_settings.SetBackendConfig(cpu_settings);
-  }
-  if (!settings.custom_backend_options.empty()) {
+  } else if (IsCustomBackend(backend)) {
+    // Custom backends always use the `CustomBackendConfig` set by
+    // `LlmExecutorSettings::CreateDefault`, so the common CPU flags are routed
+    // through `SetCustomBackendOption` as `<backend>.<option>`, but only to
+    // backends whose `BackendTraits` accept them, and never over an explicit
+    // `--custom_backend_options` entry.
     auto& executor_settings = engine_settings.GetMutableMainExecutorSettings();
-    for (const auto& [key, value] : settings.custom_backend_options) {
-      ABSL_RETURN_IF_ERROR(
-          executor_settings.SetCustomBackendOption(key, value));
+    const std::optional<BackendTraits> traits =
+        ExecutorBackendRegistry::Instance().GetTraits(backend);
+    const std::string backend_name = GetBackendString(backend);
+    const auto forward_common_option =
+        [&](absl::string_view flag, absl::string_view option,
+            absl::string_view value) -> absl::Status {
+      if (executor_settings.GetCustomBackendOption(option).has_value()) {
+        return absl::OkStatus();
+      }
+      if (!traits.has_value() || !traits->AcceptsCommonOption(option)) {
+        ABSL_LOG(WARNING) << "Ignoring --" << flag << " for backend '"
+                          << backend_name << "', which does not accept the '"
+                          << option << "' option.";
+        return absl::OkStatus();
+      }
+      return executor_settings.SetCustomBackendOption(
+          absl::StrCat(backend_name, ".", option), value);
+    };
+    if (settings.num_cpu_threads > 0) {
+      ABSL_RETURN_IF_ERROR(forward_common_option(
+          "num_cpu_threads", kCommonBackendOptionNumThreads,
+          absl::StrCat(settings.num_cpu_threads)));
+    }
+    if (settings.enable_ynnpack != YnnpackMode::kOff) {
+      ABSL_RETURN_IF_ERROR(forward_common_option(
+          "enable_ynnpack", kCommonBackendOptionEnableYnnpack,
+          YnnpackModeName(settings.enable_ynnpack)));
     }
   }
   if (backend == Backend::GPU) {
