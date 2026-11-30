@@ -940,5 +940,38 @@ TEST_F(InternalCallbackTest, MaxNumTokensReachedTreatedAsDoneWhenFlagIsFalse) {
             CreateEndOfTurnMessage(FinishReason::kMaxTokens, std::nullopt));
 }
 
+TEST_F(InternalCallbackTest, EmptyToolCallFenceDoesNotEmitEmptyMessage) {
+  auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+  auto callback =
+      CreateInternalCallback(*model_data_processor_, processor_args_, channels_,
+                             std::move(user_callback));
+
+  callback(Responses(TaskState::kProcessing, {"```tool_code\n"}));
+  callback(Responses(TaskState::kProcessing, {"\n```"}));
+  callback(Responses(TaskState::kProcessing, {"Hello"}));
+  callback(Responses(TaskState::kDone));
+
+  EXPECT_THAT(output_, ElementsAre(TextMessage("Hello")));
+  EXPECT_TRUE(done_);
+  EXPECT_OK(status_);
+}
+
+TEST_F(InternalCallbackTest, WhitespaceOnlyTextChunkIsPreserved) {
+  auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+  auto callback =
+      CreateInternalCallback(*model_data_processor_, processor_args_, channels_,
+                             std::move(user_callback));
+
+  callback(Responses(TaskState::kProcessing, {" "}));
+  callback(Responses(TaskState::kProcessing, {"\n"}));
+  callback(Responses(TaskState::kProcessing, {"Hello"}));
+  callback(Responses(TaskState::kDone));
+
+  EXPECT_THAT(output_, ElementsAre(TextMessage(" "), TextMessage("\n"),
+                                   TextMessage("Hello")));
+  EXPECT_TRUE(done_);
+  EXPECT_OK(status_);
+}
+
 }  // namespace
 }  // namespace litert::lm

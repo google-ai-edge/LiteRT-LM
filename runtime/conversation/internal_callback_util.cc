@@ -57,6 +57,16 @@ size_t SuffixPrefixOverlap(absl::string_view a, absl::string_view b) {
   return 0;
 };
 
+// Returns true if a `ModelDataProcessor::ToMessage` result has any content item
+// or tool call to stream.
+bool HasStreamingPayload(const Message& message) {
+  auto has_non_empty_array = [&message](const char* key) {
+    auto it = message.find(key);
+    return it != message.end() && it->is_array() && !it->empty();
+  };
+  return has_non_empty_array("tool_calls") || has_non_empty_array("content");
+}
+
 // Sends standard text and tool calls to the user callback. The text and/or tool
 // calls are first wrapped in a Message object via
 // `model_data_processor.ToMessage` before being sent.
@@ -67,8 +77,14 @@ void SendMessage(
   if (text.empty()) {
     return;
   }
-  auto message = model_data_processor.ToMessage(
+  absl::StatusOr<Message> message = model_data_processor.ToMessage(
       Responses(TaskState::kProcessing, {std::string(text)}), processor_args);
+  // Non-empty text can still produce a message with no content or tool calls
+  // (just `{"role": "assistant"}`) when `ToMessage` strips a tool-call fence
+  // whose body is empty or parses to zero tool calls.
+  if (message.ok() && !HasStreamingPayload(*message)) {
+    return;
+  }
   user_callback(std::move(message));
 }
 
