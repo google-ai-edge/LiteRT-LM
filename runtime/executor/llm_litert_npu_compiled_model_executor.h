@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -38,6 +39,8 @@
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "runtime/components/constrained_decoding/constrained_decoder.h"
 #include "runtime/components/model_resources.h"
+#include "runtime/components/random_state.h"
+#include "runtime/components/sampler.h"
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
 #include "runtime/executor/llm_executor.h"
 #include "runtime/executor/llm_executor_io_types.h"
@@ -178,6 +181,9 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
   // Updates the runtime configuration.
   absl::Status UpdateRuntimeConfig(
       const RuntimeConfig& runtime_config) override {
+    if (runtime_config.sampler_params.has_value()) {
+      sampler_params_ = *runtime_config.sampler_params;
+    }
     return absl::OkStatus();
   }
 
@@ -556,6 +562,16 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
       DrafterContext& drafter_context, DrafterAuxContext& drafter_aux_context,
       absl::Span<const NpuContextGroup> context_groups);
 
+  // Returns true iff non-greedy sampling is enabled in `npu_config_` and
+  // `sampler_params_` requests a non-greedy sampler.
+  bool UseNonGreedySampling() const;
+
+  // Samples a token from host float32 logits using the configured non-greedy
+  // CPU sampler (`sampler_params_`) and the session's lent `random_state`.
+  absl::StatusOr<int> SampleFromFloatLogits(
+      const ::litert::TensorBuffer& float_logits,
+      RandomState* absl_nullable random_state);
+
   // Clears all buffers in the provided 'buffers' map that belong to the KV
   // cache.
   absl::Status ClearKVCache(
@@ -627,6 +643,11 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
 
   // The sampler parameters to use for internal sampling.
   proto::SamplerParameters sampler_params_;
+  // Lazily initialized CPU sampler and scratch buffers for non-greedy sampling.
+  std::unique_ptr<Sampler> sampler_;
+  proto::SamplerParameters active_sampler_params_;
+  std::optional<::litert::TensorBuffer> sampling_logits_buffer_;
+  std::optional<::litert::TensorBuffer> sampled_ids_buffer_;
 
   // Internal timestep.
   int current_step_ = 0;

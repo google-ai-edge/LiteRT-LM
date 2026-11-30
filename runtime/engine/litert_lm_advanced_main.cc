@@ -388,6 +388,8 @@ absl::Status MainHelper(int argc, char** argv) {
   settings.use_hw_cache_update_for_npu =
       absl::GetFlag(FLAGS_use_hw_cache_update_for_npu);
   settings.use_hw_ple_for_npu = absl::GetFlag(FLAGS_use_hw_ple_for_npu);
+  settings.enable_npu_non_greedy_sampling =
+      absl::GetFlag(FLAGS_enable_npu_non_greedy_sampling);
   settings.enable_npu_debug_logging =
       absl::GetFlag(FLAGS_enable_npu_debug_logging);
   settings.disable_input_prompt_as_hint =

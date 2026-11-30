@@ -107,6 +107,8 @@ std::ostream& operator<<(std::ostream& os, const NpuConfig& config) {
      << print_opt_bool(config.use_hw_cache_update_for_npu) << "\n";
   os << "use_hw_ple_for_npu: " << print_opt_bool(config.use_hw_ple_for_npu)
      << "\n";
+  os << "enable_npu_non_greedy_sampling: "
+     << print_opt_bool(config.enable_npu_non_greedy_sampling) << "\n";
   os << "enable_npu_debug_logging: " << config.enable_npu_debug_logging << "\n";
   return os;
 }
@@ -403,6 +405,11 @@ absl::Status LlmExecutorSettings::ResolveNpuSettings(
   if (!npu_config.use_hw_ple_for_npu.has_value() &&
       metadata.has_use_hw_ple_for_npu()) {
     npu_config.use_hw_ple_for_npu = metadata.use_hw_ple_for_npu();
+  }
+  if (!npu_config.enable_npu_non_greedy_sampling.has_value() &&
+      metadata.has_enable_npu_non_greedy_sampling()) {
+    npu_config.enable_npu_non_greedy_sampling =
+        metadata.enable_npu_non_greedy_sampling();
   }
   return absl::OkStatus();
 }

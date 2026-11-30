@@ -185,6 +185,7 @@ struct LiteRtLmSettings {
   std::optional<bool> use_hw_masking_for_npu = std::nullopt;
   std::optional<bool> use_hw_cache_update_for_npu = std::nullopt;
   std::optional<bool> use_hw_ple_for_npu = std::nullopt;
+  std::optional<bool> enable_npu_non_greedy_sampling = std::nullopt;
   bool enable_npu_debug_logging = false;
   bool disable_input_prompt_as_hint = false;
   absl::flat_hash_map<std::string, std::string> custom_backend_options;
