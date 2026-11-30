@@ -105,6 +105,7 @@ ABSL_DECLARE_FLAG(std::optional<bool>, enable_neon_for_npu_greedy_sampling);
 ABSL_DECLARE_FLAG(std::optional<bool>, use_hw_masking_for_npu);
 ABSL_DECLARE_FLAG(std::optional<bool>, use_hw_cache_update_for_npu);
 ABSL_DECLARE_FLAG(std::optional<bool>, use_hw_ple_for_npu);
+ABSL_DECLARE_FLAG(std::optional<bool>, enable_npu_non_greedy_sampling);
 ABSL_DECLARE_FLAG(bool, enable_npu_debug_logging);
 ABSL_DECLARE_FLAG(bool, disable_input_prompt_as_hint);
 ABSL_DECLARE_FLAG(bool, gpu_enable_metal_residency_set);

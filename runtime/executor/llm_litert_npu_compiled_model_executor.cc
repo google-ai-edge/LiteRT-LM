@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
+#include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/log/log.h"  // from @com_google_absl
@@ -59,6 +60,11 @@
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "runtime/components/constrained_decoding/constrained_decoder.h"
 #include "runtime/components/model_resources.h"
+#include "runtime/components/random_state.h"
+#include "runtime/components/sampler_factory.h"
+#include "runtime/components/sampler_params_util.h"
+#include "runtime/components/sampling_uniforms.h"
+#include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/litert/legacy_map_state.h"
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
 #include "runtime/executor/llm_executor_io_types.h"
@@ -77,6 +83,7 @@
 #include "runtime/proto/executor_metadata.pb.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/proto/llm_model_type.pb.h"
+#include "runtime/proto/sampler_params.pb.h"
 #include "runtime/util/convert_tensor_buffer.h"
 #include "runtime/util/status_macros.h"  // NOLINT
 #include "runtime/util/tensor_buffer_util.h"
@@ -90,6 +97,15 @@ using ::litert::Expected;
 using ::litert::Model;
 using ::litert::Options;
 using ::litert::TensorBuffer;
+
+bool IsGreedySampler(const proto::SamplerParameters& params) {
+  if (params.type() == proto::SamplerParameters::TYPE_UNSPECIFIED ||
+      params.type() == proto::SamplerParameters::GREEDY) {
+    return true;
+  }
+  const proto::SamplerParameters normalized = NormalizeSamplerParams(params);
+  return normalized.k() <= 1 || normalized.temperature() <= 0.0f;
+}
 
 class CompiledModelWrapper : public ::litert::CompiledModel {
  public:
@@ -1244,20 +1260,69 @@ LlmLiteRtNpuCompiledModelExecutor::DecodeLogits(
   return output_logits;
 }
 
+bool LlmLiteRtNpuCompiledModelExecutor::UseNonGreedySampling() const {
+  return npu_config_.enable_npu_non_greedy_sampling.value_or(false) &&
+         !IsGreedySampler(sampler_params_);
+}
+
+absl::StatusOr<int> LlmLiteRtNpuCompiledModelExecutor::SampleFromFloatLogits(
+    const ::litert::TensorBuffer& float_logits,
+    RandomState* absl_nullable random_state) {
+  const proto::SamplerParameters normalized =
+      NormalizeSamplerParams(sampler_params_);
+  if (sampler_ == nullptr ||
+      !SamplerParamsEquivalent(active_sampler_params_, normalized,
+                               /*ignore_seed=*/true)) {
+    LITERT_ASSIGN_OR_RETURN(auto logits_type, float_logits.TensorType());
+    const auto dims = logits_type.Layout().Dimensions();
+    RET_CHECK(!dims.empty());
+    const int vocab_size = dims.back();
+    ABSL_ASSIGN_OR_RETURN(
+        sampler_,
+        CreateSampler(Backend::CPU, /*batch_size=*/1, normalized,
+                      /*env=*/std::nullopt, /*sequence_size=*/1, vocab_size));
+    active_sampler_params_ = normalized;
+  }
+  if (!sampled_ids_buffer_.has_value()) {
+    LITERT_ASSIGN_OR_RETURN(
+        sampled_ids_buffer_,
+        CreateTensorBuffer<int>(
+            {1, 1}, ::litert::TensorBufferType::kHostMemory, env_));
+  }
+  float uniform = 0.0f;
+  ABSL_RETURN_IF_ERROR(DrawSamplingUniforms(
+      normalized, random_state != nullptr ? &random_state->sampling : nullptr,
+      absl::MakeSpan(&uniform, 1)));
+  ABSL_RETURN_IF_ERROR(sampler_->SampleToIdAndScoreBuffer(
+      float_logits, *sampled_ids_buffer_, /*scores_tensor=*/nullptr,
+      absl::MakeConstSpan(&uniform, 1)));
+  LITERT_ASSIGN_OR_RETURN(
+      const absl::Span<int> sampled_ids,
+      ReferTensorBufferAsSpan<int>(*sampled_ids_buffer_));
+  return sampled_ids[0];
+}
+
 absl::StatusOr<std::vector<std::vector<int>>>
 LlmLiteRtNpuCompiledModelExecutor::DecodeNonSpeculative(
     const ExecutorDecodeParams& decode_params, absl::Time start_time) {
   int max_index = kInvalidTokenId;
+  const bool use_greedy = !UseNonGreedySampling();
 
   if (decode_params.GetConstrainedDecoder() != nullptr) {
     LITERT_ASSIGN_OR_RETURN(auto masked_logits,
                             DecodeLogits(ExecutorInputs(), decode_params));
     auto start_sample = absl::Now();
-    LITERT_ASSIGN_OR_RETURN(
-        max_index,
-        ApplyGreedySampling(
-            masked_logits,
-            npu_config_.enable_neon_for_npu_greedy_sampling.value_or(false)));
+    if (use_greedy) {
+      LITERT_ASSIGN_OR_RETURN(
+          max_index,
+          ApplyGreedySampling(
+              masked_logits,
+              npu_config_.enable_neon_for_npu_greedy_sampling.value_or(false)));
+    } else {
+      LITERT_ASSIGN_OR_RETURN(
+          max_index,
+          SampleFromFloatLogits(masked_logits, decode_params.GetRandomState()));
+    }
     latency_stats_.decode_sampling_latency_us +=
         absl::ToInt64Microseconds(absl::Now() - start_sample);
   } else {
@@ -1285,13 +1350,32 @@ LlmLiteRtNpuCompiledModelExecutor::DecodeNonSpeculative(
 
     // Sample the output of the main decode.
     auto start_sample = absl::Now();
-    LITERT_ASSIGN_OR_RETURN(
-        max_index,
-        ApplyGreedySampling(
-            ActiveContextGroup()
-                .text_decoder_inference_context.decode_output_buffers
-                    [TextDecoderSignatures::kDecodeLogitsOutput],
-            npu_config_.enable_neon_for_npu_greedy_sampling.value_or(false)));
+    auto& decode_logits_buf =
+        ActiveContextGroup()
+            .text_decoder_inference_context.decode_output_buffers
+                [TextDecoderSignatures::kDecodeLogitsOutput];
+    if (use_greedy) {
+      LITERT_ASSIGN_OR_RETURN(
+          max_index,
+          ApplyGreedySampling(
+              decode_logits_buf,
+              npu_config_.enable_neon_for_npu_greedy_sampling.value_or(false)));
+    } else {
+      if (!sampling_logits_buffer_.has_value()) {
+        LITERT_ASSIGN_OR_RETURN(int vocab_size, GetVocabSize());
+        LITERT_ASSIGN_OR_RETURN(
+            sampling_logits_buffer_,
+            CreateTensorBuffer<float>(
+                {1, 1, vocab_size}, ::litert::TensorBufferType::kHostMemory,
+                env_));
+      }
+      LITERT_RETURN_IF_ERROR(DequantizeLogits(
+          decode_logits_buf, *sampling_logits_buffer_, per_tensor_logits_scale_,
+          per_tensor_logits_zero_point_, false));
+      LITERT_ASSIGN_OR_RETURN(
+          max_index, SampleFromFloatLogits(*sampling_logits_buffer_,
+                                           decode_params.GetRandomState()));
+    }
     latency_stats_.decode_sampling_latency_us +=
         absl::ToInt64Microseconds(absl::Now() - start_sample);
     ++current_step_;
@@ -1390,7 +1474,8 @@ LlmLiteRtNpuCompiledModelExecutor::Decode(
   }
 
   // Early return for non-speculative decode if MTP is not enabled, explicitly
-  // disabled in decode params, or when constrained decoding is requested.
+  // disabled in decode params, constrained decoding is requested, or non-greedy
+  // sampling is active (MTP verification is greedy-only).
   const std::optional<SpeculativeDecodingMode>& speculative_decoding_mode =
       decode_params.GetSpeculativeDecodingConfig().mode;
   if (speculative_decoding_type_ != SpeculativeDecodingType::kMTP &&
@@ -1404,7 +1489,8 @@ LlmLiteRtNpuCompiledModelExecutor::Decode(
   }
   if (speculative_decoding_type_ != SpeculativeDecodingType::kMTP ||
       speculative_decoding_mode == SpeculativeDecodingMode::kOff ||
-      decode_params.GetConstrainedDecoder() != nullptr) {
+      decode_params.GetConstrainedDecoder() != nullptr ||
+      UseNonGreedySampling()) {
     return DecodeNonSpeculative(decode_params, start);
   }
   if (speculative_decoding_mode == SpeculativeDecodingMode::kAdaptive) {
@@ -3357,7 +3443,9 @@ LlmLiteRtNpuCompiledModelExecutor::Create(
         << npu_config_status->use_hw_cache_update_for_npu.value_or(false)
         << "\n"
         << "  use_hw_ple_for_npu: "
-        << npu_config_status->use_hw_ple_for_npu.value_or(false);
+        << npu_config_status->use_hw_ple_for_npu.value_or(false) << "\n"
+        << "  enable_npu_non_greedy_sampling: "
+        << npu_config_status->enable_npu_non_greedy_sampling.value_or(false);
   }
 
   const proto::LlmMetadata* llm_metadata = nullptr;

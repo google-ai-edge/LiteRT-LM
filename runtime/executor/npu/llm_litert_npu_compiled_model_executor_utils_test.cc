@@ -50,6 +50,7 @@
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/test/matchers.h"  // from @litert
 #include "runtime/components/model_resources.h"
+#include "runtime/components/random_state.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
 #include "runtime/executor/llm_executor_io_types.h"
@@ -61,6 +62,7 @@
 #include "runtime/executor/npu/llm_litert_npu_rope.h"
 #include "runtime/proto/executor_metadata.pb.h"
 #include "runtime/proto/llm_metadata.pb.h"
+#include "runtime/proto/sampler_params.pb.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 #include "tflite/schema/schema_generated.h"  // from @litert
 
@@ -1999,6 +2001,23 @@ class LlmLiteRtNpuCloneContextTest : public DrafterContextTest {
       LlmLiteRtNpuCompiledModelExecutor& executor, int index = 0) {
     return executor.context_groups_[index];
   }
+
+  static bool UseNonGreedySampling(
+      const LlmLiteRtNpuCompiledModelExecutor& executor) {
+    return executor.UseNonGreedySampling();
+  }
+
+  static void SetEnableNonGreedySampling(
+      LlmLiteRtNpuCompiledModelExecutor& executor,
+      std::optional<bool> enabled) {
+    executor.npu_config_.enable_npu_non_greedy_sampling = enabled;
+  }
+
+  static absl::StatusOr<int> SampleFromFloatLogits(
+      LlmLiteRtNpuCompiledModelExecutor& executor,
+      const ::litert::TensorBuffer& float_logits, RandomState* random_state) {
+    return executor.SampleFromFloatLogits(float_logits, random_state);
+  }
 };
 
 namespace {
@@ -2162,6 +2181,94 @@ TEST_F(LlmLiteRtNpuCloneContextTest,
   for (int i = kNumElems; i < kNumElems * 2; ++i) {
     EXPECT_EQ(read_lock->second[i], kGuardCanary) << "Guard clobbered at " << i;
   }
+}
+
+TEST_F(LlmLiteRtNpuCloneContextTest, NonGreedySamplingRespectsOptInGate) {
+  std::vector<NpuContextGroup> groups;
+  groups.push_back(NpuContextGroup{});
+  std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor> executor =
+      MakeExecutor(std::move(groups), {16}, /*current_step=*/0);
+
+  proto::SamplerParameters top_p;
+  top_p.set_type(proto::SamplerParameters::TOP_P);
+  top_p.set_k(64);
+  top_p.set_p(0.95f);
+  top_p.set_temperature(1.0f);
+  ASSERT_OK(executor->UpdateRuntimeConfig({.sampler_params = top_p}));
+
+  // Default (unset) and explicit false both keep greedy behavior.
+  EXPECT_FALSE(UseNonGreedySampling(*executor));
+  SetEnableNonGreedySampling(*executor, false);
+  EXPECT_FALSE(UseNonGreedySampling(*executor));
+
+  // Explicit opt-in enables non-greedy sampling for TOP_P (k > 1, T > 0).
+  SetEnableNonGreedySampling(*executor, true);
+  EXPECT_TRUE(UseNonGreedySampling(*executor));
+
+  // Greedy sampler params still take the greedy fast path even when opted in.
+  proto::SamplerParameters greedy_top_k1 = top_p;
+  greedy_top_k1.set_k(1);
+  ASSERT_OK(executor->UpdateRuntimeConfig({.sampler_params = greedy_top_k1}));
+  EXPECT_FALSE(UseNonGreedySampling(*executor));
+
+  proto::SamplerParameters greedy_temp0 = top_p;
+  greedy_temp0.set_temperature(0.0f);
+  ASSERT_OK(executor->UpdateRuntimeConfig({.sampler_params = greedy_temp0}));
+  EXPECT_FALSE(UseNonGreedySampling(*executor));
+}
+
+TEST_F(LlmLiteRtNpuCloneContextTest,
+       SampleFromFloatLogitsRespectsTopPAndRandomState) {
+  std::vector<NpuContextGroup> groups;
+  groups.push_back(NpuContextGroup{});
+  std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor> executor =
+      MakeExecutor(std::move(groups), {16}, /*current_step=*/0);
+  SetEnableNonGreedySampling(*executor, true);
+
+  proto::SamplerParameters top_p;
+  top_p.set_type(proto::SamplerParameters::TOP_P);
+  top_p.set_k(4);
+  top_p.set_p(0.95f);
+  top_p.set_temperature(1.0f);
+  ASSERT_OK(executor->UpdateRuntimeConfig({.sampler_params = top_p}));
+
+  std::vector<float> values = {-100.0f, -100.0f, 10.0f,   -100.0f,
+                               -100.0f, 10.0f,   -100.0f, -100.0f};
+  TensorBuffer logits = CreateTensorBuffer<float>(values, ElementType::Float32);
+
+  // Non-greedy sampling requires the session's lent RandomState.
+  EXPECT_THAT(
+      SampleFromFloatLogits(*executor, logits, /*random_state=*/nullptr),
+      StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  // Same seed produces identical non-greedy draws covering both tied tokens.
+  RandomState rng_a = RandomState::FromSeed(42);
+  RandomState rng_b = RandomState::FromSeed(42);
+  bool saw_2 = false;
+  bool saw_5 = false;
+  for (int i = 0; i < 32; ++i) {
+    ASSERT_OK_AND_ASSIGN(int token_a,
+                         SampleFromFloatLogits(*executor, logits, &rng_a));
+    ASSERT_OK_AND_ASSIGN(int token_b,
+                         SampleFromFloatLogits(*executor, logits, &rng_b));
+    EXPECT_EQ(token_a, token_b);
+    EXPECT_TRUE(token_a == 2 || token_a == 5);
+    saw_2 |= (token_a == 2);
+    saw_5 |= (token_a == 5);
+  }
+  EXPECT_TRUE(saw_2);
+  EXPECT_TRUE(saw_5);
+
+  // Updating sampler params rebuilds the sampler cleanly (e.g., tighter top-k).
+  proto::SamplerParameters top_k1 = top_p;
+  top_k1.set_k(1);
+  ASSERT_OK(executor->UpdateRuntimeConfig({.sampler_params = top_k1}));
+  values[5] = 20.0f;
+  ASSERT_TRUE(logits.Write<float>(absl::MakeConstSpan(values)).HasValue());
+  ASSERT_OK_AND_ASSIGN(
+      int greedy_token,
+      SampleFromFloatLogits(*executor, logits, /*random_state=*/nullptr));
+  EXPECT_EQ(greedy_token, 5);
 }
 
 // Builds a synthetic MTP drafter model with a separate `rope_cos` [1, 1, 8]

@@ -191,6 +191,11 @@ struct NpuConfig {
   // Whether to use manual per-layer embedding lookup on NPU.
   std::optional<bool> use_hw_ple_for_npu = std::nullopt;
 
+  // Whether to enable non-greedy CPU sampling (e.g., TOP_P) inside the NPU
+  // executor when non-greedy sampler parameters are configured. Defaults to
+  // false (greedy) when unset in both user config and model metadata.
+  std::optional<bool> enable_npu_non_greedy_sampling = std::nullopt;
+
   // Whether enable debug logging for NPU.
   bool enable_npu_debug_logging = false;
 };

@@ -275,6 +275,9 @@ ABSL_FLAG(std::optional<bool>, use_hw_cache_update_for_npu, std::nullopt,
           "If true, use handwritten cache update for NPU.");
 ABSL_FLAG(std::optional<bool>, use_hw_ple_for_npu, std::nullopt,
           "If true, use handwritten PLE for NPU.");
+ABSL_FLAG(std::optional<bool>, enable_npu_non_greedy_sampling, std::nullopt,
+          "If true, enable non-greedy CPU sampling (e.g., TOP_P) inside the "
+          "NPU executor when non-greedy sampler parameters are configured.");
 ABSL_FLAG(bool, enable_npu_debug_logging, false,
           "If true, enable debug logging for NPU.");
 ABSL_FLAG(
