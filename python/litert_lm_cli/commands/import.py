@@ -14,20 +14,21 @@
 
 """Import subcommand for LiteRT-LM CLI."""
 
-import http.client
+import contextlib
 import os
 import pathlib
 import posixpath
+import re
 import shutil
 import ssl
 import textwrap
-from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
 
 import click
 
+from litert_lm import model_sync
 from litert_lm_cli import cli_helpers
 from litert_lm_cli import common
 from litert_lm_cli import help_formatter
@@ -167,73 +168,159 @@ def _link_source(
 _copy_source = _link_source  # For backward compatibility
 
 
+def _finish_import(
+    model_id: str, model_path: str, *, updated: bool = False
+) -> None:
+  """Prints the post-import status message."""
+  verb = "updated" if updated else "imported"
+  click.echo(
+      click.style(f"Successfully {verb} model to {model_path}", fg="green")
+  )
+  click.echo(
+      click.style(
+          f"You can now run the model with 'litert-lm run {model_id}'",
+          fg="green",
+      )
+  )
+
+
 def _is_url(value: str) -> bool:
   """Returns True if `value` is an HTTP or HTTPS URL."""
   return value.lower().startswith(("http://", "https://"))
 
 
-_URL_DOWNLOAD_TIMEOUT_SECONDS = 60
+# Fraction of changed section bytes at or above which the whole model is
+# downloaded instead of only the changed sections.
+_FULL_DOWNLOAD_THRESHOLD = 0.8
 
 
-class _UrlRedirectHandler(urllib.request.HTTPRedirectHandler):
-  """Validates HTTP and HTTPS redirects during URL model downloads."""
-
-  def redirect_request(
-      self, req: urllib.request.Request, fp: Any, code: int, msg: str,
-      headers: Any, newurl: str,
-  ) -> urllib.request.Request | None:
-    new_scheme = urllib.parse.urlsplit(newurl).scheme.lower()
-    if new_scheme not in ("http", "https"):
-      raise urllib.error.URLError(
-          f"Redirect to unsupported scheme {new_scheme!r} is not allowed"
-      )
-    if req.type.lower() == "https" and new_scheme == "http":
-      raise urllib.error.URLError(
-          "Redirect from https:// to unencrypted http:// is not allowed"
-      )
-    return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def _download_url_model(
-    *, url: str, model_id: str, ssl_context: ssl.SSLContext | None = None
+def _format_dry_run_summary(
+    model_id: str,
+    source: str,
+    dest_path: str,
+    action: str,
+    size_bytes: int,
 ) -> str:
-  """Downloads `url` to a temporary file and returns its path."""
-  opener = urllib.request.build_opener(
-      _UrlRedirectHandler(),
-      urllib.request.HTTPSHandler(context=ssl_context),
+  """Formats a dry-run preview when not diffing against an existing model."""
+  return (
+      "=== LiteRT-LM Import Dry Run ===\n"
+      f"Model ID:    {model_id}\n"
+      f"Source:      {source}\n"
+      f"Destination: {dest_path}\n"
+      f"Action:      {action}\n"
+      f"File Size:   {size_bytes} bytes"
+      f"{common.download_size_suffix(size_bytes)}"
   )
+
+
+def _nearest_existing_dir(path: str) -> str:
+  """Returns `path` if it exists, otherwise its nearest existing ancestor."""
+  current = os.path.abspath(path)
+  while not os.path.exists(current):
+    parent = os.path.dirname(current)
+    if parent == current:
+      break
+    current = parent
+  return current
+
+
+def _check_disk_space(
+    model_path: str,
+    required_bytes: int,
+    *,
+    model_id: str,
+    model_exists: bool,
+) -> None:
+  """Raises ClickException if free disk space is insufficient."""
+  model_dir = os.path.dirname(model_path)
+  free_bytes = shutil.disk_usage(_nearest_existing_dir(model_dir)).free
+  if free_bytes >= required_bytes:
+    return
+  message = (
+      f"Insufficient disk space in {model_dir}: {required_bytes} bytes"
+      f"{common.download_size_suffix(required_bytes)} required,"
+      f" {free_bytes} bytes{common.download_size_suffix(free_bytes)} available."
+  )
+  if model_exists:
+    message += (
+        f" Free up disk space, or run 'litert-lm delete {model_id}' first and"
+        " try again."
+    )
+  else:
+    message += " Free up disk space and try again."
+  raise click.ClickException(message)
+
+
+def _remove_cached_hf_copy(hf_cache_path: str) -> None:
+  """Deletes a cached Hugging Face model file if it exists."""
   try:
-    with opener.open(
-        urllib.request.Request(url), timeout=_URL_DOWNLOAD_TIMEOUT_SECONDS
-    ) as response:
-      total_size = common.parse_total_size(response.getheader("Content-Length"))
-      size_suffix = common.download_size_suffix(total_size)
-      click.echo(f"Downloading {model_id!r} from {url}{size_suffix}...")
-      downloading_dir = pathlib.Path(model.get_cli_base_dir()) / "downloading"
-      tmp_path = common.stream_download(
-          response,
-          download_dir=downloading_dir,
-          length=total_size or 0,
-          format_progress=lambda pos: common.format_download_progress(
-              pos, total_size
-          ),
-      )
-      actual_size = tmp_path.stat().st_size
-      if total_size is not None and actual_size < total_size:
-        tmp_path.unlink(missing_ok=True)
-        raise click.ClickException(
-            f"Incomplete download from {url}: got {actual_size} of"
-            f" {total_size} bytes."
-        )
-      return str(tmp_path)
-  except (http.client.HTTPException, OSError) as e:
-    if isinstance(e, urllib.error.HTTPError) and e.code == 404:
-      raise click.ClickException(
-          f"No model found at {url} (HTTP 404). Check the URL."
-      ) from e
+    os.remove(hf_cache_path)
+  except FileNotFoundError:
+    return
+  except OSError as e:
     raise click.ClickException(
-        f"Failed to download model from {url}: {e}"
+        f"Failed to remove cached copy {hf_cache_path!r}: {e}"
     ) from e
+  click.echo(f"Deleted cached model: {hf_cache_path!r}")
+
+
+def _refresh_hf_cache_link(hf_cache_path: str, file_path: str) -> None:
+  """Re-links an existing Hugging Face cache entry to an updated model file."""
+  if not os.path.lexists(hf_cache_path):
+    return
+  with contextlib.suppress(OSError):
+    os.remove(hf_cache_path)
+    os.link(file_path, hf_cache_path)
+
+
+_C_API_ERROR_RE = re.compile(
+    r"\w+ failed with status (?P<code>\w+) \(\d+\): "
+    r"(?:(?P=code): )?(?P<msg>.*)",
+    re.DOTALL,
+)
+
+
+def _sync_error(
+    error: Exception,
+    *,
+    source: str,
+    huggingface_repo: str | None,
+    huggingface_file: str,
+    has_huggingface_token: bool,
+) -> click.ClickException:
+  """Converts a sync engine error into a user-facing ClickException."""
+  message = str(error)
+  match = _C_API_ERROR_RE.fullmatch(message)
+  if not match:
+    return click.ClickException(message)
+  if match["code"] == "NOT_FOUND":
+    if huggingface_repo:
+      return click.ClickException(
+          f"File {huggingface_file!r} not found in Hugging Face repo"
+          f" {huggingface_repo!r}. Check the repo ID and the file name (the"
+          " argument after the repo)."
+      )
+    return click.ClickException(
+        f"No model found at {source} (HTTP 404). Check the URL."
+    )
+  is_http_auth_error = match["code"] == "UNAUTHENTICATED" or (
+      match["code"] == "PERMISSION_DENIED" and "HTTP Error 40" in match["msg"]
+  )
+  if huggingface_repo and is_http_auth_error:
+    if has_huggingface_token:
+      hint = (
+          f"Check that Hugging Face repo {huggingface_repo!r} exists and that"
+          " your token can access it. If the repo is gated, accept its terms"
+          " on huggingface.co."
+      )
+    else:
+      hint = (
+          f"Check that Hugging Face repo {huggingface_repo!r} exists. If it is"
+          " private or gated, pass --huggingface-token or set the HF_TOKEN"
+          " environment variable."
+      )
+    return click.ClickException(f"{match['msg'].rstrip('.')}. {hint}")
+  return click.ClickException(match["msg"])
 
 
 @click.command(
@@ -249,6 +336,9 @@ def _download_url_model(
           # Import from an HTTP/HTTPS URL
           litert-lm import https://example.com/model.litertlm my-model
 
+          # Preview download size or differential update plan without downloading
+          litert-lm import https://example.com/model.litertlm my-model --dry-run
+
           # Import from a HuggingFace repository
           litert-lm import --from-huggingface-repo org/repo model.litertlm my-model
 
@@ -256,6 +346,24 @@ def _download_url_model(
           litert-lm import ./model.litertlm"""),
 )
 @common.huggingface_options
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help=(
+        "Show the download size or differential update plan without"
+        " downloading or modifying files."
+    ),
+)
+@click.option(
+    "--force-full-download",
+    is_flag=True,
+    default=False,
+    help=(
+        "Force a full download, ignoring existing model sections and deleting"
+        " any cached Hugging Face copy."
+    ),
+)
 @click.option(
     "--user-agent",
     hidden=True,
@@ -268,6 +376,8 @@ def _download_url_model(
 def import_model(
     from_huggingface_repo: str | None,
     huggingface_token: str | None,
+    dry_run: bool,
+    force_full_download: bool,
     user_agent: str | None,
     model_file: str | None,
     import_as_model_id: str | None,
@@ -277,11 +387,15 @@ def import_model(
   Args:
     from_huggingface_repo: The HuggingFace repository ID.
     huggingface_token: HuggingFace API token.
+    dry_run: Whether to only print the import or sync plan without downloading
+      or modifying files.
+    force_full_download: Whether to force a full download and delete any cached
+      Hugging Face copy.
     user_agent: The user agent used to download experimental models (internal).
     model_file: The path in the repo (if from-huggingface-repo is set), a URL,
       or a local path.
-    import_as_model_id: The model ID to store the model as. Defaults to the
-      filename of MODEL_FILE.
+    import_as_model_id: The model ID to store the model as. Defaults to the file
+      name of MODEL_FILE.
   """
   temporary_file = None
 
@@ -302,6 +416,7 @@ def import_model(
         " --from-huggingface-repo.",
         param_hint="'MODEL_FILE'",
     )
+
   if model_file and _is_url(model_file):
     try:
       urllib.parse.urlsplit(model_file)
@@ -342,42 +457,179 @@ def import_model(
 
   ssl_context = None
 
-  try:
-    if is_url:
-      temporary_file = _download_url_model(
-          url=resolved_file,
-          model_id=effective_model_id,
-          ssl_context=ssl_context,
-      )
-      os.makedirs(model_dir, exist_ok=True)
-      _link_or_copy(temporary_file, model_path)
-    else:
-      if from_huggingface_repo:
-        source = huggingface_download.download_from_huggingface(
-            repo_id=from_huggingface_repo,
-            filename=resolved_file,
-            token=huggingface_token,
+  opts = model_sync.SyncOptions(
+      full_download_threshold=_FULL_DOWNLOAD_THRESHOLD
+  )
+
+  hf_headers = None
+  hf_resolve_url = ""
+  hf_cache_path = ""
+  if from_huggingface_repo:
+    quoted_filename = urllib.parse.quote(resolved_file, safe="/")
+    hf_resolve_url = (
+        "https://huggingface.co/"
+        f"{from_huggingface_repo}/resolve/main/{quoted_filename}"
+    )
+    if huggingface_token is not None:
+      hf_headers = {"Authorization": f"Bearer {huggingface_token}"}
+    hf_cache_path = str(
+        huggingface_download.cached_file_path(
+            from_huggingface_repo, resolved_file
         )
-      else:
-        source = resolved_file
-      os.makedirs(model_dir, exist_ok=True)
-      temporary_file = _link_source(
-          source,
+    )
+
+  hf_cache_hit = bool(hf_cache_path and os.path.isfile(hf_cache_path))
+  use_sync = is_url or bool(
+      from_huggingface_repo
+      and (
+          force_full_download
+          or model_obj.exists()
+          or (dry_run and not hf_cache_hit)
+      )
+  )
+  if use_sync:
+    source = hf_resolve_url if from_huggingface_repo else resolved_file
+    local_base = (
+        model_path if (model_obj.exists() and not force_full_download) else None
+    )
+    try:
+      fetcher = model_sync.create_range_fetcher(
+          source, headers=hf_headers, ssl_context=ssl_context
+      )
+      if dry_run:
+        with model_sync.plan_sync(local_base, fetcher, opts) as plan:
+          if local_base is not None:
+            click.echo(plan.summary())
+          else:
+            action = (
+                "FULL DOWNLOAD (replaces existing model)"
+                if model_obj.exists()
+                else "FULL DOWNLOAD (no existing model)"
+            )
+            click.echo(
+                _format_dry_run_summary(
+                    effective_model_id,
+                    source,
+                    model_path,
+                    action,
+                    plan.total_remote_size,
+                )
+            )
+        return
+
+      if local_base is not None:
+        with model_sync.plan_sync(local_base, fetcher, opts) as plan:
+          if plan.is_up_to_date:
+            click.echo(
+                click.style(
+                    f"Model '{effective_model_id}' is already up to date.",
+                    fg="green",
+                )
+            )
+            return
+          click.echo(plan.summary())
+          required_bytes = plan.total_remote_size
+          reuses_sections = plan.bytes_to_reuse > 0
+        _check_disk_space(
+            model_path,
+            required_bytes,
+            model_id=effective_model_id,
+            model_exists=True,
+        )
+        os.makedirs(model_dir, exist_ok=True)
+        if reuses_sections:
+          click.echo(f"Updating model '{effective_model_id}' differentially...")
+        else:
+          click.echo(
+              f"Downloading the whole model '{effective_model_id}' from"
+              f" {source}..."
+          )
+        model_sync.update_model(local_base, model_path, fetcher, opts)
+        if hf_cache_path:
+          _refresh_hf_cache_link(hf_cache_path, model_path)
+        _finish_import(effective_model_id, model_path, updated=True)
+        return
+
+      stale_hf_cache = (
+          hf_cache_path if force_full_download and hf_cache_path else None
+      )
+      with model_sync.plan_sync(None, fetcher, opts) as plan:
+        required_bytes = plan.total_remote_size
+      _check_disk_space(
           model_path,
-          model_file=resolved_file,
-          user_agent=user_agent,
-          ssl_context=ssl_context,
+          required_bytes,
+          model_id=effective_model_id,
+          model_exists=model_obj.exists(),
       )
-    click.echo(
-        click.style(f"Successfully imported model to {model_path}", fg="green")
+      os.makedirs(model_dir, exist_ok=True)
+      click.echo(f"Downloading model '{effective_model_id}' from {source}...")
+      model_sync.update_model(None, model_path, fetcher, opts)
+      if stale_hf_cache:
+        _remove_cached_hf_copy(stale_hf_cache)
+      _finish_import(effective_model_id, model_path)
+      return
+    except (RuntimeError, OSError) as e:
+      raise _sync_error(
+          e,
+          source=source,
+          huggingface_repo=from_huggingface_repo,
+          huggingface_file=resolved_file,
+          has_huggingface_token=huggingface_token is not None,
+      ) from e
+
+  if dry_run:
+    if from_huggingface_repo:
+      click.echo(
+          _format_dry_run_summary(
+              effective_model_id,
+              hf_cache_path,
+              model_path,
+              "LINK / COPY (cached Hugging Face model)",
+              os.path.getsize(hf_cache_path),
+          )
+      )
+      return
+    if os.path.isdir(resolved_file):
+      raise click.ClickException(
+          f"Source path is a directory, not a file: {resolved_file}"
+      )
+    if not os.path.exists(resolved_file):
+      raise click.ClickException(f"Source file not found: {resolved_file}")
+    action = (
+        "LINK / COPY (replaces existing model)"
+        if model_obj.exists()
+        else "LINK / COPY (no existing model)"
     )
     click.echo(
-        click.style(
-            "You can now run the model with 'litert-lm run"
-            f" {effective_model_id}'",
-            fg="green",
+        _format_dry_run_summary(
+            effective_model_id,
+            os.path.abspath(resolved_file),
+            model_path,
+            action,
+            os.path.getsize(resolved_file),
         )
     )
+    return
+
+  if from_huggingface_repo:
+    source = huggingface_download.download_from_huggingface(
+        repo_id=from_huggingface_repo,
+        filename=resolved_file,
+        token=huggingface_token,
+    )
+  else:
+    source = resolved_file
+  os.makedirs(model_dir, exist_ok=True)
+
+  try:
+    temporary_file = _link_source(
+        source,
+        model_path,
+        model_file=resolved_file,
+        user_agent=user_agent,
+        ssl_context=ssl_context,
+    )
+    _finish_import(effective_model_id, model_path)
   finally:
     if temporary_file is not None:
       try:

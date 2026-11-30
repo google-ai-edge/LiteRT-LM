@@ -16,20 +16,26 @@
 
 import email.message
 import errno
-import http.client
+import hashlib
+import http
 import http.server
 import importlib
 import os
+import pathlib
+import shutil
+import struct
 import threading
 from unittest import mock
 import urllib.error
-import urllib.request
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import click
+from click import testing as click_testing
 from click.testing import CliRunner
+import flatbuffers
 
+from litert_lm_builder import litertlm_header_schema_py_generated as schema
 from litert_lm_cli import cli_helpers
 from litert_lm_cli import huggingface_download
 from litert_lm_cli import model
@@ -38,6 +44,61 @@ from litert_lm_cli import model
 import_cmd = importlib.import_module(
     "litert_lm_cli.commands.import"
 )
+
+
+def _make_kv(key: str, value: str) -> schema.KeyValuePairT:
+  """Creates a string KeyValuePairT for test .litertlm section metadata."""
+  return schema.KeyValuePairT(
+      key=key,
+      valueType=schema.VData.StringValue,
+      value=schema.StringValueT(value),
+  )
+
+
+def _create_test_model(
+    path: str, sections: list[tuple[int, str, bytes, int]]
+) -> None:
+  """Constructs a minimal valid .litertlm file for CLI sync testing."""
+  sec_objs = []
+  for data_type, model_type, payload, begin_offset in sections:
+    sha = hashlib.sha256(payload).hexdigest()
+    items = [_make_kv("sha256", sha)] + (
+        [_make_kv("model_type", model_type)] if model_type else []
+    )
+    sec_objs.append(
+        schema.SectionObjectT(
+            items=items,
+            dataType=data_type,
+            beginOffset=begin_offset,
+            endOffset=begin_offset + len(payload),
+        )
+    )
+  root = schema.LiteRTLMMetaDataT(
+      sectionMetadata=schema.SectionMetadataT(objects=sec_objs)
+  )
+  builder = flatbuffers.Builder(1024)
+  builder.Finish(root.Pack(builder))
+  fb_bytes = builder.Output()
+  with open(path, "wb") as f:
+    f.write(b"LITERTLM")
+    f.write(struct.pack("<IIIIQ", 1, 9, 0, 0, 32 + len(fb_bytes)))
+    f.write(fb_bytes)
+    for _, _, payload, begin_offset in sections:
+      if f.tell() < begin_offset:
+        f.write(b"\0" * (begin_offset - f.tell()))
+      f.write(payload)
+
+
+def _http_error_fetcher(url: str, code: int):
+  """Returns a range fetcher that fails with HTTP status `code`."""
+
+  def fetcher(start_byte, end_byte, write_fn):
+    del start_byte, end_byte, write_fn
+    raise urllib.error.HTTPError(
+        url, code, http.HTTPStatus(code).phrase, email.message.Message(), None
+    )
+
+  return fetcher
 
 
 class ImportTest(parameterized.TestCase):
@@ -57,6 +118,10 @@ class ImportTest(parameterized.TestCase):
     self.mock_model = mock.MagicMock()
     self.mock_model.model_path = os.path.join(
         self.temp_dir.full_path, "models", "model.litertlm"
+    )
+    os.makedirs(os.path.dirname(self.mock_model.model_path), exist_ok=True)
+    self.mock_model.exists.side_effect = lambda: os.path.isfile(
+        self.mock_model.model_path
     )
 
     def _from_model_id(model_id: str):
@@ -292,16 +357,67 @@ class ImportTest(parameterized.TestCase):
         self.assertEqual(f.read(), "copy fallback content")
       self.assertEqual(os.stat(self.mock_model.model_path).st_nlink, 1)
 
-  def _mock_http_response(
-      self, payload: bytes, *, content_length: str | None = "auto"
-  ) -> mock.MagicMock:
-    response = mock.create_autospec(http.client.HTTPResponse, instance=True)
-    response.__enter__.return_value = response
-    response.getheader.return_value = (
-        str(len(payload)) if content_length == "auto" else content_length
+  def _create_model_versions(self) -> tuple[str, str]:
+    """Creates v1 and v2 models that share an unchanged weights section."""
+    v1_path = os.path.join(self.temp_dir.full_path, "v1.litertlm")
+    v2_path = os.path.join(self.temp_dir.full_path, "v2.litertlm")
+    _create_test_model(
+        v1_path,
+        [(2, "", b"tokenizer_v1", 4096), (1, "weights", b"shared_w", 8192)],
     )
-    response.read.side_effect = [payload, b""]
-    return response
+    _create_test_model(
+        v2_path,
+        [(2, "", b"tokenizer_v2_new", 4096), (1, "weights", b"shared_w", 8192)],
+    )
+    return v1_path, v2_path
+
+  def _patch_hf_cache(self, path: str):
+    return mock.patch.object(
+        huggingface_download,
+        "cached_file_path",
+        return_value=pathlib.Path(path),
+        autospec=True,
+    )
+
+  def _import_with_file_fetcher(
+      self,
+      remote_path: str,
+      cli_args: list[str],
+      free_bytes: list[int],
+  ) -> tuple[click_testing.Result, mock.MagicMock]:
+    """Runs `import_model` backed by `remote_path`."""
+    file_fetcher = import_cmd.model_sync.create_file_range_fetcher(remote_path)
+    with (
+        mock.patch.object(
+            import_cmd.model_sync,
+            "create_range_fetcher",
+            return_value=file_fetcher,
+            autospec=True,
+        ) as mock_create_fetcher,
+        mock.patch.object(
+            import_cmd.shutil,
+            "disk_usage",
+            side_effect=[mock.Mock(free=free) for free in free_bytes],
+            autospec=True,
+        ),
+    ):
+      result = CliRunner().invoke(import_cmd.import_model, cli_args)
+    return result, mock_create_fetcher
+
+  def _import_url_from_file(
+      self,
+      remote_path: str,
+      extra_args: list[str],
+      free_bytes: list[int],
+      source_args: tuple[str, ...] = (
+          "https://example.com/model.litertlm",
+          "my-model",
+      ),
+  ) -> click_testing.Result:
+    result, _ = self._import_with_file_fetcher(
+        remote_path, [*source_args, *extra_args], free_bytes=free_bytes
+    )
+    return result
 
   @parameterized.named_parameters(
       ("q", "https://example.com/dir/gemma.litertlm?id=1", "gemma.litertlm"),
@@ -311,19 +427,12 @@ class ImportTest(parameterized.TestCase):
       ("http_scheme", "http://example.com/model.litertlm", "model.litertlm"),
   )
   def test_import_url_default_model_id(self, url: str, expected_id: str):
-    content_length = None if url.endswith("/?id=1") else "auto"
-    with mock.patch.object(
-        urllib.request.OpenerDirector,
-        "open",
-        return_value=self._mock_http_response(
-            b"model", content_length=content_length
-        ),
-        autospec=True,
-    ) as mock_open:
-      result = CliRunner().invoke(import_cmd.import_model, [url])
+    _, v2_path = self._create_model_versions()
+    result = self._import_url_from_file(
+        v2_path, [], free_bytes=[1 << 40], source_args=(url,)
+    )
     self.assertEqual(result.exit_code, 0, msg=result.output)
     self.assertEqual(self.mock_model.model_id, expected_id)
-    self.assertEqual(mock_open.call_args.kwargs["timeout"], 60)
 
   @parameterized.named_parameters(
       (
@@ -354,106 +463,440 @@ class ImportTest(parameterized.TestCase):
     self.assertEqual(result.exit_code, 2, msg=result.output)
     self.assertIn(expected_msg, result.output)
 
-  def test_import_from_local_http_server(self):
-    served = {"payload": b"url model bytes!"}
+  def test_import_dry_run_for_new_and_existing_models(self):
+    v1_path, v2_path = self._create_model_versions()
+    v1_len = os.path.getsize(v1_path)
+    v2_len = os.path.getsize(v2_path)
 
-    class _Handler(http.server.BaseHTTPRequestHandler):
+    # Remote URL when no model is downloaded yet: shows file size, no download.
+    result = self._import_url_from_file(
+        v2_path, ["--dry-run"], free_bytes=[]
+    )
+    self.assertEqual(result.exit_code, 0, msg=result.output)
+    self.assertIn("=== LiteRT-LM Import Dry Run ===", result.output)
+    self.assertIn("FULL DOWNLOAD (no existing model)", result.output)
+    self.assertIn(f"{v2_len} bytes", result.output)
+    self.assertFalse(os.path.exists(self.mock_model.model_path))
+
+    # Local file when no model exists yet, and when one already exists.
+    result = CliRunner().invoke(
+        import_cmd.import_model, [v1_path, "my-model", "--dry-run"]
+    )
+    self.assertEqual(result.exit_code, 0, msg=result.output)
+    self.assertIn("LINK / COPY (no existing model)", result.output)
+    self.assertIn(f"{v1_len} bytes", result.output)
+    self.assertFalse(os.path.exists(self.mock_model.model_path))
+
+    missing_local = os.path.join(self.temp_dir.full_path, "missing.litertlm")
+    result = CliRunner().invoke(
+        import_cmd.import_model, [missing_local, "my-model", "--dry-run"]
+    )
+    self.assertNotEqual(result.exit_code, 0)
+    self.assertIn("Source file not found", result.output)
+
+    result = CliRunner().invoke(
+        import_cmd.import_model,
+        [self.temp_dir.full_path, "my-model", "--dry-run"],
+    )
+    self.assertNotEqual(result.exit_code, 0)
+    self.assertIn("is a directory", result.output)
+
+    # Remote URL when an existing model is downloaded: shows delta required.
+    shutil.copyfile(v1_path, self.mock_model.model_path)
+    result = self._import_url_from_file(
+        v2_path, ["--dry-run"], free_bytes=[]
+    )
+    self.assertEqual(result.exit_code, 0, msg=result.output)
+    self.assertIn("DIFFERENTIAL SLICE UPDATE", result.output)
+    self.assertIn("Bytes to Download:", result.output)
+    self.assertEqual(os.path.getsize(self.mock_model.model_path), v1_len)
+
+    # Remote URL with --dry-run and --force-full-download on existing model.
+    result = self._import_url_from_file(
+        v2_path, ["--dry-run", "--force-full-download"], free_bytes=[]
+    )
+    self.assertEqual(result.exit_code, 0, msg=result.output)
+    self.assertIn("FULL DOWNLOAD (replaces existing model)", result.output)
+    self.assertIn(f"{v2_len} bytes", result.output)
+    self.assertEqual(os.path.getsize(self.mock_model.model_path), v1_len)
+
+    # Local file dry-run when an existing model is already present.
+    result = CliRunner().invoke(
+        import_cmd.import_model, [v2_path, "my-model", "--dry-run"]
+    )
+    self.assertEqual(result.exit_code, 0, msg=result.output)
+    self.assertIn("LINK / COPY (replaces existing model)", result.output)
+    self.assertIn(f"{v2_len} bytes", result.output)
+    self.assertEqual(os.path.getsize(self.mock_model.model_path), v1_len)
+
+  def test_import_url_differential_workflow(self):
+    v1_path, v2_path = self._create_model_versions()
+    with open(v2_path, "rb") as f:
+      v2_data = f.read()
+    served_ranges: list[tuple[int, int]] = []
+
+    class _RangeHandler(http.server.BaseHTTPRequestHandler):
 
       def do_GET(self):  # pylint: disable=invalid-name
-        if self.path in ("/redirect", "/redirect-ftp"):
-          target = (
-              f"http://127.0.0.1:{server.server_port}/model.litertlm"
-              if self.path == "/redirect"
-              else "ftp://example.com/model.litertlm"
+        range_header = self.headers.get("Range")
+        if range_header and range_header.startswith("bytes="):
+          start_s, end_s = range_header[6:].split("-")
+          start = int(start_s)
+          end = min(int(end_s) if end_s else len(v2_data) - 1, len(v2_data) - 1)
+          served_ranges.append((start, end))
+          chunk = v2_data[start : end + 1]
+          self.send_response(206)
+          self.send_header(
+              "Content-Range", f"bytes {start}-{end}/{len(v2_data)}"
           )
-          self.send_response(302)
-          self.send_header("Location", target)
+          self.send_header("Content-Length", str(len(chunk)))
           self.end_headers()
+          self.wfile.write(chunk)
           return
-        body = served["payload"]
+        served_ranges.append((0, len(v2_data) - 1))
         self.send_response(200)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(v2_data)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(v2_data)
 
       def log_message(self, format, *args):  # pylint: disable=redefined-builtin
         pass
 
-    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    server = http.server.HTTPServer(("127.0.0.1", 0), _RangeHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     self.addCleanup(server.server_close)
     self.addCleanup(server.shutdown)
-    base_url = f"http://127.0.0.1:{server.server_port}"
+    url = f"http://127.0.0.1:{server.server_port}/model.litertlm"
+    v1_len, v2_len = os.path.getsize(v1_path), len(v2_data)
 
     result = CliRunner().invoke(
-        import_cmd.import_model, [f"{base_url}/model.litertlm", "my-model"]
+        import_cmd.import_model, [url, "my-model", "--dry-run"]
     )
     self.assertEqual(result.exit_code, 0, msg=result.output)
-    self.assertIn("(16B)...", result.output)
+    self.assertIn("FULL DOWNLOAD (no existing model)", result.output)
+    self.assertIn(f"{v2_len} bytes", result.output)
+    self.assertFalse(os.path.exists(self.mock_model.model_path))
+
+    result = CliRunner().invoke(import_cmd.import_model, [url, "my-model"])
+    self.assertEqual(result.exit_code, 0, msg=result.output)
+    self.assertIn("Successfully imported model to", result.output)
     self.assertIn("litert-lm run my-model", result.output)
-    with open(self.mock_model.model_path, "rb") as f:
-      self.assertEqual(f.read(), b"url model bytes!")
-    downloading_dir = os.path.join(self.temp_dir.full_path, "downloading")
-    self.assertEmpty(os.listdir(downloading_dir))
+    self.assertEqual(os.path.getsize(self.mock_model.model_path), v2_len)
 
-    served["payload"] = b"updated url model bytes!"
+    result = CliRunner().invoke(import_cmd.import_model, [url, "my-model"])
+    self.assertEqual(result.exit_code, 0)
+    self.assertIn("already up to date", result.output)
+
+    shutil.copyfile(v1_path, self.mock_model.model_path)
     result = CliRunner().invoke(
-        import_cmd.import_model, [f"{base_url}/redirect", "my-model"]
+        import_cmd.import_model, [url, "my-model", "--dry-run"]
     )
+    self.assertEqual(result.exit_code, 0)
+    self.assertIn("DIFFERENTIAL SLICE UPDATE", result.output)
+    self.assertEqual(os.path.getsize(self.mock_model.model_path), v1_len)
+
+    result = CliRunner().invoke(import_cmd.import_model, [url, "my-model"])
+    self.assertEqual(result.exit_code, 0)
+    self.assertIn("Updating model 'my-model' differentially", result.output)
+    self.assertIn("Successfully updated model to", result.output)
+    self.assertEqual(os.path.getsize(self.mock_model.model_path), v2_len)
+
+    for local_before in (v1_path, v2_path):
+      shutil.copyfile(local_before, self.mock_model.model_path)
+      served_ranges.clear()
+      result = CliRunner().invoke(
+          import_cmd.import_model,
+          [url, "my-model", "--force-full-download"],
+      )
+      self.assertEqual(result.exit_code, 0, msg=result.output)
+      self.assertTrue(
+          any(0 < s <= 4096 and e == v2_len - 1 for s, e in served_ranges)
+      )
+
+  def test_import_full_download_threshold_constant(self):
+    v1_path, v2_path = self._create_model_versions()
+    shutil.copyfile(v1_path, self.mock_model.model_path)
+
+    with mock.patch.object(import_cmd, "_FULL_DOWNLOAD_THRESHOLD", 0.1):
+      result = self._import_url_from_file(
+          v2_path, ["--dry-run"], free_bytes=[]
+      )
+      self.assertEqual(result.exit_code, 0, msg=result.output)
+      self.assertIn("FULL DOWNLOAD", result.output)
+
+      result = self._import_url_from_file(
+          v2_path, [], free_bytes=[1 << 40]
+      )
+      self.assertEqual(result.exit_code, 0, msg=result.output)
+      self.assertIn("Downloading the whole model 'my-model'", result.output)
+
+  def test_import_low_disk_space_and_deferred_model_dir(self):
+    v1_path, v2_path = self._create_model_versions()
+    v2_size = os.path.getsize(v2_path)
+    with open(v1_path, "rb") as f:
+      v1_data = f.read()
+
+    # Fresh import with multi-level non-existent model_dir: insufficient space
+    # checks the nearest existing ancestor, does not create model_dir, and does
+    # not suggest `litert-lm delete`.
+    model_dir = os.path.join(
+        self.temp_dir.full_path, "missing", "models", "my-model"
+    )
+    self.mock_model.model_path = os.path.join(model_dir, "model.litertlm")
+    self.assertFalse(os.path.exists(model_dir))
+
+    with (
+        mock.patch.object(
+            import_cmd.model_sync,
+            "create_range_fetcher",
+            return_value=import_cmd.model_sync.create_file_range_fetcher(
+                v2_path
+            ),
+            autospec=True,
+        ),
+        mock.patch.object(
+            import_cmd.shutil,
+            "disk_usage",
+            return_value=mock.Mock(free=100),
+            autospec=True,
+        ) as mock_disk_usage,
+    ):
+      result = CliRunner().invoke(
+          import_cmd.import_model,
+          ["https://example.com/model.litertlm", "my-model"],
+      )
+    self.assertNotEqual(result.exit_code, 0)
+    self.assertIn("Insufficient disk space", result.output)
+    self.assertIn("Free up disk space and try again.", result.output)
+    self.assertNotIn("litert-lm delete", result.output)
+    mock_disk_usage.assert_called_once_with(
+        os.path.abspath(self.temp_dir.full_path)
+    )
+    self.assertFalse(os.path.exists(model_dir))
+
+    # Remote fetch error also leaves no empty model directory behind.
+    with mock.patch.object(
+        import_cmd.model_sync,
+        "create_range_fetcher",
+        return_value=_http_error_fetcher(
+            "https://example.com/missing.litertlm", 404
+        ),
+        autospec=True,
+    ):
+      result = CliRunner().invoke(
+          import_cmd.import_model,
+          ["https://example.com/missing.litertlm", "my-model"],
+      )
+    self.assertNotEqual(result.exit_code, 0)
+    self.assertFalse(os.path.exists(model_dir))
+
+    # A succeeding fresh import checks real disk_usage on the nearest existing
+    # ancestor and creates the deferred model directory before writing.
+    with mock.patch.object(
+        import_cmd.model_sync,
+        "create_range_fetcher",
+        return_value=import_cmd.model_sync.create_file_range_fetcher(v1_path),
+        autospec=True,
+    ):
+      result = CliRunner().invoke(
+          import_cmd.import_model,
+          ["https://example.com/model.litertlm", "my-model"],
+      )
     self.assertEqual(result.exit_code, 0, msg=result.output)
     with open(self.mock_model.model_path, "rb") as f:
-      self.assertEqual(f.read(), b"updated url model bytes!")
+      self.assertEqual(f.read(), v1_data)
 
-    result = CliRunner().invoke(
-        import_cmd.import_model, [f"{base_url}/redirect-ftp", "my-model"]
+    # Existing model on tight disk: neither differential update nor
+    # --force-full-download deletes the existing model; both suggest deleting.
+    for extra_args in ([], ["--force-full-download"]):
+      with self.subTest(extra_args=extra_args):
+        result = self._import_url_from_file(
+            v2_path, extra_args, free_bytes=[v2_size - 1]
+        )
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("Insufficient disk space", result.output)
+        self.assertIn("litert-lm delete my-model", result.output)
+        with open(self.mock_model.model_path, "rb") as f:
+          self.assertEqual(f.read(), v1_data)
+
+  @mock.patch.object(
+      huggingface_download, "download_from_huggingface", autospec=True
+  )
+  def test_import_hf_sync_and_cache_management(self, mock_download):
+    v1_path, v2_path = self._create_model_versions()
+    v1_size = os.path.getsize(v1_path)
+    with open(v2_path, "rb") as f:
+      v2_data = f.read()
+    cache_path = os.path.join(self.temp_dir.full_path, "cached.litertlm")
+    hf_args = [
+        "--from-huggingface-repo", "org/repo", "--huggingface-token",
+        "hf_secret", "model.litertlm", "my-model",
+    ]
+    expected_url = "https://huggingface.co/org/repo/resolve/main/model.litertlm"
+
+    with self._patch_hf_cache(cache_path):
+      res, _ = self._import_with_file_fetcher(
+          v2_path, [*hf_args, "--dry-run"], free_bytes=[]
+      )
+      self.assertEqual(res.exit_code, 0, msg=res.output)
+      self.assertIn("FULL DOWNLOAD (no existing model)", res.output)
+      self.assertIn(f"{len(v2_data)} bytes", res.output)
+
+    shutil.copyfile(v1_path, cache_path)
+    with self._patch_hf_cache(cache_path):
+      res, mock_cf = self._import_with_file_fetcher(
+          v2_path, [*hf_args, "--dry-run"], free_bytes=[]
+      )
+      self.assertEqual(res.exit_code, 0, msg=res.output)
+      self.assertIn("LINK / COPY (cached Hugging Face model)", res.output)
+      self.assertIn(f"{v1_size} bytes", res.output)
+      mock_cf.assert_not_called()
+
+    os.link(cache_path, self.mock_model.model_path)
+    with self._patch_hf_cache(cache_path):
+      res, mock_cf = self._import_with_file_fetcher(
+          v2_path, [*hf_args, "--dry-run"], free_bytes=[]
+      )
+      self.assertEqual(res.exit_code, 0, msg=res.output)
+      self.assertIn("DIFFERENTIAL SLICE UPDATE", res.output)
+      self.assertEqual(mock_cf.call_args.args[0], expected_url)
+      self.assertEqual(
+          mock_cf.call_args.kwargs["headers"],
+          {"Authorization": "Bearer hf_secret"},
+      )
+
+      res, _ = self._import_with_file_fetcher(
+          v2_path, hf_args, free_bytes=[1 << 40]
+      )
+    self.assertEqual(res.exit_code, 0, msg=res.output)
+    mock_download.assert_not_called()
+    self.assertTrue(os.path.samefile(cache_path, self.mock_model.model_path))
+    with open(cache_path, "rb") as f:
+      self.assertEqual(f.read(), v2_data)
+
+    shutil.copyfile(v1_path, cache_path)
+    with self._patch_hf_cache(cache_path):
+      res, _ = self._import_with_file_fetcher(
+          v2_path, [*hf_args, "--force-full-download"], free_bytes=[1 << 40]
+      )
+    self.assertEqual(res.exit_code, 0, msg=res.output)
+    self.assertEqual(res.output.count("Deleted cached model:"), 1)
+    self.assertFalse(os.path.exists(cache_path))
+
+    shutil.copyfile(v1_path, cache_path)
+    with (
+        self._patch_hf_cache(cache_path),
+        mock.patch.object(
+            import_cmd.model_sync,
+            "create_range_fetcher",
+            return_value=_http_error_fetcher(expected_url, 404),
+            autospec=True,
+        ),
+    ):
+      res = CliRunner().invoke(
+          import_cmd.import_model, [*hf_args, "--force-full-download"]
+      )
+    self.assertNotEqual(res.exit_code, 0)
+    self.assertTrue(os.path.exists(cache_path))
+
+    res = CliRunner().invoke(
+        import_cmd.import_model,
+        [
+            "--from-huggingface-repo",
+            "org/repo",
+            v1_path,
+            "my-model",
+            "--force-full-download",
+        ],
     )
-    self.assertEqual(result.exit_code, 1)
-    self.assertIn("Redirect to unsupported scheme 'ftp'", result.output)
+    self.assertNotEqual(res.exit_code, 0)
+    self.assertIn("leave out --from-huggingface-repo", res.output)
 
-  def test_url_redirect_and_download_errors(self):
-    handler = import_cmd._UrlRedirectHandler()
-    headers = email.message.Message()
-    url = "https://example.com/model.litertlm"
-    with self.assertRaisesRegex(urllib.error.URLError, "unencrypted http://"):
-      handler.redirect_request(
-          urllib.request.Request("HTTPS://example.com/a"),
-          None, 302, "Found", headers, "HTTP://example.com/b",
-      )
-
-    for outcome, expected_msg in [
-        (
-            self._mock_http_response(b"short", content_length="100"),
-            f"Incomplete download from {url}: got 5 of 100 bytes.",
+  @parameterized.named_parameters(
+      (
+          "hf_404",
+          ["--from-huggingface-repo", "org/repo", "gemma4", "--dry-run"],
+          RuntimeError("sync failed with status NOT_FOUND (5): HTTP Error 404"),
+          "File 'gemma4' not found in Hugging Face repo 'org/repo'",
+          None,
+      ),
+      (
+          "url_404",
+          ["https://example.com/missing.litertlm", "my-model", "--dry-run"],
+          RuntimeError("sync failed with status NOT_FOUND (5): HTTP Error 404"),
+          "No model found at https://example.com/missing.litertlm",
+          None,
+      ),
+      (
+          "hf_401_no_token",
+          ["--from-huggingface-repo", "org/repo", "m.litertlm", "--dry-run"],
+          RuntimeError(
+              "sync failed with status UNAUTHENTICATED (16): HTTP 401"
+          ),
+          "pass --huggingface-token or set the HF_TOKEN",
+          None,
+      ),
+      (
+          "hf_403_with_token",
+          [
+              "--from-huggingface-repo", "org/repo", "--huggingface-token",
+              "hf_secret", "m.litertlm", "--dry-run",
+          ],
+          RuntimeError(
+              "sync failed with status PERMISSION_DENIED (7): HTTP Error 403."
+          ),
+          "your token can access it",
+          "hf_secret",
+      ),
+      (
+          "hf_local_permission_denied",
+          ["--from-huggingface-repo", "org/repo", "m.litertlm", "--dry-run"],
+          RuntimeError(
+              "sync failed with status PERMISSION_DENIED (7): Cannot open file"
+          ),
+          "Cannot open file",
+          "HF_TOKEN",
+      ),
+      (
+          "data_loss",
+          ["https://example.com/model.litertlm", "my-model", "--dry-run"],
+          RuntimeError(
+              "sync failed with status DATA_LOSS (15): DATA_LOSS: Bad SHA-256"
+          ),
+          "Error: Bad SHA-256",
+          "failed with status",
+      ),
+      (
+          "os_error",
+          ["https://example.com/model.litertlm", "my-model", "--dry-run"],
+          OSError("Connection reset by peer"),
+          "Error: Connection reset by peer",
+          None,
+      ),
+  )
+  def test_import_sync_error_messages(
+      self,
+      cli_args: list[str],
+      error: Exception,
+      expected_msg: str,
+      forbidden_msg: str | None,
+  ):
+    with (
+        mock.patch.object(
+            import_cmd.model_sync, "create_range_fetcher", autospec=True
         ),
-        (
-            urllib.error.HTTPError(url, 404, "Not Found", headers, None),
-            f"No model found at {url} (HTTP 404)",
+        mock.patch.object(
+            import_cmd.model_sync,
+            "plan_sync",
+            side_effect=error,
+            autospec=True,
         ),
-        (
-            urllib.error.HTTPError(url, 500, "Error", headers, None),
-            f"Failed to download model from {url}",
-        ),
-        (
-            http.client.RemoteDisconnected("closed"),
-            f"Failed to download model from {url}",
-        ),
-    ]:
-      is_exc = isinstance(outcome, Exception)
-      with mock.patch.object(
-          urllib.request.OpenerDirector,
-          "open",
-          return_value=mock.DEFAULT if is_exc else outcome,
-          side_effect=outcome if is_exc else None,
-          autospec=True,
-      ):
-        result = CliRunner().invoke(import_cmd.import_model, [url, "my-model"])
-      self.assertEqual(result.exit_code, 1)
-      self.assertIn(expected_msg, result.output)
-      self.assertFalse(
-          os.path.exists(os.path.dirname(self.mock_model.model_path))
-      )
-    downloading_dir = os.path.join(self.temp_dir.full_path, "downloading")
-    self.assertEmpty(os.listdir(downloading_dir))
+    ):
+      result = CliRunner().invoke(import_cmd.import_model, cli_args)
+    self.assertNotEqual(result.exit_code, 0)
+    self.assertIn(expected_msg, result.output)
+    if forbidden_msg:
+      self.assertNotIn(forbidden_msg, result.output)
 
 
 if __name__ == "__main__":

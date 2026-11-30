@@ -50,6 +50,7 @@ pytype_strict_library(
     srcs = ["import.py"],
     imports = [".."],
     deps = [
+        "//python/litert_lm/model_sync",
         "//python/litert_lm_cli:cli_helpers",
         "//python/litert_lm_cli:common",
         "//python/litert_lm_cli:help_formatter",
@@ -165,9 +166,11 @@ py_test(
     ],
     deps = [
         ":import",  # fixdeps: keep
+        "@flatbuffers//:runtime_py",
+        "//python/litert_lm_builder:litertlm_header_schema_py",
         "//python/litert_lm_cli:cli_helpers",
-        "//python/litert_lm_cli:huggingface_download",
-        "//python/litert_lm_cli:model",
+        "//python/litert_lm_cli:huggingface_download",  # fixdeps: keep
+        "//python/litert_lm_cli:model",  # fixdeps: keep
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
         requirement("click"),

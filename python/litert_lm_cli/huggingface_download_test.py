@@ -20,13 +20,14 @@ import urllib.error
 import urllib.request
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import click
 
 from litert_lm_cli import huggingface_download
 from litert_lm_cli import model
 
 
-class HuggingFaceDownloadTest(absltest.TestCase):
+class HuggingFaceDownloadTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -61,6 +62,43 @@ class HuggingFaceDownloadTest(absltest.TestCase):
       )
       self.assertEqual(result, str(cached_path))
       mock_urlopen.assert_not_called()
+
+  def test_cached_file_path_returns_path_inside_cache(self):
+    self.assertEqual(
+        huggingface_download.cached_file_path(
+            "test-owner/test-model", "subdir/model.litertlm"
+        ),
+        pathlib.Path(self.temp_dir.full_path)
+        / "cache/huggingface/test-owner/test-model/subdir/model.litertlm",
+    )
+
+  @parameterized.named_parameters(
+      ("abs_file", "org/repo", "/tmp/m.litertlm", "is not a file name"),
+      ("parent_file", "org/repo", "../../../../m.litertlm", "is not a file"),
+      ("sibling_repo", "org/repo", "../other/m.litertlm", "is not a file"),
+      ("empty_file", "org/repo", "", "is not a file name"),
+      ("abs_repo", "/tmp/repo", "m.litertlm", "Invalid Hugging Face repo ID"),
+      ("parent_repo", "../..", "m.litertlm", "Invalid Hugging Face repo ID"),
+      ("empty_repo", "", "m.litertlm", "Invalid Hugging Face repo ID"),
+  )
+  def test_cached_file_path_rejects_outside_cache(
+      self, repo_id: str, filename: str, expected_message: str
+  ):
+    with self.assertRaisesRegex(click.ClickException, expected_message):
+      huggingface_download.cached_file_path(repo_id, filename)
+
+  @mock.patch.object(urllib.request, "urlopen", autospec=True)
+  def test_download_from_huggingface_rejects_local_file(self, mock_urlopen):
+    local_file = pathlib.Path(self.temp_dir.full_path) / "model.litertlm"
+    local_file.write_text("local content")
+    with self.assertRaisesRegex(
+        click.ClickException, "leave out --from-huggingface-repo"
+    ):
+      huggingface_download.download_from_huggingface(
+          repo_id="test-owner/test-model", filename=str(local_file), token=None
+      )
+    mock_urlopen.assert_not_called()
+    self.assertEqual(local_file.read_text(), "local content")
 
   @mock.patch.object(urllib.request, "urlopen", autospec=True)
   def test_download_from_huggingface_success(self, mock_urlopen):

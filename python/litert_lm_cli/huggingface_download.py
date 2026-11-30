@@ -16,6 +16,7 @@
 
 import http.client
 import json
+import os
 import pathlib
 import shutil
 import urllib.error
@@ -76,6 +77,27 @@ def _download_and_save_file(
     ) from e
 
 
+def cached_file_path(repo_id: str, filename: str) -> pathlib.Path:
+  """Returns where `download_from_huggingface` caches `repo_id`/`filename`."""
+  cache_dir = pathlib.Path(
+      os.path.abspath(
+          os.path.join(model.get_cli_base_dir(), "cache", "huggingface")
+      )
+  )
+  repo_dir = pathlib.Path(os.path.abspath(cache_dir / repo_id))
+  if repo_dir == cache_dir or not repo_dir.is_relative_to(cache_dir):
+    raise click.ClickException(
+        f"Invalid Hugging Face repo ID {repo_id!r}. Use the form 'org/repo'."
+    )
+  path = pathlib.Path(os.path.abspath(repo_dir / filename))
+  if path == repo_dir or not path.is_relative_to(repo_dir):
+    raise click.ClickException(
+        f"{filename!r} is not a file name in Hugging Face repo {repo_id!r}."
+        " To use a local file, leave out --from-huggingface-repo."
+    )
+  return path
+
+
 def download_from_huggingface(
     *,
     repo_id: str,
@@ -98,10 +120,7 @@ def download_from_huggingface(
   quoted_filename = urllib.parse.quote(filename, safe="/")
   url = f"https://huggingface.co/{repo_id}/resolve/main/{quoted_filename}"
 
-  cache_dir = (
-      pathlib.Path(model.get_cli_base_dir()) / "cache" / "huggingface" / repo_id
-  )
-  target_path = cache_dir / filename
+  target_path = cached_file_path(repo_id, filename)
 
   try:
     # Try to open the file to check if it is already cached.

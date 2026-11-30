@@ -170,6 +170,7 @@ py_test(
         ":huggingface_download",
         ":model",
         "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
         requirement("click"),
     ],
     imports = [".."],
