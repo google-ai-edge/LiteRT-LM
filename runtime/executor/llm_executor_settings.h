@@ -163,8 +163,8 @@ struct CpuConfig {
   uint32_t number_of_threads = 4;
 
   // Whether YNNPACK should delegate supported operations before XNNPACK.
-  // Can be true (on), false (off), or auto (enabled only if SDPA ops are
-  // present).
+  // Can be true (on), false (off), or auto (enabled only for non-Gemma models
+  // if SDPA ops are present).
   YnnpackMode enable_ynnpack = YnnpackMode::kOff;
 };
 std::ostream& operator<<(std::ostream& os, const CpuConfig& config);

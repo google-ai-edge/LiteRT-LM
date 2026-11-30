@@ -118,8 +118,8 @@ struct LiteRtLmSettings {
   bool multi_turns = false;
   int num_cpu_threads = 0;
   // Delegate supported CPU operations to YNNPACK before XNNPACK.
-  // Can be true (on), false (off), or auto (enabled only if SDPA ops are
-  // present).
+  // Can be true (on), false (off), or auto (enabled only for non-Gemma models
+  // if SDPA ops are present).
   YnnpackMode enable_ynnpack = YnnpackMode::kOff;
   // Set external tensor mode false by default since it runs slightly faster
   // during decode as the layout changes optimized for GPU inference is done by

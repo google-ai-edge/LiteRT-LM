@@ -45,6 +45,7 @@
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/executor/vision/vision_executor_settings.h"
+#include "runtime/executor/ynnpack_mode.h"
 #include "runtime/proto/engine.pb.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/proto/llm_model_type.pb.h"
@@ -657,6 +658,15 @@ absl::Status EngineSettings::MaybeUpdateAndValidate(
   if (metadata.has_llm_model_type() && metadata.llm_model_type().has_gemma4()) {
     advanced_settings.disable_delegate_clustering = true;
     main_executor_settings_.SetAdvancedSettings(advanced_settings);
+  }
+  // Disable YNNPACK when set to auto for Gemma models.
+  if (backend == Backend::CPU && metadata.has_llm_model_type() &&
+      IsGemmaModel(metadata.llm_model_type())) {
+    auto cpu_config = main_executor_settings_.MutableBackendConfig<CpuConfig>();
+    if (cpu_config.ok() && cpu_config->enable_ynnpack == YnnpackMode::kAuto) {
+      cpu_config->enable_ynnpack = YnnpackMode::kOff;
+      main_executor_settings_.SetBackendConfig(*cpu_config);
+    }
   }
   if (IsBenchmarkEnabled()) {
     advanced_settings.is_benchmark = true;

@@ -37,7 +37,9 @@
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/ynnpack_mode.h"
+#include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/util/file_util.h"
+#include "runtime/util/model_type_utils.h"
 #include "runtime/util/status_macros.h"
 
 namespace litert::lm {
@@ -48,6 +50,18 @@ namespace {
 constexpr int kDefaultNumThreadsToUpload = 2;
 constexpr int kDefaultNumThreadsToCompile = 1;
 constexpr int kDefaultNumStepsOfCommandBufferPreparations = 2;
+
+// Best-effort executor-level guard for direct executor callers: only returns
+// true when LlmMetadata explicitly marks the model as Gemma. Missing metadata
+// or unset llm_model_type intentionally fails open here; the engine-level
+// override in EngineSettings::MaybeUpdateAndValidate is the primary guard and
+// also handles legacy bundles whose model type is inferred from the tokenizer.
+bool IsGemmaModelResources(ModelResources& resources) {
+  auto metadata = resources.GetLlmMetadata();
+  return metadata.ok() && *metadata != nullptr &&
+         (*metadata)->has_llm_model_type() &&
+         IsGemmaModel((*metadata)->llm_model_type());
+}
 
 }  // namespace
 
@@ -291,9 +305,10 @@ absl::StatusOr<litert::Options> CreateCompilationOptions(
         enable_ynnpack = false;
       } else if (cpu_config.enable_ynnpack == YnnpackMode::kAuto) {
         // Without the model resources, the model can't be inspected, so leave
-        // YNNPACK disabled.
-        enable_ynnpack =
-            resources != nullptr && ModelResourcesContainSdpa(*resources);
+        // YNNPACK disabled. Also keep YNNPACK disabled for Gemma models.
+        enable_ynnpack = resources != nullptr &&
+                         !IsGemmaModelResources(*resources) &&
+                         ModelResourcesContainSdpa(*resources);
       }
       cpu_compilation_options.SetEnableYNNPack(enable_ynnpack);
       auto weight_cache_file = executor_settings.GetWeightCacheFile(

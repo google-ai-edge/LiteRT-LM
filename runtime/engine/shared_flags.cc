@@ -101,7 +101,7 @@ ABSL_FLAG(int, num_cpu_threads, 0,
 ABSL_FLAG(litert::lm::YnnpackMode, enable_ynnpack,
           litert::lm::YnnpackMode::kOff,
           "Delegate supported CPU operations to YNNPACK before XNNPACK. "
-          "Supported values: true, false, auto.");
+          "Supported values: true, false, auto (disabled for Gemma models).");
 ABSL_FLAG(bool, gpu_external_tensor_mode, false,
           "If false (by default), the GPU backend will use no external tensor "
           "mode which runs slightly faster during decode. It should be set "

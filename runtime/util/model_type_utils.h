@@ -42,6 +42,9 @@ absl::StatusOr<std::string> GetDefaultJinjaPromptTemplate(
 // Get the model type name for the given model type.
 absl::string_view GetModelTypeName(const proto::LlmModelType& model_type);
 
+// Returns true if the given model type belongs to the Gemma family.
+bool IsGemmaModel(const proto::LlmModelType& model_type);
+
 }  // namespace litert::lm
 
 #endif  // THIRD_PARTY_ODML_LITERT_LM_RUNTIME_UTIL_MODEL_TYPE_UTILS_H_
