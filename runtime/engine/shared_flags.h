@@ -25,6 +25,7 @@
 #include "absl/flags/declare.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/executor/ynnpack_mode.h"
 
@@ -71,6 +72,7 @@ ABSL_DECLARE_FLAG(bool, wait_for_weights_conversion_complete_in_benchmark);
 ABSL_DECLARE_FLAG(bool, optimize_shader_compilation);
 ABSL_DECLARE_FLAG(bool, share_constant_tensors);
 ABSL_DECLARE_FLAG(int, num_iterations);
+ABSL_DECLARE_FLAG(absl::Duration, sleep_between_iterations);
 ABSL_DECLARE_FLAG(std::string, litert_dispatch_lib_dir);
 ABSL_DECLARE_FLAG(std::string, litert_compiler_lib_dir);
 ABSL_DECLARE_FLAG(bool, sampler_handles_input);

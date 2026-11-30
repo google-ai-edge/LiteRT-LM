@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 #include "absl/flags/flag.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 
@@ -67,6 +68,14 @@ TEST(BenchmarkAppendChunksFlagTest, DefaultsToZeroAndSupportsOverride) {
   absl::SetFlag(&FLAGS_benchmark_append_chunks, 4);
   EXPECT_EQ(absl::GetFlag(FLAGS_benchmark_append_chunks), 4);
   absl::SetFlag(&FLAGS_benchmark_append_chunks, 0);
+}
+
+TEST(SleepBetweenIterationsFlagTest, DefaultsToZeroAndSupportsOverride) {
+  EXPECT_EQ(absl::GetFlag(FLAGS_sleep_between_iterations),
+            absl::ZeroDuration());
+  absl::SetFlag(&FLAGS_sleep_between_iterations, absl::Minutes(1));
+  EXPECT_EQ(absl::GetFlag(FLAGS_sleep_between_iterations), absl::Seconds(60));
+  absl::SetFlag(&FLAGS_sleep_between_iterations, absl::ZeroDuration());
 }
 
 }  // namespace

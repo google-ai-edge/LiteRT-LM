@@ -24,6 +24,7 @@
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/executor/ynnpack_mode.h"
 
@@ -165,6 +166,10 @@ ABSL_FLAG(bool, share_constant_tensors, true,
           "If true, the executor will enable constant tensor sharing.");
 ABSL_FLAG(int, num_iterations, 1,
           "Number of iterations to run the model. By default, it's 1.");
+ABSL_FLAG(absl::Duration, sleep_between_iterations, absl::ZeroDuration(),
+          "Duration to sleep between consecutive iterations when "
+          "--num_iterations > 1 (e.g., 60s or 1m). Only supported by "
+          "litert_lm_advanced_main.");
 ABSL_FLAG(std::string, litert_dispatch_lib_dir, "",
           "Directory of the LiteRT dispatch library. If not set, the runtime "
           "will look for the library in the path defined as the environment "

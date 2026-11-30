@@ -151,6 +151,7 @@ struct LiteRtLmSettings {
   // Note that session does not add necessary prompt templates.
   bool use_session = false;
   int num_iterations = 1;
+  absl::Duration sleep_between_iterations = absl::ZeroDuration();
   std::string litert_dispatch_lib_dir = "";
   std::string litert_compiler_lib_dir = "";
   bool sampler_handles_input = true;

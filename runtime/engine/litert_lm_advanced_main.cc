@@ -42,6 +42,7 @@
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_split.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "runtime/components/constrained_decoding/no_repeat_ngram_config.h"
 #include "runtime/components/constrained_decoding/repetition_penalty_config.h"
 #include "runtime/components/constrained_decoding/suppress_tokens_config.h"
@@ -244,6 +245,7 @@ absl::Status MainHelper(int argc, char** argv) {
            "[--optimize_shader_compilation=<true|false>] "
            "[--share_constant_tensors=<true|false>] "
            "[--num_iterations=<num_iterations>] "
+           "[--sleep_between_iterations=<duration>] "
            "[--litert_dispatch_lib_dir=<litert_dispatch_lib_dir>] "
            "[--litert_compiler_lib_dir=<litert_compiler_lib_dir>] "
            "[--sampler_handles_input=<true|false>] "
@@ -349,6 +351,8 @@ absl::Status MainHelper(int argc, char** argv) {
   settings.share_constant_tensors = absl::GetFlag(FLAGS_share_constant_tensors);
   settings.use_session = absl::GetFlag(FLAGS_use_session);
   settings.num_iterations = absl::GetFlag(FLAGS_num_iterations);
+  settings.sleep_between_iterations =
+      absl::GetFlag(FLAGS_sleep_between_iterations);
   settings.litert_dispatch_lib_dir =
       absl::GetFlag(FLAGS_litert_dispatch_lib_dir);
   settings.litert_compiler_lib_dir =

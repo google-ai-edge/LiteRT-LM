@@ -37,6 +37,7 @@
 #include "absl/strings/escaping.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "runtime/components/prompt_template.h"
@@ -222,6 +223,58 @@ TEST(LiteRtLmLibTest, RunLiteRtLmWithEmptyModelPathReturnsError) {
   settings.model_path = "";
   EXPECT_THAT(RunLiteRtLm(settings),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(LiteRtLmLibTest,
+     RunLiteRtLmWithNegativeSleepBetweenIterationsReturnsError) {
+  LiteRtLmSettings settings;
+  settings.sleep_between_iterations = absl::Seconds(-1);
+  EXPECT_THAT(RunLiteRtLm(settings),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(LiteRtLmLibTest, RunLiteRtLmSleepsBetweenIterations) {
+  const std::filesystem::path model_path =
+      std::filesystem::path(testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "cpu";
+  settings.disable_cache = true;
+  settings.max_num_tokens = 32;
+  settings.max_output_tokens = 2;
+  settings.num_iterations = 2;
+  settings.sleep_between_iterations = absl::Milliseconds(50);
+
+  std::vector<LitertLmMetrics> metrics;
+  const absl::Time start = absl::Now();
+  ASSERT_OK(RunLiteRtLm(settings, &metrics));
+  const absl::Duration elapsed = absl::Now() - start;
+
+  EXPECT_EQ(metrics.size(), 2);
+  EXPECT_GE(elapsed, absl::Milliseconds(50));
+}
+
+TEST(LiteRtLmLibTest, RunLiteRtLmDoesNotSleepWhenSingleIteration) {
+  const std::filesystem::path model_path =
+      std::filesystem::path(testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "cpu";
+  settings.disable_cache = true;
+  settings.max_num_tokens = 32;
+  settings.max_output_tokens = 2;
+  settings.num_iterations = 1;
+  settings.sleep_between_iterations = absl::Seconds(10);
+
+  std::vector<LitertLmMetrics> metrics;
+  const absl::Time start = absl::Now();
+  ASSERT_OK(RunLiteRtLm(settings, &metrics));
+  const absl::Duration elapsed = absl::Now() - start;
+
+  EXPECT_EQ(metrics.size(), 1);
+  EXPECT_LT(elapsed, absl::Seconds(5));
 }
 
 // Returns a LitertLmMetrics with one prefill and one decode turn, an "Init

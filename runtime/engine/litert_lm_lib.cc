@@ -63,6 +63,7 @@
 #include "absl/strings/str_join.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
+#include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "litert/cc/internal/scoped_file.h"  // from @litert
@@ -1426,6 +1427,11 @@ absl::StatusOr<nlohmann::json> BuildContentList(
 
 absl::Status RunLiteRtLm(const LiteRtLmSettings& settings,
                          std::vector<LitertLmMetrics>* metrics) {
+  if (settings.sleep_between_iterations < absl::ZeroDuration()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "sleep_between_iterations must be non-negative, but got ",
+        absl::FormatDuration(settings.sleep_between_iterations), "."));
+  }
   std::optional<ScopedFileLogSink> log_sink;
   if (settings.log_sink_file.has_value()) {
     log_sink.emplace(*settings.log_sink_file);
@@ -1563,6 +1569,13 @@ absl::Status RunLiteRtLm(const LiteRtLmSettings& settings,
           peak_accelerator.has_value() ? &*peak_accelerator : nullptr);
     }
     iteration_metrics.push_back(std::move(metric));
+    if (i + 1 < settings.num_iterations &&
+        settings.sleep_between_iterations > absl::ZeroDuration()) {
+      ABSL_LOG(INFO) << "Sleeping for " << settings.sleep_between_iterations
+                     << " before iteration " << (i + 2) << " of "
+                     << settings.num_iterations << "...";
+      absl::SleepFor(settings.sleep_between_iterations);
+    }
   }
 
   // Report the median of the per-iteration metrics. A single iteration is
