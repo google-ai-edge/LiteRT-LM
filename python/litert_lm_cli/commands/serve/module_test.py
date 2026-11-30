@@ -696,6 +696,187 @@ class ServeTest(parameterized.TestCase):
     ):
       openai_handler._translate_openai_message(message, name_by_tool_call_id)
 
+  def _parallel_tool_messages(self, result_ids):
+    messages = [
+        {"role": "user", "content": "Weather in London and Paris?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_london",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": '{"city": "London"}',
+                    },
+                },
+                {
+                    "id": "call_paris",
+                    "type": "function",
+                    "function": {
+                        "name": "get_time",
+                        "arguments": '{"city": "Paris"}',
+                    },
+                },
+            ],
+        },
+    ]
+    for call_id in result_ids:
+      messages.append(
+          {"role": "tool", "tool_call_id": call_id, "content": call_id}
+      )
+    return messages
+
+  def test_translate_openai_messages_sorts_tool_results_into_call_order(self):
+    messages = self._parallel_tool_messages(["call_paris", "call_london"])
+    translated = openai_common.translate_openai_messages(
+        messages, openai_common.build_name_by_tool_call_id_map(messages)
+    )
+
+    self.assertLen(translated, 3)
+    self.assertEqual(translated[-1]["role"], "tool")
+    self.assertEqual(
+        translated[-1]["content"],
+        [
+            {
+                "type": "tool_response",
+                "name": "get_weather",
+                "response": "call_london",
+            },
+            {
+                "type": "tool_response",
+                "name": "get_time",
+                "response": "call_paris",
+            },
+        ],
+    )
+
+  def test_translate_openai_messages_multi_turn_after_tool_run(self):
+    messages = self._parallel_tool_messages(["call_paris", "call_london"])
+    messages.extend([
+        {"role": "assistant", "content": "London is sunny; Paris is noon."},
+        {"role": "user", "content": "Thanks!"},
+    ])
+    translated = openai_common.translate_openai_messages(
+        messages, openai_common.build_name_by_tool_call_id_map(messages)
+    )
+
+    self.assertLen(translated, 5)
+    self.assertEqual(
+        [msg["role"] for msg in translated],
+        ["user", "assistant", "tool", "assistant", "user"],
+    )
+    self.assertEqual(
+        [part["response"] for part in translated[2]["content"]],
+        ["call_london", "call_paris"],
+    )
+    self.assertEqual(
+        translated[3]["content"], "London is sunny; Paris is noon."
+    )
+    self.assertEqual(translated[4]["content"], "Thanks!")
+
+  def test_translate_openai_messages_keeps_order_of_unmatched_tool_run(self):
+    messages = self._parallel_tool_messages(["call_paris", "call_london"])
+    # A result for a call of an earlier assistant turn: keep the input order.
+    messages.insert(
+        0,
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": "call_old",
+                "type": "function",
+                "function": {"name": "ping", "arguments": "{}"},
+            }],
+        },
+    )
+    messages.append({"role": "tool", "tool_call_id": "call_old", "content": ""})
+    translated = openai_common.translate_openai_messages(
+        messages, openai_common.build_name_by_tool_call_id_map(messages)
+    )
+
+    self.assertEqual(
+        [part["name"] for part in translated[-1]["content"]],
+        ["get_time", "get_weather", "ping"],
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="plain_assistant",
+          intervening_message={
+              "role": "assistant",
+              "content": "Let me check.",
+          },
+      ),
+      dict(
+          testcase_name="user_message",
+          intervening_message={
+              "role": "user",
+              "content": "Actually wait.",
+          },
+      ),
+  )
+  def test_translate_openai_messages_resets_order_after_intervening_message(
+      self, intervening_message: dict[str, Any]
+  ):
+    messages = self._parallel_tool_messages([])
+    messages.append(intervening_message)
+    messages.append(
+        {"role": "tool", "tool_call_id": "call_paris", "content": "p"}
+    )
+    messages.append(
+        {"role": "tool", "tool_call_id": "call_london", "content": "l"}
+    )
+    translated = openai_common.translate_openai_messages(
+        messages, openai_common.build_name_by_tool_call_id_map(messages)
+    )
+
+    self.assertEqual(
+        [part["response"] for part in translated[-1]["content"]], ["p", "l"]
+    )
+
+  def test_translate_openai_messages_ignores_unhashable_tool_call_id(self):
+    messages = [
+        {"role": "user", "content": "Hi"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": ["bad"], "type": "function", "function": {}},
+                {
+                    "id": "call_ok",
+                    "type": "function",
+                    "function": {"name": "ping", "arguments": "{}"},
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_ok", "content": "pong"},
+    ]
+    translated = openai_common.translate_openai_messages(
+        messages, openai_common.build_name_by_tool_call_id_map(messages)
+    )
+
+    self.assertEqual(translated[-1]["content"][0]["response"], "pong")
+
+  def test_translate_openai_messages_duplicate_call_ids_use_first_position(
+      self,
+  ):
+    messages = self._parallel_tool_messages(["call_paris", "call_london"])
+    messages[1]["tool_calls"].append({
+        "id": "call_london",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": "{}"},
+    })
+    translated = openai_common.translate_openai_messages(
+        messages, openai_common.build_name_by_tool_call_id_map(messages)
+    )
+
+    self.assertEqual(
+        [part["response"] for part in translated[-1]["content"]],
+        ["call_london", "call_paris"],
+    )
+
   def test_translate_openai_message_tool_resolution_none_mapping(self):
     message = {
         "role": "tool",

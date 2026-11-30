@@ -19,6 +19,7 @@ from __future__ import annotations
 import abc
 import base64
 from collections.abc import Mapping, Sequence
+import itertools
 import json
 import traceback
 from typing import Any
@@ -565,20 +566,78 @@ def translate_openai_message(
   }
 
 
+def _tool_call_positions(msg: Mapping[str, Any]) -> dict[str, int]:
+  """Maps each tool call id of an assistant message to its first index."""
+  if msg.get("role") != "assistant":
+    return {}
+  tool_calls = msg.get("tool_calls")
+  if not isinstance(tool_calls, list):
+    return {}
+  positions: dict[str, int] = {}
+  for i, tc in enumerate(tool_calls):
+    if isinstance(tc, dict):
+      tc_id = tc.get("id")
+      if isinstance(tc_id, str) and tc_id:
+        # The first call with a given id wins, as in the release encoder.
+        positions.setdefault(tc_id, i)
+  return positions
+
+
+def _merge_tool_run(
+    tool_run: list[tuple[Mapping[str, Any], dict[str, Any]]],
+    call_positions: Mapping[str, int],
+) -> dict[str, Any]:
+  """Merges a consecutive run of translated tool messages into one."""
+  if all(
+      isinstance(raw_msg.get("tool_call_id"), str)
+      and raw_msg["tool_call_id"] in call_positions
+      for raw_msg, _ in tool_run
+  ):
+    # Stable, so duplicate call ids keep their input order.
+    tool_run.sort(key=lambda item: call_positions[item[0]["tool_call_id"]])
+  merged = tool_run[0][1]
+  for _, tool_msg in tool_run[1:]:
+    merged["content"].extend(tool_msg.get("content", []))
+  return merged
+
+
 def translate_openai_messages(
     messages: Sequence[Any],
     name_by_tool_call_id: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-  """Translates OpenAI messages and merges consecutive tool response messages."""
+  """Translates OpenAI messages and merges consecutive tool response messages.
+
+  A run of consecutive `tool` messages becomes one LiteRT-LM `tool` message.
+  Its `tool_response` parts follow the order of the preceding assistant
+  message's `tool_calls`, so parallel tool results that the client returns out
+  of order still line up with their calls (the rendered prompt carries no
+  call ids, only the order). If any message in the run does not match a call
+  of the preceding assistant message, the run keeps its input order.
+
+  Args:
+    messages: OpenAI Chat Completions messages.
+    name_by_tool_call_id: Optional mapping from tool_call_id to tool name.
+
+  Returns:
+    The translated LiteRT-LM messages.
+  """
   translated: list[dict[str, Any]] = []
-  for msg in messages:
-    translated_msg = translate_openai_message(msg, name_by_tool_call_id)
-    if (
-        translated
-        and translated[-1].get("role") == "tool"
-        and translated_msg.get("role") == "tool"
-    ):
-      translated[-1]["content"].extend(translated_msg.get("content", []))
+  # Tracks tool_call_id -> index from the immediately preceding non-tool
+  # message (empty if the history starts with a tool run).
+  call_positions: dict[str, int] = {}
+  translated_pairs = (
+      (msg, translate_openai_message(msg, name_by_tool_call_id))
+      for msg in messages
+  )
+  for is_tool, group in itertools.groupby(
+      translated_pairs,
+      key=lambda item: item[1].get("role") == "tool",
+  ):
+    if not is_tool:
+      for raw_msg, translated_msg in group:
+        call_positions = _tool_call_positions(raw_msg)
+        translated.append(translated_msg)
     else:
-      translated.append(translated_msg)
+      translated.append(_merge_tool_run(list(group), call_positions))
+      call_positions = {}
   return translated
