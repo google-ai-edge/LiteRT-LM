@@ -454,6 +454,35 @@ TEST(BenchmarkInfoTests, GetTimeToFirstTokenValid) {
   EXPECT_GT(benchmark_info.GetTimeToFirstToken(), 0.104);
 }
 
+TEST(BenchmarkInfoTests, GetInitToFirstTokenTimeNotRecorded) {
+  BenchmarkInfo benchmark_info(GetBenchmarkParams());
+  EXPECT_EQ(benchmark_info.GetInitToFirstTokenTime(), absl::ZeroDuration());
+
+  // No-op when InitPhase::kTotal was never started.
+  benchmark_info.TimeInitToFirstTokenEnd();
+  EXPECT_EQ(benchmark_info.GetInitToFirstTokenTime(), absl::ZeroDuration());
+}
+
+TEST(BenchmarkInfoTests, GetInitToFirstTokenTimeSingleStopwatch) {
+  BenchmarkInfo benchmark_info(GetBenchmarkParams());
+  EXPECT_OK(
+      benchmark_info.TimeInitPhaseStart(BenchmarkInfo::InitPhase::kTotal));
+  absl::SleepFor(absl::Milliseconds(50));
+  EXPECT_OK(benchmark_info.TimeInitPhaseEnd(BenchmarkInfo::InitPhase::kTotal));
+  // Simulate gap / async work between init and first decode completion.
+  absl::SleepFor(absl::Milliseconds(50));
+  benchmark_info.TimeInitToFirstTokenEnd();
+
+  const absl::Duration first_recorded =
+      benchmark_info.GetInitToFirstTokenTime();
+  EXPECT_GE(first_recorded, absl::Milliseconds(100));
+
+  // Subsequent calls (e.g. later turns) must not overwrite the first value.
+  absl::SleepFor(absl::Milliseconds(50));
+  benchmark_info.TimeInitToFirstTokenEnd();
+  EXPECT_EQ(benchmark_info.GetInitToFirstTokenTime(), first_recorded);
+}
+
 TEST(BenchmarkInfoTests, GetTotalInitTimeIsInitTotal) {
   BenchmarkInfo benchmark_info(GetBenchmarkParams());
   EXPECT_OK(benchmark_info.InitPhaseRecord(BenchmarkInfo::InitPhase::kTotal,
@@ -509,6 +538,7 @@ TEST(BenchmarkInfoTests, OperatorOutputWithData) {
   EXPECT_OK(benchmark_info.TimePrefillTurnEnd(200));
 
   EXPECT_OK(benchmark_info.TimeDecodeTurnStart());
+  benchmark_info.TimeInitToFirstTokenEnd();
   EXPECT_OK(benchmark_info.TimeDecodeTurnEnd(100));
 
   EXPECT_OK(benchmark_info.TimeTextToTokenIdsStart());
@@ -523,6 +553,7 @@ TEST(BenchmarkInfoTests, OperatorOutputWithData) {
     - Init Total: .* ms
 --------------------------------------------------
   Time to first token: .* s
+  Init to first token: .* s
 --------------------------------------------------
   Prefill Turns \(Total 2 turns\):
     Prefill Turn 1: Processed 100 tokens in .* duration.

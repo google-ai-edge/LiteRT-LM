@@ -459,6 +459,47 @@ TEST_F(TasksTest, DecodeWithBenchmarkResetsAndReportsExecutorStats) {
   EXPECT_EQ(benchmark_info->GetExecutorStats()->plain_steps(), 2);
 }
 
+TEST_F(TasksTest, DecodeWithBenchmarkRecordsInitToFirstTokenOnce) {
+  StatsFakeLlmExecutor executor(
+      tokenizer_->GetVocabSize(),
+      {{2, 90, 547, 58, 735, 210, 466, 2294}, {2, 90}},
+      {{224}, {24}, {2294}, {224}, {2294}});
+  std::optional<BenchmarkInfo> benchmark_info(std::in_place,
+                                              proto::BenchmarkParams());
+  ASSERT_OK(
+      benchmark_info->TimeInitPhaseStart(BenchmarkInfo::InitPhase::kTotal));
+  ASSERT_OK(benchmark_info->TimeInitPhaseEnd(BenchmarkInfo::InitPhase::kTotal));
+  constexpr int kNumOutputCandidates = 1;
+  StopTokenDetector stop_token_detector(kNumOutputCandidates);
+  ASSERT_OK(stop_token_detector.AddStopTokenSequence({2294}));
+
+  const auto run_turn = [&](const std::vector<int>& prefill_token_ids) {
+    ASSERT_OK_AND_ASSIGN(auto token_ids_buffer,
+                         tokenizer_->TokenIdsToTensorBuffer(prefill_token_ids));
+    ExecutorTextData text_data(std::move(token_ids_buffer));
+    ExecutorInputs inputs(std::move(text_data), std::nullopt, std::nullopt);
+    ASSERT_OK(Tasks::Prefill(executor, inputs, /*wait_for_completion=*/true,
+                             benchmark_info, random_state_));
+    absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback = nullptr;
+    ASSERT_OK(Tasks::Decode(
+        executor, *tokenizer_, stop_token_detector, kNumOutputCandidates,
+        benchmark_info,
+        /*sampler=*/nullptr, random_state_, RepetitionPenaltyConfig::Default(),
+        NoRepeatNgramConfig::Default(), SuppressTokensConfig::Default(),
+        /*constraint=*/nullptr, /*decoded_ids=*/std::nullopt,
+        /*callback=*/callback, /*cancelled=*/nullptr));
+  };
+
+  run_turn({2, 90, 547, 58, 735, 210, 466, 2294});
+  const absl::Duration first_recorded =
+      benchmark_info->GetInitToFirstTokenTime();
+  EXPECT_GT(first_recorded, absl::ZeroDuration());
+
+  // Subsequent decode turns must preserve the first-turn measurement.
+  run_turn({2, 90});
+  EXPECT_EQ(benchmark_info->GetInitToFirstTokenTime(), first_recorded);
+}
+
 TEST_F(TasksTest, DecodeCancelledWithBenchmarkReportsExecutorStats) {
   StatsFakeLlmExecutor executor(tokenizer_->GetVocabSize(),
                                 {{2, 90, 547, 58, 735, 210, 466, 2294}},

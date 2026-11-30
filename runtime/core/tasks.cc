@@ -879,6 +879,7 @@ absl::StatusOr<Responses> Decode(
           std::move(no_repeat_ngram_config), std::move(suppress_tokens_config),
           constraint, cancelled, speculative_decoding_config,
           std::vector<int>(draft_token_ids.begin(), draft_token_ids.end())));
+  bool first_decode_step_timed = false;
   while (true) {
     if (cancelled != nullptr && cancelled->load()) {
       if (benchmark_info.has_value()) {
@@ -920,6 +921,10 @@ absl::StatusOr<Responses> Decode(
         run_one_step->Run(std::move(decoded_ids_to_use), max_tokens_this_step);
     if (!all_done.ok()) {
       return all_done.status();
+    }
+    if (benchmark_info.has_value() && !first_decode_step_timed) {
+      benchmark_info->TimeInitToFirstTokenEnd();
+      first_decode_step_timed = true;
     }
     std::vector<std::string> step_texts;
     std::vector<std::vector<int>> step_token_ids;
