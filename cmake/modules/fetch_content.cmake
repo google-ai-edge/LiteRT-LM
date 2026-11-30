@@ -256,7 +256,7 @@ endif()
 # --- Highway (portable SIMD with runtime dispatch) ---
 set(LITERTLM_HIGHWAY_SRC_DIR ${LITERTLM_THIRD_PARTY_DIR}/highway CACHE PATH "Path to highway source directory")
 # Keep in sync with the `highway` http_archive in the Bazel WORKSPACE.
-set(LITERTLM_HIGHWAY_TAG "1.3.0" CACHE STRING "Highway git tag")
+set(LITERTLM_HIGHWAY_TAG "1.4.0" CACHE STRING "Highway git tag")
 FetchContent_Declare(
   highway_lib
   GIT_REPOSITORY https://github.com/google/highway
