@@ -64,6 +64,7 @@ cc_library(
         "//omni/base:litert_runner",
         "//omni/base:sequenced",
         "//omni/base:stage",
+        "//omni/utils:image_utils",
         "//runtime/components/preprocessor:image_preprocessor",
         "//runtime/components/preprocessor:image_preprocessor_impl",  # build_cleaner: keep
     ],

@@ -99,6 +99,38 @@ cc_test(
 )
 
 cc_library(
+    name = "image_utils",
+    srcs = ["image_utils.cc"],
+    hdrs = ["image_utils.h"],
+    deps = [
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "//runtime/components/preprocessor:image_preprocessor",
+    ],
+)
+
+cc_test(
+    name = "image_utils_test",
+    srcs = ["image_utils_test.cc"],
+    deps = [
+        ":image_utils",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "//omni/testing:test_bundle_utils",
+        "//runtime/components/preprocessor:image_preprocessor",
+        "//runtime/components/preprocessor:image_preprocessor_impl",  # build_cleaner: keep
+        "//support/util:test_utils",
+    ],
+)
+
+cc_library(
     name = "tensor_utils",
     srcs = ["tensor_utils.cc"],
     hdrs = ["tensor_utils.h"],

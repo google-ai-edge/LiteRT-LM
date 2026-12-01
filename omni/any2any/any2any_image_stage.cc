@@ -16,7 +16,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -38,6 +37,7 @@
 #include "omni/base/litert_runner.h"
 #include "omni/base/sequenced.h"
 #include "omni/omni_session.h"
+#include "omni/utils/image_utils.h"
 #include "runtime/components/preprocessor/image_preprocessor.h"
 
 namespace litert::omni::any2any {
@@ -125,98 +125,15 @@ bool Any2AnyImageStage::NeedScheduleInternal() const {
 absl::StatusOr<Any2AnyImageStage::RgbImageView>
 Any2AnyImageStage::DecodeImageToRgb(const ImageInput& image,
                                     std::vector<uint8_t>& owned_storage) const {
-  if (image.image_bytes.empty()) {
-    return absl::InvalidArgumentError(
-        "Any2AnyImageStage ImageInput image_bytes must not be empty.");
-  }
-  if (image.width < 0 || image.height < 0 ||
-      (image.width > 0) != (image.height > 0)) {
-    return absl::InvalidArgumentError(
-        "ImageInput width and height must both be positive for raw pixels or "
-        "both be zero for encoded images.");
-  }
-
-  if (image.width > 0 && image.height > 0) {
-    if (image.channels != 1 && image.channels != 3 && image.channels != 4) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "Any2AnyImageStage raw ImageInput channels must be 1, 3, or 4, got ",
-          image.channels, "."));
-    }
-    const uint64_t num_pixels =
-        static_cast<uint64_t>(image.width) * image.height;
-    const uint64_t expected_bytes = num_pixels * image.channels;
-    if (static_cast<uint64_t>(image.image_bytes.size()) != expected_bytes) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "Any2AnyImageStage raw ImageInput byte size (",
-          image.image_bytes.size(), ") does not match width*height*channels (",
-          expected_bytes, ")."));
-    }
-
-    if (image.channels == 3) {
-      return RgbImageView{
-          .pixels = absl::MakeConstSpan(image.image_bytes),
-          .width = image.width,
-          .height = image.height,
-      };
-    }
-
-    if (image.channels == 4) {
-      owned_storage.clear();
-      owned_storage.reserve(static_cast<size_t>(num_pixels) * 3);
-      for (size_t i = 0; i < image.image_bytes.size(); i += 4) {
-        owned_storage.push_back(image.image_bytes[i]);
-        owned_storage.push_back(image.image_bytes[i + 1]);
-        owned_storage.push_back(image.image_bytes[i + 2]);
-      }
-      return RgbImageView{
-          .pixels = absl::MakeConstSpan(owned_storage),
-          .width = image.width,
-          .height = image.height,
-      };
-    }
-
-    if (num_pixels > std::numeric_limits<size_t>::max() / 3) {
-      return absl::InvalidArgumentError(
-          "Any2AnyImageStage grayscale ImageInput is too large to expand to "
-          "RGB888.");
-    }
-    owned_storage.clear();
-    owned_storage.reserve(static_cast<size_t>(num_pixels) * 3);
-    for (uint8_t g : image.image_bytes) {
-      owned_storage.push_back(g);
-      owned_storage.push_back(g);
-      owned_storage.push_back(g);
-    }
-    return RgbImageView{
-        .pixels = absl::MakeConstSpan(owned_storage),
-        .width = image.width,
-        .height = image.height,
-    };
-  }
-
-  if (image_preprocessor_ == nullptr) {
-    return absl::FailedPreconditionError(
-        "Any2AnyImageStage requires an ImagePreprocessor to decode compressed "
-        "image bytes.");
-  }
-  const absl::string_view encoded(
-      reinterpret_cast<const char*>(image.image_bytes.data()),
-      image.image_bytes.size());
-  ABSL_ASSIGN_OR_RETURN(lm::DecodedImage decoded,
-                        image_preprocessor_->Decode(encoded));
-  if (decoded.width <= 0 || decoded.height <= 0 ||
-      static_cast<uint64_t>(decoded.pixels.size()) !=
-          static_cast<uint64_t>(decoded.width) * decoded.height * 3) {
-    return absl::InternalError(absl::StrCat(
-        "Any2AnyImageStage decoded image has inconsistent dimensions (",
-        decoded.width, "x", decoded.height, ") and byte size (",
-        decoded.pixels.size(), ")."));
-  }
-  owned_storage = std::move(decoded.pixels);
+  ABSL_ASSIGN_OR_RETURN(
+      const ::litert::omni::RgbImageView view,
+      DecodeImageInputToRgb(image.image_bytes, image.width, image.height,
+                            image.channels, image_preprocessor_.get(),
+                            owned_storage));
   return RgbImageView{
-      .pixels = absl::MakeConstSpan(owned_storage),
-      .width = decoded.width,
-      .height = decoded.height,
+      .pixels = view.pixels,
+      .width = view.width,
+      .height = view.height,
   };
 }
 
