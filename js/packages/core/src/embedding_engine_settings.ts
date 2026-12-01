@@ -76,6 +76,12 @@ export interface EmbeddingEngineSettings {
    */
   minVisionTokensPerImage?: number;
   mainExecutorSettings?: EmbeddingExecutorSettings;
+  /**
+   * Whether to briefly create a WebGL context to identify the GPU when creating
+   * the default WebGPU device (for example on Apple Silicon Macs in Chrome).
+   * Defaults to true. Ignored if a default WebGPU device was already created.
+   */
+  identifyGpuWithWebGl?: boolean;
 }
 
 /**

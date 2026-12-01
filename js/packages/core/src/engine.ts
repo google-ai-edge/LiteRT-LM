@@ -87,7 +87,8 @@ export class Engine implements Deletable {
         samplerBackend === Backend.GPU ||
         samplerBackend === Backend.GPU_ARTISAN ||
         visionBackend === Backend.GPU || audioBackend === Backend.GPU) {
-      await litertlm.setupDefaultWebGpuDevice();
+      await litertlm.setupDefaultWebGpuDevice(
+          {identifyGpuWithWebGl: engineSettings.identifyGpuWithWebGl});
     }
 
     const cleanup = new Cleanup();

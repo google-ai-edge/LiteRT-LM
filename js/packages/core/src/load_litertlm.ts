@@ -29,8 +29,13 @@ let globalLiteRtLmPath: UrlString|undefined = undefined;
  * @property threads Whether to load the threaded version of the Wasm module.
  *     Defaults to false. Unused when specifying a .js file directly instead of
  *     a directory containing the Wasm files.
+ * @property identifyGpuWithWebGl Whether to briefly create a WebGL context to
+ *     identify the GPU when creating the default WebGPU device (for example on
+ *     Apple Silicon Macs in Chrome). Defaults to true.
  **/
-export interface LoadLiteRtLmOptions extends LoadOptions {}
+export interface LoadLiteRtLmOptions extends LoadOptions {
+  identifyGpuWithWebGl?: boolean;
+}
 
 /**
  * Load LiteRT-LM Wasm files from the given URL. This needs to be called before
@@ -55,6 +60,13 @@ export function loadLiteRtLm(
   }
   setGlobalLiteRtLmPromise(load(path, options)
                                .then(async liteRtLm => {
+                                 if (options?.identifyGpuWithWebGl !==
+                                     undefined) {
+                                   liteRtLm.setDefaultWebGpuDeviceOptions({
+                                     identifyGpuWithWebGl:
+                                         options.identifyGpuWithWebGl,
+                                   });
+                                 }
                                  setGlobalLiteRtLm(liteRtLm);
                                  return liteRtLm;
                                })
@@ -84,6 +96,7 @@ export function unloadLiteRtLm(): void {
     setGlobalLiteRtLm(undefined);
     globalLiteRtLmPath = undefined;
   }
+  LiteRtLm._clearPendingWebGpuDeviceOptions();
   setGlobalLiteRtLmPromise(undefined);
 }
 

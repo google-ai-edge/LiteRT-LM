@@ -167,7 +167,8 @@ export class EmbeddingEngine implements Deletable {
     if (backend === Backend.GPU || backend === Backend.GPU_ARTISAN ||
         settings.visionBackend === Backend.GPU ||
         settings.audioBackend === Backend.GPU) {
-      await litertlm.setupDefaultWebGpuDevice();
+      await litertlm.setupDefaultWebGpuDevice(
+          {identifyGpuWithWebGl: settings.identifyGpuWithWebGl});
     }
 
     const cleanup = new Cleanup();
