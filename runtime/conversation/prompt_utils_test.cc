@@ -14,15 +14,21 @@
 
 #include "runtime/conversation/prompt_utils.h"
 
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "runtime/components/prompt_template.h"
 #include "runtime/conversation/io_types.h"
 #include "runtime/conversation/model_data_processor/gemma3_data_processor.h"
+#include "runtime/conversation/model_data_processor/gemma4_data_processor.h"
+#include "runtime/conversation/template_conformance_test_lib.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 
 namespace litert::lm {
@@ -31,6 +37,18 @@ namespace {
 using ::testing::HasSubstr;
 using ::testing::status::StatusIs;
 using json = nlohmann::ordered_json;
+
+std::string ReadTestdataTemplate(absl::string_view filename) {
+  constexpr absl::string_view kTestdataDir =
+      "litert_lm/runtime/components/testdata/";
+  const std::string path = testing::SrcDir() + "/" + std::string(kTestdataDir) +
+                           std::string(filename);
+  std::ifstream file(path);
+  EXPECT_TRUE(file.is_open()) << "Failed to open template: " << path;
+  std::ostringstream buffer;
+  buffer << file.rdbuf();
+  return buffer.str();
+}
 
 TEST(PromptUtilsTest, StripBlobsFromTemplateInput_Messages) {
   PromptTemplateInput input{
@@ -202,6 +220,111 @@ TEST(PromptUtilsTest, RenderSingleTurnTemplate_RejectsMissingOrInvalidRole) {
                                /*append_message=*/false));
   EXPECT_EQ(res.text, "second<end>");
   EXPECT_FALSE(res.is_appending_message);
+}
+
+TEST(PromptUtilsTest, Gemma4E2bE4bMultiPrefillTemplateConformance) {
+  ASSERT_OK_AND_ASSIGN(auto processor, Gemma4DataProcessor::Create(
+                                           {}, MakeConformanceToolsPreface()));
+  PromptTemplate prompt_template(
+      ReadTestdataTemplate("google-gemma-4-multi-prefill.jinja"));
+  PromptTemplateConformanceOptions options{
+      .supports_tools = true,
+      .supports_image = true,
+      .supports_audio = true,
+      .supports_thinking = true,
+      .expects_empty_thought_when_not_thinking = false,
+  };
+  EXPECT_OK(
+      VerifyPromptTemplateConformance(prompt_template, *processor, options));
+}
+
+TEST(PromptUtilsTest, Gemma412bMultiPrefillTemplateConformance) {
+  ASSERT_OK_AND_ASSIGN(auto processor, Gemma4DataProcessor::Create(
+                                           {}, MakeConformanceToolsPreface()));
+  PromptTemplate prompt_template(
+      ReadTestdataTemplate("google-gemma-4-12b-multi-prefill.jinja"));
+  PromptTemplateConformanceOptions options{
+      .supports_tools = true,
+      .supports_image = true,
+      .supports_audio = true,
+      .supports_thinking = true,
+      .expects_empty_thought_when_not_thinking = true,
+  };
+  EXPECT_OK(
+      VerifyPromptTemplateConformance(prompt_template, *processor, options));
+}
+
+TEST(PromptUtilsTest, ConformanceRejectsMissingSingleTurnCapability) {
+  ASSERT_OK_AND_ASSIGN(auto processor, Gemma4DataProcessor::Create());
+  PromptTemplate prompt_template(
+      "{% for msg in messages %}{{ msg.role }}{% endfor %}");
+  EXPECT_THAT(
+      VerifyPromptTemplateConformance(prompt_template, *processor,
+                                      PromptTemplateConformanceOptions{}),
+      StatusIs(absl::StatusCode::kFailedPrecondition,
+               HasSubstr("supports_single_turn")));
+}
+
+TEST(PromptUtilsTest, ConformanceRejectsSyntaxError) {
+  ASSERT_OK_AND_ASSIGN(auto processor, Gemma4DataProcessor::Create());
+  PromptTemplate prompt_template("{# is_appending_to_prefill #}{% if unclosed");
+  EXPECT_FALSE(
+      VerifyPromptTemplateConformance(prompt_template, *processor,
+                                      PromptTemplateConformanceOptions{})
+          .ok());
+}
+
+TEST(PromptUtilsTest, ConformanceRejectsCommentOnlySingleTurnTemplate) {
+  ASSERT_OK_AND_ASSIGN(auto processor, Gemma4DataProcessor::Create());
+  PromptTemplate prompt_template("{# is_appending_to_prefill #}<|turn>model\n");
+  EXPECT_THAT(
+      VerifyPromptTemplateConformance(prompt_template, *processor,
+                                      PromptTemplateConformanceOptions{}),
+      StatusIs(absl::StatusCode::kFailedPrecondition,
+               HasSubstr("omitted user text")));
+}
+
+TEST(PromptUtilsTest, ConformanceRejectsEmptyThoughtMismatch) {
+  ASSERT_OK_AND_ASSIGN(auto processor, Gemma4DataProcessor::Create(
+                                           {}, MakeConformanceToolsPreface()));
+  PromptTemplate prompt_template(
+      ReadTestdataTemplate("google-gemma-4-multi-prefill.jinja"));
+  PromptTemplateConformanceOptions options{
+      .supports_tools = true,
+      .supports_image = true,
+      .supports_audio = true,
+      .supports_thinking = true,
+      .expects_empty_thought_when_not_thinking = true,
+  };
+  EXPECT_THAT(
+      VerifyPromptTemplateConformance(prompt_template, *processor, options),
+      StatusIs(absl::StatusCode::kFailedPrecondition,
+               HasSubstr("Empty-thought marker mismatch")));
+}
+
+TEST(PromptUtilsTest, ConformanceRejectsNonEquivalentMultiPrefill) {
+  ASSERT_OK_AND_ASSIGN(auto processor, Gemma4DataProcessor::Create());
+  // Renders correctly for single-turn smoke, system+user, and text-only, but
+  // inserts a divergent separator when `is_appending_to_prefill` is true.
+  PromptTemplate prompt_template(
+      "{%- if is_appending_to_prefill -%}"
+      "{%- if is_first_part -%}U:{%- endif -%}"
+      "{%- for p in message.content -%}{{ p.text }}{%- endfor -%}"
+      "{%- if is_last_part -%}!{%- endif -%}"
+      "{%- else -%}"
+      "{%- for m in messages -%}"
+      "{{ m.role }}:{%- for p in m.content -%}{{ p.text }}{%- endfor -%};"
+      "{%- endfor -%}"
+      "{%- endif -%}");
+  PromptTemplateConformanceOptions options{
+      .supports_tools = false,
+      .supports_image = false,
+      .supports_audio = false,
+      .supports_thinking = false,
+  };
+  EXPECT_THAT(
+      VerifyPromptTemplateConformance(prompt_template, *processor, options),
+      StatusIs(absl::StatusCode::kFailedPrecondition, HasSubstr("diverged")));
 }
 }  // namespace
 }  // namespace litert::lm

@@ -402,17 +402,44 @@ cc_test(
     ],
 )
 
-cc_test(
-    name = "prompt_utils_test",
-    srcs = ["prompt_utils_test.cc"],
+cc_library(
+    name = "template_conformance_test_lib",
+    testonly = True,
+    srcs = ["template_conformance_test_lib.cc"],
+    hdrs = ["template_conformance_test_lib.h"],
     deps = [
         ":io_types",
         ":prompt_utils",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@nlohmann_json//:json",
+        "//runtime/components:prompt_template",
+        "//runtime/conversation/model_data_processor",
+        "//runtime/engine:io_types",
+    ],
+)
+
+cc_test(
+    name = "prompt_utils_test",
+    srcs = ["prompt_utils_test.cc"],
+    data = [
+        "//runtime/components/testdata:google-gemma-4-12b-multi-prefill.jinja",
+        "//runtime/components/testdata:google-gemma-4-multi-prefill.jinja",
+    ],
+    deps = [
+        ":io_types",
+        ":prompt_utils",
+        ":template_conformance_test_lib",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings:string_view",
         "@nlohmann_json//:json",
         "//runtime/components:prompt_template",
         "//runtime/conversation/model_data_processor:gemma3_data_processor",
+        "//runtime/conversation/model_data_processor:gemma4_data_processor",
         "//runtime/util:test_utils",
     ],
 )
