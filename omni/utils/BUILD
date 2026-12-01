@@ -104,6 +104,54 @@ cc_test(
 )
 
 cc_library(
+    name = "diffusion_utils",
+    srcs = ["diffusion_utils.cc"],
+    hdrs = ["diffusion_utils.h"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "diffusion_utils_test",
+    srcs = ["diffusion_utils_test.cc"],
+    deps = [
+        ":diffusion_utils",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/types:span",
+        "//support/util:test_utils",
+    ],
+)
+
+cc_library(
+    name = "unipc_multistep_scheduler",
+    srcs = ["unipc_multistep_scheduler.cc"],
+    hdrs = ["unipc_multistep_scheduler.h"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "unipc_multistep_scheduler_test",
+    srcs = ["unipc_multistep_scheduler_test.cc"],
+    deps = [
+        ":unipc_multistep_scheduler",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "//support/util:test_utils",
+    ],
+)
+
+cc_library(
     name = "image_utils",
     srcs = ["image_utils.cc"],
     hdrs = ["image_utils.h"],

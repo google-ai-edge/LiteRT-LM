@@ -41,6 +41,7 @@
 #include "omni/base/litert_runner.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/prompt_source.h"
+#include "omni/utils/tensor_utils.h"
 #include "support/tokenizer/tokenizer.h"
 
 namespace litert::omni::text2image {
@@ -49,8 +50,16 @@ namespace {
 struct FramedTokens {
   std::vector<int32_t> input_ids;
   std::vector<int32_t> attention_mask;
+  int active_len = 0;
 };
 
+struct EncodedPrompt {
+  std::vector<float> embeds;
+  int active_len = 0;
+};
+
+// Verifies that `config.seq_len` leaves room for at least one user token after
+// accounting for prefix and suffix framing tokens.
 absl::Status ValidateSeqLen(const TextEncoderStage::Config& config) {
   const int min_framing_tokens = static_cast<int>(
       config.prefix_token_ids.size() + config.suffix_token_ids.size());
@@ -63,6 +72,9 @@ absl::Status ValidateSeqLen(const TextEncoderStage::Config& config) {
   return absl::OkStatus();
 }
 
+// Wraps `user_token_ids` with the configured prefix/suffix tokens, truncates
+// excess user tokens to fit `config.seq_len`, and right-pads with
+// `config.pad_token_id` while building the matching attention mask.
 absl::StatusOr<FramedTokens> FrameAndPadPromptTokens(
     absl::Span<const int> user_token_ids,
     const TextEncoderStage::Config& config) {
@@ -86,6 +98,7 @@ absl::StatusOr<FramedTokens> FrameAndPadPromptTokens(
   FramedTokens framed{
       .input_ids = std::vector<int32_t>(config.seq_len, config.pad_token_id),
       .attention_mask = std::vector<int32_t>(config.seq_len, 0),
+      .active_len = static_cast<int>(active_len),
   };
 
   size_t pos = 0;
@@ -105,24 +118,8 @@ absl::StatusOr<FramedTokens> FrameAndPadPromptTokens(
   return framed;
 }
 
-absl::Status WriteIntTensorBuffer(TensorBuffer& buffer,
-                                  absl::Span<const int32_t> values) {
-  LITERT_ASSIGN_OR_RETURN(const RankedTensorType tensor_type,
-                          buffer.TensorType());
-  if (tensor_type.ElementType() == ElementType::Int64) {
-    std::vector<int64_t> values_i64(values.begin(), values.end());
-    LITERT_RETURN_IF_ERROR(
-        buffer.Write<int64_t>(absl::MakeConstSpan(values_i64)));
-    return absl::OkStatus();
-  }
-  if (tensor_type.ElementType() == ElementType::Int32) {
-    LITERT_RETURN_IF_ERROR(buffer.Write<int32_t>(values));
-    return absl::OkStatus();
-  }
-  return absl::InvalidArgumentError(
-      "TextEncoderStage input buffer element type must be Int32 or Int64.");
-}
-
+// Checks that `buffer` has an Int32 or Int64 element type and an exact capacity
+// of `seq_len` elements.
 absl::Status ValidateTokenInputBuffer(const TensorBuffer& buffer, int seq_len,
                                       absl::string_view buffer_name) {
   LITERT_ASSIGN_OR_RETURN(const RankedTensorType tensor_type,
@@ -152,6 +149,8 @@ absl::Status ValidateTokenInputBuffer(const TensorBuffer& buffer, int seq_len,
   return absl::OkStatus();
 }
 
+// Validates that `input_buffers` contains distinct, in-bounds token buffers for
+// `input_ids` and `attention_mask` sized to `config.seq_len`.
 absl::Status ValidateInputBuffersAndIndices(
     const std::vector<TensorBuffer>& input_buffers,
     const TextEncoderStage::Config& config) {
@@ -183,13 +182,50 @@ absl::Status ValidateInputBuffersAndIndices(
   return absl::OkStatus();
 }
 
+// Tokenizes `text` with `config.prompt_prefix`, frames and pads the tokens,
+// runs the text encoder `runner`, and reads back the resulting float embeddings
+// and active (unpadded) token count.
+absl::StatusOr<EncodedPrompt> EncodePrompt(
+    absl::string_view text, const TextEncoderStage::Config& config,
+    support::Tokenizer& tokenizer, LiteRtRunner& runner,
+    absl::Span<TensorBuffer> input_buffers,
+    absl::Span<TensorBuffer> output_buffers) {
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<int> user_tokens,
+      tokenizer.TextToTokenIds(absl::StrCat(config.prompt_prefix, text)));
+  ABSL_ASSIGN_OR_RETURN(FramedTokens framed,
+                        FrameAndPadPromptTokens(user_tokens, config));
+  ABSL_RETURN_IF_ERROR(
+      WriteIntTensorBuffer(input_buffers[config.input_indices.input_ids],
+                           absl::MakeConstSpan(framed.input_ids)));
+  ABSL_RETURN_IF_ERROR(
+      WriteIntTensorBuffer(input_buffers[config.input_indices.attention_mask],
+                           absl::MakeConstSpan(framed.attention_mask)));
+  ABSL_RETURN_IF_ERROR(runner.Run("", input_buffers, output_buffers));
+
+  TensorBuffer& final_output = output_buffers[0];
+  LITERT_ASSIGN_OR_RETURN(const size_t out_bytes, final_output.PackedSize());
+  ABSL_DCHECK_GE(out_bytes, sizeof(float));
+  ABSL_DCHECK_EQ(out_bytes % sizeof(float), 0u);
+  EncodedPrompt encoded;
+  encoded.embeds.assign(out_bytes / sizeof(float), 0.0f);
+  LITERT_RETURN_IF_ERROR(
+      final_output.Read<float>(absl::MakeSpan(encoded.embeds)));
+  encoded.active_len = framed.active_len;
+  return encoded;
+}
+
 }  // namespace
 
 absl::StatusOr<std::unique_ptr<TextEncoderStage>> TextEncoderStage::Create(
     Stage<Text2ImagePrompt>* absl_nonnull prompt_source,
-    std::unique_ptr<support::Tokenizer> absl_nonnull tokenizer,
-    std::unique_ptr<LiteRtRunner> absl_nonnull runner, const Config& config) {
+    std::unique_ptr<support::Tokenizer> absl_nullable tokenizer,
+    std::unique_ptr<LiteRtRunner> absl_nullable runner, const Config& config) {
   ABSL_RETURN_IF_ERROR(ValidateSeqLen(config));
+  if (tokenizer == nullptr) {
+    return absl::InvalidArgumentError(
+        "TextEncoderStage tokenizer must not be null.");
+  }
   if (runner == nullptr) {
     return absl::InvalidArgumentError(
         "TextEncoderStage runner must not be null.");
@@ -255,34 +291,23 @@ absl::Status TextEncoderStage::ScheduleInternal() {
   }
   const Text2ImagePrompt& prompt_req = *prompt;
 
-  ABSL_ASSIGN_OR_RETURN(std::vector<int> user_tokens,
-                        tokenizer_->TextToTokenIds(absl::StrCat(
-                            config_.prompt_prefix, prompt_req.text)));
-  ABSL_ASSIGN_OR_RETURN(FramedTokens framed,
-                        FrameAndPadPromptTokens(user_tokens, config_));
-
-  ABSL_RETURN_IF_ERROR(
-      WriteIntTensorBuffer(input_buffers_[config_.input_indices.input_ids],
-                           absl::MakeConstSpan(framed.input_ids)));
-  ABSL_RETURN_IF_ERROR(
-      WriteIntTensorBuffer(input_buffers_[config_.input_indices.attention_mask],
-                           absl::MakeConstSpan(framed.attention_mask)));
-
-  ABSL_RETURN_IF_ERROR(runner_->Run("", input_buffers_, output_buffers_));
-
-  // Output buffer count, Float32 element type, and non-empty float-aligned size
-  // were validated in Create().
-  TensorBuffer& final_output = output_buffers_[0];
-  LITERT_ASSIGN_OR_RETURN(const size_t out_bytes, final_output.PackedSize());
-  ABSL_DCHECK_GE(out_bytes, sizeof(float));
-  ABSL_DCHECK_EQ(out_bytes % sizeof(float), 0u);
-  std::vector<float> prompt_embeds(out_bytes / sizeof(float), 0.0f);
-  LITERT_RETURN_IF_ERROR(
-      final_output.Read<float>(absl::MakeSpan(prompt_embeds)));
-
   TextEncoderOutput output;
   output.metadata = prompt_req.metadata;
-  output.prompt_embeds = std::move(prompt_embeds);
+  ABSL_ASSIGN_OR_RETURN(EncodedPrompt encoded_prompt,
+                        EncodePrompt(prompt_req.text, config_, *tokenizer_,
+                                     *runner_, absl::MakeSpan(input_buffers_),
+                                     absl::MakeSpan(output_buffers_)));
+  output.prompt_embeds = std::move(encoded_prompt.embeds);
+  output.active_len = encoded_prompt.active_len;
+  if (config_.encode_negative_prompt) {
+    ABSL_ASSIGN_OR_RETURN(
+        EncodedPrompt encoded_negative,
+        EncodePrompt(config_.negative_prompt, config_, *tokenizer_, *runner_,
+                     absl::MakeSpan(input_buffers_),
+                     absl::MakeSpan(output_buffers_)));
+    output.negative_prompt_embeds = std::move(encoded_negative.embeds);
+    output.negative_active_len = encoded_negative.active_len;
+  }
 
   PushOutput(std::move(output));
   return absl::OkStatus();

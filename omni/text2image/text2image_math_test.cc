@@ -27,6 +27,8 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "omni/base/io_types.h"
+#include "omni/text2image/io_types.h"
 #include "support/util/test_utils.h"  // IWYU pragma: keep for ASSERT_OK_AND_ASSIGN
 
 namespace litert::omni::text2image {
@@ -241,6 +243,133 @@ TEST(Text2ImageMathTest,
       -0.0f, 100.0f, 0.0f,  3.75f,  // token 2
   };
   verify_case(uneven_ids, /*num_tokens=*/3, {2, 4, 6, 8}, /*theta=*/1234.5f);
+}
+
+TEST(Text2ImageMathTest, PackUnpackCaptionCountAndBuildDenoisedLatents) {
+  // Non-square 1x2x4x6 -> pack(p=2) -> 2x3 tokens * (2*2*2 = 8 packed ch) = 48.
+  std::vector<float> nchw(2 * 4 * 6);
+  for (size_t i = 0; i < nchw.size(); ++i) {
+    nchw[i] = static_cast<float>(i) * 0.25f - 1.0f;
+  }
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<float> packed,
+      PackPatchLatents(nchw, /*channels=*/2, /*latent_h=*/4, /*latent_w=*/6,
+                       /*patch_size=*/2));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<float> roundtrip,
+      UnpackPatchLatents(packed, /*channels=*/2, /*latent_h=*/4, /*latent_w=*/6,
+                         /*patch_size=*/2));
+  EXPECT_THAT(roundtrip, testing::Pointwise(FloatNear(1e-6f), nchw));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<float> affine,
+      UnpackPatchLatents(packed, 2, 4, 6, 2, /*vae_scaling_factor=*/0.5f,
+                         /*vae_shift_factor=*/1.0f));
+  std::vector<float> expected_affine(nchw.size());
+  for (size_t i = 0; i < nchw.size(); ++i) {
+    expected_affine[i] = nchw[i] * 2.0f + 1.0f;
+  }
+  EXPECT_THAT(affine, testing::Pointwise(FloatNear(1e-5f), expected_affine));
+
+  const std::vector<float> mean = {10.0f, -10.0f};
+  const std::vector<float> std = {2.0f, 3.0f};
+  ASSERT_OK_AND_ASSIGN(std::vector<float> per_channel,
+                       UnpackPatchLatents(packed, 2, 4, 6, 2, mean, std));
+  std::vector<float> expected_per_channel(nchw.size());
+  for (size_t c = 0; c < 2; ++c) {
+    for (size_t i = 0; i < 24; ++i) {
+      const size_t idx = c * 24 + i;
+      expected_per_channel[idx] = nchw[idx] * std[c] + mean[c];
+    }
+  }
+  EXPECT_THAT(per_channel,
+              testing::Pointwise(FloatNear(1e-5f), expected_per_channel));
+
+  const std::vector<float> embeds = {1.0f, 0.0f, 0.0f, -2.0f, 0.0f, 0.0f};
+  EXPECT_THAT(CountActiveCaptionTokens(embeds, /*seq_len=*/3, /*hidden_dim=*/2),
+              absl_testing::IsOkAndHolds(2));
+  const std::vector<float> first_only = {0.5f, 0.0f, 0.0f, 0.0f};
+  EXPECT_THAT(CountActiveCaptionTokens(first_only, /*seq_len=*/2,
+                                       /*hidden_dim=*/2),
+              absl_testing::IsOkAndHolds(1));
+  const std::vector<float> all_zero(6, 0.0f);
+  EXPECT_THAT(CountActiveCaptionTokens(all_zero, 3, 2),
+              absl_testing::IsOkAndHolds(3));
+
+  ImageGenInputMetadata meta;
+  DenoisedLatents out = BuildDenoisedLatents(meta, 512, 256, 8, 99ULL, {1.0f});
+  EXPECT_EQ(out.metadata.width, 512);
+  EXPECT_EQ(out.metadata.height, 256);
+  EXPECT_EQ(out.metadata.num_inference_steps, 8);
+  EXPECT_EQ(out.metadata.seed, 99ULL);
+  EXPECT_THAT(out.packed_latents, ElementsAre(1.0f));
+}
+
+TEST(Text2ImageMathTest, PackUnpackAndCaptionCountRejectInvalidInputs) {
+  const std::vector<float> buf(32, 0.0f);
+  const float kNan = std::numeric_limits<float>::quiet_NaN();
+  const float kInf = std::numeric_limits<float>::infinity();
+
+  // Invalid dimensions / non-divisible spatial extents.
+  EXPECT_THAT(PackPatchLatents(buf, /*channels=*/0, 4, 4, 2),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(PackPatchLatents(buf, 2, /*latent_h=*/0, 4, 2),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(PackPatchLatents(buf, 2, 4, /*latent_w=*/-4, 2),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(PackPatchLatents(buf, 2, 4, 4, /*patch_size=*/0),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(PackPatchLatents(buf, 2, /*latent_h=*/3, 4, 2),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(PackPatchLatents(buf, 2, 4, /*latent_w=*/3, 2),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Element count overflow / buffer size mismatch.
+  EXPECT_THAT(PackPatchLatents(/*latents_nchw=*/{}, 1024, 1024, 1024, 2),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(PackPatchLatents({1.0f, 2.0f}, 2, 4, 4, 2),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(UnpackPatchLatents({1.0f, 2.0f}, 2, 4, 4, 2),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(UnpackPatchLatents({1.0f, 2.0f}, 2, 4, 4, 2,
+                                 /*channel_mean=*/{0.0f, 0.0f},
+                                 /*channel_std=*/{1.0f, 1.0f}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Scalar UnpackPatchLatents invalid scaling/shift parameters.
+  EXPECT_THAT(
+      UnpackPatchLatents(buf, 2, 4, 4, 2, /*vae_scaling_factor=*/0.0f, 0.0f),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      UnpackPatchLatents(buf, 2, 4, 4, 2, /*vae_scaling_factor=*/-1.0f, 0.0f),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(UnpackPatchLatents(buf, 2, 4, 4, 2, kNan, 0.0f),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(UnpackPatchLatents(buf, 2, 4, 4, 2, 1.0f, kInf),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Per-channel UnpackPatchLatents invalid channel_mean / channel_std.
+  EXPECT_THAT(UnpackPatchLatents(buf, 2, 4, 4, 2, /*channel_mean=*/{0.0f},
+                                 /*channel_std=*/{1.0f, 1.0f}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(UnpackPatchLatents(buf, 2, 4, 4, 2, /*channel_mean=*/{0.0f, 0.0f},
+                                 /*channel_std=*/{1.0f}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(UnpackPatchLatents(buf, 2, 4, 4, 2, /*channel_mean=*/{kNan, 0.0f},
+                                 /*channel_std=*/{1.0f, 1.0f}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(UnpackPatchLatents(buf, 2, 4, 4, 2, /*channel_mean=*/{0.0f, 0.0f},
+                                 /*channel_std=*/{1.0f, kInf}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // CountActiveCaptionTokens invalid dims and size mismatch.
+  EXPECT_THAT(CountActiveCaptionTokens({1.0f, 2.0f}, /*seq_len=*/0, 2),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(CountActiveCaptionTokens({1.0f, 2.0f}, 2, /*hidden_dim=*/0),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(CountActiveCaptionTokens({1.0f, 2.0f}, /*seq_len=*/3,
+                                       /*hidden_dim=*/2),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

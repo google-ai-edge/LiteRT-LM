@@ -57,10 +57,15 @@ cc_library(
     srcs = ["text2image_math.cc"],
     hdrs = ["text2image_math.h"],
     deps = [
+        ":io_types",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/types:span",
+        "//omni/base:io_types",
+        "//omni/utils:tensor_utils",
     ],
 )
 
@@ -68,11 +73,13 @@ cc_test(
     name = "text2image_math_test",
     srcs = ["text2image_math_test.cc"],
     deps = [
+        ":io_types",
         ":text2image_math",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/types:span",
+        "//omni/base:io_types",
         "//support/util:test_utils",
     ],
 )
@@ -169,6 +176,7 @@ cc_library(
         "//omni/base:io_types",
         "//omni/base:litert_runner",
         "//omni/base:stage",
+        "//omni/utils:tensor_utils",
         "//support/tokenizer",
     ],
 )
