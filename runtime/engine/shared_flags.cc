@@ -115,6 +115,11 @@ ABSL_FLAG(bool, allow_context_length_expansion, false,
           "magic number. Requires --configure_magic_numbers and a model whose "
           "position encoding and constants support the requested length. Does "
           "not extend prefill/decode batch limits or establish model quality.");
+ABSL_FLAG(
+    bool, enable_thinking, false,
+    "If true, the conversation asks the model to think before it answers "
+    "(the chat template's enable_thinking), with no thinking token budget. "
+    "The thinking and the answer both count towards --max_output_tokens.");
 ABSL_FLAG(bool, verify_magic_numbers, false,
           "If true and the model contains magic numbers and test signatures, "
           "verify magic number configs when the real dimensions that replaced "

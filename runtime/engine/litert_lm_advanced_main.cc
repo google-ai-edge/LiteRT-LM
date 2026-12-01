@@ -319,6 +319,7 @@ absl::Status MainHelper(int argc, char** argv) {
       absl::GetFlag(FLAGS_configure_magic_numbers);
   settings.allow_context_length_expansion =
       absl::GetFlag(FLAGS_allow_context_length_expansion);
+  settings.enable_thinking = absl::GetFlag(FLAGS_enable_thinking);
   settings.verify_magic_numbers = absl::GetFlag(FLAGS_verify_magic_numbers);
   settings.clear_kv_cache_before_prefill =
       absl::GetFlag(FLAGS_clear_kv_cache_before_prefill);

@@ -74,6 +74,7 @@
 #include "runtime/conversation/end_of_turn.h"
 #include "runtime/conversation/io_types.h"
 #include "runtime/conversation/model_data_processor/gemma4_data_processor_config.h"
+#include "runtime/conversation/thinking_config.h"
 #include "runtime/engine/engine.h"
 #include "runtime/engine/engine_factory.h"
 #include "runtime/engine/engine_settings.h"
@@ -1522,10 +1523,15 @@ absl::Status RunLiteRtLm(const LiteRtLmSettings& settings,
       }
     } else {
       ABSL_LOG(INFO) << "Creating conversation";
+      auto conversation_builder =
+          ConversationConfig::Builder().SetSessionConfig(session_config);
+      if (settings.enable_thinking) {
+        conversation_builder.SetThinkingConfig(
+            ThinkingConfig(/*enable_thinking=*/true,
+                           /*thinking_token_budget=*/-1));
+      }
       ABSL_ASSIGN_OR_RETURN(auto conversation_config,
-                            ConversationConfig::Builder()
-                                .SetSessionConfig(session_config)
-                                .Build(*engine));
+                            conversation_builder.Build(*engine));
       ABSL_ASSIGN_OR_RETURN(conversation,
                             Conversation::Create(*engine, conversation_config));
       if (settings.multi_turns) {

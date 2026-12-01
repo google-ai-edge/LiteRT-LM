@@ -127,6 +127,9 @@ struct LiteRtLmSettings {
   bool gpu_external_tensor_mode = false;
   bool configure_magic_numbers = true;
   bool allow_context_length_expansion = false;
+  // Asks the model to think before it answers (the chat template's
+  // enable_thinking), with no thinking token budget.
+  bool enable_thinking = false;
   bool verify_magic_numbers = false;
   bool clear_kv_cache_before_prefill = true;
   int num_logits_to_print_after_decode = 0;
