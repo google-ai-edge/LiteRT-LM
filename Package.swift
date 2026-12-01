@@ -38,15 +38,15 @@ let package = Package(
     .binaryTarget(
       name: "CLiteRTLM",
       url:
-        "https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.20.0/CLiteRTLM.xcframework.zip",
-      checksum: "ae6b2b2ea3e46964152110ad5bd64b754f39273add2eb4cc417bbbbd72c5e6e7"
+        "https://storage.googleapis.com/litert/litert_lm/swift/nightly/20261130/CLiteRTLM_0.21.0-20261130.xcframework.zip",
+      checksum: "e1924280363531cbf0cc49f681a8981b7e2f4fc07ae3694a0161669c24909802"
     ),
     // The Prebuilt Binary Target for Mac
     .binaryTarget(
       name: "CLiteRTLM_mac",
       url:
-        "https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.20.0/CLiteRTLM_mac.xcframework.zip",
-      checksum: "ed5943902177e8df2ec18c5a1e85b5dcb74b55e6cab84da95d0a00776fb4a270"
+        "https://storage.googleapis.com/litert/litert_lm/swift/nightly/20261130/CLiteRTLM_mac_0.21.0-20261130.xcframework.zip",
+      checksum: "0bb880614d63a01d26686623bf2e040ccc87528573716515b4018723e6ed62a1"
     ),
     // The Swift Wrapper Target
     .target(
