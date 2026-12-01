@@ -14,6 +14,7 @@
 
 #include "runtime/conversation/model_data_processor/model_data_processor_factory.h"
 
+#include <cstddef>
 #include <filesystem>  // NOLINT
 #include <memory>
 #include <optional>
@@ -47,6 +48,7 @@ namespace litert::lm {
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::testing::Not;
 
 constexpr char kTestdataDir[] =
     "litert_lm/runtime/components/testdata/";
@@ -456,6 +458,41 @@ TEST_F(ModelDataProcessorFactoryTest,
   EXPECT_FALSE(
       (ModelDataProcessorRegistry::Instance()
            .Register<DummyGenericDataProcessor, GenericDataProcessorConfig>()));
+}
+
+template <std::size_t... Is>
+std::vector<DataProcessorConfig> AllDefaultDataProcessorConfigs(
+    std::index_sequence<Is...>) {
+  return {DataProcessorConfig(std::in_place_index<Is>)...};
+}
+
+TEST_F(ModelDataProcessorFactoryTest,
+       AllRegisteredProcessorsAcceptConstrainedDecodingEnabled) {
+  auto gemma_tokenizer = SentencePieceTokenizer::CreateFromFile(
+      (std::filesystem::path(::testing::SrcDir()) / kTestdataDir /
+       "gemma3_sentencepiece.model")
+          .string());
+  ASSERT_OK(gemma_tokenizer);
+
+  const nlohmann::ordered_json sample_tools = nlohmann::ordered_json::parse(
+      R"json([{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"location": {"type": "string"}}}}}])json");
+  const auto configs = AllDefaultDataProcessorConfigs(
+      std::make_index_sequence<std::variant_size_v<DataProcessorConfig>>{});
+
+  for (std::size_t i = 0; i < configs.size(); ++i) {
+    SCOPED_TRACE(testing::Message() << "DataProcessorConfig index " << i);
+    ASSERT_OK_AND_ASSIGN(
+        auto processor,
+        CreateModelDataProcessor(configs[i], /*preface=*/std::nullopt,
+                                 (*gemma_tokenizer).get(),
+                                 /*stop_token_ids=*/{},
+                                 /*enable_constrained_decoding=*/true));
+    // Processors that do not support constrained decoding must inherit the
+    // base UNIMPLEMENTED behavior (not FAILED_PRECONDITION) so Conversation
+    // can fall back to unconstrained decoding.
+    EXPECT_THAT(processor->CreateConstraint(sample_tools).status(),
+                Not(StatusIs(absl::StatusCode::kFailedPrecondition)));
+  }
 }
 
 }  // namespace

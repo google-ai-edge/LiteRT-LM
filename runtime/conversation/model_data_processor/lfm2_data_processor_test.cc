@@ -14,12 +14,14 @@
 
 #include "runtime/conversation/model_data_processor/lfm2_data_processor.h"
 
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/status/status.h"  // from @com_google_absl
 #include "nlohmann/json_fwd.hpp"  // from @nlohmann_json
 #include "runtime/conversation/io_types.h"
 #include "runtime/conversation/model_data_processor/lfm2_data_processor_config.h"
@@ -201,6 +203,18 @@ TEST(Lfm2DataProcessorTest, CodeFence) {
                        Lfm2DataProcessor::Create(Lfm2DataProcessorConfig{}));
   EXPECT_EQ(processor->CodeFenceStart(), "<|tool_call_start|>");
   EXPECT_EQ(processor->CodeFenceEnd(), "<|tool_call_end|>");
+}
+
+TEST(Lfm2DataProcessorTest, CreateWithConstrainedDecodingEnabledSucceeds) {
+  ASSERT_OK_AND_ASSIGN(
+      auto processor,
+      Lfm2DataProcessor::Create(Lfm2DataProcessorConfig{},
+                                /*preface=*/std::nullopt,
+                                /*tokenizer=*/nullptr,
+                                /*stop_token_ids=*/{},
+                                /*enable_constrained_decoding=*/true));
+  EXPECT_THAT(processor->CreateConstraint(json::array()),
+              testing::status::StatusIs(absl::StatusCode::kUnimplemented));
 }
 
 }  // namespace
