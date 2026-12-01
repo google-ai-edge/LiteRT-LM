@@ -22,7 +22,7 @@ include("${LITERTLM_FLATBUFFERS_CONFIG_PATH}")
 include("${LITERTLM_SENTENCEPIECE_CONFIG_PATH}")
 
 set(LITERTLM_LITERT_EXTERNAL_DONE ${LITERTLM_LITERT_STAMP_DIR}/litert_external-done CACHE INTERNAL "")
-set(LITERTLM_LITERT_TAG "main" CACHE STRING "LiteRT git tag")
+set(LITERTLM_LITERT_TAG "28e1e805d5abc7ecd1951f8cf0fbde739cd6f709" CACHE STRING "LiteRT git tag")
 
 include(ExternalProject)
   if(TARGET fetch_content_complete)
