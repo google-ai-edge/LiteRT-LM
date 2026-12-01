@@ -304,7 +304,10 @@ cc_library(
 # created from the device published by the accelerator, so linking a sampler for a different
 # backend makes GPU sampler creation fail and silently degrades to CPU sampling. That is why the
 # Apple and Android conditions below follow the same
-# //runtime/executor:gpu_accelerator flag.
+# //runtime/executor:gpu_accelerator flag. When set to "none",
+# downstream libraries link their own GPU accelerator while this target keeps the platform default
+# GPU sampler; if the downstream accelerator publishes a different backend, callers must link a
+# matching sampler or GPU sampling will silently fall back to CPU.
 cc_library(
     name = "default_static_gpu_samplers",
     deps = select({

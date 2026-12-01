@@ -245,7 +245,12 @@ cc_library(
 # Flags to configure the static GPU accelerator backend for Apple targets (iOS and macOS)
 # and Android.
 # By default, iOS uses Metal ("metal"), macOS uses WebGPU ("webgpu"), and Android uses OpenCL/OpenGL.
-# Pass --//runtime/executor:gpu_accelerator=webgpu or =metal to override.
+# Pass --//runtime/executor:gpu_accelerator=webgpu, =metal, or =none to
+# override. Passing =none omits LiteRT-LM's default GPU accelerator dependency so downstream
+# libraries can link their own LiteRT GPU accelerator target without duplicate
+# LiteRtAcceleratorImpl symbols. Note that with =none, :default_static_gpu_samplers keeps the
+# platform default GPU sampler; downstream callers whose accelerator publishes a different GPU
+# backend must link a matching sampler or GPU sampling will silently fall back to CPU.
 # This flag selects both the inference accelerator (below) and the GPU sampler linked by
 # //runtime/components:default_static_gpu_samplers; the two must always
 # agree on the backend.
@@ -255,8 +260,17 @@ string_flag(
     values = [
         "default",
         "metal",
+        "none",
         "webgpu",
     ],
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "gpu_accelerator_none_setting",
+    flag_values = {
+        ":gpu_accelerator": "none",
+    },
     visibility = ["//visibility:public"],
 )
 
@@ -336,6 +350,7 @@ selects.config_setting_group(
 cc_library(
     name = "default_dynamic_gpu_accelerator",
     data = select({
+        ":gpu_accelerator_none_setting": [],
         ":android_webgpu": [
             "@litert//litert/runtime/accelerators/gpu:ml_drift_gpu_accelerator_so",
         ],
@@ -372,6 +387,7 @@ cc_library(
     name = "default_static_gpu_accelerator",
     visibility = ["//visibility:private"],
     deps = select({
+        ":gpu_accelerator_none_setting": [],
         ":android_webgpu": [
             "@litert//litert/runtime/accelerators/gpu:ml_drift_gpu_accelerator",
             "//runtime/util:webgpu_tensor_buffer_copy",
