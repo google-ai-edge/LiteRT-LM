@@ -1192,6 +1192,7 @@ JNI_METHOD(nativeRunDecode)(JNIEnv* env, jclass thiz, jlong session_pointer) {
     ThrowLiteRtLmJniException(
         env, "Number of output candidates should be 1, but got " +
                  std::to_string(responses->GetTexts().size()));
+    return nullptr;
   }
 
   return NewStringStandardUTF(env, responses->GetTexts()[0]);

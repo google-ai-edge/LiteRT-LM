@@ -80,10 +80,13 @@ class Session(private val handle: Long) : AutoCloseable {
    *
    * This handles both the prefilling and decoding steps.
    *
-   * @param inputData An array of [InputData] to be processed by the model. If the user wants to run
-   *   the decode loop only, they can pass an empty array.
+   * @param inputData An array of [InputData] to be processed by the model. It is added after the
+   *   input data added by [runPrefill], if any. Must not be empty: the native session rejects empty
+   *   input. To only run the decode step on the input data added by [runPrefill], call [runDecode]
+   *   instead.
    * @return The generated content as a [String].
    * @throws IllegalStateException if the session is not alive.
+   * @throws LiteRtLmJniException if [inputData] is empty or the generation fails.
    */
   fun generateContent(inputData: List<InputData>): String {
     checkIsAlive()
@@ -93,11 +96,16 @@ class Session(private val handle: Long) : AutoCloseable {
   /**
    * Generates content from the provided [InputData] and previous input data added by [runPrefill].
    *
-   * This handles both the prefilling and decoding steps.
+   * This handles both the prefilling and decoding steps. It returns right away, and the responses
+   * are streamed to [responseCallback] on a background thread.
    *
-   * @param inputData An array of [InputData] to be processed by the model.
+   * @param inputData An array of [InputData] to be processed by the model. It is added after the
+   *   input data added by [runPrefill], if any. Must not be empty: the native session rejects empty
+   *   input. To only run the decode step on the input data added by [runPrefill], call [runDecode]
+   *   instead.
    * @param responseCallback The callback to receive the streaming responses.
    * @throws IllegalStateException if the session is not alive.
+   * @throws LiteRtLmJniException if [inputData] is empty or the stream can't be started.
    */
   fun generateContentStream(inputData: List<InputData>, responseCallback: ResponseCallback) {
     checkIsAlive()
@@ -127,7 +135,14 @@ class Session(private val handle: Long) : AutoCloseable {
   /**
    * Cancels any ongoing inference process (prefill or decode).
    *
-   * If there is no ongoing inference process, it is a no-op.
+   * A cancelled stream calls [ResponseCallback.onError] with a
+   * [java.util.concurrent.CancellationException]. If there is no ongoing inference process, it
+   * doesn't throw.
+   *
+   * Note: The native session must not be reused after a cancellation: its state is undefined
+   * afterwards, so its later operations may fail or behave incorrectly. Clone the session with
+   * [clone] before running an operation that may be cancelled to keep its state, and close the
+   * cancelled session.
    *
    * @throws IllegalStateException if the session is not alive.
    */
