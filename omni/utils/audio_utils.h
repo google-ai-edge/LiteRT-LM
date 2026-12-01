@@ -17,9 +17,40 @@
 
 #include <vector>
 
+#include "absl/status/status.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "support/preprocessor/audio_preprocessor.h"
 
 namespace litert::omni {
+
+// State preserved across chunks for continuous sample-level pre-emphasis:
+// `y[t] = x[t] - preemphasis * x[t - 1]` (with `y[0] = x[0]`).
+struct ContinuousPreemphasisState {
+  bool has_prev_sample = false;
+  float prev_sample = 0.0f;
+
+  void Reset() {
+    has_prev_sample = false;
+    prev_sample = 0.0f;
+  }
+};
+
+// Creates an `AudioPreprocessorConfig` configured for NeMo-compatible centered
+// symmetric-Hann STFT and Slaney power-spectrum log-mel extraction
+// (`log(mel + log_zero_guard)`, no per-feature normalization). Cross-frame
+// pre-emphasis should be applied externally via `ApplyContinuousPreemphasis`,
+// so `pre_emphasis_factor` is configured to `0.0f`.
+litert::support::AudioPreprocessorConfig BuildNemoLogMelPreprocessorConfig(
+    int sample_rate_hz, int win_length, int hop_length, int n_fft,
+    int num_mel_bins, float log_zero_guard = 1e-5f);
+
+// Validates that all samples in `pcm_samples` are finite and appends
+// `x[t] - preemphasis * x[t - 1]` (using and updating `state`) to
+// `out_samples`.
+absl::Status ApplyContinuousPreemphasis(absl::Span<const float> pcm_samples,
+                                        float preemphasis,
+                                        ContinuousPreemphasisState& state,
+                                        std::vector<float>& out_samples);
 
 // Creates an `AudioPreprocessorConfig` configured for Whisper-compatible
 // Slaney power-spectrum log-mel extraction with periodic Hann windowing.

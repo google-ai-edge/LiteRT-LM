@@ -51,6 +51,8 @@ cc_library(
     srcs = ["audio_utils.cc"],
     hdrs = ["audio_utils.h"],
     deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/types:span",
         "//support/preprocessor:audio_preprocessor",
     ],
 )
@@ -61,7 +63,10 @@ cc_test(
     deps = [
         ":audio_utils",
         "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "//support/preprocessor:audio_preprocessor",
+        "//support/util:test_utils",
     ],
 )
 
@@ -167,6 +172,25 @@ cc_test(
         "@litert//litert/cc:litert_tensor_buffer_types",
         "@litert//litert/cc/internal:litert_handle",
         "//support/util:test_utils",
+    ],
+)
+
+cc_library(
+    name = "streaming_word_boundary_emitter",
+    srcs = ["streaming_word_boundary_emitter.cc"],
+    hdrs = ["streaming_word_boundary_emitter.h"],
+    deps = [
+        ":text_utils",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_test(
+    name = "streaming_word_boundary_emitter_test",
+    srcs = ["streaming_word_boundary_emitter_test.cc"],
+    deps = [
+        ":streaming_word_boundary_emitter",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
