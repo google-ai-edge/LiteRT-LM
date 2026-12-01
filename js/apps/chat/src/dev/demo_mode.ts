@@ -433,6 +433,7 @@ class DemoConversation implements ChatInterface {
       lastDecodeTokensPerSecond: 54.8,
       lastDecodeTokenCount: this.lastDecodeTokens,
       timeToFirstTokenInSecond: 0.08,
+      initToFirstTokenTimeInSecond: 0.58,
       mtpRounds: 0,
       mtpDraftedTokens: 0,
       mtpAcceptedTokens: 0,

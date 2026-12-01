@@ -283,11 +283,14 @@ LitertLmMetrics CreateMetrics(
     absl::Duration init_phase, float peak_mem_mb, float peak_private_mb,
     std::optional<float> peak_accelerator_mb = std::nullopt) {
   BenchmarkInfo benchmark_info((proto::BenchmarkParams()));
+  ABSL_CHECK_OK(
+      benchmark_info.TimeInitPhaseStart(BenchmarkInfo::InitPhase::kTotal));
   ABSL_CHECK_OK(benchmark_info.InitPhaseRecord(
       BenchmarkInfo::InitPhase::kExecutor, init_phase));
   ABSL_CHECK_OK(benchmark_info.TimePrefillTurnStart());
   ABSL_CHECK_OK(benchmark_info.TimePrefillTurnEnd(/*num_prefill_tokens=*/128));
   ABSL_CHECK_OK(benchmark_info.TimeDecodeTurnStart());
+  benchmark_info.TimeInitToFirstTokenEnd();
   ABSL_CHECK_OK(benchmark_info.TimeDecodeTurnEnd(/*num_decode_tokens=*/32));
 
   LitertLmMetrics metrics;
@@ -315,6 +318,7 @@ TEST(ComputeMedianMetricsTest, NoMetrics) {
   EXPECT_THAT(aggregated.prefill_tokens_per_sec, testing::IsEmpty());
   EXPECT_THAT(aggregated.decode_tokens_per_sec, testing::IsEmpty());
   EXPECT_FALSE(aggregated.time_to_first_token_sec.has_value());
+  EXPECT_FALSE(aggregated.init_to_first_token_sec.has_value());
   EXPECT_FALSE(aggregated.peak_mem_mb.has_value());
   EXPECT_FALSE(aggregated.peak_private_mb.has_value());
   EXPECT_FALSE(aggregated.peak_accelerator_mb.has_value());
@@ -346,11 +350,14 @@ TEST(ComputeMedianMetricsTest, OddNumberOfIterations) {
   std::vector<double> prefill_speeds;
   std::vector<double> decode_speeds;
   std::vector<double> times_to_first_token;
+  std::vector<double> init_to_first_tokens;
   for (const LitertLmMetrics& metric : metrics) {
     prefill_speeds.push_back(metric.benchmark_info->GetPrefillTokensPerSec(0));
     decode_speeds.push_back(metric.benchmark_info->GetDecodeTokensPerSec(0));
     times_to_first_token.push_back(
         metric.benchmark_info->GetTimeToFirstToken());
+    init_to_first_tokens.push_back(absl::ToDoubleSeconds(
+        metric.benchmark_info->GetInitToFirstTokenTime()));
   }
   EXPECT_THAT(aggregated.prefill_tokens_per_sec,
               testing::ElementsAre(MedianOf(prefill_speeds)));
@@ -359,6 +366,9 @@ TEST(ComputeMedianMetricsTest, OddNumberOfIterations) {
   ASSERT_TRUE(aggregated.time_to_first_token_sec.has_value());
   EXPECT_EQ(*aggregated.time_to_first_token_sec,
             MedianOf(times_to_first_token));
+  ASSERT_TRUE(aggregated.init_to_first_token_sec.has_value());
+  EXPECT_EQ(*aggregated.init_to_first_token_sec,
+            MedianOf(init_to_first_tokens));
 }
 
 TEST(ComputeMedianMetricsTest, EvenNumberOfIterationsAveragesMiddleValues) {
@@ -384,6 +394,15 @@ TEST(ComputeMedianMetricsTest, EvenNumberOfIterationsAveragesMiddleValues) {
   EXPECT_EQ(aggregated.peak_mem_mb, 250.0f);
   EXPECT_EQ(aggregated.peak_private_mb, 25.0f);
   EXPECT_EQ(aggregated.peak_accelerator_mb, 25.0f);
+
+  std::vector<double> init_to_first_tokens;
+  for (const LitertLmMetrics& metric : metrics) {
+    init_to_first_tokens.push_back(absl::ToDoubleSeconds(
+        metric.benchmark_info->GetInitToFirstTokenTime()));
+  }
+  ASSERT_TRUE(aggregated.init_to_first_token_sec.has_value());
+  EXPECT_EQ(*aggregated.init_to_first_token_sec,
+            MedianOf(init_to_first_tokens));
 }
 
 TEST(ComputeMedianMetricsTest, MetricsWithoutBenchmarkInfoAreSkipped) {

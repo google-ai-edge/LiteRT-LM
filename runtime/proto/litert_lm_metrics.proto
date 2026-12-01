@@ -74,6 +74,10 @@ message LitertLmMetrics {
   // Breakdown of peak_accelerator_mb into platform-specific categories, in
   // megabytes, keyed by the category name.
   map<string, float> peak_accelerator_breakdown_mb = 13;
+
+  // Elapsed time from engine initialization start to first decoded token, in
+  // seconds.
+  double init_to_first_token_seconds = 14;
 }
 
 message LitertLmMetricsList {

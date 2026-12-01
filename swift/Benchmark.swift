@@ -26,6 +26,11 @@ public struct BenchmarkInfo {
   /// The time in seconds to the first token.
   public let timeToFirstTokenInSecond: Double
 
+  /// The elapsed time in seconds from the start of engine initialization to the completion of the
+  /// first decode step, measured with a single monotonic clock. Only meaningful for back-to-back
+  /// cold-start runs on a freshly created engine. 0 if not recorded.
+  public let initToFirstTokenTimeInSecond: Double
+
   /// The number of tokens in the last prefill turn.
   public let lastPrefillTokenCount: Int
 
@@ -66,6 +71,9 @@ extension BenchmarkInfo {
     let timeToFirstTokenInSecond = try LiteRTLMError.get(
       0.0, "litert_lm_benchmark_info_get_time_to_first_token", makeError
     ) { litert_lm_benchmark_info_get_time_to_first_token(cBenchmarkInfo, $0) }
+    let initToFirstTokenTimeInSecond = try LiteRTLMError.get(
+      0.0, "litert_lm_benchmark_info_get_init_to_first_token_time_in_second", makeError
+    ) { litert_lm_benchmark_info_get_init_to_first_token_time_in_second(cBenchmarkInfo, $0) }
 
     var lastPrefillTokenCount = 0
     var lastPrefillTokensPerSec = 0.0
@@ -111,6 +119,7 @@ extension BenchmarkInfo {
     self.init(
       initTimeInSecond: initTimeInSecond,
       timeToFirstTokenInSecond: timeToFirstTokenInSecond,
+      initToFirstTokenTimeInSecond: initToFirstTokenTimeInSecond,
       lastPrefillTokenCount: lastPrefillTokenCount,
       lastDecodeTokenCount: lastDecodeTokenCount,
       lastPrefillTokensPerSecond: lastPrefillTokensPerSec,

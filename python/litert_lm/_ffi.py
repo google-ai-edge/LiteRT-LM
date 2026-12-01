@@ -889,6 +889,13 @@ def _setup_lib_signatures(lib):
       ctypes.c_void_p,
       ctypes.POINTER(ctypes.c_double),
   ]
+  lib.litert_lm_benchmark_info_get_init_to_first_token_time_in_second.restype = (
+      ctypes.c_int
+  )
+  lib.litert_lm_benchmark_info_get_init_to_first_token_time_in_second.argtypes = [
+      ctypes.c_void_p,
+      ctypes.POINTER(ctypes.c_double),
+  ]
   lib.litert_lm_benchmark_info_get_num_prefill_turns.restype = ctypes.c_int
   lib.litert_lm_benchmark_info_get_num_prefill_turns.argtypes = [
       ctypes.c_void_p,

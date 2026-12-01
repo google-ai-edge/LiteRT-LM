@@ -1370,6 +1370,16 @@ LiteRtLmStatusCode litert_lm_benchmark_info_get_total_init_time_in_second(
   return kLiteRtLmStatusOk;
 }
 
+LiteRtLmStatusCode
+litert_lm_benchmark_info_get_init_to_first_token_time_in_second(
+    const LiteRtLmBenchmarkInfo* benchmark_info, double* out_seconds) {
+  LITERT_LM_C_RETURN_IF_NULL(out_seconds);
+  LITERT_LM_C_RETURN_IF_NULL(benchmark_info);
+  *out_seconds = absl::ToDoubleSeconds(
+      benchmark_info->benchmark_info.GetInitToFirstTokenTime());
+  return kLiteRtLmStatusOk;
+}
+
 LiteRtLmStatusCode litert_lm_benchmark_info_get_num_prefill_turns(
     const LiteRtLmBenchmarkInfo* benchmark_info, size_t* out_num_turns) {
   LITERT_LM_C_RETURN_IF_NULL(out_num_turns);

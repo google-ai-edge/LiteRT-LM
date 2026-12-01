@@ -609,6 +609,13 @@ void LogBenchmarkInfo(const litert::lm::BenchmarkInfo& benchmark_info,
     }
     ABSL_LOG(INFO) << absl::StrFormat("Time to first token: %.2f s",
                                       benchmark_info.GetTimeToFirstToken());
+    if (const absl::Duration init_to_first_token =
+            benchmark_info.GetInitToFirstTokenTime();
+        init_to_first_token > absl::ZeroDuration()) {
+      ABSL_LOG(INFO) << absl::StrFormat(
+          "Init to first token: %.2f s",
+          absl::ToDoubleSeconds(init_to_first_token));
+    }
     for (int i = 0; i < benchmark_info.GetTotalPrefillTurns(); ++i) {
       ABSL_LOG(INFO) << absl::StrFormat(
           "Prefill speed turn %d: %.2f tk/s", i,
@@ -768,6 +775,10 @@ void LogAggregatedMetrics(const AggregatedLitertLmMetrics& aggregated,
     if (aggregated.time_to_first_token_sec.has_value()) {
       ss << "  Time to first token: " << *aggregated.time_to_first_token_sec
          << " s" << std::endl;
+      if (aggregated.init_to_first_token_sec.has_value()) {
+        ss << "  Init to first token: " << *aggregated.init_to_first_token_sec
+           << " s" << std::endl;
+      }
       ss << "--------------------------------------------------" << std::endl;
     }
     for (size_t i = 0; i < aggregated.prefill_tokens_per_sec.size(); ++i) {
@@ -831,6 +842,10 @@ void LogAggregatedMetrics(const AggregatedLitertLmMetrics& aggregated,
     if (aggregated.time_to_first_token_sec.has_value()) {
       ABSL_LOG(INFO) << absl::StrFormat("Time to first token: %.2f s",
                                         *aggregated.time_to_first_token_sec);
+    }
+    if (aggregated.init_to_first_token_sec.has_value()) {
+      ABSL_LOG(INFO) << absl::StrFormat("Init to first token: %.2f s",
+                                        *aggregated.init_to_first_token_sec);
     }
     for (size_t i = 0; i < aggregated.prefill_tokens_per_sec.size(); ++i) {
       ABSL_LOG(INFO) << absl::StrFormat("Prefill speed turn %zu: %.2f tk/s", i,
@@ -1257,6 +1272,7 @@ AggregatedLitertLmMetrics ComputeMedianMetrics(
   absl::flat_hash_map<std::string, std::vector<absl::Duration>> init_phases;
   absl::flat_hash_map<std::string, std::vector<absl::Duration>> mark_durations;
   std::vector<double> time_to_first_token_sec;
+  std::vector<double> init_to_first_token_sec;
   // Prefill / decode speeds, grouped by the turn index within an iteration.
   std::vector<std::vector<double>> prefill_tokens_per_sec;
   std::vector<std::vector<double>> decode_tokens_per_sec;
@@ -1296,6 +1312,12 @@ AggregatedLitertLmMetrics ComputeMedianMetrics(
     if (const double ttft = benchmark_info.GetTimeToFirstToken(); ttft > 0.0) {
       time_to_first_token_sec.push_back(ttft);
     }
+    if (const absl::Duration init_to_first_token =
+            benchmark_info.GetInitToFirstTokenTime();
+        init_to_first_token > absl::ZeroDuration()) {
+      init_to_first_token_sec.push_back(
+          absl::ToDoubleSeconds(init_to_first_token));
+    }
     if (prefill_tokens_per_sec.size() < benchmark_info.GetTotalPrefillTurns()) {
       prefill_tokens_per_sec.resize(benchmark_info.GetTotalPrefillTurns());
     }
@@ -1322,6 +1344,9 @@ AggregatedLitertLmMetrics ComputeMedianMetrics(
   }
   if (!time_to_first_token_sec.empty()) {
     aggregated.time_to_first_token_sec = Median(time_to_first_token_sec);
+  }
+  if (!init_to_first_token_sec.empty()) {
+    aggregated.init_to_first_token_sec = Median(init_to_first_token_sec);
   }
   aggregated.prefill_tokens_per_sec.reserve(prefill_tokens_per_sec.size());
   for (const std::vector<double>& speeds : prefill_tokens_per_sec) {

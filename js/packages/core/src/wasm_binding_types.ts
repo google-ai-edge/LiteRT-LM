@@ -621,6 +621,7 @@ export declare interface BenchmarkInfo {
   lastDecodeTokensPerSecond: number;
   lastDecodeTokenCount: number;
   timeToFirstTokenInSecond: number;
+  initToFirstTokenTimeInSecond: number;
   /**
    * Number of speculative decoding (MTP) rounds, accumulated over all decode
    * turns since the first decode turn.

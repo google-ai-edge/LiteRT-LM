@@ -2754,6 +2754,10 @@ TEST(EngineCTest, Benchmark) {
       GetOk<double>(litert_lm_benchmark_info_get_total_init_time_in_second,
                     benchmark_info.get());
   EXPECT_GT(total_init_time_in_second, 0.0);
+  const double init_to_first_token_in_second = GetOk<double>(
+      litert_lm_benchmark_info_get_init_to_first_token_time_in_second,
+      benchmark_info.get());
+  EXPECT_GT(init_to_first_token_in_second, total_init_time_in_second);
   // The engine creation time only: "Init Total" already contains the other
   // engine creation phases, and session creation ("Init Session") is left out.
   const auto& init_phases = benchmark_info->benchmark_info.GetInitPhases();
@@ -4011,6 +4015,11 @@ TEST(EngineCErrorTest, AccessorsWithNullOutParamReturnInvalidArgument) {
              return litert_lm_benchmark_info_get_total_init_time_in_second(
                  benchmark_info, nullptr);
            }},
+          {"benchmark_info_get_init_to_first_token_time_in_second",
+           [&] {
+             return litert_lm_benchmark_info_get_init_to_first_token_time_in_second(  // NOLINT(whitespace/line_length)
+                 benchmark_info, nullptr);
+           }},
           {"benchmark_info_get_num_prefill_turns",
            [&] {
              return litert_lm_benchmark_info_get_num_prefill_turns(
@@ -4174,6 +4183,11 @@ TEST(EngineCErrorTest, AccessorsWithNullHandleReturnInvalidArgument) {
           {"benchmark_info_get_total_init_time_in_second",
            [&] {
              return litert_lm_benchmark_info_get_total_init_time_in_second(
+                 nullptr, &out_double);
+           }},
+          {"benchmark_info_get_init_to_first_token_time_in_second",
+           [&] {
+             return litert_lm_benchmark_info_get_init_to_first_token_time_in_second(  // NOLINT(whitespace/line_length)
                  nullptr, &out_double);
            }},
           {"benchmark_info_get_num_prefill_turns",

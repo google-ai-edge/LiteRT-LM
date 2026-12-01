@@ -81,6 +81,7 @@ TEST(MetricsUtilTest, WithBenchmarkInfo) {
   BenchmarkInfo info(params);
 
   // Simulate some init phases & turns
+  ASSERT_OK(info.TimeInitPhaseStart(BenchmarkInfo::InitPhase::kTotal));
   ASSERT_OK(info.InitPhaseRecord(BenchmarkInfo::InitPhase::kModelAssets,
                                  absl::Microseconds(100)));
 
@@ -90,6 +91,7 @@ TEST(MetricsUtilTest, WithBenchmarkInfo) {
 
   ASSERT_OK(info.TimeDecodeTurnStart());
   absl::SleepFor(absl::Milliseconds(2));
+  info.TimeInitToFirstTokenEnd();
   ASSERT_OK(info.TimeDecodeTurnEnd(1));
 
   ASSERT_OK(info.TimeMarkDelta("test_mark"));
@@ -128,6 +130,9 @@ TEST(MetricsUtilTest, WithBenchmarkInfo) {
   EXPECT_EQ(proto.text_to_token_ids_turns().size(), 0);
 
   EXPECT_EQ(proto.time_to_first_token_seconds(), info.GetTimeToFirstToken());
+  EXPECT_GT(proto.init_to_first_token_seconds(), 0.0);
+  EXPECT_EQ(proto.init_to_first_token_seconds(),
+            absl::ToDoubleSeconds(info.GetInitToFirstTokenTime()));
 }
 
 TEST(MetricsUtilTest, VectorToProtoList) {

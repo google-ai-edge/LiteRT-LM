@@ -1181,6 +1181,9 @@ class EngineTest(LiteRtLmTestBase):
       self.assertIsInstance(result, litert_lm.BenchmarkInfo)
       self.assertGreater(result.init_time_in_second, 0)
       self.assertGreater(result.time_to_first_token_in_second, 0)
+      self.assertGreater(
+          result.init_to_first_token_time_in_second, result.init_time_in_second
+      )
       self.assertGreater(result.last_prefill_token_count, 0)
       self.assertGreater(result.last_prefill_tokens_per_second, 0)
       self.assertGreater(result.last_decode_token_count, 0)

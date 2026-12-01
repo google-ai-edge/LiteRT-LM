@@ -92,6 +92,7 @@ struct JsBenchmarkInfo {
   double lastDecodeTokensPerSecond = 0.0;
   int lastDecodeTokenCount = 0;
   double timeToFirstTokenInSecond = 0.0;
+  double initToFirstTokenTimeInSecond = 0.0;
   // Speculative decoding (MTP) stats, accumulated over all decode turns since
   // the first decode turn. All zero if speculative decoding was not used.
   int mtpRounds = 0;
@@ -787,6 +788,8 @@ EMSCRIPTEN_BINDINGS(litertlm_web) {
       .field("lastDecodeTokenCount", &JsBenchmarkInfo::lastDecodeTokenCount)
       .field("timeToFirstTokenInSecond",
              &JsBenchmarkInfo::timeToFirstTokenInSecond)
+      .field("initToFirstTokenTimeInSecond",
+             &JsBenchmarkInfo::initToFirstTokenTimeInSecond)
       .field("mtpRounds", &JsBenchmarkInfo::mtpRounds)
       .field("mtpDraftedTokens", &JsBenchmarkInfo::mtpDraftedTokens)
       .field("mtpAcceptedTokens", &JsBenchmarkInfo::mtpAcceptedTokens)
@@ -961,6 +964,8 @@ EMSCRIPTEN_BINDINGS(litertlm_web) {
                       js_info.lastDecodeTokenCount = decode_turn->num_tokens;
                   }
                   js_info.timeToFirstTokenInSecond = info.GetTimeToFirstToken();
+                  js_info.initToFirstTokenTimeInSecond =
+                      absl::ToDoubleSeconds(info.GetInitToFirstTokenTime());
                   if (info.GetExecutorStats().has_value()) {
                     const auto& stats = *info.GetExecutorStats();
                     js_info.mtpRounds = static_cast<int>(stats.mtp_rounds());

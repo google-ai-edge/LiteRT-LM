@@ -415,6 +415,7 @@ class EngineTests: XCTestCase {
 
     XCTAssertGreaterThan(info.initTimeInSecond, 0)
     XCTAssertGreaterThan(info.timeToFirstTokenInSecond, 0)
+    XCTAssertGreaterThan(info.initToFirstTokenTimeInSecond, info.initTimeInSecond)
     XCTAssertGreaterThan(info.lastPrefillTokenCount, 0)
     XCTAssertGreaterThan(info.lastDecodeTokenCount, 0)
     // The engine picks a default max number of tokens when none is requested.

@@ -47,7 +47,7 @@
 //
 // Added in version 1.0.0.
 #define LITERT_LM_C_API_VERSION_MAJOR 1
-#define LITERT_LM_C_API_VERSION_MINOR 1
+#define LITERT_LM_C_API_VERSION_MINOR 2
 #define LITERT_LM_C_API_VERSION_PATCH 0
 
 #ifdef __cplusplus
@@ -1822,6 +1822,24 @@ LiteRtLmStatusCode litert_lm_benchmark_info_get_time_to_first_token(
 // was the sum of every recorded init phase before.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_benchmark_info_get_total_init_time_in_second(
+    const LiteRtLmBenchmarkInfo* benchmark_info, double* out_seconds);
+
+// Returns the elapsed time in seconds from the start of engine initialization
+// to the completion of the first decode step, measured with a single monotonic
+// clock. Only meaningful for back-to-back cold-start runs on a freshly created
+// engine. Returns 0 if not recorded.
+//
+// @param benchmark_info The benchmark info object.
+// @param out_seconds On success, receives the init-to-first-token time in
+//   seconds, or 0 if not recorded; not written on failure.
+// @return kLiteRtLmStatusOk on success, or another LiteRtLmStatusCode on
+//   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if
+//   `benchmark_info` or `out_seconds` is NULL.
+//
+// Added in version 1.2.0.
+LITERT_LM_C_API_EXPORT
+LiteRtLmStatusCode
+litert_lm_benchmark_info_get_init_to_first_token_time_in_second(
     const LiteRtLmBenchmarkInfo* benchmark_info, double* out_seconds);
 
 // Returns the number of prefill turns.

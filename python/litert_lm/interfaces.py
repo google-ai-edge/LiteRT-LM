@@ -1019,6 +1019,10 @@ class BenchmarkInfo:
       last_decode_token_count: The number of tokens in the last decode.
       last_decode_tokens_per_second: The number of tokens processed per second
         in the last decode.
+      init_to_first_token_time_in_second: The elapsed time in seconds from
+        engine initialization start to completion of the first decode step. Only
+        meaningful for back-to-back cold-start runs on a freshly created engine.
+        0 if not recorded.
   """
 
   init_time_in_second: float
@@ -1027,6 +1031,7 @@ class BenchmarkInfo:
   last_prefill_tokens_per_second: float
   last_decode_token_count: int
   last_decode_tokens_per_second: float
+  init_to_first_token_time_in_second: float = 0.0
 
 
 def create_benchmark_info(lib: Any, info_ptr: Any) -> BenchmarkInfo:
@@ -1098,6 +1103,12 @@ def create_benchmark_info(lib: Any, info_ptr: Any) -> BenchmarkInfo:
       last_prefill_tokens_per_second=last_prefill_tps,
       last_decode_token_count=last_decode_count,
       last_decode_tokens_per_second=last_decode_tps,
+      init_to_first_token_time_in_second=get_checked(
+          lib,
+          "litert_lm_benchmark_info_get_init_to_first_token_time_in_second",
+          ctypes.c_double,
+          info_ptr,
+      ),
   )
 
 

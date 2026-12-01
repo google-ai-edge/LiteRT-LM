@@ -223,6 +223,9 @@ struct AggregatedLitertLmMetrics {
   absl::btree_map<std::string, absl::Duration> mark_durations;
   // Median time to the first token, in seconds.
   std::optional<double> time_to_first_token_sec;
+  // Median elapsed time from engine init start to first decoded token, in
+  // seconds.
+  std::optional<double> init_to_first_token_sec;
   // Median prefill / decode speed, in tokens per second, indexed by the turn
   // index within an iteration.
   std::vector<double> prefill_tokens_per_sec;

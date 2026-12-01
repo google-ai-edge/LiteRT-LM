@@ -189,7 +189,7 @@ jobject CreateBenchmarkInfoJni(
   ScopedLocalRef<jclass> benchmark_info_cls(
       env, env->FindClass("com/google/ai/edge/litertlm/BenchmarkInfo"));
   jmethodID benchmark_info_ctor = env->GetMethodID(
-      benchmark_info_cls.get(), "<init>", "(DDIIDDLjava/util/Map;I)V");
+      benchmark_info_cls.get(), "<init>", "(DDIIDDLjava/util/Map;ID)V");
 
   for (const auto& phase : benchmark_info.GetInitPhases()) {
     ABSL_VLOG(1) << "Init phase: " << phase.first << " took "
@@ -202,7 +202,8 @@ jobject CreateBenchmarkInfoJni(
       benchmark_info.GetTimeToFirstToken(), last_prefill_token_count,
       last_decode_token_count, last_prefill_tokens_per_second,
       last_decode_tokens_per_second, mark_durations_map.get(),
-      static_cast<jint>(benchmark_info.GetMaxNumTokens()));
+      static_cast<jint>(benchmark_info.GetMaxNumTokens()),
+      absl::ToDoubleSeconds(benchmark_info.GetInitToFirstTokenTime()));
 }
 
 // Converts a Java InputData array to a C++ vector of InputData.
