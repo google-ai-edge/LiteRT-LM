@@ -835,6 +835,153 @@ TEST_P(ConversationTest, CountTokensWithImage) {
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST_P(ConversationTest, CountTokensWithImageInPreface) {
+  auto mock_session = CreateMockSession();
+  MockSession* mock_session_ptr = mock_session.get();
+  if (prefill_preface_on_init_) {
+    EXPECT_CALL(*mock_session_ptr, RunPrefill(testing::_))
+        .WillOnce(Return(absl::OkStatus()));
+  } else {
+    EXPECT_CALL(*mock_session_ptr, RunPrefill(testing::_)).Times(0);
+  }
+  EXPECT_CALL(*mock_session_ptr, RunPrefillAsync(testing::_, testing::_))
+      .Times(0);
+  auto mock_engine = CreateMockEngine(std::move(mock_session));
+  constexpr int kNumTokensPerImage = 256;
+  EXPECT_CALL(*mock_engine, GetVisionExecutorProperties())
+      .WillRepeatedly(Return(VisionExecutorProperties{.num_tokens_per_image =
+                                                          kNumTokensPerImage}));
+
+  JsonPreface preface;
+  preface.messages = {
+      {{"role", "user"},
+       {"content",
+        {{{"type", "image"}, {"path", GetTestdataPath(kTestImageFilePath)}},
+         {{"type", "text"}, {"text", "Describe this."}}}}},
+      {{"role", "assistant"}, {"content", "A test image."}}};
+
+  ASSERT_OK_AND_ASSIGN(auto conversation_config,
+                       ConversationConfig::Builder()
+                           .SetSessionConfig(session_config_)
+                           .SetPrefillPrefaceOnInit(prefill_preface_on_init_)
+                           .SetPreface(preface)
+                           .SetOverwritePromptTemplate(PromptTemplate(
+                               ReadFile(GetTestdataPath(kGemma3TemplatePath))))
+                           .Build(*mock_engine));
+  ASSERT_OK_AND_ASSIGN(auto conversation,
+                       Conversation::Create(*mock_engine, conversation_config));
+
+  Message follow_up = {{"role", "user"}, {"content", "Tell me more."}};
+  ASSERT_OK_AND_ASSIGN(int tokens, conversation->CountTokens({follow_up}));
+  if (prefill_preface_on_init_) {
+    EXPECT_LT(tokens, kNumTokensPerImage);
+  } else {
+    EXPECT_GE(tokens, kNumTokensPerImage);
+  }
+}
+
+TEST_P(ConversationTest, FilterChannelContentRewindWithImageInPreface) {
+  if (prefill_preface_on_init_) {
+    GTEST_SKIP()
+        << "Targets lazy preface replay (prefill_preface_on_init=false).";
+  }
+  auto mock_session = CreateMockSession();
+  MockSession* mock_session_ptr = mock_session.get();
+  auto mock_engine = CreateMockEngine(std::move(mock_session));
+
+  // Minimal template with image placeholder and an open <think> channel on the
+  // generation prompt (as in reasoning chat templates), which forces checkpoint
+  // saving before prefill on turn 1 so rewind must include JsonPreface media.
+  constexpr absl::string_view kOpenThinkImageTemplate = R"jinja(
+{%- for message in messages -%}
+<start_of_turn>{{ message.role }}
+{%- if message.content is string -%}
+{{ message.content }}
+{%- else -%}
+{%- for item in message.content -%}
+{%- if item.type == 'image' -%}<start_of_image>{%- elif item.type == 'text' -%}{{ item.text }}{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+<end_of_turn>
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+<start_of_turn>model
+<think>
+{%- endif -%}
+)jinja";
+
+  JsonPreface preface;
+  preface.messages = {
+      {{"role", "user"},
+       {"content",
+        {{{"type", "image"}, {"path", GetTestdataPath(kTestImageFilePath)}},
+         {{"type", "text"}, {"text", "What is in this image?"}}}}},
+      {{"role", "assistant"}, {"content", "A test image."}}};
+
+  ASSERT_OK_AND_ASSIGN(
+      auto conversation_config,
+      ConversationConfig::Builder()
+          .SetSessionConfig(session_config_)
+          .SetEnableConstrainedDecoding(enable_constrained_decoding_)
+          .SetPrefillPrefaceOnInit(false)
+          .SetPreface(preface)
+          .SetOverwritePromptTemplate(PromptTemplate(kOpenThinkImageTemplate))
+          .SetFilterChannelContentFromKvCache(true)
+          .SetEnableRewinding(true)
+          .SetChannels({litert::lm::Channel{
+              .channel_name = "thought",
+              .start = "<think>",
+              .end = "</think>",
+          }})
+          .Build(*mock_engine));
+  ASSERT_OK_AND_ASSIGN(auto conversation,
+                       Conversation::Create(*mock_engine, conversation_config));
+
+  {
+    testing::InSequence seq;
+    EXPECT_CALL(*mock_session_ptr, SaveCheckpoint("channel_content_checkpoint"))
+        .WillOnce(Return(absl::OkStatus()));
+    // Initial turn prefill includes the preface image.
+    EXPECT_CALL(
+        *mock_session_ptr,
+        RunPrefillAsync(testing::Contains(VariantWith<InputImage>(testing::_)),
+                        testing::_))
+        .WillOnce([](const std::vector<InputData>& contents,
+                     absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                         user_callback) {
+          user_callback(Responses(TaskState::kDone));
+          return nullptr;
+        });
+    EXPECT_CALL(*mock_session_ptr, RunDecodeAsync(testing::_, testing::_))
+        .WillOnce([](absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                         user_callback,
+                     const DecodeConfig& decode_config) {
+          user_callback(Responses(TaskState::kProcessing,
+                                  {"thinking...</think>Answer."}));
+          user_callback(Responses(TaskState::kDone));
+          return nullptr;
+        });
+    EXPECT_CALL(*mock_session_ptr,
+                RewindToCheckpoint("channel_content_checkpoint"))
+        .WillOnce(Return(absl::OkStatus()));
+    // Rewind refill must also include the preface image rather than failing
+    // with "Provided less images than expected in the prompt."
+    EXPECT_CALL(
+        *mock_session_ptr,
+        RunPrefillAsync(testing::Contains(VariantWith<InputImage>(testing::_)),
+                        testing::_))
+        .WillOnce([](const std::vector<InputData>& contents,
+                     absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                         user_callback) {
+          user_callback(Responses(TaskState::kDone));
+          return nullptr;
+        });
+  }
+
+  Message follow_up = {{"role", "user"}, {"content", "Tell me more."}};
+  ASSERT_OK(conversation->SendMessage(follow_up));
+}
+
 TEST_P(ConversationTest,
        CountTokensVisualTokenBudgetExceedingEngineSettingFails) {
   ASSERT_OK(engine_settings_);
