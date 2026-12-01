@@ -136,10 +136,12 @@ class AudioLiteRtCompiledModelExecutor : public AudioExecutor {
   // Run the audio encoder and audio adapter models to encode the spectrogram
   // tensor into audio embeddings. It is caller's responsibility to ensure the
   // spectrogram tensor is valid and has the correct shape. It is assumed that
-  // all the timestamps in the spectrogram tensor are valid.
+  // all the timestamps in the spectrogram tensor are valid. The input buffer is
+  // read-locked for the duration of this call.
   // Args:
-  //   - spectrogram_tensor: The spectrogram tensor to encode, in shape of
-  //     [..., timestamp, frequency_bins].
+  //   - spectrogram_tensor: The float32 spectrogram tensor to encode, in shape
+  //     of [..., timestamp, frequency_bins]. It must hold a single sequence
+  //     (the leading dimensions must have a product of 1).
   // Returns:
   //   A ExecutorAudioData object containing the audio embeddings and the
   //   number of valid tokens.
@@ -150,12 +152,15 @@ class AudioLiteRtCompiledModelExecutor : public AudioExecutor {
   // tensor into audio embeddings. It is caller's responsibility to ensure the
   // spectrogram tensor is valid and has the correct shape.
   // The spectrogram mask is used to indicate the valid timestamps in the
-  // spectrogram tensor.
+  // spectrogram tensor. Both input buffers are read-locked for the duration of
+  // this call.
   // Args:
-  //   - spectrogram_tensor: The spectrogram tensor to encode, in shape of
-  //     [..., timestamp, frequency_bins].
-  //   - spectrogram_mask: The spectrogram mask to indicate the valid timestamps
-  //     in the spectrogram tensor, in shape of [..., timestamp].
+  //   - spectrogram_tensor: The float32 spectrogram tensor to encode, in shape
+  //     of [..., timestamp, frequency_bins]. It must hold a single sequence
+  //     (the leading dimensions must have a product of 1).
+  //   - spectrogram_mask: The bool or 8-bit integer spectrogram mask to
+  //     indicate the valid timestamps in the spectrogram tensor, in shape of
+  //     [..., timestamp]. It must hold a single sequence as well.
   // Returns:
   //   A ExecutorAudioData object containing the audio embeddings and the
   //   number of valid tokens.
@@ -523,8 +528,8 @@ class AudioLiteRtCompiledModelExecutor : public AudioExecutor {
   // tensor into audio embeddings.
   // Args:
   //   - spectrogram_tensor: The spectrogram tensor buffer to encode.
-  //   - spectrogram_mask: The spectrogram mask buffer to indicate the valid
-  //   timestamps.
+  //   - spectrogram_mask: Optional spectrogram mask to indicate the valid
+  //   timestamps. When nullopt, all frames in `spectrogram_tensor` are valid.
   //   - projected_audio_embeddings: The output buffer for the projected audio
   //   embeddings to write into.
   //   - audio_embeddings: The output buffer for the audio
@@ -533,22 +538,31 @@ class AudioLiteRtCompiledModelExecutor : public AudioExecutor {
   //   The number of valid tokens in the audio embeddings.
   absl::StatusOr<int> EncodeInternal(
       absl::Span<const float> spectrogram_tensor,
-      absl::Span<const uint8_t> spectrogram_mask,
+      std::optional<absl::Span<const uint8_t>> spectrogram_mask,
       absl::Span<float> projected_audio_embeddings,
       absl::Span<float> audio_embeddings);
 
-  // Encode the spectrogram tensor and mask tensor into audio embeddings.
+  // Prepends any buffered streaming spectrogram frames and encodes the
+  // spectrogram span (and optional mask span, where nullopt means all
+  // `input_sequence_length` frames are valid).
+  absl::StatusOr<ExecutorAudioData> EncodeSpectrogramData(
+      absl::Span<const float> spectrogram_span,
+      std::optional<absl::Span<const uint8_t>> spectrogram_mask_span,
+      int input_sequence_length);
+
+  // Encode the spectrogram tensor and optional mask tensor into audio
+  // embeddings.
   // Args:
   //   - spectrogram_host_buffer: The spectrogram host buffer to encode.
-  //   - spectrogram_mask_host_buffer: The spectrogram mask host buffer to
-  //   indicate the valid timestamps.
+  //   - spectrogram_mask_host_buffer: Optional mask indicating the valid
+  //   timestamps. When nullopt, all `total_frames` frames are valid.
   //   - total_frames: The total number of frames in the spectrogram tensor.
   //   - is_flush: Whether the encode is a flush operation.
   // Returns:
   //   The ExecutorAudioData if successful, or an error status if failed.
   absl::StatusOr<ExecutorAudioData> EncodeSpecsAndMasks(
-      const std::vector<float>& spectrogram_host_buffer,
-      const std::vector<uint8_t>& spectrogram_mask_host_buffer,
+      absl::Span<const float> spectrogram_host_buffer,
+      std::optional<absl::Span<const uint8_t>> spectrogram_mask_host_buffer,
       int total_frames, bool is_flush);
 
   struct LockedTensor {
