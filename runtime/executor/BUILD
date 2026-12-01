@@ -639,8 +639,6 @@ cc_library(
     defines = select({
         "//build_config:disable_npu_backend": ["LITERT_DISABLE_NPU"],
         "//conditions:default": [],
-    }) + select({
-        "//conditions:default": [],
     }),
     deps = [
         ":executor_settings_base",
@@ -669,8 +667,6 @@ cc_library(
     ] + select({
         "//build_config:disable_npu_backend": [],
         "//conditions:default": [":llm_litert_npu_compiled_model_executor"],
-    }) + select({
-        "//conditions:default": [],
     }),
 )
 
