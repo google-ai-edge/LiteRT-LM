@@ -15,14 +15,18 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LM_OMNI_TEXT2SPEECH_TTS_SESSION_H_
 #define THIRD_PARTY_ODML_LITERT_LM_OMNI_TEXT2SPEECH_TTS_SESSION_H_
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/functional/any_invocable.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "omni/base/io_types.h"
 #include "omni/base/model_resources.h"
+#include "omni/base/stage.h"
 #include "omni/multi_staged_session.h"
 #include "omni/omni_engine.h"
 #include "omni/omni_session.h"
@@ -106,6 +110,9 @@ class TtsSessionFactory : public OmniSessionFactory {
       const lm::proto::Text2SpeechSessionConfig& session_config) const;
 
   lm::ThreadPool* thread_pool() const { return thread_pool_.get(); }
+  std::shared_ptr<lm::ThreadPool> shared_thread_pool() const {
+    return thread_pool_;
+  }
 
  private:
   friend class ::litert::omni::OmniSessionTest;
@@ -121,7 +128,51 @@ class TtsSessionFactory : public OmniSessionFactory {
   lm::proto::Text2SpeechMetadata metadata_;
   std::vector<std::string> available_voices_;
   std::shared_ptr<ModelResources> absl_nullable model_resources_;
-  std::unique_ptr<lm::ThreadPool> absl_nonnull thread_pool_;
+  std::shared_ptr<lm::ThreadPool> absl_nonnull thread_pool_;
+};
+
+// Options configuring a `LeasedTtsSessionFactory`.
+struct LeasedTtsSessionOptions {
+  // Human-readable model name included in concurrent-session error messages.
+  std::string model_display_name = "TTS";
+  // Fallback voice returned by `GetDefaultVoice` when `available_voices()` is
+  // empty.
+  std::string fallback_default_voice;
+};
+
+// `TtsSessionFactory` implementation enforcing a single active session lease
+// per engine instance and delegating stage graph construction to a
+// `ComponentBuilder`.
+class LeasedTtsSessionFactory : public TtsSessionFactory {
+ public:
+  using ComponentBuilder =
+      absl::AnyInvocable<absl::StatusOr<Stage<Output>* absl_nonnull>(
+          const lm::proto::Text2SpeechSessionConfig& session_config,
+          std::unique_ptr<StreamTextSource> absl_nullable text_source,
+          std::shared_ptr<ModelResources> absl_nonnull model_resources,
+          std::vector<std::unique_ptr<internal::StageBase>>& stages) const>;
+
+  LeasedTtsSessionFactory(
+      const OmniEngine::Settings& settings,
+      const MessageLite* absl_nullable session_config,
+      const lm::proto::Text2SpeechMetadata& metadata,
+      std::vector<std::string> available_voices,
+      std::shared_ptr<ModelResources> absl_nullable model_resources,
+      ComponentBuilder component_builder,
+      LeasedTtsSessionOptions options = {});
+
+  std::string GetDefaultVoice(absl::string_view language) const override;
+
+ protected:
+  absl::StatusOr<std::unique_ptr<MultiStagedSession>> CreateWithTextSource(
+      const lm::proto::Text2SpeechSessionConfig& session_config,
+      std::unique_ptr<StreamTextSource> absl_nullable text_source) override;
+
+ private:
+  ComponentBuilder component_builder_;
+  std::string model_display_name_;
+  std::string fallback_default_voice_;
+  std::shared_ptr<std::atomic<bool>> active_session_;
 };
 
 }  // namespace litert::omni::tts

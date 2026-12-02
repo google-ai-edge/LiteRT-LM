@@ -28,11 +28,11 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
-#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "omni/base/io_types.h"
 #include "omni/base/model_resources.h"
 #include "omni/base/stage.h"
+#include "omni/leased_session.h"
 #include "omni/multi_staged_session.h"
 #include "omni/omni_engine.h"
 #include "omni/omni_session.h"
@@ -169,48 +169,6 @@ class PromptInputSource : public PromptSource {
   bool is_finished_ = false;
 };
 
-// RAII guard releasing the owning factory's active-session lease on
-// destruction.
-// TODO(b/568027544): Extract a shared leased `MultiStagedSession` helper in
-// `omni/` and share it with `any2any/any2any_session.cc` (preserving
-// post-stage-destruction lease release ordering).
-class ActiveSessionLease {
- public:
-  explicit ActiveSessionLease(std::shared_ptr<std::atomic<bool>> active_session)
-      : active_session_(std::move(active_session)) {}
-
-  ActiveSessionLease(const ActiveSessionLease&) = delete;
-  ActiveSessionLease& operator=(const ActiveSessionLease&) = delete;
-
-  ~ActiveSessionLease() {
-    if (active_session_ != nullptr) {
-      active_session_->store(false, std::memory_order_release);
-    }
-  }
-
- private:
-  std::shared_ptr<std::atomic<bool>> active_session_;
-};
-
-// `ActiveSessionLease` precedes `MultiStagedSession` in the base-class list so
-// base destructors run in reverse order: `~LeasedText2ImageSession()` resets
-// stages, `~MultiStagedSession()` stops the async scheduler and destroys
-// `stages_` (`TensorBuffer`s and `LiteRtRunner`s), and only then does
-// `~ActiveSessionLease()` release `active_session_`.
-class LeasedText2ImageSession : private ActiveSessionLease,
-                                public MultiStagedSession {
- public:
-  LeasedText2ImageSession(
-      std::vector<std::unique_ptr<internal::StageBase>> stages,
-      Stage<Output>* absl_nonnull output_stage,
-      lm::ThreadPool* absl_nullable thread_pool,
-      std::shared_ptr<std::atomic<bool>> active_session)
-      : ActiveSessionLease(std::move(active_session)),
-        MultiStagedSession(std::move(stages), output_stage, thread_pool) {}
-
-  ~LeasedText2ImageSession() override { Reset(); }
-};
-
 }  // namespace
 
 std::unique_ptr<PromptSource> Text2ImageSessionFactory::CreatePromptInputSource(
@@ -229,7 +187,7 @@ Text2ImageSessionFactory::Text2ImageSessionFactory(
       session_config_(ResolveText2ImageSessionConfig(session_config)),
       metadata_(metadata),
       model_resources_(std::move(model_resources)),
-      thread_pool_(std::make_unique<lm::ThreadPool>(
+      thread_pool_(std::make_shared<lm::ThreadPool>(
           "text2image_engine_pool",
           settings.num_threads > 0 ? settings.num_threads : 4)) {}
 
@@ -317,24 +275,6 @@ LeasedText2ImageSessionFactory::CreateWithPromptSource(
     return absl::FailedPreconditionError("ComponentBuilder must not be null.");
   }
 
-  bool expected = false;
-  if (!active_session_->compare_exchange_strong(expected, true,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_relaxed)) {
-    const absl::string_view display_name =
-        model_display_name_.empty() ? absl::string_view("Text2Image")
-                                    : absl::string_view(model_display_name_);
-    return absl::FailedPreconditionError(
-        absl::StrCat("Another ", display_name,
-                     " session is already active on this engine."));
-  }
-  bool lease_transferred = false;
-  absl::Cleanup release_lease = [&] {
-    if (!lease_transferred) {
-      active_session_->store(false, std::memory_order_release);
-    }
-  };
-
   lm::proto::Text2ImageSessionConfig effective =
       MergeSessionConfig(session_config);
   if (!engine_has_explicit_seed_ && !session_config.has_seed()) {
@@ -345,28 +285,16 @@ LeasedText2ImageSessionFactory::CreateWithPromptSource(
         ResolveDefaultPromptParams(session_config));
   }
 
-  std::vector<std::unique_ptr<internal::StageBase>> stages;
-  ABSL_ASSIGN_OR_RETURN(Stage<Output> * output_stage,
-                        component_builder_(effective, std::move(prompt_source),
-                                           model_resources(), stages));
-  if (output_stage == nullptr) {
-    return absl::InternalError("Output stage must not be null.");
-  }
-  if (stages.empty() || stages.back().get() != output_stage) {
-    return absl::InternalError(
-        "Component builder must append output stage as the final stage.");
-  }
-  for (const std::unique_ptr<internal::StageBase>& stage : stages) {
-    if (stage == nullptr) {
-      return absl::InternalError("Pipeline stages must not contain null.");
-    }
-  }
-
-  std::unique_ptr<MultiStagedSession> session =
-      std::make_unique<LeasedText2ImageSession>(std::move(stages), output_stage,
-                                                thread_pool(), active_session_);
-  lease_transferred = true;
-  return session;
+  const absl::string_view display_name =
+      model_display_name_.empty() ? absl::string_view("Text2Image")
+                                  : absl::string_view(model_display_name_);
+  return CreateLeasedMultiStagedSession(
+      active_session_, display_name, model_resources(), /*tokenizer=*/nullptr,
+      shared_thread_pool(),
+      [&](std::vector<std::unique_ptr<internal::StageBase>>& stages) {
+        return component_builder_(effective, std::move(prompt_source),
+                                  model_resources(), stages);
+      });
 }
 
 }  // namespace litert::omni::text2image

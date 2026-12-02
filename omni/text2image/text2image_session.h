@@ -81,6 +81,9 @@ class Text2ImageSessionFactory : public OmniSessionFactory {
       std::unique_ptr<PromptSource> absl_nullable prompt_source) = 0;
 
   lm::ThreadPool* thread_pool() const { return thread_pool_.get(); }
+  std::shared_ptr<lm::ThreadPool> shared_thread_pool() const {
+    return thread_pool_;
+  }
 
  private:
   friend class ::litert::omni::OmniSessionTest;
@@ -94,7 +97,7 @@ class Text2ImageSessionFactory : public OmniSessionFactory {
   lm::proto::Text2ImageSessionConfig session_config_;
   lm::proto::Text2ImageMetadata metadata_;
   std::shared_ptr<ModelResources> absl_nullable model_resources_;
-  std::unique_ptr<lm::ThreadPool> absl_nonnull thread_pool_;
+  std::shared_ptr<lm::ThreadPool> absl_nonnull thread_pool_;
 };
 
 // Resolves `ImageGenInputMetadata` prompt parameters from `override_config`,
