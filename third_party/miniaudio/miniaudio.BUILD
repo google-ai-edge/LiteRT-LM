@@ -2,6 +2,11 @@ load("@rules_cc//cc:objc_library.bzl", "objc_library")
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "miniaudio_headers",
+    hdrs = ["miniaudio.h"],
+)
+
+cc_library(
     name = "miniaudio",
     srcs = ["miniaudio.c"],
     hdrs = ["miniaudio.h"],
