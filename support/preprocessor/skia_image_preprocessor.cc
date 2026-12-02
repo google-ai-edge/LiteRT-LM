@@ -18,6 +18,7 @@
 #include <memory>
 #include <tuple>  // IWYU pragma: keep
 #include <utility>
+#include <vector>
 
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
@@ -155,6 +156,41 @@ absl::StatusOr<ResizedImage> ResizeImageIfNeeded(sk_sp<SkImage> image,
   return ResizedImage{.image = std::move(image), .pixels = pixels};
 }
 
+struct NormalizationAffine {
+  std::vector<float> scale;
+  std::vector<float> offset;
+};
+
+absl::StatusOr<NormalizationAffine> ComputeNormalizationAffine(
+    const ImagePreprocessParameter& parameter, int target_channels) {
+  const float rescale_factor =
+      parameter.GetNormalizationConfig().has_value()
+          ? parameter.GetNormalizationConfig()->rescale_factor
+          : (1.0f / 255.0f);
+  NormalizationAffine affine{
+      .scale = std::vector<float>(target_channels, rescale_factor),
+      .offset = std::vector<float>(target_channels, 0.0f),
+  };
+  if (parameter.GetNormalizationConfig().has_value()) {
+    const auto& config = *parameter.GetNormalizationConfig();
+    if (config.mean.size() != static_cast<size_t>(target_channels) ||
+        config.std.size() != static_cast<size_t>(target_channels)) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Normalization mean/std size does not match the number of channels (",
+          target_channels, ")."));
+    }
+    for (int ch = 0; ch < target_channels; ++ch) {
+      if (config.std[ch] == 0.0f) {
+        return absl::InvalidArgumentError(
+            "Normalization std values must be non-zero.");
+      }
+      affine.scale[ch] = rescale_factor / config.std[ch];
+      affine.offset[ch] = -config.mean[ch] / config.std[ch];
+    }
+  }
+  return affine;
+}
+
 }  // namespace
 
 absl::StatusOr<InputImage> SkiaImagePreprocessor::Preprocess(
@@ -176,6 +212,9 @@ absl::StatusOr<InputImage> SkiaImagePreprocessor::Preprocess(
   }
 
   if (parameter.GetPatchifyConfig().has_value()) {
+    ABSL_ASSIGN_OR_RETURN(
+        NormalizationAffine affine,
+        ComputeNormalizationAffine(parameter, kDesiredChannels));
     ABSL_ASSIGN_OR_RETURN(absl::string_view image_bytes,
                           input_image.GetRawImageBytes());
     sk_sp<SkData> image_data =
@@ -204,11 +243,14 @@ absl::StatusOr<InputImage> SkiaImagePreprocessor::Preprocess(
           for (int x = 0; x < num_pixels; ++x) {
             SkColor pixel = resized.pixels.getColor(src_w + x, src_h);
             dst[x * kDesiredChannels + 0] =
-                static_cast<float>(SkColorGetR(pixel)) / 255.0f;
+                static_cast<float>(SkColorGetR(pixel)) * affine.scale[0] +
+                affine.offset[0];
             dst[x * kDesiredChannels + 1] =
-                static_cast<float>(SkColorGetG(pixel)) / 255.0f;
+                static_cast<float>(SkColorGetG(pixel)) * affine.scale[1] +
+                affine.offset[1];
             dst[x * kDesiredChannels + 2] =
-                static_cast<float>(SkColorGetB(pixel)) / 255.0f;
+                static_cast<float>(SkColorGetB(pixel)) * affine.scale[2] +
+                affine.offset[2];
           }
         });
   }
@@ -222,16 +264,23 @@ absl::StatusOr<InputImage> SkiaImagePreprocessor::Preprocess(
                      target_dimensions.size()));
   }
 
+  const int batch_size = target_dimensions.at(0);
+  const int target_height = target_dimensions.at(1);
+  const int target_width = target_dimensions.at(2);
+  const int target_channels = target_dimensions.at(3);
+  if (target_channels != 3 && target_channels != 4) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Target channels must be 3 or 4, got: ", target_channels));
+  }
+
+  ABSL_ASSIGN_OR_RETURN(NormalizationAffine affine,
+                        ComputeNormalizationAffine(parameter, target_channels));
+
   ABSL_ASSIGN_OR_RETURN(absl::string_view image_bytes,
                         input_image.GetRawImageBytes());
   sk_sp<SkData> image_data =
       SkData::MakeWithoutCopy(image_bytes.data(), image_bytes.size());
   ABSL_ASSIGN_OR_RETURN(sk_sp<SkImage> image, DecodeDataAsImage(image_data));
-
-  const int batch_size = target_dimensions.at(0);
-  const int target_height = target_dimensions.at(1);
-  const int target_width = target_dimensions.at(2);
-  const int target_channels = target_dimensions.at(3);
 
   ABSL_ASSIGN_OR_RETURN(
       ResizedImage resized,
@@ -261,11 +310,19 @@ absl::StatusOr<InputImage> SkiaImagePreprocessor::Preprocess(
   for (int h = 0; h < resized.pixels.height(); ++h) {
     for (int w = 0; w < resized.pixels.width(); ++w) {
       SkColor pixel = resized.pixels.getColor(w, h);
-      float_buffer_ptr[0] = static_cast<float>(SkColorGetR(pixel)) / 255.0f;
-      float_buffer_ptr[1] = static_cast<float>(SkColorGetG(pixel)) / 255.0f;
-      float_buffer_ptr[2] = static_cast<float>(SkColorGetB(pixel)) / 255.0f;
+      float_buffer_ptr[0] =
+          static_cast<float>(SkColorGetR(pixel)) * affine.scale[0] +
+          affine.offset[0];
+      float_buffer_ptr[1] =
+          static_cast<float>(SkColorGetG(pixel)) * affine.scale[1] +
+          affine.offset[1];
+      float_buffer_ptr[2] =
+          static_cast<float>(SkColorGetB(pixel)) * affine.scale[2] +
+          affine.offset[2];
       if (target_channels == 4) {
-        float_buffer_ptr[3] = static_cast<float>(SkColorGetA(pixel)) / 255.0f;
+        float_buffer_ptr[3] =
+            static_cast<float>(SkColorGetA(pixel)) * affine.scale[3] +
+            affine.offset[3];
       }
       float_buffer_ptr += target_channels;
     }

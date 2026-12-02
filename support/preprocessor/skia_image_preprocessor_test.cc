@@ -620,5 +620,198 @@ TEST(SkiaImagePreprocessorTest,
   }
 }
 
+TEST(SkiaImagePreprocessorTest, PreprocessWithNormalizationConfig) {
+  SkiaImagePreprocessor preprocessor;
+  constexpr int kWidth = 4;
+  constexpr int kHeight = 4;
+  const std::vector<uint8_t> rgb_pixels =
+      CreateCheckerboardRgbPixels(kWidth, kHeight);
+  const std::string bmp_bytes =
+      CreateUncompressedRgbBmp(kWidth, kHeight, rgb_pixels);
+  const std::vector<float> kMean = {0.485f, 0.456f, 0.406f};
+  const std::vector<float> kStd = {0.229f, 0.224f, 0.225f};
+  constexpr float kRescale = 1.0f / 127.5f;
+  ImagePreprocessParameter parameter;
+  parameter.SetTargetDimensions({1, kHeight, kWidth, 3});
+  parameter.SetNormalizationConfig({
+      .mean = kMean,
+      .std = kStd,
+      .rescale_factor = kRescale,
+  });
+
+  ASSERT_OK_AND_ASSIGN(
+      InputImage preprocessed,
+      preprocessor.Preprocess(InputImage(bmp_bytes), parameter));
+  ASSERT_OK_AND_ASSIGN(const TensorBuffer* tensor,
+                       preprocessed.GetPreprocessedImageTensor());
+  auto lock = TensorBufferScopedLock::Create<float>(
+      *tensor, TensorBuffer::LockMode::kRead);
+  ASSERT_TRUE(lock.HasValue());
+  const float* data = lock->second;
+
+  for (size_t i = 0; i < rgb_pixels.size(); ++i) {
+    const size_t ch = i % 3;
+    const float expected =
+        (static_cast<float>(rgb_pixels[i]) * kRescale - kMean[ch]) / kStd[ch];
+    EXPECT_NEAR(data[i], expected, 1e-5f) << "Mismatch at channel index " << i;
+  }
+}
+
+TEST(SkiaImagePreprocessorTest, PreprocessRgbaWithNormalizationConfig) {
+  SkiaImagePreprocessor preprocessor;
+  constexpr int kWidth = 4;
+  constexpr int kHeight = 4;
+  const std::vector<uint8_t> rgb_pixels =
+      CreateCheckerboardRgbPixels(kWidth, kHeight);
+  const std::string bmp_bytes =
+      CreateUncompressedRgbBmp(kWidth, kHeight, rgb_pixels);
+  const std::vector<float> kMean = {0.485f, 0.456f, 0.406f, 0.5f};
+  const std::vector<float> kStd = {0.229f, 0.224f, 0.225f, 0.25f};
+  constexpr float kRescale = 1.0f / 255.0f;
+  ImagePreprocessParameter parameter;
+  parameter.SetTargetDimensions({1, kHeight, kWidth, 4});
+  parameter.SetNormalizationConfig({
+      .mean = kMean,
+      .std = kStd,
+      .rescale_factor = kRescale,
+  });
+
+  ASSERT_OK_AND_ASSIGN(
+      InputImage preprocessed,
+      preprocessor.Preprocess(InputImage(bmp_bytes), parameter));
+  ASSERT_OK_AND_ASSIGN(const TensorBuffer* tensor,
+                       preprocessed.GetPreprocessedImageTensor());
+  auto lock = TensorBufferScopedLock::Create<float>(
+      *tensor, TensorBuffer::LockMode::kRead);
+  ASSERT_TRUE(lock.HasValue());
+  const float* data = lock->second;
+
+  for (int p = 0; p < kWidth * kHeight; ++p) {
+    for (int ch = 0; ch < 3; ++ch) {
+      const float expected =
+          (static_cast<float>(rgb_pixels[p * 3 + ch]) * kRescale - kMean[ch]) /
+          kStd[ch];
+      EXPECT_NEAR(data[p * 4 + ch], expected, 1e-5f);
+    }
+    const float expected_alpha = (255.0f * kRescale - kMean[3]) / kStd[3];
+    EXPECT_NEAR(data[p * 4 + 3], expected_alpha, 1e-5f);
+  }
+}
+
+TEST(SkiaImagePreprocessorTest, PreprocessWithPatchifyAndNormalizationConfig) {
+  SkiaImagePreprocessor preprocessor;
+  constexpr int kWidth = 4;
+  constexpr int kHeight = 4;
+  const std::vector<uint8_t> rgb_pixels =
+      CreateCheckerboardRgbPixels(kWidth, kHeight);
+  const std::string bmp_bytes =
+      CreateUncompressedRgbBmp(kWidth, kHeight, rgb_pixels);
+  const std::vector<float> kMean = {0.5f, 0.25f, 0.75f};
+  const std::vector<float> kStd = {0.5f, 0.25f, 0.125f};
+  constexpr float kRescale = 1.0f / 255.0f;
+  ImagePreprocessParameter parameter;
+  parameter.SetPatchifyConfig({.patch_width = 2,
+                               .patch_height = 2,
+                               .max_num_patches = 4,
+                               .pooling_kernel_size = 1});
+  parameter.SetNormalizationConfig({
+      .mean = kMean,
+      .std = kStd,
+      .rescale_factor = kRescale,
+  });
+
+  ASSERT_OK_AND_ASSIGN(
+      InputImage preprocessed,
+      preprocessor.Preprocess(InputImage(bmp_bytes), parameter));
+  ASSERT_OK_AND_ASSIGN(
+      (const absl::flat_hash_map<std::string, TensorBuffer>* tensor_map),
+      preprocessed.GetPreprocessedImageTensorMap());
+  ASSERT_TRUE(tensor_map->contains("images"));
+  const TensorBuffer& images_tensor = tensor_map->at("images");
+  auto lock = TensorBufferScopedLock::Create<float>(
+      images_tensor, TensorBuffer::LockMode::kRead);
+  ASSERT_TRUE(lock.HasValue());
+  const float* data = lock->second;
+
+  for (int mh = 0; mh < 2; ++mh) {
+    for (int mw = 0; mw < 2; ++mw) {
+      const int patch_idx = mh * 2 + mw;
+      for (int ph = 0; ph < 2; ++ph) {
+        for (int pw = 0; pw < 2; ++pw) {
+          const int src_y = mh * 2 + ph;
+          const int src_x = mw * 2 + pw;
+          const int src_idx = (src_y * kWidth + src_x) * 3;
+          const int dst_idx = patch_idx * 12 + (ph * 2 + pw) * 3;
+          for (int c = 0; c < 3; ++c) {
+            const float expected =
+                (static_cast<float>(rgb_pixels[src_idx + c]) * kRescale -
+                 kMean[c]) /
+                kStd[c];
+            EXPECT_NEAR(data[dst_idx + c], expected, 1e-5f);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(SkiaImagePreprocessorTest,
+     PreprocessWithNormalizationConfigErrorsOnInvalidConfig) {
+  SkiaImagePreprocessor preprocessor;
+  const std::string dummy_bytes = "not_even_decoded_on_early_validation";
+
+  // Channel count mismatch on fixed-size path.
+  {
+    ImagePreprocessParameter parameter;
+    parameter.SetTargetDimensions({1, 4, 4, 3});
+    parameter.SetNormalizationConfig({
+        .mean = {0.5f, 0.5f},
+        .std = {0.5f, 0.5f, 0.5f},
+        .rescale_factor = 1.0f / 255.0f,
+    });
+    EXPECT_THAT(preprocessor.Preprocess(InputImage(dummy_bytes), parameter),
+                testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Std length mismatch on patchify path.
+  {
+    ImagePreprocessParameter parameter;
+    parameter.SetPatchifyConfig({.patch_width = 2,
+                                 .patch_height = 2,
+                                 .max_num_patches = 4,
+                                 .pooling_kernel_size = 1});
+    parameter.SetNormalizationConfig({
+        .mean = {0.5f, 0.5f, 0.5f},
+        .std = {0.5f, 0.5f},
+        .rescale_factor = 1.0f / 255.0f,
+    });
+    EXPECT_THAT(preprocessor.Preprocess(InputImage(dummy_bytes), parameter),
+                testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Zero std value returns InvalidArgumentError.
+  {
+    ImagePreprocessParameter parameter;
+    parameter.SetTargetDimensions({1, 4, 4, 3});
+    parameter.SetNormalizationConfig({
+        .mean = {0.5f, 0.5f, 0.5f},
+        .std = {0.5f, 0.0f, 0.5f},
+        .rescale_factor = 1.0f / 255.0f,
+    });
+    EXPECT_THAT(preprocessor.Preprocess(InputImage(dummy_bytes), parameter),
+                testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Unsupported target channel counts are rejected before allocation/indexing.
+  for (int invalid_channels : {-1, 0, 1, 2, 5}) {
+    ImagePreprocessParameter parameter;
+    parameter.SetTargetDimensions({1, 4, 4, invalid_channels});
+    EXPECT_THAT(preprocessor.Preprocess(InputImage(dummy_bytes), parameter),
+                testing::status::StatusIs(absl::StatusCode::kInvalidArgument))
+        << "Expected InvalidArgumentError for target_channels="
+        << invalid_channels;
+  }
+}
+
 }  // namespace
 }  // namespace litert::support
