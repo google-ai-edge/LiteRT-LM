@@ -15,6 +15,7 @@
 """Unit tests for the LiteRT-LM serve command."""
 
 import http.server
+import io
 import json
 import socket
 import sys
@@ -31,6 +32,24 @@ from absl.testing import parameterized
 mock_ffi = mock.MagicMock()
 mock_ffi.LogSeverity = type("LogSeverity", (), {})
 mock_ffi.set_min_log_severity = mock.Mock()
+
+
+class _FakeStatusCode:
+  OK = 0
+  INVALID_ARGUMENT = 3
+  NOT_FOUND = 5
+  INTERNAL = 13
+
+
+class _FakeLiteRtLmError(RuntimeError):
+
+  def __init__(self, message, *, status_code=None):
+    super().__init__(message)
+    self.status_code = status_code
+
+
+mock_ffi.StatusCode = _FakeStatusCode
+mock_ffi.LiteRtLmError = _FakeLiteRtLmError
 
 mock_benchmark = mock.MagicMock()
 mock_benchmark.Benchmark = type("Benchmark", (), {})
@@ -3543,6 +3562,254 @@ class ServeTest(parameterized.TestCase):
       self.assertIn('"reason": "max_output_tokens"', raw)
     finally:
       server.close_conversation()
+      server.shutdown()
+      thread.join()
+
+  def test_openai_errors_are_json(self):
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      req = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/chat/completions",
+          data=json.dumps({"input": "hi"}).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with self.assertRaises(urllib.error.HTTPError) as cm:
+        urllib.request.urlopen(req)
+      self.assertEqual(cm.exception.code, 400)
+      self.assertEqual(
+          cm.exception.headers.get("Content-Type"), "application/json"
+      )
+      body = json.loads(cm.exception.read().decode("utf-8"))
+      self.assertEqual(
+          body,
+          {
+              "error": {
+                  "message": "Missing model",
+                  "type": "invalid_request_error",
+                  "param": None,
+                  "code": None,
+              }
+          },
+      )
+
+      req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/unknown")
+      with self.assertRaises(urllib.error.HTTPError) as cm:
+        urllib.request.urlopen(req)
+      self.assertEqual(cm.exception.code, 404)
+      self.assertEqual(
+          cm.exception.headers.get("Content-Type"), "application/json"
+      )
+      body = json.loads(cm.exception.read().decode("utf-8"))
+      self.assertEqual(body["error"]["type"], "not_found_error")
+    finally:
+      server.shutdown()
+      thread.join()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="default_401_auth_error",
+          code=401,
+          kwargs={},
+          expected_error={
+              "message": "Unauthorized",
+              "type": "authentication_error",
+              "param": None,
+              "code": None,
+          },
+      ),
+      dict(
+          testcase_name="default_403_auth_error",
+          code=403,
+          kwargs={"message": "Forbidden access"},
+          expected_error={
+              "message": "Forbidden access",
+              "type": "authentication_error",
+              "param": None,
+              "code": None,
+          },
+      ),
+      dict(
+          testcase_name="500_server_error_with_explain",
+          code=500,
+          kwargs={
+              "message": "Internal\nFailure",
+              "explain": "Detailed\nerror\n",
+          },
+          expected_error={
+              "message": "Detailed\nerror",
+              "type": "server_error",
+              "param": None,
+              "code": None,
+          },
+      ),
+      dict(
+          testcase_name="custom_fields",
+          code=400,
+          kwargs={
+              "message": "Bad input",
+              "error_type": "custom_error",
+              "param": "messages",
+              "error_code": "invalid_value",
+          },
+          expected_error={
+              "message": "Bad input",
+              "type": "custom_error",
+              "param": "messages",
+              "code": "invalid_value",
+          },
+      ),
+  )
+  def test_openai_send_error_options(self, code, kwargs, expected_error):
+    handler = object.__new__(openai_handler.OpenAIHandler)
+    handler._headers_sent = False
+    handler.command = "POST"
+    handler.wfile = io.BytesIO()
+    handler.log_error = mock.MagicMock()
+    handler.send_response = mock.MagicMock()
+    handler.send_header = mock.MagicMock()
+    handler.end_headers = mock.MagicMock()
+
+    handler.send_error(code, **kwargs)
+
+    self.assertTrue(handler.headers_sent)
+    body = json.loads(handler.wfile.getvalue().decode("utf-8"))
+    self.assertEqual(body, {"error": expected_error})
+    handler.send_header.assert_any_call("Content-Type", "application/json")
+
+  def test_openai_send_error_head_omits_body(self):
+    handler = object.__new__(openai_handler.OpenAIHandler)
+    handler._headers_sent = False
+    handler.command = "HEAD"
+    handler.wfile = io.BytesIO()
+    handler.log_error = mock.MagicMock()
+    handler.send_response = mock.MagicMock()
+    handler.send_header = mock.MagicMock()
+    handler.end_headers = mock.MagicMock()
+
+    handler.send_error(404, "Not Found")
+
+    self.assertTrue(handler.headers_sent)
+    self.assertEqual(handler.wfile.getvalue(), b"")
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="chat_completions_invalid_argument",
+          path="/v1/chat/completions",
+          body={
+              "model": "gemma3-1b",
+              "messages": [{"role": "user", "content": "hi"}],
+              "stream": False,
+          },
+          failing_method="send_message_async",
+          error=_FakeLiteRtLmError(
+              "Input sequence length exceeds max.",
+              status_code=_FakeStatusCode.INVALID_ARGUMENT,
+          ),
+          expected_code=400,
+      ),
+      dict(
+          testcase_name="responses_invalid_argument",
+          path="/v1/responses",
+          body={"model": "gemma3-1b", "input": "hi", "stream": False},
+          failing_method="send_message",
+          error=_FakeLiteRtLmError(
+              "Input sequence length exceeds max.",
+              status_code=_FakeStatusCode.INVALID_ARGUMENT,
+          ),
+          expected_code=400,
+      ),
+      dict(
+          testcase_name="embeddings_invalid_argument",
+          path="/v1/embeddings",
+          body={"model": "embeddinggemma", "input": "hi"},
+          failing_method="compute_embedding_batch",
+          error=_FakeLiteRtLmError(
+              "Input sequence length exceeds max.",
+              status_code=_FakeStatusCode.INVALID_ARGUMENT,
+          ),
+          expected_code=400,
+      ),
+      dict(
+          testcase_name="responses_internal_error_stays_500",
+          path="/v1/responses",
+          body={"model": "gemma3-1b", "input": "hi", "stream": False},
+          failing_method="create_conversation",
+          error=_FakeLiteRtLmError(
+              "Input sequence length exceeds max.",
+              status_code=_FakeStatusCode.INTERNAL,
+          ),
+          expected_code=500,
+      ),
+      dict(
+          testcase_name="responses_plain_runtime_error_stays_500",
+          path="/v1/responses",
+          body={"model": "gemma3-1b", "input": "hi", "stream": False},
+          failing_method="create_conversation",
+          error=RuntimeError(
+              "INVALID_ARGUMENT: Input sequence length exceeds max."
+          ),
+          expected_code=500,
+      ),
+  )
+  def test_openai_inference_error_status(
+      self, path, body, failing_method, error, expected_code
+  ):
+    if path == "/v1/embeddings":
+      mock_embedding_engine = mock.MagicMock()
+      getattr(mock_embedding_engine, failing_method).side_effect = error
+      self.enter_context(
+          mock.patch.object(
+              openai_handler.OpenAIHandler,
+              "_get_embedding_engine",
+              return_value=mock_embedding_engine,
+          )
+      )
+    else:
+      mock_conv = mock.MagicMock()
+      mock_conv.__enter__.return_value = mock_conv
+      mock_conv.__exit__.return_value = False
+      mock_engine_instance = mock.MagicMock()
+      mock_engine_instance.create_conversation.return_value = mock_conv
+      if failing_method == "create_conversation":
+        mock_engine_instance.create_conversation.side_effect = error
+      else:
+        getattr(mock_conv, failing_method).side_effect = error
+      self.enter_context(
+          mock.patch.object(
+              openai_handler.OpenAIHandler,
+              "_get_engine",
+              return_value=mock_engine_instance,
+          )
+      )
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      req = urllib.request.Request(
+          f"http://127.0.0.1:{port}{path}",
+          data=json.dumps(body).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with self.assertRaises(urllib.error.HTTPError) as cm:
+        urllib.request.urlopen(req)
+      self.assertEqual(cm.exception.code, expected_code)
+      self.assertEqual(
+          cm.exception.headers.get("Content-Type"), "application/json"
+      )
+      error_body = json.loads(cm.exception.read().decode("utf-8"))["error"]
+      self.assertIn("Input sequence length exceeds max.", error_body["message"])
+      self.assertEqual(
+          error_body["type"],
+          "invalid_request_error" if expected_code == 400 else "server_error",
+      )
+    finally:
       server.shutdown()
       thread.join()
 
