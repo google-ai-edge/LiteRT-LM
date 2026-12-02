@@ -262,3 +262,50 @@ cc_test(
         "@com_google_absl//absl/strings:string_view",
     ],
 )
+
+cc_library(
+    name = "token_embedder_utils",
+    srcs = ["token_embedder_utils.cc"],
+    hdrs = ["token_embedder_utils.h"],
+    deps = [
+        ":tensor_utils",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_element_type",
+        "@litert//litert/cc:litert_macros",
+        "@litert//litert/cc:litert_ranked_tensor_type",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "//omni/base:litert_runner",
+        "//support/tokenizer",
+    ],
+)
+
+cc_test(
+    name = "token_embedder_utils_test",
+    srcs = ["token_embedder_utils_test.cc"],
+    deps = [
+        ":token_embedder_utils",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_element_type",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_layout",
+        "@litert//litert/cc:litert_ranked_tensor_type",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/cc:litert_tensor_buffer_types",
+        "//omni/base:mock_litert_runner",
+        "//support/tokenizer",
+        "//support/util:test_utils",
+    ],
+)
