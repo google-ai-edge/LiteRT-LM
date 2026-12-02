@@ -14,8 +14,10 @@
 
 #include "runtime/components/top_k_metal_sampler.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <random>
@@ -39,6 +41,7 @@
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
+#include "ml_drift/common/types.h"  // from @ml_drift
 #include "ml_drift/common/util.h"  // from @ml_drift
 #include "ml_drift/metal/common.h"  // from @ml_drift
 #include "ml_drift/metal/compute_task.h"  // from @ml_drift
@@ -46,10 +49,12 @@
 #include "ml_drift/metal/inference_context.h"  // from @ml_drift
 #include "ml_drift/metal/metal_spatial_tensor.h"  // from @ml_drift
 #include "litert/cc/internal/litert_handle.h"  // from @litert
+#include "litert/cc/litert_element_type.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_event.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "ml_drift_delegate/delegate/custom_event_metal.h"  // from @litert
 #include "runtime/components/sampler_params_util.h"
 #include "runtime/components/top_k_gpu_sampler.h"
@@ -77,6 +82,7 @@ using ::ml_drift::DataType;
 using ::ml_drift::GpuModelBuilder;
 using ::ml_drift::GPUOperation;
 using ::ml_drift::TensorDescriptor;
+using ::ml_drift::TensorStorageType;
 using ::ml_drift::TensorToGrid;
 using ::ml_drift::metal::ComputeTask;
 using MetalEnv = ::ml_drift::metal::Environment;
@@ -161,50 +167,207 @@ absl::StatusOr<std::unique_ptr<MetalEnv>> CreateMetalEnvFromLiteRtEnv(const Envi
   return std::make_unique<MetalEnv>(device);
 }
 
-::ml_drift::TensorDescriptor GetTensorDescriptor(const TensorBuffer* tensor_buffer) {
-  if (!tensor_buffer) {
-    return ::ml_drift::TensorDescriptor();
-  }
-  auto tensor_type_status = tensor_buffer->TensorType();
-  if (!tensor_type_status.HasValue()) {
-    return ::ml_drift::TensorDescriptor();
-  }
-  const auto& tensor_type = *tensor_type_status;
-  ::ml_drift::DataType type;
-  if (tensor_type.ElementType() == litert::ElementType::Float32) {
-    type = ::ml_drift::DataType::kFloat32;
-  } else if (tensor_type.ElementType() == litert::ElementType::Float16) {
-    type = ::ml_drift::DataType::kFloat16;
-  } else if (tensor_type.ElementType() == litert::ElementType::Int32) {
-    type = ::ml_drift::DataType::kInt32;
-  } else if (tensor_type.ElementType() == litert::ElementType::Bool) {
-    type = ::ml_drift::DataType::kBool;
+bool IsMetalBuffer(litert::TensorBufferType buffer_type) {
+  return buffer_type == litert::TensorBufferType::kMetalBuffer ||
+         buffer_type == litert::TensorBufferType::kMetalBufferFp16;
+}
+
+bool IsMetalTexture(litert::TensorBufferType buffer_type) {
+  return buffer_type == litert::TensorBufferType::kMetalTexture ||
+         buffer_type == litert::TensorBufferType::kMetalTextureFp16;
+}
+
+bool IsMetalFp16(litert::TensorBufferType buffer_type) {
+  return buffer_type == litert::TensorBufferType::kMetalBufferFp16 ||
+         buffer_type == litert::TensorBufferType::kMetalTextureFp16;
+}
+
+// Builds an ML Drift TensorDescriptor from a Metal TensorBuffer's type, buffer
+// kind, and shape. Rejects non-Metal buffer types (and kMetalBufferPacked unless
+// `allow_packed_buffer` is true and B == H == W == 1, where flat BHWC matches
+// DSHWBC4), unsupported element types, ranks > 4, and non-positive dimensions.
+absl::StatusOr<TensorDescriptor> GetTensorDescriptor(const TensorBuffer& tensor_buffer,
+                                                     bool allow_packed_buffer = false) {
+  LITERT_ASSIGN_OR_RETURN(const auto tensor_type, tensor_buffer.TensorType());
+  LITERT_ASSIGN_OR_RETURN(const auto buffer_type, tensor_buffer.BufferType());
+
+  TensorStorageType storage_type;
+  if (IsMetalTexture(buffer_type)) {
+    storage_type = TensorStorageType::kTexture2D;
+  } else if (IsMetalBuffer(buffer_type) ||
+             (allow_packed_buffer &&
+              buffer_type == litert::TensorBufferType::kMetalBufferPacked)) {
+    storage_type = TensorStorageType::kBuffer;
   } else {
-    // Unsupported type.
-    ABSL_LOG(ERROR) << "Unsupported tensor type: " << static_cast<int>(tensor_type.ElementType());
-    return ::ml_drift::TensorDescriptor();
+    return absl::InvalidArgumentError(absl::StrCat("Unsupported Metal buffer type: ",
+                                                   litert::BufferTypeToStringCC(buffer_type)));
   }
-  auto dims = tensor_type.Layout().Dimensions();
-  ::ml_drift::BHWC shape(
-      dims.size() > 3 ? dims[dims.size() - 4] : 1, dims.size() > 2 ? dims[dims.size() - 3] : 1,
-      dims.size() > 1 ? dims[dims.size() - 2] : 1, dims.size() > 0 ? dims[dims.size() - 1] : 1);
-  ::ml_drift::TensorDescriptor td(
-      type, ::ml_drift::TensorStorageType::kBuffer,
-      shape.b == 1 ? ::ml_drift::Layout::kHWC : ::ml_drift::Layout::kBHWC);
+
+  DataType data_type;
+  switch (tensor_type.ElementType()) {
+    case litert::ElementType::Float32:
+      data_type = IsMetalFp16(buffer_type) ? DataType::kFloat16 : DataType::kFloat32;
+      break;
+    case litert::ElementType::Float16:
+      data_type = DataType::kFloat16;
+      break;
+    case litert::ElementType::Int32:
+      data_type = DataType::kInt32;
+      break;
+    case litert::ElementType::Bool:
+      data_type = DataType::kBool;
+      break;
+    default:
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Unsupported tensor element type: ", static_cast<int>(tensor_type.ElementType())));
+  }
+
+  const auto dims = tensor_type.Layout().Dimensions();
+  if (dims.size() > 4) {
+    return absl::InvalidArgumentError(absl::StrCat("Unsupported tensor rank: ", dims.size()));
+  }
+  for (const int32_t dim : dims) {
+    if (dim <= 0) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Tensor dimensions must be positive, got ", dim));
+    }
+  }
+  // Match LiteRT's ML Drift delegate shape mapping (buffer_handler_utils.cc).
+  BHWC shape;
+  switch (dims.size()) {
+    case 0:
+      shape = BHWC(1, 1, 1, 1);
+      break;
+    case 1:
+      shape = BHWC(dims[0], 1, 1, 1);
+      break;
+    case 2:
+      shape = BHWC(dims[0], 1, 1, dims[1]);
+      break;
+    case 3:
+      shape = BHWC(dims[0], 1, dims[1], dims[2]);
+      break;
+    case 4:
+      shape = BHWC(dims[0], dims[1], dims[2], dims[3]);
+      break;
+  }
+  if (buffer_type == litert::TensorBufferType::kMetalBufferPacked &&
+      (shape.b != 1 || shape.h != 1 || shape.w != 1)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("kMetalBufferPacked is only supported when B == H == W == 1, got BHWC(",
+                     shape.b, ", ", shape.h, ", ", shape.w, ", ", shape.c, ")."));
+  }
+  const uint64_t slices = static_cast<uint64_t>(::ml_drift::DivideRoundUp(shape.c, 4));
+  const uint64_t pixel_bytes = 4 * static_cast<uint64_t>(::ml_drift::SizeOf(data_type));
+  uint64_t total_bytes = pixel_bytes;
+  for (const uint64_t factor : {static_cast<uint64_t>(shape.b), static_cast<uint64_t>(shape.h),
+                                static_cast<uint64_t>(shape.w), slices}) {
+    if (factor > std::numeric_limits<uint64_t>::max() / total_bytes) {
+      return absl::InvalidArgumentError("Tensor storage size overflows uint64_t.");
+    }
+    total_bytes *= factor;
+  }
+  TensorDescriptor td(data_type, storage_type,
+                      shape.b == 1 ? ::ml_drift::Layout::kHWC : ::ml_drift::Layout::kBHWC);
   td.SetBHWCShape(shape);
   return td;
 }
 
-absl::Status BindTensor(const TensorBuffer& tensor_buffer, ::ml_drift::ValueId tensor_id,
-                        ::ml_drift::metal::InferenceContext& inference_context,
-                        std::vector<::ml_drift::metal::MetalSpatialTensor>& shared_tensors) {
-  LITERT_ASSIGN_OR_RETURN(auto metal_buffer_handle, tensor_buffer.GetMetalBuffer());
-  id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)metal_buffer_handle;
-  shared_tensors.push_back(::ml_drift::metal::MetalSpatialTensor());
-  auto& shared_tensor = shared_tensors.back();
-  ABSL_RETURN_IF_ERROR(::ml_drift::metal::CreateTensorSharedBuffer(
-      buffer, GetTensorDescriptor(&tensor_buffer), &shared_tensor));
-  return inference_context.SetTensor(tensor_id, &shared_tensor);
+// Validates `tensor_buffer`'s underlying Metal resource against `expected_desc`
+// and `required_texture_usage`, and wraps it in `shared_tensor` without copying.
+absl::Status CreateSharedMetalTensor(const TensorBuffer& tensor_buffer,
+                                     const TensorDescriptor& expected_desc,
+                                     MetalSpatialTensor* shared_tensor,
+                                     MTLTextureUsage required_texture_usage,
+                                     bool allow_packed_buffer = false) {
+  LITERT_ASSIGN_OR_RETURN(const auto buffer_type, tensor_buffer.BufferType());
+  const TensorStorageType storage = expected_desc.GetStorageType();
+  const bool is_texture = storage == TensorStorageType::kTexture2D && IsMetalTexture(buffer_type);
+  const bool is_allowed_buffer =
+      storage == TensorStorageType::kBuffer &&
+      (IsMetalBuffer(buffer_type) ||
+       (allow_packed_buffer && buffer_type == litert::TensorBufferType::kMetalBufferPacked));
+  if (!is_texture && !is_allowed_buffer) {
+    return absl::InvalidArgumentError(absl::StrCat("Incompatible Metal buffer type ",
+                                                   litert::BufferTypeToStringCC(buffer_type),
+                                                   " for expected storage type."));
+  }
+  LITERT_ASSIGN_OR_RETURN(const size_t offset, tensor_buffer.Offset());
+  if (offset != 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Non-zero Metal tensor buffer offset is not supported: ", offset));
+  }
+  LITERT_ASSIGN_OR_RETURN(void* metal_handle, tensor_buffer.GetMetalBuffer());
+  if (metal_handle == nullptr) {
+    return absl::InvalidArgumentError("Metal tensor buffer returned null handle.");
+  }
+
+  if (is_texture) {
+    id<MTLTexture> texture = (__bridge id<MTLTexture>)metal_handle;
+    const std::vector<uint64_t> storage_dims = expected_desc.GetStorageDims();
+    const MTLPixelFormat expected_format = ::ml_drift::metal::DataTypeToPixelFormat(
+        expected_desc.GetDataType(), /*channels_count=*/4, /*normalized=*/false);
+    if (storage_dims.size() < 2 || expected_format == MTLPixelFormatInvalid ||
+        texture.textureType != MTLTextureType2D || texture.width != storage_dims[0] ||
+        texture.height != storage_dims[1] || texture.pixelFormat != expected_format ||
+        (texture.usage & required_texture_usage) != required_texture_usage) {
+      return absl::InvalidArgumentError(
+          "Metal texture dimensions, type, pixel format, or usage do not match tensor descriptor.");
+    }
+    return ::ml_drift::metal::CreateTensorSharedTexture(texture, expected_desc, shared_tensor);
+  }
+
+  id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)metal_handle;
+  if (buffer.length < expected_desc.GetMemorySizeInBytes()) {
+    return absl::InvalidArgumentError(absl::StrCat("Metal buffer is too small: ", buffer.length,
+                                                   " < ", expected_desc.GetMemorySizeInBytes()));
+  }
+  return ::ml_drift::metal::CreateTensorSharedBuffer(buffer, expected_desc, shared_tensor);
+}
+
+// Attempts to bind `logits_tensor`'s underlying Metal buffer or texture directly
+// to `shared_logits_tensor` when its buffer type, data type, shape, and Metal
+// resource size/format match `logits_tensor_desc`. Returns `true` on zero-copy
+// binding, `false` when the caller should fall back to CPU upload, or an error
+// if the Metal resource itself is invalid for `logits_tensor_desc`.
+absl::StatusOr<bool> TryBindZeroCopyLogits(const TensorBuffer& logits_tensor,
+                                           const TensorDescriptor& logits_tensor_desc,
+                                           MetalSpatialTensor* shared_logits_tensor) {
+  auto actual_desc = GetTensorDescriptor(logits_tensor);
+  if (!actual_desc.ok()) {
+    return false;
+  }
+  const DataType expected_logits_data_type = logits_tensor_desc.GetDataType();
+  if (actual_desc->GetStorageType() != logits_tensor_desc.GetStorageType() ||
+      actual_desc->GetDataType() != expected_logits_data_type ||
+      actual_desc->GetBHWCShape() != logits_tensor_desc.GetBHWCShape()) {
+    return false;
+  }
+  ABSL_RETURN_IF_ERROR(CreateSharedMetalTensor(
+      logits_tensor, logits_tensor_desc, shared_logits_tensor, MTLTextureUsageShaderRead));
+  return true;
+}
+
+// Validates `tensor_buffer` against `expected_desc` and wraps its underlying
+// Metal resource into `shared_tensor` without copying.
+absl::Status PrepareSharedMetalTensor(const TensorBuffer& tensor_buffer,
+                                      const TensorDescriptor& expected_desc,
+                                      MetalSpatialTensor* shared_tensor,
+                                      MTLTextureUsage required_texture_usage) {
+  // LiteRT Metal delegate allocates non-external model inputs (e.g. tokens,
+  // input_pos) as kMetalBufferPacked backed by PHWC4-sized MTLBuffers;
+  // GetTensorDescriptor restricts packed buffers to B == H == W == 1 (where flat
+  // BHWC matches DSHWBC4), and CreateSharedMetalTensor verifies buffer length.
+  ABSL_ASSIGN_OR_RETURN(const TensorDescriptor actual_desc,
+                        GetTensorDescriptor(tensor_buffer, /*allow_packed_buffer=*/true));
+  if (actual_desc.GetStorageType() != expected_desc.GetStorageType() ||
+      actual_desc.GetDataType() != expected_desc.GetDataType() ||
+      actual_desc.GetBHWCShape() != expected_desc.GetBHWCShape()) {
+    return absl::InvalidArgumentError(
+        "Input handling tensor descriptor does not match compiled input handling graph.");
+  }
+  return CreateSharedMetalTensor(tensor_buffer, expected_desc, shared_tensor,
+                                 required_texture_usage, /*allow_packed_buffer=*/true);
 }
 
 // Waits for a command buffer to complete without putting the waiting thread to sleep on arm64.
@@ -343,10 +506,6 @@ absl::Status TopKMetalSampler::InitSampling() {
       CreateTensor(metal_env_->device(), logits_tensor_desc_, logits_metal_tensor_.get()));
   create_info_copy.external_mutable_tensors[logits_id_] = logits_tensor_desc_;
 
-  staging_logits_buffer_ =
-      [metal_env_->device() newBufferWithLength:logits_metal_tensor_->GetMemorySizeInBytes()
-                                        options:MTLResourceStorageModeShared];
-
   constraint_mask_ = std::make_unique<MetalSpatialTensor>();
   ABSL_RETURN_IF_ERROR(CreateTensor(metal_env_->device(), constraint_mask_handle.tensor_desc,
                                     constraint_mask_.get()));
@@ -437,48 +596,72 @@ absl::Status TopKMetalSampler::SampleToIdAndScoreBuffer(const TensorBuffer& logi
   ABSL_ASSIGN_OR_RETURN(const std::vector<float> float_params,
                         CreateFloatParams(sampler_params_, uniforms, params_f32_->Channels()));
 
-  // Try direct Metal buffer access to avoid CPU roundtrip
-  MetalSpatialTensor shared_logits_tensor;
-  bool use_zero_copy = false;
-  auto metal_buffer_handle = logits_tensor.GetMetalBuffer();
-  if (metal_buffer_handle.HasValue()) {
-    id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)metal_buffer_handle.Value();
-    if (absl::Status status = ::ml_drift::metal::CreateTensorSharedBuffer(
-            buffer, logits_tensor_desc_, &shared_logits_tensor);
-        status.ok()) {
-      ABSL_RETURN_IF_ERROR(sampling_->SetTensor(logits_id_, &shared_logits_tensor));
-      use_zero_copy = true;
-    }
-  }
-
   @autoreleasepool {
-    // Use persistent command queue
-    id<MTLCommandBuffer> command_buffer = [command_queue_ commandBuffer];
-
-    if (logits_tensor.IsMetalMemory() && logits_tensor.HasEvent()) {
-      LITERT_ASSIGN_OR_RETURN(auto event, logits_tensor.GetEvent());
-      LITERT_ASSIGN_OR_RETURN(void* native_event, event.GetCustomNativeEvent());
-      static_cast<litert::ml_drift::CustomEventMetal*>(native_event)->EncodeWait(command_buffer);
+    // Try direct Metal memory access (buffer or texture) to avoid CPU roundtrip.
+    MetalSpatialTensor shared_logits_tensor;
+    ABSL_ASSIGN_OR_RETURN(
+        const bool use_zero_copy,
+        TryBindZeroCopyLogits(logits_tensor, logits_tensor_desc_, &shared_logits_tensor));
+    if (use_zero_copy) {
+      ABSL_RETURN_IF_ERROR(sampling_->SetTensor(logits_id_, &shared_logits_tensor));
     }
 
-    // Fallback to copy if zero-copy is not possible
+    // Fallback to CPU repack + upload if zero-copy is not possible:
+    // 1) TensorBufferScopedLock(kRead) waits on any event attached to `logits_tensor`.
+    // 2) WriteData() synchronously copies `upload_desc` into a Metal staging buffer and
+    //    commits its blit on `command_queue_` before `command_buffer` is created below,
+    //    so Metal's FIFO queue ordering guarantees the upload completes before sampling.
     if (!use_zero_copy) {
+      LITERT_ASSIGN_OR_RETURN(auto tensor_type, logits_tensor.TensorType());
+      TensorDescriptor upload_desc = logits_tensor_desc_;
+      const DataType upload_data_type = upload_desc.GetDataType();
+      // TensorDescriptor::UploadData(const float*) converts Float32 to either kFloat32 or
+      // kFloat16, whereas UploadData(const ml_drift::half*) only supports kFloat16 (it does
+      // not widen half to kFloat32).
+      const bool is_f32 =
+          tensor_type.ElementType() == litert::ElementType::Float32 &&
+          (upload_data_type == DataType::kFloat32 || upload_data_type == DataType::kFloat16);
+      const bool is_f16 = tensor_type.ElementType() == litert::ElementType::Float16 &&
+                          upload_data_type == DataType::kFloat16;
+      if (!is_f32 && !is_f16) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Unsupported logits element type: ", static_cast<int>(tensor_type.ElementType())));
+      }
+      const int64_t expected_elements = upload_desc.GetBHWDCShape().DimensionsProduct();
+      LITERT_ASSIGN_OR_RETURN(const size_t actual_elements, tensor_type.Layout().NumElements());
+      LITERT_ASSIGN_OR_RETURN(const size_t packed_size, logits_tensor.PackedSize());
+      const size_t element_size = is_f32 ? sizeof(float) : sizeof(::ml_drift::half);
+      if (expected_elements <= 0 ||
+          actual_elements != static_cast<size_t>(expected_elements) ||
+          packed_size / element_size < static_cast<size_t>(expected_elements)) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Logits tensor size mismatch: expected ", expected_elements, " elements (",
+            static_cast<size_t>(expected_elements) * element_size, " bytes), got ", actual_elements,
+            " elements (", packed_size, " packed bytes)."));
+      }
       LITERT_ASSIGN_OR_RETURN(
           auto lock_and_addr,
           TensorBufferScopedLock::Create(logits_tensor, TensorBuffer::LockMode::kRead));
-      const void* logits_data = lock_and_addr.second;
-      memcpy([staging_logits_buffer_ contents], logits_data,
-             logits_metal_tensor_->GetMemorySizeInBytes());
-
-      id<MTLBlitCommandEncoder> blit_encoder = [command_buffer blitCommandEncoder];
-      [blit_encoder copyFromBuffer:staging_logits_buffer_
-                      sourceOffset:0
-                          toBuffer:logits_metal_tensor_->GetBufferHandle()
-                 destinationOffset:0
-                              size:logits_metal_tensor_->GetMemorySizeInBytes()];
-      [blit_encoder endEncoding];
-
+      if (lock_and_addr.second == nullptr) {
+        return absl::InvalidArgumentError("Locked logits tensor buffer returned null address.");
+      }
+      if (is_f32) {
+        upload_desc.UploadData(static_cast<const float*>(lock_and_addr.second));
+      } else {
+        upload_desc.UploadData(static_cast<const ::ml_drift::half*>(lock_and_addr.second));
+      }
+      ABSL_RETURN_IF_ERROR(logits_metal_tensor_->WriteData(
+          command_queue_, upload_desc.GetData().data(), /*wait_for_completion=*/false));
       ABSL_RETURN_IF_ERROR(sampling_->SetTensor(logits_id_, logits_metal_tensor_.get()));
+    }
+
+    // Use persistent command queue
+    id<MTLCommandBuffer> command_buffer = [command_queue_ commandBuffer];
+
+    if (use_zero_copy && logits_tensor.IsMetalMemory() && logits_tensor.HasEvent()) {
+      LITERT_ASSIGN_OR_RETURN(auto event, logits_tensor.GetEvent());
+      LITERT_ASSIGN_OR_RETURN(void* native_event, event.GetCustomNativeEvent());
+      static_cast<litert::ml_drift::CustomEventMetal*>(native_event)->EncodeWait(command_buffer);
     }
 
     // Update params
@@ -581,8 +764,6 @@ absl::Status TopKMetalSampler::SetInferenceFuncAndInputTensors(
   }
 
   LITERT_RETURN_IF_ERROR(ids_tensor != nullptr);
-  next_ids_tensor_ = TensorBuffer::WrapCObject(
-      litert_env_.GetHolder(), ids_tensor->Get(), litert::OwnHandle::kNo);
   LITERT_RETURN_IF_ERROR(prev_input_positions_tensor != nullptr);
   LITERT_RETURN_IF_ERROR(input_positions_tensor != nullptr);
   if (mask_tensor == nullptr) {
@@ -596,7 +777,29 @@ absl::Status TopKMetalSampler::SetInferenceFuncAndInputTensors(
     LITERT_RETURN_IF_ERROR(prev_param_tensor != nullptr);
   }
 
+  const bool has_mask = mask_tensor != nullptr;
+  const bool has_param = param_tensor != nullptr;
+
+  std::unique_ptr<::ml_drift::metal::InferenceContext> new_input_handling;
+  std::vector<::ml_drift::ValueId> new_input_handling_ids;
+  std::vector<TensorDescriptor> new_input_handling_descs;
   if (input_handling_ == nullptr) {
+    ABSL_ASSIGN_OR_RETURN(const TensorDescriptor ids_desc,
+                          GetTensorDescriptor(*ids_tensor, /*allow_packed_buffer=*/true));
+    ABSL_ASSIGN_OR_RETURN(
+        const TensorDescriptor input_pos_desc,
+        GetTensorDescriptor(*input_positions_tensor, /*allow_packed_buffer=*/true));
+    TensorDescriptor mask_desc;
+    if (has_mask) {
+      ABSL_ASSIGN_OR_RETURN(mask_desc,
+                            GetTensorDescriptor(*mask_tensor, /*allow_packed_buffer=*/true));
+    }
+    TensorDescriptor param_desc;
+    if (has_param) {
+      ABSL_ASSIGN_OR_RETURN(param_desc,
+                            GetTensorDescriptor(*param_tensor, /*allow_packed_buffer=*/true));
+    }
+
     ::ml_drift::GpuModelBuilder::TensorHandle last_output_token_handle;
     ::ml_drift::GpuModelBuilder::TensorHandle input_token_handle;
     ::ml_drift::GpuModelBuilder::TensorHandle prev_input_position_handle;
@@ -608,12 +811,11 @@ absl::Status TopKMetalSampler::SetInferenceFuncAndInputTensors(
     ABSL_ASSIGN_OR_RETURN(
         auto input_handling_model,
         CreateInputHandlingModel(
-            tokens_ids_->GetDescriptor(), GetTensorDescriptor(ids_tensor),
-            GetTensorDescriptor(input_positions_tensor), GetTensorDescriptor(mask_tensor),
-            GetTensorDescriptor(param_tensor), &last_output_token_handle, &input_token_handle,
-            &prev_input_position_handle, &input_position_handle,
-            mask_tensor ? &prev_mask_handle : nullptr, mask_tensor ? &mask_handle : nullptr,
-            param_tensor ? &prev_param_handle : nullptr, param_tensor ? &param_handle : nullptr));
+            tokens_ids_->GetDescriptor(), ids_desc, input_pos_desc, mask_desc, param_desc,
+            &last_output_token_handle, &input_token_handle, &prev_input_position_handle,
+            &input_position_handle, has_mask ? &prev_mask_handle : nullptr,
+            has_mask ? &mask_handle : nullptr, has_param ? &prev_param_handle : nullptr,
+            has_param ? &param_handle : nullptr));
 
     ::ml_drift::CreateGpuModelInfo input_handling_create_info = create_info_;
     input_handling_create_info.external_immutable_tensors.clear();
@@ -626,58 +828,107 @@ absl::Status TopKMetalSampler::SetInferenceFuncAndInputTensors(
         prev_input_position_handle.tensor_desc;
     input_handling_create_info.external_mutable_tensors[input_position_handle.id] =
         input_position_handle.tensor_desc;
-    if (mask_tensor) {
+    if (has_mask) {
       input_handling_create_info.external_mutable_tensors[prev_mask_handle.id] =
           prev_mask_handle.tensor_desc;
       input_handling_create_info.external_mutable_tensors[mask_handle.id] = mask_handle.tensor_desc;
     }
-    if (param_tensor) {
+    if (has_param) {
       input_handling_create_info.external_mutable_tensors[prev_param_handle.id] =
           prev_param_handle.tensor_desc;
       input_handling_create_info.external_mutable_tensors[param_handle.id] =
           param_handle.tensor_desc;
     }
 
-    auto input_handling = std::make_unique<::ml_drift::metal::InferenceContext>(
-        ::ml_drift::metal::InferenceContext());
-    ABSL_RETURN_IF_ERROR(input_handling->InitFromGpuModel(input_handling_create_info,
-                                                          &input_handling_model, metal_env_.get()));
-    input_handling_ = std::move(input_handling);
-    input_handling_ids_ = {last_output_token_handle.id, input_token_handle.id,
-                           prev_input_position_handle.id, input_position_handle.id};
-    if (mask_tensor) {
-      input_handling_ids_.push_back(prev_mask_handle.id);
-      input_handling_ids_.push_back(mask_handle.id);
+    new_input_handling = std::make_unique<::ml_drift::metal::InferenceContext>();
+    ABSL_RETURN_IF_ERROR(new_input_handling->InitFromGpuModel(
+        input_handling_create_info, &input_handling_model, metal_env_.get()));
+    new_input_handling_ids = {last_output_token_handle.id, input_token_handle.id,
+                              prev_input_position_handle.id, input_position_handle.id};
+    new_input_handling_descs = {ids_desc, input_pos_desc, input_pos_desc};
+    if (has_mask) {
+      new_input_handling_ids.push_back(prev_mask_handle.id);
+      new_input_handling_ids.push_back(mask_handle.id);
+      new_input_handling_descs.push_back(mask_desc);
+      new_input_handling_descs.push_back(mask_desc);
     }
-    if (param_tensor) {
-      input_handling_ids_.push_back(prev_param_handle.id);
-      input_handling_ids_.push_back(param_handle.id);
+    if (has_param) {
+      new_input_handling_ids.push_back(prev_param_handle.id);
+      new_input_handling_ids.push_back(param_handle.id);
+      new_input_handling_descs.push_back(param_desc);
+      new_input_handling_descs.push_back(param_desc);
     }
+  } else if (has_mask != input_handling_has_mask_ || has_param != input_handling_has_param_) {
+    return absl::InvalidArgumentError(
+        "Optional input handling tensors (mask/param) cannot change after initialization.");
   }
 
-  shared_tensors_.clear();
-  shared_tensors_.reserve(input_handling_ids_.size());
-  ABSL_RETURN_IF_ERROR(input_handling_->SetTensor(input_handling_ids_[0], tokens_ids_.get()));
-  ABSL_RETURN_IF_ERROR(
-      BindTensor(*ids_tensor, input_handling_ids_[1], *input_handling_, shared_tensors_));
-  ABSL_RETURN_IF_ERROR(BindTensor(*prev_input_positions_tensor, input_handling_ids_[2],
-                                  *input_handling_, shared_tensors_));
-  ABSL_RETURN_IF_ERROR(BindTensor(*input_positions_tensor, input_handling_ids_[3], *input_handling_,
-                                  shared_tensors_));
-  size_t idx = 4;
-  if (mask_tensor != nullptr) {
-    ABSL_RETURN_IF_ERROR(
-        BindTensor(*prev_mask_tensor, input_handling_ids_[idx], *input_handling_, shared_tensors_));
-    ABSL_RETURN_IF_ERROR(
-        BindTensor(*mask_tensor, input_handling_ids_[idx + 1], *input_handling_, shared_tensors_));
-    idx += 2;
+  ::ml_drift::metal::InferenceContext& target_input_handling =
+      new_input_handling ? *new_input_handling : *input_handling_;
+  const std::vector<::ml_drift::ValueId>& target_ids =
+      new_input_handling ? new_input_handling_ids : input_handling_ids_;
+  const std::vector<TensorDescriptor>& target_descs =
+      new_input_handling ? new_input_handling_descs : input_handling_descs_;
+
+  struct InputTensorBinding {
+    const TensorBuffer* buffer;
+    MTLTextureUsage required_texture_usage;
+  };
+  std::vector<InputTensorBinding> input_bindings = {
+      {ids_tensor, MTLTextureUsageShaderWrite},
+      {prev_input_positions_tensor, MTLTextureUsageShaderRead},
+      {input_positions_tensor, MTLTextureUsageShaderWrite},
+  };
+  if (has_mask) {
+    input_bindings.push_back({prev_mask_tensor, MTLTextureUsageShaderRead});
+    input_bindings.push_back({mask_tensor, MTLTextureUsageShaderWrite});
   }
-  if (param_tensor != nullptr) {
-    ABSL_RETURN_IF_ERROR(BindTensor(*prev_param_tensor, input_handling_ids_[idx], *input_handling_,
-                                    shared_tensors_));
-    ABSL_RETURN_IF_ERROR(
-        BindTensor(*param_tensor, input_handling_ids_[idx + 1], *input_handling_, shared_tensors_));
+  if (has_param) {
+    input_bindings.push_back({prev_param_tensor, MTLTextureUsageShaderRead});
+    input_bindings.push_back({param_tensor, MTLTextureUsageShaderWrite});
   }
+
+  // Validate and wrap all Metal tensors before mutating `target_input_handling` so an early
+  // error cannot leave dangling tensor pointers in an existing `input_handling_` context.
+  std::vector<::ml_drift::metal::MetalSpatialTensor> new_shared_tensors(input_bindings.size());
+  for (size_t i = 0; i < input_bindings.size(); ++i) {
+    ABSL_RETURN_IF_ERROR(PrepareSharedMetalTensor(*input_bindings[i].buffer, target_descs[i],
+                                                  &new_shared_tensors[i],
+                                                  input_bindings[i].required_texture_usage));
+  }
+
+  // Disable input handling on any partial SetTensor failure when re-binding an existing
+  // `input_handling_` context so stale pointers to destroyed `new_shared_tensors` are never used.
+  auto disable_input_handling_on_error = [&]() {
+    if (!new_input_handling) {
+      run_inference_func_ = nullptr;
+      run_inference_arg_ = nullptr;
+      next_ids_tensor_.reset();
+    }
+  };
+  if (absl::Status status = target_input_handling.SetTensor(target_ids[0], tokens_ids_.get());
+      !status.ok()) {
+    disable_input_handling_on_error();
+    return status;
+  }
+  for (size_t i = 0; i < new_shared_tensors.size(); ++i) {
+    if (absl::Status status =
+            target_input_handling.SetTensor(target_ids[i + 1], &new_shared_tensors[i]);
+        !status.ok()) {
+      disable_input_handling_on_error();
+      return status;
+    }
+  }
+  if (new_input_handling) {
+    input_handling_ = std::move(new_input_handling);
+    input_handling_ids_ = std::move(new_input_handling_ids);
+    input_handling_descs_ = std::move(new_input_handling_descs);
+    input_handling_has_mask_ = has_mask;
+    input_handling_has_param_ = has_param;
+  }
+  shared_tensors_ = std::move(new_shared_tensors);
+  next_ids_tensor_ = TensorBuffer::WrapCObject(
+      litert_env_.GetHolder(), ids_tensor->Get(), litert::OwnHandle::kNo);
   run_inference_func_ = run_inference_func;
   run_inference_arg_ = arg;
 
