@@ -310,6 +310,10 @@ absl::Status SetEmbeddingFlag(EmbeddingLiteRtLmSettings* settings,
   } else if (name == "audio_backend") {
     settings->audio_backend =
         value.empty() ? std::nullopt : std::make_optional(std::string(value));
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+  } else if (name == "apple_coreai_compute_unit") {
+    settings->apple_coreai_compute_unit = std::string(value);
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
   } else if (name == "normalize") {
     settings->normalize = ParseBool(value);
   } else if (name == "use_mmap") {
@@ -467,6 +471,24 @@ absl::Status RunEmbedding(const EmbeddingLiteRtLmSettings& run_settings,
     settings.GetMutableMainExecutorSettings().SetLitertCompilerLibDir(
         run_settings.compiler_library_dir);
   }
+
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+  if (!run_settings.apple_coreai_compute_unit.empty()) {
+    LITERT_ASSIGN_OR_RETURN(const AppleCoreAiComputeUnit compute_unit,
+                            GetAppleCoreAiComputeUnitFromString(
+                                run_settings.apple_coreai_compute_unit));
+    settings.GetMutableMainExecutorSettings().SetAppleCoreAiComputeUnit(
+        compute_unit);
+    if (settings.GetMutableVisionExecutorSettings().has_value()) {
+      settings.GetMutableVisionExecutorSettings()->SetAppleCoreAiComputeUnit(
+          compute_unit);
+    }
+    if (settings.GetMutableAudioExecutorSettings().has_value()) {
+      settings.GetMutableAudioExecutorSettings()->SetAppleCoreAiComputeUnit(
+          compute_unit);
+    }
+  }
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 
   if (backend == Backend::CPU) {
     const int num_cpu_threads = run_settings.num_cpu_threads;

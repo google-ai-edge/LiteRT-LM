@@ -87,6 +87,12 @@ cc_library(
     name = "executor_settings_base",
     srcs = ["executor_settings_base.cc"],
     hdrs = ["executor_settings_base.h"],
+    defines = select({
+        "//build_config:enable_apple_coreai": [
+            "LITERT_LM_APPLE_COREAI_ENABLED",
+        ],
+        "//conditions:default": [],
+    }),
     deps = [
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:no_destructor",
@@ -239,7 +245,13 @@ cc_library(
         "@litert//tflite/delegates/xnnpack:xnnpack_delegate_hdrs_only",
         "@litert//tflite/schema:schema_fbs",
         "@litert//tflite/types:half",
-    ],
+    ] + select({
+        "//build_config:enable_apple_coreai": [
+            "@litert//litert/cc/options:litert_apple_coreai_options",
+            "@litert//litert/tools/flags/vendors:apple_coreai_flags",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 # Flags to configure the static GPU accelerator backend for Apple targets (iOS and macOS)
@@ -1035,7 +1047,12 @@ cc_test(
         "//runtime/util:scoped_file",
         "//runtime/util:test_utils",
         "@litert//tflite/schema:schema_fbs",
-    ],
+    ] + select({
+        "//build_config:enable_apple_coreai": [
+            "@litert//litert/cc/options:litert_apple_coreai_options",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 cc_library(

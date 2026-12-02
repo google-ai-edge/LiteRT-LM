@@ -25,6 +25,9 @@
 #include <memory>
 #include <optional>
 #include <string>
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+#include <system_error>  // NOLINT
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include <utility>
 #include <variant>
 #include <vector>
@@ -32,6 +35,9 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+#include "absl/flags/flag.h"  // from @com_google_absl
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
@@ -52,6 +58,10 @@
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+#include "litert/cc/options/litert_apple_coreai_options.h"  // from @litert
+#include "litert/tools/flags/vendors/apple_coreai_flags.h"  // from @litert
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include "litert/cc/options/litert_cpu_options.h"  // from @litert
 #include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #if !defined(LITERT_DISABLE_NPU)
@@ -2986,6 +2996,185 @@ TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
       local_mask_signatures, local_vision_bidirectional_params, &bool_host_mask,
       &bool_host_mask));
 }
+
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     SetAppleCoreAiOptions_DefaultsToNeuralEngineWhenUnset) {
+  absl::SetFlag(&FLAGS_apple_coreai_compute_unit, std::nullopt);
+  absl::SetFlag(&FLAGS_apple_coreai_model_cache_directory, "");
+  absl::SetFlag(&FLAGS_apple_coreai_keep_model_cache, std::nullopt);
+
+  DummyExecutorSettings executor_settings;
+  LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
+
+  EXPECT_OK(SetAppleCoreAiOptions(executor_settings, options));
+
+  using ComputeUnit = litert::apple_coreai::AppleCoreAiOptions::ComputeUnit;
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto& apple_options,
+      options.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+  EXPECT_THAT(apple_options.GetComputeUnit(),
+              ::testing::litert::IsOkAndHolds(ComputeUnit::kNeuralEngine));
+  EXPECT_THAT(apple_options.GetModelCacheDirectory(),
+              ::testing::litert::IsOkAndHolds(""));
+  EXPECT_THAT(apple_options.GetKeepModelCache(),
+              ::testing::litert::IsOkAndHolds(false));
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     SetAppleCoreAiOptions_PlumbsCacheDirAndLitertVendorFlags) {
+  using ComputeUnit = litert::apple_coreai::AppleCoreAiOptions::ComputeUnit;
+  const std::filesystem::path base_cache_dir =
+      std::filesystem::path(::testing::TempDir()) /
+      "set_apple_coreai_options_cache_test";
+  std::error_code ec;
+  std::filesystem::remove_all(base_cache_dir, ec);
+
+  // 1. Generic ExecutorSettingsBase::SetCacheDir is plumbed and created when
+  // LiteRT vendor flag is unset, and defaults keep_model_cache to true.
+  absl::SetFlag(&FLAGS_apple_coreai_compute_unit, std::nullopt);
+  absl::SetFlag(&FLAGS_apple_coreai_model_cache_directory, "");
+  absl::SetFlag(&FLAGS_apple_coreai_keep_model_cache, std::nullopt);
+  const std::filesystem::path executor_cache_dir =
+      base_cache_dir / "executor_cache" / "nested";
+  {
+    DummyExecutorSettings executor_settings;
+    executor_settings.SetCacheDir(executor_cache_dir.string());
+    LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
+    EXPECT_OK(SetAppleCoreAiOptions(executor_settings, options));
+    EXPECT_TRUE(std::filesystem::is_directory(executor_cache_dir));
+
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto& apple_options,
+        options.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+    EXPECT_THAT(apple_options.GetComputeUnit(),
+                ::testing::litert::IsOkAndHolds(ComputeUnit::kNeuralEngine));
+    EXPECT_THAT(apple_options.GetModelCacheDirectory(),
+                ::testing::litert::IsOkAndHolds(executor_cache_dir.string()));
+    EXPECT_THAT(apple_options.GetKeepModelCache(),
+                ::testing::litert::IsOkAndHolds(true));
+  }
+
+  // 2. LiteRT vendor flags (--apple_coreai_compute_unit,
+  // --apple_coreai_model_cache_directory, and --apple_coreai_keep_model_cache)
+  // override the defaults.
+  const std::pair<absl::string_view, ComputeUnit> cases[] = {
+      {"auto", ComputeUnit::kAuto},
+      {"cpu", ComputeUnit::kCpu},
+      {"gpu", ComputeUnit::kGpu},
+      {"neural_engine", ComputeUnit::kNeuralEngine},
+  };
+  for (const auto& [unit_str, expected_unit] : cases) {
+    const std::filesystem::path unit_cache_dir =
+        base_cache_dir / std::string(unit_str) / "nested";
+    ASSERT_FALSE(std::filesystem::exists(unit_cache_dir));
+
+    absl::SetFlag(&FLAGS_apple_coreai_compute_unit, expected_unit);
+    absl::SetFlag(&FLAGS_apple_coreai_model_cache_directory,
+                  unit_cache_dir.string());
+    absl::SetFlag(&FLAGS_apple_coreai_keep_model_cache, std::nullopt);
+
+    DummyExecutorSettings executor_settings;
+    LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
+    EXPECT_OK(SetAppleCoreAiOptions(executor_settings, options));
+    EXPECT_TRUE(std::filesystem::is_directory(unit_cache_dir));
+
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto& apple_options,
+        options.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+    EXPECT_THAT(apple_options.GetComputeUnit(),
+                ::testing::litert::IsOkAndHolds(expected_unit));
+    EXPECT_THAT(apple_options.GetModelCacheDirectory(),
+                ::testing::litert::IsOkAndHolds(unit_cache_dir.string()));
+    EXPECT_THAT(apple_options.GetKeepModelCache(),
+                ::testing::litert::IsOkAndHolds(true));
+  }
+
+  // Explicit --apple_coreai_keep_model_cache=false overrides cache_dir default.
+  {
+    absl::SetFlag(&FLAGS_apple_coreai_compute_unit, std::nullopt);
+    absl::SetFlag(&FLAGS_apple_coreai_model_cache_directory, "");
+    absl::SetFlag(&FLAGS_apple_coreai_keep_model_cache, false);
+    DummyExecutorSettings executor_settings;
+    executor_settings.SetCacheDir(executor_cache_dir.string());
+    LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
+    EXPECT_OK(SetAppleCoreAiOptions(executor_settings, options));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto& apple_options,
+        options.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+    EXPECT_THAT(apple_options.GetKeepModelCache(),
+                ::testing::litert::IsOkAndHolds(false));
+  }
+
+  // 3. The ":nocache" sentinel on ExecutorSettingsBase is ignored and not
+  // created as a directory, and keep_model_cache defaults to false.
+  {
+    absl::SetFlag(&FLAGS_apple_coreai_compute_unit, std::nullopt);
+    absl::SetFlag(&FLAGS_apple_coreai_model_cache_directory, "");
+    absl::SetFlag(&FLAGS_apple_coreai_keep_model_cache, std::nullopt);
+    DummyExecutorSettings executor_settings;
+    executor_settings.SetCacheDir(":nocache");
+    LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
+    EXPECT_OK(SetAppleCoreAiOptions(executor_settings, options));
+
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto& apple_options,
+        options.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+    EXPECT_THAT(apple_options.GetModelCacheDirectory(),
+                ::testing::litert::IsOkAndHolds(""));
+    EXPECT_THAT(apple_options.GetKeepModelCache(),
+                ::testing::litert::IsOkAndHolds(false));
+  }
+
+  absl::SetFlag(&FLAGS_apple_coreai_compute_unit, std::nullopt);
+  absl::SetFlag(&FLAGS_apple_coreai_model_cache_directory, "");
+  absl::SetFlag(&FLAGS_apple_coreai_keep_model_cache, std::nullopt);
+  std::filesystem::remove_all(base_cache_dir, ec);
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     SetAppleCoreAiOptions_UsesExecutorSettingsComputeUnit) {
+  using ComputeUnit = litert::apple_coreai::AppleCoreAiOptions::ComputeUnit;
+  absl::SetFlag(&FLAGS_apple_coreai_compute_unit, std::nullopt);
+  absl::SetFlag(&FLAGS_apple_coreai_model_cache_directory, "");
+  absl::SetFlag(&FLAGS_apple_coreai_keep_model_cache, std::nullopt);
+
+  const std::pair<AppleCoreAiComputeUnit, ComputeUnit> cases[] = {
+      {AppleCoreAiComputeUnit::AUTO, ComputeUnit::kAuto},
+      {AppleCoreAiComputeUnit::CPU, ComputeUnit::kCpu},
+      {AppleCoreAiComputeUnit::GPU, ComputeUnit::kGpu},
+      {AppleCoreAiComputeUnit::NEURAL_ENGINE, ComputeUnit::kNeuralEngine},
+  };
+  for (const auto& [setting, expected_unit] : cases) {
+    DummyExecutorSettings executor_settings;
+    executor_settings.SetAppleCoreAiComputeUnit(setting);
+    LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
+    EXPECT_OK(SetAppleCoreAiOptions(executor_settings, options));
+
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto& apple_options,
+        options.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+    EXPECT_THAT(apple_options.GetComputeUnit(),
+                ::testing::litert::IsOkAndHolds(expected_unit));
+  }
+
+  // An explicit --apple_coreai_compute_unit still overrides the setting.
+  absl::SetFlag(&FLAGS_apple_coreai_compute_unit, ComputeUnit::kCpu);
+  {
+    DummyExecutorSettings executor_settings;
+    executor_settings.SetAppleCoreAiComputeUnit(AppleCoreAiComputeUnit::GPU);
+    LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
+    EXPECT_OK(SetAppleCoreAiOptions(executor_settings, options));
+
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto& apple_options,
+        options.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+    EXPECT_THAT(apple_options.GetComputeUnit(),
+                ::testing::litert::IsOkAndHolds(ComputeUnit::kCpu));
+  }
+  absl::SetFlag(&FLAGS_apple_coreai_compute_unit, std::nullopt);
+}
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 
 TEST(ModelContainsSdpaTest, ReturnsTrueForCustomSdpa) {
   tflite::ModelT model;

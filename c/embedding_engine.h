@@ -253,6 +253,25 @@ LiteRtLmStatusCode litert_lm_embedding_engine_settings_set_activation_data_type(
     LiteRtLmEmbeddingEngineSettings* settings,
     LiteRtLmActivationDataType activation_data_type);
 
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+// Sets the compute unit that the Apple CoreAI runtime prefers for the NPU
+// backend, for the main, vision and audio executors. If unset, the Neural
+// Engine is preferred.
+//
+// @param settings The embedding engine settings.
+// @param compute_unit One of "auto", "cpu", "gpu" or "neural_engine"
+//   (case-insensitive).
+// @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
+//   `settings` or `compute_unit` is NULL or `compute_unit` is not a known
+//   compute unit.
+//
+// Added in version 1.0.0.
+LITERT_LM_C_API_EXPORT
+LiteRtLmStatusCode
+litert_lm_embedding_engine_settings_set_apple_coreai_compute_unit(
+    LiteRtLmEmbeddingEngineSettings* settings, const char* compute_unit);
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
+
 // Creates LiteRT LM Embedding Options with default values (`normalize = true`,
 // `insert_special_tokens = true`).
 //

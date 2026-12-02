@@ -339,6 +339,17 @@ absl::Status SetNpuOptions(const NpuOptions& npu_options,
                            litert::Options& options);
 #endif  // !defined(LITERT_DISABLE_NPU)
 
+// Applies Apple CoreAI runtime options
+// (`litert::apple_coreai::AppleCoreAiOptions`) to `options` for NPU execution:
+// sets `ComputeUnit` from `executor_settings.GetAppleCoreAiComputeUnit()`
+// (`kNeuralEngine` if unset), plumbs `executor_settings.GetCacheDir()` (and
+// sets `keep_model_cache = true` when a cache directory is configured), applies
+// any CLI overrides from LiteRT's `apple_coreai_flags`
+// (`UpdateAppleCoreAiOptionsFromFlags`), and ensures any non-empty model cache
+// directory exists on disk.
+absl::Status SetAppleCoreAiOptions(
+    const ExecutorSettingsBase& executor_settings, litert::Options& options);
+
 // Set the CPU weight cache options for XNNPACK.
 // Args:
 //   - weight_cache_file: An optional weight cache file path.

@@ -445,6 +445,36 @@ selects.config_setting_group(
     visibility = ["//visibility:public"],
 )
 
+# Builds the Apple CoreAI NPU backend into macOS and iOS targets.
+bool_flag(
+    name = "enable_apple_coreai_backend",
+    # TODO: b/573256803 - Default to True in open source once LITERT_REF in
+    # WORKSPACE points at a LiteRT version with the Apple CoreAI options.
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "apple_coreai_enabled_macos",
+    constraint_values = ["@platforms//os:macos"],
+    flag_values = {":enable_apple_coreai_backend": "true"},
+)
+
+config_setting(
+    name = "apple_coreai_enabled_ios",
+    constraint_values = ["@platforms//os:ios"],
+    flag_values = {":enable_apple_coreai_backend": "true"},
+)
+
+selects.config_setting_group(
+    name = "enable_apple_coreai",
+    match_any = [
+        ":apple_coreai_enabled_macos",
+        ":apple_coreai_enabled_ios",
+    ],
+    visibility = ["//visibility:public"],
+)
+
 # ------------------------------------------------------------------------------
 # 4. Modalities
 # ------------------------------------------------------------------------------

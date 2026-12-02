@@ -382,6 +382,7 @@ AudioLiteRtCompiledModelExecutor::CompileAudioSubmodel(
         options.GetOptions<google_tensor::GoogleTensorOptions>());
     google_tensor_options.SetPerformanceMode(
         google_tensor::GoogleTensorOptions::PerformanceMode::kBurst);
+    ABSL_RETURN_IF_ERROR(SetAppleCoreAiOptions(executor_settings, options));
     options.SetHardwareAccelerators(litert::HwAccelerators::kNpu |
                                     litert::HwAccelerators::kCpu);
 #endif  // !defined(LITERT_DISABLE_NPU)

@@ -286,6 +286,31 @@ LiteRtLmStatusCode litert_lm_embedding_engine_settings_set_activation_data_type(
   return kLiteRtLmStatusOk;
 }
 
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+LiteRtLmStatusCode
+litert_lm_embedding_engine_settings_set_apple_coreai_compute_unit(
+    LiteRtLmEmbeddingEngineSettings* settings, const char* compute_unit) {
+  if (!IsValidEmbeddingEngineSettings(settings)) {
+    return kLiteRtLmStatusInvalidArgument;
+  }
+  LITERT_LM_C_RETURN_IF_NULL(compute_unit);
+  LITERT_LM_C_ASSIGN_OR_RETURN(
+      litert::lm::AppleCoreAiComputeUnit parsed,
+      litert::lm::GetAppleCoreAiComputeUnitFromString(compute_unit));
+  settings->settings->GetMutableMainExecutorSettings()
+      .SetAppleCoreAiComputeUnit(parsed);
+  if (settings->settings->GetVisionExecutorSettings().has_value()) {
+    settings->settings->GetMutableVisionExecutorSettings()
+        ->SetAppleCoreAiComputeUnit(parsed);
+  }
+  if (settings->settings->GetAudioExecutorSettings().has_value()) {
+    settings->settings->GetMutableAudioExecutorSettings()
+        ->SetAppleCoreAiComputeUnit(parsed);
+  }
+  return kLiteRtLmStatusOk;
+}
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
+
 LiteRtLmStatusCode litert_lm_embedding_options_create(
     LiteRtLmEmbeddingOptions** out_options) {
   LITERT_LM_C_RETURN_IF_NULL(out_options);
