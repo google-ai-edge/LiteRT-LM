@@ -2039,6 +2039,21 @@ LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_stream_chunk_get_error(
     const LiteRtLmStreamChunk* chunk, const char** out_error);
 
+// Gets the status code associated with this chunk, if any.
+//
+// @param chunk The stream chunk.
+// @param out_status On success, receives the LiteRtLmStatusCode of the chunk
+//   (kLiteRtLmStatusOk when the chunk carries no error). Left untouched on
+//   failure.
+// @return kLiteRtLmStatusOk on success, or another LiteRtLmStatusCode on
+//   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if `chunk`
+//   or `out_status` is NULL.
+//
+// Added in version 1.2.0.
+LITERT_LM_C_API_EXPORT
+LiteRtLmStatusCode litert_lm_stream_chunk_get_status_code(
+    const LiteRtLmStreamChunk* chunk, LiteRtLmStatusCode* out_status);
+
 // Callback for streaming responses.
 // `callback_data` is a pointer to user-defined data passed to the stream
 // function. `chunk` is a pointer to the stream chunk object. It's only valid

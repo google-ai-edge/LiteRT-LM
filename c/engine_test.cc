@@ -2316,7 +2316,10 @@ void StreamCallback(void* callback_data, const LiteRtLmStreamChunk* chunk) {
   const char* error_msg =
       GetOk<const char*>(litert_lm_stream_chunk_get_error, chunk);
   if (error_msg) {
-    data->status = absl::InternalError(error_msg);
+    const LiteRtLmStatusCode status_code = GetOk<LiteRtLmStatusCode>(
+        litert_lm_stream_chunk_get_status_code, chunk);
+    data->status =
+        absl::Status(static_cast<absl::StatusCode>(status_code), error_msg);
   }
   const char* text = GetOk<const char*>(litert_lm_stream_chunk_get_text, chunk);
   if (text) {
@@ -2378,7 +2381,7 @@ TEST(EngineCTest, GenerateContentStream) {
   // either success or failure due to maximum kv-cache size reached.
   EXPECT_THAT(
       callback_data.status,
-      AnyOf(IsOk(), StatusIs(absl::StatusCode::kInternal,
+      AnyOf(IsOk(), StatusIs(absl::StatusCode::kResourceExhausted,
                              HasSubstr("Max number of tokens reached."))));
   EXPECT_GT(callback_data.response.length(), 0);
   // Session streams carry no finish reason or executor stats.
@@ -2422,7 +2425,7 @@ TEST(EngineCTest, SessionGenerateContentStreamAndCancel) {
   callback_data.done.WaitForNotification();
 
   EXPECT_THAT(callback_data.status,
-              StatusIs(absl::StatusCode::kInternal, HasSubstr("CANCELLED")));
+              StatusIs(absl::StatusCode::kCancelled, HasSubstr("CANCELLED")));
 }
 
 TEST(EngineCTest, ConversationSendMessageStream) {
@@ -2611,7 +2614,7 @@ TEST(EngineCTest, ConversationSendMessageStreamAndCancel) {
 
   callback_data.done.WaitForNotification();
   EXPECT_THAT(callback_data.status,
-              StatusIs(absl::StatusCode::kInternal, HasSubstr("CANCELLED")));
+              StatusIs(absl::StatusCode::kCancelled, HasSubstr("CANCELLED")));
 }
 
 struct EngineAndConversation {
@@ -4061,6 +4064,10 @@ TEST(EngineCErrorTest, AccessorsWithNullOutParamReturnInvalidArgument) {
            [&] { return litert_lm_stream_chunk_is_final(&chunk, nullptr); }},
           {"stream_chunk_get_error",
            [&] { return litert_lm_stream_chunk_get_error(&chunk, nullptr); }},
+          {"stream_chunk_get_status_code",
+           [&] {
+             return litert_lm_stream_chunk_get_status_code(&chunk, nullptr);
+           }},
           {"stream_chunk_get_finish_reason",
            [&] {
              return litert_lm_stream_chunk_get_finish_reason(&chunk, nullptr);
@@ -4232,6 +4239,12 @@ TEST(EngineCErrorTest, AccessorsWithNullHandleReturnInvalidArgument) {
           {"stream_chunk_get_error",
            [&] {
              return litert_lm_stream_chunk_get_error(nullptr, &out_text);
+           }},
+          {"stream_chunk_get_status_code",
+           [&] {
+             LiteRtLmStatusCode out_status = kLiteRtLmStatusInternal;
+             return litert_lm_stream_chunk_get_status_code(nullptr,
+                                                           &out_status);
            }},
           {"stream_chunk_get_finish_reason",
            [&] {
@@ -4450,6 +4463,10 @@ TEST(EngineCErrorTest, StreamChunkAccessorsReturnAbsentValuesAsNull) {
   EXPECT_EQ(litert_lm_stream_chunk_get_error(&final_chunk, &error),
             kLiteRtLmStatusOk);
   EXPECT_EQ(error, nullptr);
+  LiteRtLmStatusCode status_code = kLiteRtLmStatusInternal;
+  EXPECT_EQ(litert_lm_stream_chunk_get_status_code(&final_chunk, &status_code),
+            kLiteRtLmStatusOk);
+  EXPECT_EQ(status_code, kLiteRtLmStatusOk);
   const char* finish_reason = "sentinel";
   EXPECT_EQ(
       litert_lm_stream_chunk_get_finish_reason(&final_chunk, &finish_reason),
@@ -4464,13 +4481,17 @@ TEST(EngineCErrorTest, StreamChunkAccessorsReturnAbsentValuesAsNull) {
 
   LiteRtLmStreamChunk chunk;
   chunk.text = "hello";
-  chunk.error_msg = "boom";
+  chunk.error =
+      LiteRtLmStreamChunkError{kLiteRtLmStatusInvalidArgument, "boom"};
   chunk.finish_reason = "stop";
   chunk.executor_stats_json = R"({"module_name": "LLM"})";
   EXPECT_STREQ(GetOk<const char*>(litert_lm_stream_chunk_get_text, &chunk),
                "hello");
   EXPECT_STREQ(GetOk<const char*>(litert_lm_stream_chunk_get_error, &chunk),
                "boom");
+  EXPECT_EQ(
+      GetOk<LiteRtLmStatusCode>(litert_lm_stream_chunk_get_status_code, &chunk),
+      kLiteRtLmStatusInvalidArgument);
   EXPECT_STREQ(
       GetOk<const char*>(litert_lm_stream_chunk_get_finish_reason, &chunk),
       "stop");

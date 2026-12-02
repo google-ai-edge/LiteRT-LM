@@ -96,8 +96,16 @@ LiteRtLmStatusCode UpdateMainBackendConfig(LiteRtLmEngineSettings* settings,
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI inline void EmitStreamChunk(
     LiteRtLmStreamCallback callback, void* callback_data, const char* text,
     bool is_final, const char* error_msg, const char* finish_reason = nullptr,
-    const char* executor_stats_json = nullptr) {
-  LiteRtLmStreamChunk chunk{text, is_final, error_msg, finish_reason,
+    const char* executor_stats_json = nullptr,
+    LiteRtLmStatusCode error_code = kLiteRtLmStatusOk) {
+  std::optional<LiteRtLmStreamChunkError> error;
+  if (error_msg != nullptr) {
+    if (error_code == kLiteRtLmStatusOk) {
+      error_code = kLiteRtLmStatusUnknown;
+    }
+    error = LiteRtLmStreamChunkError{error_code, error_msg};
+  }
+  LiteRtLmStreamChunk chunk{text, is_final, error, finish_reason,
                             executor_stats_json};
   callback(callback_data, &chunk);
 }

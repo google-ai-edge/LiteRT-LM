@@ -323,6 +323,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":engine_headers",
+        ":error_reporter_headers",
         "//runtime/components/constrained_decoding:no_repeat_ngram_config",
         "//runtime/components/constrained_decoding:repetition_penalty_config",
         "//runtime/components/constrained_decoding:suppress_tokens_config",

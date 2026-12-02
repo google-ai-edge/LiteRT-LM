@@ -78,8 +78,11 @@ absl::AnyInvocable<void(absl::StatusOr<litert::lm::Responses>)> CreateCallback(
           callback_data](absl::StatusOr<litert::lm::Responses> responses) {
     if (!responses.ok()) {
       std::string error_str = responses.status().ToString();
-      EmitStreamChunk(callback, callback_data, /*text=*/nullptr,
-                      /*is_final=*/true, error_str.c_str());
+      EmitStreamChunk(
+          callback, callback_data, /*text=*/nullptr, /*is_final=*/true,
+          error_str.c_str(), /*finish_reason=*/nullptr,
+          /*executor_stats_json=*/nullptr,
+          litert::lm::c::ToLiteRtLmStatusCode(responses.status().code()));
       return;
     }
     if (responses->GetTaskState() == litert::lm::TaskState::kDone) {
@@ -88,10 +91,16 @@ absl::AnyInvocable<void(absl::StatusOr<litert::lm::Responses>)> CreateCallback(
     } else if (responses->GetTaskState() ==
                litert::lm::TaskState::kMaxNumTokensReached) {
       EmitStreamChunk(callback, callback_data, /*text=*/nullptr,
-                      /*is_final=*/true, "Max number of tokens reached.");
+                      /*is_final=*/true, "Max number of tokens reached.",
+                      /*finish_reason=*/nullptr,
+                      /*executor_stats_json=*/nullptr,
+                      kLiteRtLmStatusResourceExhausted);
     } else if (responses->GetTaskState() == litert::lm::TaskState::kCancelled) {
       EmitStreamChunk(callback, callback_data, /*text=*/nullptr,
-                      /*is_final=*/true, "CANCELLED.");
+                      /*is_final=*/true, "CANCELLED.",
+                      /*finish_reason=*/nullptr,
+                      /*executor_stats_json=*/nullptr,
+                      kLiteRtLmStatusCancelled);
     } else {
       for (const std::string& text : responses->GetTexts()) {
         EmitStreamChunk(callback, callback_data, text.c_str(),
@@ -1661,7 +1670,16 @@ LiteRtLmStatusCode litert_lm_stream_chunk_get_error(
   *out_error = nullptr;
   LITERT_LM_C_RETURN_IF_NULL(chunk);
   // A chunk without an error yields success with a NULL result.
-  *out_error = chunk->error_msg;
+  *out_error = chunk->error.has_value() ? chunk->error->message : nullptr;
+  return kLiteRtLmStatusOk;
+}
+
+LiteRtLmStatusCode litert_lm_stream_chunk_get_status_code(
+    const LiteRtLmStreamChunk* chunk, LiteRtLmStatusCode* out_status) {
+  LITERT_LM_C_RETURN_IF_NULL(out_status);
+  LITERT_LM_C_RETURN_IF_NULL(chunk);
+  *out_status =
+      chunk->error.has_value() ? chunk->error->code : kLiteRtLmStatusOk;
   return kLiteRtLmStatusOk;
 }
 

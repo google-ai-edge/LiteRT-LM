@@ -60,8 +60,11 @@ CreateConversationCallback(LiteRtLmStreamCallback callback, void* user_data) {
   return [callback, user_data](absl::StatusOr<litert::lm::Message> message) {
     if (!message.ok()) {
       std::string error_str = message.status().ToString();
-      EmitStreamChunk(callback, user_data, /*text=*/nullptr, /*is_final=*/true,
-                      error_str.c_str());
+      EmitStreamChunk(
+          callback, user_data, /*text=*/nullptr, /*is_final=*/true,
+          error_str.c_str(), /*finish_reason=*/nullptr,
+          /*executor_stats_json=*/nullptr,
+          litert::lm::c::ToLiteRtLmStatusCode(message.status().code()));
       return;
     }
     if (litert::lm::IsEndOfTurnMessage(*message)) {

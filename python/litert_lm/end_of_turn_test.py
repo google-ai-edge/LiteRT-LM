@@ -272,6 +272,8 @@ class ConversationEndOfTurnTest(absltest.TestCase):
       match name:
         case "litert_lm_stream_chunk_get_error":
           return encode(chunk.get("error"))
+        case "litert_lm_stream_chunk_get_status_code":
+          return chunk.get("status_code", int(litert_lm.StatusCode.OK))
         case "litert_lm_stream_chunk_get_text":
           return encode(chunk.get("text"))
         case "litert_lm_stream_chunk_is_final":
@@ -289,6 +291,13 @@ class ConversationEndOfTurnTest(absltest.TestCase):
     self.enter_context(
         mock.patch.object(
             litert_lm.conversation, "get_checked", side_effect=get_checked
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            litert_lm._ffi,  # pylint: disable=protected-access
+            "get_checked",
+            side_effect=get_checked,
         )
     )
     # Calls the callback directly instead of through ctypes.
@@ -415,6 +424,175 @@ class ConversationEndOfTurnTest(absltest.TestCase):
 
     # Only a final chunk with a finish reason ends the turn.
     self.assertEqual([r.to_json() for r in responses], [_ANSWER])
+
+  def test_send_message_async_error_chunk_raises_litert_lm_error(self):
+    self._fake_send_message_async([[
+        {
+            "is_final": True,
+            "error": "INVALID_ARGUMENT: prompt too long",
+            "status_code": int(litert_lm.StatusCode.INVALID_ARGUMENT),
+        },
+    ]])
+
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
+      list(self.conv.send_message_async("Hi"))
+
+    self.assertIsInstance(cm.exception, RuntimeError)
+    self.assertEqual(
+        cm.exception.status_code, litert_lm.StatusCode.INVALID_ARGUMENT
+    )
+    self.assertIn("prompt too long", str(cm.exception))
+
+  def test_send_message_async_error_chunk_unknown_status_code(self):
+    self._fake_send_message_async([[
+        {
+            "is_final": True,
+            "error": "unknown failure",
+            "status_code": 999,
+        },
+    ]])
+
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
+      list(self.conv.send_message_async("Hi"))
+
+    self.assertIsNone(cm.exception.status_code)
+
+  def test_check_status_raises_litert_lm_error_with_status_code(self):
+    mock_lib = mock.MagicMock()
+    mock_lib.litert_lm_get_last_error_message.return_value = b"bad input"
+
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
+      litert_lm._ffi.check_status(  # pylint: disable=protected-access
+          mock_lib,
+          "litert_lm_conversation_send_message",
+          int(litert_lm.StatusCode.INVALID_ARGUMENT),
+      )
+
+    self.assertIsInstance(cm.exception, RuntimeError)
+    self.assertEqual(
+        cm.exception.status_code, litert_lm.StatusCode.INVALID_ARGUMENT
+    )
+    self.assertIn("bad input", str(cm.exception))
+
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm_unknown:
+      litert_lm._ffi.check_status(  # pylint: disable=protected-access
+          mock_lib,
+          "litert_lm_conversation_send_message",
+          999,
+      )
+    self.assertIsNone(cm_unknown.exception.status_code)
+
+  def test_send_message_async_sync_failure_raises_litert_lm_error(self):
+    self.conv._lib.litert_lm_conversation_send_message_stream.return_value = (
+        int(litert_lm.StatusCode.INVALID_ARGUMENT)
+    )
+    self.conv._lib.litert_lm_get_last_error_message.return_value = (
+        b"bad message json"
+    )
+    self.enter_context(
+        mock.patch.object(
+            litert_lm.conversation,
+            "STREAM_CALLBACK_TYPE",
+            side_effect=lambda callback: callback,
+        )
+    )
+
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
+      list(self.conv.send_message_async("Hi"))
+
+    self.assertEqual(
+        cm.exception.status_code, litert_lm.StatusCode.INVALID_ARGUMENT
+    )
+    self.assertIn("bad message json", str(cm.exception))
+
+  def test_session_run_prefill_sync_failure_raises_litert_lm_error(self):
+    mock_lib = mock.MagicMock()
+    mock_lib.litert_lm_session_run_prefill.return_value = int(
+        litert_lm.StatusCode.INVALID_ARGUMENT
+    )
+    mock_lib.litert_lm_get_last_error_message.return_value = b"prompt too long"
+    session = litert_lm.Session(mock_lib, session_ptr=1)
+    self.enter_context(
+        mock.patch.object(litert_lm.session, "create_checked", return_value=42)
+    )
+
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
+      session.run_prefill(["hello"])
+
+    self.assertEqual(
+        cm.exception.status_code, litert_lm.StatusCode.INVALID_ARGUMENT
+    )
+    self.assertIn("prompt too long", str(cm.exception))
+    mock_lib.litert_lm_input_data_delete.assert_called_once_with(42)
+
+  def test_session_run_decode_async_sync_failure_raises_litert_lm_error(self):
+    mock_lib = mock.MagicMock()
+    mock_lib.litert_lm_session_run_decode_async.return_value = int(
+        litert_lm.StatusCode.FAILED_PRECONDITION
+    )
+    mock_lib.litert_lm_get_last_error_message.return_value = b"prefill required"
+    session = litert_lm.Session(mock_lib, session_ptr=1)
+    self.enter_context(
+        mock.patch.object(
+            litert_lm.session,
+            "STREAM_CALLBACK_TYPE",
+            side_effect=lambda callback: callback,
+        )
+    )
+
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
+      list(session.run_decode_async())
+
+    self.assertEqual(
+        cm.exception.status_code, litert_lm.StatusCode.FAILED_PRECONDITION
+    )
+    self.assertIn("prefill required", str(cm.exception))
+
+  def test_session_run_decode_async_error_chunk_raises_litert_lm_error(self):
+    mock_lib = mock.MagicMock()
+
+    def run_decode_async(session_ptr, callback, data):
+      del session_ptr
+      callback(data, 1)
+      return 0
+
+    def fake_get_checked(lib, name, restype, chunk_ptr):
+      del lib, restype, chunk_ptr
+      if name == "litert_lm_stream_chunk_get_error":
+        return b"INVALID_ARGUMENT: decode input invalid"
+      if name == "litert_lm_stream_chunk_get_status_code":
+        return int(litert_lm.StatusCode.INVALID_ARGUMENT)
+      raise ValueError(f"Unexpected call to {name}")
+
+    mock_lib.litert_lm_session_run_decode_async.side_effect = run_decode_async
+    session = litert_lm.Session(mock_lib, session_ptr=1)
+    self.enter_context(
+        mock.patch.object(
+            litert_lm.session, "get_checked", side_effect=fake_get_checked
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            litert_lm._ffi,  # pylint: disable=protected-access
+            "get_checked",
+            side_effect=fake_get_checked,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            litert_lm.session,
+            "STREAM_CALLBACK_TYPE",
+            side_effect=lambda callback: callback,
+        )
+    )
+
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
+      list(session.run_decode_async())
+
+    self.assertEqual(
+        cm.exception.status_code, litert_lm.StatusCode.INVALID_ARGUMENT
+    )
+    self.assertIn("decode input invalid", str(cm.exception))
 
 
 if __name__ == "__main__":
