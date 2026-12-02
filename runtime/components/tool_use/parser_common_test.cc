@@ -14,15 +14,23 @@
 
 #include "runtime/components/tool_use/parser_common.h"
 
+#include <cstdint>
 #include <string>
 
 #include <gtest/gtest.h>
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "runtime/components/tool_use/rust/parsers.rs.h"
 
 namespace litert::lm {
 namespace {
+
+// Views `text` as the byte slice that the Rust parsers take.
+rust::Slice<const uint8_t> AsBytes(absl::string_view text) {
+  return rust::Slice<const uint8_t>(
+      reinterpret_cast<const uint8_t*>(text.data()), text.size());
+}
 
 TEST(ConvertJsonValueTest, HandlesComplexStructure) {
   // We use parse_json_expression to create a JsonValue because JsonValue
@@ -44,7 +52,7 @@ TEST(ConvertJsonValueTest, HandlesComplexStructure) {
     }
   })json";
 
-  const auto result = parse_json_expression(kJsonInput);
+  const auto result = parse_json_expression(AsBytes(kJsonInput));
   ASSERT_TRUE(result.is_ok)
       << "Failed to parse setup JSON: " << std::string(result.error);
   ASSERT_EQ(result.tool_calls.size(), 1);
@@ -112,7 +120,7 @@ TEST(ConvertJsonValueTest, PreservesNumericRepresentation) {
         absl::StrCat(R"({"name": "test_tool", "arguments": {"value": )",
                      test_case.literal, "}}");
 
-    const auto result = parse_json_expression(input);
+    const auto result = parse_json_expression(AsBytes(input));
     ASSERT_TRUE(result.is_ok)
         << "Failed to parse setup JSON: " << std::string(result.error);
     ASSERT_EQ(result.tool_calls.size(), 1);

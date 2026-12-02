@@ -14,16 +14,21 @@
 
 #include "runtime/components/tool_use/fc_parser_utils.h"
 
+#include <string>
+#include <vector>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "runtime/util/test_utils.h"  // NOLINT
 
 namespace {
 
 using ::litert::lm::ParseFcExpression;
+using ::testing::HasSubstr;
 using ::testing::status::IsOkAndHolds;
 using ::testing::status::StatusIs;
 
@@ -278,6 +283,59 @@ TEST(FcParserUtilsTest, ParameterNameWithDotsAndDashes) {
                   "param.name-123": 1
                 }
               }])json")));
+}
+
+// Model output may not be NUL-terminated or valid UTF-8.
+
+TEST(FcParserUtilsTest, UsesViewSizeInsteadOfNulTerminator) {
+  constexpr absl::string_view kToolCall = "call:tool_name{x:1}";
+  const nlohmann::ordered_json expected =
+      nlohmann::ordered_json::parse(R"json([{
+        "name": "tool_name",
+        "arguments": {
+          "x": 1
+        }
+      }])json");
+
+  // A view into a larger buffer; the trailing "]]]" must not be read.
+  constexpr absl::string_view kBuffer = "[[[call:tool_name{x:1}]]]";
+  const absl::string_view sub_view = kBuffer.substr(3, kToolCall.size());
+  ASSERT_EQ(sub_view, kToolCall);
+  EXPECT_THAT(ParseFcExpression(sub_view), IsOkAndHolds(expected));
+
+  // No terminator; ASan catches a read past the end.
+  const std::vector<char> unterminated(kToolCall.begin(), kToolCall.end());
+  EXPECT_THAT(ParseFcExpression(
+                  absl::string_view(unterminated.data(), unterminated.size())),
+              IsOkAndHolds(expected));
+}
+
+TEST(FcParserUtilsTest, DefaultConstructedViewIsEmptyInput) {
+  // The data pointer is null.
+  EXPECT_THAT(ParseFcExpression(absl::string_view()),
+              IsOkAndHolds(nlohmann::ordered_json::parse(R"json([])json")));
+}
+
+TEST(FcParserUtilsTest, EmbeddedNulDoesNotEndInput) {
+  // The "]]]" after the NUL must reach the parser and fail.
+  std::string text = "call:tool_name{x:1}";
+  text.push_back('\0');
+  text.append("]]]");
+  EXPECT_THAT(ParseFcExpression(text),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(FcParserUtilsTest, InvalidUtf8ReturnsError) {
+  EXPECT_THAT(
+      ParseFcExpression("call:tool_name{text:<escape>\xFF\xFE<escape>}"),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("UTF-8")));
+}
+
+TEST(FcParserUtilsTest, ViewEndingInsideMultiByteCharacterReturnsError) {
+  // The view ends inside a two-byte character (C3 A9).
+  constexpr absl::string_view kText = "call:tool_name{text:<escape>\xC3\xA9";
+  EXPECT_THAT(ParseFcExpression(kText.substr(0, kText.size() - 1)),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("UTF-8")));
 }
 
 }  // namespace
