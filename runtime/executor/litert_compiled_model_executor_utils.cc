@@ -1529,10 +1529,11 @@ absl::Status SetExternalWeightOptions(ModelResources& resources,
   return absl::OkStatus();
 }
 
-bool ModelContainsSdpa(const tflite::Model* model) {
+ModelSdpaOps GetModelSdpaOps(const tflite::Model* model) {
+  ModelSdpaOps result;
   if (model == nullptr || model->subgraphs() == nullptr ||
       model->operator_codes() == nullptr) {
-    return false;
+    return result;
   }
   const auto* opcodes = model->operator_codes();
   for (const auto* subgraph : *model->subgraphs()) {
@@ -1548,37 +1549,39 @@ bool ModelContainsSdpa(const tflite::Model* model) {
       auto builtin_code =
           std::max(static_cast<int32_t>(opcode->builtin_code()),
                    static_cast<int32_t>(opcode->deprecated_builtin_code()));
+      absl::string_view op_name;
       if (builtin_code == tflite::BuiltinOperator_CUSTOM) {
         if (opcode->custom_code() != nullptr) {
-          absl::string_view custom_name = opcode->custom_code()->string_view();
-          if (custom_name == "odml.scaled_dot_product_attention" ||
-              custom_name == "odml.sdpa_transposed") {
-            return true;
-          }
+          op_name = opcode->custom_code()->string_view();
         }
       } else if (builtin_code == tflite::BuiltinOperator_STABLEHLO_COMPOSITE) {
         const auto* schema_params =
             op->builtin_options_2_as_StableHLOCompositeOptions();
         if (schema_params != nullptr && schema_params->name() != nullptr) {
-          absl::string_view name = schema_params->name()->string_view();
-          if (name == "odml.scaled_dot_product_attention" ||
-              name == "odml.sdpa_transposed") {
-            return true;
-          }
+          op_name = schema_params->name()->string_view();
         }
+      }
+      if (op_name == "odml.scaled_dot_product_attention" ||
+          op_name == "odml.sdpa_transposed") {
+        result.has_sdpa = true;
+      } else if (op_name == "odml.fused_sdpa_cache_update") {
+        result.has_fused_sdpa_cache_update = true;
+      }
+      if (result.has_sdpa && result.has_fused_sdpa_cache_update) {
+        return result;
       }
     }
   }
-  return false;
+  return result;
 }
 
-bool ModelResourcesContainSdpa(ModelResources& resources) {
+ModelSdpaOps GetModelResourcesSdpaOps(ModelResources& resources) {
   auto buffer_or = resources.GetTFLiteModelBuffer(
       proto::LlmMetadata::TF_LITE_PREFILL_DECODE);
   if (!buffer_or.ok() || buffer_or->empty()) {
-    return false;
+    return {};
   }
-  return ModelContainsSdpa(tflite::GetModel(buffer_or->data()));
+  return GetModelSdpaOps(tflite::GetModel(buffer_or->data()));
 }
 
 absl::Status InitializeEmbeddingLookups(

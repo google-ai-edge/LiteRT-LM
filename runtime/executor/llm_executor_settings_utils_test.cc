@@ -15,6 +15,7 @@
 #include "runtime/executor/llm_executor_settings_utils.h"
 
 #include <filesystem>  // NOLINT: Required for path manipulation.
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string>

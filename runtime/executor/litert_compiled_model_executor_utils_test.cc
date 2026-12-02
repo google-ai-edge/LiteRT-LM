@@ -75,7 +75,7 @@
 #include "schema/core/litertlm_header.h"
 #include "schema/core/litertlm_header_schema_generated.h"
 #include "tensorflow/compiler/mlir/lite/allocation.h"  // from @org_tensorflow
-#include "tflite/schema/schema_generated.h"  // from @litert
+#include "tensorflow/compiler/mlir/lite/schema/schema_generated.h"  // from @org_tensorflow
 #include "tflite/types/half.h"  // from @litert
 
 namespace litert::lm {
@@ -2987,7 +2987,7 @@ TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
       &bool_host_mask));
 }
 
-TEST(ModelContainsSdpaTest, ReturnsTrueForCustomSdpa) {
+TEST(GetModelSdpaOpsTest, DetectsCustomSdpa) {
   tflite::ModelT model;
   auto opcode = std::make_unique<tflite::OperatorCodeT>();
   opcode->builtin_code = tflite::BuiltinOperator_CUSTOM;
@@ -3006,10 +3006,12 @@ TEST(ModelContainsSdpaTest, ReturnsTrueForCustomSdpa) {
 
   const tflite::Model* packed_model =
       tflite::GetModel(builder.GetBufferPointer());
-  EXPECT_TRUE(ModelContainsSdpa(packed_model));
+  const ModelSdpaOps ops = GetModelSdpaOps(packed_model);
+  EXPECT_TRUE(ops.has_sdpa);
+  EXPECT_FALSE(ops.has_fused_sdpa_cache_update);
 }
 
-TEST(ModelContainsSdpaTest, ReturnsTrueForSdpaTransposed) {
+TEST(GetModelSdpaOpsTest, DetectsSdpaTransposed) {
   tflite::ModelT model;
   auto opcode = std::make_unique<tflite::OperatorCodeT>();
   opcode->builtin_code = tflite::BuiltinOperator_CUSTOM;
@@ -3028,10 +3030,12 @@ TEST(ModelContainsSdpaTest, ReturnsTrueForSdpaTransposed) {
 
   const tflite::Model* packed_model =
       tflite::GetModel(builder.GetBufferPointer());
-  EXPECT_TRUE(ModelContainsSdpa(packed_model));
+  const ModelSdpaOps ops = GetModelSdpaOps(packed_model);
+  EXPECT_TRUE(ops.has_sdpa);
+  EXPECT_FALSE(ops.has_fused_sdpa_cache_update);
 }
 
-TEST(ModelContainsSdpaTest, ReturnsTrueForStableHloCompositeSdpa) {
+TEST(GetModelSdpaOpsTest, DetectsStableHloCompositeSdpa) {
   tflite::ModelT model;
   auto opcode = std::make_unique<tflite::OperatorCodeT>();
   opcode->builtin_code = tflite::BuiltinOperator_STABLEHLO_COMPOSITE;
@@ -3052,10 +3056,71 @@ TEST(ModelContainsSdpaTest, ReturnsTrueForStableHloCompositeSdpa) {
 
   const tflite::Model* packed_model =
       tflite::GetModel(builder.GetBufferPointer());
-  EXPECT_TRUE(ModelContainsSdpa(packed_model));
+  const ModelSdpaOps ops = GetModelSdpaOps(packed_model);
+  EXPECT_TRUE(ops.has_sdpa);
+  EXPECT_FALSE(ops.has_fused_sdpa_cache_update);
 }
 
-TEST(ModelContainsSdpaTest, ReturnsFalseForNonSdpaModel) {
+TEST(GetModelSdpaOpsTest, DetectsCustomFusedSdpaCacheUpdate) {
+  tflite::ModelT model;
+  auto opcode = std::make_unique<tflite::OperatorCodeT>();
+  opcode->builtin_code = tflite::BuiltinOperator_CUSTOM;
+  opcode->custom_code = "odml.fused_sdpa_cache_update";
+  model.operator_codes.push_back(std::move(opcode));
+
+  auto subgraph = std::make_unique<tflite::SubGraphT>();
+  auto op = std::make_unique<tflite::OperatorT>();
+  op->opcode_index = 0;
+  subgraph->operators.push_back(std::move(op));
+  model.subgraphs.push_back(std::move(subgraph));
+
+  flatbuffers::FlatBufferBuilder builder;
+  auto packed = tflite::Model::Pack(builder, &model);
+  tflite::FinishModelBuffer(builder, packed);
+
+  const tflite::Model* packed_model =
+      tflite::GetModel(builder.GetBufferPointer());
+  const ModelSdpaOps ops = GetModelSdpaOps(packed_model);
+  EXPECT_FALSE(ops.has_sdpa);
+  EXPECT_TRUE(ops.has_fused_sdpa_cache_update);
+}
+
+TEST(GetModelSdpaOpsTest, DetectsBothSdpaAndFusedSdpaCacheUpdate) {
+  tflite::ModelT model;
+  auto sdpa_opcode = std::make_unique<tflite::OperatorCodeT>();
+  sdpa_opcode->builtin_code = tflite::BuiltinOperator_CUSTOM;
+  sdpa_opcode->custom_code = "odml.sdpa_transposed";
+  model.operator_codes.push_back(std::move(sdpa_opcode));
+
+  auto composite_opcode = std::make_unique<tflite::OperatorCodeT>();
+  composite_opcode->builtin_code = tflite::BuiltinOperator_STABLEHLO_COMPOSITE;
+  model.operator_codes.push_back(std::move(composite_opcode));
+
+  auto subgraph = std::make_unique<tflite::SubGraphT>();
+  auto sdpa_op = std::make_unique<tflite::OperatorT>();
+  sdpa_op->opcode_index = 0;
+  subgraph->operators.push_back(std::move(sdpa_op));
+
+  auto fused_op = std::make_unique<tflite::OperatorT>();
+  fused_op->opcode_index = 1;
+  tflite::StableHLOCompositeOptionsT composite_options;
+  composite_options.name = "odml.fused_sdpa_cache_update";
+  fused_op->builtin_options_2.Set(std::move(composite_options));
+  subgraph->operators.push_back(std::move(fused_op));
+  model.subgraphs.push_back(std::move(subgraph));
+
+  flatbuffers::FlatBufferBuilder builder;
+  auto packed = tflite::Model::Pack(builder, &model);
+  tflite::FinishModelBuffer(builder, packed);
+
+  const tflite::Model* packed_model =
+      tflite::GetModel(builder.GetBufferPointer());
+  const ModelSdpaOps ops = GetModelSdpaOps(packed_model);
+  EXPECT_TRUE(ops.has_sdpa);
+  EXPECT_TRUE(ops.has_fused_sdpa_cache_update);
+}
+
+TEST(GetModelSdpaOpsTest, ReturnsFalseForNonSdpaModel) {
   tflite::ModelT model;
   auto opcode = std::make_unique<tflite::OperatorCodeT>();
   opcode->builtin_code = tflite::BuiltinOperator_ADD;
@@ -3073,24 +3138,39 @@ TEST(ModelContainsSdpaTest, ReturnsFalseForNonSdpaModel) {
 
   const tflite::Model* packed_model =
       tflite::GetModel(builder.GetBufferPointer());
-  EXPECT_FALSE(ModelContainsSdpa(packed_model));
+  const ModelSdpaOps ops = GetModelSdpaOps(packed_model);
+  EXPECT_FALSE(ops.has_sdpa);
+  EXPECT_FALSE(ops.has_fused_sdpa_cache_update);
 }
 
-TEST(ModelContainsSdpaTest, ReturnsFalseForNullModel) {
-  EXPECT_FALSE(ModelContainsSdpa(nullptr));
+TEST(GetModelSdpaOpsTest, ReturnsFalseForNullModel) {
+  const ModelSdpaOps ops = GetModelSdpaOps(nullptr);
+  EXPECT_FALSE(ops.has_sdpa);
+  EXPECT_FALSE(ops.has_fused_sdpa_cache_update);
 }
 
-TEST(ModelResourcesContainSdpaTest, ReturnsTrueWhenPrefillDecodeHasSdpa) {
+TEST(GetModelResourcesSdpaOpsTest, InspectsPrefillDecodeModel) {
   tflite::ModelT model;
-  auto opcode = std::make_unique<tflite::OperatorCodeT>();
-  opcode->builtin_code = tflite::BuiltinOperator_CUSTOM;
-  opcode->custom_code = "odml.scaled_dot_product_attention";
-  model.operator_codes.push_back(std::move(opcode));
+  auto sdpa_opcode = std::make_unique<tflite::OperatorCodeT>();
+  sdpa_opcode->builtin_code = tflite::BuiltinOperator_CUSTOM;
+  sdpa_opcode->custom_code = "odml.scaled_dot_product_attention";
+  model.operator_codes.push_back(std::move(sdpa_opcode));
+
+  auto composite_opcode = std::make_unique<tflite::OperatorCodeT>();
+  composite_opcode->builtin_code = tflite::BuiltinOperator_STABLEHLO_COMPOSITE;
+  model.operator_codes.push_back(std::move(composite_opcode));
 
   auto subgraph = std::make_unique<tflite::SubGraphT>();
-  auto op = std::make_unique<tflite::OperatorT>();
-  op->opcode_index = 0;
-  subgraph->operators.push_back(std::move(op));
+  auto sdpa_op = std::make_unique<tflite::OperatorT>();
+  sdpa_op->opcode_index = 0;
+  subgraph->operators.push_back(std::move(sdpa_op));
+
+  auto fused_op = std::make_unique<tflite::OperatorT>();
+  fused_op->opcode_index = 1;
+  tflite::StableHLOCompositeOptionsT composite_options;
+  composite_options.name = "odml.fused_sdpa_cache_update";
+  fused_op->builtin_options_2.Set(std::move(composite_options));
+  subgraph->operators.push_back(std::move(fused_op));
   model.subgraphs.push_back(std::move(subgraph));
 
   flatbuffers::FlatBufferBuilder builder;
@@ -3137,7 +3217,9 @@ TEST(ModelResourcesContainSdpaTest, ReturnsTrueWhenPrefillDecodeHasSdpa) {
   };
 
   FakeSdpaModelResources resources(std::move(model_buffer));
-  EXPECT_TRUE(ModelResourcesContainSdpa(resources));
+  const ModelSdpaOps ops = GetModelResourcesSdpaOps(resources);
+  EXPECT_TRUE(ops.has_sdpa);
+  EXPECT_TRUE(ops.has_fused_sdpa_cache_update);
 }
 
 }  // namespace

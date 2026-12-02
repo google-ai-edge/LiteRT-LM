@@ -305,10 +305,13 @@ absl::StatusOr<litert::Options> CreateCompilationOptions(
         enable_ynnpack = false;
       } else if (cpu_config.enable_ynnpack == YnnpackMode::kAuto) {
         // Without the model resources, the model can't be inspected, so leave
-        // YNNPACK disabled. Also keep YNNPACK disabled for Gemma models.
-        enable_ynnpack = resources != nullptr &&
-                         !IsGemmaModelResources(*resources) &&
-                         ModelResourcesContainSdpa(*resources);
+        // YNNPACK disabled. Also keep YNNPACK disabled for Gemma models and
+        // models containing odml.fused_sdpa_cache_update.
+        if (resources != nullptr && !IsGemmaModelResources(*resources)) {
+          const ModelSdpaOps sdpa_ops = GetModelResourcesSdpaOps(*resources);
+          enable_ynnpack =
+              sdpa_ops.has_sdpa && !sdpa_ops.has_fused_sdpa_cache_update;
+        }
       }
       cpu_compilation_options.SetEnableYNNPack(enable_ynnpack);
       auto weight_cache_file = executor_settings.GetWeightCacheFile(
