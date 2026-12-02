@@ -14,10 +14,12 @@
 
 #include "omni/text2image/vae_decoder_stage.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <ratio>
 #include <string>
 #include <utility>
 #include <vector>
@@ -38,6 +40,7 @@
 #include "omni/base/litert_runner.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/io_types.h"
+#include "omni/text2image/stage_dump.h"
 #include "omni/text2image/text2image_math.h"
 #include "omni/utils/tensor_utils.h"
 
@@ -160,6 +163,7 @@ absl::Status VaeDecoderStage::ScheduleInternal() {
     return denoised.status();
   }
 
+  const auto vae_start = std::chrono::steady_clock::now();
   ABSL_ASSIGN_OR_RETURN(std::vector<float> z_nchw, unpack_latents_(*denoised));
   if (z_nchw.size() != config_.expected_latent_elements) {
     return absl::InvalidArgumentError(
@@ -187,12 +191,82 @@ absl::Status VaeDecoderStage::ScheduleInternal() {
                     absl::MakeConstSpan(lock_and_addr.second, nchw_elements),
                     height, width));
   }
+  const auto vae_end = std::chrono::steady_clock::now();
+
+  std::shared_ptr<StageDumpContext> stage_dump = denoised->stage_dump;
+  if (stage_dump == nullptr && !denoised->metadata.stage_dump_dir.empty()) {
+    stage_dump = std::make_shared<StageDumpContext>(
+        denoised->metadata.stage_dump_dir,
+        denoised->metadata.stage_dump_image_index);
+  }
+  if (stage_dump != nullptr) {
+    const absl::string_view resource =
+        config_.stage_dump_resource_name.empty()
+            ? absl::string_view("flux2_vae")
+            : absl::string_view(config_.stage_dump_resource_name);
+    ABSL_RETURN_IF_ERROR(stage_dump->DumpGraphOutputs(
+        resource, config_.stage_dump_output_names,
+        absl::MakeSpan(output_buffers_)));
+  }
 
   ImageOutput image;
   image.width = width;
   image.height = height;
   image.channels = 3;
   image.rgb_data = std::move(rgb888);
+
+  ImageGenTiming timing = denoised->timing.value_or(ImageGenTiming{});
+  if (!denoised->timing.has_value()) {
+    timing.seed = denoised->metadata.seed;
+  }
+  if (timing.img_size <= 0) {
+    timing.img_size = width;
+  }
+  if (timing.steps <= 0) {
+    timing.steps = denoised->metadata.num_inference_steps;
+  }
+  timing.vae_decode_ms =
+      std::chrono::duration<double, std::milli>(vae_end - vae_start).count();
+  if (timing.has_pipeline_start) {
+    timing.total_ms =
+        std::chrono::duration<double, std::milli>(vae_end -
+                                                  timing.pipeline_start)
+            .count();
+  } else {
+    double sum_ms = timing.text_encode_ms + timing.vae_decode_ms;
+    for (double step_ms : timing.denoise_step_ms) {
+      sum_ms += step_ms;
+    }
+    timing.total_ms = sum_ms;
+  }
+  image.timing = std::move(timing);
+  if (denoised->metadata.capture_final_latent) {
+    if (height % 16 != 0 || width % 16 != 0) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "%s cannot capture final latent: image dimensions (%dx%d) must be "
+          "divisible by 16.",
+          StageNameOrDefault(config_), width, height));
+    }
+    const int grid_h = height / 16;
+    const int grid_w = width / 16;
+    const size_t tokens =
+        static_cast<size_t>(grid_h) * static_cast<size_t>(grid_w);
+    if (tokens == 0 || denoised->packed_latents.empty() ||
+        denoised->packed_latents.size() % tokens != 0) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "%s cannot capture final latent: packed_latents size (%zu) is not a "
+          "positive multiple of spatial grid tokens (%zu).",
+          StageNameOrDefault(config_), denoised->packed_latents.size(),
+          tokens));
+    }
+    image.final_latent = FinalLatentTensor{
+        .channels =
+            static_cast<int>(denoised->packed_latents.size() / tokens),
+        .grid_h = grid_h,
+        .grid_w = grid_w,
+        .packed_data = std::move(denoised->packed_latents),
+    };
+  }
 
   PushOutput(std::move(image));
   return absl::OkStatus();
