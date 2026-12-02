@@ -280,6 +280,33 @@ GetPerLayerEmbeddingsFromInputs(const ExecutorInputs& inputs) {
   return absl::NotFoundError("No per-layer embeddings found in inputs.");
 }
 
+size_t GetTokenWindowSize(const EmbeddingLookupManager* lookup) {
+  if (lookup == nullptr) return 1;
+  const EmbeddingLookupText* text_lookup = lookup->GetTextEmbeddingLookup();
+  return text_lookup == nullptr ? 1 : text_lookup->GetTokenWindowSize();
+}
+
+// Collects up to `num_tokens` preceding token IDs from `processed_tokens`,
+// excluding the last `num_trailing_tokens_to_skip` tokens.
+std::vector<int> GetPrecedingTokens(const ProcessedTokens& processed_tokens,
+                                    int num_tokens,
+                                    int num_trailing_tokens_to_skip = 0,
+                                    int candidate_index = 0) {
+  if (num_tokens <= 0) return {};
+  const int end = processed_tokens.TokenCount() - num_trailing_tokens_to_skip;
+  if (end <= 0) return {};
+  std::vector<int> preceding;
+  preceding.reserve(num_tokens);
+  for (int step = std::max(0, end - num_tokens); step < end; ++step) {
+    const std::vector<int> token = processed_tokens.GetTokenAtStep(step);
+    preceding.push_back(candidate_index >= 0 &&
+                                candidate_index < static_cast<int>(token.size())
+                            ? token[candidate_index]
+                            : -1);
+  }
+  return preceding;
+}
+
 // Populates `out_embedding` for the last token of a prefill batch
 // (`ids.back()`). Uses `lookup` when available; otherwise slices the final
 // token's embedding from the caller-supplied `inputs` tensor buffer of shape
@@ -289,9 +316,15 @@ absl::Status PopulateLastTokenEmbedding(
     const ExecutorInputs* inputs,
     absl::StatusOr<std::pair<const TensorBuffer*, int>> (*get_from_inputs)(
         const ExecutorInputs&),
-    std::vector<float>& out_embedding) {
+    std::vector<float>& out_embedding,
+    absl::Span<const int> preceding_tokens = {}) {
   if (lookup != nullptr) {
-    return lookup->LookupPrefill(token_id, out_embedding);
+    if (preceding_tokens.empty()) {
+      return lookup->LookupPrefill(token_id, out_embedding);
+    }
+    std::vector<int> window(preceding_tokens.begin(), preceding_tokens.end());
+    window.push_back(token_id);
+    return lookup->LookupPrefill(window, out_embedding);
   }
   if (inputs == nullptr) {
     return absl::InvalidArgumentError(
@@ -588,8 +621,34 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::LookupPendingTokenEmbeddings(
           "Pending input token requires per_layer_embedding_lookup_ when "
           "required by signature, but per_layer_embedding_lookup_ is null.");
     }
-    ABSL_RETURN_IF_ERROR(per_layer_embedding_lookup_->LookupPrefill(
-        token.id(), token.mutable_per_layer_embedding()));
+    const int history_size = static_cast<int>(GetTokenWindowSize(
+                                 per_layer_embedding_lookup_.get())) -
+                             1;
+    if (history_size > 0) {
+      const ProcessedTokens& processed_tokens =
+          llm_context_->processed_context().processed_tokens();
+      const ProcessedTokens::StepAndToken next_unprocessed_token =
+          processed_tokens.GetNextUnprocessedToken();
+      // Skipping the pending token (if any) assumes that it is `token` itself,
+      // which holds for all callers: the window must end before `token`.
+      const int skip = !next_unprocessed_token.token.empty() ? 1 : 0;
+      const auto& pending_tokens = next_unprocessed_token.token;
+      RET_CHECK(pending_tokens.empty() ||
+                absl::c_any_of(pending_tokens,
+                               [&token](const std::shared_ptr<TokenData>& t) {
+                                 return t.get() == &token;
+                               }))
+          << "Pending token embeddings must be looked up for the pending token "
+             "itself.";
+      std::vector<int> window =
+          GetPrecedingTokens(processed_tokens, history_size, skip);
+      window.push_back(token.id());
+      ABSL_RETURN_IF_ERROR(per_layer_embedding_lookup_->LookupPrefill(
+          window, token.mutable_per_layer_embedding()));
+    } else {
+      ABSL_RETURN_IF_ERROR(per_layer_embedding_lookup_->LookupPrefill(
+          token.id(), token.mutable_per_layer_embedding()));
+    }
   }
   return absl::OkStatus();
 }
@@ -839,10 +898,25 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::PrefillInternal(
               &(prefill_input_buffers[prefill_signatures_
                                           .input_per_layer_embeddings.value()]);
           if (per_layer_embedding_lookup_ != nullptr) {
-            ABSL_RETURN_IF_ERROR(per_layer_embedding_lookup_->LookupPrefill(
-                processed_input_tokens,
-                prefill_input_per_layer_embeddings_buffer,
-                /*offset=*/input_idx));
+            const int history_size = static_cast<int>(GetTokenWindowSize(
+                                         per_layer_embedding_lookup_.get())) -
+                                     1;
+            if (history_size > 0) {
+              const std::vector<int> preceding_tokens = GetPrecedingTokens(
+                  llm_context_->processed_context().processed_tokens(),
+                  history_size,
+                  /*num_trailing_tokens_to_skip=*/
+                  static_cast<int>(processed_input_tokens.size()));
+              ABSL_RETURN_IF_ERROR(per_layer_embedding_lookup_->LookupPrefill(
+                  processed_input_tokens,
+                  prefill_input_per_layer_embeddings_buffer,
+                  /*offset=*/input_idx, preceding_tokens));
+            } else {
+              ABSL_RETURN_IF_ERROR(per_layer_embedding_lookup_->LookupPrefill(
+                  processed_input_tokens,
+                  prefill_input_per_layer_embeddings_buffer,
+                  /*offset=*/input_idx));
+            }
           } else if (inputs == nullptr) {
             return absl::InvalidArgumentError(
                 "Prefill requires inputs when per_layer_embedding_lookup_ is "
@@ -883,11 +957,16 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::PrefillInternal(
           last_input_token->id(), ids.size(), embedding_lookup_.get(), inputs,
           GetEmbeddingsFromInputs, last_input_token->mutable_embedding()));
       if (use_per_layer_embedding) {
+        const int history_size = static_cast<int>(GetTokenWindowSize(
+                                     per_layer_embedding_lookup_.get())) -
+                                 1;
+        const std::vector<int> preceding_tokens = GetPrecedingTokens(
+            llm_context_->processed_context().processed_tokens(), history_size);
         ABSL_RETURN_IF_ERROR(PopulateLastTokenEmbedding(
             last_input_token->id(), ids.size(),
             per_layer_embedding_lookup_.get(), inputs,
             GetPerLayerEmbeddingsFromInputs,
-            last_input_token->mutable_per_layer_embedding()));
+            last_input_token->mutable_per_layer_embedding(), preceding_tokens));
       }
     }
     // Add the last input token to the pending input token list.
@@ -1058,10 +1137,11 @@ LlmLiteRtCompiledModelExecutorBase::GetTokenToDecode(
 
   // Here we must have a pending input token to decode that's either coming from
   // the previous prefill or decode, or we just added one from the inputs.
-  for (const auto& token : llm_context_->processed_context()
-                               .processed_tokens()
-                               .GetNextUnprocessedToken()
-                               .token) {
+  const ProcessedTokens& processed_tokens =
+      llm_context_->processed_context().processed_tokens();
+  const auto& pending_tokens = processed_tokens.GetNextUnprocessedToken().token;
+  for (size_t i = 0; i < pending_tokens.size(); ++i) {
+    const auto& token = pending_tokens[i];
     // If the token has no embedding, we will look up the embedding for the
     // token here. This reduces the complexity for internal or external
     // sampling.
@@ -1080,8 +1160,21 @@ LlmLiteRtCompiledModelExecutorBase::GetTokenToDecode(
               "Decode requires per_layer_embedding_lookup_ when required by "
               "signature, but per_layer_embedding_lookup_ is null.");
         }
-        ABSL_RETURN_IF_ERROR(per_layer_embedding_lookup_->LookupDecode(
-            token->id(), token->mutable_per_layer_embedding()));
+        const int history_size = static_cast<int>(GetTokenWindowSize(
+                                     per_layer_embedding_lookup_.get())) -
+                                 1;
+        if (history_size > 0) {
+          std::vector<int> window =
+              GetPrecedingTokens(processed_tokens, history_size,
+                                 /*num_trailing_tokens_to_skip=*/1,
+                                 /*candidate_index=*/static_cast<int>(i));
+          window.push_back(token->id());
+          ABSL_RETURN_IF_ERROR(per_layer_embedding_lookup_->LookupDecode(
+              window, token->mutable_per_layer_embedding()));
+        } else {
+          ABSL_RETURN_IF_ERROR(per_layer_embedding_lookup_->LookupDecode(
+              token->id(), token->mutable_per_layer_embedding()));
+        }
       }
     }
   }

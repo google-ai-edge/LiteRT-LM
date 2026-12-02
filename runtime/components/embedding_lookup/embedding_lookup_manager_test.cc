@@ -29,6 +29,7 @@
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/cc/litert_buffer_ref.h"  // from @litert
 #include "litert/cc/litert_element_type.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_expected.h"  // from @litert
@@ -39,6 +40,7 @@
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/test/matchers.h"  // from @litert
 #include "runtime/components/embedding_lookup/embedding_lookup_text.h"
+#include "runtime/components/embedding_lookup/windowed_cast_embedder_test_util.h"
 #include "runtime/executor/llm_executor_io_types.h"
 
 namespace litert::lm {
@@ -1722,6 +1724,50 @@ TEST_F(EmbeddingLookupManagerTest, CreateFromPrebuiltEmbeddingLookupText) {
   int32_t token = 1;
   ASSERT_OK(manager->LookupDecode(token, output_vector));
   EXPECT_EQ(output_vector.size(), 4 * 32);
+}
+
+TEST_F(EmbeddingLookupManagerTest,
+       WindowedPrefillAndDecodeForwardPrecedingTokens) {
+  constexpr int kWindowSize = 3;
+  std::vector<uint8_t> model_bytes =
+      BuildWindowedCastEmbedderModelBuffer(kWindowSize);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  ASSERT_OK_AND_ASSIGN(
+      auto manager, EmbeddingLookupManager::Create(
+                        *env_, &model, /*fully_supports_multi_modal=*/false));
+
+  // Batched prefill preserves negative tokens without overwriting with default
+  // embedding and honors `preceding_tokens`.
+  std::vector<int> tokens = {10, -2, 20};
+  Dimensions dims({1, static_cast<int>(tokens.size()), kWindowSize});
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer output_tensor,
+                              GetTensorBuffer(dims));
+  ASSERT_OK(manager->LookupPrefill(tokens, &output_tensor, /*token_offset=*/0,
+                                   /*preceding_tokens=*/{5, 6}));
+  {
+    auto lock_and_addr = ::litert::TensorBufferScopedLock::Create(
+        output_tensor, ::litert::TensorBuffer::LockMode::kRead);
+    const auto* out = reinterpret_cast<const float*>(lock_and_addr->second);
+    EXPECT_THAT(absl::MakeConstSpan(out, tokens.size() * kWindowSize),
+                testing::ElementsAre(5.0f, 6.0f, 10.0f,    // token 0
+                                     6.0f, 10.0f, -2.0f,   // negative token
+                                     10.0f, -2.0f, 20.0f)  // after negative
+    );
+  }
+
+  // Windowed single-token prefill passes negative token through.
+  std::vector<float> single_vec;
+  ASSERT_OK(
+      manager->LookupPrefill(absl::MakeConstSpan({-2, 20, -3}), single_vec));
+  EXPECT_THAT(single_vec, testing::ElementsAre(-2.0f, 20.0f, -3.0f));
+
+  // Windowed decode forwards the token window cleanly.
+  std::vector<float> decode_vec;
+  ASSERT_OK(
+      manager->LookupDecode(absl::MakeConstSpan({20, -3, 30}), decode_vec));
+  EXPECT_THAT(decode_vec, testing::ElementsAre(20.0f, -3.0f, 30.0f));
 }
 
 }  // namespace litert::lm

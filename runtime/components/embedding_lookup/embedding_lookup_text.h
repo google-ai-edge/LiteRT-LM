@@ -76,6 +76,10 @@ class EmbeddingLookupText : public EmbeddingLookup {
   // At that point, it does not have a LiteRtTensor to store the result in.
   absl::Status LookupDecode(int token,
                             std::vector<float>& decode_output_vector) override;
+  // Windowed overload: `tokens` is `[preceding..., current_token]` (non-empty,
+  // left-padded with `-1` when shorter than `GetTokenWindowSize()`).
+  absl::Status LookupDecode(absl::Span<const int> tokens,
+                            std::vector<float>& decode_output_vector);
 
   // For a given token, looks up the embedding and stores it in the
   // output tensor.
@@ -91,6 +95,10 @@ class EmbeddingLookupText : public EmbeddingLookup {
   // At that point, it does not have a LiteRtTensor to store the result in.
   absl::Status LookupPrefill(
       int token, std::vector<float>& prefill_output_vector) override;
+  // Windowed overload: `tokens` is `[preceding..., current_token]` (non-empty,
+  // left-padded with `-1` when shorter than `GetTokenWindowSize()`).
+  absl::Status LookupPrefill(absl::Span<const int> tokens,
+                             std::vector<float>& prefill_output_vector);
 
   // For a given list of tokens, looks up the embeddings, concatenates them and
   // returns the result through the output tensor.
@@ -108,9 +116,18 @@ class EmbeddingLookupText : public EmbeddingLookup {
   absl::Status LookupPrefill(absl::Span<const int> tokens,
                              litert::TensorBuffer* prefill_output,
                              size_t byte_offset) override;
+  absl::Status LookupPrefill(absl::Span<const int> tokens,
+                             litert::TensorBuffer* prefill_output,
+                             size_t byte_offset,
+                             absl::Span<const int> preceding_tokens);
 
   // Returns number of floats per token in the output tensor.
   size_t GetFloatsPerToken();
+
+  // Returns the number of int32 token IDs expected in the model's input
+  // window (1 for standard single-token embedders, N > 1 for sliding-window /
+  // n-gram embedders expecting `[t - (N - 1), ..., t]`).
+  size_t GetTokenWindowSize() const { return token_window_size_; }
 
   // Returns the default embedding vector to use when a token is not found in
   // the lookup table.
@@ -152,8 +169,16 @@ class EmbeddingLookupText : public EmbeddingLookup {
   absl::Status Initialize();
 
   // Internal implementation of Lookup for both the single and multiple token
-  // cases.
-  absl::Status LookupInternal(int token, absl::Span<uint8_t> buffer);
+  // cases. For windowed embedders (`token_window_size_ > 1`),
+  // `preceding_tokens` supplies the tokens immediately before `token`
+  // (left-padded with -1 if shorter than `token_window_size_ - 1`).
+  absl::Status LookupInternal(int token, absl::Span<uint8_t> buffer,
+                              absl::Span<const int> preceding_tokens = {});
+
+  // Executes the compiled model for a fully populated token window of length
+  // `token_window_size_` and copies the output into `buffer`.
+  absl::Status LookupWindow(absl::Span<const int32_t> window,
+                            absl::Span<uint8_t> buffer);
 
   // The environment for the embedding lookup.
   litert::Environment& env_;
@@ -173,6 +198,10 @@ class EmbeddingLookupText : public EmbeddingLookup {
 
   // The size of the output tensor needed for a single token.
   size_t floats_per_token_output_;
+
+  // Number of int32 token IDs expected in the single-step input tensor (1 for
+  // standard embedders, N > 1 for sliding-window / n-gram embedders).
+  size_t token_window_size_ = 1;
 
   // The default embedding vector to use when a token is not found in the
   // lookup table. This is set to the value of token id 0.

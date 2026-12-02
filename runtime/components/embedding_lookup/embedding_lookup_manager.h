@@ -115,6 +115,9 @@ class EmbeddingLookupManager {
   // embeddings for the current step and then use the result for the next step.
   // At that point, it does not have a TfLiteTensor to store the result in.
   absl::Status LookupDecode(int token, std::vector<float>& output_vector);
+  // Windowed overload: `tokens` is `[preceding..., current_token]` (non-empty).
+  absl::Status LookupDecode(absl::Span<const int> tokens,
+                            std::vector<float>& output_vector);
 
   // For a given token, looks up the embedding and stores it in the
   // output tensor.
@@ -129,6 +132,9 @@ class EmbeddingLookupManager {
   // embeddings for the current step and then use the result for the next step.
   // At that point, it does not have a TfLiteTensor to store the result in.
   absl::Status LookupPrefill(int token, std::vector<float>& output_vector);
+  // Windowed overload: `tokens` is `[preceding..., current_token]` (non-empty).
+  absl::Status LookupPrefill(absl::Span<const int> tokens,
+                             std::vector<float>& output_vector);
 
   // For a given list of tokens, looks up the embeddings, concatenates them and
   // returns the result through the output tensor.
@@ -140,6 +146,10 @@ class EmbeddingLookupManager {
   absl::Status LookupPrefill(absl::Span<const int> tokens,
                              litert::TensorBuffer* output_tensor,
                              size_t token_offset);
+  absl::Status LookupPrefill(absl::Span<const int> tokens,
+                             litert::TensorBuffer* output_tensor,
+                             size_t token_offset,
+                             absl::Span<const int> preceding_tokens);
 
   EmbeddingLookupText* GetTextEmbeddingLookup() const {
     return text_embedding_lookup_.get();
