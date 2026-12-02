@@ -166,6 +166,10 @@ internal object LiteRtLmJni {
    *   decoding config, or null to inherit the engine's.
    * @param speculativeLenience The lenience of the session's speculative decoding config, or null
    *   to inherit the engine's.
+   * @param maxOutputTokens The maximum number of tokens to generate in a decode step, or null to
+   *   use the runtime default.
+   * @param applyPromptTemplate Whether the session applies the prompt template to the input data,
+   *   or null to use the runtime default.
    * @return A pointer to the native session instance.
    */
   external fun nativeCreateSession(
@@ -176,6 +180,8 @@ internal object LiteRtLmJni {
     enableSpeculativeDecoding: Boolean?,
     speculativeDecodingMode: Int?,
     speculativeLenience: Float?,
+    maxOutputTokens: Int?,
+    applyPromptTemplate: Boolean?,
   ): Long
 
   /**

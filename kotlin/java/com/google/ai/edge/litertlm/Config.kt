@@ -347,6 +347,13 @@ data class LoraConfig(val loraPath: String? = null, val audioLoraPath: String? =
  * @property speculativeDecodingConfig The speculative decoding configuration for this session,
  *   which overrides [EngineConfig.speculativeDecodingConfig]. Fields left `null` inherit the
  *   engine's values. Its mode takes precedence over the deprecated [enableSpeculativeDecoding].
+ * @property maxOutputTokens The maximum number of tokens to generate in a decode step, e.g. in
+ *   [Session.runDecode] or [Session.generateContent]. For thinking models, both thinking
+ *   (reasoning) tokens and the final response tokens count towards this limit. Must be positive. If
+ *   `null`, then uses the runtime default.
+ * @property applyPromptTemplate Whether the session applies the model's basic prompt template (e.g.
+ *   the user and model turn markers) to the input data. Set it to `false` to run the model on raw
+ *   text, e.g. to score text. If `null`, then uses the runtime default, which applies it.
  */
 data class SessionConfig
 @JvmOverloads
@@ -356,7 +363,15 @@ constructor(
   @Deprecated("Use speculativeDecodingConfig (mode ON or OFF) instead.")
   val enableSpeculativeDecoding: Boolean? = null,
   val speculativeDecodingConfig: SpeculativeDecodingConfig? = null,
-)
+  val maxOutputTokens: Int? = null,
+  val applyPromptTemplate: Boolean? = null,
+) {
+  init {
+    require(maxOutputTokens == null || maxOutputTokens > 0) {
+      "maxOutputTokens must be positive or null, but got $maxOutputTokens."
+    }
+  }
+}
 
 /**
  * Speculative decoding (e.g. MTP) configuration.

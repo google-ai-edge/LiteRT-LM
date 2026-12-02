@@ -1078,7 +1078,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateSession)(
     JNIEnv* env, jclass thiz, jlong engine_pointer, jobject sampler_config_obj,
     jstring lora_path_str, jstring audio_lora_path_str,
     jobject enable_speculative_decoding, jobject speculative_decoding_mode,
-    jobject speculative_lenience) {
+    jobject speculative_lenience, jobject max_output_tokens_obj,
+    jobject apply_prompt_template_obj) {
   auto session_config = SessionConfig::CreateDefault();
   if (!ApplyOptionalSpeculativeDecodingMode(env, speculative_decoding_mode,
                                             enable_speculative_decoding,
@@ -1086,6 +1087,17 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateSession)(
     return 0;
   }
   ApplyOptionalSpeculativeLenience(env, speculative_lenience, session_config);
+
+  if (std::optional<int> max_output_tokens =
+          GetOptionalInt(env, max_output_tokens_obj);
+      max_output_tokens.has_value()) {
+    session_config.SetMaxOutputTokens(*max_output_tokens);
+  }
+  if (std::optional<bool> apply_prompt_template =
+          GetOptionalBoolean(env, apply_prompt_template_obj);
+      apply_prompt_template.has_value()) {
+    session_config.SetApplyPromptTemplateInSession(*apply_prompt_template);
+  }
 
   if (sampler_config_obj != nullptr) {
     session_config.GetMutableSamplerParams() =
