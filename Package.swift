@@ -59,6 +59,7 @@ let package = Package(
       exclude: [
         "apple_fm",
         "ModelInfoTests.swift",
+        "ModelSyncTests.swift",
         "EngineTests.swift",
         "EmbeddingEngineTests.swift",
         "ConversationTests.swift",
@@ -86,6 +87,12 @@ let package = Package(
       dependencies: ["LiteRTLM"],
       path: "swift",
       sources: ["ModelInfoTests.swift"]
+    ),
+    .testTarget(
+      name: "ModelSyncTests",
+      dependencies: ["LiteRTLM"],
+      path: "swift",
+      sources: ["ModelSyncTests.swift"]
     ),
     .testTarget(
       name: "ConversationTests",

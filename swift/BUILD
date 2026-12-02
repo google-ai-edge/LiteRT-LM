@@ -34,6 +34,7 @@ LITERT_LM_SWIFT_SRCS = [
     "LiteRTLMError.swift",
     "Message.swift",
     "ModelInfo.swift",
+    "ModelSync.swift",
     "ResponseFormat.swift",
     "Session.swift",
     "Tool.swift",
@@ -359,5 +360,31 @@ ios_unit_test(
     # The ios_unit_test depends on the swift_library containing the test code.
     deps = [
         ":LiteRT_LM_EmbeddingEngineTestsLib",
+    ],
+)
+
+# Swift library containing test sources for ModelSync.
+swift_library(
+    name = "LiteRT_LM_ModelSyncTestsLib",
+    testonly = True,
+    srcs = ["ModelSyncTests.swift"],
+    copts = ["-enable-testing"],
+    data = ["//runtime/testdata"],
+    deps = [
+        ":LiteRT_LM_Swift",
+
+
+    ],
+)
+
+ios_unit_test(
+    name = "LiteRT_LM_ModelSync_Tests",
+    data = [
+        "//runtime/testdata",
+    ],
+    minimum_os_version = "15.0",
+    # The ios_unit_test depends on the swift_library containing the test code.
+    deps = [
+        ":LiteRT_LM_ModelSyncTestsLib",
     ],
 )

@@ -25,6 +25,7 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
   case tool(ToolError)
   case message(MessageError)
   case modelInfo(ModelInfoError)
+  case modelSync(ModelSyncError)
 
   public var errorDescription: String? {
     switch self {
@@ -36,6 +37,7 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
     case .tool(let error): return error.errorDescription
     case .message(let error): return error.errorDescription
     case .modelInfo(let error): return error.errorDescription
+    case .modelSync(let error): return error.errorDescription
     }
   }
 
@@ -538,6 +540,52 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
       switch (lhs, rhs) {
       case (.failedToLoadModel(let a), .failedToLoadModel(let b)):
         return a == b || a.isEmpty || b.isEmpty
+      }
+    }
+  }
+
+  /// Specific errors related to `ModelSync`.
+  public enum ModelSyncError: Error, LocalizedError, Equatable, Sendable {
+    case failedToCreateOptions(String)
+    case failedToPlanSync(String)
+    case failedToUpdateModel(String)
+    case failedToCacheSync(String)
+    case invalidURL(String)
+    case invalidRange(String)
+    case invalidArgument(String)
+    case httpStatusError(statusCode: Int, message: String)
+    case rangeHeaderIgnored(String)
+
+    public var errorDescription: String? {
+      switch self {
+      case .failedToCreateOptions(let details):
+        return details.isEmpty
+          ? "Failed to create model sync options."
+          : "Failed to create model sync options: \(details)"
+      case .failedToPlanSync(let details):
+        return details.isEmpty
+          ? "Failed to compute model sync plan."
+          : "Failed to compute model sync plan: \(details)"
+      case .failedToUpdateModel(let details):
+        return details.isEmpty
+          ? "Failed to update model."
+          : "Failed to update model: \(details)"
+      case .failedToCacheSync(let details):
+        return details.isEmpty
+          ? "Failed to sync cached model."
+          : "Failed to sync cached model: \(details)"
+      case .invalidURL(let details):
+        return "Invalid URL: \(details)"
+      case .invalidRange(let details):
+        return "Invalid range: \(details)"
+      case .invalidArgument(let details):
+        return "Invalid argument: \(details)"
+      case .httpStatusError(let statusCode, let message):
+        return message.isEmpty
+          ? "HTTP \(statusCode)"
+          : "HTTP \(statusCode): \(message)"
+      case .rangeHeaderIgnored(let details):
+        return "Server ignored Range header: \(details)"
       }
     }
   }
