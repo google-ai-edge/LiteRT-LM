@@ -1,0 +1,27 @@
+--- ml_drift_delegate/delegate/composite/fused_sdpa_cache_update_kernel.cc
++++ ml_drift_delegate/delegate/composite/fused_sdpa_cache_update_kernel.cc
+@@ -204,13 +204,13 @@
+   int lz = ucl::GetLocalId<2>();
+   int lxy = ucl::GetLocalId<1>() * ROWS_PER_GROUP + ucl::GetLocalId<0>();
+   __local float2 loc_mem[THREADS_PER_ROW][ROWS_PER_GROUP];
+-  bool active = X < args.probs_past.Width() && Y < args.probs_past.Height();
++  bool is_active = X < args.probs_past.Width() && Y < args.probs_past.Height();
+   int t = X % args.new_len;
+ )" + PastEndSliceCode("args.params.Read(0, 0, 0, 0).x", "args.past_slices") +
+                      R"(
+   float maximum = -3.0e38f;
+   float sum = 0.0f;
+-  if (active) {
++  if (is_active) {
+     for (int s = lz; s < past_end; s += THREADS_PER_ROW) {
+       int S = s;
+ )" + read_past + R"(
+@@ -244,7 +244,7 @@
+     loc_mem[0][lxy] = partial;
+   }
+   ucl::SyncThreads<WorkGroup, Local>();
+-  if (!active) {
++  if (!is_active) {
+     return;
+   }
+   partial = loc_mem[0][lxy];
