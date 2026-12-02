@@ -1525,9 +1525,9 @@ absl::Status RunLiteRtLm(const LiteRtLmSettings& settings,
       ABSL_LOG(INFO) << "Creating conversation";
       auto conversation_builder =
           ConversationConfig::Builder().SetSessionConfig(session_config);
-      if (settings.enable_thinking) {
+      if (settings.enable_thinking.has_value()) {
         conversation_builder.SetThinkingConfig(
-            ThinkingConfig(/*enable_thinking=*/true,
+            ThinkingConfig(/*enable_thinking=*/*settings.enable_thinking,
                            /*thinking_token_budget=*/-1));
       }
       ABSL_ASSIGN_OR_RETURN(auto conversation_config,

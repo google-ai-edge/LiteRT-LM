@@ -230,6 +230,7 @@ absl::Status MainHelper(int argc, char** argv) {
            "[--gpu_external_tensor_mode=<true|false>] "
            "[--configure_magic_numbers=<true|false>] "
            "[--allow_context_length_expansion=<true|false>] "
+           "[--enable_thinking=<true|false>] "
            "[--verify_magic_numbers=<true|false>] "
            "[--clear_kv_cache_before_prefill=<true|false>] "
            "[--num_logits_to_print_after_decode=<num_logits_to_print>] "

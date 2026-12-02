@@ -1578,6 +1578,30 @@ TEST(LiteRtLmLibTest, RunSingleTurnConversationWithAppendChunks) {
   }
 }
 
+TEST(LiteRtLmLibTest, RunLiteRtLm_EnableThinking) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "cpu";
+  settings.disable_cache = true;
+  settings.max_num_tokens = 32;
+
+  // Default (std::nullopt) leaves thinking_config unset to use model default.
+  EXPECT_EQ(settings.enable_thinking, std::nullopt);
+  EXPECT_OK(RunLiteRtLm(settings));
+
+  // Explicitly enabled.
+  settings.enable_thinking = true;
+  EXPECT_OK(RunLiteRtLm(settings));
+
+  // Explicitly disabled.
+  settings.enable_thinking = false;
+  EXPECT_OK(RunLiteRtLm(settings));
+}
+
 }  // namespace
 }  // namespace lm
 }  // namespace litert

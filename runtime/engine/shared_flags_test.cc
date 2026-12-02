@@ -78,5 +78,15 @@ TEST(SleepBetweenIterationsFlagTest, DefaultsToZeroAndSupportsOverride) {
   absl::SetFlag(&FLAGS_sleep_between_iterations, absl::ZeroDuration());
 }
 
+TEST(EnableThinkingFlagTest, DefaultsToNulloptAndSupportsOverride) {
+  EXPECT_EQ(absl::GetFlag(FLAGS_enable_thinking), std::nullopt);
+  absl::SetFlag(&FLAGS_enable_thinking, true);
+  EXPECT_THAT(absl::GetFlag(FLAGS_enable_thinking), testing::Optional(true));
+  absl::SetFlag(&FLAGS_enable_thinking, false);
+  EXPECT_THAT(absl::GetFlag(FLAGS_enable_thinking), testing::Optional(false));
+  absl::SetFlag(&FLAGS_enable_thinking, std::nullopt);
+  EXPECT_EQ(absl::GetFlag(FLAGS_enable_thinking), std::nullopt);
+}
+
 }  // namespace
 }  // namespace litert::lm

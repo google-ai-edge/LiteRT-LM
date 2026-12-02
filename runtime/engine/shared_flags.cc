@@ -116,10 +116,12 @@ ABSL_FLAG(bool, allow_context_length_expansion, false,
           "position encoding and constants support the requested length. Does "
           "not extend prefill/decode batch limits or establish model quality.");
 ABSL_FLAG(
-    bool, enable_thinking, false,
-    "If true, the conversation asks the model to think before it answers "
-    "(the chat template's enable_thinking), with no thinking token budget. "
-    "The thinking and the answer both count towards --max_output_tokens.");
+    std::optional<bool>, enable_thinking, std::nullopt,
+    "If set (pass --enable_thinking=true or --enable_thinking=false), "
+    "overrides the model's default thinking behavior (the chat template's "
+    "enable_thinking), with no thinking token budget. When unset, uses the "
+    "model default. The thinking and the answer both count towards "
+    "--max_output_tokens.");
 ABSL_FLAG(bool, verify_magic_numbers, false,
           "If true and the model contains magic numbers and test signatures, "
           "verify magic number configs when the real dimensions that replaced "
