@@ -17,6 +17,11 @@ package com.google.ai.edge.litertlm
 
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.callbackFlow
 
 /**
  * Manages the lifecycle of a LiteRT-LM session, providing an interface for interacting with the
@@ -73,6 +78,36 @@ class Session(private val handle: Long) : AutoCloseable {
     checkIsAlive()
     return LiteRtLmJni.nativeRunDecode(handle)
   }
+
+  /**
+   * Runs the decode step for the model to predict the response based on the input data added by
+   * [runPrefill], and streams the response.
+   *
+   * It returns right away, and the responses are streamed to [responseCallback] on a background
+   * thread.
+   *
+   * @param responseCallback The callback to receive the streaming responses.
+   * @throws IllegalStateException if the session is not alive.
+   * @throws LiteRtLmJniException if the stream can't be started, e.g. if no input data was added by
+   *   [runPrefill] since the last decode step.
+   */
+  fun runDecodeAsync(responseCallback: ResponseCallback) {
+    checkIsAlive()
+    LiteRtLmJni.nativeRunDecodeAsync(handle, JniInferenceCallbackImpl(responseCallback))
+  }
+
+  /**
+   * Runs the decode step for the model to predict the response based on the input data added by
+   * [runPrefill], and returns the response as a [Flow] of text chunks.
+   *
+   * The decode step starts when the flow is collected. The flow completes after the last chunk. It
+   * throws an [IllegalStateException] if the session is not alive, a
+   * [java.util.concurrent.CancellationException] if the decode step is cancelled with
+   * [cancelProcess], and a [LiteRtLmJniException] if the stream can't be started or fails.
+   *
+   * @return A [Flow] of the generated text chunks.
+   */
+  fun runDecodeAsync(): Flow<String> = responseFlow { runDecodeAsync(it) }
 
   /**
    * Generates content from the provided [InputData] and any previous input data added by
@@ -168,6 +203,32 @@ class Session(private val handle: Long) : AutoCloseable {
   private fun checkIsAlive() {
     check(isAlive) { "Session is not alive." }
   }
+
+  /**
+   * Returns a [Flow] that starts a stream with [start] when it is collected, and emits the stream's
+   * responses.
+   */
+  private fun responseFlow(start: (ResponseCallback) -> Unit): Flow<String> =
+    callbackFlow {
+        start(
+          object : ResponseCallback {
+            override fun onNext(response: String) {
+              // The channel is unlimited, so this doesn't fail unless the flow is closed.
+              val unused = trySend(response)
+            }
+
+            override fun onDone() {
+              close()
+            }
+
+            override fun onError(throwable: Throwable) {
+              close(throwable)
+            }
+          }
+        )
+        awaitClose {}
+      }
+      .buffer(Channel.UNLIMITED)
 }
 
 /**

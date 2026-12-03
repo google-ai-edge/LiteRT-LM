@@ -109,6 +109,7 @@ using litert::lm::proto::SamplerParameters;
 using litert::lm::jni::GetJniEnvAndAttach;
 using litert::lm::jni::JStringToString;
 using litert::lm::jni::NewStringStandardUTF;
+using litert::lm::jni::ScopedGlobalRef;
 using litert::lm::jni::ScopedLocalRef;
 
 void ThrowLiteRtLmJniException(JNIEnv* env, const std::string& message) {
@@ -204,6 +205,73 @@ jobject CreateBenchmarkInfoJni(
       last_decode_tokens_per_second, mark_durations_map.get(),
       static_cast<jint>(benchmark_info.GetMaxNumTokens()),
       absl::ToDoubleSeconds(benchmark_info.GetInitToFirstTokenTime()));
+}
+
+// Returns the native callback of a session stream, which forwards the responses
+// to `callback`, a Kotlin `LiteRtLmJni.JniInferenceCallback`. The returned
+// callback holds a global reference to `callback`, which it deletes after the
+// final response, i.e. after calling `onDone` or `onError`, or when it is
+// destroyed without being called, e.g. if the stream fails to start.
+absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateSessionStreamCallback(
+    JNIEnv* env, JavaVM* jvm, jobject callback) {
+  jclass callback_class = env->GetObjectClass(callback);
+  jmethodID on_response_mid =
+      env->GetMethodID(callback_class, "onNext", "(Ljava/lang/String;)V");
+  jmethodID on_done_mid = env->GetMethodID(callback_class, "onDone", "()V");
+  jmethodID on_error_mid =
+      env->GetMethodID(callback_class, "onError", "(ILjava/lang/String;)V");
+  env->DeleteLocalRef(callback_class);
+
+  ScopedGlobalRef<jobject> callback_ref(env, callback);
+
+  return [jvm, callback_ref = std::move(callback_ref), on_response_mid,
+          on_done_mid, on_error_mid](
+             absl::StatusOr<Responses> responses) mutable {
+    jobject callback_global = callback_ref.get();
+    if (callback_global == nullptr) return;
+    bool attached = false;
+    JNIEnv* env = GetJniEnvAndAttach(jvm, &attached);
+    if (!env) return;
+
+    if (responses.ok()) {
+      if (responses->GetTaskState() == litert::lm::TaskState::kDone) {
+        env->CallVoidMethod(callback_global, on_done_mid);
+        // Deletes the global reference; the thread is detached below.
+        callback_ref.reset();
+      } else if (responses->GetTaskState() ==
+                 litert::lm::TaskState::kMaxNumTokensReached) {
+        jstring message =
+            NewStringStandardUTF(env, "Maximum kv-cache size reached.");
+        env->CallVoidMethod(callback_global, on_error_mid,
+                            (jint)absl::StatusCode::kInternal, message);
+        env->DeleteLocalRef(message);
+        callback_ref.reset();
+      } else if (responses->GetTaskState() ==
+                 litert::lm::TaskState::kCancelled) {
+        jstring message = NewStringStandardUTF(env, "Process cancelled.");
+        env->CallVoidMethod(callback_global, on_error_mid, (jint)1, message);
+        env->DeleteLocalRef(message);
+        callback_ref.reset();
+      } else if (!responses->GetTexts().empty()) {
+        jstring response_jstr =
+            NewStringStandardUTF(env, responses->GetTexts()[0]);
+        env->CallVoidMethod(callback_global, on_response_mid, response_jstr);
+        env->DeleteLocalRef(response_jstr);
+      }
+    } else {
+      ABSL_LOG(WARNING) << "Receive callback OnError: " << responses.status();
+      jstring message =
+          NewStringStandardUTF(env, std::string(responses.status().message()));
+      env->CallVoidMethod(callback_global, on_error_mid,
+                          (jint)responses.status().code(), message);
+      env->DeleteLocalRef(message);
+      callback_ref.reset();
+    }
+
+    if (attached && jvm->DetachCurrentThread() != JNI_OK) {
+      ABSL_LOG(ERROR) << "Failed to detach from JVM in callback_fn.";
+    }
+  };
 }
 
 // Converts a Java InputData array to a C++ vector of InputData.
@@ -1210,6 +1278,27 @@ JNI_METHOD(nativeRunDecode)(JNIEnv* env, jclass thiz, jlong session_pointer) {
   return NewStringStandardUTF(env, responses->GetTexts()[0]);
 }
 
+LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeRunDecodeAsync)(
+    JNIEnv* env, jclass thiz, jlong session_pointer, jobject callback) {
+  JavaVM* jvm = nullptr;
+  if (env->GetJavaVM(&jvm) != JNI_OK) {
+    ThrowLiteRtLmJniException(env, "Failed to get JavaVM");
+    return;
+  }
+
+  Engine::Session* session =
+      reinterpret_cast<Engine::Session*>(session_pointer);
+
+  auto task_controller =
+      session->RunDecodeAsync(CreateSessionStreamCallback(env, jvm, callback));
+
+  if (!task_controller.ok()) {
+    ThrowLiteRtLmJniException(env,
+                              absl::StrCat("Failed to start RunDecodeAsync: ",
+                                           task_controller.status()));
+  }
+}
+
 LITERTLM_JNIEXPORT jstring JNICALL JNI_METHOD(nativeGenerateContent)(
     JNIEnv* env, jclass thiz, jlong session_pointer, jobjectArray input_data) {
   Engine::Session* session =
@@ -1254,77 +1343,8 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeGenerateContentStream)(
     return;
   }
 
-  jobject callback_global = env->NewGlobalRef(callback);
-  jclass callback_class = env->GetObjectClass(callback_global);
-  jmethodID on_response_mid =
-      env->GetMethodID(callback_class, "onNext", "(Ljava/lang/String;)V");
-  jmethodID on_done_mid = env->GetMethodID(callback_class, "onDone", "()V");
-  jmethodID on_error_mid =
-      env->GetMethodID(callback_class, "onError", "(ILjava/lang/String;)V");
-  env->DeleteLocalRef(callback_class);
-
-  // This lambda is to clean up the global reference.
-  absl::AnyInvocable<void()> cleanup_callback_ref = [jvm, callback_global]() {
-    bool attached = false;
-    JNIEnv* env = GetJniEnvAndAttach(jvm, &attached);
-    if (env) {
-      env->DeleteGlobalRef(callback_global);
-      // Detachment will be handled in the main callback_fn.
-    }
-  };
-
-  absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback_fn =
-      [jvm, callback_global, on_response_mid, on_done_mid, on_error_mid,
-       cleanup_callback_ref = std::move(cleanup_callback_ref)](
-          absl::StatusOr<Responses> responses) mutable {
-        bool attached = false;
-        JNIEnv* env = GetJniEnvAndAttach(jvm, &attached);
-        if (!env) return;
-
-        if (responses.ok()) {
-          if (responses->GetTaskState() == litert::lm::TaskState::kDone) {
-            env->CallVoidMethod(callback_global, on_done_mid);
-            cleanup_callback_ref();
-          } else if (responses->GetTaskState() ==
-                     litert::lm::TaskState::kMaxNumTokensReached) {
-            jstring message =
-                NewStringStandardUTF(env, "Maximum kv-cache size reached.");
-            env->CallVoidMethod(callback_global, on_error_mid,
-                                (jint)absl::StatusCode::kInternal, message);
-            env->DeleteLocalRef(message);
-            cleanup_callback_ref();
-          } else if (responses->GetTaskState() ==
-                     litert::lm::TaskState::kCancelled) {
-            jstring message = NewStringStandardUTF(env, "Process cancelled.");
-            env->CallVoidMethod(callback_global, on_error_mid, (jint)1,
-                                message);
-            env->DeleteLocalRef(message);
-            cleanup_callback_ref();
-          } else if (!responses->GetTexts().empty()) {
-            jstring response_jstr =
-                NewStringStandardUTF(env, responses->GetTexts()[0]);
-            env->CallVoidMethod(callback_global, on_response_mid,
-                                response_jstr);
-            env->DeleteLocalRef(response_jstr);
-          }
-        } else {
-          ABSL_LOG(WARNING)
-              << "Receive callback OnError: " << responses.status();
-          jstring message = NewStringStandardUTF(
-              env, std::string(responses.status().message()));
-          env->CallVoidMethod(callback_global, on_error_mid,
-                              (jint)responses.status().code(), message);
-          env->DeleteLocalRef(message);
-          cleanup_callback_ref();
-        }
-
-        if (attached && jvm->DetachCurrentThread() != JNI_OK) {
-          ABSL_LOG(ERROR) << "Failed to detach from JVM in callback_fn.";
-        }
-      };
-
-  auto status =
-      session->GenerateContentStream(contents, std::move(callback_fn));
+  auto status = session->GenerateContentStream(
+      contents, CreateSessionStreamCallback(env, jvm, callback));
 
   if (!status.ok()) {
     ThrowLiteRtLmJniException(

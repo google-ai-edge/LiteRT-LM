@@ -219,6 +219,17 @@ internal object LiteRtLmJni {
   external fun nativeRunDecode(sessionPointer: Long): String
 
   /**
+   * Runs the decode step in a streaming fashion.
+   *
+   * <p>The [callback] will only receive callback if this method returns normally.
+   *
+   * @param sessionPointer A pointer to the native session instance.
+   * @param callback The callback to receive the streaming responses.
+   * @throws LiteRtLmJniException if the stream can't be started.
+   */
+  external fun nativeRunDecodeAsync(sessionPointer: Long, callback: JniInferenceCallback)
+
+  /**
    * Generates content from the given input data.
    *
    * @param sessionPointer A pointer to the native session instance.
@@ -243,7 +254,7 @@ internal object LiteRtLmJni {
   )
 
   /**
-   * Callback for the nativeGenerateContentStream.
+   * Callback for the nativeGenerateContentStream and nativeRunDecodeAsync.
    *
    * <p>Keep the data type simple (string) to avoid constructing complex JVM object in native layer.
    */
