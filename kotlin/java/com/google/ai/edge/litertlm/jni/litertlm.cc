@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -27,17 +28,21 @@
 #include <variant>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/functional/any_invocable.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "nlohmann/json_fwd.hpp"  // from @nlohmann_json
 #include "litert/cc/internal/scoped_file.h"  // from @litert
 #include "c/engine.h"
 #include "c/model_info.h"
+#include "c/model_sync.h"
 #include "kotlin/java/com/google/ai/edge/litertlm/jni/jni_utils.h"
 #include "runtime/components/constrained_decoding/llg_constraint_config.h"
 #include "runtime/components/constrained_decoding/no_repeat_ngram_config.h"
@@ -107,6 +112,7 @@ using litert::lm::SessionConfig;
 using litert::lm::proto::SamplerParameters;
 
 using litert::lm::jni::GetJniEnvAndAttach;
+using litert::lm::jni::JStringToStandardUtf8;
 using litert::lm::jni::JStringToString;
 using litert::lm::jni::NewStringStandardUTF;
 using litert::lm::jni::ScopedGlobalRef;
@@ -564,6 +570,18 @@ std::optional<float> GetOptionalFloat(JNIEnv* env, jobject float_obj) {
   return value;
 }
 
+std::optional<double> GetOptionalDouble(JNIEnv* env, jobject double_obj) {
+  if (double_obj == nullptr) return std::nullopt;
+  ScopedLocalRef<jclass> double_class(env, env->FindClass("java/lang/Double"));
+  if (double_class.get() == nullptr) return std::nullopt;
+  jmethodID double_value_mid =
+      env->GetMethodID(double_class.get(), "doubleValue", "()D");
+  if (double_value_mid == nullptr) return std::nullopt;
+  jdouble value = env->CallDoubleMethod(double_obj, double_value_mid);
+  if (env->ExceptionCheck()) return std::nullopt;
+  return value;
+}
+
 std::optional<bool> GetOptionalBoolean(JNIEnv* env, jobject boolean_obj) {
   if (boolean_obj == nullptr) return std::nullopt;
   jclass boolean_class = env->FindClass("java/lang/Boolean");
@@ -720,6 +738,185 @@ jintArray GetModelInfoIntArray(JNIEnv* env, LiteRtLmLoadedFile* model_info,
   }
   env->SetIntArrayRegion(result, 0, size,
                          reinterpret_cast<const jint*>(lengths.data()));
+  return result;
+}
+
+struct JniRangeFetcherContext {
+  JavaVM* jvm = nullptr;
+  ScopedGlobalRef<jobject> fetcher{static_cast<JavaVM*>(nullptr), nullptr};
+  jmethodID fetch_mid = nullptr;
+  absl::Mutex pending_exception_mu;
+  ScopedGlobalRef<jthrowable> pending_exception ABSL_GUARDED_BY(
+      pending_exception_mu){static_cast<JavaVM*>(nullptr), nullptr};
+};
+
+void ThrowModelSyncCError(JNIEnv* env, absl::string_view prefix) {
+  const char* err = litert_lm_get_last_error_message();
+  std::string message =
+      absl::StrCat(prefix, err != nullptr ? err : "unknown error");
+  litert_lm_clear_last_error();
+
+  ScopedLocalRef<jclass> exc_cls(
+      env, env->FindClass("com/google/ai/edge/litertlm/LiteRtLmJniException"));
+  if (exc_cls.get() == nullptr) {
+    return;
+  }
+  jmethodID ctor =
+      env->GetMethodID(exc_cls.get(), "<init>", "(Ljava/lang/String;)V");
+  if (ctor == nullptr) {
+    return;
+  }
+  ScopedLocalRef<jstring> j_message(env, NewStringStandardUTF(env, message));
+  if (j_message.get() != nullptr) {
+    ScopedLocalRef<jthrowable> exc(
+        env, static_cast<jthrowable>(
+                 env->NewObject(exc_cls.get(), ctor, j_message.get())));
+    if (exc.get() != nullptr) {
+      env->Throw(exc.get());
+      return;
+    }
+  }
+  if (!env->ExceptionCheck()) {
+    // Fallback to ASCII-only prefix because `env->ThrowNew` expects Modified
+    // UTF-8, which rejects 4-byte standard UTF-8 (non-BMP) sequences in `err`.
+    env->ThrowNew(exc_cls.get(), std::string(prefix).c_str());
+  }
+}
+
+// Populates `*out_options` from nullable boxed JNI option objects.
+// Leaves `*out_options == nullptr` when all fields are null so the C API
+// uses its native defaults. Returns false if a Java exception was thrown.
+bool CreateModelSyncOptionsFromJni(JNIEnv* env,
+                                   jobject full_download_threshold_obj,
+                                   LiteRtLmModelSyncOptions** out_options) {
+  *out_options = nullptr;
+  if (full_download_threshold_obj == nullptr) {
+    return true;
+  }
+  std::optional<double> full_download_threshold =
+      GetOptionalDouble(env, full_download_threshold_obj);
+  if (env->ExceptionCheck()) return false;
+
+  LiteRtLmModelSyncOptions* options = nullptr;
+  if (litert_lm_model_sync_options_create(&options) != kLiteRtLmStatusOk ||
+      options == nullptr) {
+    ThrowLiteRtLmJniException(env, "Failed to create ModelSync options.");
+    return false;
+  }
+  if (full_download_threshold.has_value() &&
+      litert_lm_model_sync_options_set_full_download_threshold(
+          options, *full_download_threshold) != kLiteRtLmStatusOk) {
+    litert_lm_model_sync_options_delete(options);
+    ThrowModelSyncCError(env, "Invalid full_download_threshold: ");
+    return false;
+  }
+  *out_options = options;
+  return true;
+}
+
+bool PrepareModelSyncCall(JNIEnv* env, jobject fetcher,
+                          jobject full_download_threshold,
+                          JniRangeFetcherContext* out_ctx,
+                          LiteRtLmModelSyncOptions** out_options) {
+  if (fetcher == nullptr) {
+    ThrowLiteRtLmJniException(env, "RangeFetcher callback must not be null.");
+    return false;
+  }
+  JavaVM* jvm = nullptr;
+  if (env->GetJavaVM(&jvm) != JNI_OK || jvm == nullptr) {
+    ThrowLiteRtLmJniException(env, "Failed to retrieve JavaVM.");
+    return false;
+  }
+  ScopedLocalRef<jclass> fetcher_cls(env, env->GetObjectClass(fetcher));
+  jmethodID fetch_mid =
+      fetcher_cls.get() != nullptr
+          ? env->GetMethodID(fetcher_cls.get(), "fetch", "(JJJ)I")
+          : nullptr;
+  if (fetch_mid == nullptr) {
+    if (!env->ExceptionCheck()) {
+      ThrowLiteRtLmJniException(env,
+                                "Failed to resolve JniRangeFetcher.fetch.");
+    }
+    return false;
+  }
+  ScopedGlobalRef<jobject> global_fetcher(env, fetcher);
+  if (global_fetcher.get() == nullptr) {
+    if (!env->ExceptionCheck()) {
+      ThrowLiteRtLmJniException(env, "Failed to retain JniRangeFetcher ref.");
+    }
+    return false;
+  }
+  out_ctx->jvm = jvm;
+  out_ctx->fetcher = std::move(global_fetcher);
+  out_ctx->fetch_mid = fetch_mid;
+  return CreateModelSyncOptionsFromJni(env, full_download_threshold,
+                                       out_options);
+}
+
+bool RethrowPendingFetcherException(JNIEnv* env, JniRangeFetcherContext& ctx) {
+  absl::MutexLock lock(ctx.pending_exception_mu);
+  if (ctx.pending_exception.get() == nullptr) {
+    return false;
+  }
+  litert_lm_clear_last_error();
+  env->Throw(ctx.pending_exception.get());
+  ctx.pending_exception.reset();
+  return true;
+}
+
+LiteRtLmStatusCode JniRangeFetcherTrampoline(
+    uint64_t offset, uint64_t length, LiteRtLmModelSyncRangeWriter* writer,
+    void* user_data) {
+  if (length == 0) {
+    return kLiteRtLmStatusOk;
+  }
+  constexpr uint64_t kMaxJlong =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  if (offset > kMaxJlong || length > kMaxJlong ||
+      offset > kMaxJlong - (length - 1)) {
+    litert_lm_model_sync_range_writer_set_error(
+        writer, "Requested byte range exceeds signed 64-bit JNI bounds.");
+    return kLiteRtLmStatusOutOfRange;
+  }
+  auto* ctx = static_cast<JniRangeFetcherContext*>(user_data);
+  if (ctx == nullptr || ctx->jvm == nullptr || ctx->fetcher.get() == nullptr ||
+      ctx->fetch_mid == nullptr) {
+    return kLiteRtLmStatusInvalidArgument;
+  }
+  bool attached = false;
+  JNIEnv* env = GetJniEnvAndAttach(ctx->jvm, &attached);
+  if (env == nullptr) {
+    litert_lm_model_sync_range_writer_set_error(
+        writer, "Failed to attach native thread to JVM.");
+    return kLiteRtLmStatusInternal;
+  }
+  jint status = env->CallIntMethod(
+      ctx->fetcher.get(), ctx->fetch_mid, static_cast<jlong>(offset),
+      static_cast<jlong>(length), reinterpret_cast<jlong>(writer));
+  LiteRtLmStatusCode result = kLiteRtLmStatusUnknown;
+  if (env->ExceptionCheck()) {
+    ScopedLocalRef<jthrowable> exc(env, env->ExceptionOccurred());
+    env->ExceptionClear();
+    if (exc.get() != nullptr) {
+      absl::MutexLock lock(ctx->pending_exception_mu);
+      if (ctx->pending_exception.get() == nullptr) {
+        ctx->pending_exception = ScopedGlobalRef<jthrowable>(env, exc.get());
+      }
+    }
+    litert_lm_model_sync_range_writer_set_error(
+        writer, "Unhandled Java exception in JniRangeFetcher.");
+    result = kLiteRtLmStatusUnknown;
+  } else if (status >= static_cast<jint>(kLiteRtLmStatusOk) &&
+             status <= static_cast<jint>(kLiteRtLmStatusUnauthenticated)) {
+    result = static_cast<LiteRtLmStatusCode>(status);
+  } else {
+    litert_lm_model_sync_range_writer_set_error(
+        writer, "JniRangeFetcher returned an invalid status code.");
+    result = kLiteRtLmStatusUnknown;
+  }
+  if (attached) {
+    ctx->jvm->DetachCurrentThread();
+  }
   return result;
 }
 
@@ -2524,6 +2721,215 @@ LITERTLM_JNIEXPORT jobjectArray JNICALL JNI_METHOD(nativeComputeEmbeddingBatch)(
 
   env->DeleteLocalRef(response_cls);
   return result_array;
+}
+
+LITERTLM_JNIEXPORT jboolean JNICALL JNI_METHOD(nativeModelSyncRangeWriterWrite)(
+    JNIEnv* env, jclass thiz, jlong writer_pointer, jbyteArray data,
+    jint offset, jint length) {
+  auto* writer =
+      reinterpret_cast<LiteRtLmModelSyncRangeWriter*>(writer_pointer);
+  if (writer == nullptr || data == nullptr || offset < 0 || length < 0) {
+    return JNI_FALSE;
+  }
+  if (length == 0) {
+    return JNI_TRUE;
+  }
+  jsize array_len = env->GetArrayLength(data);
+  if (offset > array_len || length > array_len - offset) {
+    return JNI_FALSE;
+  }
+  constexpr jint kChunkSize = 16 * 1024;
+  jbyte buffer[kChunkSize];
+  jint remaining = length;
+  jint current_offset = offset;
+  while (remaining > 0) {
+    const jint chunk = std::min(remaining, kChunkSize);
+    env->GetByteArrayRegion(data, current_offset, chunk, buffer);
+    if (env->ExceptionCheck()) {
+      return JNI_FALSE;
+    }
+    if (litert_lm_model_sync_range_writer_write(
+            writer, buffer, static_cast<size_t>(chunk)) != kLiteRtLmStatusOk) {
+      return JNI_FALSE;
+    }
+    current_offset += chunk;
+    remaining -= chunk;
+  }
+  return JNI_TRUE;
+}
+
+LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeModelSyncRangeWriterSetError)(
+    JNIEnv* env, jclass thiz, jlong writer_pointer, jstring message) {
+  auto* writer =
+      reinterpret_cast<LiteRtLmModelSyncRangeWriter*>(writer_pointer);
+  if (writer == nullptr) {
+    return;
+  }
+  if (message == nullptr) {
+    litert_lm_model_sync_range_writer_set_error(writer, nullptr);
+    return;
+  }
+  std::string msg_str;
+  if (!JStringToStandardUtf8(env, message, /*allow_nul=*/true, &msg_str)) {
+    return;
+  }
+  litert_lm_model_sync_range_writer_set_error(writer, msg_str.c_str());
+}
+
+LITERTLM_JNIEXPORT jobject JNICALL JNI_METHOD(nativeCreateModelSyncPlan)(
+    JNIEnv* env, jclass thiz, jstring local_model_path, jobject fetcher,
+    jobject full_download_threshold) {
+  std::string local_path_str;
+  if (!JStringToStandardUtf8(env, local_model_path, /*allow_nul=*/false,
+                             &local_path_str)) {
+    return nullptr;
+  }
+  JniRangeFetcherContext ctx;
+  LiteRtLmModelSyncOptions* options = nullptr;
+  if (!PrepareModelSyncCall(env, fetcher, full_download_threshold, &ctx,
+                            &options)) {
+    return nullptr;
+  }
+
+  LiteRtLmModelSyncPlan* plan = nullptr;
+  LiteRtLmStatusCode status = litert_lm_model_sync_plan_create_from_file(
+      local_path_str.c_str(), &JniRangeFetcherTrampoline, &ctx, options, &plan);
+  litert_lm_model_sync_options_delete(options);
+  if (RethrowPendingFetcherException(env, ctx)) {
+    litert_lm_model_sync_plan_delete(plan);
+    return nullptr;
+  }
+  if (status != kLiteRtLmStatusOk || plan == nullptr) {
+    ThrowModelSyncCError(env, "Failed to create model sync plan: ");
+    return nullptr;
+  }
+
+  bool is_up_to_date = false;
+  uint64_t bytes_to_download = 0;
+  uint64_t bytes_to_reuse = 0;
+  uint64_t total_remote_size = 0;
+  const char* formatted = nullptr;
+  bool ok =
+      litert_lm_model_sync_plan_is_up_to_date(plan, &is_up_to_date) ==
+          kLiteRtLmStatusOk &&
+      litert_lm_model_sync_plan_get_bytes_to_download(
+          plan, &bytes_to_download) == kLiteRtLmStatusOk &&
+      litert_lm_model_sync_plan_get_bytes_to_reuse(plan, &bytes_to_reuse) ==
+          kLiteRtLmStatusOk &&
+      litert_lm_model_sync_plan_get_total_remote_size(
+          plan, &total_remote_size) == kLiteRtLmStatusOk &&
+      litert_lm_model_sync_plan_format(plan, &formatted) == kLiteRtLmStatusOk;
+  std::string formatted_str =
+      (ok && formatted != nullptr) ? std::string(formatted) : "";
+  litert_lm_model_sync_plan_delete(plan);
+  if (!ok) {
+    ThrowModelSyncCError(env, "Failed to read model sync plan: ");
+    return nullptr;
+  }
+  constexpr uint64_t kMaxJlong =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  if (bytes_to_download > kMaxJlong || bytes_to_reuse > kMaxJlong ||
+      total_remote_size > kMaxJlong) {
+    ThrowLiteRtLmJniException(
+        env, "ModelSync plan byte counts exceed signed 64-bit JNI bounds.");
+    return nullptr;
+  }
+
+  ScopedLocalRef<jclass> plan_cls(
+      env, env->FindClass("com/google/ai/edge/litertlm/SyncPlan"));
+  if (plan_cls.get() == nullptr) {
+    return nullptr;
+  }
+  jmethodID plan_ctor =
+      env->GetMethodID(plan_cls.get(), "<init>", "(ZJJJLjava/lang/String;)V");
+  if (plan_ctor == nullptr) {
+    return nullptr;
+  }
+  ScopedLocalRef<jstring> j_formatted(env,
+                                      NewStringStandardUTF(env, formatted_str));
+  if (j_formatted.get() == nullptr) {
+    return nullptr;
+  }
+  return env->NewObject(
+      plan_cls.get(), plan_ctor, is_up_to_date ? JNI_TRUE : JNI_FALSE,
+      static_cast<jlong>(bytes_to_download), static_cast<jlong>(bytes_to_reuse),
+      static_cast<jlong>(total_remote_size), j_formatted.get());
+}
+
+LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeModelSyncUpdate)(
+    JNIEnv* env, jclass thiz, jstring local_model_path,
+    jstring output_model_path, jobject fetcher,
+    jobject full_download_threshold) {
+  std::string local_path_str;
+  std::string output_path_str;
+  if (!JStringToStandardUtf8(env, local_model_path, /*allow_nul=*/false,
+                             &local_path_str) ||
+      !JStringToStandardUtf8(env, output_model_path, /*allow_nul=*/false,
+                             &output_path_str)) {
+    return;
+  }
+  JniRangeFetcherContext ctx;
+  LiteRtLmModelSyncOptions* options = nullptr;
+  if (!PrepareModelSyncCall(env, fetcher, full_download_threshold, &ctx,
+                            &options)) {
+    return;
+  }
+
+  LiteRtLmStatusCode status = litert_lm_model_sync_update(
+      local_path_str.c_str(), output_path_str.c_str(),
+      &JniRangeFetcherTrampoline, &ctx, options);
+  litert_lm_model_sync_options_delete(options);
+  if (RethrowPendingFetcherException(env, ctx)) {
+    return;
+  }
+  if (status != kLiteRtLmStatusOk) {
+    ThrowModelSyncCError(env, "Failed to update model: ");
+  }
+}
+
+LITERTLM_JNIEXPORT jstring JNICALL JNI_METHOD(nativeModelSyncCacheSync)(
+    JNIEnv* env, jclass thiz, jstring cache_dir, jstring model_id,
+    jobject fetcher, jobject full_download_threshold) {
+  std::string cache_dir_str;
+  std::string model_id_str;
+  if (!JStringToStandardUtf8(env, cache_dir, /*allow_nul=*/false,
+                             &cache_dir_str) ||
+      !JStringToStandardUtf8(env, model_id, /*allow_nul=*/false,
+                             &model_id_str)) {
+    return nullptr;
+  }
+  JniRangeFetcherContext ctx;
+  LiteRtLmModelSyncOptions* options = nullptr;
+  if (!PrepareModelSyncCall(env, fetcher, full_download_threshold, &ctx,
+                            &options)) {
+    return nullptr;
+  }
+
+  LiteRtLmModelSyncResult* result = nullptr;
+  LiteRtLmStatusCode status = litert_lm_model_sync_cache_sync(
+      cache_dir_str.c_str(), model_id_str.c_str(), &JniRangeFetcherTrampoline,
+      &ctx, options, &result);
+  litert_lm_model_sync_options_delete(options);
+  if (RethrowPendingFetcherException(env, ctx)) {
+    litert_lm_model_sync_result_delete(result);
+    return nullptr;
+  }
+  if (status != kLiteRtLmStatusOk || result == nullptr) {
+    ThrowModelSyncCError(env, "Failed to sync cached model: ");
+    return nullptr;
+  }
+
+  const char* cached_path = nullptr;
+  status = litert_lm_model_sync_result_get_cached_path(result, &cached_path);
+  jstring j_cached_path =
+      (status == kLiteRtLmStatusOk && cached_path != nullptr)
+          ? NewStringStandardUTF(env, cached_path)
+          : nullptr;
+  litert_lm_model_sync_result_delete(result);
+  if (j_cached_path == nullptr && !env->ExceptionCheck()) {
+    ThrowLiteRtLmJniException(env, "Failed to retrieve cached model path.");
+  }
+  return j_cached_path;
 }
 
 }  // extern "C"
