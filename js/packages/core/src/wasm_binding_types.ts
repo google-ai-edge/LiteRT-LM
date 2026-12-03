@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {WasmModule} from '@litertjs/wasm-utils';
+import {WasmModule} from '@litertjs/utils';
 
 import {ReadableStreamDataStreamWrapper, ReadableStreamDataStreamWrapperInterface} from './readable_stream_data_stream_wrapper.js';
 
