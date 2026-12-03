@@ -75,17 +75,10 @@ ABSL_FLAG(bool, diff, false,
           "If true, compares local and remote models and prints the section "
           "diff plan without downloading.");
 
-// Clean storage mode (delete local upfront on low-storage devices):
-ABSL_FLAG(bool, clean, false,
-          "If true, deletes the existing local model upfront to reclaim disk "
-          "space before downloading (useful on storage-constrained devices).");
-
 // Fallback & validation thresholds:
 ABSL_FLAG(double, threshold, 0.80,
           "Change ratio threshold (0.0 to 1.0) above which full download is "
           "used instead of slice updates (default 0.80).");
-ABSL_FLAG(bool, check_disk, true,
-          "If true, validates available disk space before starting download.");
 
 namespace {
 
@@ -132,7 +125,7 @@ int main(int argc, char** argv) {
       "LiteRT-LM differential model synchronization utility.\n\n"
       "Usage:\n"
       "  model_sync_cli --remote=<upstream_model_or_url> "
-      "[--local=<local_model>] [--output=<output_model>] [--diff] [--clean]");
+      "[--local=<local_model>] [--output=<output_model>] [--diff]");
   absl::ParseCommandLine(argc, argv);
 
   std::string remote_path = absl::GetFlag(FLAGS_remote);
@@ -168,9 +161,7 @@ int main(int argc, char** argv) {
   auto remote_fetcher = MakeRangeFetcher(remote_path);
 
   litert::lm::sync::SyncOptions options;
-  options.clean = absl::GetFlag(FLAGS_clean);
   options.full_download_threshold = absl::GetFlag(FLAGS_threshold);
-  options.check_disk_space = absl::GetFlag(FLAGS_check_disk);
 
   // 1. Inspect and show what changed between local and remote models.
   absl::StatusOr<litert::lm::sync::SyncPlan> plan_or =

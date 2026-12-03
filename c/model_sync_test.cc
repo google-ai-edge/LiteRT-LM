@@ -111,14 +111,6 @@ TEST_F(ModelSyncCTest, OptionsCreateSetAndValidation) {
   EXPECT_EQ(
       litert_lm_model_sync_options_set_full_download_threshold(opts.get(), 0.5),
       kLiteRtLmStatusOk);
-  EXPECT_EQ(litert_lm_model_sync_options_set_clean(opts.get(), true),
-            kLiteRtLmStatusOk);
-  EXPECT_EQ(
-      litert_lm_model_sync_options_set_check_disk_space(opts.get(), false),
-      kLiteRtLmStatusOk);
-  EXPECT_EQ(litert_lm_model_sync_options_set_allow_offline_fallback(opts.get(),
-                                                                    false),
-            kLiteRtLmStatusOk);
 
   // NULL handles and out-of-range thresholds return
   // kLiteRtLmStatusInvalidArgument.
@@ -134,13 +126,6 @@ TEST_F(ModelSyncCTest, OptionsCreateSetAndValidation) {
   EXPECT_EQ(litert_lm_model_sync_options_set_full_download_threshold(
                 opts.get(), std::numeric_limits<double>::quiet_NaN()),
             kLiteRtLmStatusInvalidArgument);
-  EXPECT_EQ(litert_lm_model_sync_options_set_clean(nullptr, true),
-            kLiteRtLmStatusInvalidArgument);
-  EXPECT_EQ(litert_lm_model_sync_options_set_check_disk_space(nullptr, false),
-            kLiteRtLmStatusInvalidArgument);
-  EXPECT_EQ(
-      litert_lm_model_sync_options_set_allow_offline_fallback(nullptr, false),
-      kLiteRtLmStatusInvalidArgument);
 }
 
 TEST_F(ModelSyncCTest, InvalidArgumentsReturnError) {
@@ -241,8 +226,9 @@ TEST_F(ModelSyncCTest, RangeWriterErrorPropagationAndTlsPreservation) {
   // Record an existing thread-local error before a successful C API call and
   // confirm `AdaptFetcher` does not clear it.
   LiteRtLmModelSyncOptions* null_opts = nullptr;
-  ASSERT_EQ(litert_lm_model_sync_options_set_clean(null_opts, true),
-            kLiteRtLmStatusInvalidArgument);
+  ASSERT_EQ(
+      litert_lm_model_sync_options_set_full_download_threshold(null_opts, 0.5),
+      kLiteRtLmStatusInvalidArgument);
   const char* prior_error = litert_lm_get_last_error_message();
   ASSERT_NE(prior_error, nullptr);
   const std::string expected_prior_error = prior_error;
@@ -549,17 +535,17 @@ TEST_F(ModelSyncCTest, CacheSyncOfflineFallbackMatchesNullOptions) {
             kLiteRtLmStatusOk);
   EXPECT_STREQ(default_opts_path, seeded_path);
 
-  // Explicitly disabling offline fallback propagates the Unavailable error and
-  // sets *out_result to NULL.
-  ASSERT_EQ(litert_lm_model_sync_options_set_allow_offline_fallback(
-                default_opts.get(), false),
-            kLiteRtLmStatusOk);
+  // Non-transient errors do not fall back and set *out_result to NULL.
+  auto not_found_fetcher = [](uint64_t, uint64_t, LiteRtLmModelSyncRangeWriter*,
+                              void*) -> LiteRtLmStatusCode {
+    return kLiteRtLmStatusNotFound;
+  };
   LiteRtLmModelSyncResult* failed_res =
       reinterpret_cast<LiteRtLmModelSyncResult*>(0x1);
   EXPECT_EQ(litert_lm_model_sync_cache_sync(cache_dir.c_str(), "offline-model",
-                                            unavailable_fetcher, nullptr,
+                                            not_found_fetcher, nullptr,
                                             default_opts.get(), &failed_res),
-            kLiteRtLmStatusUnavailable);
+            kLiteRtLmStatusNotFound);
   EXPECT_EQ(failed_res, nullptr);
 }
 

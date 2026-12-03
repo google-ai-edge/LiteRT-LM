@@ -1473,26 +1473,6 @@ def _setup_lib_signatures(lib):
       ctypes.c_double,
   ]
 
-  lib.litert_lm_model_sync_options_set_clean.restype = ctypes.c_int
-  lib.litert_lm_model_sync_options_set_clean.argtypes = [
-      ctypes.c_void_p,
-      ctypes.c_bool,
-  ]
-
-  lib.litert_lm_model_sync_options_set_check_disk_space.restype = ctypes.c_int
-  lib.litert_lm_model_sync_options_set_check_disk_space.argtypes = [
-      ctypes.c_void_p,
-      ctypes.c_bool,
-  ]
-
-  lib.litert_lm_model_sync_options_set_allow_offline_fallback.restype = (
-      ctypes.c_int
-  )
-  lib.litert_lm_model_sync_options_set_allow_offline_fallback.argtypes = [
-      ctypes.c_void_p,
-      ctypes.c_bool,
-  ]
-
   lib.litert_lm_model_sync_plan_create_from_file.restype = ctypes.c_int
   lib.litert_lm_model_sync_plan_create_from_file.argtypes = [
       c_string_p,

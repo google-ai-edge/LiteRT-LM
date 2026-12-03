@@ -86,8 +86,6 @@ cc_test(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings",
-        "@flatbuffers",
-        "//schema/core:litertlm_header",
         "//schema/core:litertlm_header_schema",
         "//schema/core:litertlm_read",
         "//support/util:test_utils",

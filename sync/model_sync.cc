@@ -419,6 +419,71 @@ absl::StatusOr<std::vector<SectionInfo>> ParseAndVerifyHeader(
   return sections;
 }
 
+bool ReadAndVerifyLocalHeader(absl::string_view local_model_path,
+                              uint64_t file_size, std::string* out_header_bytes,
+                              std::vector<SectionInfo>* out_sections) {
+  std::ifstream local_file(std::string(local_model_path), std::ios::binary);
+  if (!local_file.is_open()) {
+    return false;
+  }
+  std::string magic(8, '\0');
+  local_file.read(magic.data(), 8);
+  if (!local_file || magic != "LITERTLM") {
+    return false;
+  }
+  local_file.seekg(24);
+  uint64_t local_header_end_offset = 0;
+  local_file.read(reinterpret_cast<char*>(&local_header_end_offset),
+                  sizeof(uint64_t));
+  if (!local_file || local_header_end_offset < 36 ||
+      local_header_end_offset > kMaxHeaderBytes ||
+      local_header_end_offset > file_size) {
+    return false;
+  }
+  std::string header_bytes(local_header_end_offset, '\0');
+  local_file.seekg(0);
+  local_file.read(header_bytes.data(), local_header_end_offset);
+  if (!local_file) {
+    return false;
+  }
+  auto local_sec_res = ParseAndVerifyHeader(header_bytes);
+  if (!local_sec_res.ok()) {
+    return false;
+  }
+  *out_header_bytes = std::move(header_bytes);
+  *out_sections = std::move(*local_sec_res);
+  return true;
+}
+
+bool IsValidCachedModel(absl::string_view local_model_path,
+                        bool verify_checksums) {
+  std::error_code size_ec;
+  uint64_t file_size =
+      std::filesystem::file_size(std::string(local_model_path), size_ec);
+  if (size_ec || file_size < 36) {
+    return false;
+  }
+  std::string header_bytes;
+  std::vector<SectionInfo> sections;
+  if (!ReadAndVerifyLocalHeader(local_model_path, file_size, &header_bytes,
+                                &sections) ||
+      sections.empty()) {
+    return false;
+  }
+  uint64_t max_offset = header_bytes.size();
+  for (const auto& sec : sections) {
+    max_offset = std::max(max_offset, sec.end_offset);
+  }
+  if (file_size < max_offset) {
+    return false;
+  }
+  if (verify_checksums &&
+      !VerifyFileSectionChecksums(local_model_path, sections).ok()) {
+    return false;
+  }
+  return true;
+}
+
 absl::StatusOr<ParsedModelHeaders> ParseModelHeaders(
     absl::string_view local_model_path, const RangeFetcher& fetcher,
     uint64_t initial_header_fetch_bytes) {
@@ -449,34 +514,9 @@ absl::StatusOr<ParsedModelHeaders> ParseModelHeaders(
     if (size_ec) {
       parsed.local_file_size = 0;
     }
-
-    std::ifstream local_file(std::string(local_model_path), std::ios::binary);
-    if (local_file.is_open()) {
-      std::string magic(8, '\0');
-      local_file.read(magic.data(), 8);
-      if (magic == "LITERTLM") {
-        local_file.seekg(24);
-        uint64_t local_header_end_offset = 0;
-        local_file.read(reinterpret_cast<char*>(&local_header_end_offset),
-                        sizeof(uint64_t));
-        if (local_file && local_header_end_offset >= 36 &&
-            local_header_end_offset <= kMaxHeaderBytes &&
-            local_header_end_offset <= parsed.local_file_size) {
-          parsed.local_header_bytes.resize(local_header_end_offset);
-          local_file.seekg(0);
-          local_file.read(parsed.local_header_bytes.data(),
-                          local_header_end_offset);
-          if (local_file) {
-            auto local_sec_res =
-                ParseAndVerifyHeader(parsed.local_header_bytes);
-            if (local_sec_res.ok()) {
-              parsed.local_sections = std::move(*local_sec_res);
-              parsed.local_header_valid = true;
-            }
-          }
-        }
-      }
-    }
+    parsed.local_header_valid = ReadAndVerifyLocalHeader(
+        local_model_path, parsed.local_file_size, &parsed.local_header_bytes,
+        &parsed.local_sections);
   }
 
   return parsed;
@@ -835,10 +875,9 @@ std::string SyncPlan::Summary() const {
   absl::StrAppend(
       &out, "Status: ", is_up_to_date ? "UP TO DATE" : "UPDATE REQUIRED", "\n");
   absl::StrAppend(&out, "Mode:   ",
-                  is_up_to_date ? "NO_OP"
-                  : use_full_download
-                      ? "FULL DOWNLOAD (Threshold exceeded or clean mode)"
-                      : "DIFFERENTIAL SLICE UPDATE",
+                  is_up_to_date       ? "NO_OP"
+                  : use_full_download ? "FULL DOWNLOAD"
+                                      : "DIFFERENTIAL SLICE UPDATE",
                   "\n");
   absl::StrAppendFormat(&out, "Total Remote Size: %d bytes (%.2f MB)\n",
                         total_remote_bytes,
@@ -960,9 +999,8 @@ absl::Status ModelSync::Update(absl::string_view local_model_path,
     }
   }
 
-  bool space_constrained = false;
   // Pre-flight disk space check:
-  if (options.check_disk_space) {
+  {
     uint64_t available_space = 0;
     bool has_space_info = false;
     if (options.available_disk_space_override.has_value()) {
@@ -976,30 +1014,12 @@ absl::Status ModelSync::Update(absl::string_view local_model_path,
         has_space_info = true;
       }
     }
-    if (has_space_info) {
-      if (available_space < max_remote_offset) {
-        space_constrained = true;
-      }
-      if (options.clean && local_exists &&
-          local_model_path == output_model_path) {
-        std::error_code size_ec;
-        uint64_t old_size =
-            std::filesystem::file_size(std::string(local_model_path), size_ec);
-        if (!size_ec) {
-          available_space += old_size;
-        }
-      }
-      if (available_space < max_remote_offset) {
-        return absl::ResourceExhaustedError(absl::StrFormat(
-            "Insufficient disk space in %s: %d bytes available, %d bytes "
-            "required for staging. Pass --clean to replace old model directly.",
-            out_dir.string(), available_space, max_remote_offset));
-      }
+    if (has_space_info && available_space < max_remote_offset) {
+      return absl::ResourceExhaustedError(absl::StrFormat(
+          "Insufficient disk space in %s: %d bytes available, "
+          "%d bytes required for staging.",
+          out_dir.string(), available_space, max_remote_offset));
     }
-  }
-
-  if (space_constrained && options.clean) {
-    use_full_download = true;
   }
 
   // Validate and sort remote section ranges before assembly:
@@ -1041,16 +1061,6 @@ absl::Status ModelSync::Update(absl::string_view local_model_path,
         temp_output_path, ". Check destination directory permissions."));
   }
 
-  // If clean is enabled with in-place overwrite and space is constrained,
-  // reclaim space upfront AFTER temp output file has been successfully opened:
-  bool local_file_available = local_exists;
-  if (options.clean && local_exists && local_model_path == output_model_path &&
-      space_constrained && use_full_download) {
-    std::error_code rm_ec;
-    std::filesystem::remove(std::string(local_model_path), rm_ec);
-    local_file_available = false;
-  }
-
   if (use_full_download) {
     absl::Status full_status = DownloadFullModel(
         fetcher, remote_header_bytes, max_remote_offset, sorted_remote_sections,
@@ -1062,7 +1072,7 @@ absl::Status ModelSync::Update(absl::string_view local_model_path,
   } else {
     absl::Status diff_status = AssembleDifferentialModel(
         fetcher, remote_header_bytes, sorted_remote_sections, local_model_path,
-        local_file_available, local_sections, options, max_remote_offset,
+        local_exists, local_sections, options, max_remote_offset,
         temp_output_path, out);
     if (!diff_status.ok()) {
       return diff_status;
@@ -1138,15 +1148,11 @@ absl::StatusOr<std::string> ModelSync::Sync(absl::string_view cache_dir,
   }
 
   std::error_code exists_ec;
-  if (options.allow_offline_fallback &&
-      (update_status.code() == absl::StatusCode::kUnavailable ||
+  if ((update_status.code() == absl::StatusCode::kUnavailable ||
        update_status.code() == absl::StatusCode::kDeadlineExceeded) &&
-      std::filesystem::exists(cached_model_path, exists_ec) && !exists_ec) {
-    schema::LitertlmHeader cached_header;
-    if (schema::ReadHeaderFromLiteRTLM(local_path_str, &cached_header).ok() &&
-        cached_header.metadata != nullptr) {
-      return local_path_str;
-    }
+      std::filesystem::exists(cached_model_path, exists_ec) && !exists_ec &&
+      IsValidCachedModel(local_path_str, options.verify_checksums)) {
+    return local_path_str;
   }
 
   return update_status;
