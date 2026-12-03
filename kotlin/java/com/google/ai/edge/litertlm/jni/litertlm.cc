@@ -1352,6 +1352,22 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeGenerateContentStream)(
   }
 }
 
+LITERTLM_JNIEXPORT jobject JNICALL JNI_METHOD(nativeSessionGetBenchmarkInfo)(
+    JNIEnv* env, jclass thiz, jlong session_pointer) {
+  Engine::Session* session =
+      reinterpret_cast<Engine::Session*>(session_pointer);
+
+  auto benchmark_info = session->GetBenchmarkInfo();
+  if (!benchmark_info.ok()) {
+    ThrowLiteRtLmJniException(env,
+                              absl::StrCat("Failed to get benchmark info: ",
+                                           benchmark_info.status()));
+    return nullptr;
+  }
+
+  return CreateBenchmarkInfoJni(env, *benchmark_info);
+}
+
 LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeCancelProcess)(
     JNIEnv* env, jclass thiz, jlong session_pointer) {
   Engine::Session* session =

@@ -230,6 +230,16 @@ internal object LiteRtLmJni {
   external fun nativeRunDecodeAsync(sessionPointer: Long, callback: JniInferenceCallback)
 
   /**
+   * Gets the benchmark info for the session.
+   *
+   * @param sessionPointer A pointer to the native session instance.
+   * @return The benchmark info.
+   * @throws LiteRtLmJniException if the underlying native method fails, e.g. if the benchmark is
+   *   not enabled.
+   */
+  external fun nativeSessionGetBenchmarkInfo(sessionPointer: Long): BenchmarkInfo
+
+  /**
    * Generates content from the given input data.
    *
    * @param sessionPointer A pointer to the native session instance.

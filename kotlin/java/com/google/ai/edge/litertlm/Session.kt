@@ -188,6 +188,23 @@ class Session(private val handle: Long) : AutoCloseable {
   }
 
   /**
+   * Gets the benchmark info of the session, e.g. the token counts and speeds of its last prefill
+   * and decode steps.
+   *
+   * It requires setting [ExperimentalFlags.enableBenchmark] to `true` before initializing the
+   * engine.
+   *
+   * @return The benchmark info.
+   * @throws IllegalStateException if the session is not alive.
+   * @throws LiteRtLmJniException if the benchmark is not enabled.
+   */
+  @ExperimentalApi
+  fun getBenchmarkInfo(): BenchmarkInfo {
+    checkIsAlive()
+    return LiteRtLmJni.nativeSessionGetBenchmarkInfo(handle)
+  }
+
+  /**
    * Cancels any ongoing inference process (prefill or decode).
    *
    * A cancelled stream calls [ResponseCallback.onError] with a
