@@ -167,6 +167,7 @@ py_test(
     srcs = ["huggingface_download_test.py"],
     tags = ["nowindows"],
     deps = [
+        ":common",
         ":huggingface_download",
         ":model",
         "@absl_py//absl/testing:absltest",

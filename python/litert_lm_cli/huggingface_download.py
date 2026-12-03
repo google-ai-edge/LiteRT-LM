@@ -139,7 +139,7 @@ def download_from_huggingface(
   req = urllib.request.Request(url, headers=headers)
 
   try:
-    with urllib.request.urlopen(req) as response:
+    with common.open_url(req) as response:
       _download_and_save_file(
           response, filename=filename, repo_id=repo_id, target_path=target_path
       )
@@ -195,7 +195,7 @@ def list_litertlm_files(
   req = urllib.request.Request(url, headers=headers)
 
   try:
-    with urllib.request.urlopen(req) as response:
+    with common.open_url(req) as response:
       try:
         data = json.loads(response.read().decode())
       except json.JSONDecodeError as e:

@@ -19,6 +19,10 @@ import http.client
 import pathlib
 import tempfile
 import textwrap
+from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import click
 
@@ -404,3 +408,56 @@ def format_download_progress(
   if current_pos_bytes > 1_048_576:
     return f"{current_pos_bytes / 1_048_576:.1f} MiB"
   return f"{current_pos_bytes / 1024:.1f} KiB"
+
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+_CREDENTIAL_HEADERS = frozenset({
+    "authorization",
+    "cookie",
+    "proxy-authorization",
+})
+
+
+def _origin(url: str) -> tuple[str, str | None, int | None]:
+  """Returns the scheme, host and port that a request to `url` goes to."""
+  parts = urllib.parse.urlsplit(url)
+  scheme = parts.scheme.lower()
+  port = _DEFAULT_PORTS.get(scheme) if parts.port is None else parts.port
+  return scheme, parts.hostname, port
+
+
+class _RedirectHandler(urllib.request.HTTPRedirectHandler):
+  """Follows HTTP(S) redirects, but sends credentials to one server only."""
+
+  def redirect_request(
+      self,
+      req: urllib.request.Request,
+      fp: Any,
+      code: int,
+      msg: str,
+      headers: Any,
+      newurl: str,
+  ) -> urllib.request.Request | None:
+    try:
+      target_origin = _origin(newurl)
+    except ValueError:
+      target_origin = None
+    if target_origin is None or target_origin[0] not in _DEFAULT_PORTS:
+      raise urllib.error.HTTPError(
+          newurl,
+          code,
+          f"{msg} - Redirection to url {newurl!r} is not allowed",
+          headers,
+          fp,
+      )
+    new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+    if new_req is not None and target_origin != _origin(req.full_url):
+      for name, _ in new_req.header_items():
+        if name.lower() in _CREDENTIAL_HEADERS:
+          new_req.remove_header(name)
+    return new_req
+
+
+def open_url(req: urllib.request.Request) -> http.client.HTTPResponse:
+  """Opens `req` like `urllib.request.urlopen`, keeping tokens on one server."""
+  return urllib.request.build_opener(_RedirectHandler).open(req)

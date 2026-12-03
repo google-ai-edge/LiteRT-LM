@@ -10,6 +10,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import http.server
+import threading
+from unittest import mock
+import urllib.error
+import urllib.request
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import click
@@ -309,6 +315,171 @@ class CommonInferenceOptionsTest(parameterized.TestCase):
     result = runner.invoke(dummy_cmd, ['--help'])
     self.assertEqual(result.exit_code, 0)
     self.assertNotIn('--enable-ynnpack', result.output)
+
+
+class OpenUrlTest(parameterized.TestCase):
+
+  def _start_http_server(
+      self, handler: type[http.server.BaseHTTPRequestHandler]
+  ) -> int:
+    """Serves `handler` on a free local port until the test ends."""
+    server = http.server.HTTPServer(('127.0.0.1', 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    self.addCleanup(server.server_close)
+    self.addCleanup(server.shutdown)
+    return server.server_port
+
+  def test_open_url_redirects(self):
+    data_requests: list[tuple[str | None, ...]] = []
+
+    class _RedirectingHandler(http.server.BaseHTTPRequestHandler):
+
+      def do_GET(self):  # pylint: disable=invalid-name
+        if self.path == '/ftp':
+          self.send_response(302)
+          self.send_header('Location', 'ftp://127.0.0.1:1/model.litertlm')
+          self.end_headers()
+          return
+        if self.path.startswith('/to/'):
+          target_port = self.path.removeprefix('/to/')
+          self.send_response(302)
+          self.send_header('Location', f'http://127.0.0.1:{target_port}/data')
+          self.end_headers()
+          return
+        data_requests.append((
+            self.headers.get('Host'),
+            self.headers.get('Authorization'),
+            self.headers.get('Cookie'),
+            self.headers.get('Proxy-Authorization'),
+        ))
+        self.send_response(200)
+        self.send_header('Content-Length', '4')
+        self.end_headers()
+        self.wfile.write(b'data')
+
+      def log_message(self, format, *args):  # pylint: disable=redefined-builtin
+        pass
+
+    first_port = self._start_http_server(_RedirectingHandler)
+    other_port = self._start_http_server(_RedirectingHandler)
+    for redirect, target_port, expected_credentials in [
+        (
+            'same server',
+            first_port,
+            ('Bearer tok', 'session=1', 'Basic cHJveHk='),
+        ),
+        ('other server', other_port, (None, None, None)),
+    ]:
+      with self.subTest(redirect=redirect):
+        req = urllib.request.Request(
+            f'http://127.0.0.1:{first_port}/to/{target_port}',
+            headers={
+                'Authorization': 'Bearer tok',
+                'Cookie': 'session=1',
+                'Proxy-Authorization': 'Basic cHJveHk=',
+            },
+        )
+        with common.open_url(req) as response:
+          self.assertEqual(response.read(), b'data')
+        self.assertEqual(
+            data_requests[-1],
+            (f'127.0.0.1:{target_port}', *expected_credentials),
+        )
+
+    with self.assertRaisesRegex(urllib.error.HTTPError, 'is not allowed'):
+      common.open_url(
+          urllib.request.Request(f'http://127.0.0.1:{first_port}/ftp')
+      )
+
+  @parameterized.named_parameters(
+      (
+          'cdn_host_strips_credentials',
+          'https://huggingface.co/a',
+          'https://cdn-lfs.hf.co/b',
+          False,
+      ),
+      (
+          'https_to_http_downgrade_strips_credentials',
+          'https://huggingface.co/a',
+          'http://huggingface.co/b',
+          False,
+      ),
+      (
+          'explicit_default_port_keeps_credentials',
+          'https://huggingface.co/a',
+          'https://huggingface.co:443/b',
+          True,
+      ),
+      (
+          'case_insensitive_host_keeps_credentials',
+          'https://huggingface.co/a',
+          'https://HuggingFace.co/b',
+          True,
+      ),
+  )
+  def test_redirect_request_credential_handling(
+      self,
+      source_url: str,
+      target_url: str,
+      keeps_credentials: bool,
+  ):
+    req = urllib.request.Request(
+        source_url,
+        headers={
+            'Authorization': 'Bearer tok',
+            'Cookie': 'session=1',
+            'Proxy-Authorization': 'Basic cHJveHk=',
+            'User-Agent': 'litert-lm',
+        },
+    )
+    # pylint: disable=protected-access
+    new_req = common._RedirectHandler().redirect_request(
+        req, None, 302, 'Found', {}, target_url
+    )
+    self.assertIsNotNone(new_req)
+    assert new_req is not None
+    self.assertEqual(new_req.get_header('User-agent'), 'litert-lm')
+    if keeps_credentials:
+      self.assertEqual(new_req.get_header('Authorization'), 'Bearer tok')
+      self.assertEqual(new_req.get_header('Cookie'), 'session=1')
+      self.assertEqual(
+          new_req.get_header('Proxy-authorization'), 'Basic cHJveHk='
+      )
+    else:
+      self.assertIsNone(new_req.get_header('Authorization'))
+      self.assertIsNone(new_req.get_header('Cookie'))
+      self.assertIsNone(new_req.get_header('Proxy-authorization'))
+
+  @parameterized.named_parameters(
+      ('non_http_scheme', 'ftp://example.com/model.litertlm'),
+      ('out_of_range_port', 'https://cdn.example:99999/x'),
+      ('non_numeric_port', 'https://cdn.example:abc/x'),
+  )
+  def test_redirect_request_rejects_disallowed_target(self, target_url: str):
+    req = urllib.request.Request(
+        'https://huggingface.co/a', headers={'Authorization': 'Bearer tok'}
+    )
+    with self.assertRaisesRegex(urllib.error.HTTPError, 'is not allowed'):
+      # pylint: disable=protected-access
+      common._RedirectHandler().redirect_request(
+          req, None, 302, 'Found', {}, target_url
+      )
+
+  def test_redirect_request_returns_none_when_super_declines(self):
+    req = urllib.request.Request(
+        'https://example.com/a', headers={'Authorization': 'Bearer tok'}
+    )
+    with mock.patch.object(
+        urllib.request.HTTPRedirectHandler,
+        'redirect_request',
+        return_value=None,
+    ):
+      # pylint: disable=protected-access
+      self.assertIsNone(
+          common._RedirectHandler().redirect_request(
+              req, None, 302, 'Found', {}, 'https://other.example/b'
+          )
+      )
 
 
 if __name__ == '__main__':
