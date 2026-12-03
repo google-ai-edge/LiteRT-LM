@@ -358,6 +358,19 @@ copy_file(
     out = "vendors/intel_openvino/dispatch/LiteRtDispatch.dll",
 )
 
+config_setting(
+    name = "include_apple_coreai_dispatch",
+    constraint_values = ["@platforms//os:macos"],
+    define_values = {"include_apple_coreai_dispatch": "true"},
+)
+
+copy_file(
+    name = "copy_apple_coreai_dispatch_dylib",
+    src = "@litert//litert/vendors/apple_coreai/dispatch:libLiteRtDispatch_AppleCoreAI_dylib",
+    out = "vendors/apple_coreai/dispatch/libLiteRtDispatch_AppleCoreAI.dylib",
+    tags = ["manual"],
+)
+
 filegroup(
     name = "copy_prebuilt_libs_dll",
     srcs = [
@@ -468,6 +481,9 @@ filegroup(
         ":wheel_platform_android_x86_64": [":copy_litert_lm_so"],
         # default is empty since the prebuilt_litert_lm_lib might not exist.
         "//conditions:default": [],
+    }) + select({
+        ":include_apple_coreai_dispatch": [":copy_apple_coreai_dispatch_dylib"],
+        "//conditions:default": [],
     }),
 )
 
@@ -482,6 +498,9 @@ filegroup(
         "@platforms//os:windows": [":copy_prebuilt_libs_dll"],
         "@platforms//os:linux": [":copy_prebuilt_libs_so"],
         "//conditions:default":  [],
+    }) + select({
+        ":include_apple_coreai_dispatch": [":copy_apple_coreai_dispatch_dylib"],
+        "//conditions:default": [],
     }),
 )
 

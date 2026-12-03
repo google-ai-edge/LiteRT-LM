@@ -529,7 +529,7 @@ def run_interactive(
 )
 @click.option(
     "--vision-backend",
-    type=click.Choice(["cpu", "gpu"], case_sensitive=False),
+    type=click.Choice(["cpu", "gpu", "npu"], case_sensitive=False),
     default=None,
     help=(
         "The backend to use for vision encoding. If not set, use the model's"
@@ -538,7 +538,7 @@ def run_interactive(
 )
 @click.option(
     "--audio-backend",
-    type=click.Choice(["cpu", "gpu"], case_sensitive=False),
+    type=click.Choice(["cpu", "gpu", "npu"], case_sensitive=False),
     default=None,
     help=(
         "The backend to use for audio encoding. If not set, use the model's"
