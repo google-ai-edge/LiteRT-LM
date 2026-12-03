@@ -164,8 +164,10 @@ struct CpuConfig {
 
   // Whether YNNPACK should delegate supported operations before XNNPACK.
   // Can be true (on), false (off), or auto (enabled only for non-Gemma models
-  // if SDPA ops are present and odml.fused_sdpa_cache_update is absent).
-  YnnpackMode enable_ynnpack = YnnpackMode::kOff;
+  // if SDPA ops are present and odml.fused_sdpa_cache_update is absent). Auto
+  // enables YNNPACK only in builds that have it, i.e. built with
+  // --define=litert_enable_ynnpack=true. Other builds keep using XNNPACK.
+  YnnpackMode enable_ynnpack = YnnpackMode::kAuto;
 };
 std::ostream& operator<<(std::ostream& os, const CpuConfig& config);
 

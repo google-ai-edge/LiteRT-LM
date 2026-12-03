@@ -985,6 +985,12 @@ cc_library(
     name = "llm_executor_settings_utils",
     srcs = ["llm_executor_settings_utils.cc"],
     hdrs = ["llm_executor_settings_utils.h"],
+    # LiteRT links YNNPACK under the same setting, so YnnpackMode::kAuto enables
+    # YNNPACK only in builds that have it.
+    local_defines = select({
+        "@litert//litert/build_common:litert_enable_ynnpack": ["LITERT_HAS_YNNPACK"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":executor_settings_base",
         ":litert_compiled_model_executor_utils",
@@ -1017,6 +1023,10 @@ cc_test(
     name = "llm_executor_settings_utils_test",
     srcs = ["llm_executor_settings_utils_test.cc"],
     data = ["//runtime/testdata"],
+    local_defines = select({
+        "@litert//litert/build_common:litert_enable_ynnpack": ["LITERT_HAS_YNNPACK"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":executor_settings_base",
         ":llm_executor_settings",
