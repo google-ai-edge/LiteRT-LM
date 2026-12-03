@@ -500,7 +500,6 @@ target_link_libraries(runtime_executor_llm_litert_npu_compiled_model_executor
     LiteRTLM::Runtime::Executor::LlmExecutorInterface
     LiteRTLM::Runtime::Components::ModelResourcesInterface
     LiteRTLM::Runtime::Components::ModelResourcesTask
-    LiteRTLM::Runtime::Components::RandomState
     LiteRTLM::Runtime::Components::SamplerInterface
     LiteRTLM::Runtime::Components::SamplerFactory
     LiteRTLM::Runtime::Components::SamplerParamsUtil

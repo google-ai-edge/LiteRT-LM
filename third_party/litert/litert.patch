@@ -25,3 +25,36 @@
      return;
    }
    partial = loc_mem[0][lxy];
+@@ -688,32 +688,6 @@
+                         model_builder->FullyConnectedExternalWeights(
+                             probs_past, v_weights, /*biases=*/nullptr,
+                             /*src_exp=*/nullptr, past_values_check, &param));
+-
+-  TensorHandle out_past;
+-  if (quant_kv) {
+-    ::ml_drift::WeightsDescription v_weights_desc =
+-        ::ml_drift::GetFullyConnectedWeightsDesc(::ml_drift::DataType::kUint8,
+-                                                 v_weights_shape);
+-    v_weights_desc.layout = ::ml_drift::WeightsLayout::kOSpatialIOGroupI4O4;
+-    const ::ml_drift::GpuModelBuilder::Weights v_weights =
+-        ::ml_drift::CreateExternalWeights(
+-            v_cache_for_fc, v_weights_desc, v_weights_shape,
+-            ::ml_drift::OHWI(head_dim, 1, 1, 1), &scale_v_handle);
+-    out_past = model_builder->FullyConnectedInt8ExternalWeights(
+-        probs_past, v_weights, /*biases=*/nullptr, /*src_exp=*/nullptr,
+-        past_values_check, &param);
+-  } else {
+-    ::ml_drift::WeightsDescription v_weights_desc =
+-        ::ml_drift::GetFullyConnectedWeightsDesc(data_type, v_weights_shape);
+-    v_weights_desc.layout = ::ml_drift::WeightsLayout::kOSpatialIOGroupI4O4;
+-    const ::ml_drift::GpuModelBuilder::Weights v_weights =
+-        ::ml_drift::CreateExternalWeights(v_cache_for_fc, v_weights_desc,
+-                                          v_weights_shape);
+-    ABSL_ASSIGN_OR_RETURN(out_past,
+-                          model_builder->FullyConnectedExternalWeights(
+-                              probs_past, v_weights, /*biases=*/nullptr,
+-                              /*src_exp=*/nullptr, past_values_check, &param));
+-  }
+   out_past = ZeroIfCacheEmpty(model_builder, out_past, param);
+   TensorHandle attention = model_builder->Add(out_past, out_new);
+ 

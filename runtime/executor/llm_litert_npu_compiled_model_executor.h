@@ -20,11 +20,11 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -39,7 +39,6 @@
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "runtime/components/constrained_decoding/constrained_decoder.h"
 #include "runtime/components/model_resources.h"
-#include "runtime/components/random_state.h"
 #include "runtime/components/sampler.h"
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
 #include "runtime/executor/llm_executor.h"
@@ -567,10 +566,10 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
   bool UseNonGreedySampling() const;
 
   // Samples a token from host float32 logits using the configured non-greedy
-  // CPU sampler (`sampler_params_`) and the session's lent `random_state`.
+  // CPU sampler (`sampler_params_`), drawing its uniform from `rand_gen`.
   absl::StatusOr<int> SampleFromFloatLogits(
       const ::litert::TensorBuffer& float_logits,
-      RandomState* absl_nullable random_state);
+      std::default_random_engine& rand_gen);
 
   // Clears all buffers in the provided 'buffers' map that belong to the KV
   // cache.
@@ -648,6 +647,10 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
   proto::SamplerParameters active_sampler_params_;
   std::optional<::litert::TensorBuffer> sampling_logits_buffer_;
   std::optional<::litert::TensorBuffer> sampled_ids_buffer_;
+  // Random number generator for non-greedy sampling, seeded with
+  // `sampler_params_.seed()` on first use (like the session generator of
+  // `LlmLiteRtCompiledModelExecutorBase`).
+  std::optional<std::default_random_engine> rand_gen_;
 
   // Internal timestep.
   int current_step_ = 0;

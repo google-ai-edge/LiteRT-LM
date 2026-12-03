@@ -21,12 +21,12 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
-#include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/log/log.h"  // from @com_google_absl
@@ -60,7 +60,6 @@
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "runtime/components/constrained_decoding/constrained_decoder.h"
 #include "runtime/components/model_resources.h"
-#include "runtime/components/random_state.h"
 #include "runtime/components/sampler_factory.h"
 #include "runtime/components/sampler_params_util.h"
 #include "runtime/components/sampling_uniforms.h"
@@ -1189,7 +1188,7 @@ bool LlmLiteRtNpuCompiledModelExecutor::UseNonGreedySampling() const {
 
 absl::StatusOr<int> LlmLiteRtNpuCompiledModelExecutor::SampleFromFloatLogits(
     const ::litert::TensorBuffer& float_logits,
-    RandomState* absl_nullable random_state) {
+    std::default_random_engine& rand_gen) {
   const proto::SamplerParameters normalized =
       NormalizeSamplerParams(sampler_params_);
   if (sampler_ == nullptr ||
@@ -1212,9 +1211,7 @@ absl::StatusOr<int> LlmLiteRtNpuCompiledModelExecutor::SampleFromFloatLogits(
             {1, 1}, ::litert::TensorBufferType::kHostMemory, env_));
   }
   float uniform = 0.0f;
-  ABSL_RETURN_IF_ERROR(DrawSamplingUniforms(
-      normalized, random_state != nullptr ? &random_state->sampling : nullptr,
-      absl::MakeSpan(&uniform, 1)));
+  DrawSamplingUniforms(normalized, rand_gen, absl::MakeSpan(&uniform, 1));
   ABSL_RETURN_IF_ERROR(sampler_->SampleToIdAndScoreBuffer(
       float_logits, *sampled_ids_buffer_, /*scores_tensor=*/nullptr,
       absl::MakeConstSpan(&uniform, 1)));
@@ -1229,6 +1226,11 @@ LlmLiteRtNpuCompiledModelExecutor::DecodeNonSpeculative(
     const ExecutorDecodeParams& decode_params, absl::Time start_time) {
   int max_index = kInvalidTokenId;
   const bool use_greedy = !UseNonGreedySampling();
+  if (!use_greedy && !rand_gen_.has_value()) {
+    // Seeded like the session generator of a context from
+    // `LlmLiteRtCompiledModelExecutorBase::CreateNewContext()`.
+    rand_gen_.emplace(sampler_params_.seed());
+  }
 
   if (decode_params.GetConstrainedDecoder() != nullptr) {
     LITERT_ASSIGN_OR_RETURN(auto masked_logits,
@@ -1241,9 +1243,8 @@ LlmLiteRtNpuCompiledModelExecutor::DecodeNonSpeculative(
               masked_logits,
               npu_config_.enable_neon_for_npu_greedy_sampling.value_or(false)));
     } else {
-      LITERT_ASSIGN_OR_RETURN(
-          max_index,
-          SampleFromFloatLogits(masked_logits, decode_params.GetRandomState()));
+      LITERT_ASSIGN_OR_RETURN(max_index,
+                              SampleFromFloatLogits(masked_logits, *rand_gen_));
     }
     latency_stats_.decode_sampling_latency_us +=
         absl::ToInt64Microseconds(absl::Now() - start_sample);
@@ -1295,8 +1296,8 @@ LlmLiteRtNpuCompiledModelExecutor::DecodeNonSpeculative(
           decode_logits_buf, *sampling_logits_buffer_, per_tensor_logits_scale_,
           per_tensor_logits_zero_point_, false));
       LITERT_ASSIGN_OR_RETURN(
-          max_index, SampleFromFloatLogits(*sampling_logits_buffer_,
-                                           decode_params.GetRandomState()));
+          max_index,
+          SampleFromFloatLogits(*sampling_logits_buffer_, *rand_gen_));
     }
     latency_stats_.decode_sampling_latency_us +=
         absl::ToInt64Microseconds(absl::Now() - start_sample);

@@ -538,6 +538,12 @@ http_archive(
 
 http_archive(
     name = "ml_drift",
+    # ml_drift exports the build identifier sources to
+    # "@//ml_drift_delegate/...", which only resolves when LiteRT is the main
+    # repository; point it at @litert instead.
+    patch_cmds = [
+        "sed -i -e 's|\"@//ml_drift_delegate/|\"@litert//ml_drift_delegate/|g' ml_drift/common/task/BUILD ml_drift/common/kernels/BUILD",
+    ],
     repo_mapping = {
         "@fp16": "@FP16",
         "@com_github_google_re2": "@com_googlesource_code_re2",

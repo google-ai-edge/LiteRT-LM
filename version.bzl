@@ -16,10 +16,10 @@
 
 # The next version of LiteRT-LM (e.g. the version that is currently in development).
 # The minor version code usually should be bumped after every release.
-VERSION = "0.20.0"
+VERSION = "0.20.1"
 
 # The LiteRT Maven version that litertlm-android depends on.
-LITERT_VERSION = "2.4.0"
+LITERT_VERSION = "2.4.1"
 
 # C API Compatibility version.
 # Keep LITERT_LM_C_API_VERSION_* in c/engine.h in sync; engine_test checks this.

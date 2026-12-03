@@ -498,39 +498,17 @@ TEST(ConversationConfigTest, DefaultEnableRewindingByBackend) {
     return builder.Build(mock_engine);
   };
 
-  // CPU and GPU (LiteRT compiled model backends) default to
-  // enable_rewinding = false (SaveContext / RestoreContext), while respecting
-  // an explicit SetEnableRewinding(true) override.
-  for (Backend backend : {Backend::CPU, Backend::GPU}) {
+  // Non-NPU backends keep the default of enable_rewinding = true
+  // (SaveCheckpoint / RewindToCheckpoint), while respecting an explicit
+  // SetEnableRewinding(false) override.
+  for (Backend backend : {Backend::CPU, Backend::GPU, Backend::GPU_ARTISAN}) {
     ASSERT_OK_AND_ASSIGN(auto settings,
                          EngineSettings::CreateDefault(model_assets, backend));
     ASSERT_OK_AND_ASSIGN(auto default_config, build_for_settings(settings));
-    EXPECT_FALSE(default_config.enable_rewinding());
+    EXPECT_TRUE(default_config.enable_rewinding());
     ASSERT_OK_AND_ASSIGN(auto overridden_config,
-                         build_for_settings(settings, true));
-    EXPECT_TRUE(overridden_config.enable_rewinding());
-  }
-
-  // GPU_ARTISAN defaults to enable_rewinding = true unless
-  // use_autosized_ringbuffers is enabled.
-  {
-    ASSERT_OK_AND_ASSIGN(
-        auto artisan_settings,
-        EngineSettings::CreateDefault(model_assets, Backend::GPU_ARTISAN));
-    ASSERT_OK_AND_ASSIGN(auto default_artisan_config,
-                         build_for_settings(artisan_settings));
-    EXPECT_TRUE(default_artisan_config.enable_rewinding());
-
-    ASSERT_OK_AND_ASSIGN(
-        GpuArtisanConfig gpu_artisan_config,
-        artisan_settings.GetMutableMainExecutorSettings()
-            .MutableBackendConfig<GpuArtisanConfig>());
-    gpu_artisan_config.use_autosized_ringbuffers = true;
-    artisan_settings.GetMutableMainExecutorSettings().SetBackendConfig(
-        gpu_artisan_config);
-    ASSERT_OK_AND_ASSIGN(auto ringbuffer_artisan_config,
-                         build_for_settings(artisan_settings));
-    EXPECT_FALSE(ringbuffer_artisan_config.enable_rewinding());
+                         build_for_settings(settings, false));
+    EXPECT_FALSE(overridden_config.enable_rewinding());
   }
 
   // NPU defaults to enable_rewinding = false (SaveContext / RestoreContext,
