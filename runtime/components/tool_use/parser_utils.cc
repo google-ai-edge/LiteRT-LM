@@ -14,6 +14,7 @@
 
 #include "runtime/components/tool_use/parser_utils.h"
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <utility>
@@ -61,16 +62,41 @@ RE2 TextAndToolCodeRegex(absl::string_view code_fence_start,
   return RE2(pattern);
 }
 
-std::string FilterLines(absl::string_view input, const RE2& regex) {
+// Advances `open_quote` (`'\0'`, `'"'`, or `'\''`) across a single line using
+// `AntlrPythonLexer`'s `STRING` escape rules (`\.` consumes the next character
+// within the line; a trailing `\` escapes the line's newline delimiter).
+void UpdatePythonQuoteState(absl::string_view line, char& open_quote) {
+  for (size_t i = 0; i < line.size(); ++i) {
+    const char c = line[i];
+    if (open_quote == '\0') {
+      if (c == '"' || c == '\'') {
+        open_quote = c;
+      }
+    } else if (c == '\\') {
+      ++i;
+    } else if (c == open_quote) {
+      open_quote = '\0';
+    }
+  }
+}
+
+std::string FilterLines(absl::string_view input, const RE2& regex,
+                        bool skip_python_quoted_lines) {
   std::vector<absl::string_view> lines = absl::StrSplit(input, '\n');
   std::string captured_part;
   std::vector<std::string> captured_lines;
+  char open_quote = '\0';
 
   for (absl::string_view line : lines) {
-    if (RE2::PartialMatch(line, regex, &captured_part)) {
+    if ((!skip_python_quoted_lines || open_quote == '\0') &&
+        RE2::FullMatch(absl::StripAsciiWhitespace(line), regex,
+                       &captured_part)) {
       captured_lines.push_back(captured_part);
     } else {
       captured_lines.push_back(std::string(line));
+    }
+    if (skip_python_quoted_lines) {
+      UpdatePythonQuoteState(captured_lines.back(), open_quote);
     }
   }
 
@@ -244,7 +270,9 @@ absl::StatusOr<nlohmann::ordered_json> ParseTextAndToolCalls(
         return absl::InvalidArgumentError(
             absl::StrCat("Invalid tool_code_regex: ", options.tool_code_regex));
       }
-      code_block = FilterLines(code_block, regex);
+      code_block = FilterLines(
+          code_block, regex,
+          /*skip_python_quoted_lines=*/syntax_type == SyntaxType::kPython);
     }
 
     // Parse tool calls from the code block.

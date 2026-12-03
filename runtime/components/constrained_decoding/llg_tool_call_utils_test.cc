@@ -19,6 +19,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/status/status.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
@@ -45,11 +46,12 @@ TEST(LlgToolCallUtilsTest, ExtractToolProperties_NoParameters) {
       .end_wrap = "",
       .generate_value_rule = [](const nlohmann::ordered_json&, bool,
                                 absl::string_view, std::vector<std::string>&) {
-        return "value";
+        return std::string("value");
       }};
 
-  ExtractToolProperties(tool, "get_time", config, tool_blocks, required_props,
-                        optional_props);
+  EXPECT_TRUE(ExtractToolProperties(tool, "get_time", config, tool_blocks,
+                                    required_props, optional_props)
+                  .ok());
 
   EXPECT_TRUE(tool_blocks.empty());
   EXPECT_TRUE(required_props.empty());
@@ -80,11 +82,12 @@ TEST(LlgToolCallUtilsTest, ExtractToolProperties_WithProperties) {
       .end_wrap = "}",
       .generate_value_rule = [](const nlohmann::ordered_json&, bool is_req,
                                 absl::string_view, std::vector<std::string>&) {
-        return is_req ? "req_val" : "opt_val";
+        return std::string(is_req ? "req_val" : "opt_val");
       }};
 
-  ExtractToolProperties(tool, "get_weather", config, tool_blocks,
-                        required_props, optional_props);
+  EXPECT_TRUE(ExtractToolProperties(tool, "get_weather", config, tool_blocks,
+                                    required_props, optional_props)
+                  .ok());
 
   EXPECT_THAT(tool_blocks,
               ElementsAre(R"(get_weather-req-location: "location" ":" req_val)",
@@ -102,7 +105,7 @@ TEST(LlgToolCallUtilsTest,
       .end_wrap = "}",
       .generate_value_rule = [](const nlohmann::ordered_json&, bool is_req,
                                 absl::string_view, std::vector<std::string>&) {
-        return is_req ? "req_val" : "opt_val";
+        return std::string(is_req ? "req_val" : "opt_val");
       }};
 
   {
@@ -116,8 +119,9 @@ TEST(LlgToolCallUtilsTest,
     std::vector<std::string> tool_blocks;
     std::vector<std::string> required_props;
     std::vector<std::string> optional_props;
-    ExtractToolProperties(tool, "no_props", config, tool_blocks, required_props,
-                          optional_props);
+    EXPECT_TRUE(ExtractToolProperties(tool, "no_props", config, tool_blocks,
+                                      required_props, optional_props)
+                    .ok());
     EXPECT_TRUE(tool_blocks.empty());
     EXPECT_TRUE(required_props.empty());
     EXPECT_TRUE(optional_props.empty());
@@ -138,8 +142,9 @@ TEST(LlgToolCallUtilsTest,
     std::vector<std::string> tool_blocks;
     std::vector<std::string> required_props;
     std::vector<std::string> optional_props;
-    ExtractToolProperties(tool, "dup_req", config, tool_blocks, required_props,
-                          optional_props);
+    EXPECT_TRUE(ExtractToolProperties(tool, "dup_req", config, tool_blocks,
+                                      required_props, optional_props)
+                    .ok());
     EXPECT_THAT(tool_blocks,
                 ElementsAre(R"(dup_req-req-a: "a" ":" req_val)",
                             R"(dup_req-opt-b: "b" ":" opt_val)"));
@@ -225,6 +230,96 @@ TEST(LlgToolCallUtilsTest, SanitizeLarkRuleName) {
                          SanitizeLarkRuleName("b")),
             absl::StrCat(SanitizeLarkRuleName("a"), "-req-",
                          SanitizeLarkRuleName("req_b")));
+}
+
+// Property names are the caller's data, so they are escaped by default. A name
+// can't end its string literal and add grammar of its own.
+TEST(LlgToolCallUtilsTest, ExtractToolProperties_EscapesPropertyNames) {
+  nlohmann::ordered_json tool;
+  tool["name"] = "f";
+  tool["parameters"]["properties"][R"(a" | "b\)"]["type"] = "string";
+
+  ToolFormatConfig config = {
+      .pair_separator = ":",
+      .rule_suffix = "-args",
+      .start_wrap = "{",
+      .end_wrap = "}",
+      .generate_value_rule =
+          [](const nlohmann::ordered_json&, bool, absl::string_view,
+             std::vector<std::string>&) { return std::string("value"); },
+  };
+  std::vector<std::string> tool_blocks;
+  std::vector<std::string> required_props;
+  std::vector<std::string> optional_props;
+  EXPECT_TRUE(ExtractToolProperties(tool, "f", config, tool_blocks,
+                                    required_props, optional_props)
+                  .ok());
+
+  EXPECT_THAT(
+      tool_blocks,
+      ElementsAre(
+          R"(f-opt-a-x22-x20-x7c-x20-x22b-x5c: "a\" | \"b\\" ":" value)"));
+}
+
+TEST(LlgToolCallUtilsTest, ExtractToolProperties_UsesFormatKey) {
+  nlohmann::ordered_json tool;
+  tool["name"] = "f";
+  tool["parameters"]["properties"]["k"]["type"] = "string";
+
+  ToolFormatConfig ok_config = {
+      .pair_separator = ":",
+      .rule_suffix = "-args",
+      .start_wrap = "{",
+      .end_wrap = "}",
+      .generate_value_rule =
+          [](const nlohmann::ordered_json&, bool, absl::string_view,
+             std::vector<std::string>&) { return std::string("value"); },
+      .format_key =
+          [](absl::string_view key) { return absl::StrCat("\"'", key, "'\""); },
+  };
+  std::vector<std::string> tool_blocks;
+  std::vector<std::string> required_props;
+  std::vector<std::string> optional_props;
+  EXPECT_TRUE(ExtractToolProperties(tool, "f", ok_config, tool_blocks,
+                                    required_props, optional_props)
+                  .ok());
+  EXPECT_THAT(tool_blocks, ElementsAre(R"(f-opt-k: "'k'" ":" value)"));
+
+  ToolFormatConfig err_config = {
+      .pair_separator = ":",
+      .rule_suffix = "-args",
+      .start_wrap = "{",
+      .end_wrap = "}",
+      .generate_value_rule =
+          [](const nlohmann::ordered_json&, bool, absl::string_view,
+             std::vector<std::string>&) { return std::string("value"); },
+      .format_key =
+          [](absl::string_view) {
+            return absl::InvalidArgumentError("unsafe key");
+          },
+  };
+  EXPECT_EQ(ExtractToolProperties(tool, "f", err_config, tool_blocks,
+                                  required_props, optional_props)
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
+TEST(LlgToolCallUtilsTest, LarkStringLiteral) {
+  EXPECT_EQ(LarkStringLiteral("get_weather"), R"("get_weather")");
+  EXPECT_EQ(LarkStringLiteral(""), R"("")");
+  // None of these needs an escape in a string literal.
+  EXPECT_EQ(LarkStringLiteral("a/b | c* <d> 'e'"), R"("a/b | c* <d> 'e'")");
+  EXPECT_EQ(LarkStringLiteral("caf\xc3\xa9"), "\"caf\xc3\xa9\"");
+
+  EXPECT_EQ(LarkStringLiteral(R"(a"b)"), R"("a\"b")");
+  EXPECT_EQ(LarkStringLiteral(R"(a\b)"), R"("a\\b")");
+  EXPECT_EQ(LarkStringLiteral(R"(a\"b)"), R"("a\\\"b")");
+  EXPECT_EQ(LarkStringLiteral(R"(a\)"), R"("a\\")");
+  EXPECT_EQ(LarkStringLiteral("a\nb\rc\td"), R"("a\nb\rc\td")");
+  // The other control characters, a NUL among them, and DEL.
+  EXPECT_EQ(LarkStringLiteral(std::string("a\0b", 3)), R"("a\u0000b")");
+  EXPECT_EQ(LarkStringLiteral("\x01\x08\x0c\x1f\x7f"),
+            R"("\u0001\u0008\u000c\u001f\u007f")");
 }
 
 TEST(LlgToolCallUtilsTest, EscapeForLarkRegex) {
