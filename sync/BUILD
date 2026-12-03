@@ -57,9 +57,9 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
-        "@flatbuffers",
+        "//schema/core:litertlm_header",
         "//schema/core:litertlm_header_schema",
-        "//schema/core:litertlm_read",
+        "//schema/core:litertlm_section_info",
     ],
 )
 

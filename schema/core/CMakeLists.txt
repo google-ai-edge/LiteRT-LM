@@ -69,6 +69,28 @@ target_link_libraries(schema_core_litertlm_utils
 )
 
 # ==============================================================================
+# Section Info
+# ==============================================================================
+add_litertlm_library(schema_core_litertlm_section_info STATIC
+  litertlm_section_info.cc
+)
+add_library(LiteRTLM::Schema::Core::SectionInfo ALIAS schema_core_litertlm_section_info)
+
+target_include_directories(schema_core_litertlm_section_info
+  PRIVATE
+    ${LITERTLM_GENERATED_SRC_DIR}
+    ${LITERTLM_INCLUDE_PATHS}
+    ${PKG_ROOT}
+)
+
+target_link_libraries(schema_core_litertlm_section_info
+  PUBLIC
+    LiteRTLM::Schema::Core::Header
+    LiteRTLM::Schema::Core::HeaderSchema
+    LITERTLM_DEPS
+)
+
+# ==============================================================================
 # Read
 # ==============================================================================
 add_litertlm_library(schema_core_litertlm_read STATIC
@@ -147,5 +169,6 @@ target_link_libraries(schema_core_libs INTERFACE
   LiteRTLM::Schema::Core::Print
   LiteRTLM::Schema::Core::Read
   LiteRTLM::Schema::Core::Section
+  LiteRTLM::Schema::Core::SectionInfo
   LiteRTLM::Schema::Core::Utils
 )
