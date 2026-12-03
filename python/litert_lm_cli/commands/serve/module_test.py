@@ -3813,6 +3813,269 @@ class ServeTest(parameterized.TestCase):
       server.shutdown()
       thread.join()
 
+  @parameterized.named_parameters(
+      dict(testcase_name="absent", body={}, expected=None),
+      dict(
+          testcase_name="explicit_none",
+          body={"presence_penalty": None, "frequency_penalty": None},
+          expected=None,
+      ),
+      dict(
+          testcase_name="presence_only",
+          body={"presence_penalty": 0.5},
+          expected=interfaces.RepetitionPenaltyConfig(
+              presence_penalty=0.5, frequency_penalty=None
+          ),
+      ),
+      dict(
+          testcase_name="frequency_only",
+          body={"frequency_penalty": -1.25},
+          expected=interfaces.RepetitionPenaltyConfig(
+              presence_penalty=None, frequency_penalty=-1.25
+          ),
+      ),
+      dict(
+          testcase_name="both_boundaries_and_ints",
+          body={"presence_penalty": -2, "frequency_penalty": 2},
+          expected=interfaces.RepetitionPenaltyConfig(
+              presence_penalty=-2.0, frequency_penalty=2.0
+          ),
+      ),
+      dict(
+          testcase_name="explicit_zeros",
+          body={"presence_penalty": 0, "frequency_penalty": 0.0},
+          expected=interfaces.RepetitionPenaltyConfig(
+              presence_penalty=0.0, frequency_penalty=0.0
+          ),
+      ),
+  )
+  def test_parse_repetition_penalty_config_valid(self, body, expected):
+    self.assertEqual(
+        openai_chat_completions.parse_repetition_penalty_config(body),
+        expected,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="presence_below_min",
+          body={"presence_penalty": -2.1},
+          error_regex="presence_penalty must be between -2.0 and 2.0",
+      ),
+      dict(
+          testcase_name="presence_above_max",
+          body={"presence_penalty": 2.1},
+          error_regex="presence_penalty must be between -2.0 and 2.0",
+      ),
+      dict(
+          testcase_name="frequency_below_min",
+          body={"frequency_penalty": -2.01},
+          error_regex="frequency_penalty must be between -2.0 and 2.0",
+      ),
+      dict(
+          testcase_name="frequency_above_max",
+          body={"frequency_penalty": 2.01},
+          error_regex="frequency_penalty must be between -2.0 and 2.0",
+      ),
+      dict(
+          testcase_name="presence_bool",
+          body={"presence_penalty": True},
+          error_regex="presence_penalty must be a number",
+      ),
+      dict(
+          testcase_name="frequency_bool",
+          body={"frequency_penalty": False},
+          error_regex="frequency_penalty must be a number",
+      ),
+      dict(
+          testcase_name="presence_string",
+          body={"presence_penalty": "0.5"},
+          error_regex="presence_penalty must be a number",
+      ),
+      dict(
+          testcase_name="presence_nan",
+          body={"presence_penalty": float("nan")},
+          error_regex="presence_penalty must be between -2.0 and 2.0",
+      ),
+      dict(
+          testcase_name="frequency_inf",
+          body={"frequency_penalty": float("inf")},
+          error_regex="frequency_penalty must be between -2.0 and 2.0",
+      ),
+      dict(
+          testcase_name="frequency_neg_inf",
+          body={"frequency_penalty": float("-inf")},
+          error_regex="frequency_penalty must be between -2.0 and 2.0",
+      ),
+      dict(
+          testcase_name="presence_huge_int",
+          body={"presence_penalty": 10**400},
+          error_regex="presence_penalty must be between -2.0 and 2.0",
+      ),
+  )
+  def test_parse_repetition_penalty_config_invalid(self, body, error_regex):
+    with self.assertRaisesRegex(ValueError, error_regex):
+      openai_chat_completions.parse_repetition_penalty_config(body)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="non_stream_with_penalties",
+          stream=False,
+          extra_fields={"presence_penalty": 0.6, "frequency_penalty": -0.4},
+          expected_config=interfaces.RepetitionPenaltyConfig(
+              presence_penalty=0.6, frequency_penalty=-0.4
+          ),
+      ),
+      dict(
+          testcase_name="stream_with_penalties",
+          stream=True,
+          extra_fields={"presence_penalty": 1.0, "frequency_penalty": 0.5},
+          expected_config=interfaces.RepetitionPenaltyConfig(
+              presence_penalty=1.0, frequency_penalty=0.5
+          ),
+      ),
+      dict(
+          testcase_name="non_stream_without_penalties",
+          stream=False,
+          extra_fields={},
+          expected_config=None,
+      ),
+      dict(
+          testcase_name="stream_without_penalties",
+          stream=True,
+          extra_fields={},
+          expected_config=None,
+      ),
+  )
+  def test_chat_completions_repetition_penalty_forwarding(
+      self, stream, extra_fields, expected_config
+  ):
+    mock_conv = mock.create_autospec(
+        interfaces.AbstractConversation, instance=True
+    )
+    mock_conv.__enter__.return_value = mock_conv
+    mock_conv.__exit__.return_value = False
+    msg = mock_litert_lm.Message.from_json({
+        "role": "assistant",
+        "content": [{"type": "text", "text": "Hi"}],
+    })
+    mock_conv.send_message_async.return_value = iter([msg])
+    mock_conv.get_benchmark_info.return_value = interfaces.BenchmarkInfo(
+        init_time_in_second=0.0,
+        time_to_first_token_in_second=0.0,
+        last_prefill_token_count=10,
+        last_prefill_tokens_per_second=100.0,
+        last_decode_token_count=5,
+        last_decode_tokens_per_second=50.0,
+    )
+
+    mock_engine_instance = mock.create_autospec(
+        interfaces.AbstractEngine, instance=True
+    )
+    mock_engine_instance.create_conversation.return_value = mock_conv
+    self.enter_context(
+        mock.patch.object(
+            openai_handler.OpenAIHandler,
+            "_get_engine",
+            autospec=True,
+            return_value=mock_engine_instance,
+        )
+    )
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      payload = {
+          "model": "gemma3-1b",
+          "messages": [{"role": "user", "content": "Hello"}],
+          "stream": stream,
+          **extra_fields,
+      }
+      req = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/chat/completions",
+          data=json.dumps(payload).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with urllib.request.urlopen(req) as response:
+        self.assertEqual(response.getcode(), 200)
+        raw_body = response.read().decode("utf-8")
+
+      if stream:
+        self.assertIn("data: [DONE]", raw_body)
+        self.assertIn('"content": "Hi"', raw_body)
+      else:
+        resp_body = json.loads(raw_body)
+        self.assertEqual(resp_body["choices"][0]["message"]["content"], "Hi")
+
+      self.assertEqual(
+          mock_conv.send_message_async.call_args.kwargs[
+              "repetition_penalty_config"
+          ],
+          expected_config,
+      )
+    finally:
+      server.close_conversation()
+      server.shutdown()
+      thread.join()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="presence_penalty_out_of_range",
+          extra_fields={"presence_penalty": 2.5},
+      ),
+      dict(
+          testcase_name="frequency_penalty_out_of_range",
+          extra_fields={"frequency_penalty": -2.5},
+      ),
+      dict(
+          testcase_name="presence_penalty_invalid_type",
+          extra_fields={"presence_penalty": "high"},
+      ),
+      dict(
+          testcase_name="frequency_penalty_bool",
+          extra_fields={"frequency_penalty": True},
+      ),
+  )
+  def test_chat_completions_invalid_penalty_returns_400(self, extra_fields):
+    mock_engine_instance = mock.create_autospec(
+        interfaces.AbstractEngine, instance=True
+    )
+    self.enter_context(
+        mock.patch.object(
+            openai_handler.OpenAIHandler,
+            "_get_engine",
+            autospec=True,
+            return_value=mock_engine_instance,
+        )
+    )
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      req = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/chat/completions",
+          data=json.dumps({
+              "model": "gemma3-1b",
+              "messages": [{"role": "user", "content": "Hello"}],
+              "stream": False,
+              **extra_fields,
+          }).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with self.assertRaises(urllib.error.HTTPError) as cm:
+        urllib.request.urlopen(req)
+      self.assertEqual(cm.exception.code, 400)
+      error_body = json.loads(cm.exception.read().decode("utf-8"))["error"]
+      self.assertIn("Invalid penalty parameters", error_body["message"])
+    finally:
+      server.shutdown()
+      thread.join()
+
 
 if __name__ == "__main__":
   absltest.main()

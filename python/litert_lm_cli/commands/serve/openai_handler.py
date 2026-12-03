@@ -161,6 +161,9 @@ class OpenAIHandler(util.CORSRequestHandler):
       include_usage: bool = False,
       response_format: litert_lm.ResponseFormat | None = None,
       tool_choice: str | dict[str, Any] | None = None,
+      repetition_penalty_config: (
+          litert_lm.RepetitionPenaltyConfig | None
+      ) = None,
   ) -> dict[str, Any] | None:
     """Streams server-sent events using the provided formatter.
 
@@ -172,6 +175,7 @@ class OpenAIHandler(util.CORSRequestHandler):
       include_usage: Whether to emit a token usage chunk right before [DONE].
       response_format: Optional response format for constrained decoding.
       tool_choice: Optional OpenAI `tool_choice` for this request.
+      repetition_penalty_config: Optional repetition penalty configuration.
 
     Returns:
       The accumulated LiteRT-LM assistant message dictionary on success, or None
@@ -194,6 +198,7 @@ class OpenAIHandler(util.CORSRequestHandler):
       litert_finish_reason = None
       for chunk in conv.send_message_async(
           prompt,
+          repetition_penalty_config=repetition_penalty_config,
           max_output_tokens=max_completion_tokens,
           response_format=response_format,
           tool_choice=tool_choice,
@@ -283,6 +288,9 @@ class OpenAIHandler(util.CORSRequestHandler):
       include_usage: bool = False,
       response_format: litert_lm.ResponseFormat | None = None,
       tool_choice: str | dict[str, Any] | None = None,
+      repetition_penalty_config: (
+          litert_lm.RepetitionPenaltyConfig | None
+      ) = None,
   ) -> dict[str, Any] | None:
     """Streams server-sent events using the provided formatter."""
     return self._stream_response(
@@ -293,6 +301,7 @@ class OpenAIHandler(util.CORSRequestHandler):
         include_usage=include_usage,
         response_format=response_format,
         tool_choice=tool_choice,
+        repetition_penalty_config=repetition_penalty_config,
     )
 
   def do_GET(self) -> None:  # pylint: disable=invalid-name
