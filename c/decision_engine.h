@@ -85,36 +85,36 @@ extern "C" {
 
 // Opaque pointer for the LiteRT LM Decision Engine.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 typedef struct LiteRtLmDecisionEngine LiteRtLmDecisionEngine;
 
 // Opaque pointer for a decision question, added to a `LiteRtLmDecisionRequest`
 // with `litert_lm_experimental_decision_request_add_question`.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 typedef struct LiteRtLmDecisionQuestion LiteRtLmDecisionQuestion;
 
 // Opaque pointer for an option of a choice question, added to the question
 // with `litert_lm_experimental_decision_question_add_option`.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 typedef struct LiteRtLmDecisionOption LiteRtLmDecisionOption;
 
 // Opaque pointer for a decision request: the questions to answer and the
 // options of the decision.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 typedef struct LiteRtLmDecisionRequest LiteRtLmDecisionRequest;
 
 // Opaque pointer for a decision response: one answer per question.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 typedef struct LiteRtLmDecisionResponse LiteRtLmDecisionResponse;
 
 // The type of a decision answer, which is the type of its question. New values
 // may be added in later versions; callers must handle unknown values.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 typedef enum {
   kLiteRtLmDecisionAnswerTypeNoul = 0,
   kLiteRtLmDecisionAnswerTypeChoice = 1,
@@ -140,7 +140,7 @@ typedef enum {
 //   that prevented the engine from being created (e.g. the model file could
 //   not be opened).
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_engine_create(
     const LiteRtLmEngineSettings* engine_settings,
@@ -164,7 +164,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_engine_create(
 //   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if
 //   `out_engine` or `engine` is NULL.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_engine_create_from_engine(
     LiteRtLmEngine* engine, LiteRtLmDecisionEngine** out_engine);
@@ -173,7 +173,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_engine_create_from_engine(
 //
 // @param engine The engine to destroy. NULL is a no-op.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 void litert_lm_experimental_decision_engine_delete(
     LiteRtLmDecisionEngine* engine);
@@ -210,7 +210,7 @@ void litert_lm_experimental_decision_engine_delete(
 //     the context window of the model (InvalidArgument on CPU).
 //   - Otherwise the code of the runtime error that prevented the decision.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_engine_decide(
     LiteRtLmDecisionEngine* engine, const LiteRtLmInputData* const* inputs,
@@ -239,7 +239,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_engine_decide(
 // @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
 //   `out_question`, `id` or `instructions` is NULL.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_question_create_noul(
     const char* id, const char* instructions,
@@ -256,7 +256,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_question_create_noul(
 // @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
 //   `out_question`, `id` or `instructions` is NULL.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_question_create_choice(
     const char* id, const char* instructions,
@@ -273,7 +273,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_question_create_choice(
 // @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
 //   `out_question`, `id` or `instructions` is NULL.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_question_create_score(
     const char* id, const char* instructions,
@@ -283,7 +283,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_question_create_score(
 //
 // @param question The question to destroy. NULL is a no-op.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 void litert_lm_experimental_decision_question_delete(
     LiteRtLmDecisionQuestion* question);
@@ -298,7 +298,7 @@ void litert_lm_experimental_decision_question_delete(
 //   `question` is NULL or is not a noul question (leaving `question`
 //   unchanged).
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode
 litert_lm_experimental_decision_question_set_true_description(
@@ -314,7 +314,7 @@ litert_lm_experimental_decision_question_set_true_description(
 //   `question` is NULL or is not a noul question (leaving `question`
 //   unchanged).
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode
 litert_lm_experimental_decision_question_set_false_description(
@@ -330,7 +330,7 @@ litert_lm_experimental_decision_question_set_false_description(
 // @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
 //   `id` or `out_option` is NULL.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_option_create(
     const char* id, LiteRtLmDecisionOption** out_option);
@@ -339,7 +339,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_option_create(
 //
 // @param option The option to destroy. NULL is a no-op.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 void litert_lm_experimental_decision_option_delete(
     LiteRtLmDecisionOption* option);
@@ -352,7 +352,7 @@ void litert_lm_experimental_decision_option_delete(
 // @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
 //   `option` is NULL.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_option_set_description(
     LiteRtLmDecisionOption* option, const char* description);
@@ -368,7 +368,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_option_set_description(
 //   `question` or `option` is NULL, or if `question` is not a choice question
 //   (leaving `question` unchanged).
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_question_add_option(
     LiteRtLmDecisionQuestion* question, const LiteRtLmDecisionOption* option);
@@ -382,7 +382,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_question_add_option(
 //   `question` or `description` is NULL, or if `question` is not a score
 //   question (leaving `question` unchanged).
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_question_add_level(
     LiteRtLmDecisionQuestion* question, const char* description);
@@ -399,7 +399,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_question_add_level(
 // @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
 //   `out_request` is NULL.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_request_create(
     LiteRtLmDecisionRequest** out_request);
@@ -408,7 +408,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_request_create(
 //
 // @param request The request to destroy. NULL is a no-op.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 void litert_lm_experimental_decision_request_delete(
     LiteRtLmDecisionRequest* request);
@@ -423,7 +423,7 @@ void litert_lm_experimental_decision_request_delete(
 // @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
 //   `request` is NULL.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_request_set_temperature(
     LiteRtLmDecisionRequest* request, float temperature);
@@ -437,7 +437,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_request_set_temperature(
 // @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
 //   `request` or `question` is NULL.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_request_add_question(
     LiteRtLmDecisionRequest* request, const LiteRtLmDecisionQuestion* question);
@@ -462,7 +462,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_request_add_question(
 //
 // @param response The response to destroy. NULL is a no-op.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 void litert_lm_experimental_decision_response_delete(
     LiteRtLmDecisionResponse* response);
@@ -474,7 +474,7 @@ void litert_lm_experimental_decision_response_delete(
 // @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
 //   `response` or `out_num_answers` is NULL.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_response_get_num_answers(
     const LiteRtLmDecisionResponse* response, size_t* out_num_answers);
@@ -484,7 +484,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_response_get_num_answers(
 // @param out_id On success, receives the question ID, owned by `response`.
 //   Set to NULL on failure.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_response_get_answer_id_at(
     const LiteRtLmDecisionResponse* response, size_t index,
@@ -495,7 +495,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_response_get_answer_id_at(
 // @param out_type On success, receives the answer type. Left unchanged on
 //   failure.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_response_get_answer_type_at(
     const LiteRtLmDecisionResponse* response, size_t index,
@@ -508,7 +508,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_response_get_answer_type_at(
 // @param out_confidence On success, receives the confidence. Left unchanged on
 //   failure.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_response_get_confidence_at(
     const LiteRtLmDecisionResponse* response, size_t index,
@@ -520,7 +520,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_response_get_confidence_at(
 // @param out_noul On success, receives the probability. Left unchanged on
 //   failure.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_response_get_noul_at(
     const LiteRtLmDecisionResponse* response, size_t index, float* out_noul);
@@ -529,7 +529,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_response_get_noul_at(
 //
 // @param out_value On success, receives the value. Left unchanged on failure.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_response_get_noul_value_at(
     const LiteRtLmDecisionResponse* response, size_t index, bool* out_value);
@@ -540,7 +540,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_response_get_noul_value_at(
 // @param out_choice On success, receives the option ID, owned by `response`.
 //   Set to NULL on failure.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_response_get_choice_at(
     const LiteRtLmDecisionResponse* response, size_t index,
@@ -552,7 +552,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_response_get_choice_at(
 // @param out_score On success, receives the expected level. Left unchanged on
 //   failure.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_response_get_score_at(
     const LiteRtLmDecisionResponse* response, size_t index, float* out_score);
@@ -563,7 +563,7 @@ LiteRtLmStatusCode litert_lm_experimental_decision_response_get_score_at(
 // @param out_most_likely_level On success, receives the 0-based level, an
 //   index into the probabilities. Left unchanged on failure.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode
 litert_lm_experimental_decision_response_get_most_likely_level_at(
@@ -576,7 +576,7 @@ litert_lm_experimental_decision_response_get_most_likely_level_at(
 // @param out_num_probabilities On success, receives the number of
 //   probabilities. Left unchanged on failure.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode
 litert_lm_experimental_decision_response_get_num_probabilities_at(
@@ -592,7 +592,7 @@ litert_lm_experimental_decision_response_get_num_probabilities_at(
 //   `litert_lm_experimental_decision_response_get_num_probabilities_at`,
 //   owned by `response`. Set to NULL on failure.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode
 litert_lm_experimental_decision_response_get_probabilities_at(
@@ -607,7 +607,7 @@ litert_lm_experimental_decision_response_get_probabilities_at(
 //   `litert_lm_experimental_decision_response_get_num_probabilities_at`,
 //   owned by `response`. Set to NULL on failure.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_decision_response_get_option_ids_at(
     const LiteRtLmDecisionResponse* response, size_t index,

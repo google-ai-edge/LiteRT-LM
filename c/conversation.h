@@ -548,7 +548,7 @@ LiteRtLmStatusCode litert_lm_conversation_clone(
 // Added in version 0.1.0.
 // Changed in version 1.0.0: returns a status code; the response is returned
 // through out_response.
-// Changed in version 1.1.0: the response also holds `finish_reason` and
+// Changed in version 1.2.0: the response also holds `finish_reason` and
 // `executor_stats`.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_conversation_send_message(
@@ -609,7 +609,7 @@ LiteRtLmStatusCode litert_lm_json_response_get_string(
 // Added in version 0.1.0.
 // Changed in version 1.0.0: returns LiteRtLmStatusCode and failures return a
 // canonical LiteRtLmStatusCode instead of -1.
-// Changed in version 1.1.0: the final chunk of a turn carries its finish reason
+// Changed in version 1.2.0: the final chunk of a turn carries its finish reason
 // and executor stats.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_conversation_send_message_stream(
@@ -643,7 +643,7 @@ LiteRtLmStatusCode litert_lm_conversation_send_message_stream(
 //   reason), or another LiteRtLmStatusCode on failure (see error_reporter.h).
 //   kLiteRtLmStatusInvalidArgument if `chunk` or `out_finish_reason` is NULL.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_stream_chunk_get_finish_reason(
     const LiteRtLmStreamChunk* chunk, const char** out_finish_reason);
@@ -672,7 +672,7 @@ LiteRtLmStatusCode litert_lm_stream_chunk_get_finish_reason(
 //   error_reporter.h). kLiteRtLmStatusInvalidArgument if `chunk` or
 //   `out_executor_stats_json` is NULL.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_stream_chunk_get_executor_stats_json(
     const LiteRtLmStreamChunk* chunk, const char** out_executor_stats_json);
