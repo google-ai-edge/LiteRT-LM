@@ -2,19 +2,19 @@
 
 workspace(name = "litert_lm")
 
-# UPDATED = 2026-11-24
-LITERT_REF = "5fdd49470f53af49149ec03d76a7c5e782400a41"
+# UPDATED = 2026-12-02
+LITERT_REF = "a5d835ce429311af17cb3fff831b8506841bc2da"
 
-LITERT_SHA256 = "5d8752476d7de2d37d9074ebc01eacdcbbb5789134b8baec52a6ea3831a956be"
+LITERT_SHA256 = "47f01aae7ef1d775437b2dfe7b12e302ca195a0f415996844ed9511f4ab09bd1"
 
-TENSORFLOW_REF = "245a1a7f8e7dda022e776e5aea0ce3d408b32927"
+TENSORFLOW_REF = "58d09c9b00caf90ddfc1ad7cfd712550eb9788b9"
 
 
-TENSORFLOW_SHA256 = "371f15dfafe002e18aff0ada778953c1d7fd085b9aa9c51ae7dd50cac26fde54"
+TENSORFLOW_SHA256 = "98b3d49beb0b25d0cf9400cd0751c7a8b03bb572f9639939a41f191d7d886062"
 
-ML_DRIFT_COMMIT = "5fd9e8b66fd2986a98b7e302c872d3a628d74fcf"
+ML_DRIFT_COMMIT = "e818dd26a1a5e41b22f5cb40b38b48950f3e0628"
 
-ML_DRIFT_SHA256 = "f928e5f7f8aa06349821408d0d200b948cd43912cd309d7ad15dca3049f10a6c"
+ML_DRIFT_SHA256 = "cb0e5abc9d75207846c86a1e77b3ba12a38dd2aac67d8346a9f2dc3ef052f8ff"
 
 load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 load("@bazel_tools//tools/build_defs/repo:utils.bzl", "maybe")
@@ -207,9 +207,9 @@ http_archive(
 # Details: https://github.com/google-ml-infra/rules_ml_toolchain
 http_archive(
     name = "rules_ml_toolchain",
-    sha256 = "3b05687842427041c65d1bc2f4aeda3a3079557120f5be8c34690087a88c5de5",
-    strip_prefix = "rules_ml_toolchain-2eddbc595cc0bbe650c2640204f66b14f015f1a8",
-    url = "https://github.com/google-ml-infra/rules_ml_toolchain/archive/2eddbc595cc0bbe650c2640204f66b14f015f1a8.tar.gz",
+    sha256 = "0f23e98af57de28febbc2ced8685462cf69c1050270b7578af2aaa13fe90764b",
+    strip_prefix = "rules_ml_toolchain-c3a7158891712f5dba4a431b435f29f18df3fc67",
+    url = "https://github.com/google-ml-infra/rules_ml_toolchain/archive/c3a7158891712f5dba4a431b435f29f18df3fc67.tar.gz",
 )
 
 # Kotlin rules (must be declared before tf_workspace to override)
