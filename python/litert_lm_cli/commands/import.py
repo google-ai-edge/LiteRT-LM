@@ -22,6 +22,7 @@ import re
 import shutil
 import ssl
 import textwrap
+from typing import NamedTuple
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -189,6 +190,53 @@ def _is_url(value: str) -> bool:
   return value.lower().startswith(("http://", "https://"))
 
 
+class _HuggingFaceLink(NamedTuple):
+  """A link to a file in a Hugging Face repository."""
+
+  repo: str
+  download_url: str
+
+
+_HUGGINGFACE_HOSTS = ("huggingface.co", "www.huggingface.co")
+_HUGGINGFACE_NETLOCS = (
+    *_HUGGINGFACE_HOSTS,
+    "huggingface.co:443",
+    "www.huggingface.co:443",
+)
+
+
+def _parse_huggingface_link(url: str) -> _HuggingFaceLink | None:
+  """Parses a link to a file in a Hugging Face repository.
+
+  Args:
+    url: The URL to parse.
+
+  Returns:
+    A `_HuggingFaceLink` with the normalized repository ID and `/resolve/`
+    download URL, or `None` if `url` uses a non-HTTPS scheme, a non-Hugging
+    Face host or non-443 port, or a path that is not a `/blob/` or `/resolve/`
+    file link (including trailing slashes or empty path segments).
+  """
+  parts = urllib.parse.urlsplit(url)
+  segments = parts.path.split("/")
+  repo_end = 4 if segments[1:2] in (["datasets"], ["spaces"]) else 3
+  if (
+      parts.scheme.lower() != "https"
+      or parts.netloc.lower() not in _HUGGINGFACE_NETLOCS
+      or len(segments) < repo_end + 3
+      or segments[repo_end] not in ("blob", "resolve")
+      or not all(segments[1:])
+  ):
+    return None
+  segments[repo_end] = "resolve"
+  return _HuggingFaceLink(
+      repo="/".join(segments[1:repo_end]),
+      download_url=urllib.parse.urlunsplit(
+          parts._replace(netloc="huggingface.co", path="/".join(segments))
+      ),
+  )
+
+
 # Fraction of changed section bytes at or above which the whole model is
 # downloaded instead of only the changed sections.
 _FULL_DOWNLOAD_THRESHOLD = 0.8
@@ -285,7 +333,7 @@ def _sync_error(
     *,
     source: str,
     huggingface_repo: str | None,
-    huggingface_file: str,
+    huggingface_file: str | None,
     has_huggingface_token: bool,
 ) -> click.ClickException:
   """Converts a sync engine error into a user-facing ClickException."""
@@ -294,7 +342,7 @@ def _sync_error(
   if not match:
     return click.ClickException(message)
   if match["code"] == "NOT_FOUND":
-    if huggingface_repo:
+    if huggingface_repo and huggingface_file:
       return click.ClickException(
           f"File {huggingface_file!r} not found in Hugging Face repo"
           f" {huggingface_repo!r}. Check the repo ID and the file name (the"
@@ -417,13 +465,27 @@ def import_model(
         param_hint="'MODEL_FILE'",
     )
 
+  huggingface_link = None
   if model_file and _is_url(model_file):
     try:
-      urllib.parse.urlsplit(model_file)
+      url_parts = urllib.parse.urlsplit(model_file)
     except ValueError as e:
       raise click.BadParameter(
           f"Invalid URL {model_file!r}: {e}", param_hint="'MODEL_FILE'"
       ) from e
+    huggingface_link = _parse_huggingface_link(model_file)
+    if huggingface_link:
+      model_file = huggingface_link.download_url
+    elif (
+        url_parts.hostname in _HUGGINGFACE_HOSTS
+        and "/resolve/" not in url_parts.path
+    ):
+      raise click.BadParameter(
+          f"{model_file!r} is a Hugging Face page, not a file. Copy the link"
+          " of the .litertlm file from its page, or pass the repo ID with"
+          " --from-huggingface-repo to choose a file.",
+          param_hint="'MODEL_FILE'",
+      )
 
   resolved_file = model_file or cli_helpers.resolve_model_file(
       from_huggingface_repo,
@@ -461,7 +523,6 @@ def import_model(
       full_download_threshold=_FULL_DOWNLOAD_THRESHOLD
   )
 
-  hf_headers = None
   hf_resolve_url = ""
   hf_cache_path = ""
   if from_huggingface_repo:
@@ -470,13 +531,22 @@ def import_model(
         "https://huggingface.co/"
         f"{from_huggingface_repo}/resolve/main/{quoted_filename}"
     )
-    if huggingface_token is not None:
-      hf_headers = {"Authorization": f"Bearer {huggingface_token}"}
     hf_cache_path = str(
         huggingface_download.cached_file_path(
             from_huggingface_repo, resolved_file
         )
     )
+  # Only Hugging Face downloads get the token.
+  hf_headers = None
+  if (from_huggingface_repo or huggingface_link) and (
+      huggingface_token is not None
+  ):
+    hf_headers = {"Authorization": f"Bearer {huggingface_token}"}
+  # For error messages.
+  huggingface_repo = (
+      huggingface_link.repo if huggingface_link else from_huggingface_repo
+  )
+  huggingface_file = resolved_file if from_huggingface_repo else None
 
   hf_cache_hit = bool(hf_cache_path and os.path.isfile(hf_cache_path))
   use_sync = is_url or bool(
@@ -572,8 +642,8 @@ def import_model(
       raise _sync_error(
           e,
           source=source,
-          huggingface_repo=from_huggingface_repo,
-          huggingface_file=resolved_file,
+          huggingface_repo=huggingface_repo,
+          huggingface_file=huggingface_file,
           has_huggingface_token=huggingface_token is not None,
       ) from e
 
