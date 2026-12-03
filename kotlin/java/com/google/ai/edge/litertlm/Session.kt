@@ -148,6 +148,26 @@ class Session(private val handle: Long) : AutoCloseable {
     LiteRtLmJni.nativeGenerateContentStream(handle, inputData.toTypedArray(), jniCallback)
   }
 
+  /**
+   * Generates content from the provided [InputData] and previous input data added by [runPrefill],
+   * and returns the response as a [Flow] of text chunks.
+   *
+   * This handles both the prefilling and decoding steps, which start when the flow is collected.
+   * The flow completes after the last chunk. It throws an [IllegalStateException] if the session is
+   * not alive, a [java.util.concurrent.CancellationException] if the generation is cancelled with
+   * [cancelProcess], and a [LiteRtLmJniException] if [inputData] is empty or the stream can't be
+   * started or fails.
+   *
+   * @param inputData An array of [InputData] to be processed by the model. It is added after the
+   *   input data added by [runPrefill], if any. Must not be empty: the native session rejects empty
+   *   input. To only run the decode step on the input data added by [runPrefill], call
+   *   [runDecodeAsync] instead.
+   * @return A [Flow] of the generated text chunks.
+   */
+  fun generateContentStream(inputData: List<InputData>): Flow<String> = responseFlow {
+    generateContentStream(inputData, it)
+  }
+
   private inner class JniInferenceCallbackImpl(private val callback: ResponseCallback) :
     LiteRtLmJni.JniInferenceCallback {
     override fun onNext(response: String) {
