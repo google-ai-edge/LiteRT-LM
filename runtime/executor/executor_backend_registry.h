@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LM_RUNTIME_EXECUTOR_EXECUTOR_BACKEND_REGISTRY_H_
 #define THIRD_PARTY_ODML_LITERT_LM_RUNTIME_EXECUTOR_EXECUTOR_BACKEND_REGISTRY_H_
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -35,15 +36,38 @@
 
 namespace litert::lm {
 
-// Declares orchestration and sampling capabilities of a dynamically registered
-// executor backend so EngineSettings and SessionConfig do not need to branch on
-// specific Backend enum values.
+// Names of the common engine-level options that `CreateEngineSettings` can
+// forward to a custom backend as `<backend>.<option>` entries in its
+// `CustomBackendConfig`.
+//
+// `--num_cpu_threads` is forwarded as `num_threads`.
+inline constexpr absl::string_view kCommonBackendOptionNumThreads =
+    "num_threads";
+// `--enable_ynnpack` is forwarded as `enable_ynnpack`.
+inline constexpr absl::string_view kCommonBackendOptionEnableYnnpack =
+    "enable_ynnpack";
+
+// Declares orchestration, sampling, and configuration capabilities of a
+// dynamically registered executor backend so EngineSettings and SessionConfig
+// do not need to branch on specific Backend enum values.
 struct BackendTraits {
   // Whether SessionAdvanced should instantiate an external Sampler and pass
   // output_logits / decoded_ids to Decode().
   bool use_external_sampler = true;
   // Default sampler backend when SessionConfig does not explicitly set one.
   Backend default_sampler_backend = Backend::CPU;
+  // Common engine-level options (e.g. `kCommonBackendOptionNumThreads`,
+  // `kCommonBackendOptionEnableYnnpack`) that the backend accepts and that the
+  // engine forwards into its `CustomBackendConfig`. Options not listed here are
+  // never forwarded, so each backend opts in per option (a GPU-only backend can
+  // list none) instead of the engine adding a flag per shared option.
+  std::vector<std::string> accepted_common_options;
+
+  bool AcceptsCommonOption(absl::string_view option) const {
+    return std::find(accepted_common_options.begin(),
+                     accepted_common_options.end(),
+                     option) != accepted_common_options.end();
+  }
 };
 
 // Registry for custom `ModelResources` file-loader factories keyed by file
