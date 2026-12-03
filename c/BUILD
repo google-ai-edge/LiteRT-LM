@@ -222,6 +222,12 @@ cc_library(
 cc_library(
     name = "embedding_engine_headers",
     hdrs = ["embedding_engine.h"],
+    defines = select({
+        "//build_config:enable_apple_coreai": [
+            "LITERT_LM_APPLE_COREAI_ENABLED",
+        ],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"],
     deps = [
         ":api_export_headers",

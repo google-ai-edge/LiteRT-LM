@@ -630,6 +630,36 @@ TEST(EmbeddingEngineCTest, SetCacheDirNullSetsError) {
               HasSubstr("cache_dir must not be NULL"));
 }
 
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+TEST(EmbeddingEngineCTest, SetAppleCoreAiComputeUnit) {
+  SettingsPtr settings = CreateSettings();
+  ASSERT_NE(settings, nullptr);
+  for (const char* compute_unit : {"auto", "cpu", "GPU", "neural_engine"}) {
+    SCOPED_TRACE(compute_unit);
+    EXPECT_EQ(litert_lm_embedding_engine_settings_set_apple_coreai_compute_unit(
+                  settings.get(), compute_unit),
+              kLiteRtLmStatusOk);
+  }
+
+  litert_lm_clear_last_error();
+  EXPECT_EQ(litert_lm_embedding_engine_settings_set_apple_coreai_compute_unit(
+                settings.get(), "npu"),
+            kLiteRtLmStatusInvalidArgument);
+  EXPECT_THAT(litert_lm_get_last_error_message(),
+              HasSubstr("Unsupported Apple CoreAI compute unit: npu"));
+
+  litert_lm_clear_last_error();
+  EXPECT_EQ(litert_lm_embedding_engine_settings_set_apple_coreai_compute_unit(
+                settings.get(), nullptr),
+            kLiteRtLmStatusInvalidArgument);
+  EXPECT_THAT(litert_lm_get_last_error_message(),
+              HasSubstr("compute_unit must not be NULL"));
+  EXPECT_EQ(litert_lm_embedding_engine_settings_set_apple_coreai_compute_unit(
+                nullptr, "cpu"),
+            kLiteRtLmStatusInvalidArgument);
+}
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
+
 // Runs every setter in `setters` against `handle` (expecting OK) and against
 // NULL (expecting kLiteRtLmStatusInvalidArgument and a recorded error message).
 template <typename T>

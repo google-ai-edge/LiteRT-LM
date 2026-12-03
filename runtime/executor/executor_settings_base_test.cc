@@ -153,6 +153,31 @@ TEST(LlmExecutorConfigTest, ActivatonDataType) {
   EXPECT_EQ(oss.str(), "FLOAT16");
 }
 
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+TEST(LlmExecutorConfigTest, StringToAppleCoreAiComputeUnit) {
+  ASSERT_OK_AND_ASSIGN(auto compute_unit,
+                       GetAppleCoreAiComputeUnitFromString("auto"));
+  EXPECT_EQ(compute_unit, AppleCoreAiComputeUnit::AUTO);
+  ASSERT_OK_AND_ASSIGN(compute_unit,
+                       GetAppleCoreAiComputeUnitFromString("CPU"));
+  EXPECT_EQ(compute_unit, AppleCoreAiComputeUnit::CPU);
+  ASSERT_OK_AND_ASSIGN(compute_unit,
+                       GetAppleCoreAiComputeUnitFromString("gpu"));
+  EXPECT_EQ(compute_unit, AppleCoreAiComputeUnit::GPU);
+  ASSERT_OK_AND_ASSIGN(compute_unit,
+                       GetAppleCoreAiComputeUnitFromString("neural_engine"));
+  EXPECT_EQ(compute_unit, AppleCoreAiComputeUnit::NEURAL_ENGINE);
+  EXPECT_THAT(GetAppleCoreAiComputeUnitFromString("npu"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(LlmExecutorConfigTest, AppleCoreAiComputeUnit) {
+  std::stringstream oss;
+  oss << AppleCoreAiComputeUnit::NEURAL_ENGINE;
+  EXPECT_EQ(oss.str(), "NEURAL_ENGINE");
+}
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
+
 TEST(LlmExecutorConfigTest, FakeWeightsMode) {
   FakeWeightsMode fake_weights_mode;
   std::stringstream oss;
@@ -401,6 +426,17 @@ class TestExecutorSettings : public ExecutorSettingsBase {
 constexpr absl::string_view kMtpDrafterName =
     ExecutorSettingsBase::GetCacheModelName(
         ExecutorSettingsBase::CacheModel::kMtpDrafter);
+
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+TEST(LlmExecutorConfigTest, AppleCoreAiComputeUnitSetting) {
+  auto model_assets = ModelAssets::Create("/path/to/model.tflite");
+  ASSERT_OK(model_assets);
+  TestExecutorSettings settings(*model_assets);
+  EXPECT_EQ(settings.GetAppleCoreAiComputeUnit(), std::nullopt);
+  settings.SetAppleCoreAiComputeUnit(AppleCoreAiComputeUnit::GPU);
+  EXPECT_EQ(settings.GetAppleCoreAiComputeUnit(), AppleCoreAiComputeUnit::GPU);
+}
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 
 TEST(LlmExecutorConfigTest, GetWeightCacheFileWithNoCache) {
   auto model_assets = ModelAssets::Create("/path/to/model.tflite");

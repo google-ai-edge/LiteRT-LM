@@ -34,6 +34,9 @@
 #include "litert/cc/litert_common.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+#include "litert/cc/options/litert_apple_coreai_options.h"  // from @litert
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include "litert/cc/options/litert_cpu_options.h"  // from @litert
 #include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "litert/test/matchers.h"  // from @litert

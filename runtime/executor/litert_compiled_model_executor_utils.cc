@@ -25,6 +25,9 @@
 #include <memory>
 #include <optional>
 #include <string>
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+#include <system_error>  // NOLINT
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include <utility>
 #include <variant>
 #include <vector>
@@ -71,6 +74,10 @@
 #include "runtime/executor/executor_stats.h"
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/util/status_macros.h"  // IWYU pragma: keep NOLINT
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+#include "litert/cc/options/litert_apple_coreai_options.h"  // from @litert
+#include "litert/tools/flags/vendors/apple_coreai_flags.h"  // from @litert
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include "runtime/components/model_resources_litert_lm.h"  // IWYU pragma: keep
 #include "runtime/components/model_resources_task.h"
 #include "runtime/executor/executor_settings_base.h"
@@ -1289,6 +1296,64 @@ absl::Status SetNpuOptions(const NpuOptions& npu_options,
   return SetMediatekOptions(npu_options.mediatek_options, options);
 }
 #endif  // !defined(LITERT_DISABLE_NPU)
+
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+namespace {
+
+litert::apple_coreai::AppleCoreAiOptions::ComputeUnit ToLiteRtComputeUnit(
+    AppleCoreAiComputeUnit compute_unit) {
+  using ComputeUnit = litert::apple_coreai::AppleCoreAiOptions::ComputeUnit;
+  switch (compute_unit) {
+    case AppleCoreAiComputeUnit::AUTO:
+      return ComputeUnit::kAuto;
+    case AppleCoreAiComputeUnit::CPU:
+      return ComputeUnit::kCpu;
+    case AppleCoreAiComputeUnit::GPU:
+      return ComputeUnit::kGpu;
+    case AppleCoreAiComputeUnit::NEURAL_ENGINE:
+      return ComputeUnit::kNeuralEngine;
+  }
+  return ComputeUnit::kNeuralEngine;
+}
+
+}  // namespace
+
+absl::Status SetAppleCoreAiOptions(
+    const ExecutorSettingsBase& executor_settings, litert::Options& options) {
+  LITERT_ASSIGN_OR_RETURN(
+      auto& apple_options,
+      options.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+  LITERT_RETURN_IF_ERROR(apple_options.SetComputeUnit(ToLiteRtComputeUnit(
+      executor_settings.GetAppleCoreAiComputeUnit().value_or(
+          AppleCoreAiComputeUnit::NEURAL_ENGINE))));
+  if (const std::string& cache_dir = executor_settings.GetCacheDir();
+      !cache_dir.empty() && cache_dir != ":nocache") {
+    LITERT_RETURN_IF_ERROR(apple_options.SetModelCacheDirectory(cache_dir));
+    LITERT_RETURN_IF_ERROR(apple_options.SetKeepModelCache(true));
+  } else {
+    LITERT_RETURN_IF_ERROR(apple_options.SetKeepModelCache(false));
+  }
+  LITERT_RETURN_IF_ERROR(
+      litert::apple_coreai::UpdateAppleCoreAiOptionsFromFlags(apple_options));
+  LITERT_ASSIGN_OR_RETURN(const absl::string_view model_cache_dir,
+                          apple_options.GetModelCacheDirectory());
+  if (!model_cache_dir.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(std::string(model_cache_dir), ec);
+    if (ec) {
+      return absl::InternalError(
+          absl::StrCat("Failed to create Apple CoreAI model cache directory '",
+                       model_cache_dir, "': ", ec.message()));
+    }
+  }
+  return absl::OkStatus();
+}
+#else
+absl::Status SetAppleCoreAiOptions(
+    const ExecutorSettingsBase& executor_settings, litert::Options& options) {
+  return absl::OkStatus();
+}
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 
 absl::Status SetCpuCacheOptions(
     const absl::StatusOr<

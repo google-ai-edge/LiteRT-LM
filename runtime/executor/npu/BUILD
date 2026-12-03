@@ -131,7 +131,12 @@ cc_test(
         "//runtime/proto:sampler_params_cc_proto",
         "//runtime/util:test_utils",
         "@litert//tflite/schema:schema_fbs",
-    ],
+    ] + select({
+        "//build_config:enable_apple_coreai": [
+            "@litert//litert/cc/options:litert_apple_coreai_options",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 cc_test(

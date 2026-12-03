@@ -453,6 +453,35 @@ selects.config_setting_group(
     visibility = ["//visibility:public"],
 )
 
+# Enables the Apple CoreAI NPU options (LITERT_LM_APPLE_COREAI_ENABLED) in macOS
+# and iOS builds.
+bool_flag(
+    name = "enable_apple_coreai_backend",
+    build_setting_default = True,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "apple_coreai_enabled_macos",
+    constraint_values = ["@platforms//os:macos"],
+    flag_values = {":enable_apple_coreai_backend": "true"},
+)
+
+config_setting(
+    name = "apple_coreai_enabled_ios",
+    constraint_values = ["@platforms//os:ios"],
+    flag_values = {":enable_apple_coreai_backend": "true"},
+)
+
+selects.config_setting_group(
+    name = "enable_apple_coreai",
+    match_any = [
+        ":apple_coreai_enabled_macos",
+        ":apple_coreai_enabled_ios",
+    ],
+    visibility = ["//visibility:public"],
+)
+
 # ------------------------------------------------------------------------------
 # 4. Modalities
 # ------------------------------------------------------------------------------

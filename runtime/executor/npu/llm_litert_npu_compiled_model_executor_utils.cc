@@ -54,6 +54,11 @@
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/options/litert_google_tensor_options.h"  // from @litert  // IWYU pragma: keep
 #include "litert/cc/options/litert_qualcomm_options.h"  // from @litert  // IWYU pragma: keep
+// Only with Apple CoreAI, so that other builds (such as Chromium's) keep this
+// file's dependencies.
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+#include "runtime/executor/litert_compiled_model_executor_utils.h"
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/util/convert_tensor_buffer.h"
@@ -448,6 +453,12 @@ litert::Expected<litert::Options> CreateLiteRtNpuOptions(
         ::litert::google_tensor::GoogleTensorOptions::PerformanceMode::kBurst);
   }
 #endif
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+  if (auto status = SetAppleCoreAiOptions(settings, options); !status.ok()) {
+    return litert::Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                              std::string(status.message()));
+  }
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
   return options;
 }
 
