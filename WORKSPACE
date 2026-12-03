@@ -20,6 +20,49 @@ load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 load("@bazel_tools//tools/build_defs/repo:utils.bzl", "maybe")
 load("//:android_ndk_env.bzl", "check_android_ndk_env", "stub_local_config_android")
 
+# TODO(b/579585878): Remove these pinned overrides once TENSORFLOW_REF includes
+# the Windows ARM64 MSVC fixes. Keep versions in sync with `@org_tensorflow`.
+
+# TODO(b/579585878): Upstream the neoni8mmbf16 fix to google/XNNPACK and remove
+# this override + third_party/xnnpack/ once TENSORFLOW_REF picks it up.
+# Gate neoni8mmbf16 on arm_bf16 so MSVC keeps ARM I8MM enabled.
+http_archive(
+    name = "XNNPACK",
+    patch_args = ["-p1"],
+    patches = ["@//third_party/xnnpack:windows_arm64.patch"],
+    sha256 = "3dd175888ce02e283673d483e7458790ca258148f0c2558b1a7f1fc6cb8da83c",
+    strip_prefix = "XNNPACK-edecd8af5e45bde84a36fa8220c80d6878824de2",
+    urls = [
+        "https://storage.googleapis.com/mirror.tensorflow.org/github.com/google/XNNPACK/archive/edecd8af5e45bde84a36fa8220c80d6878824de2.zip",
+        "https://github.com/google/XNNPACK/archive/edecd8af5e45bde84a36fa8220c80d6878824de2.zip",
+    ],
+)
+
+# Reuse LiteRT's MSVC ARM64 patch (RESTRICT_STATIC, Advapi32.lib, windows-arm-init.h).
+http_archive(
+    name = "cpuinfo",
+    patch_args = ["-p1"],
+    patches = ["@litert//third_party/cpuinfo:cpuinfo_windows_arm64_msvc.patch"],
+    sha256 = "1cffb88e4b6cbb59eb67253cc0b1365e8d907afabd90b012299df780961d3b11",
+    strip_prefix = "cpuinfo-731932997e55e84900e6f95aefb6edd167b0edcc",
+    urls = [
+        "https://storage.googleapis.com/mirror.tensorflow.org/github.com/pytorch/cpuinfo/archive/731932997e55e84900e6f95aefb6edd167b0edcc.zip",
+        "https://github.com/pytorch/cpuinfo/archive/731932997e55e84900e6f95aefb6edd167b0edcc.zip",
+    ],
+)
+
+# Reuse LiteRT's farmhash.BUILD (TensorFlow's BUILD only sets the MSVC define on x64).
+http_archive(
+    name = "farmhash_archive",
+    build_file = "@litert//third_party/farmhash:farmhash.BUILD",
+    sha256 = "18392cf0736e1d62ecbb8d695c31496b6507859e8c75541d7ad0ba092dc52115",
+    strip_prefix = "farmhash-0d859a811870d10f53a594927d0d0b97573ad06d",
+    urls = [
+        "https://storage.googleapis.com/mirror.tensorflow.org/github.com/google/farmhash/archive/0d859a811870d10f53a594927d0d0b97573ad06d.tar.gz",
+        "https://github.com/google/farmhash/archive/0d859a811870d10f53a594927d0d0b97573ad06d.tar.gz",
+    ],
+)
+
 # Declared before `rules_shell_dependencies()` and `apple_rules_dependencies()`
 # because those macros also declare `bazel_skylib`, and the first declaration of
 # a repository wins. The pinned TensorFlow expects 1.9.0: its `@rules_cc` uses
@@ -409,6 +452,7 @@ rust_register_toolchains(
         "aarch64-apple-ios-sim",
         "x86_64-linux-android",
         "x86_64-apple-darwin",
+        "aarch64-pc-windows-msvc",
     ],
 )
 
@@ -474,6 +518,7 @@ crates_repository(
     name = "cxxbridge_cmd_deps",
     cargo_lockfile = "//cxxbridge_cmd:Cargo.lock",
     manifests = ["@cxxbridge_cmd//:Cargo.toml"],
+    supported_platform_triples = SUPPORTED_PLATFORM_TRIPLES,
 )
 
 load("@cxxbridge_cmd_deps//:defs.bzl", cxxbridge_cmd_deps = "crate_repositories")
