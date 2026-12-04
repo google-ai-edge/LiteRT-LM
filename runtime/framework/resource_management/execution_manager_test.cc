@@ -245,9 +245,8 @@ class StatefulFakeAudioExecutor : public AudioExecutor {
   int num_clone_context_calls_ = 0;
 };
 
-// A fake LLM executor that supports the runtime config/state round-trip the
-// resource manager performs when switching between or cloning context handlers
-// that share the same processed context.
+// A fake LLM executor that supports runtime config/state accessors alongside
+// `FakeLlmExecutor::CloneContext()` and `RestoreContext()`.
 class ContextSwitchingFakeLlmExecutor : public FakeLlmExecutor {
  public:
   using FakeLlmExecutor::FakeLlmExecutor;
@@ -2904,12 +2903,10 @@ class StatsFakeLlmExecutor : public ContextSwitchingFakeLlmExecutor {
         std::make_unique<RuntimeState>());
   }
 
-  absl::StatusOr<std::unique_ptr<LlmContext>> CloneContext() const override {
-    return std::make_unique<LlmContext>(
-        std::make_unique<FakeProcessedContext>(),
-        std::make_unique<RuntimeConfig>(),
-        std::make_unique<RuntimeState>(
-            RuntimeState{.current_step = GetCurrentStep().value_or(0)}));
+  using ContextSwitchingFakeLlmExecutor::RestoreContext;
+  absl::Status RestoreContext(
+      std::unique_ptr<LlmContext> llm_context) override {
+    return SetCurrentStep(llm_context->runtime_state().current_step);
   }
 
   absl::StatusOr<RuntimeState> GetRuntimeState() const override {

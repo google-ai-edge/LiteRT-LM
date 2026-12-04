@@ -479,6 +479,48 @@ TEST_P(FakeLmExecutorTest, DecodeAfterRestoreContext) {
   ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/4));
 }
 
+// Starting a new sequence after Reset() (or restoring a step-0 clone) must
+// ignore any prior sequence on every variant, including recurrent state and
+// wrapped sliding-window ring buffers.
+TEST_P(FakeLmExecutorTest, DecodeAfterResetIsNotAffectedByPreviousSequence) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmContext> step_zero_clone,
+                       executor_->CloneContext());
+  ASSERT_OK(Prefill({3, 1, 4, 1, 5, 9}));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/20));
+
+  ASSERT_OK(executor_->Reset());
+  context_.clear();
+  ASSERT_OK(Prefill({2, 7, 1, 8}));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/6));
+
+  ASSERT_OK(executor_->RestoreContext(std::move(step_zero_clone)));
+  context_.clear();
+  ASSERT_OK(Prefill({6, 2, 8}));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/6));
+}
+
+// Rewinding the original context to step 0 and resending a prompt must neither
+// corrupt the rewound sequence nor disturb a mid-conversation clone across
+// global KV, recurrent state, and wrapped sliding-window ring-buffer models.
+TEST_P(FakeLmExecutorTest, MidConversationCloneSurvivesRewindToStepZero) {
+  ASSERT_OK(Prefill({3, 1, 4, 1, 5, 9}));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/20));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmContext> mid_clone,
+                       executor_->CloneContext());
+  const std::vector<int> cloned_tokens = context_;
+
+  ASSERT_OK(executor_->SetCurrentStep(0));
+  context_.clear();
+  ASSERT_OK(Prefill({3, 1, 4, 1, 5, 9}));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/6));
+
+  ASSERT_OK(executor_->RestoreContext(std::move(mid_clone)));
+  context_ = cloned_tokens;
+  ASSERT_OK(Prefill({2, 7, 1}));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/6));
+}
+
 TEST_P(FakeLmExecutorTest, DecodeUntilTheContextFillsTheKvCache) {
   ASSERT_OK(Prefill({3, 1, 4, 1, 5, 9, 2, 6, 5, 3}));
   // Ends with kFakeLmContextSize tokens in the context, the last one pending:

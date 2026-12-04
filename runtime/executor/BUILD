@@ -576,6 +576,7 @@ cc_test(
         ":llm_executor_settings",
         ":llm_executor_settings_utils",
         ":llm_litert_compiled_model_executor",
+        ":llm_processed_context",
         ":run_options_test_util",
         ":speculative_decoding_mode",
         "@com_google_googletest//:gtest_main",

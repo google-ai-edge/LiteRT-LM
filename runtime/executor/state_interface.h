@@ -89,9 +89,11 @@ class StateInterface {
   // model.
   virtual bool Contains(absl::string_view tensor_name) const = 0;
 
-  // Zeroes out all the buffers held in this state container. Should attempt to
-  // perform the operation asynchronously if the underlying buffers support
-  // asynchronous operations.
+  // Zeroes out state buffers that are read directly at step 0 without position
+  // masking (such as linear attention / conv state). Global and local KV cache
+  // buffers, which are masked by sequence position from step 0, may be left
+  // untouched. Should attempt to perform the operation asynchronously if the
+  // underlying buffers support asynchronous operations.
   virtual absl::Status Clear() = 0;
 };
 

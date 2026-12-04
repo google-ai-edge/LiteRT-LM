@@ -211,6 +211,30 @@ bool IsLocalOrRecurrentStateBuffer(proto::StateBuffer::Type type) {
   }
 }
 
+// Returns true if `type` must be zeroed when starting a new sequence at step 0.
+// Global and local (including ring-buffer sliding-window) KV caches are masked
+// by sequence position from step 0 (`col_step < start_timestep` in prefill and
+// `distance <= query_step` in decode), so stale finite values from a previous
+// sequence are excluded until overwritten by the new sequence.
+// `TYPE_UNSPECIFIED` represents legacy KV caches without executor metadata and
+// is skipped by convention. Recurrent and conv states (`TYPE_LINEAR_ATTENTION`)
+// are read directly at step 0 without position masking and must be zeroed; the
+// default branch defensively clears any future enum values added to
+// `StateBuffer::Type`.
+bool NeedsClearOnReset(proto::StateBuffer::Type type) {
+  switch (type) {
+    case proto::StateBuffer::TYPE_GLOBAL_KEY_CACHE:
+    case proto::StateBuffer::TYPE_GLOBAL_VALUE_CACHE:
+    case proto::StateBuffer::TYPE_LOCAL_KEY_CACHE:
+    case proto::StateBuffer::TYPE_LOCAL_VALUE_CACHE:
+    case proto::StateBuffer::TYPE_UNSPECIFIED:
+      return false;
+    case proto::StateBuffer::TYPE_LINEAR_ATTENTION:
+    default:
+      return true;
+  }
+}
+
 }  // namespace
 
 absl::StatusOr<std::unique_ptr<LitertState>> LitertState::Create(
@@ -468,11 +492,13 @@ bool LitertState::Contains(absl::string_view tensor_name) const {
 }
 
 absl::Status LitertState::Clear() {
-  for (auto& [_, state_buffer] : bank_1_state_buffers_) {
-    LITERT_RETURN_IF_ERROR(state_buffer.buffer.Clear());
-  }
-  if (bank_2_state_buffers_.has_value()) {
-    for (auto& [_, state_buffer] : *bank_2_state_buffers_) {
+  // Only zero state buffers that cannot be ignored by position masking when
+  // starting a new sequence at step 0 (such as linear attention / conv state)
+  // in the active input bank. For kPingPong, the inactive bank is overwritten
+  // as output on the next GetStateBuffers() run. Skipping KV cache zeroing
+  // assumes prior runs wrote finite values.
+  for (auto& [_, state_buffer] : ActiveInputBank()) {
+    if (NeedsClearOnReset(state_buffer.type)) {
       LITERT_RETURN_IF_ERROR(state_buffer.buffer.Clear());
     }
   }

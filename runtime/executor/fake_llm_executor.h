@@ -128,6 +128,15 @@ class FakeLlmExecutor : public LlmExecutor {
         std::make_unique<RuntimeState>());
   };
 
+  absl::StatusOr<std::unique_ptr<LlmContext>> CloneContext() const override {
+    auto processed_context = std::make_unique<FakeProcessedContext>();
+    processed_context->processed_tokens() = processed_tokens_;
+    return std::make_unique<LlmContext>(
+        std::move(processed_context), std::make_unique<RuntimeConfig>(),
+        std::make_unique<RuntimeState>(
+            RuntimeState{.current_step = current_step_}));
+  }
+
   absl::Status RestoreContext(
       std::unique_ptr<LlmContext> llm_context) override {
     return absl::OkStatus();

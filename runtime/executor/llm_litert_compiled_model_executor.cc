@@ -1938,9 +1938,15 @@ LlmLiteRtCompiledModelExecutorBase::CreateNewContext(
 absl::StatusOr<std::unique_ptr<LlmContext>>
 LlmLiteRtCompiledModelExecutorBase::CloneContext() const {
   std::optional<uint32_t> lora_id;
-  ABSL_ASSIGN_OR_RETURN(auto state, CloneState());
   ProcessedTokens new_processed_tokens =
       llm_context_->processed_context().processed_tokens();
+  std::unique_ptr<StateInterface> state;
+  // A context at step 0 has no state of its own: RestoreContext() resets the
+  // executor instead of restoring state buffers, so skip the expensive deep
+  // copy of all state buffers.
+  if (llm_context_->runtime_state().current_step > 0) {
+    ABSL_ASSIGN_OR_RETURN(state, CloneState());
+  }
   auto new_processed_context = std::make_unique<LlmProcessedContext>(
       std::move(lora_id), std::move(state), std::move(new_processed_tokens));
   auto new_runtime_config =
@@ -2303,10 +2309,10 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::Reset() {
   if (sampler_ != nullptr && sampler_->HandlesInput()) {
     ABSL_RETURN_IF_ERROR(SetSamplerInputHandling(/*reset=*/true));
   }
-  // Zero out every state buffer, so that a new sequence does not continue from
-  // the previous one. The KV cache alone could be kept, since its entries past
-  // the current step are masked by position, but a linear attention state is a
-  // running summary of every token processed so far.
+  // Zero out state buffers that cannot be ignored by position masking (e.g.
+  // linear attention / recurrent state), so a new sequence does not continue
+  // from the previous one. Global and local KV caches are left untouched since
+  // entries past the current step are masked by position.
   if (state_ != nullptr) {
     ABSL_RETURN_IF_ERROR(state_->Clear());
   }

@@ -153,9 +153,7 @@ class LlmLiteRtCompiledModelExecutorBase : public LlmExecutor {
     return llm_context_->runtime_state();
   }
 
-  // Updates the runtime state. The resource manager calls this, instead of
-  // `RestoreContext()`, to switch to a session that shares the processed
-  // context of the current one (e.g. a clone of it).
+  // Updates the runtime state.
   absl::Status UpdateRuntimeState(const RuntimeState& runtime_state) override;
 
   // Sets the current step of the executor.
