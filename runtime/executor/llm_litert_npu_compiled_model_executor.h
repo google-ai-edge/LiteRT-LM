@@ -52,6 +52,7 @@
 #include "runtime/executor/npu/llm_litert_npu_mask.h"
 #include "runtime/executor/npu/llm_litert_npu_rope.h"
 #include "runtime/executor/run_options.h"
+#include "runtime/executor/state_interface.h"
 
 namespace litert::lm {
 
@@ -203,6 +204,40 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
     }
     return absl::OkStatus();
   }
+
+  // Gets the runtime configuration: only the sampler parameters are tracked.
+  // Used by the resource manager to clone the loaded context handler (e.g. for
+  // `Conversation::Clone()`) and to switch between context handlers that share
+  // one processed context (a clone and its source).
+  absl::StatusOr<RuntimeConfig> GetRuntimeConfig() const override {
+    RuntimeConfig runtime_config;
+    runtime_config.sampler_params = sampler_params_;
+    return runtime_config;
+  }
+
+  // Gets the runtime state: the current step, whether the last step was a
+  // decode, and, for models with a ring buffer KV cache (sliding window
+  // layers), a host memory copy of the ring buffers as `local_state`.
+  //
+  // The resource manager stores the runtime state of a context handler when it
+  // switches to another handler that shares the processed context (a clone and
+  // its source), and gives it back to `UpdateRuntimeState` when it switches
+  // back. The global KV cache entries before the handler's step are position
+  // indexed, so the other handler does not overwrite them, but it overwrites
+  // ring buffer entries the handler still needs once the ring buffer wraps
+  // around, hence the copy. It is taken on every call, also when the ring
+  // buffer may never wrap around: copying a bit more keeps this simple.
+  absl::StatusOr<RuntimeState> GetRuntimeState() const override;
+
+  // Switches to the runtime state of another context handler that shares the
+  // processed context of the loaded one (see `GetRuntimeState`): moves the
+  // step, backward or forward up to the processed tokens (which are rolled
+  // back lazily by the next prefill or decode, so that the resource manager
+  // can still tell which handler is the longest), and restores the ring
+  // buffers from `local_state`. Without `local_state` (e.g. a runtime state
+  // that another executor created), the next prefill or decode fails if the
+  // ring buffer may have wrapped around, like after `SetCurrentStep`.
+  absl::Status UpdateRuntimeState(const RuntimeState& runtime_state) override;
 
   // Gets the current step of the executor.
   // Public API, the return value is the current step that user expects (e.g.
@@ -442,6 +477,21 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
   // the next decode step would return tokens accepted before the new input,
   // e.g. the end-of-turn token of the previous turn.
   void DiscardSpeculativeState();
+
+  // Rolls back `processed_tokens_` to `current_step_` (`SetCurrentStep` and
+  // `UpdateRuntimeState` only move the step), before a prefill or decode
+  // reads the pending input token. The token before the step becomes the
+  // pending input token again, to be processed again by the next prefill or
+  // decode, if `need_pending_input_token` (a decode needs an input token), or
+  // if the ring buffers were restored at the current step
+  // (`repend_token_before_current_step_`). Its embedding is looked up, since
+  // `NpuEmbedder::RunPrefill` / `RunDecode` expect the embedding of a pending
+  // input token to be cached.
+  absl::Status RollBackProcessedTokens(bool need_pending_input_token);
+
+  // Restores the ring buffers of the active context group from a
+  // `RuntimeState::local_state` taken by `GetRuntimeState` at `step`.
+  absl::Status RestoreRingBuffersAtStep(const StateInterface& saved, int step);
 
   // Run the drafter loop for MTP, returning the draft tokens. `start_step` is
   // the position of `current_token_id` after the `[0, start_step - 1]` KV cache
@@ -706,6 +756,23 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
   // that silently does not match the processed tokens; see
   // `CheckRingBufferRestored` for how the other executors handle this.
   bool ring_buffer_restore_required_ = false;
+
+  // Set when `UpdateRuntimeState` switched to another step, or it or
+  // `RestoreContext(LlmContext)` restored the ring buffers from a copy taken
+  // by `GetRuntimeState` at the current step: the token before the step was
+  // the handler's pending input token when the copy was taken (after its last
+  // prefill or decode), so the copy does not hold its ring buffer entry, and
+  // the next prefill or decode processes it again, as the handler would have
+  // without the switch (see `RollBackProcessedTokens`). This also splits the
+  // handler's next prefill into the same chunks, with the same numerics.
+  bool repend_token_before_current_step_ = false;
+
+  // The step at which the ring buffers were last restored from a copy taken by
+  // `GetRuntimeState`, until the next prefill or decode. The ring buffer
+  // entries after it are those of the copy, not of the processed tokens after
+  // it, so `SetCurrentStep` can't move the step forward past it (e.g. to reuse
+  // the KV cache of processed tokens that match the next prefill).
+  std::optional<int> ring_buffer_restored_step_;
 
   // Returns a FailedPrecondition error if `ring_buffer_restore_required_` is
   // set.

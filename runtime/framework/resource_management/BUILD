@@ -310,6 +310,7 @@ cc_test(
         "//runtime/executor:llm_executor_processed_tokens",
         "//runtime/executor:llm_executor_settings",
         "//runtime/executor:run_options",
+        "//runtime/executor:state_interface",
         "//runtime/framework/resource_management/context_handler",
         "//runtime/util:convert_tensor_buffer",
         "//runtime/util:test_utils",

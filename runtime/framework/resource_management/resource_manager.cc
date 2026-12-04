@@ -300,6 +300,17 @@ class LockedLlmExecutor : public LlmExecutor {
             GpuArtisanConfig gpu_artisan_config,
             llm_executor_settings->GetBackendConfig<GpuArtisanConfig>());
         uses_ringbuffers = gpu_artisan_config.use_autosized_ringbuffers;
+      } else if (llm_executor_settings->GetBackend() ==
+                 litert::lm::Backend::NPU) {
+        // The NPU executor may use a ring buffer KV cache (sliding window
+        // layers). After it switched to a context handler that shares the
+        // processed context of another one (`UpdateRuntimeState`), it holds
+        // the handler's own ring buffers at its step, without the entries of
+        // the processed tokens after it, so it can't move forward over them.
+        // TODO: b/581158376 - Gate this on whether the NPU model uses ring
+        // buffers so non-ring-buffer NPU models can still reuse matching
+        // prefixes.
+        uses_ringbuffers = true;
       }
     }
     // If the processed tokens size is larger than the current step, update

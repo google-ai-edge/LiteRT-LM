@@ -124,6 +124,7 @@ cc_test(
         "//runtime/executor:executor_settings_base",
         "//runtime/executor:litert_compiled_model_executor_utils",
         "//runtime/executor:llm_executor_io_types",
+        "//runtime/executor:llm_executor_processed_tokens",
         "//runtime/executor:llm_executor_settings",
         "//runtime/executor:llm_litert_npu_compiled_model_executor",
         "//runtime/proto:executor_metadata_cc_proto",
