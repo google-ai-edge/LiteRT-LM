@@ -200,7 +200,7 @@ option(LITERT_LM_ENABLE_LLGUIDANCE
     ON)
 option(LITERT_LM_ENABLE_FST_CONSTRAINTS
     "Enable FST constraint provider"
-    ON)
+    OFF)
 option(LITERT_LM_ENABLE_TOOL_USE_PARSER
     "Enable tool-use expression parsers"
     ON)

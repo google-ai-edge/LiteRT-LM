@@ -243,7 +243,7 @@ selects.config_setting_group(
 
 bool_flag(
     name = "enable_fst_constraints",
-    build_setting_default = True,
+    build_setting_default = False,
     visibility = ["//visibility:public"],
 )
 

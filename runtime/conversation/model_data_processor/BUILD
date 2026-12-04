@@ -26,12 +26,9 @@ package(
     ],
 )
 
-# Pass --define=LITERT_LM_FST_CONSTRAINTS_DISABLED=1 or
-# --//build_config:enable_fst_constraints=false
-# to disable FST constraints. The Gemma 3, Gemma 4 and FunctionGemma processors
-# then build their tool call constraints with LLGuidance instead of the legacy
-# FST constraint provider.
-# TODO(b/574011343): Make LLGuidance the default once it is validated.
+# LLGuidance is the default (--//build_config:enable_llguidance=true).
+# Pass --//build_config:enable_fst_constraints=true
+# to opt in to the legacy FST constraint provider instead.
 alias(
     name = "litert_lm_fst_constraints_disabled",
     actual = "//build_config:disable_fst_constraints",
