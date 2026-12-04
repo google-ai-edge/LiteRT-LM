@@ -16,7 +16,7 @@
 
 import {Cleanup} from './cleanup.js';
 import {Conversation, withoutEndOfTurnFields} from './conversation.js';
-import {ConversationConfig} from './conversation_config.js';
+import {ConversationConfig, Message, MessageLike, Preface} from './conversation_config.js';
 import {runExclusiveEngineCreation} from './engine_creation.js';
 import {EngineSettings, fillWasmEngineSettingsFromEngineSettings, ResolvedEngineSettings, wasmEngineSettingsToEngineSettings} from './engine_settings.js';
 import type {LiteRtLm} from './litertlm_web.js';
@@ -192,12 +192,10 @@ export class Engine {
       let wasmSessionConfig: WasmSessionConfig|undefined;
 
       if (config) {
+        const resolvedSessionConfig = resolveConversationSessionConfig(config);
+        const preface = resolveConversationPreface(config);
         wasmSessionConfig = sessionConfigToWasmSessionConfig(
-            this.withDefaultModalities(config.sessionConfig || {}), this.wasm);
-        const preface = config.preface && {
-          ...config.preface,
-          messages: config.preface.messages?.map(withoutEndOfTurnFields),
-        };
+            this.withDefaultModalities(resolvedSessionConfig), this.wasm);
         const prefaceJson = preface ? JSON.stringify(preface) : '';
         wasmConfigResult = this.wasm.ConversationConfig.createCustom(
             this.engine, wasmSessionConfig, config.enableConstrainedDecoding,
@@ -235,5 +233,62 @@ export class Engine {
       this.deleteCallback();
     });
   }
+}
+
+function resolveConversationSessionConfig(config: ConversationConfig):
+    SessionConfig {
+  if (config.samplerConfig !== undefined &&
+      config.sessionConfig?.samplerParams !== undefined) {
+    throw new Error(
+        'Provide either ConversationConfig.samplerConfig or ' +
+        'ConversationConfig.sessionConfig.samplerParams, not both.');
+  }
+  const base = config.sessionConfig ?? {};
+  if (config.samplerConfig === undefined) {
+    return base;
+  }
+  return {...base, samplerParams: config.samplerConfig};
+}
+
+function toSystemMessage(systemMessage: MessageLike): Message {
+  if (typeof systemMessage === 'string') {
+    return {role: 'system', content: systemMessage};
+  }
+  return {...withoutEndOfTurnFields(systemMessage), role: 'system'};
+}
+
+function resolveConversationPreface(config: ConversationConfig):
+    Preface|undefined {
+  if (config.initialMessages !== undefined &&
+      config.preface?.messages !== undefined) {
+    throw new Error(
+        'Provide either ConversationConfig.initialMessages or ' +
+        'ConversationConfig.preface.messages, not both.');
+  }
+  const systemMessage = config.systemMessage !== undefined ?
+      toSystemMessage(config.systemMessage) :
+      undefined;
+  const rawMessages = config.initialMessages ?? config.preface?.messages;
+  const cleanedMessages = rawMessages?.map(withoutEndOfTurnFields);
+
+  if (systemMessage !== undefined &&
+      cleanedMessages?.[0]?.role === 'system') {
+    throw new Error(
+        'Provide ConversationConfig.systemMessage or a leading system ' +
+        'message in initialMessages/preface.messages, not both.');
+  }
+
+  const messages = systemMessage !== undefined ?
+      (cleanedMessages ? [systemMessage, ...cleanedMessages] :
+                         [systemMessage]) :
+      cleanedMessages;
+
+  if (!config.preface && messages === undefined) {
+    return undefined;
+  }
+  return {
+    ...config.preface,
+    ...(messages !== undefined ? {messages} : {}),
+  };
 }
 

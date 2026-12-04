@@ -22,7 +22,7 @@ import {Engine} from './engine.js';
 import {loadLiteRtLm, unloadLiteRtLm} from './load_litertlm.js';
 import {Mutex} from './mutex.js';
 import {waitForWebGpuAdapter} from './testing/webgpu.js';
-import {Backend, Conversation as WasmConversation, Engine as WasmEngine, unwrapWasmResult} from './wasm_binding_types.js';
+import {Backend, Conversation as WasmConversation, Engine as WasmEngine, SamplerType, unwrapWasmResult} from './wasm_binding_types.js';
 
 const EXECUTOR_STATS: ExecutorStats = {
   module_name: 'LLM',
@@ -568,9 +568,11 @@ describe('Conversation', () => {
     let createCustomSpy: jasmine.Spy;
     let createDefaultSpy: jasmine.Spy;
     let mockSessionConfig: {
-      delete: jasmine.Spy; setVisionModalityEnabled: jasmine.Spy;
+      delete: jasmine.Spy;
+      setVisionModalityEnabled: jasmine.Spy;
       setAudioModalityEnabled: jasmine.Spy;
       setMaxOutputTokens: jasmine.Spy;
+      getMutableSamplerParams: jasmine.Spy;
     };
     let mockConversationConfig: {delete: jasmine.Spy};
 
@@ -579,6 +581,13 @@ describe('Conversation', () => {
       visionBackend?: Backend;
       audioBackend?: Backend;
     } = {}): Engine {
+      const mockSamplerParams = {
+        setType: jasmine.createSpy('samplerParams.setType'),
+        setK: jasmine.createSpy('samplerParams.setK'),
+        setP: jasmine.createSpy('samplerParams.setP'),
+        setTemperature: jasmine.createSpy('samplerParams.setTemperature'),
+        setSeed: jasmine.createSpy('samplerParams.setSeed'),
+      };
       mockSessionConfig = {
         delete: jasmine.createSpy('sessionConfig.delete'),
         setVisionModalityEnabled:
@@ -587,6 +596,9 @@ describe('Conversation', () => {
             jasmine.createSpy('sessionConfig.setAudioModalityEnabled'),
         setMaxOutputTokens:
             jasmine.createSpy('sessionConfig.setMaxOutputTokens'),
+        getMutableSamplerParams:
+            jasmine.createSpy('sessionConfig.getMutableSamplerParams')
+                .and.returnValue(mockSamplerParams),
       };
       mockConversationConfig = {
         delete: jasmine.createSpy('conversationConfig.delete')
@@ -741,6 +753,174 @@ describe('Conversation', () => {
              .toBeRejectedWithError('Engine is closed.');
          await expectAsync(engine.createSession())
              .toBeRejectedWithError('Engine is closed.');
+       });
+
+    it('forwards top-level systemMessage and initialMessages into preface',
+       async () => {
+         const engine = createTestEngine(Backend.CPU);
+
+         await engine.createConversation({
+           systemMessage: 'Be concise.',
+           initialMessages: [
+             {role: 'user', content: 'Hi'},
+             {
+               role: 'assistant',
+               content: 'Hello!',
+               finish_reason: 'stop',
+               executor_stats: EXECUTOR_STATS,
+             },
+           ],
+         });
+         expect(createCustomSpy)
+             .toHaveBeenCalledWith(
+                 mockWasmEngine, mockSessionConfig, undefined, undefined,
+                 undefined,
+                 JSON.stringify({
+                   messages: [
+                     {role: 'system', content: 'Be concise.'},
+                     {role: 'user', content: 'Hi'},
+                     {role: 'assistant', content: 'Hello!'},
+                   ],
+                 }));
+       });
+
+    it('forwards initialMessages without adding a system message when systemMessage is omitted',
+       async () => {
+         const engine = createTestEngine(Backend.CPU);
+
+         await engine.createConversation({
+           initialMessages: [
+             {role: 'user', content: 'Hi'},
+             {role: 'assistant', content: 'Hello!'},
+           ],
+         });
+         expect(createCustomSpy)
+             .toHaveBeenCalledWith(
+                 mockWasmEngine, mockSessionConfig, undefined, undefined,
+                 undefined,
+                 JSON.stringify({
+                   messages: [
+                     {role: 'user', content: 'Hi'},
+                     {role: 'assistant', content: 'Hello!'},
+                   ],
+                 }));
+       });
+
+    it('normalizes Message systemMessage role to system and keeps empty string',
+       async () => {
+         const engine = createTestEngine(Backend.CPU);
+
+         await engine.createConversation({
+           systemMessage: {
+             role: 'user',
+             content: 'Act as a compiler.',
+             finish_reason: 'stop',
+           },
+         });
+         expect(createCustomSpy)
+             .toHaveBeenCalledWith(
+                 mockWasmEngine, mockSessionConfig, undefined, undefined,
+                 undefined,
+                 JSON.stringify({
+                   messages: [{role: 'system', content: 'Act as a compiler.'}],
+                 }));
+
+         createCustomSpy.calls.reset();
+         await engine.createConversation({systemMessage: ''});
+         expect(createCustomSpy)
+             .toHaveBeenCalledWith(
+                 mockWasmEngine, mockSessionConfig, undefined, undefined,
+                 undefined,
+                 JSON.stringify({
+                   messages: [{role: 'system', content: ''}],
+                 }));
+       });
+
+    it('rejects systemMessage when initialMessages or preface.messages already starts with a system message',
+       async () => {
+         const engine = createTestEngine(Backend.CPU);
+
+         await expectAsync(engine.createConversation({
+           systemMessage: 'Outer prompt',
+           initialMessages: [{role: 'system', content: 'Inner prompt'}],
+         })).toBeRejectedWithError(/systemMessage.*system/);
+
+         await expectAsync(engine.createConversation({
+           systemMessage: '',
+           preface: {messages: [{role: 'system', content: 'Inner prompt'}]},
+         })).toBeRejectedWithError(/systemMessage.*system/);
+
+         expect(createCustomSpy).not.toHaveBeenCalled();
+       });
+
+    it('prepends systemMessage when preface has tools or messages',
+       async () => {
+         const engine = createTestEngine(Backend.CPU);
+         const tools = [{name: 'lookup'}];
+
+         await engine.createConversation({
+           systemMessage: 'Use tools.',
+           preface: {
+             tools,
+             messages: [{role: 'user', content: 'Prior question'}],
+           },
+         });
+         expect(createCustomSpy)
+             .toHaveBeenCalledWith(
+                 mockWasmEngine, mockSessionConfig, undefined, undefined,
+                 undefined,
+                 JSON.stringify({
+                   tools,
+                   messages: [
+                     {role: 'system', content: 'Use tools.'},
+                     {role: 'user', content: 'Prior question'},
+                   ],
+                 }));
+       });
+
+    it('rejects setting both initialMessages and preface.messages',
+       async () => {
+         const engine = createTestEngine(Backend.CPU);
+
+         await expectAsync(engine.createConversation({
+           initialMessages: [{role: 'user', content: 'a'}],
+           preface: {messages: [{role: 'user', content: 'b'}]},
+         })).toBeRejectedWithError(/initialMessages.*preface\.messages/);
+         expect(createCustomSpy).not.toHaveBeenCalled();
+       });
+
+    it('forwards top-level samplerConfig into sessionConfig', async () => {
+      const engine = createTestEngine(Backend.CPU);
+
+      await engine.createConversation({
+        samplerConfig: {
+          type: SamplerType.TOP_P,
+          k: 40,
+          p: 0.9,
+          temperature: 0.7,
+          seed: 42,
+        },
+      });
+      const samplerParams =
+          mockSessionConfig.getMutableSamplerParams.calls.mostRecent()
+              .returnValue;
+      expect(samplerParams.setType)
+          .toHaveBeenCalledWith({value: SamplerType.TOP_P});
+      expect(samplerParams.setK).toHaveBeenCalledWith(40);
+      expect(samplerParams.setP).toHaveBeenCalledWith(0.9);
+      expect(samplerParams.setTemperature).toHaveBeenCalledWith(0.7);
+      expect(samplerParams.setSeed).toHaveBeenCalledWith(42);
+    });
+
+    it('rejects setting both samplerConfig and sessionConfig.samplerParams',
+       async () => {
+         const engine = createTestEngine(Backend.CPU);
+
+         await expectAsync(engine.createConversation({
+           samplerConfig: {type: SamplerType.GREEDY},
+           sessionConfig: {samplerParams: {type: SamplerType.TOP_P}},
+         })).toBeRejectedWithError(/samplerConfig.*samplerParams/);
+         expect(createCustomSpy).not.toHaveBeenCalled();
        });
   });
 

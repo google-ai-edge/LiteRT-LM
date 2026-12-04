@@ -128,4 +128,69 @@ describe('demo_mode', () => {
        expect(window.localStorage.getItem('litertlm-active-conv-id'))
            .toBe('real-conv');
      });
+
+  it('normalizes systemMessage and initialMessages and strips end-of-turn fields in DemoConversation',
+     async () => {
+       const engine = createDemoEngine(0);
+
+       const convFromStrings = await engine.createConversation({
+         systemMessage: 'Be concise.',
+         initialMessages: [
+           {role: 'user', content: 'Hi'},
+           {
+             role: 'assistant',
+             content: 'Hello!',
+             finish_reason: 'stop',
+             executor_stats: null,
+           },
+         ],
+       });
+       expect(await convFromStrings.getHistory() as unknown).toEqual([
+         {role: 'system', content: 'Be concise.'},
+         {role: 'user', content: 'Hi'},
+         {role: 'assistant', content: 'Hello!'},
+       ]);
+
+       const convFromEmpty =
+           await engine.createConversation({systemMessage: ''});
+       expect(await convFromEmpty.getHistory() as unknown).toEqual([
+         {role: 'system', content: ''},
+       ]);
+
+       const convFromMessage = await engine.createConversation({
+         systemMessage: {
+           role: 'user',
+           content: 'Act as a compiler.',
+           finish_reason: 'stop',
+           executor_stats: null,
+         },
+         preface: {
+           messages: [{role: 'user', content: 'Prior turn'}],
+         },
+       });
+       expect(await convFromMessage.getHistory() as unknown).toEqual([
+         {role: 'system', content: 'Act as a compiler.'},
+         {role: 'user', content: 'Prior turn'},
+       ]);
+     });
+
+  it('rejects conflicting initialMessages or duplicate system messages in DemoConversation',
+     async () => {
+       const engine = createDemoEngine(0);
+
+       await expectAsync(engine.createConversation({
+         initialMessages: [{role: 'user', content: 'a'}],
+         preface: {messages: [{role: 'user', content: 'b'}]},
+       })).toBeRejectedWithError(/initialMessages.*preface\.messages/);
+
+       await expectAsync(engine.createConversation({
+         systemMessage: 'Outer prompt',
+         initialMessages: [{role: 'system', content: 'Inner prompt'}],
+       })).toBeRejectedWithError(/systemMessage.*system/);
+
+       await expectAsync(engine.createConversation({
+         systemMessage: '',
+         preface: {messages: [{role: 'system', content: 'Inner prompt'}]},
+       })).toBeRejectedWithError(/systemMessage.*system/);
+     });
 });

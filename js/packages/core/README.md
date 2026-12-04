@@ -145,14 +145,10 @@ provide a `ConversationConfig` to customize its behavior.
 
 ```ts
 const conversation = await engine.createConversation({
-  preface: {
-    messages: [
-      {role: 'system', content: 'You are a helpful assistant'}
-    ]
-  }
+  systemMessage: 'You are a helpful assistant',
 });
 
-conversation.sendMessage({
+await conversation.sendMessage({
   role: 'user',
   content: 'Write a poem',
 });
@@ -269,4 +265,4 @@ try {
 ```
 
 Alternatively, create a new conversation with the prior turns in
-`preface.messages` (this re-prefills them).
+`initialMessages` (this re-prefills them).

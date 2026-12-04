@@ -49,6 +49,16 @@ function extractPromptText(message: MessageLike): string {
   return '';
 }
 
+function stripEndOfTurnFields(message: Message): Message {
+  if (!('finish_reason' in message) && !('executor_stats' in message)) {
+    return message;
+  }
+  const result = {...message};
+  delete result.finish_reason;
+  delete result.executor_stats;
+  return result;
+}
+
 function buildDemoTurnPlan(
     promptText: string, enableThinking: boolean,
     canRunJsTool = true): DemoTurnPlan {
@@ -306,9 +316,35 @@ class DemoConversation implements ChatInterface {
     this.canRunJsTool = Boolean(config?.preface?.tools?.some(
         t => 'function' in t && t.function.name === 'run_javascript'));
     this.stepDelayMs = stepDelayMs;
-    if (config?.preface?.messages) {
-      this.history = [...(config.preface.messages as Message[])];
+    if (config?.initialMessages !== undefined &&
+        config?.preface?.messages !== undefined) {
+      throw new Error(
+          'Provide either ConversationConfig.initialMessages or ' +
+          'ConversationConfig.preface.messages, not both.');
     }
+    const baseMessages =
+        (config?.initialMessages ?? config?.preface?.messages)
+            ?.map(stripEndOfTurnFields);
+    const initialMessages: Message[] = [];
+    if (config?.systemMessage !== undefined) {
+      if (baseMessages?.[0]?.role === 'system') {
+        throw new Error(
+            'Provide ConversationConfig.systemMessage or a leading system ' +
+            'message in initialMessages/preface.messages, not both.');
+      }
+      if (typeof config.systemMessage === 'string') {
+        initialMessages.push({role: 'system', content: config.systemMessage});
+      } else {
+        initialMessages.push({
+          ...stripEndOfTurnFields(config.systemMessage),
+          role: 'system',
+        });
+      }
+    }
+    if (baseMessages) {
+      initialMessages.push(...baseMessages);
+    }
+    this.history = initialMessages;
   }
 
   async sendMessage(message: MessageLike): Promise<Message> {
