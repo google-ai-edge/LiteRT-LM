@@ -93,6 +93,8 @@ class LitertState : public StateInterface {
 
   absl::Status Clear() override;
 
+  absl::Status ClearRecurrentState() override;
+
   // Returns true if all state buffers are backed by host memory.
   bool IsHostMemory() const;
 
@@ -200,13 +202,21 @@ class LitertState : public StateInterface {
       absl::flat_hash_map<std::string, StateBuffer> bank_1_state_buffers,
       std::optional<absl::flat_hash_map<std::string, StateBuffer>>
           bank_2_state_buffers,
-      AllocationPolicy allocation_policy)
+      AllocationPolicy allocation_policy, bool recurrent_state_dirty = true)
       : batch_size_(batch_size),
         num_entries_(num_entries),
         env_(env),
         bank_1_state_buffers_(std::move(bank_1_state_buffers)),
         bank_2_state_buffers_(std::move(bank_2_state_buffers)),
-        allocation_policy_(allocation_policy) {}
+        allocation_policy_(allocation_policy) {
+    for (const auto& [_, state_buffer] : bank_1_state_buffers_) {
+      if (state_buffer.type == proto::StateBuffer::TYPE_LINEAR_ATTENTION) {
+        has_recurrent_state_ = true;
+        break;
+      }
+    }
+    recurrent_state_dirty_ = has_recurrent_state_ && recurrent_state_dirty;
+  }
 
   // Batch size of the KV cache buffers.
   int batch_size_;
@@ -224,6 +234,12 @@ class LitertState : public StateInterface {
   bool bank_1_is_input_ = true;
 
   AllocationPolicy allocation_policy_;
+
+  // True if any state buffer is TYPE_LINEAR_ATTENTION.
+  bool has_recurrent_state_ = false;
+  // True if recurrent state buffers may contain non-zero state from a prior
+  // run or restore and must be cleared before starting a new sequence.
+  bool recurrent_state_dirty_ = false;
 
   // Signatures for which skipped kGpuOptimizedInplace input buffer requirements
   // have already been verified.

@@ -2303,15 +2303,15 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::Reset() {
   if (sampler_ != nullptr && sampler_->HandlesInput()) {
     ABSL_RETURN_IF_ERROR(SetSamplerInputHandling(/*reset=*/true));
   }
-  // Zero out every state buffer, so that a new sequence does not continue from
-  // the previous one. The KV cache alone could be kept, since its entries past
-  // the current step are masked by position, but a linear attention state is a
-  // running summary of every token processed so far.
+  // Zero out recurrent (linear attention) state buffers, so that a new sequence
+  // does not continue from the previous one. Position-indexed KV cache buffers
+  // do not need to be cleared because entries past the current step are masked
+  // by position.
   if (state_ != nullptr) {
-    ABSL_RETURN_IF_ERROR(state_->Clear());
+    ABSL_RETURN_IF_ERROR(state_->ClearRecurrentState());
   }
   if (decode_state_ != nullptr) {
-    ABSL_RETURN_IF_ERROR(decode_state_->Clear());
+    ABSL_RETURN_IF_ERROR(decode_state_->ClearRecurrentState());
   }
   return absl::OkStatus();
 }
