@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-antlr4rust = "0.5"
+antlr4rust = "0.6"
 antlr_python_tool_call_parser = { path = "../antlr_python" }
 
 serde = { version = "1.0", features = ["derive"] }

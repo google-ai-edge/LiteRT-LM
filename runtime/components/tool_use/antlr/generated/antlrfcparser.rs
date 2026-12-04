@@ -52,6 +52,13 @@ use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use std::sync::Arc;
 
+const _: () = {
+    assert!(
+        antlr4rust::const_check::version("0", "6"),
+        "Incompatible version: either switch to v0.6 or regenerate with this version"
+    );
+};
+
 pub const AntlrFcParser_OPEN_BRACE: i32 = 1;
 pub const AntlrFcParser_CLOSE_BRACE: i32 = 2;
 pub const AntlrFcParser_OPEN_BRACKET: i32 = 3;
@@ -135,7 +142,7 @@ where
     I: TokenStream<'input, TF = LocalTokenFactory<'input>> + TidAble<'input>,
 {
     base: BaseParserType<'input, I>,
-    interpreter: Arc<ParserATNSimulator>,
+    interpreter: Rc<ParserATNSimulator>,
     _shared_context_cache: Box<PredictionContextCache>,
     pub err_handler: Box<dyn ErrorStrategy<'input, BaseParserType<'input, I>>>,
 }
@@ -155,8 +162,7 @@ where
         input: I,
         strategy: Box<dyn ErrorStrategy<'input, BaseParserType<'input, I>>>,
     ) -> Self {
-        antlr4rust::recognizer::check_version("0", "5");
-        let interpreter = Arc::new(ParserATNSimulator::new(
+        let interpreter = Rc::new(ParserATNSimulator::new(
             _ATN.clone(),
             _decision_to_DFA.clone(),
             _shared_context_cache.clone(),
@@ -164,7 +170,7 @@ where
         Self {
             base: BaseParser::new_base_parser(
                 input,
-                Arc::clone(&interpreter),
+                Rc::clone(&interpreter),
                 AntlrFcParserExt { _pd: Default::default() },
             ),
             interpreter,
