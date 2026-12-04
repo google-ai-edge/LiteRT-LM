@@ -21,7 +21,7 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
-#include "re2/re2.h"  // from @com_googlesource_code_re2
+#include "runtime/components/tool_use/regex_parser_utils.h"  // IWYU pragma: export
 
 namespace litert::lm {
 
@@ -36,22 +36,6 @@ enum class SyntaxType {
 
 // Maps from string to SyntaxType.
 SyntaxType GetSyntaxType(absl::string_view syntax_type);
-
-// Options specific to `SyntaxType::kRegex` tool call parsing.
-struct RegexParserOptions {
-  // Precompiled regex for extracting (1) function name and (2) arguments block
-  // from a fenced tool call block. Required.
-  const RE2* tool_call_regex = nullptr;
-
-  // Optional precompiled regex for extracting (1) parameter key and (2)
-  // parameter value from the arguments block. If null, the arguments block is
-  // parsed as a JSON object.
-  const RE2* argument_regex = nullptr;
-
-  // Tool declarations (JSON array) used to determine parameter types (e.g.,
-  // preserving string-typed parameters as raw strings without JSON coercion).
-  nlohmann::ordered_json tools = nlohmann::ordered_json::array();
-};
 
 // Options for parsing text and tool calls.
 struct ParserOptions {

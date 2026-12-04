@@ -233,14 +233,63 @@ cc_test(
 )
 
 cc_library(
-    name = "parser_utils_hdrs",
-    hdrs = ["parser_utils.h"],
+    name = "regex_parser_utils_hdrs",
+    hdrs = ["regex_parser_utils.h"],
     deps = [
-        ":antlr_parser_utils_hdrs",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@nlohmann_json//:json",
         "@com_googlesource_code_re2//:re2",
+    ],
+)
+
+cc_library(
+    name = "regex_parser_utils",
+    srcs = ["regex_parser_utils.cc"],
+    hdrs = ["regex_parser_utils.h"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@nlohmann_json//:json",
+        "@com_googlesource_code_re2//:re2",
+    ],
+)
+
+cc_library(
+    name = "regex_parser_utils_noop",
+    srcs = ["regex_parser_utils_noop.cc"],
+    hdrs = ["regex_parser_utils.h"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@nlohmann_json//:json",
+        "@com_googlesource_code_re2//:re2",
+    ],
+)
+
+cc_test(
+    name = "regex_parser_utils_noop_test",
+    srcs = ["regex_parser_utils_noop_test.cc"],
+    deps = [
+        ":regex_parser_utils_noop",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "//runtime/util:test_utils",
+        "@com_googlesource_code_re2//:re2",
+    ],
+)
+
+cc_library(
+    name = "parser_utils_hdrs",
+    hdrs = ["parser_utils.h"],
+    deps = [
+        ":regex_parser_utils_hdrs",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@nlohmann_json//:json",
     ],
 )
 
@@ -251,6 +300,7 @@ cc_library(
     deps = [
         ":antlr_parser_utils_hdrs",
         ":antlr_parser_utils_noop",
+        ":regex_parser_utils",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
@@ -267,6 +317,7 @@ cc_library(
     hdrs = ["parser_utils.h"],
     deps = [
         ":antlr_parser_utils_hdrs",
+        ":regex_parser_utils",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
