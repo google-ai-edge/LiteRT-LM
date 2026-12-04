@@ -1870,6 +1870,27 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::PrefillInternal(
                      executor_settings_.GetMaxNumTokens(), ")."));
   }
 
+  // `processed_tokens_` is rolled back lazily: see `RollBackProcessedTokens`.
+  // This has to happen before reading the pending input token and its step:
+  // rolling back drops the pending input token (it belongs to a rolled back
+  // step), and moves the step of the next unprocessed token back to
+  // `current_step_`. Applying it before the padded context-window checks also
+  // allows holding back a single token when no pending token exists without
+  // running an empty padded prefill.
+  ABSL_RETURN_IF_ERROR(
+      RollBackProcessedTokens(/*need_pending_input_token=*/false));
+  auto [internal_start_step, pending_input_token] =
+      processed_tokens_.GetNextUnprocessedToken();
+  if (pending_input_token.empty() && ids.size() == 1) {
+    auto last_input_token = std::make_shared<TokenData>(ids.back());
+    LITERT_RETURN_IF_ERROR(
+        main_embedder_.LookupPrefill(last_input_token.get()));
+    LITERT_RETURN_IF_ERROR(
+        processed_tokens_.AddPendingInputToken({std::move(last_input_token)}));
+    ++current_step_;
+    return absl::OkStatus();
+  }
+
   // 2. Extract runner size from signature (or fallback to ids.size()).
   int runner_size = ids.size();
   if (absl::StartsWith(prefill_signature, "prefill_")) {
@@ -1900,18 +1921,6 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::PrefillInternal(
   const ResolvedPrefillSignatures active_sigs = BuildResolvedPrefillSignatures(
       runner_size, ActiveContextGroup().context_size);
 
-  // `processed_tokens_` is rolled back lazily: see `RollBackProcessedTokens`.
-  // This has to happen before reading the pending input token and its step:
-  // rolling back drops the pending input token (it belongs to a rolled back
-  // step), and moves the step of the next unprocessed token back to
-  // `current_step_`. Read before, the rolled back pending input token would be
-  // prefilled (`MarkPendingInputTokenAsProcessed` then fails, as it was
-  // dropped), and the mask would start at a rolled back step instead of at
-  // `current_step_`.
-  ABSL_RETURN_IF_ERROR(
-      RollBackProcessedTokens(/*need_pending_input_token=*/false));
-  auto [internal_start_step, pending_input_token] =
-      processed_tokens_.GetNextUnprocessedToken();
   auto start_prepare_inputs = absl::Now();
   std::vector<int> tokens_to_embed;
   tokens_to_embed.reserve(ids.size());
@@ -2790,6 +2799,10 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::CommitVerifiedKVCache(
 }
 
 absl::Status LlmLiteRtNpuCompiledModelExecutor::SetCurrentStep(int new_step) {
+  std::optional<absl::MutexLock> lock;
+  if (IsNpuSyncWorkaroundEnabled()) {
+    lock.emplace(&execution_mutex_);
+  }
   if (new_step == current_step_) {
     // Nothing is rolled back, e.g. when `SessionAdvanced::RestoreContext` or
     // the resource manager sets the step the executor is already at.
@@ -2831,14 +2844,6 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::SetCurrentStep(int new_step) {
         "does not hold the entries of the processed tokens after it."));
   }
 
-  for (int i = new_step; i < current_step_; ++i) {
-    if (processed_tokens_.GetTokenAtStep(i).empty()) {
-      return absl::InvalidArgumentError(
-          "SetCurrentStep does not currently support rolling back vision or "
-          "audio tokens.");
-    }
-  }
-
   // Rolling back more than one token, e.g. when Conversation rewinds a model
   // turn to refill it as rendered by the prompt template. The KV cache entries
   // of the rolled back steps are overwritten by the next steps. With a ring
@@ -2847,13 +2852,14 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::SetCurrentStep(int new_step) {
   // the steps one ring buffer earlier, so the ring buffer has to be restored
   // from a context saved with `SaveContext()` at the new step (as
   // `SessionAdvanced::RestoreContext` does right after this call) before the
-  // next prefill or decode. The entries written so far reach up to the
+  // next prefill or decode. At step 0 no prior KV cache entries are needed, so
+  // a restore is unnecessary. The entries written so far reach up to the
   // processed tokens (including the lazily rolled back ones), and up to a
   // prefill chunk further, e.g. when a prefill writes the KV cache of its whole
   // padded chunk.
   const NpuGraphLayout& layout = ActiveContextGroup().layout;
   ring_buffer_restore_required_ =
-      new_step < max_step - 1 && layout.uses_ringbuffer &&
+      new_step > 0 && new_step < max_step - 1 && layout.uses_ringbuffer &&
       layout.local_cache_length.has_value() &&
       max_step + layout.prefill_chunk_size > *layout.local_cache_length;
   if (new_step < current_step_) {
@@ -2862,9 +2868,10 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::SetCurrentStep(int new_step) {
     repend_token_before_current_step_ = false;
   }
   current_step_ = new_step;
+  ran_decode_ = false;
   DiscardSpeculativeState();
   return absl::OkStatus();
-};
+}
 
 absl::StatusOr<RuntimeState>
 LlmLiteRtNpuCompiledModelExecutor::GetRuntimeState() const {
@@ -2978,7 +2985,7 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::RollBackProcessedTokens(
     LITERT_RETURN_IF_ERROR(
         processed_tokens_.AddPendingInputToken(pending_input_token));
   }
-  if (!pending_input_token.empty()) {
+  if (!pending_input_token.empty() && pending_input_token[0]->id() >= 0) {
     // `NpuEmbedder::RunPrefill` / `RunDecode` use the cached embedding of the
     // pending input token (looked up when it was held back by a prefill or
     // returned by a decode); a no-op if it is already cached.

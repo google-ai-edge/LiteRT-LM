@@ -776,6 +776,14 @@ std::vector<float> NpuEmbedder::GetDefaultEmbeddingVector() const {
   return {};
 }
 
+absl::Status NpuEmbedder::LookupPrefill(TokenData* token) {
+  if (token == nullptr || embedding_lookup_manager_ == nullptr) {
+    return absl::OkStatus();
+  }
+  return embedding_lookup_manager_->LookupPrefill(token->id(),
+                                                  token->mutable_embedding());
+}
+
 absl::Status NpuEmbedder::RunPrefill(
     absl::string_view embedder_signature, const TokenData* pending_token,
     absl::Span<const int> processed_input_tokens, TokenData* last_input_token) {
@@ -1005,7 +1013,7 @@ absl::Status NpuEmbedder::RunDecodePerLayer(int32_t token_id) {
     LITERT_RETURN_IF_ERROR(SetFirstElement(
         embedder_per_layer_context_->inference_context
             .decode_input_buffers[EmbedderPerLayerSignatures::kEmbedderInput],
-        token_id));
+        token_id < 0 ? 0 : token_id));
     auto res =
         embedder_per_layer_context_->embedder_per_layer_compiled_model.Run(
             EmbedderPerLayerSignatures::kDecodeEmbedderPerLayer,
