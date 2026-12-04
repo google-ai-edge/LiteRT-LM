@@ -40,6 +40,9 @@ from ._ffi import SpeculativeDecodingMode
 from ._messages import Contents
 from ._messages import Message
 
+# The file name of the LiteRT dispatch library for Apple CoreAI on macOS.
+_APPLE_COREAI_DISPATCH_LIB_NAME = "libLiteRtDispatch_AppleCoreAI.dylib"
+
 # The file names of the LiteRT dispatch library for NVIDIA TensorRT-RTX on Linux
 # and on Windows.
 _NVIDIA_DISPATCH_LIB_NAMES = (
@@ -66,6 +69,36 @@ _NPU_NOT_FOUND = (
     "NPU is supported only for NVIDIA TensorRT-RTX and for Intel OpenVINO on"
     " Windows. NVIDIA's dispatch library or driver was not found."
 )
+
+
+def _find_apple_coreai_dispatch_lib_dir() -> str | None:
+  """Finds the LiteRT dispatch library for Apple CoreAI on macOS."""
+  if sys.platform != "darwin":
+    return None
+
+  # 1. Bundled inside the package (google3 copy_file or OSS wheel).
+  try:
+    dispatch_dir = (
+        resources.files(__package__) / "vendors/apple_coreai/dispatch"
+    )
+    with resources.as_file(dispatch_dir) as path:
+      if (path / _APPLE_COREAI_DISPATCH_LIB_NAME).is_file():
+        return str(path)
+  except (ImportError, FileNotFoundError, TypeError):
+    pass
+
+  # 2. Fallback to sibling litert runfiles path in Bazel/Blaze builds.
+  runfiles_dir = os.path.normpath(
+      os.path.join(
+          os.path.dirname(__file__),
+          "../../../litert/litert/vendors/apple_coreai/dispatch",
+      )
+  )
+  if os.path.isfile(
+      os.path.join(runfiles_dir, _APPLE_COREAI_DISPATCH_LIB_NAME)
+  ):
+    return runfiles_dir
+  return None
 
 
 def _has_nvidia_dispatch_lib(lib_dir: str) -> bool:
@@ -221,6 +254,18 @@ class NPU(Backend):
       object.__setattr__(self, "litert_dispatch_lib_dir", "")
       return
     elif self.litert_dispatch_lib_dir is None:
+      if sys.platform == "darwin":
+        apple_dispatch_lib_dir = _find_apple_coreai_dispatch_lib_dir()
+        if apple_dispatch_lib_dir is not None:
+          object.__setattr__(
+              self, "litert_dispatch_lib_dir", apple_dispatch_lib_dir
+          )
+          return
+        raise RuntimeError(
+            "Apple CoreAI dispatch library"
+            f" ({_APPLE_COREAI_DISPATCH_LIB_NAME}) was not found."
+        )
+
       nvidia_dispatch_lib_dir = _find_nvidia_dispatch_lib_dir()
       if nvidia_dispatch_lib_dir is not None:
         object.__setattr__(

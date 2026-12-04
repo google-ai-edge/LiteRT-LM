@@ -732,6 +732,51 @@ class EngineTest(LiteRtLmTestBase):
     ):
       litert_lm.Backend.NPU()
 
+  @mock.patch("sys.platform", "darwin")
+  def test_npu_backend_darwin_with_dispatch_lib(self):
+    package_dir = pathlib.Path(self.create_tempdir().full_path)
+    dispatch_dir = package_dir / "vendors/apple_coreai/dispatch"
+    dispatch_dir.mkdir(parents=True)
+    (dispatch_dir / "libLiteRtDispatch_AppleCoreAI.dylib").write_bytes(b"")
+
+    with mock.patch("importlib.resources.files", return_value=package_dir):
+      npu = litert_lm.Backend.NPU()
+
+    self.assertEqual(npu.litert_dispatch_lib_dir, str(dispatch_dir))
+
+  @mock.patch("sys.platform", "darwin")
+  def test_npu_backend_darwin_with_runfiles_dispatch_lib(self):
+    empty_package_dir = pathlib.Path(self.create_tempdir().full_path)
+    runfiles_root = pathlib.Path(self.create_tempdir().full_path)
+    fake_interfaces = runfiles_root / "litert_lm/python/litert_lm/interfaces.py"
+    dispatch_dir = runfiles_root / "litert/litert/vendors/apple_coreai/dispatch"
+    dispatch_dir.mkdir(parents=True)
+    (dispatch_dir / "libLiteRtDispatch_AppleCoreAI.dylib").write_bytes(b"")
+
+    with (
+        mock.patch("importlib.resources.files", return_value=empty_package_dir),
+        mock.patch.object(
+            litert_lm.interfaces, "__file__", str(fake_interfaces)
+        ),
+    ):
+      npu = litert_lm.Backend.NPU()
+
+    self.assertEqual(npu.litert_dispatch_lib_dir, str(dispatch_dir))
+
+  @mock.patch("sys.platform", "darwin")
+  def test_npu_backend_darwin_missing_dispatch_lib(self):
+    package_dir = pathlib.Path(self.create_tempdir().full_path)
+    with (
+        mock.patch("importlib.resources.files", return_value=package_dir),
+        mock.patch("os.path.isfile", return_value=False),
+        self.assertRaisesRegex(
+            RuntimeError,
+            r"Apple CoreAI dispatch library"
+            r" \(libLiteRtDispatch_AppleCoreAI\.dylib\) was not found\.",
+        ),
+    ):
+      litert_lm.Backend.NPU()
+
   @mock.patch("sys.platform", "win32")
   def test_npu_backend_windows_no_openvino(self):
     with mock.patch.dict("sys.modules", {"openvino": None}):
