@@ -21,6 +21,7 @@
 #include <fstream>
 #include <functional>
 #include <ios>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -75,6 +76,7 @@
 #include "runtime/components/embedding_lookup/embedding_lookup_manager.h"
 #include "runtime/components/model_resources.h"
 #include "runtime/executor/executor_settings_base.h"
+#include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/proto/executor_metadata.pb.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/util/file_util.h"
@@ -2574,11 +2576,24 @@ class FakeExternalWeightModelResources : public ModelResources {
     model_buffer_ = std::move(model_buffer);
   }
 
+  // Registers a TFLite model and its raw buffer for a given model type.
+  void SetModel(proto::LlmMetadata::TfLiteModelType model_type,
+                const litert::Model* model, std::string model_buffer) {
+    models_[model_type] = model;
+    model_buffers_[model_type] = std::move(model_buffer);
+  }
+
   // Registers the TFLiteWeights section of another model type. Model types
   // without a registered section use the constructor's `section_offset`.
   void SetWeightsSection(proto::LlmMetadata::TfLiteModelType model_type,
                          std::pair<size_t, size_t> offsets) {
     weights_sections_[model_type] = offsets;
+  }
+
+  using ModelResources::HasTFLiteModel;
+  bool HasTFLiteModel(
+      proto::LlmMetadata::TfLiteModelType model_type) override {
+    return models_.contains(model_type);
   }
 
   absl::StatusOr<std::pair<size_t, size_t>> GetWeightsSectionOffset(
@@ -2599,11 +2614,18 @@ class FakeExternalWeightModelResources : public ModelResources {
 
   absl::StatusOr<const litert::Model*> GetTFLiteModel(
       proto::LlmMetadata::TfLiteModelType model_type) override {
+    if (const auto it = models_.find(model_type); it != models_.end()) {
+      return it->second;
+    }
     return absl::UnimplementedError("Unimplemented");
   }
 
   absl::StatusOr<absl::string_view> GetTFLiteModelBuffer(
       proto::LlmMetadata::TfLiteModelType model_type) override {
+    if (const auto it = model_buffers_.find(model_type);
+        it != model_buffers_.end()) {
+      return absl::string_view(it->second);
+    }
     if (!model_buffer_.has_value()) {
       return absl::UnimplementedError("Unimplemented");
     }
@@ -2642,6 +2664,10 @@ class FakeExternalWeightModelResources : public ModelResources {
   absl::StatusOr<std::pair<size_t, size_t>> section_offset_;
   std::optional<ScopedFile> scoped_file_;
   std::optional<std::string> model_buffer_;
+  absl::flat_hash_map<proto::LlmMetadata::TfLiteModelType, const litert::Model*>
+      models_;
+  absl::flat_hash_map<proto::LlmMetadata::TfLiteModelType, std::string>
+      model_buffers_;
   absl::flat_hash_map<proto::LlmMetadata::TfLiteModelType,
                       std::pair<size_t, size_t>>
       weights_sections_;
@@ -2809,6 +2835,138 @@ TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
   EXPECT_EQ(other.offset, 1000);
   EXPECT_EQ(other.length, 600);
 }
+
+struct EndOfMultiModalExternalWeightsTestParam {
+  std::string test_name;
+  proto::LlmMetadata::TfLiteModelType model_type;
+  int end_token;
+};
+
+class InitializeEmbeddingLookupsEndOfMultiModalTest
+    : public ::testing::TestWithParam<
+          EndOfMultiModalExternalWeightsTestParam> {};
+
+TEST_P(InitializeEmbeddingLookupsEndOfMultiModalTest,
+       ResolvesExternalWeights) {
+  const EndOfMultiModalExternalWeightsTestParam& param = GetParam();
+  constexpr char kComponentsTestdataDir[] =
+      "litert_lm/runtime/components/testdata/";
+  const auto embedder_path = std::filesystem::path(::testing::SrcDir()) /
+                             kComponentsTestdataDir /
+                             "dummy_embedding_cpu_model.tflite";
+  std::ifstream embedder_in(embedder_path, std::ios::binary);
+  std::string embedder_bytes((std::istreambuf_iterator<char>(embedder_in)),
+                             std::istreambuf_iterator<char>());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto embedder_model,
+      ::litert::Model::CreateFromFile(embedder_path.string()));
+
+  // Externalize the end-of-multi-modal model's constant weights into the
+  // embedder's external weight group ("tflite_weights:tf_lite_embedder").
+  const auto eoa_path = std::filesystem::path(::testing::SrcDir()) /
+                        kComponentsTestdataDir /
+                        "dummy_end_of_multi_modal_model.tflite";
+  std::ifstream eoa_in(eoa_path, std::ios::binary);
+  std::vector<uint8_t> eoa_raw((std::istreambuf_iterator<char>(eoa_in)),
+                               std::istreambuf_iterator<char>());
+  std::unique_ptr<tflite::ModelT> eoa_tfl = tflite::UnPackModel(eoa_raw.data());
+  std::vector<uint8_t> external_weights;
+  uint32_t next_ext_id = 1;
+  for (auto& tensor : eoa_tfl->subgraphs[0]->tensors) {
+    if (tensor->buffer == 0 || eoa_tfl->buffers[tensor->buffer]->data.empty()) {
+      continue;
+    }
+    const auto& data = eoa_tfl->buffers[tensor->buffer]->data;
+    constexpr size_t kAlignment = 64;
+    const size_t aligned_offset =
+        (external_weights.size() + kAlignment - 1) & ~(kAlignment - 1);
+    external_weights.resize(aligned_offset, 0);
+    external_weights.insert(external_weights.end(), data.begin(), data.end());
+
+    auto ext_buf = std::make_unique<tflite::ExternalBufferT>();
+    ext_buf->id = next_ext_id++;
+    ext_buf->group = 1;
+    ext_buf->offset = aligned_offset;
+    ext_buf->length = data.size();
+    eoa_tfl->external_buffers.push_back(std::move(ext_buf));
+
+    eoa_tfl->buffers[tensor->buffer]->data.clear();
+    tensor->buffer = 0;
+    tensor->external_buffer = next_ext_id - 1;
+  }
+  ASSERT_FALSE(external_weights.empty());
+  auto group0 = std::make_unique<tflite::ExternalBufferGroupT>();
+  group0->name = "";
+  auto group1 = std::make_unique<tflite::ExternalBufferGroupT>();
+  group1->name = "tflite_weights:tf_lite_embedder";
+  eoa_tfl->external_buffer_groups.push_back(std::move(group0));
+  eoa_tfl->external_buffer_groups.push_back(std::move(group1));
+
+  flatbuffers::FlatBufferBuilder builder;
+  tflite::FinishModelBuffer(builder,
+                            tflite::Model::Pack(builder, eoa_tfl.get()));
+  std::string eoa_bytes(
+      reinterpret_cast<const char*>(builder.GetBufferPointer()),
+      builder.GetSize());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto eoa_model,
+      ::litert::Model::CreateFromBuffer(::litert::BufferRef<uint8_t>(
+          reinterpret_cast<const uint8_t*>(eoa_bytes.data()),
+          eoa_bytes.size())));
+
+  const auto weights_path =
+      std::filesystem::path(::testing::TempDir()) / "eoa_shared_weights.bin";
+  {
+    std::ofstream out(weights_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out.write(reinterpret_cast<const char*>(external_weights.data()),
+              external_weights.size());
+  }
+  ASSERT_OK_AND_ASSIGN(auto scoped_file,
+                       ScopedFile::Open(weights_path.string()));
+
+  // The end-of-multi-modal model has no own weights section; its weights live
+  // in TF_LITE_EMBEDDER's weights section while TF_LITE_EMBEDDER itself has no
+  // external buffers.
+  FakeExternalWeightModelResources resources(
+      absl::NotFoundError("No weights section."), std::move(scoped_file));
+  resources.SetModel(proto::LlmMetadata::TF_LITE_EMBEDDER, &embedder_model,
+                     std::move(embedder_bytes));
+  resources.SetModel(param.model_type, &eoa_model, std::move(eoa_bytes));
+  resources.SetWeightsSection(proto::LlmMetadata::TF_LITE_EMBEDDER,
+                              {0, external_weights.size()});
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, ::litert::Environment::Create({}));
+  std::unique_ptr<EmbeddingLookupManager> embedding_lookup;
+  std::unique_ptr<EmbeddingLookupManager> per_layer_embedding_lookup;
+  ASSERT_OK(InitializeEmbeddingLookups(env, resources, embedding_lookup,
+                                       per_layer_embedding_lookup));
+  ASSERT_NE(embedding_lookup, nullptr);
+
+  std::vector<float> output_vector(4 * 32);
+  ASSERT_OK(embedding_lookup->LookupPrefill(param.end_token, output_vector));
+  size_t offset = 0;
+  for (int idx2 = 0; idx2 < 4; ++idx2) {
+    for (int idx3 = 0; idx3 < 32; ++idx3) {
+      EXPECT_NEAR(output_vector[offset++], (100.0f * idx2 + idx3) * 2, 1e-5)
+          << "at idx2=" << idx2 << ", idx3=" << idx3;
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    LlmLiteRTCompiledModelExecutorUtilsTest,
+    InitializeEmbeddingLookupsEndOfMultiModalTest,
+    ::testing::ValuesIn<EndOfMultiModalExternalWeightsTestParam>({
+        {"EndOfAudio", proto::LlmMetadata::TF_LITE_END_OF_AUDIO,
+         ExecutorAudioData::kEndToken},
+        {"EndOfVision", proto::LlmMetadata::TF_LITE_END_OF_VISION,
+         ExecutorVisionData::kEndToken},
+    }),
+    [](const ::testing::TestParamInfo<
+        InitializeEmbeddingLookupsEndOfMultiModalTest::ParamType>& info) {
+      return info.param.test_name;
+    });
 
 TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
      GetExternalWeightResources_UnsupportedGroupIsSkipped) {

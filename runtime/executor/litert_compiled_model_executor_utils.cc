@@ -68,6 +68,7 @@
 #include "litert/cc/options/litert_mediatek_options.h"  // from @litert
 #include "litert/cc/options/litert_qualcomm_options.h"  // from @litert
 #endif  // !defined(LITERT_DISABLE_NPU)
+#include "runtime/components/embedding_lookup/embedding_lookup_end_of_multi_modal.h"
 #include "runtime/components/embedding_lookup/embedding_lookup_manager.h"
 #include "runtime/components/embedding_lookup/embedding_lookup_text.h"
 #include "runtime/components/model_resources.h"
@@ -1654,19 +1655,32 @@ absl::Status InitializeEmbeddingLookups(
     std::unique_ptr<EmbeddingLookupManager>& embedding_lookup,
     std::unique_ptr<EmbeddingLookupManager>& per_layer_embedding_lookup) {
   absl::flat_hash_map<int, const Model*> end_of_multi_modal_embedding_models;
-  if (resources.HasTFLiteModel(proto::LlmMetadata::TF_LITE_END_OF_AUDIO)) {
-    ABSL_ASSIGN_OR_RETURN(
-        const Model* end_of_audio_model,
-        resources.GetTFLiteModel(proto::LlmMetadata::TF_LITE_END_OF_AUDIO));
+  absl::flat_hash_map<int, EndOfMultiModalEmbedding::ExternalWeightConfig>
+      end_of_multi_modal_external_weights;
+  struct EndOfMultiModalModel {
+    proto::LlmMetadata::TfLiteModelType model_type;
+    int end_token;
+  };
+  constexpr std::array<EndOfMultiModalModel, 2> kEndOfMultiModalModels = {{
+      {proto::LlmMetadata::TF_LITE_END_OF_AUDIO, ExecutorAudioData::kEndToken},
+      {proto::LlmMetadata::TF_LITE_END_OF_VISION,
+       ExecutorVisionData::kEndToken},
+  }};
+  for (const auto& [model_type, end_token] : kEndOfMultiModalModels) {
+    if (!resources.HasTFLiteModel(model_type)) {
+      continue;
+    }
+    ABSL_ASSIGN_OR_RETURN(const Model* end_of_multi_modal_model,
+                          resources.GetTFLiteModel(model_type));
     end_of_multi_modal_embedding_models.insert(
-        {ExecutorAudioData::kEndToken, end_of_audio_model});
-  }
-  if (resources.HasTFLiteModel(proto::LlmMetadata::TF_LITE_END_OF_VISION)) {
-    ABSL_ASSIGN_OR_RETURN(
-        const Model* end_of_vision_model,
-        resources.GetTFLiteModel(proto::LlmMetadata::TF_LITE_END_OF_VISION));
-    end_of_multi_modal_embedding_models.insert(
-        {ExecutorVisionData::kEndToken, end_of_vision_model});
+        {end_token, end_of_multi_modal_model});
+    ABSL_ASSIGN_OR_RETURN(auto external_weights,
+                          GetExternalWeightResources(resources, model_type));
+    end_of_multi_modal_external_weights.emplace(
+        end_token, EndOfMultiModalEmbedding::ExternalWeightConfig{
+                       std::move(external_weights.scoped_file),
+                       std::move(external_weights.sections),
+                       resources.GetWeightInMemoryMap(model_type)});
   }
 
   if (resources.HasTFLiteModel(proto::LlmMetadata::TF_LITE_EMBEDDER)) {
@@ -1685,7 +1699,8 @@ absl::Status InitializeEmbeddingLookups(
             std::move(external_weights.scoped_file),
             std::move(external_weights.sections),
             resources.GetWeightInMemoryMap(
-                proto::LlmMetadata::TF_LITE_EMBEDDER)));
+                proto::LlmMetadata::TF_LITE_EMBEDDER),
+            std::move(end_of_multi_modal_external_weights)));
   }
 
   // Create per layer embedding lookups from the resources.

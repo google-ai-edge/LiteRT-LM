@@ -226,6 +226,7 @@ cc_library(
         "//runtime/components:model_resources",
         "//runtime/components:model_resources_litert_lm",
         "//runtime/components:model_resources_task",
+        "//runtime/components/embedding_lookup:embedding_lookup_end_of_multi_modal",
         "//runtime/components/embedding_lookup:embedding_lookup_manager",
         "//runtime/components/embedding_lookup:embedding_lookup_text",
         "//runtime/proto:embedding_metadata_cc_proto",
