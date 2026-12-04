@@ -19,6 +19,7 @@
 #include <jni.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,6 +35,69 @@ std::string JStringToString(JNIEnv* env, jstring jstr) {
   std::string result(chars);
   env->ReleaseStringUTFChars(jstr, chars);
   return result;
+}
+
+bool JStringToStandardUtf8(JNIEnv* env, jstring jstr, bool allow_nul,
+                           std::string* out) {
+  out->clear();
+  if (jstr == nullptr) {
+    return true;
+  }
+  const jsize len = env->GetStringLength(jstr);
+  if (len <= 0) {
+    return true;
+  }
+  const jchar* chars = env->GetStringChars(jstr, nullptr);
+  if (chars == nullptr) {
+    if (!env->ExceptionCheck()) {
+      ScopedLocalRef<jclass> exc_cls(
+          env, env->FindClass("java/lang/RuntimeException"));
+      if (exc_cls.get() != nullptr) {
+        env->ThrowNew(exc_cls.get(), "Failed to read JNI string characters.");
+      }
+    }
+    return false;
+  }
+
+  std::string result;
+  result.reserve(static_cast<size_t>(len));
+  for (jsize i = 0; i < len; ++i) {
+    uint32_t cp = chars[i];
+    if (cp == 0 && !allow_nul) {
+      env->ReleaseStringChars(jstr, chars);
+      ScopedLocalRef<jclass> iae_cls(
+          env, env->FindClass("java/lang/IllegalArgumentException"));
+      if (iae_cls.get() != nullptr) {
+        env->ThrowNew(iae_cls.get(),
+                      "JNI string parameter must not contain NUL.");
+      }
+      return false;
+    }
+    if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < len && chars[i + 1] >= 0xDC00 &&
+        chars[i + 1] <= 0xDFFF) {
+      cp = 0x10000 + (((cp - 0xD800) << 10) | (chars[++i] - 0xDC00));
+    } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+      cp = 0xFFFD;
+    }
+    if (cp <= 0x7F) {
+      result.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+      result.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+      result.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+      result.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+      result.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      result.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+      result.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+      result.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+      result.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      result.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+  }
+  env->ReleaseStringChars(jstr, chars);
+  *out = std::move(result);
+  return true;
 }
 
 // Replacement of env->NewStringUTF(str.c_str()) to handle "Standard UTF-8".

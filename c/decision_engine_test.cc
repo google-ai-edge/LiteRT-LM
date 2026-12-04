@@ -854,7 +854,7 @@ TEST(DecisionEngineCTest, CreateFromEngineSharesWeightsAndOutlivesHandle) {
   EXPECT_NEAR(Noul(after.get(), 0), Noul(before.get(), 0), 1e-5);
 }
 
-TEST(DecisionEngineCTest, InputLongerThanContextIsInvalidArgumentOnCpu) {
+TEST(DecisionEngineCTest, InputLongerThanContextIsResourceExhausted) {
   DecisionEnginePtr engine = CreateTestEngine();
   ASSERT_NE(engine, nullptr);
   // The input alone does not fit in the context of the test model.
@@ -864,10 +864,8 @@ TEST(DecisionEngineCTest, InputLongerThanContextIsInvalidArgumentOnCpu) {
   }
   RequestPtr request = CreateRequest();
   AddNoul(request.get(), "q", "Ok?");
-  // The CPU backend rejects a prefill longer than the context as an invalid
-  // argument.
   EXPECT_EQ(Decide(engine.get(), {input}, request.get()),
-            kLiteRtLmStatusInvalidArgument);
+            kLiteRtLmStatusResourceExhausted);
   EXPECT_FALSE(std::string(litert_lm_get_last_error_message()).empty());
 }
 

@@ -1053,7 +1053,7 @@ absl::StatusOr<VerifyPassOutcome> LlmLiteRtDraftVerifier::VerifyPass(
   const std::optional<int> width =
       SelectVerifyWidth(widths_, drafts.size(), position, kv_cache_size);
   if (!width.has_value()) {
-    return absl::ResourceExhaustedError(
+    return ContextLimitReachedError(
         absl::StrCat("No verify pass fits into the KV cache of ", kv_cache_size,
                      " entries at position ", position, "."));
   }

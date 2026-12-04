@@ -33,6 +33,44 @@ cc_library(
 )
 
 cc_library(
+    name = "litertlm_section_info",
+    srcs = ["litertlm_section_info.cc"],
+    hdrs = ["litertlm_section_info.h"],
+    deps = [
+        ":litertlm_header",
+        ":litertlm_header_schema",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
+    name = "litertlm_section_info_test",
+    srcs = ["litertlm_section_info_test.cc"],
+    data = [
+        "//schema:testdata",
+    ],
+    deps = [
+        ":litertlm_header",
+        ":litertlm_header_schema",
+        ":litertlm_read",
+        ":litertlm_section_info",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@flatbuffers",
+        "//runtime/util:test_utils",
+    ],
+)
+
+cc_library(
     name = "litertlm_read",
     srcs = ["litertlm_read.cc"],
     hdrs = ["litertlm_read.h"],

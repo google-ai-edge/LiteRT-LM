@@ -19,6 +19,8 @@
 #include <vector>
 
 #include "absl/functional/any_invocable.h"  // from @com_google_absl
+#include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "runtime/components/constrained_decoding/llguidance_schema_utils.h"
@@ -44,19 +46,35 @@ namespace litert::lm {
 // separators/suffixes (`-req-`, `-opt-`, `-optional`, `-object`, `-args`) is
 // unambiguous and prevents boundary collisions such as
 // `(tool="a_req", prop="b")` vs. `(tool="a", prop="req_b")`. Callers should
-// keep raw tool/property names in quoted string literals (which constrain model
-// output) and use `SanitizeLarkRuleName` only for non-terminal rule names.
+// keep raw tool/property names in string literals made with
+// `LarkStringLiteral` (which constrain model output) and use
+// `SanitizeLarkRuleName` only for non-terminal rule names.
 std::string SanitizeLarkRuleName(absl::string_view name);
+
+// Returns a Lark string literal, with its quotes, that matches exactly `text`,
+// e.g. `"a\"b"` for `a"b`.
+//
+// Tool names, property names and enum values come from the caller, who may not
+// be trusted, so they must only get into a grammar through this function (or,
+// for rule names, `SanitizeLarkRuleName`). Otherwise a `"` in a name would end
+// its literal, and the rest of the name would be read as grammar.
+std::string LarkStringLiteral(absl::string_view text);
 
 struct ToolFormatConfig {
   std::string pair_separator;
   std::string rule_suffix;
   std::string start_wrap;
   std::string end_wrap;
-  absl::AnyInvocable<std::string(const nlohmann::ordered_json&, bool,
-                                 absl::string_view,
-                                 std::vector<std::string>&) const>
+  absl::AnyInvocable<absl::StatusOr<std::string>(
+      const nlohmann::ordered_json&, bool, absl::string_view,
+      std::vector<std::string>&) const>
       generate_value_rule;
+  // Optional formatter for property names. When set, returns the Lark
+  // expression matching the property key (parenthesized if it is an
+  // alternation) or an error if the key is invalid. Defaults to
+  // `LarkStringLiteral`.
+  absl::AnyInvocable<absl::StatusOr<std::string>(absl::string_view) const>
+      format_key;
   // If true, the properties must be in alphabetical order, ignoring case, like
   // Jinja's dictsort sorts them, whether they're required or optional. Gemma 4
   // and FunctionGemma write the arguments of a tool call in this order. Each
@@ -64,15 +82,14 @@ struct ToolFormatConfig {
   // first, in the order of "required", followed by the optional ones in any
   // order.
   bool alphabetical_properties = false;
-  bool quote_keys = false;
 };
 
-void ExtractToolProperties(const nlohmann::ordered_json& tool,
-                           const std::string& tool_name,
-                           const ToolFormatConfig& config,
-                           std::vector<std::string>& tool_blocks,
-                           std::vector<std::string>& required_props,
-                           std::vector<std::string>& optional_props);
+absl::Status ExtractToolProperties(const nlohmann::ordered_json& tool,
+                                   const std::string& tool_name,
+                                   const ToolFormatConfig& config,
+                                   std::vector<std::string>& tool_blocks,
+                                   std::vector<std::string>& required_props,
+                                   std::vector<std::string>& optional_props);
 
 void AppendRequiredProperties(const std::vector<std::string>& required_props,
                               absl::string_view sanitized_prefix,
@@ -83,10 +100,9 @@ void AppendOptionalProperties(const std::vector<std::string>& optional_props,
                               std::vector<std::string>& tool_blocks,
                               std::vector<std::string>& sequence);
 
-std::string AppendSchemaObjectRules(const nlohmann::ordered_json& schema,
-                                    absl::string_view sanitized_prefix,
-                                    const ToolFormatConfig& config,
-                                    std::vector<std::string>& tool_blocks);
+absl::StatusOr<std::string> AppendSchemaObjectRules(
+    const nlohmann::ordered_json& schema, absl::string_view sanitized_prefix,
+    const ToolFormatConfig& config, std::vector<std::string>& tool_blocks);
 
 // Returns the rule for the values of `schema`'s unions (`one_of`/`oneOf`/
 // `any_of`/`anyOf`) or `type`. Without a union or `type`, `schema` is an object
@@ -96,17 +112,15 @@ std::string AppendSchemaObjectRules(const nlohmann::ordered_json& schema,
 // whose names start with `rule_prefix`, and `config` formats their values and
 // properties. `map_key` is the rule for the keys of maps, and `fallback_rule`
 // the rule for unknown types.
-std::string AppendTypeOrUnionRules(const nlohmann::ordered_json& schema,
-                                   absl::string_view rule_prefix,
-                                   const ToolFormatConfig& config,
-                                   absl::string_view map_key,
-                                   absl::string_view fallback_rule,
-                                   std::vector<std::string>& tool_blocks);
+absl::StatusOr<std::string> AppendTypeOrUnionRules(
+    const nlohmann::ordered_json& schema, absl::string_view rule_prefix,
+    const ToolFormatConfig& config, absl::string_view map_key,
+    absl::string_view fallback_rule, std::vector<std::string>& tool_blocks);
 
-void AppendToolRules(const nlohmann::ordered_json& tool,
-                     const std::string& tool_name,
-                     const ToolFormatConfig& config,
-                     std::vector<std::string>& tool_blocks);
+absl::Status AppendToolRules(const nlohmann::ordered_json& tool,
+                             const std::string& tool_name,
+                             const ToolFormatConfig& config,
+                             std::vector<std::string>& tool_blocks);
 
 // Returns `text` escaped so that a Lark regex (`/.../`) matches it literally,
 // e.g. "<|tool_call>" becomes "<\|tool_call>".

@@ -26,13 +26,16 @@ import {Mutex} from './mutex.js';
 import {Session} from './session.js';
 import {SessionConfig, sessionConfigToWasmSessionConfig} from './session_config.js';
 import {createStreamingModelAssets} from './stream_utils.js';
-import {Backend, Conversation as WasmConversation, ConversationConfig as WasmConversationConfig, Deletable, Engine as WasmEngine, LiteRtLmWasm, SessionConfig as WasmSessionConfig, unwrapWasmResult, WasmResult} from './wasm_binding_types.js';
+import {Backend, Conversation as WasmConversation, ConversationConfig as WasmConversationConfig, Engine as WasmEngine, LiteRtLmWasm, SessionConfig as WasmSessionConfig, unwrapWasmResult, WasmResult} from './wasm_binding_types.js';
+
+const CLOSED_MESSAGE = 'Engine is closed.';
 
 /**
  * LiteRT-LM Engine
  */
-export class Engine implements Deletable {
+export class Engine {
   readonly settings: ResolvedEngineSettings;
+  private isClosed = false;
   private mutexes = {
     executor: new Mutex(),
   };
@@ -162,6 +165,9 @@ export class Engine implements Deletable {
 
   async createSession(sessionConfig: SessionConfig = {}): Promise<Session> {
     return this.mutexes.executor.acquireAndRun(() => {
+      if (this.isClosed) {
+        throw new Error(CLOSED_MESSAGE);
+      }
       const wasmSessionConfig = sessionConfigToWasmSessionConfig(
           this.withDefaultModalities(sessionConfig), this.wasm);
 
@@ -179,6 +185,9 @@ export class Engine implements Deletable {
       config = {};
     }
     return this.mutexes.executor.acquireAndRun(async () => {
+      if (this.isClosed) {
+        throw new Error(CLOSED_MESSAGE);
+      }
       let wasmConfigResult: WasmResult<WasmConversationConfig>;
       let wasmSessionConfig: WasmSessionConfig|undefined;
 
@@ -218,8 +227,11 @@ export class Engine implements Deletable {
     });
   }
 
-  async delete(): Promise<void> {
+  /** Closes the engine and releases its native resources. Idempotent. */
+  async close(): Promise<void> {
     await this.mutexes.executor.acquireAndRun(() => {
+      if (this.isClosed) return;
+      this.isClosed = true;
       this.deleteCallback();
     });
   }

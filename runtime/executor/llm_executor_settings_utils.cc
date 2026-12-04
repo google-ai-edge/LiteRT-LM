@@ -51,6 +51,8 @@ constexpr int kDefaultNumThreadsToUpload = 2;
 constexpr int kDefaultNumThreadsToCompile = 1;
 constexpr int kDefaultNumStepsOfCommandBufferPreparations = 2;
 
+// Only YnnpackMode::kAuto uses it, in builds that have YNNPACK.
+#if defined(LITERT_HAS_YNNPACK)
 // Best-effort executor-level guard for direct executor callers: only returns
 // true when LlmMetadata explicitly marks the model as Gemma. Missing metadata
 // or unset llm_model_type intentionally fails open here; the engine-level
@@ -62,6 +64,7 @@ bool IsGemmaModelResources(ModelResources& resources) {
          (*metadata)->has_llm_model_type() &&
          IsGemmaModel((*metadata)->llm_model_type());
 }
+#endif  // defined(LITERT_HAS_YNNPACK)
 
 }  // namespace
 
@@ -306,6 +309,9 @@ absl::StatusOr<litert::Options> CreateCompilationOptions(
       } else if (cpu_config.enable_ynnpack == YnnpackMode::kOff) {
         enable_ynnpack = false;
       } else if (cpu_config.enable_ynnpack == YnnpackMode::kAuto) {
+        // LiteRT fails to compile the model when YNNPACK is requested and not
+        // linked, so auto mode enables YNNPACK only in builds that have it.
+#if defined(LITERT_HAS_YNNPACK)
         // Without the model resources, the model can't be inspected, so leave
         // YNNPACK disabled. Also keep YNNPACK disabled for Gemma models and
         // models containing odml.fused_sdpa_cache_update.
@@ -314,6 +320,7 @@ absl::StatusOr<litert::Options> CreateCompilationOptions(
           enable_ynnpack =
               sdpa_ops.has_sdpa && !sdpa_ops.has_fused_sdpa_cache_update;
         }
+#endif  // defined(LITERT_HAS_YNNPACK)
       }
       cpu_compilation_options.SetEnableYNNPack(enable_ynnpack);
       auto weight_cache_file = executor_settings.GetWeightCacheFile(

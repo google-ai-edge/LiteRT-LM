@@ -77,7 +77,7 @@ import * as litertlm from 'https://cdn.jsdelivr.net/npm/@litert-lm/core/+esm';
 ### Initialize the Engine
 
 The `Engine` is the entry point to the API. It handles model loading, session
-creation, and resource management. Remember to `delete` the engine to release
+creation, and resource management. Remember to `close` the engine to release
 resources when the model is no longer needed.
 
 **Note:** Initializing the engine can take several seconds to load the model.
@@ -99,8 +99,8 @@ const engine = await Engine.create(engineSettings);
 
 // ... Use the engine to create a conversation ...
 
-// Delete the engine when done.
-await engine.delete();
+// Close the engine when done.
+await engine.close();
 ```
 
 ### Load Models from Hugging Face
@@ -239,7 +239,7 @@ for await (const chunk of stream) {
 **Note:** Reusing a `Conversation` after cancelling an ongoing generation is not
 supported. The underlying session is left in a cancelled state, and subsequent
 `sendMessage()` or `sendMessageStreaming()` calls on that `Conversation` will
-fail with `Task cancelled`. Call `await conversation.delete()` and create a new
+fail with `Task cancelled`. Call `await conversation.close()` and create a new
 `Conversation` instead.
 
 To continue from previous turns without re-prefilling if a turn is cancelled,
@@ -262,10 +262,10 @@ try {
   throw e; // or handle the cancellation/error
 } finally {
   if (stopped) {
-    await conversation.delete();
+    await conversation.close();
     conversation = checkpoint; // Continue from before the cancelled turn
   } else {
-    await checkpoint.delete();
+    await checkpoint.close();
   }
 }
 ```

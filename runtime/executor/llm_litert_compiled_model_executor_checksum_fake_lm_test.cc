@@ -18,7 +18,11 @@
 // after the context c[0], ..., c[p], so every decoded token checks the
 // positions, attention mask and KV cache contents that the executor used to
 // produce it.
+// Two variants of the fake LM also keep state that they overwrite in place, in
+// a recurrent state or in a ring-buffer local KV cache. Their checksums cover
+// that state too.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -60,6 +64,7 @@
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_litert_compiled_model_executor.h"
+#include "runtime/proto/executor_metadata.pb.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/proto/sampler_params.pb.h"
 #include "runtime/util/convert_tensor_buffer.h"
@@ -90,10 +95,70 @@ std::string FakeLmModelPath(absl::string_view file_name) {
       .string();
 }
 
-// Returns the token that the fake LM predicts after `context`.
-int FakeLmNextToken(absl::Span<const int> context) {
+// The number of tokens that the local attention of the ring variant sees.
+constexpr int kFakeLmWindowSize = 8;
+
+// Where a fake LM keeps what it has processed.
+enum class FakeLmVariant {
+  // In a KV cache with an entry for every position.
+  kKvCache,
+  // Also in a recurrent state, which every token changes in place.
+  kRecurrent,
+  // Also in a local KV cache that is a ring buffer, which a token overwrites
+  // once the ring has wrapped.
+  kRing,
+};
+
+// Returns the token that the fake LM `variant` predicts after `context`.
+int FakeLmNextToken(absl::Span<const int> context,
+                    FakeLmVariant variant = FakeLmVariant::kKvCache) {
+  const int size = static_cast<int>(context.size());
   const int sum = std::accumulate(context.begin(), context.end(), 0);
-  return (sum + static_cast<int>(context.size()) - 1) % kFakeLmVocabSize;
+  int checksum = sum + size - 1;
+  switch (variant) {
+    case FakeLmVariant::kKvCache:
+      break;
+    case FakeLmVariant::kRecurrent:
+      // The state holds the sum of the tokens, and that sum with one more for
+      // every token.
+      checksum += sum + (sum + size);
+      break;
+    case FakeLmVariant::kRing: {
+      const absl::Span<const int> window =
+          context.last(std::min(size, kFakeLmWindowSize));
+      checksum += 3 * std::accumulate(window.begin(), window.end(), 0);
+      break;
+    }
+  }
+  return checksum % kFakeLmVocabSize;
+}
+
+// Returns the executor metadata of the ring variant. The executor only fills
+// a local attention mask for a ring buffer if the metadata of the model has
+// the size of the window.
+proto::ExecutorMetadata FakeLmRingExecutorMetadata() {
+  proto::ExecutorMetadata metadata;
+  proto::LlmExecutorMetadata* llm_metadata =
+      metadata.mutable_llm_executor_metadata();
+  const auto add_state_buffer = [llm_metadata](const std::string& name,
+                                               proto::StateBuffer::Type type) {
+    proto::StateBuffer* state_buffer = llm_metadata->add_state_buffers();
+    state_buffer->set_prefill_input_name(name);
+    state_buffer->set_prefill_output_name(name);
+    state_buffer->set_decode_input_name(name);
+    state_buffer->set_decode_output_name(name);
+    state_buffer->set_type(type);
+    state_buffer->set_sequence_axis(2);
+  };
+  add_state_buffer("kv_cache_k_0", proto::StateBuffer::TYPE_GLOBAL_KEY_CACHE);
+  add_state_buffer("kv_cache_v_0", proto::StateBuffer::TYPE_GLOBAL_VALUE_CACHE);
+  add_state_buffer("kv_cache_local_k_0",
+                   proto::StateBuffer::TYPE_LOCAL_KEY_CACHE);
+  add_state_buffer("kv_cache_local_v_0",
+                   proto::StateBuffer::TYPE_LOCAL_VALUE_CACHE);
+  llm_metadata->mutable_attention_mask_settings()->set_sliding_window_size(
+      kFakeLmWindowSize);
+  return metadata;
 }
 
 // Tokens that the constraints of the tests force. After the prompt {3, 1, 4}
@@ -128,12 +193,13 @@ class StrictFakeConstraint : public FakeConstraint {
 };
 
 // Serves a fake LM as the prefill/decode model of a bundle, and optionally the
-// fake embedder as its text embedder.
+// fake embedder as its text embedder and executor metadata.
 class FakeLmModelResources : public ModelResources {
  public:
   static absl::StatusOr<std::unique_ptr<FakeLmModelResources>> Create(
       absl::string_view model_file,
-      std::optional<absl::string_view> embedder_file) {
+      std::optional<absl::string_view> embedder_file,
+      std::optional<proto::ExecutorMetadata> executor_metadata = std::nullopt) {
     LITERT_ASSIGN_OR_RETURN(auto model,
                             Model::CreateFromFile(FakeLmModelPath(model_file)));
     std::optional<Model> embedder;
@@ -141,8 +207,8 @@ class FakeLmModelResources : public ModelResources {
       LITERT_ASSIGN_OR_RETURN(
           embedder, Model::CreateFromFile(FakeLmModelPath(*embedder_file)));
     }
-    return absl::WrapUnique(
-        new FakeLmModelResources(std::move(model), std::move(embedder)));
+    return absl::WrapUnique(new FakeLmModelResources(
+        std::move(model), std::move(embedder), std::move(executor_metadata)));
   }
 
   using ModelResources::HasTFLiteModel;
@@ -173,18 +239,31 @@ class FakeLmModelResources : public ModelResources {
     return absl::UnimplementedError("The fake LM has no LLM metadata.");
   }
 
+  absl::StatusOr<const proto::ExecutorMetadata*> GetExecutorMetadata()
+      override {
+    if (!executor_metadata_.has_value()) {
+      return absl::UnimplementedError("The fake LM has no executor metadata.");
+    }
+    return &*executor_metadata_;
+  }
+
  private:
-  FakeLmModelResources(Model model, std::optional<Model> embedder)
-      : model_(std::move(model)), embedder_(std::move(embedder)) {}
+  FakeLmModelResources(Model model, std::optional<Model> embedder,
+                       std::optional<proto::ExecutorMetadata> executor_metadata)
+      : model_(std::move(model)),
+        embedder_(std::move(embedder)),
+        executor_metadata_(std::move(executor_metadata)) {}
 
   Model model_;
   std::optional<Model> embedder_;
+  std::optional<proto::ExecutorMetadata> executor_metadata_;
 };
 
 struct FakeLmTestCase {
   std::string name;
   std::string model_file;
   std::optional<std::string> embedder_file;
+  FakeLmVariant variant = FakeLmVariant::kKvCache;
   // Whether the model has a verify signature that draft verification can use.
   bool supports_draft_verification = true;
   // The width of the widest verify signature that verifies drafts.
@@ -203,9 +282,14 @@ class FakeLmExecutorTest : public ::testing::TestWithParam<FakeLmTestCase> {
     const FakeLmTestCase& test_case = GetParam();
     executor_.reset();
     context_.clear();
-    ASSERT_OK_AND_ASSIGN(resources_,
-                         FakeLmModelResources::Create(test_case.model_file,
-                                                      test_case.embedder_file));
+    std::optional<proto::ExecutorMetadata> executor_metadata;
+    if (test_case.variant == FakeLmVariant::kRing) {
+      executor_metadata = FakeLmRingExecutorMetadata();
+    }
+    ASSERT_OK_AND_ASSIGN(
+        resources_, FakeLmModelResources::Create(test_case.model_file,
+                                                 test_case.embedder_file,
+                                                 std::move(executor_metadata)));
     ASSERT_OK_AND_ASSIGN(
         auto model_assets,
         ModelAssets::Create(FakeLmModelPath(test_case.model_file)));
@@ -252,7 +336,8 @@ class FakeLmExecutorTest : public ::testing::TestWithParam<FakeLmTestCase> {
       ASSERT_OK_AND_ASSIGN(auto output_tokens, executor_->Decode());
       ASSERT_EQ(output_tokens.size(), 1);
       ASSERT_EQ(output_tokens[0].size(), 1);
-      EXPECT_EQ(output_tokens[0][0], FakeLmNextToken(context_));
+      EXPECT_EQ(output_tokens[0][0],
+                FakeLmNextToken(context_, GetParam().variant));
       context_.push_back(output_tokens[0][0]);
     }
     ASSERT_OK_AND_ASSIGN(auto current_step, executor_->GetCurrentStep());
@@ -267,11 +352,19 @@ class FakeLmExecutorTest : public ::testing::TestWithParam<FakeLmTestCase> {
     return absl::OkStatus();
   }
 
+  // Whether SetCurrentStep() alone brings the model back to an earlier step.
+  // It moves the step and leaves the state as it is. That is enough for a KV
+  // cache, whose entries after the step the attention mask hides, but not for
+  // a recurrent state, which the tokens after the step have changed in place.
+  bool RewindsByMovingTheStep() const {
+    return GetParam().variant != FakeLmVariant::kRecurrent;
+  }
+
   // Returns the `num_tokens` tokens that decode steps would produce next.
   std::vector<int> FakeLmContinuation(int num_tokens) const {
     std::vector<int> context = context_;
     for (int i = 0; i < num_tokens; ++i) {
-      context.push_back(FakeLmNextToken(context));
+      context.push_back(FakeLmNextToken(context, GetParam().variant));
     }
     return std::vector<int>(context.end() - num_tokens, context.end());
   }
@@ -326,7 +419,19 @@ TEST_P(FakeLmExecutorTest, DecodeAfterPrefillThatFollowsDecode) {
   ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/3));
 }
 
+// By then the ring of the ring variant has wrapped, so the rows that pad the
+// prefill overwrite tokens in it.
+TEST_P(FakeLmExecutorTest, DecodeAfterPrefillThatFollowsALongDecode) {
+  ASSERT_OK(Prefill({3, 1, 4}));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/20));
+  ASSERT_OK(Prefill({1, 5, 9}));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/3));
+}
+
 TEST_P(FakeLmExecutorTest, DecodeAfterRewind) {
+  if (!RewindsByMovingTheStep()) {
+    GTEST_SKIP() << "Moving the step doesn't bring back a recurrent state.";
+  }
   ASSERT_OK(Prefill({3, 1, 4, 1, 5, 9}));
   ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/4));
   // Rewinding into the decoded tokens leaves stale KV cache entries behind the
@@ -339,6 +444,9 @@ TEST_P(FakeLmExecutorTest, DecodeAfterRewind) {
 }
 
 TEST_P(FakeLmExecutorTest, DecodeAfterPrefillThatFollowsRewind) {
+  if (!RewindsByMovingTheStep()) {
+    GTEST_SKIP() << "Moving the step doesn't bring back a recurrent state.";
+  }
   ASSERT_OK(Prefill({3, 1, 4, 1, 5, 9}));
   ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/2));
   // The rewind makes the first decoded token pending again.
@@ -350,6 +458,23 @@ TEST_P(FakeLmExecutorTest, DecodeAfterPrefillThatFollowsRewind) {
   ASSERT_OK(Rewind(3));
   ASSERT_OK(Prefill({5}));
   ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/2));
+}
+
+// Unlike moving the step, restoring a saved context brings every variant back:
+// the saved context holds the state that later tokens overwrite in place. The
+// tokens after the save change the recurrent state and wrap the ring.
+TEST_P(FakeLmExecutorTest, DecodeAfterRestoreContext) {
+  ASSERT_OK(Prefill({3, 1, 4, 1, 5, 9}));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/2));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<ProcessedContext> saved_context,
+                       executor_->SaveContext());
+  const std::vector<int> saved_tokens = context_;
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/20));
+
+  ASSERT_OK(executor_->RestoreContext(std::move(saved_context)));
+  context_ = saved_tokens;
+
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/4));
 }
 
 TEST_P(FakeLmExecutorTest, DecodeUntilTheContextFillsTheKvCache) {
@@ -594,7 +719,7 @@ TEST_P(FakeLmDraftVerificationTest, AcceptsMismatchesWithTheLenience) {
   int num_mismatches = 0;
   std::vector<int> context = context_;
   for (int token : draft) {
-    num_mismatches += token != FakeLmNextToken(context);
+    num_mismatches += token != FakeLmNextToken(context, GetParam().variant);
     context.push_back(token);
   }
   // Lenience draws from the session's random state.
@@ -903,7 +1028,7 @@ TEST_P(FakeLmExecutorTest, UpdateRuntimeConfigUpdatesSessionSampler) {
     ASSERT_EQ(output_tokens.size(), 1);
     ASSERT_EQ(output_tokens[0].size(), 1);
     const int token = output_tokens[0][0];
-    if (token != FakeLmNextToken(context_)) {
+    if (token != FakeLmNextToken(context_, GetParam().variant)) {
       saw_non_greedy_token = true;
     }
     context_.push_back(token);
@@ -958,7 +1083,18 @@ INSTANTIATE_TEST_SUITE_P(
                        .model_file = "checksum_fake_lm_invalid_verify.tflite"},
         FakeLmTestCase{.name = "EmbeddingInput",
                        .model_file = "checksum_fake_lm_embedding_input.tflite",
-                       .embedder_file = "checksum_fake_lm_embedder.tflite"}),
+                       .embedder_file = "checksum_fake_lm_embedder.tflite"},
+        FakeLmTestCase{.name = "RecurrentState",
+                       .model_file = "checksum_fake_lm_recurrent.tflite",
+                       .variant = FakeLmVariant::kRecurrent,
+                       .supports_draft_verification = false},
+        // The rewinds of these tests go back to tokens that the ring still
+        // holds. Like a recurrent state, the ring doesn't get back the tokens
+        // that were overwritten after the step.
+        FakeLmTestCase{.name = "RingBufferLocalKvCache",
+                       .model_file = "checksum_fake_lm_ring.tflite",
+                       .variant = FakeLmVariant::kRing,
+                       .supports_draft_verification = false}),
     [](const ::testing::TestParamInfo<FakeLmTestCase>& info) {
       return info.param.name;
     });

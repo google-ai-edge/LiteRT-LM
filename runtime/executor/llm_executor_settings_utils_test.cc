@@ -59,5 +59,12 @@ using ::testing::StrEq;
 using ::testing::status::IsOkAndHolds;
 using ::testing::status::StatusIs;
 
+// YnnpackMode::kAuto enables YNNPACK only in builds that have it.
+#if defined(LITERT_HAS_YNNPACK)
+constexpr bool kHasYnnpack = true;
+#else
+constexpr bool kHasYnnpack = false;
+#endif
+
 }  // namespace
 }  // namespace litert::lm

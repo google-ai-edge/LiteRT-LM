@@ -108,7 +108,8 @@ export class LiteRtLm {
         await createDefaultWebGpuDevice(resolvedOptions);
   }
 
-  delete() {
+  /** Closes the LiteRT-LM runtime instance. */
+  close(): void {
     // no op for now.
   }
 }

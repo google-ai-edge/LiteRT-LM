@@ -62,6 +62,95 @@ describe('Conversation', () => {
             JSON.stringify({role: 'user', content: 'hi'}), [], 0);
   });
 
+  it('closes idempotently', async () => {
+    const conversation =
+        new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
+
+    await conversation.close();
+    await conversation.close();
+
+    expect(mockWasmConversation.delete).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects operations and no-ops cancel() after close()', async () => {
+    const conversation =
+        new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
+
+    await conversation.close();
+
+    conversation.cancel();
+    expect(mockWasmConversation.cancelProcess).not.toHaveBeenCalled();
+    const blob = new Blob([new Uint8Array([1, 2, 3])]);
+    const arrayBufferSpy = spyOn(blob, 'arrayBuffer').and.callThrough();
+    await expectAsync(conversation.sendMessage({
+      role: 'user',
+      content: [{type: 'image', data: blob}],
+    })).toBeRejectedWithError('Conversation is closed.');
+    expect(arrayBufferSpy).not.toHaveBeenCalled();
+    expect(() => conversation.sendMessageStreaming('hi'))
+        .toThrowError('Conversation is closed.');
+    await expectAsync(conversation.getHistory())
+        .toBeRejectedWithError('Conversation is closed.');
+    await expectAsync(conversation.getTokenCount())
+        .toBeRejectedWithError('Conversation is closed.');
+    await expectAsync(conversation.getBenchmarkInfo())
+        .toBeRejectedWithError('Conversation is closed.');
+    await expectAsync(conversation.clone())
+        .toBeRejectedWithError('Conversation is closed.');
+    expect(mockWasmConversation.sendMessage).not.toHaveBeenCalled();
+    expect(mockWasmConversation.getHistory).not.toHaveBeenCalled();
+    expect(mockWasmConversation.getTokenCount).not.toHaveBeenCalled();
+    expect(mockWasmConversation.getBenchmarkInfo).not.toHaveBeenCalled();
+    expect(mockWasmConversation.clone).not.toHaveBeenCalled();
+  });
+
+  it('rejects sendMessage if closed while serializing a Blob', async () => {
+    const conversation =
+        new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
+    let resolveArrayBuffer!: (buffer: ArrayBuffer) => void;
+    const slowBlob = new Blob([new Uint8Array([1, 2, 3])]);
+    spyOn(slowBlob, 'arrayBuffer')
+        .and.returnValue(new Promise<ArrayBuffer>(resolve => {
+          resolveArrayBuffer = resolve;
+        }));
+
+    const sendPromise = conversation.sendMessage({
+      role: 'user',
+      content: [{type: 'image', data: slowBlob}],
+    });
+    await conversation.close();
+    resolveArrayBuffer(new Uint8Array([1, 2, 3]).buffer);
+
+    await expectAsync(sendPromise)
+        .toBeRejectedWithError('Conversation is closed.');
+    expect(mockWasmConversation.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it('errors sendMessageStreaming if closed while serializing a Blob',
+     async () => {
+       const conversation =
+           new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
+       let resolveArrayBuffer!: (buffer: ArrayBuffer) => void;
+       const slowBlob = new Blob([new Uint8Array([1, 2, 3])]);
+       spyOn(slowBlob, 'arrayBuffer')
+           .and.returnValue(new Promise<ArrayBuffer>(resolve => {
+             resolveArrayBuffer = resolve;
+           }));
+
+       const reader = conversation
+                          .sendMessageStreaming({
+                            role: 'user',
+                            content: [{type: 'image', data: slowBlob}],
+                          })
+                          .getReader();
+       await conversation.close();
+       resolveArrayBuffer(new Uint8Array([1, 2, 3]).buffer);
+
+       await expectAsync(reader.read())
+           .toBeRejectedWithError('Conversation is closed.');
+       expect(mockWasmConversation.sendMessageAsync).not.toHaveBeenCalled();
+     });
+
   it('forwards the visual token budget', async () => {
     const conversation = new Conversation(
         mockWasmConversation, mockWasmEngine, mockMutexes,
@@ -522,6 +611,8 @@ describe('Conversation', () => {
       return Object.assign(Object.create(Engine.prototype), {
         wasm: mockWasm,
         engine: mockWasmEngine,
+        isClosed: false,
+        deleteCallback: jasmine.createSpy('deleteCallback'),
         settings: {
           backend,
           visionBackend: options.visionBackend,
@@ -634,6 +725,23 @@ describe('Conversation', () => {
               JSON.stringify(
                   {messages: [{role: 'assistant', content: 'hello'}]}));
     });
+
+    it('closes idempotently and rejects createConversation and createSession after close()',
+       async () => {
+         const engine = createTestEngine(Backend.CPU);
+         const deleteCallback =
+             (engine as unknown as {deleteCallback: jasmine.Spy})
+                 .deleteCallback;
+
+         await engine.close();
+         await engine.close();
+         expect(deleteCallback).toHaveBeenCalledTimes(1);
+
+         await expectAsync(engine.createConversation())
+             .toBeRejectedWithError('Engine is closed.');
+         await expectAsync(engine.createSession())
+             .toBeRejectedWithError('Engine is closed.');
+       });
   });
 
   const CPU_MODEL_PATH = '/models/tiny_gemma.litertlm';
@@ -722,7 +830,7 @@ describe('Conversation', () => {
              partialSessionCfg.delete();
            }
          } finally {
-           await cpuEngine.delete();
+           await cpuEngine.close();
          }
 
          if ((await servesLiteRtLmFile(GPU_ARTISAN_MODEL_PATH)) &&
@@ -762,7 +870,7 @@ describe('Conversation', () => {
                  sessionCfg.delete();
                }
              } finally {
-               await gpuEngine.delete();
+               await gpuEngine.close();
              }
            }
          }
@@ -816,10 +924,10 @@ describe('Conversation', () => {
              const followUp = await conv.sendMessage('hi');
              expect(followUp.role).toBe('assistant');
            } finally {
-             await conv.delete();
+             await conv.close();
            }
          } finally {
-           await cpuEngine.delete();
+           await cpuEngine.close();
          }
        },
        120_000);

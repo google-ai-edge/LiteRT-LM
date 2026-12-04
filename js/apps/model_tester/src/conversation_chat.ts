@@ -156,7 +156,7 @@ export class ConversationChat extends LitElement {
       }
     } finally {
       if (this.currentConversation) {
-        await this.currentConversation.delete();
+        await this.currentConversation.close();
         this.currentConversation = undefined;
       }
       this.isGenerating = false;

@@ -89,7 +89,7 @@ export class ConversationFake implements ChatInterface {
 
   cancel() {}
 
-  async delete(): Promise<void> {}
+  async close(): Promise<void> {}
 
   async getTokenCount(): Promise<number> {
     return this.history.length * 10;
@@ -127,8 +127,10 @@ export class SessionFake {
   }
 
   async runDecode(): ReturnType<Session['runDecode']> {
-    return {getTexts: () => ['decoded response'], delete: () => {}} as
-        Awaited<ReturnType<Session['runDecode']>>;
+    return {
+      getTexts: () => ['decoded response'],
+      close: () => {},
+    } as Awaited<ReturnType<Session['runDecode']>>;
   }
 
   cancel() {}
@@ -139,7 +141,7 @@ export class SessionFake {
     return cloned as unknown as Session;
   }
 
-  async delete(): Promise<void> {}
+  async close(): Promise<void> {}
 }
 
 /** Fake implementation of Engine for testing. */
@@ -165,5 +167,5 @@ export class EngineFake {
     return this.cachedConversation as unknown as Conversation;
   }
 
-  async delete(): Promise<void> {}
+  async close(): Promise<void> {}
 }

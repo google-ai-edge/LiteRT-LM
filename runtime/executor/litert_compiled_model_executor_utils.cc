@@ -27,7 +27,7 @@
 #include <string>
 #if defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include <system_error>  // NOLINT
-#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
+#endif                   // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include <utility>
 #include <variant>
 #include <vector>
@@ -579,7 +579,7 @@ GetOptimizedPrefillWorkGroups(
       return pair.first > max_prefill_sequence_length.value();
     });
     if (available_runner_set.empty()) {
-      return absl::FailedPreconditionError(absl::StrCat(
+      return ContextLimitReachedError(absl::StrCat(
           "Chosen prefill work group size exceeds available state entries (",
           max_prefill_sequence_length.value(), ")."));
     }
@@ -692,7 +692,7 @@ GetOptimizedPrefillWorkGroups(
   }
 
   if (input_length > 0) {
-    return absl::FailedPreconditionError(
+    return ContextLimitReachedError(
         absl::StrCat("Prefill input length exceeds available state entries "
                      "(remaining capacity: ",
                      max_prefill_sequence_length.value_or(0), ")."));

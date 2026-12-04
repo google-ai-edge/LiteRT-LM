@@ -27,7 +27,7 @@
 #include <string>
 #if defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include <system_error>  // NOLINT
-#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
+#endif                   // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include <utility>
 #include <variant>
 #include <vector>
@@ -81,6 +81,7 @@
 #include "runtime/util/litert_lm_loader.h"
 #include "runtime/util/memory_mapped_file.h"
 #include "runtime/util/scoped_file.h"
+#include "runtime/util/status_macros.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 #include "schema/core/litertlm_header.h"
 #include "schema/core/litertlm_header_schema_generated.h"
@@ -561,9 +562,16 @@ TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
   // input_length = 300, max_prefill_sequence_length = 256.
   // 512 runner filtered out. 256 runner covers 256 tokens, remaining 44 tokens
   // cannot fit in 0 capacity.
-  EXPECT_THAT(GetOptimizedPrefillWorkGroups(
-                  prefill_runner_set, 300, /*max_prefill_sequence_length=*/256),
-              StatusIs(absl::StatusCode::kFailedPrecondition));
+  auto remainder_status = GetOptimizedPrefillWorkGroups(
+      prefill_runner_set, 300, /*max_prefill_sequence_length=*/256);
+  EXPECT_THAT(remainder_status, StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_TRUE(IsContextLimitReachedError(remainder_status.status()));
+
+  // Remaining capacity smaller than the smallest runner (64 < 128).
+  auto no_runner_status = GetOptimizedPrefillWorkGroups(
+      prefill_runner_set, 32, /*max_prefill_sequence_length=*/64);
+  EXPECT_THAT(no_runner_status, StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_TRUE(IsContextLimitReachedError(no_runner_status.status()));
 }
 
 TEST(LlmLiteRTCompiledModelExecutorUtilsTest, GetPrefillRunnerSetFromModel) {
@@ -2372,8 +2380,7 @@ TEST_P(LlmLiteRTCompiledModelExecutorMediatekSdkVersionTest,
   const MediatekSdkVersionTestCase& test_case = GetParam();
   LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
   EXPECT_OK(SetNpuOptions(
-      {.mediatek_options = {.sdk_version = test_case.input_version}},
-      options));
+      {.mediatek_options = {.sdk_version = test_case.input_version}}, options));
   auto mediatek_options = options.GetOptions<mediatek::MediatekOptions>();
   ASSERT_TRUE(mediatek_options.HasValue());
   EXPECT_EQ(mediatek_options.Value().GetNeronSDKVersionType(),
@@ -2443,18 +2450,16 @@ TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
 #if defined(__APPLE__)
   EXPECT_FALSE(prefer_texture);
   bool use_metal_argument_buffers = true;
-  EXPECT_EQ(
-      LrtGetGpuOptionsUseMetalArgumentBuffers(&use_metal_argument_buffers,
-                                              gpu_options.Get()),
-      kLiteRtStatusOk);
+  EXPECT_EQ(LrtGetGpuOptionsUseMetalArgumentBuffers(&use_metal_argument_buffers,
+                                                    gpu_options.Get()),
+            kLiteRtStatusOk);
   EXPECT_FALSE(use_metal_argument_buffers);
 #else
   EXPECT_TRUE(prefer_texture);
   bool use_metal_argument_buffers = true;
-  EXPECT_EQ(
-      LrtGetGpuOptionsUseMetalArgumentBuffers(&use_metal_argument_buffers,
-                                              gpu_options.Get()),
-      kLiteRtStatusErrorNotFound);
+  EXPECT_EQ(LrtGetGpuOptionsUseMetalArgumentBuffers(&use_metal_argument_buffers,
+                                                    gpu_options.Get()),
+            kLiteRtStatusErrorNotFound);
 #endif
 }
 

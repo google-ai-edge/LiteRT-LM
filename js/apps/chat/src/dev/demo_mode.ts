@@ -442,7 +442,7 @@ class DemoConversation implements ChatInterface {
     };
   }
 
-  async delete(): Promise<void> {}
+  async close(): Promise<void> {}
 }
 
 /** Creates a lightweight simulated `Engine` for `?demo=...` verification. */
@@ -450,7 +450,7 @@ export function createDemoEngine(stepDelayMs = 18): Engine {
   return {
     createConversation: async (config?: ConversationConfig) =>
         new DemoConversation(config, stepDelayMs) as unknown as Conversation,
-    delete: async () => {},
+    close: async () => {},
   } as unknown as Engine;
 }
 
@@ -559,7 +559,7 @@ export class DemoModelLoader extends ModelLoaderService {
     this.downloadProgresses.clear();
     this.downloadSpeeds.clear();
     this.downloadAbortController = null;
-    await this.engine?.delete();
+    await this.engine?.close();
     this.engine = createDemoEngine();
     this.loadedSettings = structuredClone(settings);
     this.setCached(settings.selectedModelPath);

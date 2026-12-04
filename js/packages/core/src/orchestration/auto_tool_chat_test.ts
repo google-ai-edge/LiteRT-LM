@@ -688,5 +688,59 @@ describe('AutoToolChat', () => {
            expect(events.length).toBe(1);
          });
     });
+
+    it('closes idempotently', async () => {
+      const closeSpy =
+          spyOn(engine.cachedConversation, 'close').and.callThrough();
+      const conversation = new AutoToolChat({engine});
+
+      await conversation.sendMessage('hello');
+      await conversation.close();
+      await conversation.close();
+
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects operations without creating a new conversation after close()',
+       async () => {
+         const createSpy =
+             spyOn(engine, 'createConversation').and.callThrough();
+         const conversation = new AutoToolChat({engine});
+
+         await conversation.close();
+
+         conversation.cancel();
+         await expectAsync(conversation.sendMessage('hello'))
+             .toBeRejectedWithError('Conversation is closed.');
+         expect(() => conversation.sendMessageStreaming('hello'))
+             .toThrowError('Conversation is closed.');
+         await expectAsync(conversation.getHistory())
+             .toBeRejectedWithError('Conversation is closed.');
+         await expectAsync(conversation.getTokenCount())
+             .toBeRejectedWithError('Conversation is closed.');
+         await expectAsync(conversation.getBenchmarkInfo())
+             .toBeRejectedWithError('Conversation is closed.');
+         expect(createSpy).not.toHaveBeenCalled();
+       });
+
+    it('closes the created conversation if close() is called during createConversation()',
+       async () => {
+         let resolveCreate!: (conv: unknown) => void;
+         spyOn(engine, 'createConversation')
+             .and.returnValue(new Promise<unknown>(resolve => {
+               resolveCreate = resolve;
+             }) as ReturnType<Engine['createConversation']>);
+         const closeSpy =
+             spyOn(engine.cachedConversation, 'close').and.callThrough();
+         const chat = new AutoToolChat({engine});
+
+         const sendPromise = chat.sendMessage('hello');
+         await chat.close();
+         resolveCreate(engine.cachedConversation);
+
+         await expectAsync(sendPromise)
+             .toBeRejectedWithError('Conversation is closed.');
+         expect(closeSpy).toHaveBeenCalledTimes(1);
+       });
   });
 });

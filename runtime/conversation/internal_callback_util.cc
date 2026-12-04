@@ -35,6 +35,7 @@
 #include "runtime/conversation/model_data_processor/model_data_processor.h"
 #include "runtime/engine/io_types.h"
 #include "runtime/executor/executor_stats.h"
+#include "runtime/util/status_macros.h"
 
 namespace litert::lm {
 namespace {
@@ -328,8 +329,13 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
       return;
     }
 
-    if (responses->GetTaskState() == TaskState::kFailed ||
-        responses->GetTaskState() == TaskState::kDependentTaskFailed) {
+    if (responses->GetTaskState() == TaskState::kDependentTaskFailed) {
+      user_callback(DependentTaskFailedError(
+          absl::StrCat("Task failed with state: ",
+                       static_cast<int>(responses->GetTaskState()))));
+      return;
+    }
+    if (responses->GetTaskState() == TaskState::kFailed) {
       user_callback(absl::InternalError(
           absl::StrCat("Task failed with state: ",
                        static_cast<int>(responses->GetTaskState()))));
@@ -341,7 +347,7 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
         if (cancel_callback) {
           cancel_callback();
         }
-        user_callback(absl::ResourceExhaustedError(
+        user_callback(ContextLimitReachedError(
             "Max number of tokens reached, context window out of bounds"));
         return;
       }

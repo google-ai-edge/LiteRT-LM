@@ -58,10 +58,11 @@ struct ParserOptions {
   // If true, regex special characters within the fence strings will be escaped.
   bool escape_fence_strings = true;
 
-  // A regex with a single capture group applied line-by-line to pre-filter the
-  // fenced code block before syntax-specific parsing (e.g., stripping outer
-  // `print(...)` wrappers). If provided, only the captured substring on each
-  // matching line is passed to the syntax parser.
+  // A regex with a single capture group full-matched against each trimmed line
+  // of the fenced code block before syntax-specific parsing (e.g., stripping
+  // outer `print(...)` wrappers). For `SyntaxType::kPython`, lines starting
+  // inside an open multi-line string literal are left unchanged. If a line
+  // matches, only the captured substring is passed to the syntax parser.
   std::string tool_code_regex = "";
 
   // If true, returns an error status when a tool call fails to parse. If false,

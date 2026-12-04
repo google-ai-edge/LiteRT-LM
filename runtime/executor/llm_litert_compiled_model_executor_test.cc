@@ -513,8 +513,9 @@ TEST(LlmLiteRtCompiledModelExecutorStaticTest,
   ExecutorInputs inputs;
   inputs.SetTextData(ExecutorTextData(std::move(input_tokens_buffer)));
 
-  EXPECT_THAT(executor->Prefill(inputs),
-              StatusIs(absl::StatusCode::kFailedPrecondition));
+  const absl::Status status = executor->Prefill(inputs);
+  EXPECT_THAT(status, StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_TRUE(IsContextLimitReachedError(status));
 }
 
 TEST(LlmLiteRtCompiledModelExecutorStaticTest,
@@ -557,8 +558,9 @@ TEST(LlmLiteRtCompiledModelExecutorStaticTest,
       CopyToTensorBuffer<int>(absl::MakeSpan(second_input_tokens), {1, 30}));
   ExecutorInputs second_inputs;
   second_inputs.SetTextData(ExecutorTextData(std::move(second_buffer)));
-  EXPECT_THAT(executor->Prefill(second_inputs),
-              StatusIs(absl::StatusCode::kFailedPrecondition));
+  const absl::Status status = executor->Prefill(second_inputs);
+  EXPECT_THAT(status, StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_TRUE(IsContextLimitReachedError(status));
 }
 
 TEST(LlmLiteRtCompiledModelExecutorStaticTest, DecodeWithRunOptionsTest) {

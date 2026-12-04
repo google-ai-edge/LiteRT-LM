@@ -67,9 +67,9 @@
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
-#include "flatbuffers/verifier.h"  // from @flatbuffers
+#include "schema/core/litertlm_header.h"
 #include "schema/core/litertlm_header_schema_generated.h"
-#include "schema/core/litertlm_read.h"
+#include "schema/core/litertlm_section_info.h"
 #include "sync/sha256.h"
 
 namespace litert::lm::sync {
@@ -110,74 +110,12 @@ class HashingStreambuf : public std::streambuf {
   Sha256Hasher* hasher_;
 };
 
-struct SectionInfo {
-  size_t index = 0;
-  schema::AnySectionDataType data_type = schema::AnySectionDataType_NONE;
-  std::string model_type;
-  std::string sha256;
-  uint64_t begin_offset = 0;
-  uint64_t end_offset = 0;
-
-  uint64_t size() const {
-    return (end_offset >= begin_offset) ? (end_offset - begin_offset) : 0;
-  }
-};
-
-absl::StatusOr<std::vector<SectionInfo>> ExtractSections(
-    const schema::LiteRTLMMetaData* metadata) {
-  if (!metadata || !metadata->section_metadata() ||
-      !metadata->section_metadata()->objects()) {
-    return std::vector<SectionInfo>{};
-  }
-
-  std::vector<SectionInfo> sections;
-  const auto* objects = metadata->section_metadata()->objects();
-  sections.reserve(objects->size());
-
-  for (size_t i = 0; i < objects->size(); ++i) {
-    const auto* obj = objects->Get(i);
-    if (!obj) continue;
-
-    SectionInfo info;
-    info.index = i;
-    info.data_type = obj->data_type();
-    info.begin_offset = obj->begin_offset();
-    info.end_offset = obj->end_offset();
-
-    if (obj->items()) {
-      for (size_t j = 0; j < obj->items()->size(); ++j) {
-        const auto* item = obj->items()->Get(j);
-        if (!item || !item->key()) continue;
-        absl::string_view key = item->key()->string_view();
-
-        if (key == "sha256" &&
-            item->value_type() == schema::VData::VData_StringValue &&
-            item->value()) {
-          const auto* sv =
-              static_cast<const schema::StringValue*>(item->value());
-          if (sv && sv->value()) {
-            info.sha256 = sv->value()->str();
-          }
-        } else if (key == "model_type" &&
-                   item->value_type() == schema::VData::VData_StringValue &&
-                   item->value()) {
-          const auto* sv =
-              static_cast<const schema::StringValue*>(item->value());
-          if (sv && sv->value()) {
-            info.model_type = sv->value()->str();
-          }
-        }
-      }
-    }
-    sections.push_back(std::move(info));
-  }
-  return sections;
-}
+using ::litert::lm::schema::SectionInfo;
 
 absl::StatusOr<std::string> FetchRemoteHeaderBytes(
     const RangeFetcher& fetcher, uint64_t initial_fetch_size) {
-  if (initial_fetch_size < 32) {
-    initial_fetch_size = 32;
+  if (initial_fetch_size < schema::kLitertlmHeaderBeginByteOffset) {
+    initial_fetch_size = schema::kLitertlmHeaderBeginByteOffset;
   }
 
   std::ostringstream initial_stream(std::ios::binary);
@@ -189,29 +127,21 @@ absl::StatusOr<std::string> FetchRemoteHeaderBytes(
   }
 
   std::string buffer = initial_stream.str();
-  if (buffer.size() < 32) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("Remote header response is too short: ", buffer.size(),
-                     " bytes (expected at least 32 bytes)."));
+  absl::StatusOr<uint64_t> header_end_offset =
+      schema::ReadHeaderEndOffset(buffer);
+  if (!header_end_offset.ok()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Invalid remote header: ", header_end_offset.status().message()));
   }
-
-  if (buffer.substr(0, 8) != "LITERTLM") {
-    return absl::InvalidArgumentError(
-        "Remote file does not start with LITERTLM magic bytes.");
-  }
-
-  uint64_t header_end_offset = 0;
-  std::memcpy(&header_end_offset, buffer.data() + 24, sizeof(uint64_t));
-
-  if (header_end_offset < 36 || header_end_offset > kMaxHeaderBytes) {
+  if (*header_end_offset > kMaxHeaderBytes) {
     return absl::InvalidArgumentError(absl::StrFormat(
-        "Invalid header_end_offset %d (must be between 36 and %d bytes).",
-        header_end_offset, kMaxHeaderBytes));
+        "Invalid header_end_offset %d (must be at most %d bytes).",
+        *header_end_offset, kMaxHeaderBytes));
   }
 
-  if (buffer.size() < header_end_offset) {
+  if (buffer.size() < *header_end_offset) {
     std::ostringstream remainder_stream(std::ios::binary);
-    status = fetcher(buffer.size(), header_end_offset - 1, remainder_stream);
+    status = fetcher(buffer.size(), *header_end_offset - 1, remainder_stream);
     if (!status.ok()) {
       return absl::Status(
           status.code(),
@@ -221,14 +151,14 @@ absl::StatusOr<std::string> FetchRemoteHeaderBytes(
     buffer.append(remainder_stream.str());
   }
 
-  if (buffer.size() < header_end_offset) {
+  if (buffer.size() < *header_end_offset) {
     return absl::InternalError(
         absl::StrFormat("Fetched %d bytes, but header requires %d bytes.",
-                        buffer.size(), header_end_offset));
+                        buffer.size(), *header_end_offset));
   }
 
-  if (buffer.size() > header_end_offset) {
-    buffer.resize(header_end_offset);
+  if (buffer.size() > *header_end_offset) {
+    buffer.resize(*header_end_offset);
   }
 
   return buffer;
@@ -245,19 +175,13 @@ struct ParsedModelHeaders {
   std::string local_model_path;
 };
 
-bool IsValidSha256Hex(absl::string_view hex) {
-  if (hex.size() != 64) return false;
-  bool has_nonzero = false;
-  for (char c : hex) {
-    if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
-    if (c != '0') has_nonzero = true;
-  }
-  return has_nonzero;
-}
+// Returns true if `sha256` is a usable section hash. `SectionInfo::sha256` is
+// empty if the header has no hash or only the placeholder for the section.
+bool HasSha256(absl::string_view sha256) { return !sha256.empty(); }
 
 const SectionInfo* FindReusableLocalSection(
     const SectionInfo& r_sec, const std::vector<SectionInfo>& local_sections) {
-  if (!IsValidSha256Hex(r_sec.sha256)) {
+  if (!HasSha256(r_sec.sha256)) {
     return nullptr;
   }
   for (const auto& l_sec : local_sections) {
@@ -278,7 +202,7 @@ absl::Status VerifyFileSectionChecksums(
   }
   std::vector<char> buffer(kChunkSize);
   for (const auto& sec : sections) {
-    if (sec.size() == 0 || !IsValidSha256Hex(sec.sha256)) continue;
+    if (sec.size() == 0 || !HasSha256(sec.sha256)) continue;
     in.seekg(sec.begin_offset);
     if (!in) {
       return absl::DataLossError(absl::StrCat(
@@ -334,7 +258,7 @@ bool IsModelUpToDate(const ParsedModelHeaders& parsed,
         l_sec.model_type != r_sec.model_type ||
         l_sec.begin_offset != r_sec.begin_offset ||
         l_sec.end_offset != r_sec.end_offset || l_sec.size() != r_sec.size() ||
-        !IsValidSha256Hex(r_sec.sha256) ||
+        !HasSha256(r_sec.sha256) ||
         !absl::EqualsIgnoreCase(l_sec.sha256, r_sec.sha256)) {
       return false;
     }
@@ -366,56 +290,12 @@ bool IsModelUpToDate(const ParsedModelHeaders& parsed,
 
 absl::StatusOr<std::vector<SectionInfo>> ParseAndVerifyHeader(
     absl::string_view header_bytes) {
-  if (header_bytes.size() < 36) {
-    return absl::InvalidArgumentError(
-        "Header bytes shorter than 36 bytes (minimum required for metadata).");
+  absl::StatusOr<std::vector<SectionInfo>> sections =
+      schema::ParseSectionInfos(header_bytes);
+  if (!sections.ok()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Failed to parse LiteRT-LM header: ", sections.status().message()));
   }
-  if (header_bytes.substr(0, 8) != "LITERTLM") {
-    return absl::InvalidArgumentError(
-        "Header does not start with LITERTLM magic bytes.");
-  }
-  flatbuffers::Verifier verifier(
-      reinterpret_cast<const uint8_t*>(header_bytes.data() + 32),
-      header_bytes.size() - 32);
-  if (!schema::VerifyLiteRTLMMetaDataBuffer(verifier)) {
-    return absl::InvalidArgumentError("Corrupt LiteRT-LM FlatBuffer metadata.");
-  }
-
-  schema::LitertlmHeader header;
-  absl::Status status = schema::ReadHeaderFromLiteRTLM(
-      const_cast<char*>(header_bytes.data()), header_bytes.size(), &header);
-  if (!status.ok()) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("Failed to parse LiteRT-LM header: ", status.message()));
-  }
-  if (header.metadata == nullptr) {
-    return absl::InvalidArgumentError("Null metadata in LiteRT-LM header.");
-  }
-
-  auto sections_res = ExtractSections(header.metadata);
-  if (!sections_res.ok()) {
-    return sections_res.status();
-  }
-  std::vector<SectionInfo> sections = std::move(*sections_res);
-
-  // Validate that section offsets do not overlap and do not precede header:
-  std::vector<SectionInfo> sorted = sections;
-  std::sort(sorted.begin(), sorted.end(),
-            [](const SectionInfo& a, const SectionInfo& b) {
-              return a.begin_offset < b.begin_offset;
-            });
-  uint64_t prev_end = header_bytes.size();
-  for (const auto& sec : sorted) {
-    if (sec.begin_offset < header_bytes.size() ||
-        sec.end_offset < sec.begin_offset || sec.begin_offset < prev_end) {
-      return absl::InvalidArgumentError(absl::StrFormat(
-          "Malformed or overlapping section offset range: "
-          "header_size=%d, begin=%d, end=%d, prev_end=%d",
-          header_bytes.size(), sec.begin_offset, sec.end_offset, prev_end));
-    }
-    prev_end = sec.end_offset;
-  }
-
   return sections;
 }
 
@@ -426,23 +306,19 @@ bool ReadAndVerifyLocalHeader(absl::string_view local_model_path,
   if (!local_file.is_open()) {
     return false;
   }
-  std::string magic(8, '\0');
-  local_file.read(magic.data(), 8);
-  if (!local_file || magic != "LITERTLM") {
+  std::string prefix(schema::kLitertlmHeaderBeginByteOffset, '\0');
+  local_file.read(prefix.data(), prefix.size());
+  prefix.resize(local_file.gcount());
+  absl::StatusOr<uint64_t> local_header_end_offset =
+      schema::ReadHeaderEndOffset(prefix);
+  if (!local_header_end_offset.ok() ||
+      *local_header_end_offset > kMaxHeaderBytes ||
+      *local_header_end_offset > file_size) {
     return false;
   }
-  local_file.seekg(24);
-  uint64_t local_header_end_offset = 0;
-  local_file.read(reinterpret_cast<char*>(&local_header_end_offset),
-                  sizeof(uint64_t));
-  if (!local_file || local_header_end_offset < 36 ||
-      local_header_end_offset > kMaxHeaderBytes ||
-      local_header_end_offset > file_size) {
-    return false;
-  }
-  std::string header_bytes(local_header_end_offset, '\0');
+  std::string header_bytes(*local_header_end_offset, '\0');
   local_file.seekg(0);
-  local_file.read(header_bytes.data(), local_header_end_offset);
+  local_file.read(header_bytes.data(), *local_header_end_offset);
   if (!local_file) {
     return false;
   }
@@ -796,7 +672,7 @@ absl::Status AssembleDifferentialModel(
       }
 
       if (!read_error) {
-        if (!options.verify_checksums || !IsValidSha256Hex(r_sec.sha256) ||
+        if (!options.verify_checksums || !HasSha256(r_sec.sha256) ||
             absl::EqualsIgnoreCase(section_hasher.FinalHex(), r_sec.sha256)) {
           local_copy_succeeded = true;
         }
@@ -843,7 +719,7 @@ absl::Status AssembleDifferentialModel(
             r_sec.size(), written_size));
       }
 
-      if (options.verify_checksums && IsValidSha256Hex(r_sec.sha256)) {
+      if (options.verify_checksums && HasSha256(r_sec.sha256)) {
         std::string computed_sha = remote_hasher.FinalHex();
         if (!absl::EqualsIgnoreCase(computed_sha, r_sec.sha256)) {
           return absl::DataLossError(absl::StrFormat(
