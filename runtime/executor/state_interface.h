@@ -87,6 +87,11 @@ class StateInterface {
   // perform the operation asynchronously if the underlying buffers support
   // asynchronous operations.
   virtual absl::Status Clear() = 0;
+
+  // Zeroes out only recurrent (linear/conv attention) state buffers that cannot
+  // be masked by token position when starting a new sequence, leaving
+  // position-indexed KV cache buffers untouched.
+  virtual absl::Status ClearRecurrentState() { return Clear(); }
 };
 
 }  // namespace litert::lm
