@@ -2873,7 +2873,7 @@ LlmLiteRtCompiledModelExecutorStatic::VerifyDraft(
       static_cast<int>(executor_settings_.GetMaxNumTokens());
   if (current_step + static_cast<int>(draft_token_ids.size()) + 1 >
       max_num_tokens) {
-    return absl::ResourceExhaustedError(absl::StrCat(
+    return ContextLimitReachedError(absl::StrCat(
         "The draft of ", draft_token_ids.size(),
         " tokens leaves no room for the token after it in the context: ",
         current_step, " of ", max_num_tokens, " tokens are used."));
@@ -2882,7 +2882,7 @@ LlmLiteRtCompiledModelExecutorStatic::VerifyDraft(
   // stops at the end of the context.
   const int kv_cache_size = state_->GetNumEntries();
   if (!draft_verifier_->PassFits(pending.step, kv_cache_size)) {
-    return absl::ResourceExhaustedError(
+    return ContextLimitReachedError(
         absl::StrCat("No verify pass fits into the KV cache of ", kv_cache_size,
                      " entries at position ", pending.step, "."));
   }

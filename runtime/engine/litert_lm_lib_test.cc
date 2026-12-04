@@ -57,6 +57,7 @@
 #include "runtime/executor/ynnpack_mode.h"
 #include "runtime/proto/engine.pb.h"
 #include "runtime/proto/sampler_params.pb.h"
+#include "runtime/util/status_macros.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 #include "support/tokenizer/tokenizer.h"
 
@@ -540,10 +541,12 @@ TEST(LiteRtLmLibTest,
       "Hello world Hello world Hello world Hello world Hello world";
   settings.log_sink_file = log_sink_path.string();
 
+  const absl::Status overflow_status = RunLiteRtLm(settings);
   EXPECT_THAT(
-      RunLiteRtLm(settings),
-      StatusIs(absl::StatusCode::kInvalidArgument,
+      overflow_status,
+      StatusIs(absl::StatusCode::kResourceExhausted,
                testing::HasSubstr("Exceeding the maximum number of tokens")));
+  EXPECT_TRUE(IsContextLimitReachedError(overflow_status));
 
   // Verify the log sink was unregistered on the error return path.
   ABSL_LOG(INFO) << "PostErrorLogSinkSentinel";
@@ -569,10 +572,12 @@ TEST(LiteRtLmLibTest, RunLiteRtLmAsyncBenchmarkPrefillOverflowReturnsError) {
   settings.benchmark_prefill_tokens = 20;
   settings.benchmark_decode_tokens = 4;
 
+  const absl::Status benchmark_status = RunLiteRtLm(settings);
   EXPECT_THAT(
-      RunLiteRtLm(settings),
-      StatusIs(absl::StatusCode::kInvalidArgument,
+      benchmark_status,
+      StatusIs(absl::StatusCode::kResourceExhausted,
                testing::HasSubstr("Exceeding the maximum number of tokens")));
+  EXPECT_TRUE(IsContextLimitReachedError(benchmark_status));
 }
 
 // An Engine whose engine-wide `WaitUntilDone(timeout)` always reports that its
@@ -1623,8 +1628,7 @@ TEST(LiteRtLmLibTest, CreateEngineSettingsAppendChunksValidation) {
               StatusIs(absl::StatusCode::kInvalidArgument));
 
   // test_lm.litertlm's default template does not support incremental prefill.
-  EXPECT_THAT(RunLiteRtLm(valid),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(RunLiteRtLm(valid), StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(LiteRtLmLibTest, LogMultiPrefillBenchmarkMetricsToLogSink) {
@@ -1664,16 +1668,14 @@ TEST(LiteRtLmLibTest, LogMultiPrefillBenchmarkMetricsToLogSink) {
   ASSERT_TRUE(log_file.is_open());
   const std::string log_contents((std::istreambuf_iterator<char>(log_file)),
                                  std::istreambuf_iterator<char>());
-  EXPECT_THAT(
-      log_contents,
-      testing::HasSubstr(
-          "] Benchmark flags: "
-          "benchmark_prefill_tokens=256,benchmark_decode_tokens=256,"
-          "backend=gpu,append_chunks=4\n"));
+  EXPECT_THAT(log_contents,
+              testing::HasSubstr(
+                  "] Benchmark flags: "
+                  "benchmark_prefill_tokens=256,benchmark_decode_tokens=256,"
+                  "backend=gpu,append_chunks=4\n"));
   for (int i = 0; i < 5; ++i) {
-    EXPECT_THAT(
-        log_contents,
-        testing::HasSubstr(absl::StrCat("] Prefill speed turn ", i, ": ")));
+    EXPECT_THAT(log_contents, testing::HasSubstr(absl::StrCat(
+                                  "] Prefill speed turn ", i, ": ")));
   }
   EXPECT_THAT(log_contents, testing::HasSubstr("] Decode speed turn 0: "));
   EXPECT_THAT(log_contents,
@@ -1726,13 +1728,12 @@ TEST(LiteRtLmLibTest, RunSingleTurnConversationWithAppendChunks) {
     SCOPED_TRACE(absl::StrCat("async=", async_mode));
     LiteRtLmSettings settings = base_settings;
     settings.async = async_mode;
-    ASSERT_OK_AND_ASSIGN(
-        const ConversationConfig config,
-        ConversationConfig::Builder()
-            .SetSessionConfig(session_config)
-            .SetOverwritePromptTemplate(
-                PromptTemplate(kMultiPrefillTestTemplate))
-            .Build(*engine));
+    ASSERT_OK_AND_ASSIGN(const ConversationConfig config,
+                         ConversationConfig::Builder()
+                             .SetSessionConfig(session_config)
+                             .SetOverwritePromptTemplate(
+                                 PromptTemplate(kMultiPrefillTestTemplate))
+                             .Build(*engine));
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<Conversation> conversation,
                          Conversation::Create(*engine, config));
 

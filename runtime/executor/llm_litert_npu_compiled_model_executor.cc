@@ -1212,7 +1212,7 @@ LlmLiteRtNpuCompiledModelExecutor::DecodeLogits(
 
   ABSL_RETURN_IF_ERROR(CheckRingBufferRestored());
   if (current_step_ >= executor_settings_.GetMaxNumTokens()) {
-    return absl::ResourceExhaustedError("Reached maximum number of tokens.");
+    return ContextLimitReachedError("Reached maximum number of tokens.");
   }
 
   if (processed_tokens_.TokenCount() != current_step_) {
@@ -1484,7 +1484,7 @@ LlmLiteRtNpuCompiledModelExecutor::Decode(
   ABSL_RETURN_IF_ERROR(CheckRingBufferRestored());
 
   if (current_step_ >= executor_settings_.GetMaxNumTokens()) {
-    return absl::ResourceExhaustedError("Reached maximum number of tokens.");
+    return ContextLimitReachedError("Reached maximum number of tokens.");
   }
 
   if (processed_tokens_.TokenCount() != current_step_) {
@@ -1726,7 +1726,7 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::SwitchContextSizeIfRequired(
   }
 
   if (new_index == -1) {
-    return absl::InvalidArgumentError(
+    return ContextLimitReachedError(
         absl::StrCat("Required tokens (", required_tokens,
                      ") exceeds maximum supported NPU context size (",
                      sorted_supported_context_sizes_.back(), ")."));
@@ -1767,7 +1767,7 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::GrowDynamicKVCache(
   }
   const int max_num_tokens = executor_settings_.GetMaxNumTokens();
   if (required_tokens > max_num_tokens) {
-    return absl::InvalidArgumentError(
+    return ContextLimitReachedError(
         absl::StrCat("Required tokens (", required_tokens,
                      ") exceeds max_num_tokens (", max_num_tokens, ")."));
   }
@@ -1849,7 +1849,7 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::PrefillInternal(
     absl::string_view prefill_signature, absl::Span<const int> ids) {
   // 1. Validate actual token count against user-configured maximum tokens.
   if (current_step_ + ids.size() > executor_settings_.GetMaxNumTokens()) {
-    return absl::InvalidArgumentError(
+    return ContextLimitReachedError(
         absl::StrCat("Prefill length (", ids.size(), ") plus current step (",
                      current_step_, ") exceeds max sequence length (",
                      executor_settings_.GetMaxNumTokens(), ")."));
@@ -1876,7 +1876,7 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::PrefillInternal(
   // 4. Verify that the padded chunk fits in the active hardware context size.
   if (ActiveContextGroup().context_size > 0 &&
       current_step_ + runner_size > ActiveContextGroup().context_size) {
-    return absl::InvalidArgumentError(absl::StrCat(
+    return ContextLimitReachedError(absl::StrCat(
         "Padded prefill length (", runner_size, ") plus current step (",
         current_step_, ") exceeds NPU context size (",
         ActiveContextGroup().context_size, ")."));
@@ -1979,7 +1979,7 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::PrefillInternalFromEmbeddings(
   // 1. Validate actual token count against user-configured maximum tokens.
   if (current_step_ + seq_positions.size() >
       executor_settings_.GetMaxNumTokens()) {
-    return absl::InvalidArgumentError(absl::StrCat(
+    return ContextLimitReachedError(absl::StrCat(
         "Prefill length (", seq_positions.size(), ") plus current step (",
         current_step_, ") exceeds max sequence length (",
         executor_settings_.GetMaxNumTokens(), ")."));
@@ -2007,7 +2007,7 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::PrefillInternalFromEmbeddings(
   // 4. Verify that the padded chunk fits in the active hardware context size.
   if (ActiveContextGroup().context_size > 0 &&
       current_step_ + runner_size > ActiveContextGroup().context_size) {
-    return absl::InvalidArgumentError(absl::StrCat(
+    return ContextLimitReachedError(absl::StrCat(
         "Padded prefill length (", runner_size, ") plus current step (",
         current_step_, ") exceeds NPU context size (",
         ActiveContextGroup().context_size, ")."));
@@ -2171,7 +2171,7 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::PrefillCommonPipeline(
 absl::Status LlmLiteRtNpuCompiledModelExecutor::DecodeInternal(
     int step, std::shared_ptr<TokenData> token) {
   if (step >= executor_settings_.GetMaxNumTokens()) {
-    return absl::ResourceExhaustedError("Reached maximum number of tokens.");
+    return ContextLimitReachedError("Reached maximum number of tokens.");
   }
   LITERT_RETURN_IF_ERROR(SwitchContextSizeIfRequired(step + 1));
   int id = token->id();

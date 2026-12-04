@@ -38,6 +38,7 @@ class _FakeStatusCode:
   OK = 0
   INVALID_ARGUMENT = 3
   NOT_FOUND = 5
+  RESOURCE_EXHAUSTED = 8
   INTERNAL = 13
 
 
@@ -3719,6 +3720,32 @@ class ServeTest(parameterized.TestCase):
           error=_FakeLiteRtLmError(
               "Input sequence length exceeds max.",
               status_code=_FakeStatusCode.INVALID_ARGUMENT,
+          ),
+          expected_code=400,
+      ),
+      dict(
+          testcase_name="chat_completions_resource_exhausted",
+          path="/v1/chat/completions",
+          body={
+              "model": "gemma3-1b",
+              "messages": [{"role": "user", "content": "hi"}],
+              "stream": False,
+          },
+          failing_method="send_message_async",
+          error=_FakeLiteRtLmError(
+              "Input sequence length exceeds max.",
+              status_code=_FakeStatusCode.RESOURCE_EXHAUSTED,
+          ),
+          expected_code=400,
+      ),
+      dict(
+          testcase_name="responses_resource_exhausted",
+          path="/v1/responses",
+          body={"model": "gemma3-1b", "input": "hi", "stream": False},
+          failing_method="send_message",
+          error=_FakeLiteRtLmError(
+              "Input sequence length exceeds max.",
+              status_code=_FakeStatusCode.RESOURCE_EXHAUSTED,
           ),
           expected_code=400,
       ),

@@ -46,6 +46,7 @@
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/proto/token.pb.h"
+#include "runtime/util/status_macros.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 #include "support/tokenizer/tokenizer.h"
 
@@ -790,6 +791,32 @@ TEST(LlmDecisionEngineTest, RawStringJinjaTemplateAndErrorPaths) {
                        HasSubstr("does not fit in the context")));
 }
 
+TEST(LlmDecisionEngineTest, DependentTaskFailedPrefillIsTagged) {
+  auto fake_engine = std::make_shared<ScriptedScoringFakeEngine>(
+      MakeLetterMockTokenizer(),
+      std::vector<std::vector<float>>{
+          MakeLogitsVector(100, {{10, -5.0f}, {11, 10.0f}})},
+      MakeFakeEngineSettings(kSimpleChatTemplate, /*start_token_id=*/-1));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmDecisionEngine> engine,
+                       LlmDecisionEngine::Create(*fake_engine));
+  const std::vector<DecisionQuestion> questions = {
+      {.id = "q", .instructions = "Urgent?", .type = NoulQuestion{}}};
+
+  // An earlier task on the session failed, so the decision prefill was skipped.
+  fake_engine->SetPrefillTaskState(TaskState::kDependentTaskFailed);
+  absl::StatusOr<DecisionResponse> response = engine->Decide(
+      {.input = MakeTextContents({"Urgent"}), .questions = questions});
+  EXPECT_THAT(response, StatusIs(absl::StatusCode::kInternal));
+  EXPECT_TRUE(IsDependentTaskFailedError(response.status()));
+
+  // A prefill that failed by itself is not tagged.
+  fake_engine->SetPrefillTaskState(TaskState::kFailed);
+  response = engine->Decide(
+      {.input = MakeTextContents({"Urgent"}), .questions = questions});
+  EXPECT_THAT(response, StatusIs(absl::StatusCode::kInternal));
+  EXPECT_FALSE(IsDependentTaskFailedError(response.status()));
+}
+
 TEST(LlmDecisionEngineTest, VocabularyRangeAndUnmappedLetterErrors) {
   // Label 'B' maps to token 11, out of range for vocab_size = 11.
   auto small_vocab_engine = std::make_shared<ScriptedScoringFakeEngine>(
@@ -928,7 +955,7 @@ TEST(LlmDecisionEngineTest, RewindErrorFallsBackToFreshSession) {
   EXPECT_EQ(fake_engine->prefill_records()[2].start_step, 0);
 }
 
-TEST(LlmDecisionEngineTest, PromptLongerThanContextIsInvalidArgument) {
+TEST(LlmDecisionEngineTest, PromptLongerThanContextIsResourceExhausted) {
   ASSERT_OK_AND_ASSIGN(EngineSettings settings,
                        CreateRealEngineSettings(kTestLlmPath));
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmDecisionEngine> engine,
@@ -937,11 +964,14 @@ TEST(LlmDecisionEngineTest, PromptLongerThanContextIsInvalidArgument) {
   for (int i = 0; i < 200; ++i) {
     absl::StrAppend(&long_text, "word", i, " ");
   }
-  EXPECT_THAT(engine->Decide({.input = MakeTextContents({long_text}),
-                              .questions = {{.id = "q",
-                                             .instructions = "Urgent?",
-                                             .type = NoulQuestion{}}}}),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+  const absl::StatusOr<DecisionResponse> response = engine->Decide(
+      {.input = MakeTextContents({long_text}),
+       .questions = {
+           {.id = "q", .instructions = "Urgent?", .type = NoulQuestion{}}}});
+  EXPECT_THAT(response,
+              StatusIs(absl::StatusCode::kResourceExhausted,
+                       HasSubstr("does not fit in the context of the model")));
+  EXPECT_TRUE(IsContextLimitReachedError(response.status()));
 }
 
 TEST(LlmDecisionEngineTest, StripsLeadingBosStringEmittedByJinjaTemplate) {

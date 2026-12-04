@@ -455,16 +455,19 @@ class OpenAIHandler(util.CORSRequestHandler):
         )
     )
     if not self.wfile.closed and not self._headers_sent:
-      # Map runtime INVALID_ARGUMENT errors to HTTP 400, since they are mostly
-      # caused by the request (e.g. a too long prompt) and the OpenAI SDK treats
-      # HTTP 500 as a transient server failure and retries it. This is a
-      # heuristic: the runtime also reports some internal precondition failures
-      # as INVALID_ARGUMENT, so the full traceback is logged above.
-      is_invalid_argument = (
-          isinstance(e, litert_lm.LiteRtLmError)
-          and e.status_code == litert_lm.StatusCode.INVALID_ARGUMENT
+      # Map runtime INVALID_ARGUMENT and RESOURCE_EXHAUSTED errors to HTTP 400,
+      # since they are mostly caused by the request (e.g. a prompt exceeding
+      # the context window) and the OpenAI SDK treats HTTP 500 as a transient
+      # server failure and retries it. This is a heuristic: the runtime also
+      # reports some internal precondition or memory failures with these codes,
+      # so the full traceback is logged above.
+      is_client_error = isinstance(
+          e, litert_lm.LiteRtLmError
+      ) and e.status_code in (
+          litert_lm.StatusCode.INVALID_ARGUMENT,
+          litert_lm.StatusCode.RESOURCE_EXHAUSTED,
       )
-      code = 400 if is_invalid_argument else 500
+      code = 400 if is_client_error else 500
       try:
         self.send_error(code, "".join(traceback.format_exception_only(e)))
       except BrokenPipeError:

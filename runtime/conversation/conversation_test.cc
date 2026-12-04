@@ -60,6 +60,7 @@
 #include "runtime/executor/executor_stats.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/proto/llm_metadata.pb.h"
+#include "runtime/util/status_macros.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 #include "support/tokenizer/sentencepiece_tokenizer.h"
 #include "support/tokenizer/tokenizer.h"
@@ -532,10 +533,9 @@ TEST(ConversationConfigTest, DefaultEnableRewindingByBackend) {
                          build_for_settings(artisan_settings));
     EXPECT_TRUE(default_artisan_config.enable_rewinding());
 
-    ASSERT_OK_AND_ASSIGN(
-        GpuArtisanConfig gpu_artisan_config,
-        artisan_settings.GetMutableMainExecutorSettings()
-            .MutableBackendConfig<GpuArtisanConfig>());
+    ASSERT_OK_AND_ASSIGN(GpuArtisanConfig gpu_artisan_config,
+                         artisan_settings.GetMutableMainExecutorSettings()
+                             .MutableBackendConfig<GpuArtisanConfig>());
     gpu_artisan_config.use_autosized_ringbuffers = true;
     artisan_settings.GetMutableMainExecutorSettings().SetBackendConfig(
         gpu_artisan_config);
@@ -548,9 +548,8 @@ TEST(ConversationConfigTest, DefaultEnableRewindingByBackend) {
   // which save and restore the NPU executor's ring buffer KV cache), while
   // respecting an explicit SetEnableRewinding(true) override.
   {
-    ASSERT_OK_AND_ASSIGN(
-        auto npu_settings,
-        EngineSettings::CreateDefault(model_assets, Backend::NPU));
+    ASSERT_OK_AND_ASSIGN(auto npu_settings, EngineSettings::CreateDefault(
+                                                model_assets, Backend::NPU));
     ASSERT_OK_AND_ASSIGN(auto default_npu_config,
                          build_for_settings(npu_settings));
     EXPECT_FALSE(default_npu_config.enable_rewinding());
@@ -1105,8 +1104,9 @@ TEST_P(ConversationTest, SendMessageWhenContextIsFullFails) {
 
   // The next turn does not fit anymore. It must fail instead of returning an
   // empty response, and must not be added to the history.
-  EXPECT_THAT(conversation->SendMessage(user_message),
-              StatusIs(absl::StatusCode::kResourceExhausted));
+  auto second_turn = conversation->SendMessage(user_message);
+  EXPECT_THAT(second_turn, StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_TRUE(IsContextLimitReachedError(second_turn.status()));
   ASSERT_OK_AND_ASSIGN(int tokens_after_second_turn,
                        conversation->GetTokenCount());
   EXPECT_EQ(tokens_after_second_turn, 20);
@@ -1161,8 +1161,9 @@ TEST_P(ConversationTest, SendMessageNotFittingInContextFails) {
 
   // The message must be rejected instead of being written past the context
   // window, and must not be added to the history.
-  EXPECT_THAT(conversation->SendMessage(long_message),
-              StatusIs(absl::StatusCode::kResourceExhausted));
+  auto second_turn = conversation->SendMessage(long_message);
+  EXPECT_THAT(second_turn, StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_TRUE(IsContextLimitReachedError(second_turn.status()));
   ASSERT_OK_AND_ASSIGN(int tokens_after_second_turn,
                        conversation->GetTokenCount());
   EXPECT_EQ(tokens_after_second_turn, tokens_after_first_turn);
@@ -2859,12 +2860,12 @@ TEST_P(ConversationTest,
 
   EXPECT_CALL(*mock_session_ptr, SaveCheckpoint(testing::_)).Times(0);
   EXPECT_CALL(*mock_session_ptr, SaveContext(testing::_)).Times(0);
-  EXPECT_CALL(*mock_session_ptr,
-              RunPrefillAsync(
-                  ElementsAre(VariantWith<InputText>(testing::Property(
-                      &InputText::GetRawTextString,
-                      "<start_of_turn>user\nHow are you?<end_of_turn>\n"))),
-                  testing::_))
+  EXPECT_CALL(
+      *mock_session_ptr,
+      RunPrefillAsync(ElementsAre(VariantWith<InputText>(testing::Property(
+                          &InputText::GetRawTextString,
+                          "<start_of_turn>user\nHow are you?<end_of_turn>\n"))),
+                      testing::_))
       .WillOnce([](const std::vector<InputData>& contents,
                    absl::AnyInvocable<void(absl::StatusOr<Responses>)>
                        user_callback) {
@@ -3210,8 +3211,7 @@ TEST_P(ConversationTest, SendMessageAsync) {
 // SendMessageAsync callback. Those callbacks run while the decode task is still
 // registered as active in the execution manager, so these getters must never
 // wait for the session to become idle or they self-deadlock.
-TEST_P(ConversationTest,
-       SendMessageAsyncGettersInsideCallbackDoNotDeadlock) {
+TEST_P(ConversationTest, SendMessageAsyncGettersInsideCallbackDoNotDeadlock) {
   ASSERT_OK_AND_ASSIGN(auto model_assets,
                        ModelAssets::Create(GetTestdataPath(kTestLlmPath)));
   ASSERT_OK_AND_ASSIGN(auto engine_settings, EngineSettings::CreateDefault(
@@ -5065,9 +5065,8 @@ TEST_P(ConversationTest, SendMessageClosesChannelOpenedByPromptFirst) {
   std::unique_ptr<MockEngine> mock_engine =
       CreateMockEngine(std::move(mock_session));
 
-  std::vector<Channel> channels = {{.channel_name = "thought",
-                                    .start = "<think>\n",
-                                    .end = "\n</think>"}};
+  std::vector<Channel> channels = {
+      {.channel_name = "thought", .start = "<think>\n", .end = "\n</think>"}};
   ASSERT_OK_AND_ASSIGN(
       auto conversation_config,
       ConversationConfig::Builder()
@@ -5892,6 +5891,139 @@ TEST(AppendMessageTest, CancelProcessDuringSendMessageAsync) {
   EXPECT_TRUE(conversation->GetHistory().empty());
 }
 
+TEST(AppendMessageTest, DependentTaskFailedRemovesTurnFromHistory) {
+  // Set up mock Session.
+  auto mock_session = std::make_unique<MockSession>();
+  MockSession* mock_session_ptr = mock_session.get();
+  SessionConfig session_config = SessionConfig::CreateDefault();
+  session_config.SetStartTokenId(0);
+  session_config.GetMutableStopTokenIds().push_back({1});
+  *session_config.GetMutableLlmModelType().mutable_gemma3() = {};
+  session_config.SetApplyPromptTemplateInSession(false);
+  EXPECT_CALL(*mock_session_ptr, GetSessionConfig())
+      .WillRepeatedly(testing::ReturnRef(session_config));
+  ASSERT_OK_AND_ASSIGN(
+      auto tokenizer,
+      SentencePieceTokenizer::CreateFromFile(
+          (std::filesystem::path(::testing::SrcDir()) / kTestTokenizerPath)
+              .string()));
+
+  // Set up mock Engine.
+  auto mock_engine = std::make_unique<MockEngine>();
+  EXPECT_CALL(*mock_engine, CreateSession(testing::_))
+      .WillOnce(testing::Return(std::move(mock_session)));
+  EXPECT_CALL(*mock_engine, GetTokenizer())
+      .WillRepeatedly(testing::ReturnRef(*tokenizer));
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create(GetTestdataPath(kTestLlmPath)));
+  ASSERT_OK_AND_ASSIGN(auto engine_settings, EngineSettings::CreateDefault(
+                                                 model_assets, Backend::CPU));
+  EXPECT_CALL(*mock_engine, GetEngineSettings())
+      .WillRepeatedly(testing::ReturnRef(engine_settings));
+
+  std::string template_text =
+      ReadFile(GetTestdataPath(kGemma3ToolsMultiPrefillTemplatePath));
+
+  // Create Conversation.
+  ASSERT_OK_AND_ASSIGN(
+      auto conversation_config,
+      ConversationConfig::Builder()
+          .SetSessionConfig(session_config)
+          .SetOverwritePromptTemplate(PromptTemplate(template_text))
+          .SetPreface(JsonPreface{
+              .messages = {{{"role", "system"},
+                            {"content", "You are a helpful assistant."}}}})
+          .Build(*mock_engine));
+  ASSERT_OK_AND_ASSIGN(auto conversation,
+                       Conversation::Create(*mock_engine, conversation_config));
+
+  // An earlier task on the session failed, so the prefill of the appended
+  // message was skipped.
+  EXPECT_CALL(*mock_session_ptr, RunPrefillAsync(testing::_, testing::_))
+      .WillOnce([](const std::vector<InputData>& contents,
+                   absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                       user_callback) {
+        user_callback(Responses(TaskState::kDependentTaskFailed));
+        return nullptr;
+      });
+
+  absl::StatusOr<Message> response = conversation->SendMessage(
+      Message{{"role", "user"}, {"content", "Message 1"}},
+      {.has_pending_message = true});
+
+  EXPECT_THAT(response, StatusIs(absl::StatusCode::kInternal));
+  EXPECT_TRUE(IsDependentTaskFailedError(response.status()));
+  // The message was not prefilled, so it is not part of the conversation.
+  EXPECT_TRUE(conversation->GetHistory().empty());
+}
+
+TEST(ConversationTest, PrefillDependentTaskFailedRemovesTurnFromHistory) {
+  // Set up mock Session.
+  auto mock_session = std::make_unique<MockSession>();
+  MockSession* mock_session_ptr = mock_session.get();
+  SessionConfig session_config = SessionConfig::CreateDefault();
+  session_config.SetStartTokenId(0);
+  session_config.GetMutableStopTokenIds().push_back({1});
+  *session_config.GetMutableLlmModelType().mutable_gemma3() = {};
+  session_config.SetApplyPromptTemplateInSession(false);
+  EXPECT_CALL(*mock_session_ptr, GetSessionConfig())
+      .WillRepeatedly(testing::ReturnRef(session_config));
+  ASSERT_OK_AND_ASSIGN(
+      auto tokenizer,
+      SentencePieceTokenizer::CreateFromFile(
+          (std::filesystem::path(::testing::SrcDir()) / kTestTokenizerPath)
+              .string()));
+
+  // Set up mock Engine.
+  auto mock_engine = std::make_unique<MockEngine>();
+  EXPECT_CALL(*mock_engine, CreateSession(testing::_))
+      .WillOnce(testing::Return(std::move(mock_session)));
+  EXPECT_CALL(*mock_engine, GetTokenizer())
+      .WillRepeatedly(testing::ReturnRef(*tokenizer));
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create(GetTestdataPath(kTestLlmPath)));
+  ASSERT_OK_AND_ASSIGN(auto engine_settings, EngineSettings::CreateDefault(
+                                                 model_assets, Backend::CPU));
+  EXPECT_CALL(*mock_engine, GetEngineSettings())
+      .WillRepeatedly(testing::ReturnRef(engine_settings));
+
+  std::string template_text =
+      ReadFile(GetTestdataPath(kGemma3ToolsMultiPrefillTemplatePath));
+
+  // Create Conversation.
+  ASSERT_OK_AND_ASSIGN(
+      auto conversation_config,
+      ConversationConfig::Builder()
+          .SetSessionConfig(session_config)
+          .SetOverwritePromptTemplate(PromptTemplate(template_text))
+          .SetPreface(JsonPreface{
+              .messages = {{{"role", "system"},
+                            {"content", "You are a helpful assistant."}}}})
+          .Build(*mock_engine));
+  ASSERT_OK_AND_ASSIGN(auto conversation,
+                       Conversation::Create(*mock_engine, conversation_config));
+
+  // An earlier task on the session failed, so prefill for this turn was
+  // skipped and decode should not run.
+  EXPECT_CALL(*mock_session_ptr, RunPrefillAsync(testing::_, testing::_))
+      .WillOnce([](const std::vector<InputData>& contents,
+                   absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                       user_callback) {
+        user_callback(Responses(TaskState::kDependentTaskFailed));
+        return nullptr;
+      });
+  EXPECT_CALL(*mock_session_ptr, RunDecodeAsync(testing::_, testing::_))
+      .Times(0);
+
+  absl::StatusOr<Message> response = conversation->SendMessage(
+      Message{{"role", "user"}, {"content", "Message 1"}});
+
+  EXPECT_THAT(response, StatusIs(absl::StatusCode::kInternal));
+  EXPECT_TRUE(IsDependentTaskFailedError(response.status()));
+  // The message was not prefilled, so it is not part of the conversation.
+  EXPECT_TRUE(conversation->GetHistory().empty());
+}
+
 TEST(AppendMessageTest, Gemma4Sync) {
   // Set up mock Session.
   auto mock_session = std::make_unique<MockSession>();
@@ -6641,18 +6773,17 @@ TEST(ConversationAsyncLifecycleTest,
   engine_settings.GetMutableMainExecutorSettings().SetMaxNumTokens(32);
   ASSERT_OK_AND_ASSIGN(auto engine,
                        EngineFactory::CreateDefault(engine_settings));
-  ASSERT_OK_AND_ASSIGN(
-      auto config,
-      ConversationConfig::Builder()
-          .SetOverwritePromptTemplate(
-              PromptTemplate(kPromptTemplateWithOpenChannel))
-          .SetFilterChannelContentFromKvCache(true)
-          .SetChannels({litert::lm::Channel{
-              .channel_name = "thought",
-              .start = "<|channel>thought\n",
-              .end = "<channel|>",
-          }})
-          .Build(*engine));
+  ASSERT_OK_AND_ASSIGN(auto config,
+                       ConversationConfig::Builder()
+                           .SetOverwritePromptTemplate(
+                               PromptTemplate(kPromptTemplateWithOpenChannel))
+                           .SetFilterChannelContentFromKvCache(true)
+                           .SetChannels({litert::lm::Channel{
+                               .channel_name = "thought",
+                               .start = "<|channel>thought\n",
+                               .end = "<channel|>",
+                           }})
+                           .Build(*engine));
 
   // Turn 1: Closing the Conversation inside the terminal callback when
   // filter_channel_content_from_kv_cache is enabled (which schedules a

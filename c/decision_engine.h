@@ -205,9 +205,8 @@ void litert_lm_experimental_decision_engine_delete(
 //     non-empty text input, or the request breaks one of the rules above.
 //   - kLiteRtLmStatusUnimplemented if a question has more than 26 options or
 //     levels, or if an input is an image or audio.
-//   - kLiteRtLmStatusInvalidArgument or kLiteRtLmStatusResourceExhausted,
-//     depending on the backend, if the prompt of a question does not fit in
-//     the context window of the model (InvalidArgument on CPU).
+//   - kLiteRtLmStatusResourceExhausted if the prompt of a question does not fit
+//     in the context window of the model.
 //   - Otherwise the code of the runtime error that prevented the decision.
 //
 // Added in version 1.2.0.

@@ -133,6 +133,7 @@ cc_library(
         "//runtime/conversation/model_data_processor:config_registry",
         "//runtime/engine:io_types",
         "//runtime/executor:executor_stats",
+        "//runtime/util:litert_status_util",
     ],
 )
 
@@ -158,6 +159,7 @@ cc_test(
         "//runtime/conversation/model_data_processor:gemma3_data_processor_config",
         "//runtime/engine:io_types",
         "//runtime/executor:executor_stats",
+        "//runtime/util:litert_status_util",
         "//runtime/util:test_utils",
     ],
 )
@@ -389,6 +391,7 @@ cc_test(
         "//runtime/executor:executor_stats",
         "//runtime/executor:llm_executor_settings",
         "//runtime/proto:llm_metadata_cc_proto",
+        "//runtime/util:litert_status_util",
         "//runtime/util:test_utils",
         "//support/tokenizer",
         "//support/tokenizer:sentencepiece_tokenizer",
