@@ -71,9 +71,7 @@ describe('@litert-lm/core package', () => {
         model: TEST_MODEL_PATH,
         backend: Backend.CPU,
         activationDataType: ActivationDataType.FLOAT32,
-        mainExecutorSettings: {
-          maxNumTokens: 128,
-        },
+        maxNumTokens: 128,
       });
     }, 300_000);
 
@@ -86,6 +84,7 @@ describe('@litert-lm/core package', () => {
       expect(engine.settings.backend).toBe(Backend.CPU);
       expect(engine.settings.activationDataType)
           .toBe(ActivationDataType.FLOAT32);
+      expect(engine.settings.maxNumTokens).toBe(128);
       expect(engine.settings.mainExecutorSettings.maxNumTokens).toBe(128);
     });
 

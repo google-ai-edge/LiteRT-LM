@@ -317,22 +317,121 @@ describe('EngineSettings', () => {
        }
      });
 
-  it('round-trips maxNumImages', async () => {
-    const wasmSettings = unwrapWasmResult(
-        await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
-            modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU_ARTISAN));
-    fillWasmEngineSettingsFromEngineSettings(
-        wasmSettings, {
-          model: '/path/to/model',
-          backend: Backend.GPU_ARTISAN,
-          mainExecutorSettings: {maxNumImages: 3},
-        },
-        Backend.GPU_ARTISAN, liteRtLm.liteRtLmWasm);
-    expect(wasmEngineSettingsToEngineSettings(wasmSettings)
-               .mainExecutorSettings.maxNumImages)
-        .toBe(3);
-    wasmSettings.delete();
-  });
+  it('round-trips maxNumTokens from top-level and mainExecutorSettings',
+     async () => {
+       const wasmTopLevel = unwrapWasmResult(
+           await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
+               modelAssets, liteRtLm.liteRtLmWasm.Backend.CPU));
+       try {
+         fillWasmEngineSettingsFromEngineSettings(
+             wasmTopLevel, {
+               model: '/path/to/model',
+               backend: Backend.CPU,
+               maxNumTokens: 256,
+             },
+             Backend.CPU, liteRtLm.liteRtLmWasm);
+         const resolved = wasmEngineSettingsToEngineSettings(wasmTopLevel);
+         expect(resolved.maxNumTokens).toBe(256);
+         expect(resolved.mainExecutorSettings.maxNumTokens).toBe(256);
+       } finally {
+         wasmTopLevel.delete();
+       }
+
+       const wasmNested = unwrapWasmResult(
+           await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
+               modelAssets, liteRtLm.liteRtLmWasm.Backend.CPU));
+       try {
+         fillWasmEngineSettingsFromEngineSettings(
+             wasmNested, {
+               model: '/path/to/model',
+               backend: Backend.CPU,
+               mainExecutorSettings: {maxNumTokens: 512},
+             },
+             Backend.CPU, liteRtLm.liteRtLmWasm);
+         const resolved = wasmEngineSettingsToEngineSettings(wasmNested);
+         expect(resolved.maxNumTokens).toBe(512);
+         expect(resolved.mainExecutorSettings.maxNumTokens).toBe(512);
+       } finally {
+         wasmNested.delete();
+       }
+
+       const wasmBoth = unwrapWasmResult(
+           await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
+               modelAssets, liteRtLm.liteRtLmWasm.Backend.CPU));
+       try {
+         fillWasmEngineSettingsFromEngineSettings(
+             wasmBoth, {
+               model: '/path/to/model',
+               backend: Backend.CPU,
+               maxNumTokens: 1024,
+               mainExecutorSettings: {maxNumTokens: 512},
+             },
+             Backend.CPU, liteRtLm.liteRtLmWasm);
+         const resolved = wasmEngineSettingsToEngineSettings(wasmBoth);
+         expect(resolved.maxNumTokens).toBe(1024);
+         expect(resolved.mainExecutorSettings.maxNumTokens).toBe(1024);
+       } finally {
+         wasmBoth.delete();
+       }
+     });
+
+  it('round-trips maxNumImages from top-level and mainExecutorSettings',
+     async () => {
+       const wasmTopLevel = unwrapWasmResult(
+           await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
+               modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU_ARTISAN));
+       try {
+         fillWasmEngineSettingsFromEngineSettings(
+             wasmTopLevel, {
+               model: '/path/to/model',
+               backend: Backend.GPU_ARTISAN,
+               maxNumImages: 5,
+             },
+             Backend.GPU_ARTISAN, liteRtLm.liteRtLmWasm);
+         const resolved = wasmEngineSettingsToEngineSettings(wasmTopLevel);
+         expect(resolved.maxNumImages).toBe(5);
+         expect(resolved.mainExecutorSettings.maxNumImages).toBe(5);
+       } finally {
+         wasmTopLevel.delete();
+       }
+
+       const wasmSettings = unwrapWasmResult(
+           await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
+               modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU_ARTISAN));
+       try {
+         fillWasmEngineSettingsFromEngineSettings(
+             wasmSettings, {
+               model: '/path/to/model',
+               backend: Backend.GPU_ARTISAN,
+               mainExecutorSettings: {maxNumImages: 3},
+             },
+             Backend.GPU_ARTISAN, liteRtLm.liteRtLmWasm);
+         const resolved = wasmEngineSettingsToEngineSettings(wasmSettings);
+         expect(resolved.maxNumImages).toBe(3);
+         expect(resolved.mainExecutorSettings.maxNumImages).toBe(3);
+       } finally {
+         wasmSettings.delete();
+       }
+
+       const wasmBoth = unwrapWasmResult(
+           await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
+               modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU_ARTISAN));
+       try {
+         fillWasmEngineSettingsFromEngineSettings(
+             wasmBoth, {
+               model: '/path/to/model',
+               backend: Backend.GPU_ARTISAN,
+               maxNumImages: 7,
+               mainExecutorSettings: {maxNumImages: 3},
+             },
+             Backend.GPU_ARTISAN, liteRtLm.liteRtLmWasm);
+         const resolved = wasmEngineSettingsToEngineSettings(wasmBoth);
+         expect(resolved.maxNumImages).toBe(7);
+         expect(resolved.mainExecutorSettings.maxNumImages).toBe(7);
+       } finally {
+         wasmBoth.delete();
+       }
+     });
 
   it('round-trips multimodal vision settings', async () => {
     const wasmSettings = unwrapWasmResult(

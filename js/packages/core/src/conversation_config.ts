@@ -172,7 +172,7 @@ export declare interface Message {
    * - 'stop': the model finished its response, or the response reached
    *   `SessionConfig.maxOutputTokens`.
    * - 'max_tokens': the conversation filled the engine's context window
-   *   (`mainExecutorSettings.maxNumTokens`), which cut the response off.
+   *   (`EngineSettings.maxNumTokens`), which cut the response off.
    * - 'appended': the message was appended without a response.
    */
   finish_reason?: 'stop'|'max_tokens'|'appended';

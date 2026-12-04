@@ -90,9 +90,7 @@ const engineSettings = {
   model: 'url/path/to/model.litertlm',
 
   // You can configure context length and other settings here
-  mainExecutorSettings: {
-    maxNumTokens: 8192,
-  },
+  maxNumTokens: 8192,
 } satisfies EngineSettings;
 
 const engine = await Engine.create(engineSettings);
@@ -201,7 +199,7 @@ the stream, which has no content. `finish_reason` is one of:
 *   `'stop'`: the model finished its response, or the response reached
     `SessionConfig.maxOutputTokens`.
 *   `'max_tokens'`: the conversation filled the engine's context window
-    (`mainExecutorSettings.maxNumTokens`), which cut the response off.
+    (`EngineSettings.maxNumTokens`), which cut the response off.
 *   `'appended'`: the message was appended without a response.
 
 The final message also has an `executor_stats` property with statistics about
