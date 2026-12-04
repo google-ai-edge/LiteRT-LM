@@ -350,7 +350,7 @@ export class ChatSessionStore {
     this.storage.removeItem('litertlm-active-conv-id');
     this.messages = [];
     if (this.activeConversation) {
-      await this.activeConversation.delete();
+      await this.activeConversation.close();
       this.activeConversation = null;
     }
     this.updateStatus(getIdleStatus(Boolean(this.modelLoader.engine)));
@@ -376,7 +376,7 @@ export class ChatSessionStore {
       }
 
       if (this.activeConversation) {
-        await this.activeConversation.delete();
+        await this.activeConversation.close();
         this.activeConversation = null;
       }
 
@@ -498,7 +498,7 @@ export class ChatSessionStore {
     this.updateStatus('Creating conversation session...');
 
     if (this.activeConversation) {
-      await this.activeConversation.delete();
+      await this.activeConversation.close();
       this.activeConversation = null;
     }
 
@@ -796,7 +796,7 @@ export class ChatSessionStore {
       if (this.isCancelled) {
         try {
           if (this.activeConversation) {
-            await this.activeConversation.delete();
+            await this.activeConversation.close();
           }
           this.activeConversation = null;
           await this.createConversationSession();
@@ -849,7 +849,7 @@ export class ChatSessionStore {
     this.commitActiveChatHistory();
 
     if (this.activeConversation) {
-      await this.activeConversation.delete();
+      await this.activeConversation.close();
       this.activeConversation = null;
     }
 
@@ -873,7 +873,7 @@ export class ChatSessionStore {
     this.commitActiveChatHistory();
 
     if (this.activeConversation) {
-      await this.activeConversation.delete();
+      await this.activeConversation.close();
       this.activeConversation = null;
     }
 

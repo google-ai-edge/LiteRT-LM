@@ -15,6 +15,8 @@
  */
 
 
+import {AutoToolChat, Engine} from '@litert-lm/core';
+
 import {devHooks, LlmChatStateController} from './state_controller.js';
 import {ModelLoaderService} from './stores/model_loader_service.js';
 
@@ -90,4 +92,36 @@ describe('LlmChatStateController', () => {
 
     expect(controller.chatSession.activeSavedConvId).toBe('saved');
   });
+
+  it('closes active conversation and engine on disconnect and logs close errors',
+     async () => {
+       const convError = new Error('conv close failed');
+       const engineError = new Error('engine close failed');
+       const convClose =
+           jasmine.createSpy('convClose').and.rejectWith(convError);
+       const engineClose =
+           jasmine.createSpy('engineClose').and.rejectWith(engineError);
+       const consoleErrorSpy = spyOn(console, 'error');
+
+       controller.chatSession.activeConversation = {
+         close: convClose,
+       } as unknown as AutoToolChat;
+       controller.modelLoader.engine = {
+         close: engineClose,
+       } as unknown as Engine;
+
+       controller.hostDisconnected();
+       await Promise.resolve();
+
+       expect(convClose).toHaveBeenCalledTimes(1);
+       expect(engineClose).toHaveBeenCalledTimes(1);
+       expect(controller.chatSession.activeConversation).toBeNull();
+       expect(controller.modelLoader.engine).toBeNull();
+       expect(consoleErrorSpy)
+           .toHaveBeenCalledWith(
+               '[LiteRT-LM] Failed to close conversation:', convError);
+       expect(consoleErrorSpy)
+           .toHaveBeenCalledWith(
+               '[LiteRT-LM] Failed to close engine:', engineError);
+     });
 });

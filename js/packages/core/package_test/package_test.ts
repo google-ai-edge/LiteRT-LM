@@ -55,7 +55,7 @@ describe('@litert-lm/core package', () => {
     try {
       const engine =
           await Engine.create({model: invalidModel, backend: Backend.CPU});
-      await engine.delete();
+      await engine.close();
     } catch (e) {
       error = e;
     }
@@ -78,7 +78,7 @@ describe('@litert-lm/core package', () => {
     }, 300_000);
 
     afterAll(async () => {
-      await engine?.delete();
+      await engine?.close();
     });
 
     it('creates an Engine with the requested settings', () => {
@@ -99,10 +99,23 @@ describe('@litert-lm/core package', () => {
           expect(texts.length).toBeGreaterThan(0);
           expect(texts[0].length).toBeGreaterThan(0);
         } finally {
-          responses.delete();
+          responses.close();
         }
       } finally {
-        await session.delete();
+        await session.close();
+      }
+    });
+
+    it('closes Session and Responses idempotently', async () => {
+      const session = await engine.createSession();
+      try {
+        await session.runPrefill(['Hello']);
+        const responses = await session.runDecode();
+        responses.close();
+        responses.close();
+      } finally {
+        await session.close();
+        await session.close();
       }
     });
   });

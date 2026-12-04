@@ -35,11 +35,12 @@ export interface ChatInterface {
    * Cancels any ongoing generation.
    *
    * Reusing the chat after cancelling an ongoing generation is not supported;
-   * call `delete()` instead.
+   * call `close()` instead.
    */
   cancel(): void;
   getHistory(): Message[]|Promise<Message[]>;
   getTokenCount(): Promise<number>;
   getBenchmarkInfo(): Promise<BenchmarkInfo>;
-  delete(): Promise<void>;
+  /** Closes the chat and releases its native resources. Idempotent. */
+  close(): Promise<void>;
 }

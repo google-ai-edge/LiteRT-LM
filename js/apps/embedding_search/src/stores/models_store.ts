@@ -200,7 +200,7 @@ export class ModelsStore {
     this.loadedModelName = null;
     this.loadTimeSec = null;
     try {
-      await engine.delete();
+      await engine.close();
     } catch (_) {}
     this.onStatusChange('Model unloaded.');
     this.onUpdate();
@@ -273,7 +273,7 @@ export class ModelsStore {
 
       if (this.engine) {
         try {
-          await this.engine.delete();
+          await this.engine.close();
         } catch (_) {}
         this.engine = null;
         this.loadedModelName = null;
@@ -289,7 +289,7 @@ export class ModelsStore {
       });
       if (abort.signal.aborted) {
         try {
-          await engine.delete();
+          await engine.close();
         } catch (_) {}
         throw abortError();
       }

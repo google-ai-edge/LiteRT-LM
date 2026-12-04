@@ -145,4 +145,44 @@ describe('Session', () => {
     mockWasmSession.runPrefill.and.returnValue(Promise.resolve());
     await expectAsync(session.runPrefill(['test'])).toBeResolved();
   });
+
+  it('closes session and responses idempotently', async () => {
+    const session = new Session(mockWasmSession, mockMutexes);
+    const mockResponses =
+        jasmine.createSpyObj('WasmResponses', ['getTexts', 'delete']);
+    mockWasmSession.runDecode.and.resolveTo(mockResponses);
+
+    const responses = await session.runDecode();
+    responses.close();
+    responses.close();
+    expect(mockResponses.delete).toHaveBeenCalledTimes(1);
+
+    await session.close();
+    await session.close();
+    expect(mockWasmSession.delete).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects operations and no-ops cancel() after close()', async () => {
+    const session = new Session(mockWasmSession, mockMutexes);
+    const mockResponses =
+        jasmine.createSpyObj('WasmResponses', ['getTexts', 'delete']);
+    mockWasmSession.runDecode.and.resolveTo(mockResponses);
+
+    const responses = await session.runDecode();
+    responses.close();
+    expect(() => responses.getTexts()).toThrowError('Responses is closed.');
+    expect(mockResponses.getTexts).not.toHaveBeenCalled();
+
+    await session.close();
+    session.cancel();
+    expect(mockWasmSession.cancelProcess).not.toHaveBeenCalled();
+    await expectAsync(session.runPrefill(['hi']))
+        .toBeRejectedWithError('Session is closed.');
+    await expectAsync(session.runDecode())
+        .toBeRejectedWithError('Session is closed.');
+    await expectAsync(session.clone())
+        .toBeRejectedWithError('Session is closed.');
+    expect(mockWasmSession.runPrefill).not.toHaveBeenCalled();
+    expect(mockWasmSession.clone).not.toHaveBeenCalled();
+  });
 });

@@ -20,6 +20,8 @@ import {Responses as WasmResponses, Session as WasmSession, unwrapWasmResult} fr
 import {consumeEmscriptenVectorToArray} from './wasm_utils.js';
 
 const BUSY_MESSAGE = 'Session is busy. An operation is already in progress.';
+const CLOSED_MESSAGE = 'Session is closed.';
+const RESPONSES_CLOSED_MESSAGE = 'Responses is closed.';
 
 /**
  * LiteRT-LM Session
@@ -27,6 +29,7 @@ const BUSY_MESSAGE = 'Session is busy. An operation is already in progress.';
 export class Session {
   readonly config: ResolvedSessionConfig;
   private isBusy = false;
+  private isClosed = false;
 
   constructor(private readonly session: WasmSession, private readonly mutexes: {
     executor: Mutex;
@@ -43,6 +46,9 @@ export class Session {
     this.isBusy = true;
     try {
       await this.mutexes.executor.acquireAndRun(async () => {
+        if (this.isClosed) {
+          throw new Error(CLOSED_MESSAGE);
+        }
         unwrapWasmResult(await this.session.runPrefill(inputs));
       });
     } finally {
@@ -57,6 +63,9 @@ export class Session {
     this.isBusy = true;
     try {
       return await this.mutexes.executor.acquireAndRun(async () => {
+        if (this.isClosed) {
+          throw new Error(CLOSED_MESSAGE);
+        }
         const wasmResponses: WasmResponses =
             unwrapWasmResult(await this.session.runDecode());
         return new Responses(wasmResponses);
@@ -71,11 +80,12 @@ export class Session {
    *
    * Reusing a `Session` after cancelling an ongoing operation is not
    * supported: the underlying session is left in a cancelled state and
-   * subsequent operations may fail. Call `delete()` and create a new `Session`
+   * subsequent operations may fail. Call `close()` and create a new `Session`
    * instead, or call `clone()` before starting an operation that may be
    * cancelled to preserve its state.
    */
   cancel() {
+    if (this.isClosed) return;
     this.session.cancelProcess();
   }
 
@@ -90,6 +100,9 @@ export class Session {
     this.isBusy = true;
     try {
       return await this.mutexes.executor.acquireAndRun(() => {
+        if (this.isClosed) {
+          throw new Error(CLOSED_MESSAGE);
+        }
         const wasmClonedSession = unwrapWasmResult(this.session.clone());
         return new Session(wasmClonedSession, this.mutexes);
       });
@@ -98,22 +111,33 @@ export class Session {
     }
   }
 
-  async delete(): Promise<void> {
+  /** Closes the session and releases its native resources. Idempotent. */
+  async close(): Promise<void> {
     await this.mutexes.executor.acquireAndRun(() => {
+      if (this.isClosed) return;
+      this.isClosed = true;
       this.session.delete();
     });
   }
 }
 
 class Responses {
+  private isClosed = false;
+
   constructor(private readonly responses: WasmResponses) {}
 
   getTexts(): string[] {
+    if (this.isClosed) {
+      throw new Error(RESPONSES_CLOSED_MESSAGE);
+    }
     const texts = this.responses.getTexts();
     return consumeEmscriptenVectorToArray(texts);
   }
 
-  delete() {
+  /** Closes the responses object and releases its native resources. Idempotent. */
+  close(): void {
+    if (this.isClosed) return;
+    this.isClosed = true;
     this.responses.delete();
   }
 }
