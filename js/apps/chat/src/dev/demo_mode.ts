@@ -464,12 +464,14 @@ class DemoConversation implements ChatInterface {
 
   async getBenchmarkInfo() {
     return {
+      initTimeInSecond: 0.38,
       lastPrefillTokensPerSecond: 612.4,
       lastPrefillTokenCount: this.lastPromptTokens,
       lastDecodeTokensPerSecond: 54.8,
       lastDecodeTokenCount: this.lastDecodeTokens,
       timeToFirstTokenInSecond: 0.08,
       initToFirstTokenTimeInSecond: 0.58,
+      maxNumTokens: 4096,
       mtpRounds: 0,
       mtpDraftedTokens: 0,
       mtpAcceptedTokens: 0,

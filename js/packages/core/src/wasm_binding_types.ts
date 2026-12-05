@@ -616,12 +616,22 @@ export declare interface Conversation extends Deletable {
 
 /** Benchmark metadata for tracking decoding efficiency. */
 export declare interface BenchmarkInfo {
+  /**
+   * Time in seconds to create the engine (session and conversation creation are
+   * not included), or 0 if not reported.
+   */
+  initTimeInSecond: number;
   lastPrefillTokensPerSecond: number;
   lastPrefillTokenCount: number;
   lastDecodeTokensPerSecond: number;
   lastDecodeTokenCount: number;
   timeToFirstTokenInSecond: number;
   initToFirstTokenTimeInSecond: number;
+  /**
+   * Max number of tokens (KV cache size) used by the engine, or 0 before the
+   * first prefill or if not reported.
+   */
+  maxNumTokens: number;
   /**
    * Number of speculative decoding (MTP) rounds, accumulated over all decode
    * turns since the first decode turn.

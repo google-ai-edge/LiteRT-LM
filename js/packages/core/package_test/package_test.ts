@@ -24,7 +24,7 @@
  * They only use the CPU backend so that they can run without a GPU.
  */
 
-import {ActivationDataType, Backend, Engine, LiteRtLm, loadLiteRtLm, unloadLiteRtLm} from '@litert-lm/core';
+import {ActivationDataType, Backend, type BenchmarkInfo, Engine, LiteRtLm, loadLiteRtLm, unloadLiteRtLm} from '@litert-lm/core';
 // Placeholder for internal dependency on trusted resource url
 
 const TEST_MODEL_PATH = '/testdata/test_lm.litertlm';
@@ -72,6 +72,7 @@ describe('@litert-lm/core package', () => {
         backend: Backend.CPU,
         activationDataType: ActivationDataType.FLOAT32,
         maxNumTokens: 128,
+        benchmarkEnabled: true,
       });
     }, 300_000);
 
@@ -117,5 +118,23 @@ describe('@litert-lm/core package', () => {
         await session.close();
       }
     });
+
+    it('reports initTimeInSecond and maxNumTokens in BenchmarkInfo',
+       async () => {
+         const conversation = await engine.createConversation(
+             {sessionConfig: {maxOutputTokens: 4}});
+         try {
+           await conversation.sendMessage('Hello');
+           const info: BenchmarkInfo = await conversation.getBenchmarkInfo();
+           expect(info.initTimeInSecond).toBeGreaterThan(0);
+           expect(info.initToFirstTokenTimeInSecond)
+               .toBeGreaterThan(info.initTimeInSecond);
+           expect(info.maxNumTokens).toBe(128);
+           expect(info.lastPrefillTokenCount).toBeGreaterThan(0);
+           expect(info.lastDecodeTokenCount).toBeGreaterThan(0);
+         } finally {
+           await conversation.close();
+         }
+       });
   });
 });

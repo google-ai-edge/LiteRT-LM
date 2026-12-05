@@ -97,12 +97,14 @@ export class ConversationFake implements ChatInterface {
 
   async getBenchmarkInfo(): Promise<BenchmarkInfo> {
     return {
+      initTimeInSecond: 0,
       lastPrefillTokensPerSecond: 0,
       lastPrefillTokenCount: 0,
       lastDecodeTokensPerSecond: 0,
       lastDecodeTokenCount: 0,
       timeToFirstTokenInSecond: 0,
       initToFirstTokenTimeInSecond: 0,
+      maxNumTokens: 0,
       mtpRounds: 0,
       mtpDraftedTokens: 0,
       mtpAcceptedTokens: 0,
