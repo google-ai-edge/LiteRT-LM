@@ -426,6 +426,13 @@ def _setup_lib_signatures(lib):
       ctypes.c_void_p,
       ctypes.c_bool,
   ]
+  lib.litert_lm_engine_settings_set_gpu_enable_metal_residency_set.restype = (
+      ctypes.c_int
+  )
+  lib.litert_lm_engine_settings_set_gpu_enable_metal_residency_set.argtypes = [
+      ctypes.c_void_p,
+      ctypes.c_bool,
+  ]
 
   lib.litert_lm_engine_settings_set_lora_rank.restype = ctypes.c_int
   lib.litert_lm_engine_settings_set_lora_rank.argtypes = [

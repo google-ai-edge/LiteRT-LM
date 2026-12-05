@@ -199,6 +199,13 @@ class Benchmark(interfaces.AbstractBenchmark):
               settings,
               self.enable_ynnpack,
           )
+        if self.gpu_enable_metal_residency_set is not None:
+          call_checked(
+              lib,
+              "litert_lm_engine_settings_set_gpu_enable_metal_residency_set",
+              settings,
+              self.gpu_enable_metal_residency_set,
+          )
 
         self._engine_ptr = create_checked(
             lib, "litert_lm_engine_create", settings
