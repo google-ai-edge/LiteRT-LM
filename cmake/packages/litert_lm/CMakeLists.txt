@@ -23,6 +23,8 @@ cmake_minimum_required(VERSION 3.25 FATAL_ERROR)
 
 project(LiteRT-LM LANGUAGES C CXX)
 
+include("${CMAKE_CURRENT_LIST_DIR}/../../modules/litertlm_platform.cmake")
+
 # --- CMake Settings ---
 if(NOT CMAKE_CXX_STANDARD)
     set(CMAKE_CXX_STANDARD 20)
@@ -31,7 +33,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.20 CACHE STRING "Required CMake policy version" FORCE)
+if(NOT MSVC)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fpermissive" CACHE STRING "Required CXX flags" FORCE)
+endif()
 
 if(CMAKE_CROSSCOMPILING)
   set(_litertlm_cross_compile "ON")
@@ -43,7 +47,9 @@ set(LITERTLM_CROSSCOMPILING "${_litertlm_cross_compile}" CACHE INTERNAL "LiteRTL
 
 set(ENV{VIRTUAL_ENV} "${LITERTLM_VENV_DIR}")
 
-if(LITERTLM_CROSSCOMPILING)
+if(LITERTLM_CROSSCOMPILING OR WIN32)
+  # Windows: litert_lm_main does not embed Python, and the import library of
+  # the host interpreter may not match the target architecture.
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   set(PYTHON3_LIB "")
 else()
@@ -145,6 +151,65 @@ if(DEFINED LITERTLM_RUST_LINKER_OVERRIDE AND DEFINED LITERTLM_CORROSION_LINKER_V
   message(STATUS "[LiteRTLM] Routing Rust Corrosion Linker: ${LITERTLM_RUST_LINKER_OVERRIDE}")
 endif()
 
+# --- Windows (MSVC ABI: cl.exe or clang-cl)
+if(MSVC)
+  # Defer missing-archive pruning to windows_write_link_rsp.cmake and keep
+  # checked-in Linux target maps untouched.
+  set(LITERTLM_TARGET_MAP_PRUNE_MISSING OFF)
+  set(LITERTLM_GENERATE_TARGET_MAP OFF)
+
+  # Fail early if the VS developer shell compiler does not match target arch.
+  if(LITERTLM_WINDOWS_TARGET_ARCH AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID)
+    litertlm_windows_normalize_arch("${LITERTLM_WINDOWS_TARGET_ARCH}" _litertlm_expected_arch)
+    litertlm_windows_normalize_arch("${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}" _litertlm_actual_arch)
+    if(NOT _litertlm_expected_arch STREQUAL _litertlm_actual_arch)
+      message(FATAL_ERROR
+        "[LiteRTLM] ${CMAKE_CXX_COMPILER} targets ${CMAKE_CXX_COMPILER_ARCHITECTURE_ID} "
+        "but the build targets ${LITERTLM_WINDOWS_TARGET_ARCH}. Run the build from a "
+        "Visual Studio developer shell for ${LITERTLM_WINDOWS_TARGET_ARCH}.")
+    endif()
+  endif()
+
+  # Pin Corrosion's Rust target to match the C++ target architecture.
+  if(NOT LITERTLM_RUST_TARGET)
+    litertlm_windows_normalize_arch("${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}" _litertlm_rust_arch)
+    if(_litertlm_rust_arch STREQUAL "ARM64")
+      set(LITERTLM_RUST_TARGET "aarch64-pc-windows-msvc" CACHE STRING
+          "Rust target triple (e.g., aarch64-linux-android). Leave empty for host." FORCE)
+    elseif(_litertlm_rust_arch STREQUAL "x64")
+      set(LITERTLM_RUST_TARGET "x86_64-pc-windows-msvc" CACHE STRING
+          "Rust target triple (e.g., aarch64-linux-android). Leave empty for host." FORCE)
+    endif()
+  endif()
+  if(LITERTLM_RUST_TARGET)
+    set(Rust_CARGO_TARGET "${LITERTLM_RUST_TARGET}" CACHE STRING
+        "Rust target triple used by Corrosion" FORCE)
+    message(STATUS "[LiteRTLM] Rust target: ${LITERTLM_RUST_TARGET}")
+  endif()
+
+  set(LITERTLM_EP_PLATFORM_ARGS
+      "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
+      "-DCMAKE_MSVC_RUNTIME_LIBRARY=${CMAKE_MSVC_RUNTIME_LIBRARY}"
+      "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW"
+      "-DCMAKE_C_FLAGS=${CMAKE_C_FLAGS}"
+      "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
+  )
+  set(LITERTLM_EP_GENERATOR_ARGS "-G" "${CMAKE_GENERATOR}")
+  if(CMAKE_MAKE_PROGRAM)
+    list(APPEND LITERTLM_EP_GENERATOR_ARGS "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}")
+  endif()
+endif()
+
+set(LITERTLM_EP_BUILD_ARGS "")
+if(WIN32 OR CMAKE_GENERATOR MATCHES "Ninja")
+  # Projects with `CONFIGURE_COMMAND cmake -E env ...` default BUILD_COMMAND to
+  # `make`, which fails under Ninja/Windows; keep `make` on Unix Makefiles.
+  set(LITERTLM_EP_BUILD_ARGS
+    BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR>
+    INSTALL_COMMAND ${CMAKE_COMMAND} --install <BINARY_DIR>
+  )
+endif()
+
 set(LITERTLM_PROTO_FILES
   "${LITERTLM_PROJECT_ROOT}/runtime/proto/any2any_metadata.proto"
   "${LITERTLM_PROJECT_ROOT}/runtime/proto/any2any_model_type.proto"
@@ -239,7 +304,9 @@ option(LITERTLM_BUILD_TARGETS
     ON)
 
 # --- Compiler Flags
+if(NOT MSVC)
 add_compile_options("-fpermissive")
+endif()
 
 # --- Optional
 option(_unverified_targets "Builds executables that are still in progress" OFF)
@@ -252,8 +319,11 @@ set(ZLIB_INSTALL OFF CACHE BOOL "" FORCE)
 include(ExternalProject)
 
 file(READ "${CMAKE_ROOT}/Modules/ExternalProject.cmake" _ep_content)
-string(REPLACE "\${CMAKE_CURRENT_LIST_DIR}" "${CMAKE_ROOT}/Modules" _ep_content "${_ep_content}")
-string(REPLACE "\${CMAKE_CURRENT_FUNCTION_LIST_DIR}" "${CMAKE_ROOT}/Modules" _ep_content "${_ep_content}")
+# Substitute a variable reference rather than the literal path so paths with
+# spaces (e.g. `C:/Program Files/CMake/...`) remain a single CMake argument.
+set(_LITERTLM_CMAKE_MODULES_DIR "${CMAKE_ROOT}/Modules")
+string(REPLACE "\${CMAKE_CURRENT_LIST_DIR}" "\${_LITERTLM_CMAKE_MODULES_DIR}" _ep_content "${_ep_content}")
+string(REPLACE "\${CMAKE_CURRENT_FUNCTION_LIST_DIR}" "\${_LITERTLM_CMAKE_MODULES_DIR}" _ep_content "${_ep_content}")
 string(REPLACE "function(ExternalProject_Add " "function(_ExternalProject_Add " _ep_content "${_ep_content}")
 cmake_language(EVAL CODE "${_ep_content}")
 
@@ -321,6 +391,7 @@ function(ExternalProject_Add name)
         else()
             string(APPEND _call_args
                 " GIT_SHALLOW TRUE"
+                " GIT_CONFIG [===[filter.lfs.smudge=]===] [===[filter.lfs.process=]===] [===[filter.lfs.required=false]===]"
                 " UPDATE_COMMAND [===[]===]"
             )
         endif()
@@ -416,6 +487,11 @@ if("${LITERTLM_ORCHESTRATION_PHASE}" STREQUAL "litert_lm")
     if(NOT LITERT_LM_ENABLE_FST_CONSTRAINTS)
         add_compile_definitions(LITERT_LM_FST_CONSTRAINTS_DISABLED)
     endif()
+    if(WIN32)
+        # The ANTLR runtime is linked statically; without this its headers
+        # declare every class __declspec(dllimport).
+        add_compile_definitions(ANTLR4CPP_STATIC)
+    endif()
 
     add_subdirectory("${LITERTLM_PROJECT_ROOT}/c" "${LITERTLM_GENERATED_SRC_DIR}/c")
     add_subdirectory("${LITERTLM_PROJECT_ROOT}/js" "${LITERTLM_GENERATED_SRC_DIR}/js")
@@ -437,9 +513,68 @@ if("${LITERTLM_ORCHESTRATION_PHASE}" STREQUAL "litert_lm")
     target_include_directories(litert_lm_main PUBLIC
         ${LITERTLM_INCLUDE_PATHS})
 
+    if(MSVC)
+    include("${LITERTLM_MODULES_DIR}/windows_link.cmake")
+
+    set(_litertlm_win_whole ${_litertlm_lib_paths})
+    set(_litertlm_win_libs
+        "${_litert_lib_paths}"
+        "${_tflite_lib_paths}"
+        "${_tokenizers_lib_paths}"
+        "${_sentencepiece_lib_paths}"
+        "${_re2_lib_paths}"
+        "${_flatbuffers_lib_paths}"
+        "${_protobuf_lib_paths}"
+        "${_absl_lib_paths}"
+        "${_cxxbridge_paths}"
+    )
+
+    if(QAIRT_HEADERS_DIR)
+        set(_litertlm_qnn_dispatch_dll
+            "${LITERTLM_LITERT_BUILD_DIR}/vendors/qualcomm/dispatch/LiteRtDispatch_Qualcomm.dll")
+        add_custom_command(TARGET litert_lm_main POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${_litertlm_qnn_dispatch_dll}" "$<TARGET_FILE_DIR:litert_lm_main>"
+            COMMENT "[LiteRTLM] Copying LiteRtDispatch_Qualcomm.dll next to litert_lm_main"
+            VERBATIM)
+    endif()
+
+    litertlm_windows_link_executable(litert_lm_main
+        WHOLE ${_litertlm_win_whole}
+        LIBS ${_litertlm_win_libs}
+        DEPENDS
+            litertlm_anchor
+            litert_external
+            tflite_external
+            tokenizers-cpp_external
+            sentencepiece_external
+            re2_external
+            flatbuffers_external
+            protobuf_external
+            absl_external
+            litertlm_cxx_bridge
+    )
+
+    # Link Corrosion targets directly so Rust stdlib Windows system libs propagate.
+    target_link_libraries(litert_lm_main
+        PRIVATE
+            litertlm_cxx_bridge
+            litert_lm_deps
+
+            libpng_lib
+            kissfft_lib
+            miniaudio_lib
+            minizip_lib
+            minja_lib
+            highway_lib
+            zlib_lib
+            antlr_lib
+            LiteRTLM::nlohmann_json::nlohmann_json
+            opencl_headers_lib
+    )
+    else()
     target_link_options(litert_lm_main PRIVATE
     "LINKER:--export-dynamic-symbol=LiteRt*")
-
     # --- Toolchain-Specific Linker Flags ---
     set(_LITERTLM_LINK_MULTIDEF "")
     set(_LITERTLM_LINK_GROUP_START "")
@@ -481,12 +616,6 @@ if("${LITERTLM_ORCHESTRATION_PHASE}" STREQUAL "litert_lm")
             set(_LITERTLM_LINK_WHOLE_END "-Wl,--no-whole-archive")
             set(_LITERTLM_SYSLIBS "-lz" "-lrt" "-lpthread" "-ldl")
         endif()
-    elseif(MSVC)
-        # Windows Linker
-        set(_LITERTLM_LINK_MULTIDEF "/FORCE:MULTIPLE")
-        set(_LITERTLM_LINK_WHOLE_START "/WHOLEARCHIVE")
-        set(_LITERTLM_LINK_WHOLE_END "")
-        set(_LITERTLM_SYSLIBS "") # MSVC defaults usually cover this
     endif()
 
     separate_arguments(_LITERTLM_ODML_EXPANDED_LIST NATIVE_COMMAND "${_LITERTLM_ODML_PAYLOAD}")
@@ -520,6 +649,7 @@ if("${LITERTLM_ORCHESTRATION_PHASE}" STREQUAL "litert_lm")
             ${_LITERTLM_SYSLIBS}
             ${_LITERTLM_LINK_GROUP_END}
     )
+    endif()
 else()
     message(STATUS "[LiteRTLM] Skipping target layer build (LITERTLM_BUILD_TARGETS=OFF)")
 endif()
