@@ -14,8 +14,10 @@
 
 from collections.abc import Sequence
 import ctypes
+from importlib import resources
 import os
 import pathlib
+import platform as platform_module
 import sys
 import types
 from unittest import mock
@@ -726,14 +728,17 @@ class EngineTest(LiteRtLmTestBase):
   def test_npu_backend_non_windows(self):
     with self.assertRaisesRegex(
         RuntimeError,
-        "NPU is supported only for NVIDIA TensorRT-RTX and for Intel OpenVINO"
-        " on Windows. NVIDIA's dispatch library or driver was not found."
-        " Current platform is 'linux'.",
+        r"NPU is supported only for NVIDIA TensorRT-RTX and on Windows \(Intel"
+        r" OpenVINO on x64, Qualcomm on ARM64\). NVIDIA's dispatch library or"
+        r" driver was not found. Current platform is 'linux'.",
     ):
       litert_lm.Backend.NPU()
 
   @mock.patch("sys.platform", "win32")
-  def test_npu_backend_windows_no_openvino(self):
+  @mock.patch.object(
+      platform_module, "machine", autospec=True, return_value="AMD64"
+  )
+  def test_npu_backend_windows_no_openvino(self, unused_mock_machine):
     with mock.patch.dict("sys.modules", {"openvino": None}):
       with self.assertRaisesRegex(
           RuntimeError,
@@ -744,7 +749,10 @@ class EngineTest(LiteRtLmTestBase):
         litert_lm.Backend.NPU()
 
   @mock.patch("sys.platform", "win32")
-  def test_npu_backend_windows_openvino_no_npu(self):
+  @mock.patch.object(
+      platform_module, "machine", autospec=True, return_value="AMD64"
+  )
+  def test_npu_backend_windows_openvino_no_npu(self, unused_mock_machine):
     mock_ov = mock.MagicMock()
     mock_ov.Core.return_value.available_devices = ["CPU", "GPU"]
     with mock.patch.dict("sys.modules", {"openvino": mock_ov}):
@@ -757,7 +765,10 @@ class EngineTest(LiteRtLmTestBase):
         litert_lm.Backend.NPU()
 
   @mock.patch("sys.platform", "win32")
-  def test_npu_backend_windows_openvino_with_npu(self):
+  @mock.patch.object(
+      platform_module, "machine", autospec=True, return_value="AMD64"
+  )
+  def test_npu_backend_windows_openvino_with_npu(self, unused_mock_machine):
     mock_ov = mock.MagicMock()
     mock_ov.__file__ = "path/to/openvino/__init__.py"
     mock_ov.Core.return_value.available_devices = ["CPU", "NPU"]
@@ -767,9 +778,10 @@ class EngineTest(LiteRtLmTestBase):
     with (
         mock.patch.dict("sys.modules", {"openvino": mock_ov}),
         mock.patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True),
-        mock.patch("importlib.resources.files") as mock_files,
+        mock.patch.object(
+            resources, "files", autospec=True, return_value=package_dir
+        ) as mock_files,
     ):
-      mock_files.return_value = package_dir
       npu = litert_lm.Backend.NPU()
 
       mock_files.assert_called_with(
@@ -785,7 +797,12 @@ class EngineTest(LiteRtLmTestBase):
       )
 
   @mock.patch("sys.platform", "win32")
-  def test_npu_backend_windows_openvino_path_deduplication(self):
+  @mock.patch.object(
+      platform_module, "machine", autospec=True, return_value="AMD64"
+  )
+  def test_npu_backend_windows_openvino_path_deduplication(
+      self, unused_mock_machine
+  ):
     mock_ov = mock.MagicMock()
     mock_ov.__file__ = "path/to/openvino/__init__.py"
     mock_ov.Core.return_value.available_devices = ["CPU", "NPU"]
@@ -795,7 +812,9 @@ class EngineTest(LiteRtLmTestBase):
 
     with (
         mock.patch.dict("sys.modules", {"openvino": mock_ov}),
-        mock.patch("importlib.resources.files", return_value=package_dir),
+        mock.patch.object(
+            resources, "files", autospec=True, return_value=package_dir
+        ),
     ):
       with mock.patch.dict(os.environ, {}, clear=True):
         litert_lm.Backend.NPU()
@@ -1047,6 +1066,156 @@ class EngineTest(LiteRtLmTestBase):
         " nvidia-cuda-runtime-cu12 package: bad library",
         "\n".join(logs.output),
     )
+
+  def _create_qualcomm_package_dir(
+      self, with_dispatch_lib: bool = True
+  ) -> tuple[pathlib.Path, pathlib.Path]:
+    """Returns a fake (package dir, Qualcomm dispatch lib dir) of the wheel."""
+    package_dir = pathlib.Path(self.create_tempdir().full_path)
+    dispatch_lib_dir = package_dir / "vendors" / "qualcomm" / "dispatch"
+    dispatch_lib_dir.mkdir(parents=True)
+    if with_dispatch_lib:
+      (dispatch_lib_dir / "LiteRtDispatch_Qualcomm.dll").touch()
+    return package_dir, dispatch_lib_dir
+
+  @parameterized.parameters("ARM64", "aarch64")
+  def test_npu_backend_windows_arm64_with_qualcomm_sdk(self, machine):
+    package_dir, dispatch_lib_dir = self._create_qualcomm_package_dir()
+    qnn_lib_dir = pathlib.Path(self.create_tempdir().full_path)
+    (qnn_lib_dir / "QnnHtp.dll").touch()
+    fake_sdk = types.SimpleNamespace(
+        default_qualcomm_paths=lambda: (qnn_lib_dir, "skel_v73;skel_v75")
+    )
+
+    with (
+        mock.patch.object(sys, "platform", "win32"),
+        mock.patch.object(
+            platform_module, "machine", autospec=True, return_value=machine
+        ),
+        # A None entry makes the import fail: openvino must not be imported.
+        mock.patch.dict(
+            sys.modules,
+            {"openvino": None, "ai_edge_litert_sdk_qualcomm": fake_sdk},
+        ),
+        mock.patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True),
+        mock.patch.object(
+            resources, "files", autospec=True, return_value=package_dir
+        ),
+    ):
+      npu = litert_lm.Backend.NPU()
+      self.assertEqual(npu.litert_dispatch_lib_dir, str(dispatch_lib_dir))
+      self.assertEqual(os.environ["PATH"], f"{qnn_lib_dir}{os.pathsep}/usr/bin")
+      self.assertEqual(os.environ["ADSP_LIBRARY_PATH"], "skel_v73;skel_v75")
+
+      # Creating the backend again must not duplicate the environment entries,
+      # including case-insensitive duplicates on Windows.
+      os.environ["ADSP_LIBRARY_PATH"] = "SKEL_V73;SKEL_V75"
+      litert_lm.Backend.NPU()
+
+      self.assertEqual(os.environ["PATH"], f"{qnn_lib_dir}{os.pathsep}/usr/bin")
+      self.assertEqual(os.environ["ADSP_LIBRARY_PATH"], "SKEL_V73;SKEL_V75")
+
+  def test_npu_backend_windows_arm64_qnn_libs_on_path(self):
+    package_dir, dispatch_lib_dir = self._create_qualcomm_package_dir()
+    qnn_lib_dir = pathlib.Path(self.create_tempdir().full_path)
+    (qnn_lib_dir / "QnnHtp.dll").touch()
+    path = f"/usr/bin{os.pathsep}{qnn_lib_dir}"
+
+    with (
+        mock.patch.object(sys, "platform", "win32"),
+        mock.patch.object(
+            platform_module, "machine", autospec=True, return_value="ARM64"
+        ),
+        mock.patch.dict(
+            sys.modules,
+            {"openvino": None, "ai_edge_litert_sdk_qualcomm": None},
+        ),
+        mock.patch.dict(os.environ, {"PATH": path}, clear=True),
+        mock.patch.object(
+            resources, "files", autospec=True, return_value=package_dir
+        ),
+    ):
+      npu = litert_lm.Backend.NPU()
+
+      self.assertEqual(npu.litert_dispatch_lib_dir, str(dispatch_lib_dir))
+      self.assertEqual(os.environ["PATH"], path)
+      self.assertNotIn("ADSP_LIBRARY_PATH", os.environ)
+
+  def test_npu_backend_windows_arm64_qnn_libs_next_to_dispatch_lib(self):
+    package_dir, dispatch_lib_dir = self._create_qualcomm_package_dir()
+    (dispatch_lib_dir / "QnnHtp.dll").touch()
+
+    with (
+        mock.patch.object(sys, "platform", "win32"),
+        mock.patch.object(
+            platform_module, "machine", autospec=True, return_value="ARM64"
+        ),
+        mock.patch.dict(
+            sys.modules,
+            {"openvino": None, "ai_edge_litert_sdk_qualcomm": None},
+        ),
+        mock.patch.dict(os.environ, {}, clear=True),
+        mock.patch.object(
+            resources, "files", autospec=True, return_value=package_dir
+        ),
+    ):
+      npu = litert_lm.Backend.NPU()
+
+      self.assertEqual(npu.litert_dispatch_lib_dir, str(dispatch_lib_dir))
+
+  def test_npu_backend_windows_arm64_no_dispatch_lib(self):
+    # E.g. the x64 wheel installed with an x64 Python on Windows ARM64.
+    package_dir, _ = self._create_qualcomm_package_dir(with_dispatch_lib=False)
+
+    with (
+        mock.patch.object(sys, "platform", "win32"),
+        mock.patch.object(
+            platform_module, "machine", autospec=True, return_value="ARM64"
+        ),
+        mock.patch.dict(sys.modules, {"openvino": None}),
+        mock.patch.object(
+            resources, "files", autospec=True, return_value=package_dir
+        ),
+    ):
+      with self.assertRaisesRegex(
+          RuntimeError,
+          "NPU on Windows ARM64 requires the Qualcomm dispatch library"
+          " 'LiteRtDispatch_Qualcomm.dll', which was not found in",
+      ):
+        litert_lm.Backend.NPU()
+
+  @parameterized.named_parameters(
+      ("sdk_not_installed", None),
+      ("sdk_without_default_qualcomm_paths", types.SimpleNamespace()),
+      (
+          "sdk_without_libs_for_this_device",
+          types.SimpleNamespace(default_qualcomm_paths=lambda: None),
+      ),
+  )
+  def test_npu_backend_windows_arm64_no_qnn_libs(self, sdk):
+    package_dir, _ = self._create_qualcomm_package_dir()
+
+    with (
+        mock.patch.object(sys, "platform", "win32"),
+        mock.patch.object(
+            platform_module, "machine", autospec=True, return_value="ARM64"
+        ),
+        mock.patch.dict(
+            sys.modules,
+            {"openvino": None, "ai_edge_litert_sdk_qualcomm": sdk},
+        ),
+        mock.patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True),
+        mock.patch.object(
+            resources, "files", autospec=True, return_value=package_dir
+        ),
+    ):
+      with self.assertRaisesRegex(
+          RuntimeError,
+          "NPU on Windows ARM64 requires the Qualcomm AI Runtime \\(QNN\\)"
+          " libraries, but 'QnnHtp.dll' was not found. Install them with 'pip"
+          " install ai-edge-litert-sdk-qualcomm'",
+      ):
+        litert_lm.Backend.NPU()
 
   def test_engine_init_with_legacy_backend_class(self):
     with warnings.catch_warnings(record=True) as w:
