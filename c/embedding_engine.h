@@ -75,7 +75,8 @@ typedef struct LiteRtLmEmbeddingResponses LiteRtLmEmbeddingResponses;
 // Creates LiteRT LM Embedding Engine Settings.
 //
 // @param model_path The path to the model file.
-// @param backend_str The backend to use (e.g., "cpu", "gpu", "npu").
+// @param backend_str The backend to use (e.g., "cpu", "gpu", "npu"), or NULL or
+//   "" to let the engine choose its default: CPU, or GPU on Web.
 // @param vision_backend_str The vision backend to use, or NULL if not set.
 // @param audio_backend_str The audio backend to use, or NULL if not set.
 // @param out_settings On success, receives the created settings, owned by the
@@ -83,13 +84,15 @@ typedef struct LiteRtLmEmbeddingResponses LiteRtLmEmbeddingResponses;
 //   NULL on failure.
 // @return kLiteRtLmStatusOk on success, or another LiteRtLmStatusCode on
 //   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if
-//   `model_path`, `backend_str` or `out_settings` is NULL, or a backend string
-//   is not recognized; otherwise the code of the error that prevented the
-//   settings from being created (e.g. the model file could not be opened).
+//   `model_path` or `out_settings` is NULL, or a backend string is not
+//   recognized; otherwise the code of the error that prevented the settings
+//   from being created (e.g. the model file could not be opened).
 //
 // Added in version 0.2.0.
 // Changed in version 1.0.0: returns a status code; the settings are returned
 // through out_settings.
+// Changed in version 1.2.0: a NULL or empty `backend_str` selects the engine
+// default backend instead of failing.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_embedding_engine_settings_create(
     const char* model_path, const char* backend_str,

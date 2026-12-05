@@ -90,12 +90,16 @@ LiteRtLmStatusCode litert_lm_embedding_engine_settings_create(
   LITERT_LM_C_RETURN_IF_NULL(out_settings);
   *out_settings = nullptr;
   LITERT_LM_C_RETURN_IF_NULL(model_path);
-  LITERT_LM_C_RETURN_IF_NULL(backend_str);
 
   LITERT_LM_C_ASSIGN_OR_RETURN(litert::lm::ModelAssets model_assets,
                                litert::lm::ModelAssets::Create(model_path));
-  LITERT_LM_C_ASSIGN_OR_RETURN(litert::lm::Backend backend,
-                               litert::lm::GetBackendFromString(backend_str));
+  // An empty (or NULL) main backend means the engine default. Resolve it here
+  // once, because the bundled encoders below also run on the main backend.
+  LITERT_LM_C_ASSIGN_OR_RETURN(
+      std::optional<litert::lm::Backend> main_backend,
+      ParseOptionalBackend(absl::NullSafeStringView(backend_str)));
+  const litert::lm::Backend backend =
+      main_backend.value_or(litert::lm::GetDefaultBackend());
   LITERT_LM_C_ASSIGN_OR_RETURN(
       std::optional<litert::lm::Backend> vision_backend,
       ParseOptionalBackend(absl::NullSafeStringView(vision_backend_str)));
@@ -104,6 +108,7 @@ LiteRtLmStatusCode litert_lm_embedding_engine_settings_create(
       ParseOptionalBackend(absl::NullSafeStringView(audio_backend_str)));
 
   if (!vision_backend.has_value() || !audio_backend.has_value()) {
+    // Bundled encoders run on the main backend.
     auto resources = litert::lm::BuildLiteRtCompiledModelResources(
         model_assets, /*enable_file_backed_model_loading=*/false);
     if (resources.ok() && *resources != nullptr) {

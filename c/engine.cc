@@ -281,8 +281,9 @@ CreateEngineSettingsHelper(ModelAssets model_assets,
                            absl::string_view backend_str,
                            absl::string_view vision_backend_str,
                            absl::string_view audio_backend_str) {
-  absl::StatusOr<litert::lm::Backend> backend =
-      litert::lm::GetBackendFromString(backend_str);
+  // An empty (or NULL) main backend leaves the choice to the engine.
+  absl::StatusOr<std::optional<litert::lm::Backend>> backend =
+      ParseOptionalBackend(backend_str);
   if (!backend.ok()) {
     return backend.status();
   }
@@ -297,8 +298,10 @@ CreateEngineSettingsHelper(ModelAssets model_assets,
     return audio_backend.status();
   }
   absl::StatusOr<EngineSettings> engine_settings =
-      EngineSettings::CreateDefault(std::move(model_assets), *backend,
-                                    *vision_backend, *audio_backend);
+      EngineSettings::CreateDefault(
+          std::move(model_assets),
+          backend->value_or(litert::lm::Backend::UNSPECIFIED), *vision_backend,
+          *audio_backend);
   if (!engine_settings.ok()) {
     return engine_settings.status();
   }

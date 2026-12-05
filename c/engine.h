@@ -842,7 +842,8 @@ void litert_lm_input_data_delete(LiteRtLmInputData* input_data);
 // Creates LiteRT LM Engine Settings.
 //
 // @param model_path The path to the model file.
-// @param backend_str The backend to use (e.g., "cpu", "gpu").
+// @param backend_str The backend to use (e.g., "cpu", "gpu"), or NULL or "" to
+//   let the engine choose its default: CPU, or GPU on Web.
 // @param vision_backend_str The vision backend to use, or NULL if not set.
 // @param audio_backend_str The audio backend to use, or NULL if not set.
 // @param out_settings On success, receives the created settings, owned by the
@@ -857,6 +858,8 @@ void litert_lm_input_data_delete(LiteRtLmInputData* input_data);
 // Added in version 0.1.0.
 // Changed in version 1.0.0: returns a status code; the settings are returned
 // through out_settings.
+// Changed in version 1.2.0: a NULL or empty `backend_str` selects the engine
+// default backend instead of failing.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_engine_settings_create(
     const char* model_path, const char* backend_str,
@@ -868,7 +871,8 @@ LiteRtLmStatusCode litert_lm_engine_settings_create(
 // `out_settings` is NULL or `fd` is negative, ownership is not taken.
 //
 // @param fd The file descriptor of the model.
-// @param backend_str The backend to use (e.g., "cpu", "gpu").
+// @param backend_str The backend to use (e.g., "cpu", "gpu"), or NULL or "" to
+//   let the engine choose its default: CPU, or GPU on Web.
 // @param vision_backend_str The vision backend to use, or NULL if not set.
 // @param audio_backend_str The audio backend to use, or NULL if not set.
 // @param out_settings On success, receives the created settings, owned by the
@@ -883,6 +887,8 @@ LiteRtLmStatusCode litert_lm_engine_settings_create(
 // Added in version 0.1.0.
 // Changed in version 1.0.0: returns a status code; the settings are returned
 // through out_settings.
+// Changed in version 1.2.0: a NULL or empty `backend_str` selects the engine
+// default backend instead of failing.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_engine_settings_create_from_raw_file_descriptor(
     int fd, const char* backend_str, const char* vision_backend_str,
