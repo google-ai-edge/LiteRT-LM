@@ -250,6 +250,16 @@ std::ostream& operator<<(std::ostream& os, const Backend& backend) {
 
 bool IsCpuBackend(Backend backend) { return backend == Backend::CPU; }
 
+Backend GetDefaultBackend() {
+#if defined(__EMSCRIPTEN__)
+  // WebGPU is the expected path on Web; the Wasm CPU path is much slower.
+  return Backend::GPU;
+#else
+  // CPU runs every model on every native device.
+  return Backend::CPU;
+#endif  // defined(__EMSCRIPTEN__)
+}
+
 ::litert::HwAccelerators GetHwAcceleratorForBackend(Backend backend) {
   switch (backend) {
     case Backend::GPU:

@@ -108,6 +108,14 @@ TEST(LlmExecutorConfigTest, IsCpuBackend) {
   EXPECT_FALSE(IsCpuBackend(RegisterCustomBackend("is_cpu_backend_custom")));
 }
 
+TEST(LlmExecutorConfigTest, GetDefaultBackend) {
+#if defined(__EMSCRIPTEN__)
+  EXPECT_EQ(GetDefaultBackend(), Backend::GPU);
+#else
+  EXPECT_EQ(GetDefaultBackend(), Backend::CPU);
+#endif  // defined(__EMSCRIPTEN__)
+}
+
 TEST(LlmExecutorConfigTest, StringToActivationDataType) {
   auto activation_data_type = GetActivationDataTypeFromString("float32");
   EXPECT_EQ(*activation_data_type, ActivationDataType::FLOAT32);

@@ -77,6 +77,11 @@ std::string GetBackendString(Backend backend);
 // accelerator. Custom backends are not assumed to be CPU-only.
 bool IsCpuBackend(Backend backend);
 
+// Returns the backend the engine uses when the caller leaves the backend
+// unset (`Backend::UNSPECIFIED`): GPU on Web (Emscripten builds), CPU on every
+// other platform.
+Backend GetDefaultBackend();
+
 // Returns the LiteRT hardware accelerator that matches `backend`, for use when
 // compiling auxiliary subgraphs (e.g. logit masking) that must run on the same
 // device as the model. Returns HwAccelerators::kNone for backends that have no

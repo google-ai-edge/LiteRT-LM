@@ -80,8 +80,14 @@ class EngineSettings {
  public:
   // Creates a default EngineSettings with the given model assets and specified
   // backend.
+  //
+  // If `backend` is `Backend::UNSPECIFIED` (the default), the engine picks the
+  // platform default from `GetDefaultBackend()`: CPU, or GPU on Web. A GPU
+  // backend (explicit or default) becomes GPU_ARTISAN for Artisan models.
+  // Leaving `vision_backend` or `audio_backend` unset turns that modality off.
+  // See g3doc/backend_selection.md.
   static absl::StatusOr<EngineSettings> CreateDefault(
-      ModelAssets model_assets, Backend backend = Backend::CPU,
+      ModelAssets model_assets, Backend backend = Backend::UNSPECIFIED,
       std::optional<Backend> vision_backend = std::nullopt,
       std::optional<Backend> audio_backend = std::nullopt,
       std::optional<Backend> sampler_backend = std::nullopt);
