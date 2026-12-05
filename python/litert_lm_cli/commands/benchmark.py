@@ -72,6 +72,7 @@ def run_benchmark(
     kv_cache_type: litert_lm.KvCacheType | str | None = None,
     gpu_decode_steps_per_sync: int | None = None,
     enable_ynnpack: bool | None = None,
+    gpu_enable_metal_residency_set: bool | None = None,
     runs: int = 1,
     skip_warmup: bool = False,
 ) -> None:
@@ -110,6 +111,11 @@ def run_benchmark(
       activation_data_type_val = activation_data_type_opt
     enable_ynnpack = model.resolve_config_option(
         enable_ynnpack, model_obj, "enable_ynnpack"
+    )
+    gpu_enable_metal_residency_set = model.resolve_config_option(
+        gpu_enable_metal_residency_set,
+        model_obj,
+        "gpu_enable_metal_residency_set",
     )
     head_chunked_attention_mib = model.resolve_config_option(
         head_chunked_attention_mib, model_obj, "head_chunked_attention_mib"
@@ -163,6 +169,7 @@ def run_benchmark(
           head_chunked_attention_mib=head_chunked_attention_mib,
           kv_cache_type=kv_cache_type_val,
           enable_ynnpack=enable_ynnpack,
+          gpu_enable_metal_residency_set=gpu_enable_metal_residency_set,
           **benchmark_kwargs,
       )
 
@@ -329,6 +336,7 @@ def benchmark(
     kv_cache_type: litert_lm.KvCacheType | str | None = None,
     gpu_decode_steps_per_sync: int | None = None,
     enable_ynnpack: bool | None = None,
+    gpu_enable_metal_residency_set: bool | None = None,
     runs: int = 1,
     skip_warmup: bool = False,
 ) -> None:
@@ -363,6 +371,8 @@ def benchmark(
       backend. Only applied to supported GPU models. Otherwise, ignored.
     enable_ynnpack: Whether to delegate supported CPU operations to YNNPACK
       before XNNPACK.
+    gpu_enable_metal_residency_set: Whether to enable Metal residency set for
+      the GPU backend on macOS/iOS.
     runs: The number of benchmarking iterations to run and average.
     skip_warmup: Skip the warmup run before benchmarking.
   """
@@ -419,6 +429,7 @@ def benchmark(
       kv_cache_type=kv_cache_type,
       gpu_decode_steps_per_sync=gpu_decode_steps_per_sync,
       enable_ynnpack=enable_ynnpack,
+      gpu_enable_metal_residency_set=gpu_enable_metal_residency_set,
       runs=runs,
       skip_warmup=skip_warmup,
   )
