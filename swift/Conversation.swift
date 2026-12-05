@@ -50,6 +50,7 @@ final class ConversationHandle: @unchecked Sendable {
   private let deletion = DispatchGroup()
   private var handle: CConversationHandle?
   private var didCancel = false
+  private var activeTurnCount = 0
 
   init(_ handle: CConversationHandle) {
     self.handle = handle
@@ -79,6 +80,23 @@ final class ConversationHandle: @unchecked Sendable {
     stateLock.unlock()
     guard let handle else { throw LiteRTLMError.conversation(.notAlive) }
     return try body(handle)
+  }
+
+  // Checks and claims the turn under stateLock without waiting on callLock so concurrent
+  // callers fail fast with `.turnInProgress`.
+  func beginExclusiveTurn() throws {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    guard admitsWork else { throw LiteRTLMError.conversation(.notAlive) }
+    guard activeTurnCount == 0 else { throw LiteRTLMError.conversation(.turnInProgress) }
+    activeTurnCount += 1
+  }
+
+  func endTurn() {
+    stateLock.lock()
+    precondition(activeTurnCount > 0, "Unbalanced endTurn() call.")
+    activeTurnCount -= 1
+    stateLock.unlock()
   }
 
   func startStream(_ start: (CConversationHandle) throws -> Void) throws {
@@ -265,10 +283,19 @@ public final class Conversation: Sendable {
   /// - Parameter toolChoice: Optional choice of whether and which tools the model may call for this
   ///   message. It is only used if the conversation has tools and was created with
   ///   `ExperimentalFlags.enableConversationConstrainedDecoding` set to true.
+  /// - Parameter hasPendingMessage: Whether more messages follow before a response is generated.
+  ///   When `true`, only prefills the message into the KV cache and skips decoding, returning a
+  ///   content-less `Message` whose `finishReason` is `"appended"`. Passing `false` (the default)
+  ///   on a subsequent call appends the final message (or an empty text message such as
+  ///   `Message("")`) and triggers decoding. Requires a prompt template that supports single-turn
+  ///   rendering (multi-prefill).
   /// - Returns: The model's response message. Its `finishReason` and `executorStats` tell how the
-  ///   turn ended; with automatic tool calling, they're from the last round.
-  /// - Throws: A `LiteRTLMError` if sending the message fails or the model returns an invalid
-  ///   response.
+  ///   turn ended; with automatic tool calling, they're from the last round. When
+  ///   `hasPendingMessage` is `true`, returns a content-less message with
+  ///   `finishReason == "appended"`.
+  /// - Throws: A `LiteRTLMError` if the conversation is not alive, another turn (`sendMessage` or
+  ///   `sendMessageStream`) is already in progress (`.conversation(.turnInProgress)`), sending the
+  ///   message fails, or the model returns an invalid response.
   public func sendMessage(
     _ message: Message,
     extraContext: [String: Any]? = nil,
@@ -278,13 +305,17 @@ public final class Conversation: Sendable {
     maxOutputTokens: Int? = nil,
     thinkingConfig: ThinkingConfig? = nil,
     responseFormat: ResponseFormat? = nil,
-    toolChoice: ToolChoice? = nil
+    toolChoice: ToolChoice? = nil,
+    hasPendingMessage: Bool = false
   ) async throws -> Message {
     guard isAlive else { throw LiteRTLMError.conversation(.notAlive) }
 
     if responseFormat != nil && !enableResponseFormat {
       throw LiteRTLMError.conversation(.responseFormatNotEnabled)
     }
+
+    try nativeHandle.beginExclusiveTurn()
+    defer { nativeHandle.endTurn() }
 
     var currentMessageJson: [String: Any] = message.toJson
 
@@ -300,8 +331,16 @@ public final class Conversation: Sendable {
         responseFormat: responseFormat,
         // The tool choice applies to the first message only, to avoid endless recursive tool
         // calls (e.g. with `.required()`). For finer control, disable automatic tool calling.
-        toolChoice: i == 0 ? toolChoice : nil
+        toolChoice: i == 0 ? toolChoice : nil,
+        hasPendingMessage: i == 0 ? hasPendingMessage : false
       )
+
+      if hasPendingMessage {
+        guard responseJson["finish_reason"] is String else {
+          throw LiteRTLMError.conversation(.invalidResponse(responseString))
+        }
+        return try Conversation.jsonToMessage(responseString)
+      }
 
       guard let toolCalls = responseJson["tool_calls"] as? [[String: Any]] else {
         if responseJson["content"] != nil || responseJson["channels"] != nil
@@ -321,6 +360,37 @@ public final class Conversation: Sendable {
       .recurringToolCallLimitExceeded(limit: recurringToolCallLimit))
   }
 
+  private static func serializeJsonDictionary(
+    _ dictionary: [String: Any],
+    orThrow makeError: () -> LiteRTLMError
+  ) throws -> String {
+    guard JSONSerialization.isValidJSONObject(dictionary),
+      let data = try? JSONSerialization.data(withJSONObject: dictionary),
+      let jsonString = String(data: data, encoding: .utf8)
+    else {
+      throw makeError()
+    }
+    return jsonString
+  }
+
+  private static func serializeMessageAndExtraContext(
+    messageJson: [String: Any],
+    extraContext: [String: Any]?
+  ) throws -> (messageString: String, extraContextString: String?) {
+    let messageString = try serializeJsonDictionary(messageJson) {
+      .conversation(.failedToSerializeMessage)
+    }
+    let extraContextString: String?
+    if let extraContext, !extraContext.isEmpty {
+      extraContextString = try serializeJsonDictionary(extraContext) {
+        .conversation(.invalidJson("Failed to serialize extraContext to JSON."))
+      }
+    } else {
+      extraContextString = nil
+    }
+    return (messageString, extraContextString)
+  }
+
   private func attemptSendMessage(
     messageJson: [String: Any],
     extraContext: [String: Any]?,
@@ -330,21 +400,15 @@ public final class Conversation: Sendable {
     maxOutputTokens: Int? = nil,
     thinkingConfig: ThinkingConfig? = nil,
     responseFormat: ResponseFormat? = nil,
-    toolChoice: ToolChoice? = nil
+    toolChoice: ToolChoice? = nil,
+    hasPendingMessage: Bool = false
   ) throws
     -> (responseJson: [String: Any], responseString: String)
   {
-    let messageData = try JSONSerialization.data(withJSONObject: messageJson)
-    guard let messageString = String(data: messageData, encoding: .utf8) else {
-      throw LiteRTLMError.conversation(.failedToSerializeMessage)
-    }
-
-    var extraContextString: String? = nil
-    if let extraContext = extraContext, !extraContext.isEmpty,
-      let extraData = try? JSONSerialization.data(withJSONObject: extraContext)
-    {
-      extraContextString = String(data: extraData, encoding: .utf8)
-    }
+    let (messageString, extraContextString) = try Self.serializeMessageAndExtraContext(
+      messageJson: messageJson,
+      extraContext: extraContext
+    )
     let optionalArgs = try makeOptionalArgs(
       forMessageDict: messageJson,
       repetitionPenaltyConfig: repetitionPenaltyConfig,
@@ -353,7 +417,8 @@ public final class Conversation: Sendable {
       maxOutputTokens: maxOutputTokens,
       thinkingConfig: thinkingConfig,
       responseFormat: responseFormat,
-      toolChoice: toolChoice
+      toolChoice: toolChoice,
+      hasPendingMessage: hasPendingMessage
     )
     defer { litert_lm_conversation_optional_args_delete(optionalArgs) }
 
@@ -399,6 +464,7 @@ public final class Conversation: Sendable {
   ///   - thinkingConfig: Optional configuration for thinking/reasoning generation.
   ///   - responseFormat: Optional response format for constrained decoding.
   ///   - toolChoice: Optional choice of whether and which tools the model may call.
+  ///   - hasPendingMessage: Whether to prefill only and skip the decode stage.
   /// - Returns: The native optional args handle. The caller must delete it with
   ///   `litert_lm_conversation_optional_args_delete`.
   /// - Throws: A `LiteRTLMError` if creating the optional args or any native setter fails. The
@@ -411,7 +477,8 @@ public final class Conversation: Sendable {
     maxOutputTokens: Int?,
     thinkingConfig: ThinkingConfig?,
     responseFormat: ResponseFormat?,
-    toolChoice: ToolChoice?
+    toolChoice: ToolChoice?,
+    hasPendingMessage: Bool = false
   ) throws -> OpaquePointer {
     let optionalArgsError: (String) -> LiteRTLMError = { .conversation(.invalidResponse($0)) }
     let optionalArgs = try LiteRTLMError.create(
@@ -548,6 +615,11 @@ public final class Conversation: Sendable {
           litert_lm_conversation_optional_args_set_tool_choice(optionalArgs, toolChoiceJson),
           "litert_lm_conversation_optional_args_set_tool_choice", optionalArgsError)
       }
+      if hasPendingMessage {
+        try LiteRTLMError.check(
+          litert_lm_conversation_optional_args_set_has_pending_message(optionalArgs, true),
+          "litert_lm_conversation_optional_args_set_has_pending_message", optionalArgsError)
+      }
       return optionalArgs
     } catch {
       litert_lm_conversation_optional_args_delete(optionalArgs)
@@ -596,9 +668,18 @@ public final class Conversation: Sendable {
   /// - Parameter toolChoice: Optional choice of whether and which tools the model may call for this
   ///   message. It is only used if the conversation has tools and was created with
   ///   `ExperimentalFlags.enableConversationConstrainedDecoding` set to true.
+  /// - Parameter hasPendingMessage: Whether more messages follow before a response is generated.
+  ///   When `true`, only prefills the message into the KV cache and skips decoding, yielding a
+  ///   single content-less end-of-turn `Message` whose `finishReason` is `"appended"`. Passing
+  ///   `false` (the default) on a subsequent call appends the final message (or an empty text
+  ///   message such as `Message("")`) and streams the response. Requires a prompt template that
+  ///   supports single-turn rendering (multi-prefill).
   /// - Returns: An async throwing stream of `Message` chunks. The last element has no content; its
   ///   `finishReason` and `executorStats` tell how the turn ended (with automatic tool calling,
-  ///   only the last round's). A turn that fails throws instead and has no such element.
+  ///   only the last round's; when `hasPendingMessage` is `true`, it is the only element and its
+  ///   `finishReason` is `"appended"`). A turn that fails throws a `LiteRTLMError` (for example,
+  ///   `.conversation(.notAlive)` if closed, or `.conversation(.turnInProgress)` if another
+  ///   `sendMessage` or `sendMessageStream` turn is already in flight) and has no such element.
   public func sendMessageStream(
     _ message: Message,
     extraContext: [String: Any]? = nil,
@@ -608,7 +689,8 @@ public final class Conversation: Sendable {
     maxOutputTokens: Int? = nil,
     thinkingConfig: ThinkingConfig? = nil,
     responseFormat: ResponseFormat? = nil,
-    toolChoice: ToolChoice? = nil
+    toolChoice: ToolChoice? = nil,
+    hasPendingMessage: Bool = false
   ) -> AsyncThrowingStream<Message, Error> {
     return AsyncThrowingStream { continuation in
       do {
@@ -639,6 +721,7 @@ public final class Conversation: Sendable {
           thinkingConfig: thinkingConfig,
           responseFormat: responseFormat,
           toolChoice: toolChoice,
+          hasPendingMessage: hasPendingMessage,
           context: context
         )
       } catch {
@@ -649,8 +732,8 @@ public final class Conversation: Sendable {
 
   /// Sends a message to the model and handles the response via a streaming callback.
   ///
-  /// This function is used internally by `sendMessageStream` and for handling
-  /// subsequent tool call responses within the stream.
+  /// This function is used internally by `sendMessageStream` and for handling subsequent tool call
+  /// responses within the stream.
   ///
   /// - Parameters:
   ///   - messageJson: The message to send, represented as a JSON dictionary.
@@ -659,10 +742,11 @@ public final class Conversation: Sendable {
   ///   - thinkingConfig: Optional configuration for thinking/reasoning generation.
   ///   - maxOutputTokens: Optional maximum number of output tokens.
   ///   - toolChoice: Optional choice of whether and which tools the model may call.
-  ///   - context: The `StreamContext` containing the `AsyncThrowingStream.Continuation`
-  ///     and other state for the streaming process.
-  /// - Throws: A `LiteRTLMError` if the message fails to send or the response is invalid.
-  ///   native `send_message_stream` call fails.
+  ///   - hasPendingMessage: Whether to prefill only and skip the decode stage.
+  ///   - context: The `StreamContext` containing the `AsyncThrowingStream.Continuation` and other
+  ///     state for the streaming process.
+  /// - Throws: A `LiteRTLMError` if the message fails to send or the response is invalid. native
+  ///   `send_message_stream` call fails.
   func sendToStream(
     messageJson: [String: Any],
     extraContext: [String: Any]? = nil,
@@ -673,50 +757,51 @@ public final class Conversation: Sendable {
     thinkingConfig: ThinkingConfig? = nil,
     responseFormat: ResponseFormat? = nil,
     toolChoice: ToolChoice? = nil,
+    hasPendingMessage: Bool = false,
     context: StreamContext
   ) throws {
-    let messageData = try JSONSerialization.data(withJSONObject: messageJson)
-    guard let messageString = String(data: messageData, encoding: .utf8) else {
-      throw LiteRTLMError.conversation(.failedToSerializeMessage)
-    }
-
-    var extraContextString: String? = nil
-    if let extraContext = extraContext, !extraContext.isEmpty,
-      let extraData = try? JSONSerialization.data(withJSONObject: extraContext)
-    {
-      extraContextString = String(data: extraData, encoding: .utf8)
-    }
-
-    let optionalArgs = try makeOptionalArgs(
-      forMessageDict: messageJson,
-      repetitionPenaltyConfig: repetitionPenaltyConfig,
-      noRepeatNgramConfig: noRepeatNgramConfig,
-      suppressTokensConfig: suppressTokensConfig,
-      maxOutputTokens: maxOutputTokens,
-      thinkingConfig: thinkingConfig,
-      responseFormat: responseFormat,
-      toolChoice: toolChoice
-    )
-    defer { litert_lm_conversation_optional_args_delete(optionalArgs) }
-
-    try nativeHandle.startStream { handle in
-      let contextPtr = Unmanaged.passRetained(context).toOpaque()
-
-      let status = litert_lm_conversation_send_message_stream(
-        handle,
-        messageString,
-        extraContextString,
-        optionalArgs,
-        streamCallback,
-        contextPtr
+    let startedTurn = try context.beginTurn()
+    do {
+      let (messageString, extraContextString) = try Self.serializeMessageAndExtraContext(
+        messageJson: messageJson,
+        extraContext: extraContext
       )
 
-      guard status == kLiteRtLmStatusOk else {
-        Unmanaged<StreamContext>.fromOpaque(contextPtr).release()
-        let errorMsg = LiteRTLMError.consumeLastError() ?? ""
-        throw LiteRTLMError.conversation(
-          .failedToStartStream(status: Int(status.rawValue), message: errorMsg))
+      let optionalArgs = try makeOptionalArgs(
+        forMessageDict: messageJson,
+        repetitionPenaltyConfig: repetitionPenaltyConfig,
+        noRepeatNgramConfig: noRepeatNgramConfig,
+        suppressTokensConfig: suppressTokensConfig,
+        maxOutputTokens: maxOutputTokens,
+        thinkingConfig: thinkingConfig,
+        responseFormat: responseFormat,
+        toolChoice: toolChoice,
+        hasPendingMessage: hasPendingMessage
+      )
+      defer { litert_lm_conversation_optional_args_delete(optionalArgs) }
+
+      try nativeHandle.startStream { handle in
+        let contextPtr = Unmanaged.passRetained(context).toOpaque()
+
+        let status = litert_lm_conversation_send_message_stream(
+          handle,
+          messageString,
+          extraContextString,
+          optionalArgs,
+          streamCallback,
+          contextPtr
+        )
+
+        guard status == kLiteRtLmStatusOk else {
+          Unmanaged<StreamContext>.fromOpaque(contextPtr).release()
+          let errorMsg = LiteRTLMError.consumeLastError() ?? ""
+          throw LiteRTLMError.conversation(
+            .failedToStartStream(status: Int(status.rawValue), message: errorMsg))
+        }
       }
+    } catch {
+      if startedTurn { context.endTurn() }
+      throw error
     }
   }
 
@@ -742,9 +827,8 @@ public final class Conversation: Sendable {
   /// - Throws: A `LiteRTLMError` if the conversation is not alive, serializing fails, or rendering fails.
   public func renderMessageIntoString(_ message: Message) throws -> String {
     guard isAlive else { throw LiteRTLMError.conversation(.notAlive) }
-    let messageData = try JSONSerialization.data(withJSONObject: message.toJson)
-    guard let messageString = String(data: messageData, encoding: .utf8) else {
-      throw LiteRTLMError.conversation(.failedToSerializeMessage)
+    let messageString = try Self.serializeJsonDictionary(message.toJson) {
+      .conversation(.failedToSerializeMessage)
     }
 
     return try nativeHandle.withHandle { handle in
@@ -955,6 +1039,8 @@ public final class Conversation: Sendable {
   /// Context object to bridge the C callback to the Swift AsyncThrowingStream.
   class StreamContext {
     fileprivate let nativeHandle: ConversationHandle
+    private let turnLock = NSLock()
+    private var isTurnActive = false
     var chunkError: Error?
     let continuation: AsyncThrowingStream<Message, Error>.Continuation
     /// The stream's reference to its conversation, dropped by `endStream`.
@@ -993,6 +1079,33 @@ public final class Conversation: Sendable {
       self.extraContext = extraContext
       self.thinkingConfig = thinkingConfig
     }
+
+    @discardableResult
+    func beginTurn() throws -> Bool {
+      turnLock.lock()
+      let shouldBegin = !isTurnActive
+      turnLock.unlock()
+      guard shouldBegin else { return false }
+      try nativeHandle.beginExclusiveTurn()
+      turnLock.lock()
+      isTurnActive = true
+      turnLock.unlock()
+      return true
+    }
+
+    func endTurn() {
+      turnLock.lock()
+      let shouldEnd = isTurnActive
+      isTurnActive = false
+      turnLock.unlock()
+      if shouldEnd {
+        nativeHandle.endTurn()
+      }
+    }
+
+    deinit {
+      endTurn()
+    }
   }
 }
 
@@ -1006,6 +1119,7 @@ private func endStream(
   _ context: Conversation.StreamContext, _ userData: UnsafeMutableRawPointer,
   throwing error: Error? = nil
 ) {
+  context.endTurn()
   let conversation = context.conversation.map(Unmanaged.passRetained)
   context.conversation = nil
   let continuation = context.continuation
@@ -1157,6 +1271,7 @@ private func streamCallback(
     } else {
       // Only the last round ends the turn, so the earlier rounds' end is swallowed. Malformed
       // stats don't fail the turn that already ended.
+      context.endTurn()
       if let finishReason = finishReason {
         var executorStats: ExecutorStats? = nil
         if let executorStatsJson = executorStatsJson {
