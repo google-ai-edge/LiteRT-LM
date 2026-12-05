@@ -796,7 +796,7 @@ class AbstractConversation(abc.ABC):
     """
 
   @abc.abstractmethod
-  def send_message_async(
+  def send_message_stream(
       self,
       message: str | Contents | Message | collections.abc.Mapping[str, Any],
       *,
@@ -843,6 +843,52 @@ class AbstractConversation(abc.ABC):
         cancelled or failed turn has no such element. Conversations that can't
         tell how a turn ended (e.g. ADB conversations) don't yield it either.
     """
+
+  def send_message_async(
+      self,
+      message: str | Contents | Message | collections.abc.Mapping[str, Any],
+      *,
+      repetition_penalty_config: RepetitionPenaltyConfig | None = None,
+      no_repeat_ngram_config: NoRepeatNgramConfig | None = None,
+      suppress_tokens_config: SuppressTokensConfig | None = None,
+      max_output_tokens: int | None = None,
+      thinking_config: ThinkingConfig | None = None,
+      response_format: ResponseFormat | None = None,
+      tool_choice: str | collections.abc.Mapping[str, Any] | None = None,
+  ) -> collections.abc.Iterator[Message]:
+    """Deprecated: use `send_message_stream` instead.
+
+    It has the same arguments and behavior as `send_message_stream`, and will be
+    removed in a later release.
+
+    Args:
+        message: See `send_message_stream`.
+        repetition_penalty_config: See `send_message_stream`.
+        no_repeat_ngram_config: See `send_message_stream`.
+        suppress_tokens_config: See `send_message_stream`.
+        max_output_tokens: See `send_message_stream`.
+        thinking_config: See `send_message_stream`.
+        response_format: See `send_message_stream`.
+        tool_choice: See `send_message_stream`.
+
+    Returns:
+        The iterator returned by `send_message_stream`.
+    """
+    warnings.warn(
+        "send_message_async is deprecated, use send_message_stream instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return self.send_message_stream(
+        message,
+        repetition_penalty_config=repetition_penalty_config,
+        no_repeat_ngram_config=no_repeat_ngram_config,
+        suppress_tokens_config=suppress_tokens_config,
+        max_output_tokens=max_output_tokens,
+        thinking_config=thinking_config,
+        response_format=response_format,
+        tool_choice=tool_choice,
+    )
 
   @abc.abstractmethod
   def render_message_to_string(
@@ -1156,12 +1202,28 @@ class AbstractSession(abc.ABC):
     """
 
   @abc.abstractmethod
-  def run_decode_async(self) -> collections.abc.Iterator[Responses]:
-    """Runs the decode stage of the session asynchronously.
+  def run_decode_stream(self) -> collections.abc.Iterator[Responses]:
+    """Runs the decode stage of the session and streams the response.
 
     Returns:
         An iterator yielding chunks of the generated response (Responses).
     """
+
+  def run_decode_async(self) -> collections.abc.Iterator[Responses]:
+    """Deprecated: use `run_decode_stream` instead.
+
+    It has the same behavior as `run_decode_stream`, and will be removed in a
+    later release.
+
+    Returns:
+        The iterator returned by `run_decode_stream`.
+    """
+    warnings.warn(
+        "run_decode_async is deprecated, use run_decode_stream instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return self.run_decode_stream()
 
   @abc.abstractmethod
   def run_text_scoring(

@@ -237,13 +237,13 @@ class ConversationEndOfTurnTest(absltest.TestCase):
         )
     )
 
-  def _fake_send_message_async(
+  def _fake_send_message_stream(
       self,
       turns: collections.abc.Sequence[
           collections.abc.Sequence[collections.abc.Mapping[str, Any]]
       ],
   ) -> None:
-    """Makes `send_message_async` stream `turns` in order.
+    """Makes `send_message_stream` stream `turns` in order.
 
     Args:
       turns: The chunks of each turn. A chunk is a dict with optional keys
@@ -331,8 +331,8 @@ class ConversationEndOfTurnTest(absltest.TestCase):
     self.assertEqual(message.finish_reason, "max_tokens")
     self.assertEqual(message.executor_stats, _STATS)
 
-  def test_send_message_async_ends_with_end_of_turn_message(self):
-    self._fake_send_message_async([[
+  def test_send_message_stream_ends_with_end_of_turn_message(self):
+    self._fake_send_message_stream([[
         {"text": _ANSWER},
         {
             "is_final": True,
@@ -341,7 +341,7 @@ class ConversationEndOfTurnTest(absltest.TestCase):
         },
     ]])
 
-    answer, end_of_turn = self.conv.send_message_async("What's the weather?")
+    answer, end_of_turn = self.conv.send_message_stream("What's the weather?")
 
     self.assertEqual(answer.to_json(), _ANSWER)
     self.assertIsNone(answer.finish_reason)
@@ -349,18 +349,18 @@ class ConversationEndOfTurnTest(absltest.TestCase):
     self.assertEqual(end_of_turn.finish_reason, "stop")
     self.assertEqual(end_of_turn.executor_stats, _STATS)
 
-  def test_send_message_async_without_executor_stats(self):
-    self._fake_send_message_async(
+  def test_send_message_stream_without_executor_stats(self):
+    self._fake_send_message_stream(
         [[{"text": _ANSWER}, {"is_final": True, "finish_reason": "max_tokens"}]]
     )
 
-    *_, end_of_turn = self.conv.send_message_async("Hi")
+    *_, end_of_turn = self.conv.send_message_stream("Hi")
 
     self.assertEqual(end_of_turn.finish_reason, "max_tokens")
     self.assertIsNone(end_of_turn.executor_stats)
 
-  def test_send_message_async_yields_only_last_tool_call_round_end(self):
-    self._fake_send_message_async([
+  def test_send_message_stream_yields_only_last_tool_call_round_end(self):
+    self._fake_send_message_stream([
         [
             {"text": _TOOL_CALL},
             {"is_final": True, "finish_reason": "stop"},
@@ -375,7 +375,7 @@ class ConversationEndOfTurnTest(absltest.TestCase):
         ],
     ])
 
-    responses = list(self.conv.send_message_async("What's the weather?"))
+    responses = list(self.conv.send_message_stream("What's the weather?"))
 
     self.mock_tool.execute.assert_called_once()
     self.assertEqual(
@@ -384,49 +384,49 @@ class ConversationEndOfTurnTest(absltest.TestCase):
     self.assertEqual(responses[-1].finish_reason, "max_tokens")
     self.assertEqual(responses[-1].executor_stats, _STATS)
 
-  def test_send_message_async_cancelled_turn_has_no_end_of_turn(self):
-    self._fake_send_message_async(
+  def test_send_message_stream_cancelled_turn_has_no_end_of_turn(self):
+    self._fake_send_message_stream(
         [[{"text": _ANSWER}, {"is_final": True, "error": "CANCELLED"}]]
     )
 
-    responses = list(self.conv.send_message_async("Hi"))
+    responses = list(self.conv.send_message_stream("Hi"))
 
     self.assertEqual([r.to_json() for r in responses], [_ANSWER])
 
-  def test_send_message_async_failing_tool_call_round_has_no_end_of_turn(self):
-    self._fake_send_message_async([[
+  def test_send_message_stream_failing_tool_call_round_has_no_end_of_turn(self):
+    self._fake_send_message_stream([[
         {"text": _MALFORMED_TOOL_CALL},
         {"is_final": True, "finish_reason": "stop"},
     ]])
-    stream = self.conv.send_message_async("Hi")
+    stream = self.conv.send_message_stream("Hi")
 
     with self.assertRaisesRegex(ValueError, "Missing 'function'"):
       next(stream)
 
-  def test_send_message_async_ignores_invalid_executor_stats(self):
-    self._fake_send_message_async([[
+  def test_send_message_stream_ignores_invalid_executor_stats(self):
+    self._fake_send_message_stream([[
         {"text": _ANSWER},
         {"is_final": True, "finish_reason": "stop", "executor_stats": "{"},
     ]])
 
-    *_, end_of_turn = self.conv.send_message_async("Hi")
+    *_, end_of_turn = self.conv.send_message_stream("Hi")
 
     self.assertEqual(end_of_turn.finish_reason, "stop")
     self.assertIsNone(end_of_turn.executor_stats)
 
-  def test_send_message_async_final_chunk_without_finish_reason(self):
-    self._fake_send_message_async([[
+  def test_send_message_stream_final_chunk_without_finish_reason(self):
+    self._fake_send_message_stream([[
         {"text": _ANSWER},
         {"is_final": True, "executor_stats": _STATS_JSON},
     ]])
 
-    responses = list(self.conv.send_message_async("Hi"))
+    responses = list(self.conv.send_message_stream("Hi"))
 
     # Only a final chunk with a finish reason ends the turn.
     self.assertEqual([r.to_json() for r in responses], [_ANSWER])
 
-  def test_send_message_async_error_chunk_raises_litert_lm_error(self):
-    self._fake_send_message_async([[
+  def test_send_message_stream_error_chunk_raises_litert_lm_error(self):
+    self._fake_send_message_stream([[
         {
             "is_final": True,
             "error": "INVALID_ARGUMENT: prompt too long",
@@ -435,7 +435,7 @@ class ConversationEndOfTurnTest(absltest.TestCase):
     ]])
 
     with self.assertRaises(litert_lm.LiteRtLmError) as cm:
-      list(self.conv.send_message_async("Hi"))
+      list(self.conv.send_message_stream("Hi"))
 
     self.assertIsInstance(cm.exception, RuntimeError)
     self.assertEqual(
@@ -443,8 +443,8 @@ class ConversationEndOfTurnTest(absltest.TestCase):
     )
     self.assertIn("prompt too long", str(cm.exception))
 
-  def test_send_message_async_error_chunk_unknown_status_code(self):
-    self._fake_send_message_async([[
+  def test_send_message_stream_error_chunk_unknown_status_code(self):
+    self._fake_send_message_stream([[
         {
             "is_final": True,
             "error": "unknown failure",
@@ -453,7 +453,7 @@ class ConversationEndOfTurnTest(absltest.TestCase):
     ]])
 
     with self.assertRaises(litert_lm.LiteRtLmError) as cm:
-      list(self.conv.send_message_async("Hi"))
+      list(self.conv.send_message_stream("Hi"))
 
     self.assertIsNone(cm.exception.status_code)
 
@@ -482,7 +482,7 @@ class ConversationEndOfTurnTest(absltest.TestCase):
       )
     self.assertIsNone(cm_unknown.exception.status_code)
 
-  def test_send_message_async_sync_failure_raises_litert_lm_error(self):
+  def test_send_message_stream_sync_failure_raises_litert_lm_error(self):
     self.conv._lib.litert_lm_conversation_send_message_stream.return_value = (
         int(litert_lm.StatusCode.INVALID_ARGUMENT)
     )
@@ -498,7 +498,7 @@ class ConversationEndOfTurnTest(absltest.TestCase):
     )
 
     with self.assertRaises(litert_lm.LiteRtLmError) as cm:
-      list(self.conv.send_message_async("Hi"))
+      list(self.conv.send_message_stream("Hi"))
 
     self.assertEqual(
         cm.exception.status_code, litert_lm.StatusCode.INVALID_ARGUMENT
@@ -525,7 +525,7 @@ class ConversationEndOfTurnTest(absltest.TestCase):
     self.assertIn("prompt too long", str(cm.exception))
     mock_lib.litert_lm_input_data_delete.assert_called_once_with(42)
 
-  def test_session_run_decode_async_sync_failure_raises_litert_lm_error(self):
+  def test_session_run_decode_stream_sync_failure_raises_litert_lm_error(self):
     mock_lib = mock.MagicMock()
     mock_lib.litert_lm_session_run_decode_async.return_value = int(
         litert_lm.StatusCode.FAILED_PRECONDITION
@@ -541,14 +541,14 @@ class ConversationEndOfTurnTest(absltest.TestCase):
     )
 
     with self.assertRaises(litert_lm.LiteRtLmError) as cm:
-      list(session.run_decode_async())
+      list(session.run_decode_stream())
 
     self.assertEqual(
         cm.exception.status_code, litert_lm.StatusCode.FAILED_PRECONDITION
     )
     self.assertIn("prefill required", str(cm.exception))
 
-  def test_session_run_decode_async_error_chunk_raises_litert_lm_error(self):
+  def test_session_run_decode_stream_error_chunk_raises_litert_lm_error(self):
     mock_lib = mock.MagicMock()
 
     def run_decode_async(session_ptr, callback, data):
@@ -587,7 +587,7 @@ class ConversationEndOfTurnTest(absltest.TestCase):
     )
 
     with self.assertRaises(litert_lm.LiteRtLmError) as cm:
-      list(session.run_decode_async())
+      list(session.run_decode_stream())
 
     self.assertEqual(
         cm.exception.status_code, litert_lm.StatusCode.INVALID_ARGUMENT

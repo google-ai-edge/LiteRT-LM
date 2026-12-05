@@ -196,7 +196,7 @@ class OpenAIHandler(util.CORSRequestHandler):
       has_tool_calls = False
       reasoning_tokens = 0
       litert_finish_reason = None
-      for chunk in conv.send_message_async(
+      for chunk in conv.send_message_stream(
           prompt,
           repetition_penalty_config=repetition_penalty_config,
           max_output_tokens=max_completion_tokens,

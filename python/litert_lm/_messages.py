@@ -580,7 +580,7 @@ class Message(dict[str, Any]):
     """Why the turn ended, set only on the message that ends a turn.
 
     That message is the one `send_message` returns, or the last element of the
-    `send_message_async` stream, which has no content. A set `finish_reason` is
+    `send_message_stream` stream, which has no content. A set `finish_reason` is
     how callers detect the end of a turn. "stop": the model finished its
     response, or the response reached `max_output_tokens`. "max_tokens": the
     conversation filled the engine's context window (`max_num_tokens`), which

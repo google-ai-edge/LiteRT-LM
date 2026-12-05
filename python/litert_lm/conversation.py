@@ -37,19 +37,22 @@ from ._messages import normalize_message
 from .utils import thinking_config_to_params
 
 # The maximum number of tool-call rounds in one call to send_message or
-# send_message_async, as in the Kotlin, Swift and JS bindings.
+# send_message_stream, as in the Kotlin, Swift and JS bindings.
 _RECURRING_TOOL_CALL_LIMIT = 25
 
 
 def _end_of_turn_message(
     finish_reason: str, executor_stats_json: str | None
 ) -> Message:
-  """Builds the content-less message that ends a `send_message_async` stream.
+  """Builds the content-less message that ends a `send_message_stream` stream.
 
   Args:
     finish_reason: Why the turn ended (e.g. "stop" or "max_tokens").
     executor_stats_json: Optional JSON string of executor stats; if None, empty,
       or invalid JSON, `executor_stats` on the returned message is None.
+
+  Returns:
+    The message that ends the turn, without content.
   """
   executor_stats = None
   if executor_stats_json:
@@ -168,7 +171,7 @@ class Conversation(interfaces.AbstractConversation):
 
     Args:
       tool_call_rounds: The number of tool-call rounds already handled in the
-        current call to send_message or send_message_async.
+        current call to send_message or send_message_stream.
 
     Raises:
       RuntimeError: If `tool_call_rounds` has reached the limit.
@@ -514,7 +517,7 @@ class Conversation(interfaces.AbstractConversation):
       # responses sent back automatically.
       tool_choice = None
 
-  def send_message_async(
+  def send_message_stream(
       self,
       message: str | Contents | Message | collections.abc.Mapping[str, Any],
       *,

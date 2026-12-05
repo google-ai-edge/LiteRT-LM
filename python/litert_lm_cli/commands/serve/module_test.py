@@ -369,7 +369,7 @@ class ServeTest(parameterized.TestCase):
     mock_conv.send_message.return_value = mock_litert_lm.Message.from_json(
         answer | end_of_turn
     )
-    mock_conv.send_message_async.return_value = [
+    mock_conv.send_message_stream.return_value = [
         mock_litert_lm.Message.from_json(answer),
         mock_litert_lm.Message.from_json(end_of_turn),
     ]
@@ -1658,7 +1658,7 @@ class ServeTest(parameterized.TestCase):
     mock_conv.send_message.return_value = mock_litert_lm.Message.from_json(
         {"content": [{"type": "text", "text": "Non-streaming answer"}]}
     )
-    mock_conv.send_message_async.return_value = [
+    mock_conv.send_message_stream.return_value = [
         mock_litert_lm.Message.from_json(
             {"content": [{"type": "text", "text": "Streamed "}]}
         ),
@@ -1834,7 +1834,7 @@ class ServeTest(parameterized.TestCase):
     mock_conv.get_benchmark_info.return_value = mock.MagicMock(
         last_prefill_token_count=10, last_decode_token_count=5
     )
-    mock_conv.send_message_async.return_value = [
+    mock_conv.send_message_stream.return_value = [
         mock_litert_lm.Message.from_json(
             {"channels": {"thought": "thinking..."}}
         ),
@@ -1887,7 +1887,7 @@ class ServeTest(parameterized.TestCase):
             "get_weather",
         )
       self.assertIsNone(
-          mock_conv.send_message_async.call_args.kwargs["tool_choice"]
+          mock_conv.send_message_stream.call_args.kwargs["tool_choice"]
       )
 
       # 1b. Non-streaming with tool_choice, which is passed with the message.
@@ -1906,7 +1906,7 @@ class ServeTest(parameterized.TestCase):
       with urllib.request.urlopen(req) as resp:
         self.assertEqual(resp.status, 200)
       self.assertEqual(
-          mock_conv.send_message_async.call_args.kwargs["tool_choice"],
+          mock_conv.send_message_stream.call_args.kwargs["tool_choice"],
           "required",
       )
 
@@ -1931,7 +1931,7 @@ class ServeTest(parameterized.TestCase):
         self.assertIn("get_weather", raw)
         self.assertIn("data: [DONE]", raw)
       self.assertEqual(
-          mock_conv.send_message_async.call_args.kwargs["tool_choice"], "none"
+          mock_conv.send_message_stream.call_args.kwargs["tool_choice"], "none"
       )
     finally:
       server.shutdown()
@@ -2578,7 +2578,7 @@ class ServeTest(parameterized.TestCase):
     mock_engine_instance.create_conversation.return_value.__enter__.return_value = (
         mock_conv
     )
-    mock_conv.send_message_async.side_effect = [
+    mock_conv.send_message_stream.side_effect = [
         iter([
             mock_litert_lm.Message.from_json({
                 "role": "assistant",
@@ -2648,9 +2648,9 @@ class ServeTest(parameterized.TestCase):
 
       # Reused cached conversation without creating a second one.
       self.assertEqual(mock_engine_instance.create_conversation.call_count, 1)
-      self.assertEqual(mock_conv.send_message_async.call_count, 2)
+      self.assertEqual(mock_conv.send_message_stream.call_count, 2)
       self.assertEqual(
-          mock_conv.send_message_async.call_args_list[1].args[0],
+          mock_conv.send_message_stream.call_args_list[1].args[0],
           {"role": "user", "content": "How are you?"},
       )
     finally:
@@ -2672,7 +2672,7 @@ class ServeTest(parameterized.TestCase):
     mock_engine_instance.create_conversation.return_value.__enter__.return_value = (
         mock_conv
     )
-    mock_conv.send_message_async.side_effect = [
+    mock_conv.send_message_stream.side_effect = [
         iter([
             mock_litert_lm.Message.from_json({
                 "role": "assistant",
@@ -2729,7 +2729,7 @@ class ServeTest(parameterized.TestCase):
         _ = response.read().decode("utf-8")
 
       self.assertEqual(mock_engine_instance.create_conversation.call_count, 1)
-      self.assertEqual(mock_conv.send_message_async.call_count, 2)
+      self.assertEqual(mock_conv.send_message_stream.call_count, 2)
     finally:
       server.close_conversation()
       server.shutdown()
@@ -2749,7 +2749,7 @@ class ServeTest(parameterized.TestCase):
     mock_engine_instance.create_conversation.return_value.__enter__.return_value = (
         mock_conv
     )
-    mock_conv.send_message_async.side_effect = [
+    mock_conv.send_message_stream.side_effect = [
         iter([
             mock_litert_lm.Message.from_json({
                 "role": "assistant",
@@ -2819,7 +2819,7 @@ class ServeTest(parameterized.TestCase):
         )
 
       self.assertEqual(mock_engine_instance.create_conversation.call_count, 1)
-      self.assertEqual(mock_conv.send_message_async.call_count, 2)
+      self.assertEqual(mock_conv.send_message_stream.call_count, 2)
     finally:
       server.close_conversation()
       server.shutdown()
@@ -2845,13 +2845,13 @@ class ServeTest(parameterized.TestCase):
     cm2.__enter__.return_value = mock_conv2
     mock_engine_instance.create_conversation.side_effect = [cm1, cm2]
 
-    mock_conv1.send_message_async.return_value = iter([
+    mock_conv1.send_message_stream.return_value = iter([
         mock_litert_lm.Message.from_json({
             "role": "assistant",
             "content": [{"type": "text", "text": "First"}],
         })
     ])
-    mock_conv2.send_message_async.return_value = iter([
+    mock_conv2.send_message_stream.return_value = iter([
         mock_litert_lm.Message.from_json({
             "role": "assistant",
             "content": [{"type": "text", "text": "Second"}],
@@ -2911,7 +2911,7 @@ class ServeTest(parameterized.TestCase):
     mock_engine_instance.create_conversation.return_value.__enter__.return_value = (
         mock_conv
     )
-    mock_conv.send_message_async.side_effect = [
+    mock_conv.send_message_stream.side_effect = [
         iter([
             mock_litert_lm.Message.from_json({
                 "role": "assistant",
@@ -3000,9 +3000,9 @@ class ServeTest(parameterized.TestCase):
         )
 
       self.assertEqual(mock_engine_instance.create_conversation.call_count, 1)
-      self.assertEqual(mock_conv.send_message_async.call_count, 2)
+      self.assertEqual(mock_conv.send_message_stream.call_count, 2)
       self.assertEqual(
-          mock_conv.send_message_async.call_args_list[1].args[0],
+          mock_conv.send_message_stream.call_args_list[1].args[0],
           {
               "role": "tool",
               "content": [
@@ -3040,7 +3040,7 @@ class ServeTest(parameterized.TestCase):
     mock_engine_instance.create_conversation.return_value.__enter__.return_value = (
         mock_conv
     )
-    mock_conv.send_message_async.side_effect = [
+    mock_conv.send_message_stream.side_effect = [
         iter([
             mock_litert_lm.Message.from_json({
                 "role": "assistant",
@@ -3095,7 +3095,7 @@ class ServeTest(parameterized.TestCase):
         self.assertEqual(response.getcode(), 200)
 
       self.assertEqual(mock_engine_instance.create_conversation.call_count, 1)
-      self.assertEqual(mock_conv.send_message_async.call_count, 2)
+      self.assertEqual(mock_conv.send_message_stream.call_count, 2)
     finally:
       server.close_conversation()
       server.shutdown()
@@ -3113,7 +3113,7 @@ class ServeTest(parameterized.TestCase):
     mock_conv = mock.create_autospec(
         interfaces.AbstractConversation, instance=True
     )
-    mock_conv.send_message_async.return_value = iter([
+    mock_conv.send_message_stream.return_value = iter([
         mock_litert_lm.Message.from_json({
             "role": "assistant",
             "content": [{"type": "text", "text": "chunk1"}],
@@ -3152,7 +3152,7 @@ class ServeTest(parameterized.TestCase):
     )
     mock_conv.__enter__.return_value = mock_conv
     mock_conv.__exit__.return_value = False
-    mock_conv.send_message_async.return_value = iter([
+    mock_conv.send_message_stream.return_value = iter([
         mock_litert_lm.Message.from_json({
             "role": "assistant",
             "content": [{"type": "text", "text": "chunk1"}],
@@ -3196,7 +3196,7 @@ class ServeTest(parameterized.TestCase):
     )
     mock_conv.__enter__.return_value = mock_conv
     mock_conv.__exit__.return_value = False
-    mock_conv.send_message_async.return_value = _failing_stream()
+    mock_conv.send_message_stream.return_value = _failing_stream()
     mock_engine_instance = mock.create_autospec(
         interfaces.AbstractEngine, instance=True
     )
@@ -3231,7 +3231,7 @@ class ServeTest(parameterized.TestCase):
     )
     mock_conv.__enter__.return_value = mock_conv
     mock_conv.__exit__.return_value = False
-    mock_conv.send_message_async.return_value = iter([
+    mock_conv.send_message_stream.return_value = iter([
         mock_litert_lm.Message.from_json({
             "role": "assistant",
             "content": [{"type": "text", "text": "Hello"}],
@@ -3364,7 +3364,7 @@ class ServeTest(parameterized.TestCase):
     mock_engine_instance.create_conversation.return_value.__enter__.return_value = (
         mock_conv
     )
-    mock_conv.send_message_async.return_value = iter([
+    mock_conv.send_message_stream.return_value = iter([
         mock_litert_lm.Message.from_json({
             "role": "assistant",
             "content": [{"type": "text", "text": "Hello!"}],
@@ -3394,7 +3394,7 @@ class ServeTest(parameterized.TestCase):
         response.read()
 
       self.assertEqual(
-          mock_conv.send_message_async.call_args.kwargs["max_output_tokens"],
+          mock_conv.send_message_stream.call_args.kwargs["max_output_tokens"],
           expected_max_output_tokens,
       )
     finally:
@@ -3423,7 +3423,7 @@ class ServeTest(parameterized.TestCase):
         "content": [{"type": "text", "text": "Hi"}],
     })
     mock_conv.send_message.return_value = msg
-    mock_conv.send_message_async.return_value = iter([msg])
+    mock_conv.send_message_stream.return_value = iter([msg])
     mock_litert_lm.Engine.return_value = mock_engine_instance
 
     server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
@@ -3448,7 +3448,7 @@ class ServeTest(parameterized.TestCase):
 
       if stream:
         self.assertEqual(
-            mock_conv.send_message_async.call_args.kwargs["max_output_tokens"],
+            mock_conv.send_message_stream.call_args.kwargs["max_output_tokens"],
             48,
         )
       else:
@@ -3499,7 +3499,7 @@ class ServeTest(parameterized.TestCase):
         "content": [{"type": "text", "text": "Partial"}],
         "finish_reason": "max_tokens",
     })
-    mock_conv.send_message_async.return_value = [
+    mock_conv.send_message_stream.return_value = [
         mock_litert_lm.Message.from_json({
             "role": "assistant",
             "content": [{"type": "text", "text": "Partial"}],
@@ -3705,7 +3705,7 @@ class ServeTest(parameterized.TestCase):
               "messages": [{"role": "user", "content": "hi"}],
               "stream": False,
           },
-          failing_method="send_message_async",
+          failing_method="send_message_stream",
           error=_FakeLiteRtLmError(
               "Input sequence length exceeds max.",
               status_code=_FakeStatusCode.INVALID_ARGUMENT,
@@ -3731,7 +3731,7 @@ class ServeTest(parameterized.TestCase):
               "messages": [{"role": "user", "content": "hi"}],
               "stream": False,
           },
-          failing_method="send_message_async",
+          failing_method="send_message_stream",
           error=_FakeLiteRtLmError(
               "Input sequence length exceeds max.",
               status_code=_FakeStatusCode.RESOURCE_EXHAUSTED,
@@ -3985,7 +3985,7 @@ class ServeTest(parameterized.TestCase):
         "role": "assistant",
         "content": [{"type": "text", "text": "Hi"}],
     })
-    mock_conv.send_message_async.return_value = iter([msg])
+    mock_conv.send_message_stream.return_value = iter([msg])
     mock_conv.get_benchmark_info.return_value = interfaces.BenchmarkInfo(
         init_time_in_second=0.0,
         time_to_first_token_in_second=0.0,
@@ -4037,7 +4037,7 @@ class ServeTest(parameterized.TestCase):
         self.assertEqual(resp_body["choices"][0]["message"]["content"], "Hi")
 
       self.assertEqual(
-          mock_conv.send_message_async.call_args.kwargs[
+          mock_conv.send_message_stream.call_args.kwargs[
               "repetition_penalty_config"
           ],
           expected_config,

@@ -410,7 +410,7 @@ def translate_openai_message(
 
   This function takes a message dictionary, typically from an OpenAI Chat
   Completions request, and transforms its content to a format understood
-  by LiteRT-LM's `send_message_async`. Specifically, it handles multimodal
+  by LiteRT-LM's `send_message_stream`. Specifically, it handles multimodal
   inputs like image URLs and audio data.
 
   The input `msg` is expected to be a dictionary with at least a "role" and

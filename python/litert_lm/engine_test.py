@@ -627,10 +627,10 @@ class EngineTest(LiteRtLmTestBase):
           conversation.send_message("Hello world!")
         mock_set_visual_token_budget.assert_called_once_with(mock.ANY, 70)
 
-      with self.subTest("send_message_async"):
+      with self.subTest("send_message_stream"):
         mock_set_visual_token_budget.reset_mock()
         with engine.create_conversation(visual_token_budget=70) as conversation:
-          self._extract_text(conversation.send_message_async("Hello world!"))
+          self._extract_text(conversation.send_message_stream("Hello world!"))
         mock_set_visual_token_budget.assert_called_once_with(mock.ANY, 70)
 
   @mock.patch("sys.platform", "win32")
@@ -1311,14 +1311,14 @@ class EngineTest(LiteRtLmTestBase):
       self.assertIsInstance(rendered, str)
       self.assertIn("Hello world!", rendered)
 
-  def test_conversation_send_message_async(self):
+  def test_conversation_send_message_stream(self):
     with (
         self._create_engine() as engine,
         engine.create_conversation() as conversation,
     ):
       self.assertIsNotNone(engine)
       self.assertIsNotNone(conversation)
-      *chunks, end_of_turn = conversation.send_message_async("Hello world!")
+      *chunks, end_of_turn = conversation.send_message_stream("Hello world!")
       text_pieces = self._extract_text(chunks)
 
       self.assertEqual("".join(text_pieces), self._EXPECTED_RESPONSE)
@@ -1328,12 +1328,12 @@ class EngineTest(LiteRtLmTestBase):
       self.assertEqual(end_of_turn, {"role": "assistant"})
       self.assertIn(end_of_turn.finish_reason, ("stop", "max_tokens"))
 
-  def test_conversation_send_message_async_cancel(self):
+  def test_conversation_send_message_stream_cancel(self):
     with (
         self._create_engine() as engine,
         engine.create_conversation() as conversation,
     ):
-      stream = conversation.send_message_async("Hello world!")
+      stream = conversation.send_message_stream("Hello world!")
 
       text_pieces = []
       for chunk in stream:
@@ -1348,6 +1348,20 @@ class EngineTest(LiteRtLmTestBase):
       # NOTE: We don't assert len(text_pieces) < 6 here because on fast machines
       # (like Mac arm64) the generation might complete before the cancellation
       # signal is processed by the background thread.
+
+  def test_conversation_send_message_async_is_deprecated(self):
+    with self._create_engine() as engine:
+      with engine.create_conversation() as conversation:
+        expected = list(conversation.send_message_stream("Hello world!"))
+      with engine.create_conversation() as conversation:
+        with self.assertWarns(DeprecationWarning):
+          stream = conversation.send_message_async("Hello world!")
+        chunks = list(stream)
+
+    self.assertEqual(chunks, expected)
+    self.assertEqual(
+        "".join(self._extract_text(chunks)), self._EXPECTED_RESPONSE
+    )
 
   def test_benchmark_class(self):
     with litert_lm.Benchmark(
@@ -1931,7 +1945,7 @@ class EngineTest(LiteRtLmTestBase):
         self._create_engine() as engine,
         engine.create_conversation(max_output_tokens=1) as conversation,
     ):
-      stream = conversation.send_message_async("Hello world!")
+      stream = conversation.send_message_stream("Hello world!")
       text_pieces = self._extract_text(stream)
       self.assertLen(text_pieces, 1)
       self.assertLess(len("".join(text_pieces)), 15)
@@ -1988,7 +2002,7 @@ class EngineTest(LiteRtLmTestBase):
     ):
       user_message = {"role": "user", "content": "Hello world!"}
       responses = list(
-          conversation.send_message_async(
+          conversation.send_message_stream(
               user_message, thinking_config=thinking_config
           )
       )
@@ -2289,19 +2303,34 @@ class EngineTest(LiteRtLmTestBase):
 
       self.assertAlmostEqual(score_again_case_a, score_again_case_b, places=3)
 
-  def test_session_api_run_decode_async(self):
+  def test_session_api_run_decode_stream(self):
     with (
         self._create_engine() as engine,
         engine.create_session() as session,
     ):
       self.assertIsInstance(session, litert_lm.AbstractSession)
       session.run_prefill(["Hello", " world!"])
-      stream = session.run_decode_async()
+      stream = session.run_decode_stream()
       responses = list(stream)
       self.assertNotEmpty(responses)
       self.assertLen(responses, 6)
       full_text = "".join(["".join(r.texts) for r in responses])
       self.assertEqual(full_text, self._EXPECTED_RESPONSE)
+
+  def test_session_api_run_decode_async_is_deprecated(self):
+    with self._create_engine() as engine:
+      with engine.create_session() as session:
+        session.run_prefill(["Hello", " world!"])
+        expected = list(session.run_decode_stream())
+      with engine.create_session() as session:
+        session.run_prefill(["Hello", " world!"])
+        with self.assertWarns(DeprecationWarning):
+          stream = session.run_decode_async()
+        responses = list(stream)
+
+    self.assertEqual(responses, expected)
+    full_text = "".join(["".join(r.texts) for r in responses])
+    self.assertEqual(full_text, self._EXPECTED_RESPONSE)
 
   def test_session_api_cancel_process(self):
     with (
@@ -2310,7 +2339,7 @@ class EngineTest(LiteRtLmTestBase):
     ):
       self.assertIsInstance(session, litert_lm.AbstractSession)
       session.run_prefill(["Hello world!"])
-      stream = session.run_decode_async()
+      stream = session.run_decode_stream()
 
       responses = []
       for response in stream:
@@ -2339,7 +2368,7 @@ class EngineTest(LiteRtLmTestBase):
       )
       self.assertEqual(message.role, litert_lm.Role.MODEL)
 
-  def test_conversation_send_message_async_with_repetition_penalty_config(self):
+  def test_conversation_send_message_stream_with_repetition_penalty(self):
     repetition_penalty_config = litert_lm.RepetitionPenaltyConfig(
         repetition_penalty=1.2,
         presence_penalty=0.1,
@@ -2350,7 +2379,7 @@ class EngineTest(LiteRtLmTestBase):
         self._create_engine() as engine,
         engine.create_conversation() as conversation,
     ):
-      stream = conversation.send_message_async(
+      stream = conversation.send_message_stream(
           "Hello world!",
           repetition_penalty_config=repetition_penalty_config,
       )
@@ -2372,7 +2401,7 @@ class EngineTest(LiteRtLmTestBase):
       )
       self.assertEqual(message.role, litert_lm.Role.MODEL)
 
-  def test_conversation_send_message_async_with_no_repeat_ngram_config(self):
+  def test_conversation_send_message_stream_with_no_repeat_ngram_config(self):
     no_repeat_ngram_config = litert_lm.NoRepeatNgramConfig(
         no_repeat_ngram_size=3,
         window_size=10,
@@ -2381,7 +2410,7 @@ class EngineTest(LiteRtLmTestBase):
         self._create_engine() as engine,
         engine.create_conversation() as conversation,
     ):
-      stream = conversation.send_message_async(
+      stream = conversation.send_message_stream(
           "Hello world!",
           no_repeat_ngram_config=no_repeat_ngram_config,
       )
@@ -2402,7 +2431,7 @@ class EngineTest(LiteRtLmTestBase):
       )
       self.assertEqual(message.role, litert_lm.Role.MODEL)
 
-  def test_conversation_send_message_async_with_suppress_tokens_config(self):
+  def test_conversation_send_message_stream_with_suppress_tokens_config(self):
     suppress_tokens_config = litert_lm.SuppressTokensConfig(
         suppress_tokens=[1, 2, 3],
     )
@@ -2410,7 +2439,7 @@ class EngineTest(LiteRtLmTestBase):
         self._create_engine() as engine,
         engine.create_conversation() as conversation,
     ):
-      stream = conversation.send_message_async(
+      stream = conversation.send_message_stream(
           "Hello world!",
           suppress_tokens_config=suppress_tokens_config,
       )
@@ -2428,12 +2457,12 @@ class EngineTest(LiteRtLmTestBase):
       text = str(message)
       self.assertLess(len(text), 15)
 
-  def test_conversation_send_message_async_with_max_output_tokens(self):
+  def test_conversation_send_message_stream_with_max_output_tokens(self):
     with (
         self._create_engine() as engine,
         engine.create_conversation() as conversation,
     ):
-      stream = conversation.send_message_async(
+      stream = conversation.send_message_stream(
           "Hello world!", max_output_tokens=1
       )
       text_pieces = self._extract_text(stream)
@@ -2472,7 +2501,7 @@ class EngineTest(LiteRtLmTestBase):
       ):
         # We must iterate the generator to trigger the exception
         next(
-            conversation.send_message_async(
+            conversation.send_message_stream(
                 "What is the capital of France?",
                 response_format=litert_lm.ResponseFormat.regex("[0-9]{3}"),
             )
@@ -2544,7 +2573,7 @@ class FunctionCallingTest(LiteRtLmTestBase):
     ):
       self.assertEqual(conversation.tools, tools)
 
-  def test_send_message_async_with_tools(self):
+  def test_send_message_stream_with_tools(self):
 
     def get_weather(location: str):
       """Gets weather for a location."""
@@ -2559,7 +2588,7 @@ class FunctionCallingTest(LiteRtLmTestBase):
           "role": "user",
           "content": "What's the weather in London?",
       }
-      stream = conversation.send_message_async(user_message)
+      stream = conversation.send_message_stream(user_message)
       text_pieces = self._extract_text(stream)
       self.assertNotEmpty(text_pieces)
 
@@ -2583,7 +2612,7 @@ class FunctionCallingTest(LiteRtLmTestBase):
 
       mock_set_tool_choice.reset_mock()
       self._extract_text(
-          conversation.send_message_async(
+          conversation.send_message_stream(
               "Hello",
               tool_choice={
                   "type": "function",
@@ -2610,7 +2639,7 @@ class FunctionCallingTest(LiteRtLmTestBase):
       with self.assertRaisesRegex(
           ValueError, "tool_choice must be a str or Mapping"
       ):
-        next(conversation.send_message_async("Hello", tool_choice=1))  # pyrefly: ignore[bad-argument-type]
+        next(conversation.send_message_stream("Hello", tool_choice=1))  # pyrefly: ignore[bad-argument-type]
 
       with self.assertRaisesRegex(RuntimeError, "Unsupported tool_choice"):
         conversation.send_message("Hello", tool_choice="sometimes")
