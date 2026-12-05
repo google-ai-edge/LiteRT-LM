@@ -410,6 +410,9 @@ TEST(ModelTypeUtilsTest, IsGemmaModel) {
   model_type.mutable_qwen3();
   EXPECT_FALSE(IsGemmaModel(model_type));
 
+  model_type.mutable_qwen4();
+  EXPECT_FALSE(IsGemmaModel(model_type));
+
   model_type.mutable_qwen2p5();
   EXPECT_FALSE(IsGemmaModel(model_type));
 

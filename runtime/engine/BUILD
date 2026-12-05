@@ -218,6 +218,7 @@ cc_library(
         "//runtime/conversation:io_types",
         "//runtime/conversation:thinking_config",
         "//runtime/conversation/model_data_processor:gemma4_data_processor_config",
+        "//runtime/conversation/model_data_processor:qwen4_data_processor_config",
         "//runtime/executor:executor_backend_registry",
         "//runtime/executor:executor_settings_base",
         "//runtime/executor:llm_executor_settings",

@@ -62,6 +62,10 @@
 #include "runtime/conversation/model_data_processor/qwen3_data_processor.h"
 #endif
 #include "runtime/conversation/model_data_processor/qwen3_data_processor_config.h"
+#ifdef ENABLE_QWEN4_DATA_PROCESSOR
+#include "runtime/conversation/model_data_processor/qwen4_data_processor.h"
+#endif
+#include "runtime/conversation/model_data_processor/qwen4_data_processor_config.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/proto/llm_model_type.pb.h"
 
@@ -82,6 +86,9 @@ void EnsureBuiltinProcessorsRegistered() {
 #ifdef ENABLE_FUNCTION_GEMMA_DATA_PROCESSOR
     reg.Register<FunctionGemmaDataProcessor,
                  FunctionGemmaDataProcessorConfig>();
+#endif
+#ifdef ENABLE_QWEN4_DATA_PROCESSOR
+    reg.Register<Qwen4DataProcessor, Qwen4DataProcessorConfig>();
 #endif
 #ifdef ENABLE_QWEN3_DATA_PROCESSOR
     reg.Register<Qwen3DataProcessor, Qwen3DataProcessorConfig>();
@@ -320,11 +327,10 @@ absl::StatusOr<DataProcessorConfig> CreateDataProcessorConfigFromLlmModelType(
     const proto::LlmModelType& model_type,
     const std::optional<proto::ToolCallConfig>& tool_call_config,
     const std::vector<Channel>& channels) {
-  if (tool_call_config.has_value() && !model_type.has_generic_model()
-  ) {
+  if (tool_call_config.has_value() && !model_type.has_generic_model() &&
+      !model_type.has_qwen4()) {
     return absl::InvalidArgumentError(
-        "tool_call_config is only supported for generic_model"
-        ".");
+        "tool_call_config is only supported for generic_model and qwen4.");
   }
   switch (model_type.model_type_case()) {
     case proto::LlmModelType::kGemma3:
@@ -338,6 +344,8 @@ absl::StatusOr<DataProcessorConfig> CreateDataProcessorConfigFromLlmModelType(
       return CreateMiniCpmVDataProcessorConfig(model_type);
     case proto::LlmModelType::kGemma4:
       return CreateGemma4DataProcessorConfig(model_type, channels);
+    case proto::LlmModelType::kQwen4:
+      return CreateQwen4DataProcessorConfig(model_type, tool_call_config);
     case proto::LlmModelType::kQwen3:
     case proto::LlmModelType::kQwen2P5:
       return CreateQwen3DataProcessorConfig(model_type);

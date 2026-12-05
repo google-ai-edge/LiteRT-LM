@@ -49,6 +49,7 @@ cc_library(
         ":minicpm5_data_processor_config",
         ":minicpmv_data_processor_config",
         ":qwen3_data_processor_config",
+        ":qwen4_data_processor_config",
     ],
 )
 
@@ -234,6 +235,7 @@ cc_library(
         ":gemma4_data_processor_config",
         ":generic_data_processor",
         ":generic_data_processor_config",
+        ":qwen4_data_processor_config",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
@@ -262,6 +264,7 @@ MODEL_DATA_PROCESSOR_FACTORY_COMMON_DEPS = [
     ":model_data_processor",
     ":model_data_processor_factory_common",
     ":qwen3_data_processor_config",
+    ":qwen4_data_processor_config",
     "@com_google_absl//absl/base",
     "@com_google_absl//absl/status",
     "@com_google_absl//absl/status:status_macros",
@@ -286,6 +289,7 @@ cc_library(
     }) + select({
         "//build_config:enable_qwen_processor_setting": [
             ":qwen3_data_processor",
+            ":qwen4_data_processor",
         ],
         "//conditions:default": [],
     }) + select({
@@ -350,6 +354,7 @@ cc_test(
         ":model_data_processor_factory",
         ":model_data_processor_factory_common",
         ":qwen3_data_processor_config",
+        ":qwen4_data_processor_config",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
@@ -744,6 +749,71 @@ cc_test(
         "//runtime/engine:io_types",
         "//runtime/util:test_utils",
         "//support/tokenizer",
+    ],
+)
+
+cc_library(
+    name = "qwen4_data_processor_config",
+    hdrs = ["qwen4_data_processor_config.h"],
+    deps = [
+        "//runtime/proto:llm_metadata_cc_proto",
+    ],
+)
+
+cc_library(
+    name = "qwen4_data_processor",
+    srcs = ["qwen4_data_processor.cc"],
+    hdrs = ["qwen4_data_processor.h"],
+    defines = ["ENABLE_QWEN4_DATA_PROCESSOR"],
+    deps = [
+        ":data_utils",
+        ":generic_data_processor",
+        ":model_data_processor",
+        ":multimodal_processor_helper",
+        ":qwen4_data_processor_config",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@nlohmann_json//:json",
+        "//runtime/components/tool_use:parser_utils",
+        "//runtime/conversation:io_types",
+        "//runtime/engine:io_types",
+        "//runtime/proto:llm_metadata_cc_proto",
+        "//support/preprocessor:image_preprocessor",
+        "@com_googlesource_code_re2//:re2",
+    ],
+)
+
+cc_test(
+    name = "qwen4_data_processor_test",
+    srcs = ["qwen4_data_processor_test.cc"],
+    data = [
+        "//models/qwen4:chat_template.jinja",
+        "//runtime/components/testdata",
+        "//support/preprocessor/testdata",
+    ],
+    deps = [
+        ":processor_test_utils",
+        ":qwen4_data_processor",
+        ":qwen4_data_processor_config",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@nlohmann_json//:json",
+        "//runtime/components:prompt_template",
+        "//runtime/components/preprocessor:image_preprocessor",
+        "//runtime/components/tool_use:parser_utils_lite",  # buildcleaner: keep
+        "//runtime/conversation:io_types",
+        "//runtime/conversation:prompt_utils",
+        "//runtime/engine:io_types",
+        "//runtime/proto:llm_metadata_cc_proto",
+        "//runtime/util:convert_tensor_buffer",
+        "//runtime/util:test_utils",
     ],
 )
 

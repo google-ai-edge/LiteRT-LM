@@ -95,6 +95,7 @@ CONVERSATION_DEPS = [
     "//runtime/conversation:thinking_config",
     "//runtime/conversation/model_data_processor:config_registry",
     "//runtime/conversation/model_data_processor:gemma4_data_processor_config",
+    "//runtime/conversation/model_data_processor:qwen4_data_processor_config",
 ]
 
 EMBEDDING_ENGINE_DEPS = [

@@ -42,6 +42,7 @@
 #include "runtime/conversation/io_types.h"
 #include "runtime/conversation/model_data_processor/config_registry.h"
 #include "runtime/conversation/model_data_processor/gemma4_data_processor_config.h"
+#include "runtime/conversation/model_data_processor/qwen4_data_processor_config.h"
 #include "runtime/conversation/thinking_config.h"
 #include "runtime/engine/engine_settings.h"
 #include "runtime/engine/io_types.h"
@@ -112,6 +113,12 @@ std::optional<litert::lm::DataProcessorArguments> GetDataProcessorArguments(
           conversation->GetConfig().GetProcessorConfig())) {
     return litert::lm::Gemma4DataProcessorArguments{.visual_token_budget =
                                                         visual_token_budget};
+  }
+  const auto& llm_model_type =
+      conversation->GetConfig().GetSessionConfig().GetLlmModelType();
+  if (llm_model_type.has_qwen4()) {
+    return litert::lm::Qwen4DataProcessorArguments{.visual_token_budget =
+                                                       visual_token_budget};
   }
   return std::nullopt;
 }

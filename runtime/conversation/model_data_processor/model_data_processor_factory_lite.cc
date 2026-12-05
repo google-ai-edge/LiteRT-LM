@@ -53,11 +53,10 @@ absl::StatusOr<DataProcessorConfig> CreateDataProcessorConfigFromLlmModelType(
     const proto::LlmModelType& model_type,
     const std::optional<proto::ToolCallConfig>& tool_call_config,
     const std::vector<Channel>& channels) {
-  if (tool_call_config.has_value() && !model_type.has_generic_model()
-  ) {
+  if (tool_call_config.has_value() && !model_type.has_generic_model() &&
+      !model_type.has_qwen4()) {
     return absl::InvalidArgumentError(
-        "tool_call_config is only supported for generic_model"
-        ".");
+        "tool_call_config is only supported for generic_model and qwen4.");
   }
   switch (model_type.model_type_case()) {
     case proto::LlmModelType::kGemma3:
@@ -67,6 +66,7 @@ absl::StatusOr<DataProcessorConfig> CreateDataProcessorConfigFromLlmModelType(
       return CreateGemma4DataProcessorConfig(model_type, channels);
     case proto::LlmModelType::kGenericModel:
       return CreateGenericDataProcessorConfig(model_type, tool_call_config);
+    case proto::LlmModelType::kQwen4:
     case proto::LlmModelType::kLfm2:
     case proto::LlmModelType::kMinicpm5:
     case proto::LlmModelType::kMinicpmv4:

@@ -1,0 +1,153 @@
+# proto-file: runtime/proto/llm_metadata.proto
+# proto-message: LlmMetadata
+
+stop_tokens {
+  token_str: "<|im_end|>"
+}
+stop_tokens {
+  token_str: "<|endoftext|>"
+}
+# Used to pad unused trailing slots in fixed-size prefill input buffers so
+# stateful Gated DeltaNet and short-convolution layers mask out pad positions.
+pad_token {
+  token_str: "<|endoftext|>"
+}
+sampler_params {
+  type: TOP_P
+  k: 20
+  p: 0.95
+  temperature: 1.0
+}
+max_num_tokens: 4096
+llm_model_type {
+  qwen4 {
+    patch_width: 16
+    patch_height: 16
+    max_num_patches: 2304
+    pooling_kernel_size: 2
+  }
+}
+supports_thinking: true
+supports_function_calling: true
+tool_call_config {
+  fence_start: "<tool_call>"
+  fence_end: "</tool_call>"
+  regex_syntax {
+    tool_call_regex: "(?s)<function=([^>\\n]+)>(.*?)</function>"
+    argument_regex: "(?s)<parameter=([^>\\n]+)>\\n?(.*?)\\n?</parameter>"
+  }
+}
+jinja_prompt_template:
+  "{%- set image_count = namespace(value=0) -%}\n"
+  "{%- set video_count = namespace(value=0) -%}\n"
+  "{%- macro format_content(content, do_vision_count=false) -%}\n"
+  "    {%- for item in content -%}\n"
+  "        {%- if item['type'] == 'image' -%}\n"
+  "            {%- if do_vision_count -%}\n"
+  "                {%- set image_count.value = image_count.value + 1 -%}\n"
+  "            {%- endif -%}\n"
+  "            {%- if add_vision_id | default(false) -%}\n"
+  "                {{- 'Picture ' ~ image_count.value ~ ': ' -}}\n"
+  "            {%- endif -%}\n"
+  "            {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}\n"
+  "        {%- elif item['type'] == 'video' -%}\n"
+  "            {%- if do_vision_count -%}\n"
+  "                {%- set video_count.value = video_count.value + 1 -%}\n"
+  "            {%- endif -%}\n"
+  "            {%- if add_vision_id | default(false) -%}\n"
+  "                {{- 'Video ' ~ video_count.value ~ ': ' -}}\n"
+  "            {%- endif -%}\n"
+  "            {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}\n"
+  "        {%- elif item['type'] == 'audio' -%}\n"
+  "            {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}\n"
+  "        {%- elif item['type'] == 'tool_response' -%}\n"
+  "            {%- if item['response'] is mapping or (item['response'] is sequence and item['response'] is not string) -%}\n"
+  "                {{- item['response'] | tojson -}}\n"
+  "            {%- else -%}\n"
+  "                {{- item['response'] | string -}}\n"
+  "            {%- endif -%}\n"
+  "        {%- elif item['type'] == 'text' -%}\n"
+  "            {{- item['text'] -}}\n"
+  "        {%- endif -%}\n"
+  "    {%- endfor -%}\n"
+  "{%- endmacro -%}\n"
+  "\n"
+  "{%- set thinking = enable_thinking | default(true) -%}\n"
+  "{%- if thinking -%}\n"
+  "    {%- set effort = reasoning_effort | default('high') -%}\n"
+  "    {%- if effort not in ('xhigh', 'high', 'low', 'off') -%}\n"
+  "        {{- raise_exception('Unexpected reasoning effort ' ~ effort ~ '. Supported types are xhigh, high (default), low, and off.') -}}\n"
+  "    {%- endif -%}\n"
+  "{%- else -%}\n"
+  "    {%- set effort = 'off' -%}\n"
+  "{%- endif -%}\n"
+  "\n"
+  "{{- '<|im_start|>system\\nReasoning effort is set to ' + effort + '.' -}}\n"
+  "{%- if tools -%}\n"
+  "    {{- '\\n\\n# Tools\\n\\nYou may call one or more functions to assist with the user query.\\n\\nYou are provided with function signatures within <tools></tools> XML tags:\\n<tools>\\n' -}}\n"
+  "    {%- for tool in tools -%}\n"
+  "        {{- (tool | tojson) + '\\n' -}}\n"
+  "    {%- endfor -%}\n"
+  "    {{- '</tools>\\n\\nIf you choose to call a function, use exactly this format:\\n<tool_call>\\n<function={function-name}>\\n<parameter={parameter-name}>\\n{parameter-value}\\n</parameter>\\n</function>\\n</tool_call>' -}}\n"
+  "{%- endif -%}\n"
+  "{{- '<|im_end|>\\n' -}}\n"
+  "\n"
+  "{#- `preserve_thinking=false` drops the reasoning of every past assistant turn.\n"
+  "    The release drops it only before the last user turn, but that re-renders\n"
+  "    earlier turns differently once a new user turn arrives, which breaks\n"
+  "    LiteRT-LM's incremental (prefix-stable) multi-turn rendering. -#}\n"
+  "{%- set preserve = preserve_thinking | default(false) -%}\n"
+  "\n"
+  "{%- for message in messages -%}\n"
+  "    {%- if message['role'] == 'user' or message['role'] == 'system' -%}\n"
+  "        {{- '<|im_start|>' + message['role'] + '\\n' + format_content(message['content'], message['role'] == 'user') + '<|im_end|>\\n' -}}\n"
+  "    {%- elif message['role'] == 'assistant' -%}\n"
+  "        {%- set content = format_content(message['content'], true) | trim -%}\n"
+  "        {#- TODO: Standardize the reasoning field across LiteRT-LM templates. -#}\n"
+  "        {%- if 'reasoning_content' in message and message['reasoning_content'] is string -%}\n"
+  "            {%- set msg_reasoning = message['reasoning_content'] | trim -%}\n"
+  "        {%- else -%}\n"
+  "            {%- set msg_reasoning = '' -%}\n"
+  "        {%- endif -%}\n"
+  "        {{- '<|im_start|>assistant\\n' -}}\n"
+  "        {%- if preserve -%}\n"
+  "            {{- '<think>' + msg_reasoning + '</think>' + content -}}\n"
+  "        {%- else -%}\n"
+  "            {{- '<think></think>' + content -}}\n"
+  "        {%- endif -%}\n"
+  "        {%- if message['tool_calls'] -%}\n"
+  "            {%- for tool_call in message['tool_calls'] -%}\n"
+  "                {%- set function = tool_call['function'] if 'function' in tool_call else tool_call -%}\n"
+  "                {{- '<tool_call>\\n<function=' + function['name'] + '>\\n' -}}\n"
+  "                {%- if function['arguments'] is mapping -%}\n"
+  "                    {%- for name, value in function['arguments'] | items -%}\n"
+  "                        {%- set val_str = value if value is string else (value | tojson) -%}\n"
+  "                        {{- '<parameter=' + name + '>\\n' + val_str + '\\n</parameter>\\n' -}}\n"
+  "                    {%- endfor -%}\n"
+  "                {%- endif -%}\n"
+  "                {{- '</function>\\n</tool_call>' -}}\n"
+  "            {%- endfor -%}\n"
+  "        {%- endif -%}\n"
+  "        {{- '<|im_end|>\\n' -}}\n"
+  "    {%- elif message['role'] == 'tool' -%}\n"
+  "        {%- for item in message['content'] -%}\n"
+  "            {{- '<|im_start|>tool\\n' + format_content([item], false) + '\\n<|im_end|>\\n' -}}\n"
+  "        {%- endfor -%}\n"
+  "    {%- endif -%}\n"
+  "{%- endfor -%}\n"
+  "\n"
+  "{%- if add_generation_prompt -%}\n"
+  "    {{- '<|im_start|>assistant\\n<think>' -}}\n"
+  "    {%- if effort == 'off' -%}\n"
+  "        {{- '</think>' -}}\n"
+  "    {%- endif -%}\n"
+  "{%- endif -%}\n"
+
+channels {
+  channel_name: "thought"
+  start: "<think>"
+  end: "</think>"
+  is_reasoning_channel: true
+}
+
+min_runtime_version: "0.21.0"

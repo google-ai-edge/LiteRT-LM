@@ -74,6 +74,7 @@
 #include "runtime/conversation/end_of_turn.h"
 #include "runtime/conversation/io_types.h"
 #include "runtime/conversation/model_data_processor/gemma4_data_processor_config.h"
+#include "runtime/conversation/model_data_processor/qwen4_data_processor_config.h"
 #include "runtime/conversation/thinking_config.h"
 #include "runtime/engine/engine.h"
 #include "runtime/engine/engine_factory.h"
@@ -309,6 +310,9 @@ absl::StatusOr<Message> RunSingleTurnConversation(
     if (llm_model_type.has_gemma4()) {
       optional_args.args = Gemma4DataProcessorArguments{
           .visual_token_budget = settings.visual_token_budget};
+    } else if (llm_model_type.has_qwen4()) {
+      optional_args.args = Qwen4DataProcessorArguments{
+          .visual_token_budget = settings.visual_token_budget};
     }
   }
 
@@ -430,6 +434,9 @@ absl::Status RunMultiTurnConversation(const LiteRtLmSettings& settings,
           conversation->GetConfig().GetSessionConfig().GetLlmModelType();
       if (llm_model_type.has_gemma4()) {
         optional_args.args = Gemma4DataProcessorArguments{
+            .visual_token_budget = settings.visual_token_budget};
+      } else if (llm_model_type.has_qwen4()) {
+        optional_args.args = Qwen4DataProcessorArguments{
             .visual_token_budget = settings.visual_token_budget};
       }
     }

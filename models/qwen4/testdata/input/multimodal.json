@@ -1,0 +1,23 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "image"
+        },
+        {
+          "type": "video"
+        },
+        {
+          "type": "text",
+          "text": "Compare the image and the video."
+        }
+      ]
+    }
+  ],
+  "extra_context": {
+    "add_vision_id": true
+  },
+  "add_generation_prompt": true
+}

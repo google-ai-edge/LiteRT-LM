@@ -242,6 +242,63 @@ TEST(EngineVisionUtilsTest, SelectsSignaturesFromLfm2Metadata) {
       ElementsAre("vision_64", "vision_256"));
 }
 
+TEST(EngineVisionUtilsTest, SelectsSignaturesFromQwen4MetadataAndUserOverride) {
+  auto encoder_buf = BuildDummyVisionModelBuffer(
+      {"vision_64", "vision_256", "vision_576", "vision_1024"},
+      {64, 256, 576, 1024});
+  auto adapter_buf = BuildDummyVisionModelBuffer(
+      {"vision_64", "vision_256", "vision_576", "vision_1024"},
+      {64, 256, 576, 1024});
+  ASSERT_OK_AND_ASSIGN(
+      litert::Model encoder_model,
+      CreateLiteRtModelFromBuffer(
+          litert::BufferRef<uint8_t>(encoder_buf.data(), encoder_buf.size())));
+  ASSERT_OK_AND_ASSIGN(
+      litert::Model adapter_model,
+      CreateLiteRtModelFromBuffer(
+          litert::BufferRef<uint8_t>(adapter_buf.data(), adapter_buf.size())));
+  FakeVisionModelResources resources(&encoder_model, &adapter_model);
+
+  proto::LlmMetadata metadata;
+  // Default Qwen4 max_num_patches is 2304, pooling_kernel_size is 2 -> 576.
+  metadata.mutable_llm_model_type()->mutable_qwen4();
+
+  ASSERT_OK_AND_ASSIGN(EngineSettings default_settings,
+                       CreateVisionEngineSettings());
+  ASSERT_OK(
+      MaybeSelectVisionSignatures(default_settings, resources, &metadata));
+  EXPECT_EQ(default_settings.GetMaxVisionTokensPerImage(), 576);
+  EXPECT_THAT(default_settings.GetVisionExecutorSettings()
+                  ->GetEncoderSelectedSignatures(),
+              ElementsAre("vision_64", "vision_256", "vision_576"));
+  EXPECT_THAT(default_settings.GetVisionExecutorSettings()
+                  ->GetAdapterSelectedSignatures(),
+              ElementsAre("vision_64", "vision_256", "vision_576"));
+
+  // Explicit user override selects only signatures up to 256 tokens.
+  ASSERT_OK_AND_ASSIGN(EngineSettings override_settings,
+                       CreateVisionEngineSettings());
+  override_settings.SetMaxVisionTokensPerImage(256);
+  ASSERT_OK(
+      MaybeSelectVisionSignatures(override_settings, resources, &metadata));
+  EXPECT_THAT(override_settings.GetVisionExecutorSettings()
+                  ->GetEncoderSelectedSignatures(),
+              ElementsAre("vision_64", "vision_256"));
+  EXPECT_THAT(override_settings.GetVisionExecutorSettings()
+                  ->GetAdapterSelectedSignatures(),
+              ElementsAre("vision_64", "vision_256"));
+
+  // Text-only bundle without a vision encoder is a safe no-op.
+  FakeVisionModelResources empty_resources(/*encoder_model=*/nullptr);
+  ASSERT_OK_AND_ASSIGN(EngineSettings text_only_settings,
+                       CreateVisionEngineSettings());
+  ASSERT_OK(MaybeSelectVisionSignatures(text_only_settings, empty_resources,
+                                        &metadata));
+  EXPECT_THAT(text_only_settings.GetVisionExecutorSettings()
+                  ->GetEncoderSelectedSignatures(),
+              IsEmpty());
+}
+
 TEST(EngineVisionUtilsTest, RejectsNonPositiveMaxVisionTokensPerImage) {
   FakeVisionModelResources empty_resources(/*encoder_model=*/nullptr);
   ASSERT_OK_AND_ASSIGN(EngineSettings settings, CreateVisionEngineSettings());

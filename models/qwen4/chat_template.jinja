@@ -1,0 +1,104 @@
+{%- set image_count = namespace(value=0) -%}
+{%- set video_count = namespace(value=0) -%}
+{%- macro format_content(content, do_vision_count=false) -%}
+    {%- for item in content -%}
+        {%- if item['type'] == 'image' -%}
+            {%- if do_vision_count -%}
+                {%- set image_count.value = image_count.value + 1 -%}
+            {%- endif -%}
+            {%- if add_vision_id | default(false) -%}
+                {{- 'Picture ' ~ image_count.value ~ ': ' -}}
+            {%- endif -%}
+            {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
+        {%- elif item['type'] == 'video' -%}
+            {%- if do_vision_count -%}
+                {%- set video_count.value = video_count.value + 1 -%}
+            {%- endif -%}
+            {%- if add_vision_id | default(false) -%}
+                {{- 'Video ' ~ video_count.value ~ ': ' -}}
+            {%- endif -%}
+            {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}
+        {%- elif item['type'] == 'audio' -%}
+            {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}
+        {%- elif item['type'] == 'tool_response' -%}
+            {%- if item['response'] is mapping or (item['response'] is sequence and item['response'] is not string) -%}
+                {{- item['response'] | tojson -}}
+            {%- else -%}
+                {{- item['response'] | string -}}
+            {%- endif -%}
+        {%- elif item['type'] == 'text' -%}
+            {{- item['text'] -}}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endmacro -%}
+
+{%- set thinking = enable_thinking | default(true) -%}
+{%- if thinking -%}
+    {%- set effort = reasoning_effort | default('high') -%}
+    {%- if effort not in ('xhigh', 'high', 'low', 'off') -%}
+        {{- raise_exception('Unexpected reasoning effort ' ~ effort ~ '. Supported types are xhigh, high (default), low, and off.') -}}
+    {%- endif -%}
+{%- else -%}
+    {%- set effort = 'off' -%}
+{%- endif -%}
+
+{{- '<|im_start|>system\nReasoning effort is set to ' + effort + '.' -}}
+{%- if tools -%}
+    {{- '\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
+    {%- for tool in tools -%}
+        {{- (tool | tojson) + '\n' -}}
+    {%- endfor -%}
+    {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>' -}}
+{%- endif -%}
+{{- '<|im_end|>\n' -}}
+
+{#- `preserve_thinking=false` drops the reasoning of every past assistant turn.
+    The release drops it only before the last user turn, but that re-renders
+    earlier turns differently once a new user turn arrives, which breaks
+    LiteRT-LM's incremental (prefix-stable) multi-turn rendering. -#}
+{%- set preserve = preserve_thinking | default(false) -%}
+
+{%- for message in messages -%}
+    {%- if message['role'] == 'user' or message['role'] == 'system' -%}
+        {{- '<|im_start|>' + message['role'] + '\n' + format_content(message['content'], message['role'] == 'user') + '<|im_end|>\n' -}}
+    {%- elif message['role'] == 'assistant' -%}
+        {%- set content = format_content(message['content'], true) | trim -%}
+        {#- TODO: Standardize the reasoning field across LiteRT-LM templates. -#}
+        {%- if 'reasoning_content' in message and message['reasoning_content'] is string -%}
+            {%- set msg_reasoning = message['reasoning_content'] | trim -%}
+        {%- else -%}
+            {%- set msg_reasoning = '' -%}
+        {%- endif -%}
+        {{- '<|im_start|>assistant\n' -}}
+        {%- if preserve -%}
+            {{- '<think>' + msg_reasoning + '</think>' + content -}}
+        {%- else -%}
+            {{- '<think></think>' + content -}}
+        {%- endif -%}
+        {%- if message['tool_calls'] -%}
+            {%- for tool_call in message['tool_calls'] -%}
+                {%- set function = tool_call['function'] if 'function' in tool_call else tool_call -%}
+                {{- '<tool_call>\n<function=' + function['name'] + '>\n' -}}
+                {%- if function['arguments'] is mapping -%}
+                    {%- for name, value in function['arguments'] | items -%}
+                        {%- set val_str = value if value is string else (value | tojson) -%}
+                        {{- '<parameter=' + name + '>\n' + val_str + '\n</parameter>\n' -}}
+                    {%- endfor -%}
+                {%- endif -%}
+                {{- '</function>\n</tool_call>' -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '<|im_end|>\n' -}}
+    {%- elif message['role'] == 'tool' -%}
+        {%- for item in message['content'] -%}
+            {{- '<|im_start|>tool\n' + format_content([item], false) + '\n<|im_end|>\n' -}}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endfor -%}
+
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n<think>' -}}
+    {%- if effort == 'off' -%}
+        {{- '</think>' -}}
+    {%- endif -%}
+{%- endif -%}
