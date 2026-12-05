@@ -91,7 +91,7 @@ class Session(private val handle: Long) : AutoCloseable {
    * @throws LiteRtLmJniException if the stream can't be started, e.g. if no input data was added by
    *   [runPrefill] since the last decode step.
    */
-  fun runDecodeAsync(responseCallback: ResponseCallback) {
+  fun runDecodeStream(responseCallback: ResponseCallback) {
     checkIsAlive()
     LiteRtLmJni.nativeRunDecodeAsync(handle, JniInferenceCallbackImpl(responseCallback))
   }
@@ -107,7 +107,33 @@ class Session(private val handle: Long) : AutoCloseable {
    *
    * @return A [Flow] of the generated text chunks.
    */
-  fun runDecodeAsync(): Flow<String> = responseFlow { runDecodeAsync(it) }
+  fun runDecodeStream(): Flow<String> = responseFlow { runDecodeStream(it) }
+
+  /**
+   * Runs the decode step for the model to predict the response based on the input data added by
+   * [runPrefill], and streams the response to [responseCallback].
+   *
+   * Deprecated: use [runDecodeStream] instead, which has the same parameters and behavior.
+   */
+  @Deprecated(
+    message = "Use runDecodeStream instead.",
+    replaceWith = ReplaceWith("runDecodeStream(responseCallback)"),
+  )
+  fun runDecodeAsync(responseCallback: ResponseCallback) {
+    runDecodeStream(responseCallback)
+  }
+
+  /**
+   * Runs the decode step for the model to predict the response based on the input data added by
+   * [runPrefill], and returns the response as a [Flow] of text chunks.
+   *
+   * Deprecated: use [runDecodeStream] instead, which has the same behavior.
+   */
+  @Deprecated(
+    message = "Use runDecodeStream instead.",
+    replaceWith = ReplaceWith("runDecodeStream()"),
+  )
+  fun runDecodeAsync(): Flow<String> = runDecodeStream()
 
   /**
    * Generates content from the provided [InputData] and any previous input data added by
@@ -161,7 +187,7 @@ class Session(private val handle: Long) : AutoCloseable {
    * @param inputData An array of [InputData] to be processed by the model. It is added after the
    *   input data added by [runPrefill], if any. Must not be empty: the native session rejects empty
    *   input. To only run the decode step on the input data added by [runPrefill], call
-   *   [runDecodeAsync] instead.
+   *   [runDecodeStream] instead.
    * @return A [Flow] of the generated text chunks.
    */
   fun generateContentStream(inputData: List<InputData>): Flow<String> = responseFlow {

@@ -21,7 +21,7 @@ suspend fun main() {
     engine.createConversation().use { conversation ->
       while (true) {
         print("\n>>> ")
-        conversation.sendMessageAsync(readln()).collect { print(it) }
+        conversation.sendMessageStream(readln()).collect { print(it) }
       }
     }
   }
@@ -269,12 +269,16 @@ There are three ways to send messages:
 -   **`sendMessage(contents, extraContext): Message`**: Synchronous call that
     blocks until the model returns a complete response. This is simpler for
     basic request/response interactions.
--   **`sendMessageAsync(contents, callback, extraContext)`**: Asynchronous call
-    for streaming responses. This is better for long-running requests or when
-    you want to display the response as it's being generated.
--   **`sendMessageAsync(contents, extraContext): Flow<Message>`**: Asynchronous
-    call that returns a Kotlin Flow for streaming responses. This is the
-    recommended approach for Coroutine users.
+-   **`sendMessageStream(contents, callback, extraContext)`**: Streaming call
+    that returns right away and streams the response to a callback. This is
+    better for long-running requests or when you want to display the response
+    as it's being generated.
+-   **`sendMessageStream(contents, extraContext): Flow<Message>`**: Streaming
+    call that returns a Kotlin Flow of the response. This is the recommended
+    approach for Coroutine users.
+
+`sendMessageStream` was named `sendMessageAsync` before. `sendMessageAsync` is
+deprecated and will be removed in a later release.
 
 **Synchronous Example:**
 
@@ -285,9 +289,9 @@ import com.google.ai.edge.litertlm.Message
 print(conversation.sendMessage("What is the capital of France?"))
 ```
 
-**Asynchronous Example with callback:**
+**Streaming Example with callback:**
 
-Use `sendMessageAsync` to send a message to the model and receive responses
+Use `sendMessageStream` to send a message to the model and receive responses
 through a callback.
 
 ```kotlin
@@ -311,13 +315,13 @@ val callback = object : MessageCallback {
     }
 }
 
-conversation.sendMessageAsync("What is the capital of France?", callback)
+conversation.sendMessageStream("What is the capital of France?", callback)
 ```
 
-**Asynchronous Example with Flow:**
+**Streaming Example with Flow:**
 
-Use `sendMessageAsync` (without the callback arg) to send a message to the model
-and receive responses through a Kotlin Flow.
+Use `sendMessageStream` (without the callback arg) to send a message to the
+model and receive responses through a Kotlin Flow.
 
 ```kotlin
 import com.google.ai.edge.litertlm.Content
@@ -326,7 +330,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 
 // Within a coroutine scope
-conversation.sendMessageAsync("What is the capital of France?")
+conversation.sendMessageStream("What is the capital of France?")
     .catch { ... } // Error during streaming
     .collect { print(it.toString()) }
 ```
@@ -348,7 +352,7 @@ turn has none. `finishReason` is one of:
 More values may be added, so treat unknown ones as the end of the turn too.
 
 ```kotlin
-conversation.sendMessageAsync("What is the capital of France?").collect { message ->
+conversation.sendMessageStream("What is the capital of France?").collect { message ->
     if (message.finishReason == null) {
         print(message)
     } else {
@@ -514,7 +518,7 @@ val conversation = engine.createConversation(
 )
 
 // Send messages that might trigger the tool
-conversation.sendMessageAsync("What's the weather like in London?", callback)
+conversation.sendMessageStream("What's the weather like in London?", callback)
 ```
 
 The model will decide when to call the tool based on the conversation. The
@@ -588,8 +592,8 @@ You can pass extra context variables to the prompt template for rendering.
 This allows you to customize the model's behavior based on dynamic values.
 
 `extraContext` is an optional `Map<String, Any>` that can be passed to
-`sendMessage` and `sendMessageAsync`. These variables are merged with the extra
-context provided in the `Preface` (if any), with keys in the message-level
+`sendMessage` and `sendMessageStream`. These variables are merged with the
+extra context provided in the `Preface` (if any), with keys in the message-level
 context overwriting those in the `Preface`.
 
 ```kotlin
@@ -601,8 +605,8 @@ val extraContext = mapOf(
 // Synchronous
 val response = conversation.sendMessage("Hello!", extraContext = extraContext)
 
-// Asynchronous with Flow
-conversation.sendMessageAsync("Hello!", extraContext = extraContext)
+// Streaming with Flow
+conversation.sendMessageStream("Hello!", extraContext = extraContext)
     .collect { ... }
 ```
 
