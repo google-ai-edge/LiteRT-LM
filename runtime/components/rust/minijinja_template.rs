@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use minijinja::syntax::SyntaxConfig;
-use minijinja::value::Serde;
-use minijinja::Environment;
+use minijinja::value::{Serde, ValueKind};
+use minijinja::{Environment, Error, ErrorKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -184,6 +184,37 @@ fn rstrip(s: std::borrow::Cow<'_, str>, chars: Option<std::borrow::Cow<'_, str>>
     }
 }
 
+// Supports Python-style `dict.get(key[, default])` on map values for
+// tokenizer chat templates that query optional message or tool fields.
+fn unknown_method(
+    _state: &mut minijinja::State<'_, '_>,
+    value: &minijinja::Value,
+    method: &str,
+    args: &[minijinja::Value],
+) -> Result<minijinja::Value, Error> {
+    if value.kind() != ValueKind::Map || method != "get" {
+        return Err(Error::from(ErrorKind::UnknownMethod));
+    }
+    if args.iter().any(minijinja::Value::is_kwargs) {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            "map.get does not accept keyword arguments",
+        ));
+    }
+    let (key, default) = match args {
+        [key] => (key, None),
+        [key, default] => (key, Some(default)),
+        [] => return Err(Error::from(ErrorKind::MissingArgument)),
+        _ => return Err(Error::from(ErrorKind::TooManyArguments)),
+    };
+    let item = value.get_item(key)?;
+    if !item.is_undefined() {
+        Ok(item)
+    } else {
+        Ok(default.cloned().unwrap_or_else(|| minijinja::Value::from(())))
+    }
+}
+
 fn create_env() -> Result<Environment<'static>, minijinja::Error> {
     let mut env = Environment::new();
     // Keep trailing newlines in the rendered prompt text (e.g., `<think>\n`
@@ -202,6 +233,7 @@ fn create_env() -> Result<Environment<'static>, minijinja::Error> {
     env.add_filter("lstrip", lstrip);
     env.add_filter("rstrip", rstrip);
     env.add_test("none", is_none);
+    env.set_unknown_method_callback(unknown_method);
     Ok(env)
 }
 
@@ -672,5 +704,61 @@ mod tests {
         let res = wrapper.get_undeclared_variables();
         assert!(!res.is_ok);
         assert!(!res.error.is_empty());
+    }
+
+    fn apply_with_extra(source: &str, extra_context: Value) -> ffi::ApplyResult {
+        let wrapper = new_minijinja_template(source.to_string());
+        let inputs = json!({
+            "messages": [],
+            "tools": null,
+            "add_generation_prompt": false,
+            "extra_context": extra_context
+        });
+        wrapper.apply(inputs.to_string())
+    }
+
+    #[test]
+    fn test_map_get_method() {
+        let source = "\
+present={{ extra.get('key', 'fallback') }}|\
+null_present={{ extra.get('nullable', 'fallback') is none }}|\
+missing_default={{ extra.get('missing', 'fallback') }}|\
+missing_none={{ extra.get('missing') is none }}|\
+nested={{ extra.get('nested', {}).get('leaf', 'none') }}|\
+missing_nested={{ extra.get('no_nested', {}).get('leaf', 'none') }}|\
+msg={{ messages[0].get('reasoning_content', '') }}|\
+tool={{ tools[0].get('function', tools[0]).get('name', '') }}|\
+{% set local = {'k': 'v'} %}literal={{ local.get('k', 'd') }}:{{ local.get('m', 'd') }}";
+        let wrapper = new_minijinja_template(source.to_string());
+        let inputs = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "search"}}],
+            "add_generation_prompt": true,
+            "extra_context": {
+                "extra": {
+                    "key": "val",
+                    "nullable": null,
+                    "nested": {"leaf": "ok"}
+                }
+            }
+        });
+        let res = wrapper.apply(inputs.to_string());
+        assert!(res.is_ok, "unexpected error: {}", res.error);
+        assert_eq!(
+            res.content,
+            "present=val|null_present=True|missing_default=fallback|missing_none=True|nested=ok|missing_nested=none|msg=|tool=search|literal=v:d"
+        );
+
+        let err_missing = apply_with_extra("{{ extra.get() }}", json!({"extra": {}}));
+        assert!(!err_missing.is_ok);
+        let err_too_many = apply_with_extra("{{ extra.get('a', 'b', 'c') }}", json!({"extra": {}}));
+        assert!(!err_too_many.is_ok);
+        let err_kwargs =
+            apply_with_extra("{{ extra.get('a', default='b') }}", json!({"extra": {}}));
+        assert!(!err_kwargs.is_ok);
+        let err_non_map = apply_with_extra("{{ items.get('a') }}", json!({"items": [1, 2]}));
+        assert!(!err_non_map.is_ok);
+        let err_other_method = apply_with_extra("{{ extra.keys() }}", json!({"extra": {}}));
+        assert!(!err_other_method.is_ok);
     }
 }
