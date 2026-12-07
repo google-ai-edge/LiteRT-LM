@@ -596,6 +596,7 @@ OPENCL_SAMPLER_COMMON_DEPS = [
     ":top_k_gpu_sampler",
     "@com_google_absl//absl/base:core_headers",
     "@com_google_absl//absl/base:nullability",
+    "@com_google_absl//absl/cleanup",
     "@com_google_absl//absl/log:absl_log",
     "@com_google_absl//absl/memory",
     "@com_google_absl//absl/status",
@@ -744,6 +745,7 @@ cc_test(
         "//runtime/util:convert_tensor_buffer",
         "//runtime/util:model_asset_bundle_resources",
         "//runtime/util:scoped_file",
+        "//runtime/util:test_utils",
     ],
 )
 
