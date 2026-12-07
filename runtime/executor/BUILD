@@ -2211,6 +2211,7 @@ cc_test(
         "//runtime/components/constrained_decoding:suppress_tokens_constraint",
         "//runtime/components/embedding_lookup:embedding_lookup_manager",
         "//runtime/executor/litert:state",
+        "//runtime/proto:executor_metadata_cc_proto",
         "//runtime/proto:sampler_params_cc_proto",
         "//runtime/util:test_utils",
         "@litert//tflite/types:half",

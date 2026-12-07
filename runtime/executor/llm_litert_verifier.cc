@@ -319,6 +319,13 @@ absl::StatusOr<int> CheckVerifySignature(
         "Models with a local attention mask (ring-buffer KV caches) are not "
         "supported.");
   }
+  // A pass also processes the draft tokens that it rejects. Moving the step
+  // back only undoes that in a state that is rewindable.
+  if (!state.IsRewindable()) {
+    return absl::FailedPreconditionError(
+        "Models whose state cannot be rewound by moving the step back (local "
+        "KV caches, linear attention) are not supported.");
+  }
   if (signatures.input_int32_param.has_value() !=
       decode_facts.signatures.input_int32_param.has_value()) {
     return absl::FailedPreconditionError(

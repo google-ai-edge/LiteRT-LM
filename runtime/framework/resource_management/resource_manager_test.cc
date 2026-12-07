@@ -340,6 +340,8 @@ class MarkerState : public StateInterface {
   absl::StatusOr<std::unique_ptr<StateInterface>> DeepCopy() const override {
     return std::make_unique<MarkerState>(id_);
   }
+  // The marker holds no state to rewind.
+  bool IsRewindable() const override { return false; }
   bool Contains(absl::string_view tensor_name) const override { return false; }
   absl::Status Clear() override { return absl::OkStatus(); }
 

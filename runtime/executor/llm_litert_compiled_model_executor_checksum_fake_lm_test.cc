@@ -266,6 +266,8 @@ struct FakeLmTestCase {
   FakeLmVariant variant = FakeLmVariant::kKvCache;
   // Whether the model has a verify signature that draft verification can use.
   bool supports_draft_verification = true;
+  // Without one, what the executor says about it.
+  std::string why_no_draft_verification = "has none";
   // The width of the widest verify signature that verifies drafts.
   int widest_verify_width = 4;
 };
@@ -489,10 +491,28 @@ TEST_P(FakeLmExecutorTest, ChecksDraftVerificationSupport) {
   if (GetParam().supports_draft_verification) {
     EXPECT_OK(executor_->CheckDraftVerificationSupport());
   } else {
-    EXPECT_THAT(
-        executor_->CheckDraftVerificationSupport(),
-        StatusIs(absl::StatusCode::kFailedPrecondition, HasSubstr("has none")));
+    EXPECT_THAT(executor_->CheckDraftVerificationSupport(),
+                StatusIs(absl::StatusCode::kFailedPrecondition,
+                         HasSubstr(GetParam().why_no_draft_verification)));
   }
+}
+
+// A verify pass would change a recurrent state for the draft tokens that it
+// rejects. The executor must not run one, and must go on as if it had not been
+// asked to.
+TEST_P(FakeLmExecutorTest, DoesNotVerifyDraftsWithoutSupport) {
+  if (GetParam().supports_draft_verification) {
+    GTEST_SKIP() << "The model can verify drafts.";
+  }
+  ASSERT_OK(Prefill({3, 1, 4}));
+  // A draft whose second token decoding would not produce.
+  std::vector<int> draft = FakeLmContinuation(3);
+  draft[1] = (draft[1] + 1) % kFakeLmVocabSize;
+
+  EXPECT_THAT(executor_->VerifyDraft(draft, ExecutorDecodeParams()),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/3));
 }
 
 TEST_P(FakeLmExecutorTest, DraftVerificationNeedsASelectedVerifySignature) {
@@ -1087,7 +1107,8 @@ INSTANTIATE_TEST_SUITE_P(
         FakeLmTestCase{.name = "RecurrentState",
                        .model_file = "checksum_fake_lm_recurrent.tflite",
                        .variant = FakeLmVariant::kRecurrent,
-                       .supports_draft_verification = false},
+                       .supports_draft_verification = false,
+                       .why_no_draft_verification = "cannot be rewound"},
         // The rewinds of these tests go back to tokens that the ring still
         // holds. Like a recurrent state, the ring doesn't get back the tokens
         // that were overwritten after the step.
