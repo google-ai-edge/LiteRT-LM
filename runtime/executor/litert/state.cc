@@ -246,6 +246,7 @@ absl::Status LitertState::SelectAndCopyFrom(StateInterface& other,
     ABSL_RETURN_IF_ERROR(SelectAndCopyBuffer(state_buffer.buffer,
                                              it->second.buffer, batch_index));
   }
+  recurrent_state_dirty_ = has_recurrent_state_;
   return absl::OkStatus();
 }
 
@@ -265,6 +266,7 @@ absl::Status LitertState::BroadcastAndCopyFrom(StateInterface& other) {
         state_buffer.buffer, batch_size_, it->second.buffer));
   }
 
+  recurrent_state_dirty_ = has_recurrent_state_;
   return absl::OkStatus();
 }
 
@@ -333,7 +335,8 @@ absl::StatusOr<std::unique_ptr<LitertState>> LitertState::CloneInternal(
 
   auto copy = absl::WrapUnique(new LitertState(
       batch_size_, num_entries_, env_, std::move(bank_1_state_buffers),
-      std::move(bank_2_state_buffers), allocation_policy_));
+      std::move(bank_2_state_buffers), allocation_policy_,
+      recurrent_state_dirty_));
   copy->bank_1_is_input_ = bank_1_is_input_;
   copy->verified_gpu_inplace_signatures_ = verified_gpu_inplace_signatures_;
 
@@ -392,6 +395,7 @@ absl::Status LitertState::RestoreLocalOrRecurrentState(
     ABSL_RETURN_IF_ERROR(CopyTensorBufferContents(env_, it->second.buffer,
                                                   src_state_buffer.buffer));
   }
+  recurrent_state_dirty_ = has_recurrent_state_;
   return absl::OkStatus();
 }
 
@@ -460,7 +464,10 @@ absl::Status LitertState::CopyContentsFrom(const LitertState& other) {
   // bank is overwritten as `output_buffers` on the next `GetStateBuffers()`
   // run, and leaving `bank_1_is_input_` untouched keeps this state's bank
   // parity so subsequent runs bind the same buffers as before.
-  return CopyBankContents(env_, ActiveInputBank(), other.ActiveInputBank());
+  ABSL_RETURN_IF_ERROR(
+      CopyBankContents(env_, ActiveInputBank(), other.ActiveInputBank()));
+  recurrent_state_dirty_ = has_recurrent_state_;
+  return absl::OkStatus();
 }
 
 bool LitertState::Contains(absl::string_view tensor_name) const {
@@ -476,6 +483,20 @@ absl::Status LitertState::Clear() {
       LITERT_RETURN_IF_ERROR(state_buffer.buffer.Clear());
     }
   }
+  recurrent_state_dirty_ = false;
+  return absl::OkStatus();
+}
+
+absl::Status LitertState::ClearRecurrentState() {
+  if (!has_recurrent_state_ || !recurrent_state_dirty_) {
+    return absl::OkStatus();
+  }
+  for (auto& [_, state_buffer] : ActiveInputBank()) {
+    if (state_buffer.type == proto::StateBuffer::TYPE_LINEAR_ATTENTION) {
+      LITERT_RETURN_IF_ERROR(state_buffer.buffer.Clear());
+    }
+  }
+  recurrent_state_dirty_ = false;
   return absl::OkStatus();
 }
 
@@ -589,6 +610,7 @@ absl::StatusOr<LitertState::StateBuffers> LitertState::GetStateBuffers(
     LITERT_ASSIGN_OR_RETURN(auto duplicated, state_buffer.buffer.Duplicate());
     buffers.output_buffers.insert_or_assign(input_name, std::move(duplicated));
   }
+  recurrent_state_dirty_ = has_recurrent_state_;
   return buffers;
 }
 
@@ -769,7 +791,8 @@ absl::StatusOr<std::unique_ptr<LitertState>> LitertState::HeuristicBasedCreate(
 
   return absl::WrapUnique(new LitertState(
       batch_size, context_size, env, std::move(bank_1_state_buffers),
-      std::move(bank_2_state_buffers), allocation_policy));
+      std::move(bank_2_state_buffers), allocation_policy,
+      /*recurrent_state_dirty=*/!clear_kv_cache_before_prefill));
 }
 
 absl::StatusOr<std::unique_ptr<LitertState>> LitertState::MetadataBasedCreate(
@@ -953,7 +976,8 @@ absl::StatusOr<std::unique_ptr<LitertState>> LitertState::MetadataBasedCreate(
 
   return absl::WrapUnique(new LitertState(
       batch_size, context_size, env, std::move(bank_1_state_buffers),
-      std::move(bank_2_state_buffers), allocation_policy));
+      std::move(bank_2_state_buffers), allocation_policy,
+      /*recurrent_state_dirty=*/!clear_kv_cache_before_prefill));
 }
 
 }  // namespace litert::lm

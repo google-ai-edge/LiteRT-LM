@@ -2255,7 +2255,7 @@ TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
   ASSERT_OK(Prefill());
 
   EXPECT_THAT(key_cache_, Each(0));
-  EXPECT_THAT(value_cache_, Each(0));
+  EXPECT_THAT(value_cache_, Contains(Ne(0)));
 }
 
 TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
@@ -2275,7 +2275,7 @@ TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
   ASSERT_OK(Prefill());
 
   EXPECT_THAT(key_cache_, Each(0));
-  EXPECT_THAT(value_cache_, Each(0));
+  EXPECT_THAT(value_cache_, Contains(Ne(0)));
 }
 
 TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
@@ -2296,7 +2296,7 @@ TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
   ASSERT_OK(Prefill());
 
   EXPECT_THAT(key_cache_, Each(0));
-  EXPECT_THAT(value_cache_, Each(0));
+  EXPECT_THAT(value_cache_, Contains(Ne(0)));
 }
 
 TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
@@ -2312,7 +2312,7 @@ TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
   ASSERT_OK(Prefill());
 
   EXPECT_THAT(key_cache_, Each(0));
-  EXPECT_THAT(value_cache_, Each(0));
+  EXPECT_THAT(value_cache_, Contains(Ne(0)));
 }
 
 TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
@@ -2331,7 +2331,7 @@ TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
 }
 
 TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
-       PrefillAfterResetStartsFromZeroKvCacheWithoutLinearAttentionState) {
+       PrefillAfterResetKeepsKvCacheWithoutLinearAttentionState) {
   ASSERT_NO_FATAL_FAILURE(
       CreateExecutor("magic_test_none.tflite",
                      /*with_linear_attention_state=*/false));
@@ -2343,8 +2343,8 @@ TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
   RecordStateBuffersBeforeEachGraphRun();
   ASSERT_OK(Prefill());
 
-  EXPECT_THAT(key_cache_, Each(0));
-  EXPECT_THAT(value_cache_, Each(0));
+  EXPECT_THAT(key_cache_, Contains(Ne(0)));
+  EXPECT_THAT(value_cache_, Contains(Ne(0)));
 }
 
 TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
@@ -2364,7 +2364,7 @@ TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
   ASSERT_OK(Prefill());
 
   EXPECT_THAT(key_cache_, Each(0));
-  EXPECT_THAT(value_cache_, Each(0));
+  EXPECT_THAT(value_cache_, Contains(Ne(0)));
 }
 
 absl::StatusOr<

@@ -429,5 +429,181 @@ TEST_F(LitertStateTest, DeepCopyToHostMemoryPreservesPingPongBanksAndContents) {
   }
 }
 
+proto::ExecutorMetadata BuildMixedStateMetadata(
+    const CompiledModel& compiled_model, absl::string_view signature_name,
+    std::string& linear_name, std::string& local_name,
+    std::string& global_name) {
+  proto::ExecutorMetadata metadata;
+  auto input_names = compiled_model.GetSignatureInputNames(signature_name);
+  EXPECT_TRUE(input_names.HasValue());
+  std::vector<std::string> kv_names;
+  for (absl::string_view name : *input_names) {
+    if (name.find("kv_cache") != absl::string_view::npos) {
+      kv_names.emplace_back(name);
+    }
+  }
+  EXPECT_GE(kv_names.size(), 3u);
+  linear_name = kv_names[0];
+  local_name = kv_names[1];
+  global_name = kv_names[2];
+
+  auto add_buf = [&](const std::string& name, proto::StateBuffer::Type type) {
+    auto* sb = metadata.mutable_llm_executor_metadata()->add_state_buffers();
+    sb->set_prefill_input_name(name);
+    sb->set_prefill_output_name(name);
+    sb->set_decode_input_name(name);
+    sb->set_decode_output_name(name);
+    sb->set_type(type);
+    if (type != proto::StateBuffer::TYPE_LINEAR_ATTENTION) {
+      auto tensor_type =
+          compiled_model.GetInputTensorType(signature_name, name);
+      EXPECT_TRUE(tensor_type.HasValue());
+      auto dims = tensor_type->Layout().Dimensions();
+      int seq_axis = 0;
+      for (int i = 0; i < dims.size(); ++i) {
+        if (dims[i] == 128) {
+          seq_axis = i;
+          break;
+        }
+      }
+      sb->set_sequence_axis(seq_axis);
+    }
+  };
+
+  add_buf(linear_name, proto::StateBuffer::TYPE_LINEAR_ATTENTION);
+  add_buf(local_name, proto::StateBuffer::TYPE_LOCAL_KEY_CACHE);
+  add_buf(global_name, proto::StateBuffer::TYPE_GLOBAL_KEY_CACHE);
+  return metadata;
+}
+
+TEST_F(LitertStateTest, ClearRecurrentStateClearsOnlyLinearAttentionBuffers) {
+  ASSERT_NO_FATAL_FAILURE(SetUpKV(kTestStaticModelPath,
+                                  LitertState::AllocationPolicy::kInplace,
+                                  /*batch_size=*/1));
+  std::string linear_name;
+  std::string local_name;
+  std::string global_name;
+  proto::ExecutorMetadata metadata = BuildMixedStateMetadata(
+      *compiled_model_, kDecodeSignatureRunner, linear_name, local_name,
+      global_name);
+  ASSERT_OK_AND_ASSIGN(
+      auto state,
+      LitertState::Create(*env_, *compiled_model_, kDecodeSignatureRunner,
+                          &metadata, LitertState::AllocationPolicy::kInplace,
+                          /*batch_size=*/1));
+
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto bufs,
+        state->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+    ASSERT_NO_FATAL_FAILURE(FillBuffer(bufs.input_buffers.at(linear_name), 7));
+    ASSERT_NO_FATAL_FAILURE(FillBuffer(bufs.input_buffers.at(local_name), 9));
+    ASSERT_NO_FATAL_FAILURE(FillBuffer(bufs.input_buffers.at(global_name), 11));
+  }
+
+  ASSERT_OK(state->ClearRecurrentState());
+
+  ASSERT_OK_AND_ASSIGN(
+      auto after,
+      state->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(after.input_buffers.at(linear_name), 0));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(after.input_buffers.at(local_name), 9));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(after.input_buffers.at(global_name), 11));
+
+  // Clear() still zeroes all buffers regardless of type.
+  ASSERT_OK(state->Clear());
+  ASSERT_OK_AND_ASSIGN(
+      auto after_full_clear,
+      state->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+  ASSERT_NO_FATAL_FAILURE(ExpectBufferFilledWith(
+      after_full_clear.input_buffers.at(linear_name), 0));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(after_full_clear.input_buffers.at(local_name), 0));
+  ASSERT_NO_FATAL_FAILURE(ExpectBufferFilledWith(
+      after_full_clear.input_buffers.at(global_name), 0));
+}
+
+TEST_F(LitertStateTest, ClearRecurrentStateIsIdempotentWhenNotDirty) {
+  ASSERT_NO_FATAL_FAILURE(SetUpKV(kTestStaticModelPath,
+                                  LitertState::AllocationPolicy::kInplace,
+                                  /*batch_size=*/1));
+  std::string linear_name;
+  std::string local_name;
+  std::string global_name;
+  proto::ExecutorMetadata metadata = BuildMixedStateMetadata(
+      *compiled_model_, kDecodeSignatureRunner, linear_name, local_name,
+      global_name);
+  ASSERT_OK_AND_ASSIGN(
+      auto state,
+      LitertState::Create(*env_, *compiled_model_, kDecodeSignatureRunner,
+                          &metadata, LitertState::AllocationPolicy::kInplace,
+                          /*batch_size=*/1));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto bufs,
+      state->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+  ASSERT_NO_FATAL_FAILURE(FillBuffer(bufs.input_buffers.at(linear_name), 5));
+
+  // First clear zeroes the linear attention buffer and marks state clean.
+  ASSERT_OK(state->ClearRecurrentState());
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(bufs.input_buffers.at(linear_name), 0));
+
+  // Mutating the duplicated handle without another GetStateBuffers() call lets
+  // us verify that a back-to-back ClearRecurrentState() is skipped as a no-op.
+  ASSERT_NO_FATAL_FAILURE(FillBuffer(bufs.input_buffers.at(linear_name), 6));
+  ASSERT_OK(state->ClearRecurrentState());
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(bufs.input_buffers.at(linear_name), 6));
+
+  // Once GetStateBuffers() marks the state dirty again, ClearRecurrentState()
+  // zeroes it.
+  ASSERT_OK(
+      state->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner).status());
+  ASSERT_OK(state->ClearRecurrentState());
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(bufs.input_buffers.at(linear_name), 0));
+}
+
+TEST_F(LitertStateTest, ClearRecurrentStatePingPongClearsActiveInputBank) {
+  ASSERT_NO_FATAL_FAILURE(SetUpKV(kTestStaticModelPath,
+                                  LitertState::AllocationPolicy::kPingPong,
+                                  /*batch_size=*/1));
+  std::string linear_name;
+  std::string local_name;
+  std::string global_name;
+  proto::ExecutorMetadata metadata = BuildMixedStateMetadata(
+      *compiled_model_, kDecodeSignatureRunner, linear_name, local_name,
+      global_name);
+  ASSERT_OK_AND_ASSIGN(
+      auto state,
+      LitertState::Create(*env_, *compiled_model_, kDecodeSignatureRunner,
+                          &metadata, LitertState::AllocationPolicy::kPingPong,
+                          /*batch_size=*/1));
+
+  // Simulate one step writing non-zero output into bank 2 (which becomes the
+  // next active input bank).
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto step,
+        state->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+    ASSERT_NO_FATAL_FAILURE(FillBuffer(step.output_buffers.at(linear_name), 8));
+    ASSERT_NO_FATAL_FAILURE(FillBuffer(step.output_buffers.at(global_name), 4));
+  }
+
+  ASSERT_OK(state->ClearRecurrentState());
+
+  ASSERT_OK_AND_ASSIGN(
+      auto next,
+      state->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(next.input_buffers.at(linear_name), 0));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(next.input_buffers.at(global_name), 4));
+}
+
 }  // namespace
 }  // namespace litert::lm
