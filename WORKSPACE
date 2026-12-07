@@ -542,7 +542,13 @@ http_archive(
     # "@//ml_drift_delegate/...", which only resolves when LiteRT is the main
     # repository; point it at @litert instead.
     patch_cmds = [
-        "sed -i -e 's|\"@//ml_drift_delegate/|\"@litert//ml_drift_delegate/|g' ml_drift/common/task/BUILD ml_drift/common/kernels/BUILD",
+        "sed -i.bak -e 's|\"@//ml_drift_delegate/|\"@litert//ml_drift_delegate/|g' ml_drift/common/task/BUILD ml_drift/common/kernels/BUILD && rm -f ml_drift/common/task/BUILD.bak ml_drift/common/kernels/BUILD.bak",
+        # Add external/ml_drift to flatc include paths for gl_inference_context_cc_fbs.
+        "sed -i.bak -e 's|\"-I .\",|\"-I .\", \"-I external/ml_drift\",|g' ml_drift/gl/BUILD && rm -f ml_drift/gl/BUILD.bak",
+        # Avoid passing -ldl to MSVC linker on Windows in opencl_wrapper.
+        "grep -q '\"//conditions:default\": \\[\"-ldl\"\\],' ml_drift/cl/BUILD && sed -i.bak -e 's|\"//conditions:default\": \\[\"-ldl\"\\],|\"@platforms//os:windows\": [], \"//conditions:default\": [\"-ldl\"],|g' ml_drift/cl/BUILD && rm -f ml_drift/cl/BUILD.bak",
+        # Avoid int -> uint32_t narrowing conversion in VulkanInfo default member initializers on MSVC.
+        "grep -q 'uint32_t api_version.* = -1;' ml_drift/common/gpu_info.h && sed -i.bak -e 's|uint32_t api_version\\(.*\\) = -1;|uint32_t api_version\\1 = static_cast<uint32_t>(-1);|g' ml_drift/common/gpu_info.h && rm -f ml_drift/common/gpu_info.h.bak",
     ],
     repo_mapping = {
         "@fp16": "@FP16",
