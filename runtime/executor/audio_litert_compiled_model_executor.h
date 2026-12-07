@@ -508,10 +508,11 @@ class AudioLiteRtCompiledModelExecutor : public AudioExecutor {
       std::shared_ptr<ModelResources> resources,
       std::unique_ptr<AudioEncoder> audio_encoder,
       std::unique_ptr<AudioAdapter> audio_adapter, int sequence_length,
-      int spectrogram_feature_dimensions,
+      int output_sequence_length, int spectrogram_feature_dimensions,
       int projected_audio_embedding_dimensions, int audio_embedding_dimensions,
       int encoder_shrinking_factor)
       : sequence_length_(sequence_length),
+        output_sequence_length_(output_sequence_length),
         spectrogram_feature_dimensions_(spectrogram_feature_dimensions),
         projected_audio_embedding_dimensions_(
             projected_audio_embedding_dimensions),
@@ -602,6 +603,7 @@ class AudioLiteRtCompiledModelExecutor : public AudioExecutor {
   friend class AudioLiteRtCompiledModelExecutorTest;
 
   int sequence_length_;
+  int output_sequence_length_;
   int spectrogram_feature_dimensions_;
   int projected_audio_embedding_dimensions_;
   int audio_embedding_dimensions_;

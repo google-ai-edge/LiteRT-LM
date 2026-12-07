@@ -780,15 +780,20 @@ AudioLiteRtCompiledModelExecutor::Create(
       auto encoder_output_tensor_type,
       audio_encoder->GetOutputFeaturesBuffer().TensorType());
   const auto encoder_dims = encoder_output_tensor_type.Layout().Dimensions();
+  RET_CHECK_GE(encoder_dims.size(), 2);
+  int output_sequence_length = encoder_dims[encoder_dims.size() - 2];
   const int audio_embedding_dimensions = encoder_dims.back();
 
   int projected_audio_embedding_dimensions = audio_embedding_dimensions;
   if (audio_adapter != nullptr) {
     LITERT_ASSIGN_OR_RETURN(auto adapter_output_tensor_type,
                             audio_adapter->GetOutputBuffers()[0].TensorType());
-    projected_audio_embedding_dimensions =
-        adapter_output_tensor_type.Layout().Dimensions().back();
+    const auto adapter_dims = adapter_output_tensor_type.Layout().Dimensions();
+    RET_CHECK_GE(adapter_dims.size(), 2);
+    output_sequence_length = adapter_dims[adapter_dims.size() - 2];
+    projected_audio_embedding_dimensions = adapter_dims.back();
   }
+  RET_CHECK_GT(output_sequence_length, 0);
   const int encoder_shrinking_factor = executor_properties.audio_shrink_factor;
   if (!executor_properties.is_streaming_model) {
     if (audio_adapter != nullptr) {
@@ -866,7 +871,7 @@ AudioLiteRtCompiledModelExecutor::Create(
   return absl::WrapUnique(new AudioLiteRtCompiledModelExecutor(
       std::move(executor_settings), std::move(executor_properties), env,
       /*resources=*/nullptr, std::move(audio_encoder), std::move(audio_adapter),
-      sequence_length, spectrogram_feature_dimensions,
+      sequence_length, output_sequence_length, spectrogram_feature_dimensions,
       projected_audio_embedding_dimensions, audio_embedding_dimensions,
       encoder_shrinking_factor));
 }
@@ -928,7 +933,23 @@ absl::StatusOr<int> AudioLiteRtCompiledModelExecutor::EncodeInternal(
                                        ? GetValidCount(*spectrogram_mask)
                                        : static_cast<int>(num_frames);
     chunk_valid_tokens =
-        CeilIntDiv(input_valid_tokens, encoder_shrinking_factor_);
+        std::min(output_sequence_length_,
+                 CeilIntDiv(input_valid_tokens, encoder_shrinking_factor_));
+  }
+  RET_CHECK_GE(chunk_valid_tokens, 0);
+  RET_CHECK_LE(chunk_valid_tokens, output_sequence_length_);
+  const size_t required_projected_elements =
+      static_cast<size_t>(chunk_valid_tokens) *
+      projected_audio_embedding_dimensions_;
+  RET_CHECK_LE(required_projected_elements, projected_audio_embeddings.size())
+      << "Projected audio embeddings slice too small for " << chunk_valid_tokens
+      << " valid tokens.";
+  if (!audio_embeddings.empty()) {
+    const size_t required_audio_elements =
+        static_cast<size_t>(chunk_valid_tokens) * audio_embedding_dimensions_;
+    RET_CHECK_LE(required_audio_elements, audio_embeddings.size())
+        << "Audio embeddings slice too small for " << chunk_valid_tokens
+        << " valid tokens.";
   }
   auto& encoder_output = audio_encoder_->GetMutableOutputFeaturesBuffer();
 
@@ -1251,8 +1272,8 @@ AudioLiteRtCompiledModelExecutor::EncodeSpecsAndMasks(
   if (total_frames > window_size) {
     N = CeilIntDiv(total_frames - overlap_size, stride);
   }
-  int chunk_max_tokens = CeilIntDiv(stride, encoder_shrinking_factor_);
-  int max_tokens = N * chunk_max_tokens;
+  const int chunk_max_tokens = output_sequence_length_;
+  const int max_tokens = N * chunk_max_tokens;
 
   // Create the final audio embeddings tensor upfront.
   LITERT_ASSIGN_OR_RETURN(
@@ -1288,22 +1309,30 @@ AudioLiteRtCompiledModelExecutor::EncodeSpecsAndMasks(
       spectrogram_mask_slice = spectrogram_mask->subspan(pos, chunk_len);
     }
 
-    int current_chunk_len =
-        overlap_size > 0 ? (chunk_len - overlap_size) : chunk_len;
-    int current_chunk_max_tokens =
-        CeilIntDiv(current_chunk_len, encoder_shrinking_factor_);
+    // Size each chunk's destination slice to the model's per-chunk output
+    // capacity (capped to the remaining buffer) rather than estimating from
+    // `(chunk_len - overlap_size) / encoder_shrinking_factor_`. For partial
+    // flush windows whose overlap frames contribute to subsampling, the
+    // encoder's output mask can emit one more valid token than that heuristic
+    // predicts; undersizing the span caused `absl::Span::subspan` in
+    // `EncodeInternal` to silently truncate the trailing token while still
+    // advancing `total_valid_tokens`.
+    const int current_chunk_capacity =
+        std::min(chunk_max_tokens, max_tokens - total_valid_tokens);
     auto projected_audio_embeddings_slice = absl::MakeSpan(
         projected_audio_embeddings_locked.ptr +
             total_valid_tokens * projected_audio_embedding_dimensions_,
-        current_chunk_max_tokens * projected_audio_embedding_dimensions_);
+        static_cast<size_t>(current_chunk_capacity) *
+            projected_audio_embedding_dimensions_);
 
     // Only construct the slice if audio_embeddings_locked is present.
     absl::Span<float> audio_embeddings_slice;
     if (audio_embeddings_locked.has_value()) {
-      audio_embeddings_slice = absl::MakeSpan(
-          audio_embeddings_locked->ptr +
-              total_valid_tokens * audio_embedding_dimensions_,
-          current_chunk_max_tokens * audio_embedding_dimensions_);
+      audio_embeddings_slice =
+          absl::MakeSpan(audio_embeddings_locked->ptr +
+                             total_valid_tokens * audio_embedding_dimensions_,
+                         static_cast<size_t>(current_chunk_capacity) *
+                             audio_embedding_dimensions_);
     }
 
     ABSL_ASSIGN_OR_RETURN(
