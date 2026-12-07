@@ -740,12 +740,18 @@ cc_binary(
             "-Wl,-exported_symbol,_litert_lm_*",
             # Remove unreachable code and data to reduce library size.
             "-Wl,-dead_strip",
+            # Leave room in the Mach-O header so consumers can rewrite the
+            # install name and rpaths with install_name_tool.
+            "-Wl,-headerpad_max_install_names",
         ],
         "@platforms//os:ios": [
             # Export only the public C API symbols to hide internal C++ symbols.
             "-Wl,-exported_symbol,_litert_lm_*",
             # Remove unreachable code and data to reduce library size.
             "-Wl,-dead_strip",
+            # Leave room in the Mach-O header so consumers can rewrite the
+            # install name and rpaths with install_name_tool.
+            "-Wl,-headerpad_max_install_names",
         ],
         "@platforms//os:windows": [],
         "//conditions:default": [
