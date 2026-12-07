@@ -42,8 +42,10 @@ for PY_VER in "3.11" "3.12" "3.13" "3.14"; do
   uv venv --python="${PY_VER}" "${TEST_VENV}"
   # Activate venv and install the wheel
   source "${TEST_VENV}/bin/activate"
-  echo "Installing the built wheel..."
-  uv pip install --index-url https://pypi.org/simple "${WHEEL_DIR}"/*.whl
+  echo "Installing verified third-party dependencies and the built wheel..."
+  uv pip install --require-hashes --index-url https://pypi.org/simple -r "${WORKSPACE_ROOT}/python/litert_lm_builder/requirements_verify.txt"
+  uv pip install --no-deps --no-index "${WHEEL_DIR}"/*.whl
+  uv pip check
   echo "Verifying CLI tools..."
   litert-lm-builder --help
   litert-lm-builder unpack --help

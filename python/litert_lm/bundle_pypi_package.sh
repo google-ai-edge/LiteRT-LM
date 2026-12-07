@@ -78,7 +78,7 @@ for PY_VER in "3.11" "3.12" "3.13" "3.14"; do
   fi
 
   echo "Installing the freshly built wheel..."
-  uv pip install --index-url https://pypi.org/simple "${WHEEL_DIR}"/*.whl
+  uv pip install --no-deps --no-index "${WHEEL_DIR}"/*.whl
 
   # CRITICAL: We move your Current Working Directory into the isolated venv folder before running!
   # This entirely prevents the classic Python sys.path gotcha where Python accidentally imports your

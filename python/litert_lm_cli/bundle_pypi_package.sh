@@ -84,6 +84,7 @@ fi
 API_WHEEL_SUFFIX="macosx*.whl"
 
 API_WHEELS_DIR="${WORKSPACE_ROOT}/api_wheels"
+rm -rf "${API_WHEELS_DIR}"
 mkdir -p "${API_WHEELS_DIR}"
 
 # Check if wheels were pre-fetched by Kokoro via gfile_resources into KOKORO_GFILE_DIR
@@ -211,8 +212,10 @@ for PY_VER in "3.11" "3.12" "3.13" "3.14"; do
     PY_EXE="python3"
   fi
 
-  echo "Installing the freshly built CLI wheel and the GCS API/Builder wheels..."
-  uv pip install --index-url https://pypi.org/simple --find-links "${API_WHEELS_DIR}" "${WHEEL_DIR}"/*.whl
+  echo "Installing verified dependencies, built CLI wheel, and GCS API/Builder wheels..."
+  uv pip install --require-hashes --index-url https://pypi.org/simple -r "${WORKSPACE_ROOT}/python/litert_lm_cli/requirements_verify.txt"
+  uv pip install --no-deps --no-index "${API_WHEELS_DIR}"/*.whl "${WHEEL_DIR}"/*.whl
+  uv pip check
 
   cd "${TEST_VENV}"
 
