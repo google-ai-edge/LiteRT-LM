@@ -16,6 +16,7 @@
 
 #include <sys/types.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -56,21 +57,44 @@ namespace litert::lm {
 
 using ::litert::TensorBuffer;
 
-absl::Status EmbeddingLookupText::LookupInternal(int token,
-                                                 absl::Span<uint8_t> buffer) {
+namespace {
+
+// Sentinel token ID used to left-pad missing prefix history in a sliding-window
+// (n-gram) embedder input.
+constexpr int32_t kWindowPadTokenId = -1;
+
+// Populates `prefix` with the trailing tokens of `preceding_tokens`,
+// left-padding with `kWindowPadTokenId` when `preceding_tokens` is shorter than
+// `prefix`.
+void FillPrecedingWindowPrefix(absl::Span<const int> preceding_tokens,
+                               absl::Span<int32_t> prefix) {
+  std::fill(prefix.begin(), prefix.end(), kWindowPadTokenId);
+  const size_t copy_len = std::min(preceding_tokens.size(), prefix.size());
+  const size_t src_offset = preceding_tokens.size() - copy_len;
+  const size_t dst_offset = prefix.size() - copy_len;
+  for (size_t i = 0; i < copy_len; ++i) {
+    prefix[dst_offset + i] =
+        static_cast<int32_t>(preceding_tokens[src_offset + i]);
+  }
+}
+
+}  // namespace
+
+absl::Status EmbeddingLookupText::LookupWindow(absl::Span<const int32_t> window,
+                                               absl::Span<uint8_t> buffer) {
   if (!compiled_model_.has_value() || input_buffers_.size() != 1 ||
       output_buffers_.empty()) {
     return absl::InvalidArgumentError(
         "The Embedding model must be initialized before being used.");
   }
-
-  if (token < 0) {
-    memcpy(buffer.data(), default_embedding_vector_.data(), buffer.size());
-    return absl::OkStatus();
+  if (window.size() != token_window_size_) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Token window size mismatch: expected ",
+                     token_window_size_, ", got ", window.size()));
   }
 
   // The input tensor size was verified when the model was loaded.
-  input_buffers_[0].Write(absl::MakeSpan(const_cast<const int*>(&token), 1));
+  LITERT_RETURN_IF_ERROR(input_buffers_[0].Write(window));
 
   LITERT_RETURN_IF_ERROR(compiled_model_->Run(signature_key_.value(),
                                               input_buffers_, output_buffers_));
@@ -85,16 +109,51 @@ absl::Status EmbeddingLookupText::LookupInternal(int token,
   }
 
   // Copy the output buffer to the requested buffer.
-  output_buffers_[0].Read(buffer);
+  LITERT_RETURN_IF_ERROR(output_buffers_[0].Read(buffer));
 
   return absl::OkStatus();
 }
 
+absl::Status EmbeddingLookupText::LookupInternal(
+    int token, absl::Span<uint8_t> buffer,
+    absl::Span<const int> preceding_tokens) {
+  if (!compiled_model_.has_value() || input_buffers_.size() != 1 ||
+      output_buffers_.empty()) {
+    return absl::InvalidArgumentError(
+        "The Embedding model must be initialized before being used.");
+  }
+
+  if (token_window_size_ == 1) {
+    if (token < 0) {
+      const auto* src =
+          reinterpret_cast<const uint8_t*>(default_embedding_vector_.data());
+      std::copy_n(src, buffer.size(), buffer.data());
+      return absl::OkStatus();
+    }
+    const int32_t token_id = static_cast<int32_t>(token);
+    return LookupWindow(absl::MakeConstSpan(&token_id, 1), buffer);
+  }
+
+  // Windowed (n-gram) embedder: pass `[preceding..., token]` directly,
+  // including negative/multimodal token IDs so the model can apply its own
+  // context-reset semantics.
+  std::vector<int32_t> window(token_window_size_, kWindowPadTokenId);
+  FillPrecedingWindowPrefix(
+      preceding_tokens, absl::MakeSpan(window.data(), token_window_size_ - 1));
+  window.back() = static_cast<int32_t>(token);
+  return LookupWindow(window, buffer);
+}
+
 absl::Status EmbeddingLookupText::LookupDecode(
     int token, std::vector<float>& decode_output_vector) {
-  // For text embedding, looking up a single token during decode is the same as
+  return LookupPrefill(absl::MakeConstSpan(&token, 1), decode_output_vector);
+}
+
+absl::Status EmbeddingLookupText::LookupDecode(
+    absl::Span<const int> tokens, std::vector<float>& decode_output_vector) {
+  // For text embedding, looking up a token during decode is the same as
   // prefill.
-  return LookupPrefill(token, decode_output_vector);
+  return LookupPrefill(tokens, decode_output_vector);
 }
 
 absl::Status EmbeddingLookupText::LookupDecode(int token,
@@ -136,11 +195,20 @@ absl::Status EmbeddingLookupText::LookupDecode(int token,
   LITERT_ASSIGN_OR_RETURN(auto decode_output_size, decode_output->Size());
 
   return LookupInternal(
-      token, absl::Span<uint8_t>(decode_output_ptr, decode_output_size));
+      token, absl::Span<uint8_t>(decode_output_ptr, decode_output_size),
+      /*preceding_tokens=*/{});
 }
 
 absl::Status EmbeddingLookupText::LookupPrefill(
     int token, std::vector<float>& prefill_output_vector) {
+  return LookupPrefill(absl::MakeConstSpan(&token, 1), prefill_output_vector);
+}
+
+absl::Status EmbeddingLookupText::LookupPrefill(
+    absl::Span<const int> tokens, std::vector<float>& prefill_output_vector) {
+  if (tokens.empty()) {
+    return absl::InvalidArgumentError("Token window must not be empty.");
+  }
   if (prefill_output_vector.size() != floats_per_token_output_) {
     return absl::InvalidArgumentError(absl::StrCat(
         "The text embedding lookup output vector must be of size ",
@@ -150,7 +218,9 @@ absl::Status EmbeddingLookupText::LookupPrefill(
   const size_t bytes_per_token = GetFloatsPerToken() * sizeof(float);
   uint8_t* output_ptr =
       reinterpret_cast<uint8_t*>(prefill_output_vector.data());
-  return LookupInternal(token, absl::MakeSpan(output_ptr, bytes_per_token));
+  return LookupInternal(tokens.back(),
+                        absl::MakeSpan(output_ptr, bytes_per_token),
+                        tokens.subspan(0, tokens.size() - 1));
 }
 
 size_t EmbeddingLookupText::GetFloatsPerToken() {
@@ -160,6 +230,13 @@ size_t EmbeddingLookupText::GetFloatsPerToken() {
 absl::Status EmbeddingLookupText::LookupPrefill(absl::Span<const int> tokens,
                                                 TensorBuffer* prefill_output,
                                                 size_t byte_offset) {
+  return LookupPrefill(tokens, prefill_output, byte_offset,
+                       /*preceding_tokens=*/{});
+}
+
+absl::Status EmbeddingLookupText::LookupPrefill(
+    absl::Span<const int> tokens, TensorBuffer* prefill_output,
+    size_t byte_offset, absl::Span<const int> preceding_tokens) {
   if (prefill_output == nullptr) {
     return absl::InvalidArgumentError("Prefill output tensor buffer is null.");
   }
@@ -237,11 +314,27 @@ absl::Status EmbeddingLookupText::LookupPrefill(absl::Span<const int> tokens,
       reinterpret_cast<uint8_t*>(prefill_output_lock_and_addr.second);
 
   prefill_output_ptr += byte_offset;
-  for (int token : tokens) {
-    absl::Span<uint8_t> output_buffer(
-        reinterpret_cast<uint8_t*>(prefill_output_ptr), bytes_per_token);
-    ABSL_RETURN_IF_ERROR(LookupInternal(token, output_buffer));
-    prefill_output_ptr += bytes_per_token;
+  if (token_window_size_ > 1) {
+    // Windowed (n-gram) embedder: slide a local window over `preceding_tokens`
+    // followed by `tokens` without mutating any instance state.
+    std::vector<int32_t> window(token_window_size_, kWindowPadTokenId);
+    FillPrecedingWindowPrefix(
+        preceding_tokens,
+        absl::MakeSpan(window.data(), token_window_size_ - 1));
+    for (int token : tokens) {
+      window.back() = static_cast<int32_t>(token);
+      absl::Span<uint8_t> output_buffer(prefill_output_ptr, bytes_per_token);
+      ABSL_RETURN_IF_ERROR(LookupWindow(window, output_buffer));
+      std::move(window.begin() + 1, window.end(), window.begin());
+      prefill_output_ptr += bytes_per_token;
+    }
+  } else {
+    for (int token : tokens) {
+      absl::Span<uint8_t> output_buffer(
+          reinterpret_cast<uint8_t*>(prefill_output_ptr), bytes_per_token);
+      ABSL_RETURN_IF_ERROR(LookupInternal(token, output_buffer));
+      prefill_output_ptr += bytes_per_token;
+    }
   }
 
   // If there are fewer tokens than the output tensor can hold, we need to treat
@@ -364,17 +457,39 @@ absl::Status EmbeddingLookupText::Initialize() {
   LITERT_ASSIGN_OR_RETURN(input_buffers_, compiled_model_->CreateInputBuffers(
                                               signature_key_.value()));
 
-  LITERT_ASSIGN_OR_RETURN(auto input_buffer_size, input_buffers_[0].Size());
-
   if (input_buffers_.size() != 1) {
     return absl::InvalidArgumentError(absl::StrCat(
         "The Embedding model must have exactly one input tensor but got ",
         input_buffers_.size()));
   }
 
-  if (input_buffer_size != 4) {
+  LITERT_ASSIGN_OR_RETURN(auto input_buffer_size,
+                          input_buffers_[0].PackedSize());
+  if (input_buffer_size == 0 || input_buffer_size % sizeof(int32_t) != 0) {
     return absl::InvalidArgumentError(absl::StrCat(
-        "Input tensor bytes must be 4 but got ", input_buffers_[0].Size()));
+        "Input tensor bytes must be a positive multiple of 4 but got ",
+        input_buffer_size));
+  }
+  token_window_size_ = input_buffer_size / sizeof(int32_t);
+  if (token_window_size_ > 1) {
+    LITERT_ASSIGN_OR_RETURN(auto input_buffer_type,
+                            input_buffers_[0].TensorType());
+    if (input_buffer_type.ElementType() != litert::ElementType::Int32) {
+      return absl::InvalidArgumentError(
+          "The input tensor to a windowed Embedding model must be of type "
+          "int32.");
+    }
+    // Only the last dimension may hold the token window, so that e.g. a
+    // batched [B, 1] embedder is not mistaken for a windowed embedder.
+    const auto input_dims = input_buffer_type.Layout().Dimensions();
+    for (size_t i = 0; i + 1 < input_dims.size(); ++i) {
+      if (input_dims[i] != 1) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "All but the last dimension of the input tensor to a windowed "
+            "Embedding model must be 1, but dimension ",
+            i, " is ", input_dims[i], "."));
+      }
+    }
   }
 
   LITERT_ASSIGN_OR_RETURN(output_buffers_, compiled_model_->CreateOutputBuffers(

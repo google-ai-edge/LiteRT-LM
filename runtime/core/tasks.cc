@@ -700,7 +700,7 @@ absl::StatusOr<Responses> Prefill(
                           text_data->GetTokenIds().TensorType());
   auto num_tokens = token_id_tensor_type.Layout().Dimensions().back();
   if (num_tokens >= max_num_tokens) {
-    return absl::InvalidArgumentError(absl::StrCat(
+    return ContextLimitReachedError(absl::StrCat(
         "Input token ids are too long. Exceeding the maximum number of tokens "
         "allowed: ",
         num_tokens, " >= ", max_num_tokens));
@@ -712,7 +712,7 @@ absl::StatusOr<Responses> Prefill(
   // past `max_num_tokens`.
   if (auto current_step = executor.GetCurrentStep();
       current_step.ok() && *current_step + num_tokens >= max_num_tokens) {
-    return absl::ResourceExhaustedError(absl::StrCat(
+    return ContextLimitReachedError(absl::StrCat(
         "Not enough space left in the context window for the input: ",
         *current_step, " tokens in the context + ", num_tokens,
         " input tokens >= ", max_num_tokens, " max number of tokens."));
@@ -879,6 +879,7 @@ absl::StatusOr<Responses> Decode(
           std::move(no_repeat_ngram_config), std::move(suppress_tokens_config),
           constraint, cancelled, speculative_decoding_config,
           std::vector<int>(draft_token_ids.begin(), draft_token_ids.end())));
+  bool first_decode_step_timed = false;
   while (true) {
     if (cancelled != nullptr && cancelled->load()) {
       if (benchmark_info.has_value()) {
@@ -920,6 +921,10 @@ absl::StatusOr<Responses> Decode(
         run_one_step->Run(std::move(decoded_ids_to_use), max_tokens_this_step);
     if (!all_done.ok()) {
       return all_done.status();
+    }
+    if (benchmark_info.has_value() && !first_decode_step_timed) {
+      benchmark_info->TimeInitToFirstTokenEnd();
+      first_decode_step_timed = true;
     }
     std::vector<std::string> step_texts;
     std::vector<std::vector<int>> step_token_ids;
@@ -1063,10 +1068,19 @@ absl::StatusOr<Responses> Score(
     ids_for_each_target_in_batch.push_back(std::move(ids));
   }
   if (max_num_tokens_of_target_texts >= max_num_tokens) {
-    return absl::InvalidArgumentError(
+    return ContextLimitReachedError(
         absl::StrCat("Input token ids are too long. "
                      "Exceeding the maximum number of tokens allowed: ",
                      max_num_tokens_of_target_texts, " >= ", max_num_tokens));
+  }
+  if (auto current_step = executor.GetCurrentStep();
+      current_step.ok() &&
+      *current_step + max_num_tokens_of_target_texts > max_num_tokens) {
+    return ContextLimitReachedError(absl::StrCat(
+        "Not enough space left in the context window to score target: ",
+        *current_step, " tokens in the context + ",
+        max_num_tokens_of_target_texts, " target tokens > ", max_num_tokens,
+        " max number of tokens."));
   }
 
   // Several single-token targets are all scored from one decode step.

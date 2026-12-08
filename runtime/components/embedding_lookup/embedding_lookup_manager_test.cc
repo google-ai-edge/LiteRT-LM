@@ -14,12 +14,17 @@
 
 #include "runtime/components/embedding_lookup/embedding_lookup_manager.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>  // NOLINT: Required for path manipulation.
+#include <fstream>
+#include <ios>
+#include <iterator>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -28,7 +33,10 @@
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
+#include "litert/cc/litert_buffer_ref.h"  // from @litert
 #include "litert/cc/litert_element_type.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_expected.h"  // from @litert
@@ -38,8 +46,11 @@
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/test/matchers.h"  // from @litert
+#include "runtime/components/embedding_lookup/embedding_lookup_end_of_multi_modal.h"
 #include "runtime/components/embedding_lookup/embedding_lookup_text.h"
+#include "runtime/components/embedding_lookup/windowed_cast_embedder_test_util.h"
 #include "runtime/executor/llm_executor_io_types.h"
+#include "tflite/schema/schema_generated.h"  // from @litert
 
 namespace litert::lm {
 
@@ -1722,6 +1733,149 @@ TEST_F(EmbeddingLookupManagerTest, CreateFromPrebuiltEmbeddingLookupText) {
   int32_t token = 1;
   ASSERT_OK(manager->LookupDecode(token, output_vector));
   EXPECT_EQ(output_vector.size(), 4 * 32);
+}
+
+TEST_F(EmbeddingLookupManagerTest,
+       WindowedPrefillAndDecodeForwardPrecedingTokens) {
+  constexpr int kWindowSize = 3;
+  std::vector<uint8_t> model_bytes =
+      BuildWindowedCastEmbedderModelBuffer(kWindowSize);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  ASSERT_OK_AND_ASSIGN(
+      auto manager, EmbeddingLookupManager::Create(
+                        *env_, &model, /*fully_supports_multi_modal=*/false));
+
+  // Batched prefill preserves negative tokens without overwriting with default
+  // embedding and honors `preceding_tokens`.
+  std::vector<int> tokens = {10, -2, 20};
+  Dimensions dims({1, static_cast<int>(tokens.size()), kWindowSize});
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer output_tensor,
+                              GetTensorBuffer(dims));
+  ASSERT_OK(manager->LookupPrefill(tokens, &output_tensor, /*token_offset=*/0,
+                                   /*preceding_tokens=*/{5, 6}));
+  {
+    auto lock_and_addr = ::litert::TensorBufferScopedLock::Create(
+        output_tensor, ::litert::TensorBuffer::LockMode::kRead);
+    const auto* out = reinterpret_cast<const float*>(lock_and_addr->second);
+    EXPECT_THAT(absl::MakeConstSpan(out, tokens.size() * kWindowSize),
+                testing::ElementsAre(5.0f, 6.0f, 10.0f,    // token 0
+                                     6.0f, 10.0f, -2.0f,   // negative token
+                                     10.0f, -2.0f, 20.0f)  // after negative
+    );
+  }
+
+  // Windowed single-token prefill passes negative token through.
+  std::vector<float> single_vec;
+  ASSERT_OK(
+      manager->LookupPrefill(absl::MakeConstSpan({-2, 20, -3}), single_vec));
+  EXPECT_THAT(single_vec, testing::ElementsAre(-2.0f, 20.0f, -3.0f));
+
+  // Windowed decode forwards the token window cleanly.
+  std::vector<float> decode_vec;
+  ASSERT_OK(
+      manager->LookupDecode(absl::MakeConstSpan({20, -3, 30}), decode_vec));
+  EXPECT_THAT(decode_vec, testing::ElementsAre(20.0f, -3.0f, 30.0f));
+}
+
+TEST_F(EmbeddingLookupManagerTest, CreateWithEndOfMultiModalExternalWeights) {
+  constexpr absl::string_view kGroupName = "tflite_weights:tf_lite_embedder";
+  const auto eoa_model_path = std::filesystem::path(::testing::SrcDir()) /
+                              kTestdataDir /
+                              "dummy_end_of_multi_modal_model.tflite";
+  std::ifstream input(eoa_model_path, std::ios::binary);
+  std::vector<uint8_t> raw_bytes((std::istreambuf_iterator<char>(input)),
+                                 std::istreambuf_iterator<char>());
+  std::unique_ptr<tflite::ModelT> tfl_model =
+      tflite::UnPackModel(raw_bytes.data());
+
+  std::vector<uint8_t> external_weights;
+  uint32_t next_ext_id = 1;
+  for (auto& tensor : tfl_model->subgraphs[0]->tensors) {
+    if (tensor->buffer == 0 ||
+        tfl_model->buffers[tensor->buffer]->data.empty()) {
+      continue;
+    }
+    const auto& data = tfl_model->buffers[tensor->buffer]->data;
+    constexpr size_t kAlignment = 64;
+    const size_t aligned_offset =
+        (external_weights.size() + kAlignment - 1) & ~(kAlignment - 1);
+    external_weights.resize(aligned_offset, 0);
+    external_weights.insert(external_weights.end(), data.begin(), data.end());
+
+    auto ext_buf = std::make_unique<tflite::ExternalBufferT>();
+    ext_buf->id = next_ext_id++;
+    ext_buf->group = 1;
+    ext_buf->offset = aligned_offset;
+    ext_buf->length = data.size();
+    tfl_model->external_buffers.push_back(std::move(ext_buf));
+
+    tfl_model->buffers[tensor->buffer]->data.clear();
+    tensor->buffer = 0;
+    tensor->external_buffer = next_ext_id - 1;
+  }
+  auto group0 = std::make_unique<tflite::ExternalBufferGroupT>();
+  group0->name = "";
+  auto group1 = std::make_unique<tflite::ExternalBufferGroupT>();
+  group1->name = std::string(kGroupName);
+  tfl_model->external_buffer_groups.push_back(std::move(group0));
+  tfl_model->external_buffer_groups.push_back(std::move(group1));
+
+  flatbuffers::FlatBufferBuilder builder;
+  tflite::FinishModelBuffer(builder,
+                            tflite::Model::Pack(builder, tfl_model.get()));
+  std::vector<uint8_t> externalized_model_bytes(
+      builder.GetBufferPointer(),
+      builder.GetBufferPointer() + builder.GetSize());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model external_eoa_model,
+      Model::CreateFromBuffer(
+          litert::BufferRef<uint8_t>(externalized_model_bytes)));
+
+  absl::flat_hash_map<int, const Model*> end_of_multi_modal_models = {
+      {-3, &external_eoa_model}};
+
+  // Creating without end-of-multimodal external weights fails.
+  EXPECT_FALSE(EmbeddingLookupManager::Create(
+                   *env_, &text_embedding_model_, end_of_multi_modal_models,
+                   /*fully_supports_multi_modal=*/true, std::nullopt)
+                   .ok());
+
+  alignas(64) std::array<std::byte, 4096> aligned_weights{};
+  ASSERT_LE(external_weights.size(), aligned_weights.size());
+  std::memcpy(aligned_weights.data(), external_weights.data(),
+              external_weights.size());
+  absl::flat_hash_map<std::string, absl::Span<const std::byte>> weight_map;
+  weight_map.emplace(
+      std::string(kGroupName),
+      absl::MakeConstSpan(aligned_weights.data(), external_weights.size()));
+
+  absl::flat_hash_map<int, EndOfMultiModalEmbedding::ExternalWeightConfig>
+      eoa_external_weights;
+  eoa_external_weights.emplace(
+      -3, EndOfMultiModalEmbedding::ExternalWeightConfig{
+              /*external_weight_file=*/std::nullopt,
+              /*external_weight_sections=*/{}, &weight_map});
+
+  ASSERT_OK_AND_ASSIGN(
+      auto manager,
+      EmbeddingLookupManager::Create(
+          *env_, &text_embedding_model_, end_of_multi_modal_models,
+          /*fully_supports_multi_modal=*/true, std::nullopt,
+          /*external_weight_file=*/std::nullopt,
+          /*external_weight_sections=*/{},
+          /*weight_in_memory_map=*/nullptr, std::move(eoa_external_weights)));
+
+  std::vector<float> output_vector(4 * 32);
+  ASSERT_OK(manager->LookupPrefill(-3, output_vector));
+  size_t offset = 0;
+  for (int idx2 = 0; idx2 < 4; ++idx2) {
+    for (int idx3 = 0; idx3 < 32; ++idx3) {
+      EXPECT_NEAR(output_vector[offset++], (100.0f * idx2 + idx3) * 2, 1e-5)
+          << "at idx2=" << idx2 << ", idx3=" << idx3;
+    }
+  }
 }
 
 }  // namespace litert::lm

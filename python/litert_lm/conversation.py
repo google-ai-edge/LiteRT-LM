@@ -24,10 +24,12 @@ from typing import Any
 
 from . import interfaces
 from ._ffi import call_checked
+from ._ffi import check_status
 from ._ffi import create_checked
 from ._ffi import get_checked
 from ._ffi import LiteRtLmConstraintProviderType
 from ._ffi import LiteRtLmConstraintType
+from ._ffi import read_stream_chunk_error
 from ._ffi import STREAM_CALLBACK_TYPE
 from ._messages import Contents
 from ._messages import Message
@@ -35,19 +37,22 @@ from ._messages import normalize_message
 from .utils import thinking_config_to_params
 
 # The maximum number of tool-call rounds in one call to send_message or
-# send_message_async, as in the Kotlin, Swift and JS bindings.
+# send_message_stream, as in the Kotlin, Swift and JS bindings.
 _RECURRING_TOOL_CALL_LIMIT = 25
 
 
 def _end_of_turn_message(
     finish_reason: str, executor_stats_json: str | None
 ) -> Message:
-  """Builds the content-less message that ends a `send_message_async` stream.
+  """Builds the content-less message that ends a `send_message_stream` stream.
 
   Args:
     finish_reason: Why the turn ended (e.g. "stop" or "max_tokens").
     executor_stats_json: Optional JSON string of executor stats; if None, empty,
       or invalid JSON, `executor_stats` on the returned message is None.
+
+  Returns:
+    The message that ends the turn, without content.
   """
   executor_stats = None
   if executor_stats_json:
@@ -166,7 +171,7 @@ class Conversation(interfaces.AbstractConversation):
 
     Args:
       tool_call_rounds: The number of tool-call rounds already handled in the
-        current call to send_message or send_message_async.
+        current call to send_message or send_message_stream.
 
     Raises:
       RuntimeError: If `tool_call_rounds` has reached the limit.
@@ -512,7 +517,7 @@ class Conversation(interfaces.AbstractConversation):
       # responses sent back automatically.
       tool_choice = None
 
-  def send_message_async(
+  def send_message_stream(
       self,
       message: str | Contents | Message | collections.abc.Mapping[str, Any],
       *,
@@ -555,14 +560,11 @@ class Conversation(interfaces.AbstractConversation):
         # Runs on a C++ thread: report failures through the queue instead of
         # raising.
         try:
-          error_msg = get_checked(
-              self._lib,
-              "litert_lm_stream_chunk_get_error",
-              ctypes.c_char_p,
-              chunk_ptr,
+          error = read_stream_chunk_error(
+              self._lib, chunk_ptr, get_fn=get_checked
           )
-          if error_msg:
-            q.put(RuntimeError(error_msg.decode("utf-8")))
+          if error is not None:
+            q.put(error)
           else:
             chunk = get_checked(
                 self._lib,
@@ -630,11 +632,11 @@ class Conversation(interfaces.AbstractConversation):
             c_callback,
             None,
         )
+        check_status(
+            self._lib, "litert_lm_conversation_send_message_stream", res
+        )
       finally:
         self._delete_optional_args(optional_args_ptr)
-
-      if res != 0:
-        raise RuntimeError("litert_lm_conversation_send_message_stream failed")
 
       full_response_for_tools = None
       end_of_turn = None

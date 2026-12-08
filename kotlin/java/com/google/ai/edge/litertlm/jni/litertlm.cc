@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -27,17 +28,21 @@
 #include <variant>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/functional/any_invocable.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "nlohmann/json_fwd.hpp"  // from @nlohmann_json
 #include "litert/cc/internal/scoped_file.h"  // from @litert
 #include "c/engine.h"
 #include "c/model_info.h"
+#include "c/model_sync.h"
 #include "kotlin/java/com/google/ai/edge/litertlm/jni/jni_utils.h"
 #include "runtime/components/constrained_decoding/llg_constraint_config.h"
 #include "runtime/components/constrained_decoding/no_repeat_ngram_config.h"
@@ -107,8 +112,10 @@ using litert::lm::SessionConfig;
 using litert::lm::proto::SamplerParameters;
 
 using litert::lm::jni::GetJniEnvAndAttach;
+using litert::lm::jni::JStringToStandardUtf8;
 using litert::lm::jni::JStringToString;
 using litert::lm::jni::NewStringStandardUTF;
+using litert::lm::jni::ScopedGlobalRef;
 using litert::lm::jni::ScopedLocalRef;
 
 void ThrowLiteRtLmJniException(JNIEnv* env, const std::string& message) {
@@ -189,7 +196,7 @@ jobject CreateBenchmarkInfoJni(
   ScopedLocalRef<jclass> benchmark_info_cls(
       env, env->FindClass("com/google/ai/edge/litertlm/BenchmarkInfo"));
   jmethodID benchmark_info_ctor = env->GetMethodID(
-      benchmark_info_cls.get(), "<init>", "(DDIIDDLjava/util/Map;I)V");
+      benchmark_info_cls.get(), "<init>", "(DDIIDDLjava/util/Map;ID)V");
 
   for (const auto& phase : benchmark_info.GetInitPhases()) {
     ABSL_VLOG(1) << "Init phase: " << phase.first << " took "
@@ -202,7 +209,75 @@ jobject CreateBenchmarkInfoJni(
       benchmark_info.GetTimeToFirstToken(), last_prefill_token_count,
       last_decode_token_count, last_prefill_tokens_per_second,
       last_decode_tokens_per_second, mark_durations_map.get(),
-      static_cast<jint>(benchmark_info.GetMaxNumTokens()));
+      static_cast<jint>(benchmark_info.GetMaxNumTokens()),
+      absl::ToDoubleSeconds(benchmark_info.GetInitToFirstTokenTime()));
+}
+
+// Returns the native callback of a session stream, which forwards the responses
+// to `callback`, a Kotlin `LiteRtLmJni.JniInferenceCallback`. The returned
+// callback holds a global reference to `callback`, which it deletes after the
+// final response, i.e. after calling `onDone` or `onError`, or when it is
+// destroyed without being called, e.g. if the stream fails to start.
+absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateSessionStreamCallback(
+    JNIEnv* env, JavaVM* jvm, jobject callback) {
+  jclass callback_class = env->GetObjectClass(callback);
+  jmethodID on_response_mid =
+      env->GetMethodID(callback_class, "onNext", "(Ljava/lang/String;)V");
+  jmethodID on_done_mid = env->GetMethodID(callback_class, "onDone", "()V");
+  jmethodID on_error_mid =
+      env->GetMethodID(callback_class, "onError", "(ILjava/lang/String;)V");
+  env->DeleteLocalRef(callback_class);
+
+  ScopedGlobalRef<jobject> callback_ref(env, callback);
+
+  return [jvm, callback_ref = std::move(callback_ref), on_response_mid,
+          on_done_mid, on_error_mid](
+             absl::StatusOr<Responses> responses) mutable {
+    jobject callback_global = callback_ref.get();
+    if (callback_global == nullptr) return;
+    bool attached = false;
+    JNIEnv* env = GetJniEnvAndAttach(jvm, &attached);
+    if (!env) return;
+
+    if (responses.ok()) {
+      if (responses->GetTaskState() == litert::lm::TaskState::kDone) {
+        env->CallVoidMethod(callback_global, on_done_mid);
+        // Deletes the global reference; the thread is detached below.
+        callback_ref.reset();
+      } else if (responses->GetTaskState() ==
+                 litert::lm::TaskState::kMaxNumTokensReached) {
+        jstring message =
+            NewStringStandardUTF(env, "Maximum kv-cache size reached.");
+        env->CallVoidMethod(callback_global, on_error_mid,
+                            (jint)absl::StatusCode::kInternal, message);
+        env->DeleteLocalRef(message);
+        callback_ref.reset();
+      } else if (responses->GetTaskState() ==
+                 litert::lm::TaskState::kCancelled) {
+        jstring message = NewStringStandardUTF(env, "Process cancelled.");
+        env->CallVoidMethod(callback_global, on_error_mid, (jint)1, message);
+        env->DeleteLocalRef(message);
+        callback_ref.reset();
+      } else if (!responses->GetTexts().empty()) {
+        jstring response_jstr =
+            NewStringStandardUTF(env, responses->GetTexts()[0]);
+        env->CallVoidMethod(callback_global, on_response_mid, response_jstr);
+        env->DeleteLocalRef(response_jstr);
+      }
+    } else {
+      ABSL_LOG(WARNING) << "Receive callback OnError: " << responses.status();
+      jstring message =
+          NewStringStandardUTF(env, std::string(responses.status().message()));
+      env->CallVoidMethod(callback_global, on_error_mid,
+                          (jint)responses.status().code(), message);
+      env->DeleteLocalRef(message);
+      callback_ref.reset();
+    }
+
+    if (attached && jvm->DetachCurrentThread() != JNI_OK) {
+      ABSL_LOG(ERROR) << "Failed to detach from JVM in callback_fn.";
+    }
+  };
 }
 
 // Converts a Java InputData array to a C++ vector of InputData.
@@ -495,6 +570,18 @@ std::optional<float> GetOptionalFloat(JNIEnv* env, jobject float_obj) {
   return value;
 }
 
+std::optional<double> GetOptionalDouble(JNIEnv* env, jobject double_obj) {
+  if (double_obj == nullptr) return std::nullopt;
+  ScopedLocalRef<jclass> double_class(env, env->FindClass("java/lang/Double"));
+  if (double_class.get() == nullptr) return std::nullopt;
+  jmethodID double_value_mid =
+      env->GetMethodID(double_class.get(), "doubleValue", "()D");
+  if (double_value_mid == nullptr) return std::nullopt;
+  jdouble value = env->CallDoubleMethod(double_obj, double_value_mid);
+  if (env->ExceptionCheck()) return std::nullopt;
+  return value;
+}
+
 std::optional<bool> GetOptionalBoolean(JNIEnv* env, jobject boolean_obj) {
   if (boolean_obj == nullptr) return std::nullopt;
   jclass boolean_class = env->FindClass("java/lang/Boolean");
@@ -651,6 +738,185 @@ jintArray GetModelInfoIntArray(JNIEnv* env, LiteRtLmLoadedFile* model_info,
   }
   env->SetIntArrayRegion(result, 0, size,
                          reinterpret_cast<const jint*>(lengths.data()));
+  return result;
+}
+
+struct JniRangeFetcherContext {
+  JavaVM* jvm = nullptr;
+  ScopedGlobalRef<jobject> fetcher{static_cast<JavaVM*>(nullptr), nullptr};
+  jmethodID fetch_mid = nullptr;
+  absl::Mutex pending_exception_mu;
+  ScopedGlobalRef<jthrowable> pending_exception ABSL_GUARDED_BY(
+      pending_exception_mu){static_cast<JavaVM*>(nullptr), nullptr};
+};
+
+void ThrowModelSyncCError(JNIEnv* env, absl::string_view prefix) {
+  const char* err = litert_lm_get_last_error_message();
+  std::string message =
+      absl::StrCat(prefix, err != nullptr ? err : "unknown error");
+  litert_lm_clear_last_error();
+
+  ScopedLocalRef<jclass> exc_cls(
+      env, env->FindClass("com/google/ai/edge/litertlm/LiteRtLmJniException"));
+  if (exc_cls.get() == nullptr) {
+    return;
+  }
+  jmethodID ctor =
+      env->GetMethodID(exc_cls.get(), "<init>", "(Ljava/lang/String;)V");
+  if (ctor == nullptr) {
+    return;
+  }
+  ScopedLocalRef<jstring> j_message(env, NewStringStandardUTF(env, message));
+  if (j_message.get() != nullptr) {
+    ScopedLocalRef<jthrowable> exc(
+        env, static_cast<jthrowable>(
+                 env->NewObject(exc_cls.get(), ctor, j_message.get())));
+    if (exc.get() != nullptr) {
+      env->Throw(exc.get());
+      return;
+    }
+  }
+  if (!env->ExceptionCheck()) {
+    // Fallback to ASCII-only prefix because `env->ThrowNew` expects Modified
+    // UTF-8, which rejects 4-byte standard UTF-8 (non-BMP) sequences in `err`.
+    env->ThrowNew(exc_cls.get(), std::string(prefix).c_str());
+  }
+}
+
+// Populates `*out_options` from nullable boxed JNI option objects.
+// Leaves `*out_options == nullptr` when all fields are null so the C API
+// uses its native defaults. Returns false if a Java exception was thrown.
+bool CreateModelSyncOptionsFromJni(JNIEnv* env,
+                                   jobject full_download_threshold_obj,
+                                   LiteRtLmModelSyncOptions** out_options) {
+  *out_options = nullptr;
+  if (full_download_threshold_obj == nullptr) {
+    return true;
+  }
+  std::optional<double> full_download_threshold =
+      GetOptionalDouble(env, full_download_threshold_obj);
+  if (env->ExceptionCheck()) return false;
+
+  LiteRtLmModelSyncOptions* options = nullptr;
+  if (litert_lm_model_sync_options_create(&options) != kLiteRtLmStatusOk ||
+      options == nullptr) {
+    ThrowLiteRtLmJniException(env, "Failed to create ModelSync options.");
+    return false;
+  }
+  if (full_download_threshold.has_value() &&
+      litert_lm_model_sync_options_set_full_download_threshold(
+          options, *full_download_threshold) != kLiteRtLmStatusOk) {
+    litert_lm_model_sync_options_delete(options);
+    ThrowModelSyncCError(env, "Invalid full_download_threshold: ");
+    return false;
+  }
+  *out_options = options;
+  return true;
+}
+
+bool PrepareModelSyncCall(JNIEnv* env, jobject fetcher,
+                          jobject full_download_threshold,
+                          JniRangeFetcherContext* out_ctx,
+                          LiteRtLmModelSyncOptions** out_options) {
+  if (fetcher == nullptr) {
+    ThrowLiteRtLmJniException(env, "RangeFetcher callback must not be null.");
+    return false;
+  }
+  JavaVM* jvm = nullptr;
+  if (env->GetJavaVM(&jvm) != JNI_OK || jvm == nullptr) {
+    ThrowLiteRtLmJniException(env, "Failed to retrieve JavaVM.");
+    return false;
+  }
+  ScopedLocalRef<jclass> fetcher_cls(env, env->GetObjectClass(fetcher));
+  jmethodID fetch_mid =
+      fetcher_cls.get() != nullptr
+          ? env->GetMethodID(fetcher_cls.get(), "fetch", "(JJJ)I")
+          : nullptr;
+  if (fetch_mid == nullptr) {
+    if (!env->ExceptionCheck()) {
+      ThrowLiteRtLmJniException(env,
+                                "Failed to resolve JniRangeFetcher.fetch.");
+    }
+    return false;
+  }
+  ScopedGlobalRef<jobject> global_fetcher(env, fetcher);
+  if (global_fetcher.get() == nullptr) {
+    if (!env->ExceptionCheck()) {
+      ThrowLiteRtLmJniException(env, "Failed to retain JniRangeFetcher ref.");
+    }
+    return false;
+  }
+  out_ctx->jvm = jvm;
+  out_ctx->fetcher = std::move(global_fetcher);
+  out_ctx->fetch_mid = fetch_mid;
+  return CreateModelSyncOptionsFromJni(env, full_download_threshold,
+                                       out_options);
+}
+
+bool RethrowPendingFetcherException(JNIEnv* env, JniRangeFetcherContext& ctx) {
+  absl::MutexLock lock(ctx.pending_exception_mu);
+  if (ctx.pending_exception.get() == nullptr) {
+    return false;
+  }
+  litert_lm_clear_last_error();
+  env->Throw(ctx.pending_exception.get());
+  ctx.pending_exception.reset();
+  return true;
+}
+
+LiteRtLmStatusCode JniRangeFetcherTrampoline(
+    uint64_t offset, uint64_t length, LiteRtLmModelSyncRangeWriter* writer,
+    void* user_data) {
+  if (length == 0) {
+    return kLiteRtLmStatusOk;
+  }
+  constexpr uint64_t kMaxJlong =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  if (offset > kMaxJlong || length > kMaxJlong ||
+      offset > kMaxJlong - (length - 1)) {
+    litert_lm_model_sync_range_writer_set_error(
+        writer, "Requested byte range exceeds signed 64-bit JNI bounds.");
+    return kLiteRtLmStatusOutOfRange;
+  }
+  auto* ctx = static_cast<JniRangeFetcherContext*>(user_data);
+  if (ctx == nullptr || ctx->jvm == nullptr || ctx->fetcher.get() == nullptr ||
+      ctx->fetch_mid == nullptr) {
+    return kLiteRtLmStatusInvalidArgument;
+  }
+  bool attached = false;
+  JNIEnv* env = GetJniEnvAndAttach(ctx->jvm, &attached);
+  if (env == nullptr) {
+    litert_lm_model_sync_range_writer_set_error(
+        writer, "Failed to attach native thread to JVM.");
+    return kLiteRtLmStatusInternal;
+  }
+  jint status = env->CallIntMethod(
+      ctx->fetcher.get(), ctx->fetch_mid, static_cast<jlong>(offset),
+      static_cast<jlong>(length), reinterpret_cast<jlong>(writer));
+  LiteRtLmStatusCode result = kLiteRtLmStatusUnknown;
+  if (env->ExceptionCheck()) {
+    ScopedLocalRef<jthrowable> exc(env, env->ExceptionOccurred());
+    env->ExceptionClear();
+    if (exc.get() != nullptr) {
+      absl::MutexLock lock(ctx->pending_exception_mu);
+      if (ctx->pending_exception.get() == nullptr) {
+        ctx->pending_exception = ScopedGlobalRef<jthrowable>(env, exc.get());
+      }
+    }
+    litert_lm_model_sync_range_writer_set_error(
+        writer, "Unhandled Java exception in JniRangeFetcher.");
+    result = kLiteRtLmStatusUnknown;
+  } else if (status >= static_cast<jint>(kLiteRtLmStatusOk) &&
+             status <= static_cast<jint>(kLiteRtLmStatusUnauthenticated)) {
+    result = static_cast<LiteRtLmStatusCode>(status);
+  } else {
+    litert_lm_model_sync_range_writer_set_error(
+        writer, "JniRangeFetcher returned an invalid status code.");
+    result = kLiteRtLmStatusUnknown;
+  }
+  if (attached) {
+    ctx->jvm->DetachCurrentThread();
+  }
   return result;
 }
 
@@ -1077,7 +1343,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateSession)(
     JNIEnv* env, jclass thiz, jlong engine_pointer, jobject sampler_config_obj,
     jstring lora_path_str, jstring audio_lora_path_str,
     jobject enable_speculative_decoding, jobject speculative_decoding_mode,
-    jobject speculative_lenience) {
+    jobject speculative_lenience, jobject max_output_tokens_obj,
+    jobject apply_prompt_template_obj) {
   auto session_config = SessionConfig::CreateDefault();
   if (!ApplyOptionalSpeculativeDecodingMode(env, speculative_decoding_mode,
                                             enable_speculative_decoding,
@@ -1085,6 +1352,17 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateSession)(
     return 0;
   }
   ApplyOptionalSpeculativeLenience(env, speculative_lenience, session_config);
+
+  if (std::optional<int> max_output_tokens =
+          GetOptionalInt(env, max_output_tokens_obj);
+      max_output_tokens.has_value()) {
+    session_config.SetMaxOutputTokens(*max_output_tokens);
+  }
+  if (std::optional<bool> apply_prompt_template =
+          GetOptionalBoolean(env, apply_prompt_template_obj);
+      apply_prompt_template.has_value()) {
+    session_config.SetApplyPromptTemplateInSession(*apply_prompt_template);
+  }
 
   if (sampler_config_obj != nullptr) {
     session_config.GetMutableSamplerParams() =
@@ -1191,9 +1469,31 @@ JNI_METHOD(nativeRunDecode)(JNIEnv* env, jclass thiz, jlong session_pointer) {
     ThrowLiteRtLmJniException(
         env, "Number of output candidates should be 1, but got " +
                  std::to_string(responses->GetTexts().size()));
+    return nullptr;
   }
 
   return NewStringStandardUTF(env, responses->GetTexts()[0]);
+}
+
+LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeRunDecodeAsync)(
+    JNIEnv* env, jclass thiz, jlong session_pointer, jobject callback) {
+  JavaVM* jvm = nullptr;
+  if (env->GetJavaVM(&jvm) != JNI_OK) {
+    ThrowLiteRtLmJniException(env, "Failed to get JavaVM");
+    return;
+  }
+
+  Engine::Session* session =
+      reinterpret_cast<Engine::Session*>(session_pointer);
+
+  auto task_controller =
+      session->RunDecodeAsync(CreateSessionStreamCallback(env, jvm, callback));
+
+  if (!task_controller.ok()) {
+    ThrowLiteRtLmJniException(env,
+                              absl::StrCat("Failed to start RunDecodeAsync: ",
+                                           task_controller.status()));
+  }
 }
 
 LITERTLM_JNIEXPORT jstring JNICALL JNI_METHOD(nativeGenerateContent)(
@@ -1240,82 +1540,29 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeGenerateContentStream)(
     return;
   }
 
-  jobject callback_global = env->NewGlobalRef(callback);
-  jclass callback_class = env->GetObjectClass(callback_global);
-  jmethodID on_response_mid =
-      env->GetMethodID(callback_class, "onNext", "(Ljava/lang/String;)V");
-  jmethodID on_done_mid = env->GetMethodID(callback_class, "onDone", "()V");
-  jmethodID on_error_mid =
-      env->GetMethodID(callback_class, "onError", "(ILjava/lang/String;)V");
-  env->DeleteLocalRef(callback_class);
-
-  // This lambda is to clean up the global reference.
-  absl::AnyInvocable<void()> cleanup_callback_ref = [jvm, callback_global]() {
-    bool attached = false;
-    JNIEnv* env = GetJniEnvAndAttach(jvm, &attached);
-    if (env) {
-      env->DeleteGlobalRef(callback_global);
-      // Detachment will be handled in the main callback_fn.
-    }
-  };
-
-  absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback_fn =
-      [jvm, callback_global, on_response_mid, on_done_mid, on_error_mid,
-       cleanup_callback_ref = std::move(cleanup_callback_ref)](
-          absl::StatusOr<Responses> responses) mutable {
-        bool attached = false;
-        JNIEnv* env = GetJniEnvAndAttach(jvm, &attached);
-        if (!env) return;
-
-        if (responses.ok()) {
-          if (responses->GetTaskState() == litert::lm::TaskState::kDone) {
-            env->CallVoidMethod(callback_global, on_done_mid);
-            cleanup_callback_ref();
-          } else if (responses->GetTaskState() ==
-                     litert::lm::TaskState::kMaxNumTokensReached) {
-            jstring message =
-                NewStringStandardUTF(env, "Maximum kv-cache size reached.");
-            env->CallVoidMethod(callback_global, on_error_mid,
-                                (jint)absl::StatusCode::kInternal, message);
-            env->DeleteLocalRef(message);
-            cleanup_callback_ref();
-          } else if (responses->GetTaskState() ==
-                     litert::lm::TaskState::kCancelled) {
-            jstring message = NewStringStandardUTF(env, "Process cancelled.");
-            env->CallVoidMethod(callback_global, on_error_mid, (jint)1,
-                                message);
-            env->DeleteLocalRef(message);
-            cleanup_callback_ref();
-          } else if (!responses->GetTexts().empty()) {
-            jstring response_jstr =
-                NewStringStandardUTF(env, responses->GetTexts()[0]);
-            env->CallVoidMethod(callback_global, on_response_mid,
-                                response_jstr);
-            env->DeleteLocalRef(response_jstr);
-          }
-        } else {
-          ABSL_LOG(WARNING)
-              << "Receive callback OnError: " << responses.status();
-          jstring message = NewStringStandardUTF(
-              env, std::string(responses.status().message()));
-          env->CallVoidMethod(callback_global, on_error_mid,
-                              (jint)responses.status().code(), message);
-          env->DeleteLocalRef(message);
-          cleanup_callback_ref();
-        }
-
-        if (attached && jvm->DetachCurrentThread() != JNI_OK) {
-          ABSL_LOG(ERROR) << "Failed to detach from JVM in callback_fn.";
-        }
-      };
-
-  auto status =
-      session->GenerateContentStream(contents, std::move(callback_fn));
+  auto status = session->GenerateContentStream(
+      contents, CreateSessionStreamCallback(env, jvm, callback));
 
   if (!status.ok()) {
     ThrowLiteRtLmJniException(
         env, "Failed to start GenerateContentStream: " + status.ToString());
   }
+}
+
+LITERTLM_JNIEXPORT jobject JNICALL JNI_METHOD(nativeSessionGetBenchmarkInfo)(
+    JNIEnv* env, jclass thiz, jlong session_pointer) {
+  Engine::Session* session =
+      reinterpret_cast<Engine::Session*>(session_pointer);
+
+  auto benchmark_info = session->GetBenchmarkInfo();
+  if (!benchmark_info.ok()) {
+    ThrowLiteRtLmJniException(env,
+                              absl::StrCat("Failed to get benchmark info: ",
+                                           benchmark_info.status()));
+    return nullptr;
+  }
+
+  return CreateBenchmarkInfoJni(env, *benchmark_info);
 }
 
 LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeCancelProcess)(
@@ -2474,6 +2721,215 @@ LITERTLM_JNIEXPORT jobjectArray JNICALL JNI_METHOD(nativeComputeEmbeddingBatch)(
 
   env->DeleteLocalRef(response_cls);
   return result_array;
+}
+
+LITERTLM_JNIEXPORT jboolean JNICALL JNI_METHOD(nativeModelSyncRangeWriterWrite)(
+    JNIEnv* env, jclass thiz, jlong writer_pointer, jbyteArray data,
+    jint offset, jint length) {
+  auto* writer =
+      reinterpret_cast<LiteRtLmModelSyncRangeWriter*>(writer_pointer);
+  if (writer == nullptr || data == nullptr || offset < 0 || length < 0) {
+    return JNI_FALSE;
+  }
+  if (length == 0) {
+    return JNI_TRUE;
+  }
+  jsize array_len = env->GetArrayLength(data);
+  if (offset > array_len || length > array_len - offset) {
+    return JNI_FALSE;
+  }
+  constexpr jint kChunkSize = 16 * 1024;
+  jbyte buffer[kChunkSize];
+  jint remaining = length;
+  jint current_offset = offset;
+  while (remaining > 0) {
+    const jint chunk = std::min(remaining, kChunkSize);
+    env->GetByteArrayRegion(data, current_offset, chunk, buffer);
+    if (env->ExceptionCheck()) {
+      return JNI_FALSE;
+    }
+    if (litert_lm_model_sync_range_writer_write(
+            writer, buffer, static_cast<size_t>(chunk)) != kLiteRtLmStatusOk) {
+      return JNI_FALSE;
+    }
+    current_offset += chunk;
+    remaining -= chunk;
+  }
+  return JNI_TRUE;
+}
+
+LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeModelSyncRangeWriterSetError)(
+    JNIEnv* env, jclass thiz, jlong writer_pointer, jstring message) {
+  auto* writer =
+      reinterpret_cast<LiteRtLmModelSyncRangeWriter*>(writer_pointer);
+  if (writer == nullptr) {
+    return;
+  }
+  if (message == nullptr) {
+    litert_lm_model_sync_range_writer_set_error(writer, nullptr);
+    return;
+  }
+  std::string msg_str;
+  if (!JStringToStandardUtf8(env, message, /*allow_nul=*/true, &msg_str)) {
+    return;
+  }
+  litert_lm_model_sync_range_writer_set_error(writer, msg_str.c_str());
+}
+
+LITERTLM_JNIEXPORT jobject JNICALL JNI_METHOD(nativeCreateModelSyncPlan)(
+    JNIEnv* env, jclass thiz, jstring local_model_path, jobject fetcher,
+    jobject full_download_threshold) {
+  std::string local_path_str;
+  if (!JStringToStandardUtf8(env, local_model_path, /*allow_nul=*/false,
+                             &local_path_str)) {
+    return nullptr;
+  }
+  JniRangeFetcherContext ctx;
+  LiteRtLmModelSyncOptions* options = nullptr;
+  if (!PrepareModelSyncCall(env, fetcher, full_download_threshold, &ctx,
+                            &options)) {
+    return nullptr;
+  }
+
+  LiteRtLmModelSyncPlan* plan = nullptr;
+  LiteRtLmStatusCode status = litert_lm_model_sync_plan_create_from_file(
+      local_path_str.c_str(), &JniRangeFetcherTrampoline, &ctx, options, &plan);
+  litert_lm_model_sync_options_delete(options);
+  if (RethrowPendingFetcherException(env, ctx)) {
+    litert_lm_model_sync_plan_delete(plan);
+    return nullptr;
+  }
+  if (status != kLiteRtLmStatusOk || plan == nullptr) {
+    ThrowModelSyncCError(env, "Failed to create model sync plan: ");
+    return nullptr;
+  }
+
+  bool is_up_to_date = false;
+  uint64_t bytes_to_download = 0;
+  uint64_t bytes_to_reuse = 0;
+  uint64_t total_remote_size = 0;
+  const char* formatted = nullptr;
+  bool ok =
+      litert_lm_model_sync_plan_is_up_to_date(plan, &is_up_to_date) ==
+          kLiteRtLmStatusOk &&
+      litert_lm_model_sync_plan_get_bytes_to_download(
+          plan, &bytes_to_download) == kLiteRtLmStatusOk &&
+      litert_lm_model_sync_plan_get_bytes_to_reuse(plan, &bytes_to_reuse) ==
+          kLiteRtLmStatusOk &&
+      litert_lm_model_sync_plan_get_total_remote_size(
+          plan, &total_remote_size) == kLiteRtLmStatusOk &&
+      litert_lm_model_sync_plan_format(plan, &formatted) == kLiteRtLmStatusOk;
+  std::string formatted_str =
+      (ok && formatted != nullptr) ? std::string(formatted) : "";
+  litert_lm_model_sync_plan_delete(plan);
+  if (!ok) {
+    ThrowModelSyncCError(env, "Failed to read model sync plan: ");
+    return nullptr;
+  }
+  constexpr uint64_t kMaxJlong =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  if (bytes_to_download > kMaxJlong || bytes_to_reuse > kMaxJlong ||
+      total_remote_size > kMaxJlong) {
+    ThrowLiteRtLmJniException(
+        env, "ModelSync plan byte counts exceed signed 64-bit JNI bounds.");
+    return nullptr;
+  }
+
+  ScopedLocalRef<jclass> plan_cls(
+      env, env->FindClass("com/google/ai/edge/litertlm/SyncPlan"));
+  if (plan_cls.get() == nullptr) {
+    return nullptr;
+  }
+  jmethodID plan_ctor =
+      env->GetMethodID(plan_cls.get(), "<init>", "(ZJJJLjava/lang/String;)V");
+  if (plan_ctor == nullptr) {
+    return nullptr;
+  }
+  ScopedLocalRef<jstring> j_formatted(env,
+                                      NewStringStandardUTF(env, formatted_str));
+  if (j_formatted.get() == nullptr) {
+    return nullptr;
+  }
+  return env->NewObject(
+      plan_cls.get(), plan_ctor, is_up_to_date ? JNI_TRUE : JNI_FALSE,
+      static_cast<jlong>(bytes_to_download), static_cast<jlong>(bytes_to_reuse),
+      static_cast<jlong>(total_remote_size), j_formatted.get());
+}
+
+LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeModelSyncUpdate)(
+    JNIEnv* env, jclass thiz, jstring local_model_path,
+    jstring output_model_path, jobject fetcher,
+    jobject full_download_threshold) {
+  std::string local_path_str;
+  std::string output_path_str;
+  if (!JStringToStandardUtf8(env, local_model_path, /*allow_nul=*/false,
+                             &local_path_str) ||
+      !JStringToStandardUtf8(env, output_model_path, /*allow_nul=*/false,
+                             &output_path_str)) {
+    return;
+  }
+  JniRangeFetcherContext ctx;
+  LiteRtLmModelSyncOptions* options = nullptr;
+  if (!PrepareModelSyncCall(env, fetcher, full_download_threshold, &ctx,
+                            &options)) {
+    return;
+  }
+
+  LiteRtLmStatusCode status = litert_lm_model_sync_update(
+      local_path_str.c_str(), output_path_str.c_str(),
+      &JniRangeFetcherTrampoline, &ctx, options);
+  litert_lm_model_sync_options_delete(options);
+  if (RethrowPendingFetcherException(env, ctx)) {
+    return;
+  }
+  if (status != kLiteRtLmStatusOk) {
+    ThrowModelSyncCError(env, "Failed to update model: ");
+  }
+}
+
+LITERTLM_JNIEXPORT jstring JNICALL JNI_METHOD(nativeModelSyncCacheSync)(
+    JNIEnv* env, jclass thiz, jstring cache_dir, jstring model_id,
+    jobject fetcher, jobject full_download_threshold) {
+  std::string cache_dir_str;
+  std::string model_id_str;
+  if (!JStringToStandardUtf8(env, cache_dir, /*allow_nul=*/false,
+                             &cache_dir_str) ||
+      !JStringToStandardUtf8(env, model_id, /*allow_nul=*/false,
+                             &model_id_str)) {
+    return nullptr;
+  }
+  JniRangeFetcherContext ctx;
+  LiteRtLmModelSyncOptions* options = nullptr;
+  if (!PrepareModelSyncCall(env, fetcher, full_download_threshold, &ctx,
+                            &options)) {
+    return nullptr;
+  }
+
+  LiteRtLmModelSyncResult* result = nullptr;
+  LiteRtLmStatusCode status = litert_lm_model_sync_cache_sync(
+      cache_dir_str.c_str(), model_id_str.c_str(), &JniRangeFetcherTrampoline,
+      &ctx, options, &result);
+  litert_lm_model_sync_options_delete(options);
+  if (RethrowPendingFetcherException(env, ctx)) {
+    litert_lm_model_sync_result_delete(result);
+    return nullptr;
+  }
+  if (status != kLiteRtLmStatusOk || result == nullptr) {
+    ThrowModelSyncCError(env, "Failed to sync cached model: ");
+    return nullptr;
+  }
+
+  const char* cached_path = nullptr;
+  status = litert_lm_model_sync_result_get_cached_path(result, &cached_path);
+  jstring j_cached_path =
+      (status == kLiteRtLmStatusOk && cached_path != nullptr)
+          ? NewStringStandardUTF(env, cached_path)
+          : nullptr;
+  litert_lm_model_sync_result_delete(result);
+  if (j_cached_path == nullptr && !env->ExceptionCheck()) {
+    ThrowLiteRtLmJniException(env, "Failed to retrieve cached model path.");
+  }
+  return j_cached_path;
 }
 
 }  // extern "C"

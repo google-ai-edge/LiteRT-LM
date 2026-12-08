@@ -34,6 +34,7 @@ LITERT_LM_SWIFT_SRCS = [
     "LiteRTLMError.swift",
     "Message.swift",
     "ModelInfo.swift",
+    "ModelSync.swift",
     "ResponseFormat.swift",
     "Session.swift",
     "Tool.swift",
@@ -75,7 +76,11 @@ swift_library(
     name = "LiteRT_LM_EngineTestsLib",
     testonly = True,
     srcs = ["EngineTests.swift"],
-    copts = ["-enable-testing"],
+    # The tests that enable YNNPACK expect it to work only in builds that have it.
+    copts = ["-enable-testing"] + select({
+        "@litert//litert/build_common:litert_enable_ynnpack": ["-DLITERT_HAS_YNNPACK"],
+        "//conditions:default": [],
+    }),
     data = ["//runtime/testdata"],
     features = ["-swift.enable_v6"],
     deps = [
@@ -359,5 +364,31 @@ ios_unit_test(
     # The ios_unit_test depends on the swift_library containing the test code.
     deps = [
         ":LiteRT_LM_EmbeddingEngineTestsLib",
+    ],
+)
+
+# Swift library containing test sources for ModelSync.
+swift_library(
+    name = "LiteRT_LM_ModelSyncTestsLib",
+    testonly = True,
+    srcs = ["ModelSyncTests.swift"],
+    copts = ["-enable-testing"],
+    data = ["//runtime/testdata"],
+    deps = [
+        ":LiteRT_LM_Swift",
+
+
+    ],
+)
+
+ios_unit_test(
+    name = "LiteRT_LM_ModelSync_Tests",
+    data = [
+        "//runtime/testdata",
+    ],
+    minimum_os_version = "15.0",
+    # The ios_unit_test depends on the swift_library containing the test code.
+    deps = [
+        ":LiteRT_LM_ModelSyncTestsLib",
     ],
 )

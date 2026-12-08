@@ -61,7 +61,7 @@ def main(argv: Sequence[str]) -> None:
 
     # Send message (async streaming)
     # We use yellow for model output as in the Kotlin example
-    for chunk in conversation.send_message_async(user_input):
+    for chunk in conversation.send_message_stream(user_input):
       text = str(chunk)
       if text:
         print(f"\033[33m{text}\033[0m", end="", flush=True)

@@ -51,6 +51,13 @@ std::optional<int> GetVisionTokensPerImageFromMetadata(
     pooling_kernel_size = model_type.lfm2().pooling_kernel_size() > 0
                               ? model_type.lfm2().pooling_kernel_size()
                               : 2;
+  } else if (model_type.has_qwen4()) {
+    max_num_patches = model_type.qwen4().max_num_patches() > 0
+                          ? model_type.qwen4().max_num_patches()
+                          : 2304;
+    pooling_kernel_size = model_type.qwen4().pooling_kernel_size() > 0
+                              ? model_type.qwen4().pooling_kernel_size()
+                              : 2;
   }
   if (max_num_patches <= 0) {
     return std::nullopt;

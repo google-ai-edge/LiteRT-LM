@@ -166,6 +166,10 @@ internal object LiteRtLmJni {
    *   decoding config, or null to inherit the engine's.
    * @param speculativeLenience The lenience of the session's speculative decoding config, or null
    *   to inherit the engine's.
+   * @param maxOutputTokens The maximum number of tokens to generate in a decode step, or null to
+   *   use the runtime default.
+   * @param applyPromptTemplate Whether the session applies the prompt template to the input data,
+   *   or null to use the runtime default.
    * @return A pointer to the native session instance.
    */
   external fun nativeCreateSession(
@@ -176,6 +180,8 @@ internal object LiteRtLmJni {
     enableSpeculativeDecoding: Boolean?,
     speculativeDecodingMode: Int?,
     speculativeLenience: Float?,
+    maxOutputTokens: Int?,
+    applyPromptTemplate: Boolean?,
   ): Long
 
   /**
@@ -213,6 +219,27 @@ internal object LiteRtLmJni {
   external fun nativeRunDecode(sessionPointer: Long): String
 
   /**
+   * Runs the decode step in a streaming fashion.
+   *
+   * <p>The [callback] will only receive callback if this method returns normally.
+   *
+   * @param sessionPointer A pointer to the native session instance.
+   * @param callback The callback to receive the streaming responses.
+   * @throws LiteRtLmJniException if the stream can't be started.
+   */
+  external fun nativeRunDecodeAsync(sessionPointer: Long, callback: JniInferenceCallback)
+
+  /**
+   * Gets the benchmark info for the session.
+   *
+   * @param sessionPointer A pointer to the native session instance.
+   * @return The benchmark info.
+   * @throws LiteRtLmJniException if the underlying native method fails, e.g. if the benchmark is
+   *   not enabled.
+   */
+  external fun nativeSessionGetBenchmarkInfo(sessionPointer: Long): BenchmarkInfo
+
+  /**
    * Generates content from the given input data.
    *
    * @param sessionPointer A pointer to the native session instance.
@@ -237,7 +264,7 @@ internal object LiteRtLmJni {
   )
 
   /**
-   * Callback for the nativeGenerateContentStream.
+   * Callback for the nativeGenerateContentStream and nativeRunDecodeAsync.
    *
    * <p>Keep the data type simple (string) to avoid constructing complex JVM object in native layer.
    */
@@ -691,4 +718,50 @@ internal object LiteRtLmJni {
     outputSize: Int?,
     visionTokensPerImage: Int?,
   ): Array<EmbeddingResponse>
+
+  /** Callback invoked from native ModelSync to fetch a byte range `[offset, offset + length)`. */
+  interface JniRangeFetcher {
+    /**
+     * Fetches `[offset, offset + length)` and writes chunks using [nativeModelSyncRangeWriterWrite]
+     * on [writerPointer].
+     *
+     * @return `LiteRtLmStatusCode` integer (`0` for `OK`).
+     */
+    fun fetch(offset: Long, length: Long, writerPointer: Long): Int
+  }
+
+  /** Streams a byte slice into the native `LiteRtLmModelSyncRangeWriter`. */
+  @Suppress("KotlinArray") // JNI boundary takes jbyteArray to avoid per-byte boxing.
+  external fun nativeModelSyncRangeWriterWrite(
+    writerPointer: Long,
+    data: ByteArray,
+    offset: Int,
+    length: Int,
+  ): Boolean
+
+  /** Records an optional diagnostic error message on the native `LiteRtLmModelSyncRangeWriter`. */
+  external fun nativeModelSyncRangeWriterSetError(writerPointer: Long, message: String?)
+
+  /** Computes and returns an immutable [SyncPlan] for `localModelPath` vs `fetcher`. */
+  external fun nativeCreateModelSyncPlan(
+    localModelPath: String,
+    fetcher: JniRangeFetcher,
+    fullDownloadThreshold: Double?,
+  ): SyncPlan
+
+  /** Synchronizes `localModelPath` with `fetcher`, writing the result to `outputModelPath`. */
+  external fun nativeModelSyncUpdate(
+    localModelPath: String,
+    outputModelPath: String,
+    fetcher: JniRangeFetcher,
+    fullDownloadThreshold: Double?,
+  )
+
+  /** Synchronizes `modelId` inside `cacheDir` and returns the cached model path. */
+  external fun nativeModelSyncCacheSync(
+    cacheDir: String,
+    modelId: String,
+    fetcher: JniRangeFetcher,
+    fullDownloadThreshold: Double?,
+  ): String
 }

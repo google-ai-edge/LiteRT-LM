@@ -777,7 +777,18 @@ TEST(LlmExecutorConfigTest, NpuConfigDefaults) {
   EXPECT_FALSE(config.use_hw_masking_for_npu.has_value());
   EXPECT_FALSE(config.use_hw_cache_update_for_npu.has_value());
   EXPECT_FALSE(config.use_hw_ple_for_npu.has_value());
+  EXPECT_FALSE(config.enable_npu_non_greedy_sampling.has_value());
   EXPECT_FALSE(config.enable_npu_debug_logging);
+
+  std::stringstream oss;
+  oss << config;
+  EXPECT_THAT(oss.str(),
+              testing::HasSubstr("enable_npu_non_greedy_sampling: nullopt\n"));
+  config.enable_npu_non_greedy_sampling = true;
+  oss.str("");
+  oss << config;
+  EXPECT_THAT(oss.str(),
+              testing::HasSubstr("enable_npu_non_greedy_sampling: true\n"));
 }
 
 TEST(LlmExecutorConfigTest, SelectedSignatures) {
@@ -866,12 +877,15 @@ TEST(LlmExecutorConfigTest, ResolveNpuSettings) {
   EXPECT_FALSE(
       initial_npu_config_status->use_hw_cache_update_for_npu.has_value());
   EXPECT_FALSE(initial_npu_config_status->use_hw_ple_for_npu.has_value());
+  EXPECT_FALSE(
+      initial_npu_config_status->enable_npu_non_greedy_sampling.has_value());
 
   proto::LlmNpuExecutorMetadata metadata;
   metadata.set_enable_neon_for_npu_greedy_sampling(true);
   metadata.set_use_hw_masking_for_npu(false);
   metadata.set_use_hw_cache_update_for_npu(true);
   metadata.set_use_hw_ple_for_npu(false);
+  metadata.set_enable_npu_non_greedy_sampling(true);
 
   ASSERT_OK(settings.ResolveNpuSettings(metadata));
 
@@ -885,6 +899,9 @@ TEST(LlmExecutorConfigTest, ResolveNpuSettings) {
   EXPECT_TRUE(
       resolved_npu_config_status->use_hw_cache_update_for_npu.value_or(false));
   EXPECT_FALSE(resolved_npu_config_status->use_hw_ple_for_npu.value_or(true));
+  EXPECT_TRUE(
+      resolved_npu_config_status->enable_npu_non_greedy_sampling.value_or(
+          false));
 
   ASSERT_OK_AND_ASSIGN(
       LlmExecutorSettings settings_user,
@@ -893,6 +910,7 @@ TEST(LlmExecutorConfigTest, ResolveNpuSettings) {
   NpuConfig user_config;
   user_config.enable_neon_for_npu_greedy_sampling = false;
   user_config.use_hw_masking_for_npu = true;
+  user_config.enable_npu_non_greedy_sampling = false;
   settings_user.SetBackendConfig(user_config);
 
   ASSERT_OK(settings_user.ResolveNpuSettings(metadata));
@@ -905,6 +923,8 @@ TEST(LlmExecutorConfigTest, ResolveNpuSettings) {
   EXPECT_TRUE(
       resolved_user_status->use_hw_cache_update_for_npu.value_or(false));
   EXPECT_FALSE(resolved_user_status->use_hw_ple_for_npu.value_or(true));
+  EXPECT_FALSE(
+      resolved_user_status->enable_npu_non_greedy_sampling.value_or(true));
 }
 
 TEST(LlmExecutorConfigTest, ResolveNpuSettingsLeavesAbsentFieldsUnset) {
@@ -924,6 +944,7 @@ TEST(LlmExecutorConfigTest, ResolveNpuSettingsLeavesAbsentFieldsUnset) {
   EXPECT_FALSE(config.enable_neon_for_npu_greedy_sampling.has_value());
   EXPECT_FALSE(config.use_hw_masking_for_npu.has_value());
   EXPECT_FALSE(config.use_hw_ple_for_npu.has_value());
+  EXPECT_FALSE(config.enable_npu_non_greedy_sampling.has_value());
 }
 
 TEST(LlmExecutorConfigTest, ResolveNpuSettingsFailsForNonNpuBackend) {

@@ -118,15 +118,20 @@ struct LiteRtLmSettings {
   bool multi_turns = false;
   int num_cpu_threads = 0;
   // Delegate supported CPU operations to YNNPACK before XNNPACK.
-  // Can be true (on), false (off), or auto (enabled only if SDPA ops are
-  // present).
-  YnnpackMode enable_ynnpack = YnnpackMode::kOff;
+  // Can be true (on), false (off), or auto (enabled only for non-Gemma models
+  // if SDPA ops are present and odml.fused_sdpa_cache_update is absent, and
+  // only in builds that have YNNPACK).
+  YnnpackMode enable_ynnpack = YnnpackMode::kAuto;
   // Set external tensor mode false by default since it runs slightly faster
   // during decode as the layout changes optimized for GPU inference is done by
   // GPU, not by CPU.
   bool gpu_external_tensor_mode = false;
   bool configure_magic_numbers = true;
   bool allow_context_length_expansion = false;
+  // If set, overrides the model's default thinking behavior (the chat
+  // template's enable_thinking), with no thinking token budget. std::nullopt
+  // uses the model default.
+  std::optional<bool> enable_thinking = std::nullopt;
   bool verify_magic_numbers = false;
   bool clear_kv_cache_before_prefill = true;
   int num_logits_to_print_after_decode = 0;
@@ -151,6 +156,7 @@ struct LiteRtLmSettings {
   // Note that session does not add necessary prompt templates.
   bool use_session = false;
   int num_iterations = 1;
+  absl::Duration sleep_between_iterations = absl::ZeroDuration();
   std::string litert_dispatch_lib_dir = "";
   std::string litert_compiler_lib_dir = "";
   bool sampler_handles_input = true;
@@ -191,6 +197,7 @@ struct LiteRtLmSettings {
   std::optional<bool> use_hw_masking_for_npu = std::nullopt;
   std::optional<bool> use_hw_cache_update_for_npu = std::nullopt;
   std::optional<bool> use_hw_ple_for_npu = std::nullopt;
+  std::optional<bool> enable_npu_non_greedy_sampling = std::nullopt;
   bool enable_npu_debug_logging = false;
   bool disable_input_prompt_as_hint = false;
   absl::flat_hash_map<std::string, std::string> custom_backend_options;
@@ -221,6 +228,9 @@ struct AggregatedLitertLmMetrics {
   absl::btree_map<std::string, absl::Duration> mark_durations;
   // Median time to the first token, in seconds.
   std::optional<double> time_to_first_token_sec;
+  // Median elapsed time from engine init start to first decoded token, in
+  // seconds.
+  std::optional<double> init_to_first_token_sec;
   // Median prefill / decode speed, in tokens per second, indexed by the turn
   // index within an iteration.
   std::vector<double> prefill_tokens_per_sec;

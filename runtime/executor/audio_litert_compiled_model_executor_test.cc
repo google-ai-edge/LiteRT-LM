@@ -14,9 +14,12 @@
 
 #include "runtime/executor/audio_litert_compiled_model_executor.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>  // NOLINT
 #include <fstream>
 #include <ios>
@@ -33,8 +36,11 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/numbers.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/time/clock.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"  // from @litert
 #include "litert/cc/litert_element_type.h"  // from @litert
@@ -49,6 +55,7 @@
 #include "runtime/executor/audio/audio_executor_settings.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/executor_stats.h"
+#include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/run_options_test_util.h"
 #include "runtime/util/litert_lm_loader.h"
 #include "runtime/util/scoped_file.h"
@@ -97,6 +104,14 @@ absl::StatusOr<std::vector<T>> GetDataAsVector(
   std::vector<T> data(elements);
   LITERT_RETURN_IF_ERROR(tensor_buffer.Read<T>(absl::MakeSpan(data)));
   return data;
+}
+
+// Extracts the projected audio embeddings from `audio_data`.
+absl::StatusOr<std::vector<float>> GetProjectedEmbeddings(
+    ExecutorAudioData& audio_data) {
+  ABSL_ASSIGN_OR_RETURN(TensorBuffer * embeddings,
+                        audio_data.GetMutableProjectedAudioEmbeddingsPtr());
+  return GetDataAsVector<float>(*embeddings);
 }
 
 template <typename T>
@@ -951,6 +966,83 @@ TEST_F(AudioLiteRtCompiledModelExecutorTest,
   // [0, 9) -> ceil(9 / 2) = 5 tokens.
   ASSERT_OK_AND_ASSIGN(auto audio_data_flush, audio_executor->Flush());
   EXPECT_EQ(audio_data_flush.GetValidTokens(), 5);
+}
+
+TEST_F(AudioLiteRtCompiledModelExecutorTest,
+       EncodeTest_Streaming_PartialTailFlushPreservesAllValidTokens) {
+  ASSERT_OK_AND_ASSIGN(
+      auto audio_executor,
+      CreateAudioExecutor(*env_,
+                          (std::filesystem::path(::testing::SrcDir()) /
+                           std::string(kTestAudioStreamingModelPath))
+                              .string(),
+                          /*max_sequence_length=*/0, Backend::CPU));
+
+  // Input size 9, left padded with 3 masked zero frames -> 12 frames.
+  // chunk_size = 10, overlap = 3, stride = 7, shrink = (10 - 3) / 5 = 1.
+  // Chunk 0: [0, 10) -> 5 tokens (2 masked, 3 valid).
+  // Chunk 1 (flush): [7, 12) -> chunk_len = 5 (3 overlap + 2 new frames).
+  // The model's output mask marks 3 valid tokens (indices 0, 2, 4), which
+  // exceeds CeilIntDiv(5 - 3, 1) = 2. All 3 tail tokens must be copied.
+  constexpr int kInputSequenceLength = 9;
+  constexpr int kExpectedOutputTokens = 8;
+  constexpr int kExpectedMaskedTokens = 2;
+
+  std::vector<float> mel_spectrogram_data(
+      kInputSequenceLength * kSpectrogramFrequencySlots, 1.0f);
+  ASSERT_OK_AND_ASSIGN(
+      auto mel_spectrogram_tensor_buffer,
+      CreateTensorBuffer<const float>(
+          mel_spectrogram_data,
+          RankedTensorType(GetElementType<float>(),
+                           Layout(Dimensions({1, kInputSequenceLength,
+                                              kSpectrogramFrequencySlots})))));
+
+  ASSERT_OK_AND_ASSIGN(auto executor_audio_data,
+                       audio_executor->Encode(mel_spectrogram_tensor_buffer));
+  EXPECT_EQ(executor_audio_data.GetValidTokens(), kExpectedOutputTokens);
+
+  ASSERT_OK_AND_ASSIGN(auto projected_audio_embeddings_data,
+                       GetProjectedEmbeddings(executor_audio_data));
+  EXPECT_EQ(projected_audio_embeddings_data,
+            ExpectedStreamingEmbeddings(kExpectedMaskedTokens,
+                                        kExpectedOutputTokens));
+}
+
+TEST_F(AudioLiteRtCompiledModelExecutorTest,
+       FlushTest_WithBuffering_PartialTailPreservesAllValidTokens) {
+  ASSERT_OK_AND_ASSIGN(
+      auto audio_executor,
+      CreateAudioExecutor(*env_,
+                          (std::filesystem::path(::testing::SrcDir()) /
+                           std::string(kTestAudioStreamingModelPath))
+                              .string(),
+                          /*max_sequence_length=*/0, Backend::CPU,
+                          /*audio_buffering_enabled=*/true));
+
+  // 16 frames >= window_size 10, left-padded with 3 zeros -> 19 frames.
+  // Encode processes [0, 10) and [7, 17) (10 tokens) and buffers the
+  // trailing 5 frames [14, 19) (3 overlap + 2 new).
+  std::vector<float> mel_spectrogram_data(16 * kSpectrogramFrequencySlots,
+                                          1.0f);
+  ASSERT_OK_AND_ASSIGN(
+      auto mel_spectrogram_tensor_buffer,
+      CreateTensorBuffer<const float>(
+          mel_spectrogram_data,
+          RankedTensorType(
+              GetElementType<float>(),
+              Layout(Dimensions({1, 16, kSpectrogramFrequencySlots})))));
+  ASSERT_OK_AND_ASSIGN(auto audio_data_encode,
+                       audio_executor->Encode(mel_spectrogram_tensor_buffer));
+  EXPECT_EQ(audio_data_encode.GetValidTokens(), 10);
+
+  // Flush encodes the 5 buffered frames -> model output mask yields 3 valid
+  // tokens even though CeilIntDiv(5 - 3, 1) = 2.
+  ASSERT_OK_AND_ASSIGN(auto audio_data_flush, audio_executor->Flush());
+  EXPECT_EQ(audio_data_flush.GetValidTokens(), 3);
+  ASSERT_OK_AND_ASSIGN(auto flush_embeddings,
+                       GetProjectedEmbeddings(audio_data_flush));
+  EXPECT_EQ(flush_embeddings, ExpectedStreamingEmbeddings(0, 3));
 }
 
 TEST_F(AudioLiteRtCompiledModelExecutorTest,
@@ -2406,6 +2498,341 @@ TEST_F(AudioLiteRtCompiledModelExecutorTest,
   EXPECT_THAT(base_embeddings,
               Pointwise(FloatNear(1e-4f), ExpectedLoRAModelFeatures(
                                               /*lora_delta=*/0.0f)));
+}
+
+TEST_F(AudioLiteRtCompiledModelExecutorTest,
+       EncodeWithoutMaskMatchesExplicitAllOnesMask) {
+  const std::string model_path = (std::filesystem::path(::testing::SrcDir()) /
+                                  std::string(kTestAudioModelPath))
+                                     .string();
+  ASSERT_OK_AND_ASSIGN(
+      auto executor_implicit,
+      CreateAudioExecutor(*env_, model_path, /*max_sequence_length=*/0,
+                          Backend::CPU));
+  ASSERT_OK_AND_ASSIGN(
+      auto executor_explicit,
+      CreateAudioExecutor(*env_, model_path, /*max_sequence_length=*/0,
+                          Backend::CPU));
+
+  // Use a shorter-than-window sequence with non-constant frame values so
+  // ShrinkAudioTensor and any frame-offset mismatches are exercised.
+  constexpr int kShortFrames = 6;
+  std::vector<float> spectrogram_data(kShortFrames *
+                                      kSpectrogramFrequencySlots);
+  for (size_t i = 0; i < spectrogram_data.size(); ++i) {
+    spectrogram_data[i] = static_cast<float>((i % 17) + 1) * 0.1f;
+  }
+  std::vector<uint8_t> all_ones_mask(kShortFrames, 1);
+  ASSERT_OK_AND_ASSIGN(
+      auto spectrogram_tensor,
+      CreateTensorBuffer<const float>(
+          spectrogram_data,
+          RankedTensorType(GetElementType<float>(),
+                           Layout(Dimensions({1, kShortFrames,
+                                              kSpectrogramFrequencySlots})))));
+  ASSERT_OK_AND_ASSIGN(
+      auto mask_tensor,
+      CreateTensorBuffer<const uint8_t>(
+          all_ones_mask,
+          RankedTensorType(GetElementType<uint8_t>(),
+                           Layout(Dimensions({1, kShortFrames})))));
+
+  ASSERT_OK_AND_ASSIGN(auto implicit_data,
+                       executor_implicit->Encode(spectrogram_tensor));
+  ASSERT_OK_AND_ASSIGN(
+      auto explicit_data,
+      executor_explicit->Encode(spectrogram_tensor, mask_tensor));
+
+  EXPECT_EQ(implicit_data.GetValidTokens(), explicit_data.GetValidTokens());
+  ASSERT_OK_AND_ASSIGN(std::vector<float> implicit_proj,
+                       GetProjectedEmbeddings(implicit_data));
+  ASSERT_OK_AND_ASSIGN(std::vector<float> explicit_proj,
+                       GetProjectedEmbeddings(explicit_data));
+  EXPECT_EQ(implicit_proj, explicit_proj);
+
+  // Wrong feature dimension is rejected directly without mask allocation.
+  std::vector<float> bad_feature_data(
+      kShortFrames * (kSpectrogramFrequencySlots + 1), 1.0f);
+  ASSERT_OK_AND_ASSIGN(
+      auto bad_feature_tensor,
+      CreateTensorBuffer<const float>(
+          bad_feature_data,
+          RankedTensorType(
+              GetElementType<float>(),
+              Layout(Dimensions(
+                  {1, kShortFrames, kSpectrogramFrequencySlots + 1})))));
+  EXPECT_THAT(executor_implicit->Encode(bad_feature_tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(AudioLiteRtCompiledModelExecutorTest,
+       StreamingBufferedEncodeWithoutMaskMatchesExplicitAllOnesMask) {
+  const std::string model_path = (std::filesystem::path(::testing::SrcDir()) /
+                                  std::string(kTestAudioStreamingModelPath))
+                                     .string();
+  ASSERT_OK_AND_ASSIGN(
+      auto executor_implicit,
+      CreateAudioExecutor(*env_, model_path, /*max_sequence_length=*/0,
+                          Backend::CPU, /*audio_buffering_enabled=*/true));
+  ASSERT_OK_AND_ASSIGN(
+      auto executor_explicit,
+      CreateAudioExecutor(*env_, model_path, /*max_sequence_length=*/0,
+                          Backend::CPU, /*audio_buffering_enabled=*/true));
+
+  // Feed multiple small chunks with distinct per-frame values that exercise
+  // buffering, first-chunk overlap padding, steady-state chunks, and Flush().
+  int value_seed = 0;
+  for (int chunk_frames : {4, 10, 7, 5}) {
+    std::vector<float> spec_data(chunk_frames * kSpectrogramFrequencySlots);
+    for (float& v : spec_data) {
+      v = static_cast<float>((value_seed++ % 23) + 1) * 0.1f;
+    }
+    std::vector<uint8_t> mask_data(chunk_frames, 1);
+    const RankedTensorType spec_type(
+        GetElementType<float>(),
+        Layout(Dimensions({1, chunk_frames, kSpectrogramFrequencySlots})));
+    ASSERT_OK_AND_ASSIGN(
+        auto spec_tensor,
+        CreateTensorBuffer<const float>(spec_data, spec_type));
+    ASSERT_OK_AND_ASSIGN(
+        auto mask_tensor,
+        CreateTensorBuffer<const uint8_t>(
+            mask_data,
+            RankedTensorType(GetElementType<uint8_t>(),
+                             Layout(Dimensions({1, chunk_frames})))));
+    ASSERT_OK_AND_ASSIGN(auto implicit_data,
+                         executor_implicit->Encode(spec_tensor));
+    ASSERT_OK_AND_ASSIGN(auto explicit_data,
+                         executor_explicit->Encode(spec_tensor, mask_tensor));
+    EXPECT_EQ(implicit_data.GetValidTokens(), explicit_data.GetValidTokens());
+    if (implicit_data.GetValidTokens() > 0) {
+      ASSERT_OK_AND_ASSIGN(std::vector<float> implicit_proj,
+                           GetProjectedEmbeddings(implicit_data));
+      ASSERT_OK_AND_ASSIGN(std::vector<float> explicit_proj,
+                           GetProjectedEmbeddings(explicit_data));
+      EXPECT_EQ(implicit_proj, explicit_proj);
+    }
+  }
+
+  ASSERT_OK_AND_ASSIGN(auto implicit_flush, executor_implicit->Flush());
+  ASSERT_OK_AND_ASSIGN(auto explicit_flush, executor_explicit->Flush());
+  EXPECT_EQ(implicit_flush.GetValidTokens(), explicit_flush.GetValidTokens());
+  ASSERT_OK_AND_ASSIGN(std::vector<float> implicit_proj,
+                       GetProjectedEmbeddings(implicit_flush));
+  ASSERT_OK_AND_ASSIGN(std::vector<float> explicit_proj,
+                       GetProjectedEmbeddings(explicit_flush));
+  EXPECT_EQ(implicit_proj, explicit_proj);
+}
+
+TEST_F(AudioLiteRtCompiledModelExecutorTest,
+       EncodeRejectsMultipleSequencesAndUnexpectedElementTypes) {
+  const std::string model_path = (std::filesystem::path(::testing::SrcDir()) /
+                                  std::string(kTestAudioModelPath))
+                                     .string();
+  ASSERT_OK_AND_ASSIGN(
+      auto executor,
+      CreateAudioExecutor(*env_, model_path, /*max_sequence_length=*/0,
+                          Backend::CPU));
+  constexpr int kFrames = kSpectrogramSequenceLength;
+  constexpr int kBins = kSpectrogramFrequencySlots;
+
+  std::vector<float> spectrogram_data(kFrames * kBins, 1.0f);
+  ASSERT_OK_AND_ASSIGN(
+      auto spectrogram_tensor,
+      CreateTensorBuffer<const float>(
+          spectrogram_data,
+          RankedTensorType(GetElementType<float>(),
+                           Layout(Dimensions({1, kFrames, kBins})))));
+  std::vector<uint8_t> mask_data(kFrames, 1);
+  ASSERT_OK_AND_ASSIGN(
+      auto mask_tensor,
+      CreateTensorBuffer<const uint8_t>(
+          mask_data, RankedTensorType(GetElementType<uint8_t>(),
+                                      Layout(Dimensions({1, kFrames})))));
+  ASSERT_OK(executor->Encode(spectrogram_tensor, mask_tensor));
+
+  // A spectrogram with 2 sequences is rejected, with and without a mask.
+  std::vector<float> batched_spectrogram_data(2 * kFrames * kBins, 1.0f);
+  ASSERT_OK_AND_ASSIGN(
+      auto batched_spectrogram_tensor,
+      CreateTensorBuffer<const float>(
+          batched_spectrogram_data,
+          RankedTensorType(GetElementType<float>(),
+                           Layout(Dimensions({2, kFrames, kBins})))));
+  EXPECT_THAT(executor->Encode(batched_spectrogram_tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(executor->Encode(batched_spectrogram_tensor, mask_tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // A mask with 2 sequences is rejected, instead of counting valid frames
+  // beyond the frames of the spectrogram.
+  std::vector<uint8_t> batched_mask_data(2 * kFrames, 1);
+  ASSERT_OK_AND_ASSIGN(auto batched_mask_tensor,
+                       CreateTensorBuffer<const uint8_t>(
+                           batched_mask_data,
+                           RankedTensorType(GetElementType<uint8_t>(),
+                                            Layout(Dimensions({2, kFrames})))));
+  EXPECT_THAT(executor->Encode(spectrogram_tensor, batched_mask_tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // A spectrogram that is not float32 is rejected.
+  std::vector<int32_t> int_spectrogram_data(kFrames * kBins, 1);
+  ASSERT_OK_AND_ASSIGN(
+      auto int_spectrogram_tensor,
+      CreateTensorBuffer<const int32_t>(
+          int_spectrogram_data,
+          RankedTensorType(GetElementType<int32_t>(),
+                           Layout(Dimensions({1, kFrames, kBins})))));
+  EXPECT_THAT(executor->Encode(int_spectrogram_tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // A mask that is not byte-wide is rejected.
+  std::vector<int32_t> int_mask_data(kFrames, 1);
+  ASSERT_OK_AND_ASSIGN(
+      auto int_mask_tensor,
+      CreateTensorBuffer<const int32_t>(
+          int_mask_data, RankedTensorType(GetElementType<int32_t>(),
+                                          Layout(Dimensions({1, kFrames})))));
+  EXPECT_THAT(executor->Encode(spectrogram_tensor, int_mask_tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // The executor still encodes valid inputs after rejecting invalid ones.
+  EXPECT_OK(EncodeOnesAndGetEmbeddings(*executor, kFrames));
+}
+
+// Runs each scenario once as a smoke check by default, so that regular test
+// runs stay fast. Set LITERT_LM_BENCHMARK_ITERS to time that many iterations
+// (after a warmup) and print the results.
+TEST_F(AudioLiteRtCompiledModelExecutorTest, BenchmarkEncode) {
+  int iterations = 1;
+  int warmup = 0;
+  bool benchmark_enabled = false;
+  if (const char* env_iters = std::getenv("LITERT_LM_BENCHMARK_ITERS");
+      env_iters != nullptr) {
+    int parsed = 0;
+    if (absl::SimpleAtoi(env_iters, &parsed) && parsed > 0) {
+      iterations = parsed;
+      warmup = 10;
+      benchmark_enabled = true;
+    }
+  }
+
+  std::string static_model_path = (std::filesystem::path(::testing::SrcDir()) /
+                                   std::string(kTestAudioModelPath))
+                                      .string();
+  if (const char* env_model = std::getenv("LITERT_LM_BENCHMARK_MODEL_PATH");
+      env_model != nullptr && env_model[0] != '\0') {
+    static_model_path = env_model;
+  }
+  int static_seq_len = kSpectrogramSequenceLength;
+  if (const char* env_frames = std::getenv("LITERT_LM_BENCHMARK_FRAMES");
+      env_frames != nullptr) {
+    int parsed = 0;
+    if (absl::SimpleAtoi(env_frames, &parsed) && parsed >= 4) {
+      static_seq_len = parsed;
+    }
+  }
+  int static_freq_bins = kSpectrogramFrequencySlots;
+  if (const char* env_bins = std::getenv("LITERT_LM_BENCHMARK_BINS");
+      env_bins != nullptr) {
+    int parsed = 0;
+    if (absl::SimpleAtoi(env_bins, &parsed) && parsed > 0) {
+      static_freq_bins = parsed;
+    }
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      auto static_executor,
+      CreateAudioExecutor(*env_, static_model_path, /*max_sequence_length=*/0,
+                          Backend::CPU));
+
+  std::vector<float> full_spec_data(static_seq_len * static_freq_bins, 0.5f);
+  ASSERT_OK_AND_ASSIGN(
+      TensorBuffer full_spec_tensor,
+      CreateTensorBuffer<const float>(
+          full_spec_data,
+          RankedTensorType(
+              GetElementType<float>(),
+              Layout(Dimensions({1, static_seq_len, static_freq_bins})))));
+  for (int i = 0; i < warmup; ++i) {
+    ASSERT_OK(static_executor->Encode(full_spec_tensor));
+  }
+  absl::Time start = absl::Now();
+  for (int i = 0; i < iterations; ++i) {
+    ASSERT_OK_AND_ASSIGN(ExecutorAudioData data,
+                         static_executor->Encode(full_spec_tensor));
+    EXPECT_GT(data.GetValidTokens(), 0);
+  }
+  const double static_full_us =
+      absl::ToDoubleMicroseconds(absl::Now() - start) / iterations;
+  if (benchmark_enabled) {
+    std::printf("[BENCHMARK] StaticEncodeWithoutMask (full window): %.3f us\n",
+                static_full_us);
+  }
+
+  const int partial_frames = std::max(2, (static_seq_len * 3 / 5) & ~1);
+  std::vector<float> partial_spec_data(partial_frames * static_freq_bins, 0.5f);
+  ASSERT_OK_AND_ASSIGN(
+      TensorBuffer partial_spec_tensor,
+      CreateTensorBuffer<const float>(
+          partial_spec_data,
+          RankedTensorType(
+              GetElementType<float>(),
+              Layout(Dimensions({1, partial_frames, static_freq_bins})))));
+  for (int i = 0; i < warmup; ++i) {
+    ASSERT_OK(static_executor->Encode(partial_spec_tensor));
+  }
+  start = absl::Now();
+  for (int i = 0; i < iterations; ++i) {
+    ASSERT_OK_AND_ASSIGN(ExecutorAudioData data,
+                         static_executor->Encode(partial_spec_tensor));
+    EXPECT_GT(data.GetValidTokens(), 0);
+  }
+  const double static_partial_us =
+      absl::ToDoubleMicroseconds(absl::Now() - start) / iterations;
+  if (benchmark_enabled) {
+    std::printf(
+        "[BENCHMARK] StaticEncodeWithoutMask (partial window + shrink): %.3f "
+        "us\n",
+        static_partial_us);
+  }
+
+  const std::string streaming_model_path =
+      (std::filesystem::path(::testing::SrcDir()) /
+       std::string(kTestAudioStreamingModelPath))
+          .string();
+  ASSERT_OK_AND_ASSIGN(
+      auto streaming_executor,
+      CreateAudioExecutor(*env_, streaming_model_path,
+                          /*max_sequence_length=*/0, Backend::CPU));
+  constexpr int kStreamingFrames = 240;
+  std::vector<float> stream_spec_data(
+      kStreamingFrames * kSpectrogramFrequencySlots, 0.5f);
+  ASSERT_OK_AND_ASSIGN(
+      TensorBuffer stream_spec_tensor,
+      CreateTensorBuffer<const float>(
+          stream_spec_data,
+          RankedTensorType(GetElementType<float>(),
+                           Layout(Dimensions({1, kStreamingFrames,
+                                              kSpectrogramFrequencySlots})))));
+  for (int i = 0; i < warmup; ++i) {
+    ASSERT_OK(streaming_executor->Reset());
+    ASSERT_OK(streaming_executor->Encode(stream_spec_tensor));
+  }
+  start = absl::Now();
+  for (int i = 0; i < iterations; ++i) {
+    ASSERT_OK(streaming_executor->Reset());
+    ASSERT_OK_AND_ASSIGN(ExecutorAudioData data,
+                         streaming_executor->Encode(stream_spec_tensor));
+    EXPECT_GT(data.GetValidTokens(), 0);
+  }
+  const double streaming_us =
+      absl::ToDoubleMicroseconds(absl::Now() - start) / iterations;
+  if (benchmark_enabled) {
+    std::printf(
+        "[BENCHMARK] StreamingEncodeWithoutMask (240 frames): %.3f us\n",
+        streaming_us);
+  }
 }
 
 }  // namespace

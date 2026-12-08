@@ -193,7 +193,6 @@ cc_library(
         "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/functional:any_invocable",
-        "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/log:log_entry",
         "@com_google_absl//absl/log:log_sink",
@@ -217,7 +216,10 @@ cc_library(
         "//runtime/conversation",
         "//runtime/conversation:end_of_turn",
         "//runtime/conversation:io_types",
+        "//runtime/conversation:thinking_config",
         "//runtime/conversation/model_data_processor:gemma4_data_processor_config",
+        "//runtime/conversation/model_data_processor:qwen4_data_processor_config",
+        "//runtime/executor:executor_backend_registry",
         "//runtime/executor:executor_settings_base",
         "//runtime/executor:llm_executor_settings",
         "//runtime/executor:mtp_gating_policy",
@@ -227,9 +229,7 @@ cc_library(
         "//runtime/util:litert_status_util",
         "//runtime/util:scoped_file",
         "//runtime/util/memory_profiling:accelerator_memory_monitor",
-        "//support/tokenizer",
         "@com_googlesource_code_re2//:re2",
-        "@stb//:stb_image",
         "@litert//tflite/profiling:memory_info",
         "@litert//tflite/profiling:memory_usage_monitor",
     ] + select({
@@ -254,6 +254,7 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
         "//runtime/executor:speculative_decoding_mode",
         "//runtime/executor:ynnpack_mode",
     ],
@@ -268,35 +269,15 @@ cc_test(
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/flags:flag",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/time",
         "//runtime/executor:speculative_decoding_mode",
         "//runtime/util:test_utils",
     ],
 )
 
-cc_binary(
-    name = "litert_lm_main",
+cc_library(
+    name = "litert_lm_main_lib",
     srcs = ["litert_lm_main.cc"],
-    additional_linker_inputs = select({
-        "@platforms//os:windows": [
-            "@litert//litert/c:windows_exported_symbols.def",
-        ],
-        "@platforms//os:linux": [":litert_lm_main.exported_symbols"],
-        "//conditions:default": [],
-    }),
-    linkopts = select({
-        "@litert//litert:litert_runtime_link_mode_dynamic": [],
-        # Export LiteRt* symbols for LiteRt accelerator shlibs.
-        "@platforms//os:ios": ["-Wl,-exported_symbol,_LiteRt*"],
-        "@platforms//os:macos": ["-Wl,-exported_symbol,_LiteRt*"],
-        "@platforms//os:windows": [
-            "/DEF:$(location @litert//litert/c:windows_exported_symbols.def)",
-        ],
-        "@platforms//os:linux": ["-Wl,--dynamic-list=$(location :litert_lm_main.exported_symbols)"],
-        "//conditions:default": ["-Wl,--export-dynamic-symbol=LiteRt*"],
-    }) + select({
-        "@platforms//os:android": ["-lEGL", "-lGLESv3"],
-        "//conditions:default": [],
-    }),
     deps = [
         ":engine_factory",
         ":engine_impl_selected",
@@ -324,6 +305,36 @@ cc_binary(
         "//runtime/executor:executor_settings_base",
         "//runtime/executor:llm_executor_settings",
         "//runtime/util:litert_status_util",
+    ],
+    # Provides main() without hdrs; required by buildifier/build_cleaner.
+    alwayslink = 1,
+)
+
+cc_binary(
+    name = "litert_lm_main",
+    additional_linker_inputs = select({
+        "@platforms//os:windows": [
+            "@litert//litert/c:windows_exported_symbols.def",
+        ],
+        "@platforms//os:linux": [":litert_lm_main.exported_symbols"],
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        "@litert//litert:litert_runtime_link_mode_dynamic": [],
+        # Export LiteRt* symbols for LiteRt accelerator shlibs.
+        "@platforms//os:ios": ["-Wl,-exported_symbol,_LiteRt*"],
+        "@platforms//os:macos": ["-Wl,-exported_symbol,_LiteRt*"],
+        "@platforms//os:windows": [
+            "/DEF:$(location @litert//litert/c:windows_exported_symbols.def)",
+        ],
+        "@platforms//os:linux": ["-Wl,--dynamic-list=$(location :litert_lm_main.exported_symbols)"],
+        "//conditions:default": ["-Wl,--export-dynamic-symbol=LiteRt*"],
+    }) + select({
+        "@platforms//os:android": ["-lEGL", "-lGLESv3"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":litert_lm_main_lib",
     ] + select({
         "//conditions:default": [],
     }) + select({
@@ -372,6 +383,7 @@ cc_binary(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
         "//runtime/components/constrained_decoding:no_repeat_ngram_config",
         "//runtime/components/constrained_decoding:repetition_penalty_config",
         "//runtime/components/constrained_decoding:suppress_tokens_config",
@@ -485,6 +497,7 @@ cc_library(
         "//runtime/executor:llm_executor_settings",
         "//runtime/executor:speculative_decoding_mode",
         "//runtime/executor:vision_executor_settings",
+        "//runtime/executor:ynnpack_mode",
         "//runtime/proto:engine_cc_proto",
         "//runtime/proto:llm_metadata_cc_proto",
         "//runtime/proto:llm_model_type_cc_proto",
@@ -520,6 +533,7 @@ cc_test(
         "//runtime/executor:llm_executor_io_types",
         "//runtime/executor:llm_executor_settings",
         "//runtime/executor:speculative_decoding_mode",
+        "//runtime/executor:ynnpack_mode",
         "//runtime/proto:engine_cc_proto",
         "//runtime/proto:llm_metadata_cc_proto",
         "//runtime/proto:llm_model_type_cc_proto",

@@ -1,0 +1,33 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "What is 6 * 7?"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "reasoning_content": "Multiply 6 by 7 to get 42.",
+      "content": [
+        {
+          "type": "text",
+          "text": "42."
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "And plus 8?"
+        }
+      ]
+    }
+  ],
+  "add_generation_prompt": true
+}

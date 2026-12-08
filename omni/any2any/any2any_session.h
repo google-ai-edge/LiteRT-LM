@@ -88,6 +88,9 @@ class Any2AnySessionFactory : public OmniSessionFactory {
       std::unique_ptr<OmniSession::InputSource> absl_nonnull input_source) = 0;
 
   lm::ThreadPool* thread_pool() const { return thread_pool_.get(); }
+  std::shared_ptr<lm::ThreadPool> shared_thread_pool() const {
+    return thread_pool_;
+  }
 
  private:
   friend class Any2AnySessionTest;
@@ -97,7 +100,7 @@ class Any2AnySessionFactory : public OmniSessionFactory {
   lm::proto::Any2AnyMetadata metadata_;
   std::vector<std::string> available_voices_;
   std::shared_ptr<ModelResources> absl_nullable model_resources_;
-  std::unique_ptr<lm::ThreadPool> absl_nonnull thread_pool_;
+  std::shared_ptr<lm::ThreadPool> absl_nonnull thread_pool_;
 };
 
 // Resolves `Any2AnyMetadata` from the `metadata` proto (already merged with

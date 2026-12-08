@@ -163,27 +163,6 @@ LiteRtLmStatusCode litert_lm_model_sync_options_set_full_download_threshold(
   return kLiteRtLmStatusOk;
 }
 
-LiteRtLmStatusCode litert_lm_model_sync_options_set_clean(
-    LiteRtLmModelSyncOptions* options, bool clean) {
-  LITERT_LM_C_RETURN_IF_NULL(options);
-  options->options.clean = clean;
-  return kLiteRtLmStatusOk;
-}
-
-LiteRtLmStatusCode litert_lm_model_sync_options_set_check_disk_space(
-    LiteRtLmModelSyncOptions* options, bool check_disk_space) {
-  LITERT_LM_C_RETURN_IF_NULL(options);
-  options->options.check_disk_space = check_disk_space;
-  return kLiteRtLmStatusOk;
-}
-
-LiteRtLmStatusCode litert_lm_model_sync_options_set_allow_offline_fallback(
-    LiteRtLmModelSyncOptions* options, bool allow_offline_fallback) {
-  LITERT_LM_C_RETURN_IF_NULL(options);
-  options->options.allow_offline_fallback = allow_offline_fallback;
-  return kLiteRtLmStatusOk;
-}
-
 LiteRtLmStatusCode litert_lm_model_sync_plan_create_from_file(
     const char* local_model_path,
     LiteRtLmModelSyncRangeFetcherCallback remote_fetcher, void* user_data,

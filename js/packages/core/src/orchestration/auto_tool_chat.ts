@@ -25,6 +25,7 @@ import {isWebMcpTool, toTool, WebMcpTool} from './webmcp_tool.js';
 
 const BUSY_MESSAGE =
     'Conversation is busy. A generation is already in progress.';
+const CLOSED_MESSAGE = 'Conversation is closed.';
 
 
 type ToolExecute = (args: Record<string, JsonValue>) =>
@@ -68,6 +69,7 @@ export class AutoToolChat implements ChatInterface {
   private baseConversation: Conversation|null = null;
   private isBusy = false;
   private isCancelled = false;
+  private isClosed = false;
   private readonly tools = new Map<string, ToolWithImplementation>();
   private nextToolCallId = 1;
   private currentBatch: ToolCallBatch|null = null;
@@ -104,6 +106,9 @@ export class AutoToolChat implements ChatInterface {
   }
 
   private async getConversation(): Promise<Conversation> {
+    if (this.isClosed) {
+      throw new Error(CLOSED_MESSAGE);
+    }
     if (!this.baseConversation) {
       const config: ConversationConfig =
           this.options.config ? {...this.options.config} : {};
@@ -119,8 +124,12 @@ export class AutoToolChat implements ChatInterface {
           return rest;
         });
       }
-      this.baseConversation =
-          await this.options.engine.createConversation(config);
+      const conversation = await this.options.engine.createConversation(config);
+      if (this.isClosed) {
+        await conversation.close();
+        throw new Error(CLOSED_MESSAGE);
+      }
+      this.baseConversation = conversation;
     }
     return this.baseConversation;
   }
@@ -131,6 +140,9 @@ export class AutoToolChat implements ChatInterface {
    * `executor_stats`.
    */
   async sendMessage(message: MessageLike): Promise<Message> {
+    if (this.isClosed) {
+      throw new Error(CLOSED_MESSAGE);
+    }
     if (this.isBusy) {
       throw new Error(BUSY_MESSAGE);
     }
@@ -169,9 +181,15 @@ export class AutoToolChat implements ChatInterface {
    * Streams the responses of every round, without their tool calls. Only the
    * last round ends the turn, so the other rounds' end-of-turn elements are
    * dropped and the stream ends with the last round's.
+   *
+   * Cancelling the returned stream calls `cancel()`, which leaves this
+   * `AutoToolChat` unusable afterwards (see `cancel()`).
    */
   sendMessageStreaming(message: MessageLike):
       ReadableStream<Message> {
+    if (this.isClosed) {
+      throw new Error(CLOSED_MESSAGE);
+    }
     if (this.isBusy) {
       throw new Error(BUSY_MESSAGE);
     }
@@ -262,11 +280,17 @@ export class AutoToolChat implements ChatInterface {
 
   /**
    * Cancels the current generation.
+   *
+   * Reusing an `AutoToolChat` after cancelling an ongoing generation is not
+   * supported: cancelling delegates to the underlying `Conversation.cancel()`,
+   * leaving it unusable. Call `close()` and create a new instance instead.
+   *
    * Note: This does not abort any in-progress tool calls natively. Tools that
    * affect state may still complete in the background eventually, but their
    * results will be discarded and not reported back to the model or the user.
    */
   cancel() {
+    if (this.isClosed) return;
     this.isCancelled = true;
     if (this.currentBatch) {
       this.currentBatch.cancel();
@@ -291,10 +315,13 @@ export class AutoToolChat implements ChatInterface {
     return conversation.getBenchmarkInfo();
   }
 
-  async delete(): Promise<void> {
-    if (this.baseConversation) {
-      await this.baseConversation.delete();
-      this.baseConversation = null;
+  /** Closes the chat and releases its native resources. Idempotent. */
+  async close(): Promise<void> {
+    this.isClosed = true;
+    const conversation = this.baseConversation;
+    this.baseConversation = null;
+    if (conversation) {
+      await conversation.close();
     }
   }
 

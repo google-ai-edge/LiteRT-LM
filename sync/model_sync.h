@@ -104,17 +104,6 @@ struct SyncOptions {
   // Initial header fetch size in bytes. Defaults to 16 KB (16384 bytes).
   uint64_t initial_header_fetch_bytes = 16384;
 
-  // If true and update fails (e.g. offline / network drop), falls back to the
-  // already cached local model if it exists on disk.
-  bool allow_offline_fallback = true;
-
-  // If true, checks available disk space before starting download.
-  bool check_disk_space = true;
-
-  // If true, deletes existing local model upfront if disk space is constrained
-  // or full download is required, reducing peak disk requirement from 2x to 1x.
-  bool clean = false;
-
   // Ratio threshold (0.0 to 1.0) above which section changes trigger a direct
   // full model download instead of slicing. Defaults to 0.80 (80%).
   double full_download_threshold = 0.80;
@@ -136,9 +125,8 @@ struct SyncOptions {
 // the local model, copies unchanged sections from the local file, and
 // downloads only the sections that changed. It downloads the whole file
 // instead when the changed fraction reaches
-// `SyncOptions::full_download_threshold` (0 disables this), when a range fetch
-// fails and `fallback_on_range_error` is set, or when `clean` is set and disk
-// space is short.
+// `SyncOptions::full_download_threshold` (0 disables this), or when a range
+// fetch fails and `fallback_on_range_error` is set.
 //
 // All methods are static. Reads of the remote model go through the
 // caller-provided `RangeFetcher`.
@@ -182,8 +170,8 @@ class ModelSync {
   // 1. Resolves destination path inside `cache_dir` for `model_id`.
   // 2. Checks local cache for existing model.
   // 3. Peeks remote header via `fetcher` and differentially updates if needed.
-  // 4. If network is unreachable and `allow_offline_fallback` is enabled, falls
-  //    back to existing cached model.
+  // 4. If network is unreachable (`kUnavailable` / `kDeadlineExceeded`), falls
+  //    back to the existing valid cached model.
   // 5. Returns the filesystem path of the ready-to-use .litertlm file.
   static absl::StatusOr<std::string> Sync(absl::string_view cache_dir,
                                           absl::string_view model_id,

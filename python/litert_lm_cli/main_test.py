@@ -1780,6 +1780,49 @@ class MainTest(absltest.TestCase):
     self.assertNotEqual(result.exit_code, 0)
     self.assertIn("--prompt is not supported with --android", result.output)
 
+  def test_benchmark_reports_init_to_first_token_with_and_without_warmup(self):
+    self._setup_mock_model()
+    mock_benchmark_cls = self.enter_context(
+        unittest.mock.patch.object(litert_lm, "Benchmark", autospec=True)
+    )
+    mock_benchmark = mock_benchmark_cls.return_value
+    mock_benchmark.__enter__.return_value = mock_benchmark
+
+    warmup_info = litert_lm.interfaces.BenchmarkInfo(
+        init_time_in_second=0.25,
+        time_to_first_token_in_second=0.1,
+        last_prefill_token_count=16,
+        last_prefill_tokens_per_second=100.0,
+        last_decode_token_count=16,
+        last_decode_tokens_per_second=50.0,
+        init_to_first_token_time_in_second=0.4321,
+    )
+    steady_info = litert_lm.interfaces.BenchmarkInfo(
+        init_time_in_second=0.25,
+        time_to_first_token_in_second=0.05,
+        last_prefill_token_count=16,
+        last_prefill_tokens_per_second=200.0,
+        last_decode_token_count=16,
+        last_decode_tokens_per_second=60.0,
+        init_to_first_token_time_in_second=0.0,
+    )
+
+    runner = testing.CliRunner()
+
+    # With warmup enabled (default), Init to first token comes from warmup_info.
+    mock_benchmark.run.side_effect = [warmup_info, steady_info]
+    result = runner.invoke(main.cli, ["benchmark", "my-model"])
+    self.assertEqual(result.exit_code, 0, result.output)
+    self.assertIn("Init to first token:  0.4321 s", result.output)
+
+    # With --skip-warmup, Init to first token comes from the first measured run.
+    mock_benchmark.run.side_effect = [warmup_info]
+    result = runner.invoke(
+        main.cli, ["benchmark", "my-model", "--skip-warmup"]
+    )
+    self.assertEqual(result.exit_code, 0, result.output)
+    self.assertIn("Init to first token:  0.4321 s", result.output)
+
 
 if __name__ == "__main__":
   absltest.main()

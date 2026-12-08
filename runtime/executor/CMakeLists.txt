@@ -502,6 +502,11 @@ target_link_libraries(runtime_executor_llm_litert_npu_compiled_model_executor
     LiteRTLM::Runtime::Executor::LlmExecutorInterface
     LiteRTLM::Runtime::Components::ModelResourcesInterface
     LiteRTLM::Runtime::Components::ModelResourcesTask
+    LiteRTLM::Runtime::Components::RandomState
+    LiteRTLM::Runtime::Components::SamplerInterface
+    LiteRTLM::Runtime::Components::SamplerFactory
+    LiteRTLM::Runtime::Components::SamplerParamsUtil
+    LiteRTLM::Runtime::Components::SamplingUniforms
     LiteRTLM::Runtime::Components::EmbeddingLookup::Manager
     LiteRTLM::Runtime::Executor::LlmExecutorProcessedTokens
     runtime_util_convert_tensor_buffer
@@ -689,11 +694,14 @@ target_include_directories(runtime_executor_nvidia_mtp_drafter_support
 target_link_libraries(runtime_executor_nvidia_mtp_drafter_support
   PUBLIC
     LiteRTLM::Runtime::Executor::ExecutorSettingsBase
+    LiteRTLM::Runtime::Executor::LitertCompiledModelExecutorUtils
+    LiteRTLM::Runtime::Executor::LlmExecutorSettings
     LiteRTLM::Runtime::Components::SamplerInterface
     LiteRTLM::Runtime::Components::SamplerFactory
     LiteRTLM::Runtime::Components::SamplerParamsUtil
     LiteRTLM::Runtime::Components::SamplingCpuUtil
     LiteRTLM::Runtime::Components::SamplingUniforms
+    LiteRTLM::Runtime::Util::FileUtil
     LiteRTLM::Generated::Protobuf
     LITERTLM_DEPS
 )

@@ -268,6 +268,10 @@ class BenchmarkInfo {
   absl::Status TimePrefillTurnEnd(uint64_t num_prefill_tokens);
   absl::Status TimeDecodeTurnStart();
   absl::Status TimeDecodeTurnEnd(uint64_t num_decode_tokens);
+  // Records the elapsed wall-clock time from TimeInitPhaseStart(kTotal) to the
+  // completion of the first decode step. No-op if kTotal was not started or if
+  // already recorded.
+  void TimeInitToFirstTokenEnd();
   absl::Status TimeTextToTokenIdsStart();
   absl::Status TimeTextToTokenIdsEnd(uint64_t num_tokens);
   // Time the duration between two consecutive marks. Useful for profiling the
@@ -311,6 +315,15 @@ class BenchmarkInfo {
   // the time spent for decoding the first token.
   double GetTimeToFirstToken() const;
 
+  // --- Gets the elapsed time from init start to first decoded token ---
+  // Measured directly with a single monotonic clock from
+  // TimeInitPhaseStart(InitPhase::kTotal) to the end of the first decode step
+  // (TimeInitToFirstTokenEnd()). Includes any caller idle time between engine
+  // creation, session creation, and decoding, as well as prior sessions if the
+  // same Engine is reused, so this metric is only meaningful for back-to-back
+  // cold-start runs on a freshly created Engine. Zero if not recorded.
+  absl::Duration GetInitToFirstTokenTime() const;
+
   // --- Profile summary for per-op profiling ---
   const std::string& GetProfileSummary() const;
   void SetProfileSummary(absl::string_view profile_summary);
@@ -344,6 +357,7 @@ class BenchmarkInfo {
   std::vector<BenchmarkTurnData> prefill_turns_;
   std::vector<BenchmarkTurnData> decode_turns_;
   std::vector<BenchmarkTurnData> text_to_token_ids_turns_;
+  std::optional<absl::Duration> init_to_first_token_duration_;
   std::string profile_summary_;
   std::optional<ExecutorStats> executor_stats_;
   int max_num_tokens_ = 0;

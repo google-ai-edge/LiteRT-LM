@@ -452,6 +452,42 @@ TEST(EngineCTest, CreateSettingsWithInvalidVisionBackend) {
   ASSERT_EQ(settings, nullptr);
 }
 
+TEST(EngineCTest, CreateSettingsWithNullBackendUsesEngineDefault) {
+  const std::string task_path = "test_model_path_1";
+  EngineSettingsPtr settings(
+      CreateEngineSettings(task_path.c_str(), /* backend_str */ nullptr,
+                           /* vision_backend_str */ nullptr,
+                           /* audio_backend_str */ nullptr),
+      &litert_lm_engine_settings_delete);
+  ASSERT_NE(settings, nullptr);
+  EXPECT_EQ(settings->settings->GetMainExecutorSettings().GetBackend(),
+            litert::lm::Backend::CPU);
+  EXPECT_FALSE(settings->settings->GetVisionExecutorSettings().has_value());
+  EXPECT_FALSE(settings->settings->GetAudioExecutorSettings().has_value());
+}
+
+TEST(EngineCTest, CreateSettingsWithEmptyBackendUsesEngineDefault) {
+  const std::string task_path = "test_model_path_1";
+  EngineSettingsPtr settings(
+      CreateEngineSettings(task_path.c_str(), /* backend_str */ "",
+                           /* vision_backend_str */ nullptr,
+                           /* audio_backend_str */ nullptr),
+      &litert_lm_engine_settings_delete);
+  ASSERT_NE(settings, nullptr);
+  EXPECT_EQ(settings->settings->GetMainExecutorSettings().GetBackend(),
+            litert::lm::Backend::CPU);
+}
+
+TEST(EngineCTest, CreateSettingsWithInvalidBackendFails) {
+  const std::string task_path = "test_model_path_1";
+  EngineSettingsPtr settings(
+      CreateEngineSettings(task_path.c_str(), "dummy_backend",
+                           /* vision_backend_str */ nullptr,
+                           /* audio_backend_str */ nullptr),
+      &litert_lm_engine_settings_delete);
+  EXPECT_EQ(settings, nullptr);
+}
+
 TEST(EngineCTest, SetCacheDir) {
   const std::string task_path = "test_model_path_1";
   EngineSettingsPtr settings(
@@ -956,6 +992,21 @@ TEST(EngineCTest, CreateSettingsFromRawFileDescriptor) {
                    .GetModelAssets()
                    .GetPath()
                    .ok());
+}
+
+TEST(EngineCTest, CreateSettingsFromRawFileDescriptorWithNullBackend) {
+  const std::string task_path = GetTestdataPath(
+      "litert_lm/runtime/testdata/test_lm_new_metadata.task");
+  int fd = open(task_path.c_str(), O_RDONLY);
+  ASSERT_GE(fd, 0);
+  EngineSettingsPtr settings(
+      CreateEngineSettingsFromFd(fd, /* backend_str */ nullptr,
+                                 /* vision_backend_str */ nullptr,
+                                 /* audio_backend_str */ nullptr),
+      &litert_lm_engine_settings_delete);
+  ASSERT_NE(settings, nullptr);
+  EXPECT_EQ(settings->settings->GetMainExecutorSettings().GetBackend(),
+            litert::lm::Backend::CPU);
 }
 
 TEST(EngineCTest, CreateSessionConfigWithSamplerParams) {
@@ -2316,7 +2367,10 @@ void StreamCallback(void* callback_data, const LiteRtLmStreamChunk* chunk) {
   const char* error_msg =
       GetOk<const char*>(litert_lm_stream_chunk_get_error, chunk);
   if (error_msg) {
-    data->status = absl::InternalError(error_msg);
+    const LiteRtLmStatusCode status_code = GetOk<LiteRtLmStatusCode>(
+        litert_lm_stream_chunk_get_status_code, chunk);
+    data->status =
+        absl::Status(static_cast<absl::StatusCode>(status_code), error_msg);
   }
   const char* text = GetOk<const char*>(litert_lm_stream_chunk_get_text, chunk);
   if (text) {
@@ -2378,7 +2432,7 @@ TEST(EngineCTest, GenerateContentStream) {
   // either success or failure due to maximum kv-cache size reached.
   EXPECT_THAT(
       callback_data.status,
-      AnyOf(IsOk(), StatusIs(absl::StatusCode::kInternal,
+      AnyOf(IsOk(), StatusIs(absl::StatusCode::kResourceExhausted,
                              HasSubstr("Max number of tokens reached."))));
   EXPECT_GT(callback_data.response.length(), 0);
   // Session streams carry no finish reason or executor stats.
@@ -2422,7 +2476,7 @@ TEST(EngineCTest, SessionGenerateContentStreamAndCancel) {
   callback_data.done.WaitForNotification();
 
   EXPECT_THAT(callback_data.status,
-              StatusIs(absl::StatusCode::kInternal, HasSubstr("CANCELLED")));
+              StatusIs(absl::StatusCode::kCancelled, HasSubstr("CANCELLED")));
 }
 
 TEST(EngineCTest, ConversationSendMessageStream) {
@@ -2611,7 +2665,7 @@ TEST(EngineCTest, ConversationSendMessageStreamAndCancel) {
 
   callback_data.done.WaitForNotification();
   EXPECT_THAT(callback_data.status,
-              StatusIs(absl::StatusCode::kInternal, HasSubstr("CANCELLED")));
+              StatusIs(absl::StatusCode::kCancelled, HasSubstr("CANCELLED")));
 }
 
 struct EngineAndConversation {
@@ -2754,6 +2808,10 @@ TEST(EngineCTest, Benchmark) {
       GetOk<double>(litert_lm_benchmark_info_get_total_init_time_in_second,
                     benchmark_info.get());
   EXPECT_GT(total_init_time_in_second, 0.0);
+  const double init_to_first_token_in_second = GetOk<double>(
+      litert_lm_benchmark_info_get_init_to_first_token_time_in_second,
+      benchmark_info.get());
+  EXPECT_GT(init_to_first_token_in_second, total_init_time_in_second);
   // The engine creation time only: "Init Total" already contains the other
   // engine creation phases, and session creation ("Init Session") is left out.
   const auto& init_phases = benchmark_info->benchmark_info.GetInitPhases();
@@ -4011,6 +4069,11 @@ TEST(EngineCErrorTest, AccessorsWithNullOutParamReturnInvalidArgument) {
              return litert_lm_benchmark_info_get_total_init_time_in_second(
                  benchmark_info, nullptr);
            }},
+          {"benchmark_info_get_init_to_first_token_time_in_second",
+           [&] {
+             return litert_lm_benchmark_info_get_init_to_first_token_time_in_second(  // NOLINT(whitespace/line_length)
+                 benchmark_info, nullptr);
+           }},
           {"benchmark_info_get_num_prefill_turns",
            [&] {
              return litert_lm_benchmark_info_get_num_prefill_turns(
@@ -4052,6 +4115,10 @@ TEST(EngineCErrorTest, AccessorsWithNullOutParamReturnInvalidArgument) {
            [&] { return litert_lm_stream_chunk_is_final(&chunk, nullptr); }},
           {"stream_chunk_get_error",
            [&] { return litert_lm_stream_chunk_get_error(&chunk, nullptr); }},
+          {"stream_chunk_get_status_code",
+           [&] {
+             return litert_lm_stream_chunk_get_status_code(&chunk, nullptr);
+           }},
           {"stream_chunk_get_finish_reason",
            [&] {
              return litert_lm_stream_chunk_get_finish_reason(&chunk, nullptr);
@@ -4176,6 +4243,11 @@ TEST(EngineCErrorTest, AccessorsWithNullHandleReturnInvalidArgument) {
              return litert_lm_benchmark_info_get_total_init_time_in_second(
                  nullptr, &out_double);
            }},
+          {"benchmark_info_get_init_to_first_token_time_in_second",
+           [&] {
+             return litert_lm_benchmark_info_get_init_to_first_token_time_in_second(  // NOLINT(whitespace/line_length)
+                 nullptr, &out_double);
+           }},
           {"benchmark_info_get_num_prefill_turns",
            [&] {
              return litert_lm_benchmark_info_get_num_prefill_turns(nullptr,
@@ -4218,6 +4290,12 @@ TEST(EngineCErrorTest, AccessorsWithNullHandleReturnInvalidArgument) {
           {"stream_chunk_get_error",
            [&] {
              return litert_lm_stream_chunk_get_error(nullptr, &out_text);
+           }},
+          {"stream_chunk_get_status_code",
+           [&] {
+             LiteRtLmStatusCode out_status = kLiteRtLmStatusInternal;
+             return litert_lm_stream_chunk_get_status_code(nullptr,
+                                                           &out_status);
            }},
           {"stream_chunk_get_finish_reason",
            [&] {
@@ -4436,6 +4514,10 @@ TEST(EngineCErrorTest, StreamChunkAccessorsReturnAbsentValuesAsNull) {
   EXPECT_EQ(litert_lm_stream_chunk_get_error(&final_chunk, &error),
             kLiteRtLmStatusOk);
   EXPECT_EQ(error, nullptr);
+  LiteRtLmStatusCode status_code = kLiteRtLmStatusInternal;
+  EXPECT_EQ(litert_lm_stream_chunk_get_status_code(&final_chunk, &status_code),
+            kLiteRtLmStatusOk);
+  EXPECT_EQ(status_code, kLiteRtLmStatusOk);
   const char* finish_reason = "sentinel";
   EXPECT_EQ(
       litert_lm_stream_chunk_get_finish_reason(&final_chunk, &finish_reason),
@@ -4450,13 +4532,17 @@ TEST(EngineCErrorTest, StreamChunkAccessorsReturnAbsentValuesAsNull) {
 
   LiteRtLmStreamChunk chunk;
   chunk.text = "hello";
-  chunk.error_msg = "boom";
+  chunk.error =
+      LiteRtLmStreamChunkError{kLiteRtLmStatusInvalidArgument, "boom"};
   chunk.finish_reason = "stop";
   chunk.executor_stats_json = R"({"module_name": "LLM"})";
   EXPECT_STREQ(GetOk<const char*>(litert_lm_stream_chunk_get_text, &chunk),
                "hello");
   EXPECT_STREQ(GetOk<const char*>(litert_lm_stream_chunk_get_error, &chunk),
                "boom");
+  EXPECT_EQ(
+      GetOk<LiteRtLmStatusCode>(litert_lm_stream_chunk_get_status_code, &chunk),
+      kLiteRtLmStatusInvalidArgument);
   EXPECT_STREQ(
       GetOk<const char*>(litert_lm_stream_chunk_get_finish_reason, &chunk),
       "stop");

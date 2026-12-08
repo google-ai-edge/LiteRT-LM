@@ -132,7 +132,7 @@ export class SessionChat extends LitElement {
         this.outputText = texts[0];
       }
 
-      responses.delete();
+      responses.close();
       this.statusMessage = 'Done.';
     } catch (e: unknown) {
       const message = e instanceof Error ? e.message : String(e);
@@ -145,7 +145,7 @@ export class SessionChat extends LitElement {
       }
     } finally {
       if (this.currentSession) {
-        await this.currentSession.delete();
+        await this.currentSession.close();
         this.currentSession = undefined;
       }
       this.isGenerating = false;

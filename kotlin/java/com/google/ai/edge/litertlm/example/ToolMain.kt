@@ -56,7 +56,7 @@ suspend fun main(args: Array<String>) {
       while (true) {
         print("\n>>> ")
         // try "What is the product of 12.34 and 98.76?"
-        conversation.sendMessageAsync(readln()).collect { print(YELLOW + it + RESET) }
+        conversation.sendMessageStream(readln()).collect { print(YELLOW + it + RESET) }
       }
     }
   }

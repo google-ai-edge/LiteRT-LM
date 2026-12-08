@@ -14,15 +14,20 @@
 
 #include "runtime/components/tool_use/python_parser_utils.h"
 
+#include <string>
+#include <vector>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "runtime/util/test_utils.h"  // NOLINT
 
 namespace {
 
 using ::litert::lm::ParsePythonExpression;
+using ::testing::HasSubstr;
 using ::testing::status::IsOkAndHolds;
 using ::testing::status::StatusIs;
 
@@ -351,6 +356,58 @@ TEST(PythonParserUtilsTest, InvalidArgType) {
 TEST(PythonParserUtilsTest, InvalidArgExpression) {
   EXPECT_THAT(ParsePythonExpression("function_name(a=2*2)"),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+// Model output may not be NUL-terminated or valid UTF-8.
+
+TEST(PythonParserUtilsTest, UsesViewSizeInsteadOfNulTerminator) {
+  constexpr absl::string_view kToolCall = "function_name(x=1)";
+  const nlohmann::ordered_json expected =
+      nlohmann::ordered_json::parse(R"json([{
+        "name": "function_name",
+        "arguments": {
+          "x": 1
+        }
+      }])json");
+
+  // A view into a larger buffer; the trailing "]]]" must not be read.
+  constexpr absl::string_view kBuffer = "[[[function_name(x=1)]]]";
+  const absl::string_view sub_view = kBuffer.substr(3, kToolCall.size());
+  ASSERT_EQ(sub_view, kToolCall);
+  EXPECT_THAT(ParsePythonExpression(sub_view), IsOkAndHolds(expected));
+
+  // No terminator; ASan catches a read past the end.
+  const std::vector<char> unterminated(kToolCall.begin(), kToolCall.end());
+  EXPECT_THAT(ParsePythonExpression(
+                  absl::string_view(unterminated.data(), unterminated.size())),
+              IsOkAndHolds(expected));
+}
+
+TEST(PythonParserUtilsTest, DefaultConstructedViewIsEmptyInput) {
+  // The data pointer is null.
+  EXPECT_THAT(ParsePythonExpression(absl::string_view()),
+              IsOkAndHolds(nlohmann::ordered_json::parse(R"json([])json")));
+}
+
+TEST(PythonParserUtilsTest, EmbeddedNulDoesNotEndInput) {
+  // The "]]]" after the NUL must reach the parser and fail.
+  std::string text = "function_name(x=1)";
+  text.push_back('\0');
+  text.append("]]]");
+  EXPECT_THAT(ParsePythonExpression(text),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(PythonParserUtilsTest, InvalidUtf8ReturnsError) {
+  EXPECT_THAT(ParsePythonExpression("function_name(x='\xFF\xFE')"),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("UTF-8")));
+}
+
+TEST(PythonParserUtilsTest, ViewEndingInsideMultiByteCharacterReturnsError) {
+  // The view ends inside a two-byte character (C3 A9).
+  constexpr absl::string_view kText = "function_name(x='\xC3\xA9";
+  EXPECT_THAT(ParsePythonExpression(kText.substr(0, kText.size() - 1)),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("UTF-8")));
 }
 
 }  // namespace

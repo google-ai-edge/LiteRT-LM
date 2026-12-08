@@ -24,7 +24,7 @@
  * They only use the CPU backend so that they can run without a GPU.
  */
 
-import {ActivationDataType, Backend, Engine, LiteRtLm, loadLiteRtLm, unloadLiteRtLm} from '@litert-lm/core';
+import {ActivationDataType, Backend, type BenchmarkInfo, Engine, LiteRtLm, loadLiteRtLm, unloadLiteRtLm} from '@litert-lm/core';
 // Placeholder for internal dependency on trusted resource url
 
 const TEST_MODEL_PATH = '/testdata/test_lm.litertlm';
@@ -55,7 +55,7 @@ describe('@litert-lm/core package', () => {
     try {
       const engine =
           await Engine.create({model: invalidModel, backend: Backend.CPU});
-      await engine.delete();
+      await engine.close();
     } catch (e) {
       error = e;
     }
@@ -71,14 +71,13 @@ describe('@litert-lm/core package', () => {
         model: TEST_MODEL_PATH,
         backend: Backend.CPU,
         activationDataType: ActivationDataType.FLOAT32,
-        mainExecutorSettings: {
-          maxNumTokens: 128,
-        },
+        maxNumTokens: 128,
+        benchmarkEnabled: true,
       });
     }, 300_000);
 
     afterAll(async () => {
-      await engine?.delete();
+      await engine?.close();
     });
 
     it('creates an Engine with the requested settings', () => {
@@ -86,6 +85,7 @@ describe('@litert-lm/core package', () => {
       expect(engine.settings.backend).toBe(Backend.CPU);
       expect(engine.settings.activationDataType)
           .toBe(ActivationDataType.FLOAT32);
+      expect(engine.settings.maxNumTokens).toBe(128);
       expect(engine.settings.mainExecutorSettings.maxNumTokens).toBe(128);
     });
 
@@ -99,11 +99,42 @@ describe('@litert-lm/core package', () => {
           expect(texts.length).toBeGreaterThan(0);
           expect(texts[0].length).toBeGreaterThan(0);
         } finally {
-          responses.delete();
+          responses.close();
         }
       } finally {
-        await session.delete();
+        await session.close();
       }
     });
+
+    it('closes Session and Responses idempotently', async () => {
+      const session = await engine.createSession();
+      try {
+        await session.runPrefill(['Hello']);
+        const responses = await session.runDecode();
+        responses.close();
+        responses.close();
+      } finally {
+        await session.close();
+        await session.close();
+      }
+    });
+
+    it('reports initTimeInSecond and maxNumTokens in BenchmarkInfo',
+       async () => {
+         const conversation = await engine.createConversation(
+             {sessionConfig: {maxOutputTokens: 4}});
+         try {
+           await conversation.sendMessage('Hello');
+           const info: BenchmarkInfo = await conversation.getBenchmarkInfo();
+           expect(info.initTimeInSecond).toBeGreaterThan(0);
+           expect(info.initToFirstTokenTimeInSecond)
+               .toBeGreaterThan(info.initTimeInSecond);
+           expect(info.maxNumTokens).toBe(128);
+           expect(info.lastPrefillTokenCount).toBeGreaterThan(0);
+           expect(info.lastDecodeTokenCount).toBeGreaterThan(0);
+         } finally {
+           await conversation.close();
+         }
+       });
   });
 });

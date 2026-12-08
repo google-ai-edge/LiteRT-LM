@@ -39,11 +39,14 @@ export interface GpuArtisanConfig extends
  * LiteRT-LM LlmExecutorSettings
  */
 export interface LlmExecutorSettings {
+  /** @deprecated Set `EngineSettings.maxNumTokens` instead. */
   maxNumTokens?: number;
   /**
    * Maximum number of images in a conversation (until the context is reset).
    * Required for vision input with `Backend.GPU_ARTISAN` models, which reserve
    * space for this many images' embeddings up front.
+   *
+   * @deprecated Set `EngineSettings.maxNumImages` instead.
    */
   maxNumImages?: number;
   backendConfig?: Partial<CpuConfig>|Partial<GpuConfig>|
@@ -64,6 +67,18 @@ export interface EngineSettings {
    * if it's set (see `ModelInput`).
    */
   backend?: Backend;
+  /**
+   * Maximum number of tokens (input + output, i.e., KV cache size). If unset,
+   * uses the model or engine default.
+   */
+  maxNumTokens?: number;
+  /**
+   * Maximum number of images in a conversation (until the context is reset).
+   * Required for vision input with `Backend.GPU_ARTISAN` models, which reserve
+   * space for this many images' embeddings up front. If unset, uses the model
+   * or engine default.
+   */
+  maxNumImages?: number;
   /**
    * Activation precision for the text model on GPU backends (`Backend.GPU` and
    * `Backend.GPU_ARTISAN`), such as `ActivationDataType.FLOAT16` or
@@ -140,13 +155,19 @@ export interface EngineSettings {
    * speculative decoding later.
    */
   speculativeDecodingConfig?: SpeculativeDecodingConfig;
+  /**
+   * Whether to briefly create a WebGL context to identify the GPU when creating
+   * the default WebGPU device (for example on Apple Silicon Macs in Chrome).
+   * Defaults to true. Ignored if a default WebGPU device was already created.
+   */
+  identifyGpuWithWebGl?: boolean;
 }
 
 type OptionalEngineSettingsKeys =
     'activationDataType'|'kvCacheType'|'visionBackend'|
     'visionActivationDataType'|'maxVisionTokensPerImage'|
     'minVisionTokensPerImage'|'audioBackend'|'audioActivationDataType'|
-    'speculativeDecodingConfig';
+    'speculativeDecodingConfig'|'identifyGpuWithWebGl';
 
 /**
  * EngineSettings with all defaults resolved. Fields that have no default
@@ -219,15 +240,20 @@ export function fillWasmEngineSettingsFromEngineSettings(
         'INT8 KV cache is not supported for this model; continuing with default KV cache.');
   }
 
+  const maxNumTokens = engineSettings.maxNumTokens ??
+      engineSettings.mainExecutorSettings?.maxNumTokens;
+  if (maxNumTokens !== undefined) {
+    wasmExecutorSettings.setMaxNumTokens(maxNumTokens);
+  }
+  const maxNumImages = engineSettings.maxNumImages ??
+      engineSettings.mainExecutorSettings?.maxNumImages;
+  if (maxNumImages !== undefined) {
+    wasmExecutorSettings.setMaxNumImages(maxNumImages);
+  }
+
   if (engineSettings.mainExecutorSettings) {
     const mainExecutorSettings = engineSettings.mainExecutorSettings;
 
-    if (mainExecutorSettings.maxNumTokens !== undefined) {
-      wasmExecutorSettings.setMaxNumTokens(mainExecutorSettings.maxNumTokens);
-    }
-    if (mainExecutorSettings.maxNumImages !== undefined) {
-      wasmExecutorSettings.setMaxNumImages(mainExecutorSettings.maxNumImages);
-    }
     if (mainExecutorSettings.samplerBackend !== undefined) {
       wasmExecutorSettings.setSamplerBackend(
           {value: mainExecutorSettings.samplerBackend});
@@ -354,8 +380,12 @@ export function wasmEngineSettingsToEngineSettings(
 
   const visionSettings = wasmEngineSettings.getMutableVisionExecutorSettings();
   const audioSettings = wasmEngineSettings.getMutableAudioExecutorSettings();
+  const maxNumTokens = wasmExecutorSettings.getMaxNumTokens();
+  const maxNumImages = wasmExecutorSettings.getMaxNumImages();
   return {
     backend,
+    maxNumTokens,
+    maxNumImages,
     activationDataType: wasmExecutorSettings.getActivationDataType()?.value,
     visionBackend: wasmEngineSettings.getVisionBackend()?.value,
     visionActivationDataType: visionSettings?.getActivationDataType()?.value,
@@ -364,8 +394,8 @@ export function wasmEngineSettingsToEngineSettings(
     audioBackend: wasmEngineSettings.getAudioBackend()?.value,
     audioActivationDataType: audioSettings?.getActivationDataType()?.value,
     mainExecutorSettings: {
-      maxNumTokens: wasmExecutorSettings.getMaxNumTokens(),
-      maxNumImages: wasmExecutorSettings.getMaxNumImages(),
+      maxNumTokens,
+      maxNumImages,
       samplerBackend: wasmExecutorSettings.getSamplerBackend().value,
       backendConfig,
       advancedSettings: wasmExecutorSettings.getAdvancedSettings() ??

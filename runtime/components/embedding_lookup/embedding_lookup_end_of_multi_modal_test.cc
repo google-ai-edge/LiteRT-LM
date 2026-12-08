@@ -14,29 +14,41 @@
 
 #include "runtime/components/embedding_lookup/embedding_lookup_end_of_multi_modal.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>  // NOLINT: Required for path manipulation.
+#include <fstream>
+#include <ios>
+#include <iterator>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
+#include "litert/cc/internal/scoped_file.h"  // from @litert
+#include "litert/cc/litert_buffer_ref.h"  // from @litert
 #include "litert/cc/litert_element_type.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_expected.h"  // from @litert
 #include "litert/cc/litert_layout.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
+#include "litert/cc/litert_options.h"  // from @litert
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/test/matchers.h"  // from @litert
+#include "tflite/schema/schema_generated.h"  // from @litert
 
 namespace litert::lm {
 
@@ -594,6 +606,155 @@ TEST_F(EndOfMultiModalEmbeddingTest, LookupPrefillWithBadOffset) {
           testing::HasSubstr(
               "The byte offset and the total number of bytes to be written "
               "must not exceed the size of the output tensor")));
+}
+
+struct ExternalizedModelData {
+  std::vector<uint8_t> model_bytes;
+  std::vector<uint8_t> external_weights;
+};
+
+ExternalizedModelData ExternalizeEndOfMultiModalModel(
+    const std::filesystem::path& model_path, absl::string_view group_name) {
+  std::ifstream input(model_path, std::ios::binary);
+  std::vector<uint8_t> raw_bytes((std::istreambuf_iterator<char>(input)),
+                                 std::istreambuf_iterator<char>());
+  std::unique_ptr<tflite::ModelT> tfl_model =
+      tflite::UnPackModel(raw_bytes.data());
+
+  ExternalizedModelData result;
+  uint32_t next_ext_id = 1;
+  for (auto& tensor : tfl_model->subgraphs[0]->tensors) {
+    if (tensor->buffer == 0 ||
+        tfl_model->buffers[tensor->buffer]->data.empty()) {
+      continue;
+    }
+    const auto& data = tfl_model->buffers[tensor->buffer]->data;
+    constexpr size_t kAlignment = 64;
+    const size_t aligned_offset =
+        (result.external_weights.size() + kAlignment - 1) & ~(kAlignment - 1);
+    result.external_weights.resize(aligned_offset, 0);
+    result.external_weights.insert(result.external_weights.end(), data.begin(),
+                                   data.end());
+
+    auto ext_buf = std::make_unique<tflite::ExternalBufferT>();
+    ext_buf->id = next_ext_id++;
+    ext_buf->group = 1;
+    ext_buf->offset = aligned_offset;
+    ext_buf->length = data.size();
+    tfl_model->external_buffers.push_back(std::move(ext_buf));
+
+    tfl_model->buffers[tensor->buffer]->data.clear();
+    tensor->buffer = 0;
+    tensor->external_buffer = next_ext_id - 1;
+  }
+
+  auto group0 = std::make_unique<tflite::ExternalBufferGroupT>();
+  group0->name = "";
+  auto group1 = std::make_unique<tflite::ExternalBufferGroupT>();
+  group1->name = std::string(group_name);
+  tfl_model->external_buffer_groups.push_back(std::move(group0));
+  tfl_model->external_buffer_groups.push_back(std::move(group1));
+
+  flatbuffers::FlatBufferBuilder builder;
+  tflite::FinishModelBuffer(builder,
+                            tflite::Model::Pack(builder, tfl_model.get()));
+  result.model_bytes.assign(builder.GetBufferPointer(),
+                            builder.GetBufferPointer() + builder.GetSize());
+  return result;
+}
+
+TEST_F(EndOfMultiModalEmbeddingTest, CreateWithExternalWeightScopedFile) {
+  constexpr absl::string_view kGroupName = "tflite_weights:tf_lite_embedder";
+  const auto model_path = std::filesystem::path(::testing::SrcDir()) /
+                          kTestdataDir /
+                          "dummy_end_of_multi_modal_model.tflite";
+  ExternalizedModelData externalized =
+      ExternalizeEndOfMultiModalModel(model_path, kGroupName);
+  ASSERT_FALSE(externalized.external_weights.empty());
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model external_model, Model::CreateFromBuffer(litert::BufferRef<uint8_t>(
+                                externalized.model_bytes)));
+
+  // Without external weights configured, compiling the externalized model
+  // fails.
+  EXPECT_FALSE(
+      EndOfMultiModalEmbedding::Create(*env_, &external_model, special_token_)
+          .ok());
+
+  const auto weights_path =
+      std::filesystem::path(::testing::TempDir()) / "eoa_external_weights.bin";
+  {
+    std::ofstream out(weights_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out.write(
+        reinterpret_cast<const char*>(externalized.external_weights.data()),
+        externalized.external_weights.size());
+  }
+  LITERT_ASSERT_OK_AND_ASSIGN(ScopedFile scoped_file,
+                              ScopedFile::Open(weights_path.string()));
+  litert::Options::ScopedWeightSectionMap sections;
+  sections.emplace(
+      std::string(kGroupName),
+      litert::Options::ScopedWeightSectionMap::mapped_type{
+          .offset = 0,
+          .length = static_cast<uint64_t>(externalized.external_weights.size()),
+      });
+
+  ASSERT_OK_AND_ASSIGN(auto embedding,
+                       EndOfMultiModalEmbedding::Create(
+                           *env_, &external_model, special_token_,
+                           std::move(scoped_file), std::move(sections)));
+
+  std::vector<float> output_vector(4 * 32);
+  ASSERT_OK(embedding->LookupPrefill(special_token_, output_vector));
+  size_t offset = 0;
+  for (int idx2 = 0; idx2 < 4; ++idx2) {
+    for (int idx3 = 0; idx3 < 32; ++idx3) {
+      EXPECT_NEAR(output_vector[offset++], (100.0f * idx2 + idx3) * 2, 1e-5)
+          << "at idx2=" << idx2 << ", idx3=" << idx3;
+    }
+  }
+}
+
+TEST_F(EndOfMultiModalEmbeddingTest, CreateWithWeightInMemoryMap) {
+  constexpr absl::string_view kGroupName = "tflite_weights:tf_lite_embedder";
+  const auto model_path = std::filesystem::path(::testing::SrcDir()) /
+                          kTestdataDir /
+                          "dummy_end_of_multi_modal_model.tflite";
+  ExternalizedModelData externalized =
+      ExternalizeEndOfMultiModalModel(model_path, kGroupName);
+  ASSERT_FALSE(externalized.external_weights.empty());
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model external_model, Model::CreateFromBuffer(litert::BufferRef<uint8_t>(
+                                externalized.model_bytes)));
+
+  alignas(64) std::array<std::byte, 4096> aligned_weights{};
+  ASSERT_LE(externalized.external_weights.size(), aligned_weights.size());
+  std::memcpy(aligned_weights.data(), externalized.external_weights.data(),
+              externalized.external_weights.size());
+
+  absl::flat_hash_map<std::string, absl::Span<const std::byte>> weight_map;
+  weight_map.emplace(std::string(kGroupName),
+                     absl::MakeConstSpan(aligned_weights.data(),
+                                         externalized.external_weights.size()));
+
+  ASSERT_OK_AND_ASSIGN(auto embedding,
+                       EndOfMultiModalEmbedding::Create(
+                           *env_, &external_model, special_token_,
+                           /*external_weight_file=*/std::nullopt,
+                           /*external_weight_sections=*/{}, &weight_map));
+
+  std::vector<float> output_vector(4 * 32);
+  ASSERT_OK(embedding->LookupPrefill(special_token_, output_vector));
+  size_t offset = 0;
+  for (int idx2 = 0; idx2 < 4; ++idx2) {
+    for (int idx3 = 0; idx3 < 32; ++idx3) {
+      EXPECT_NEAR(output_vector[offset++], (100.0f * idx2 + idx3) * 2, 1e-5)
+          << "at idx2=" << idx2 << ", idx3=" << idx3;
+    }
+  }
 }
 
 }  // namespace litert::lm

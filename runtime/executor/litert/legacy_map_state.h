@@ -75,6 +75,9 @@ class LegacyMapState : public StateInterface {
     return std::make_unique<LegacyMapState>(std::move(cloned_buffers));
   }
 
+  // The map does not know what kind of state its buffers hold.
+  bool IsRewindable() const override { return false; }
+
   bool Contains(absl::string_view tensor_name) const override {
     return buffers_.contains(tensor_name);
   }

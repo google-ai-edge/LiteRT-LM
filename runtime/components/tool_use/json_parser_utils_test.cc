@@ -14,15 +14,20 @@
 
 #include "runtime/components/tool_use/json_parser_utils.h"
 
+#include <string>
+#include <vector>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "runtime/util/test_utils.h"  // NOLINT
 
 namespace {
 
 using ::litert::lm::ParseJsonExpression;
+using ::testing::HasSubstr;
 using ::testing::status::IsOkAndHolds;
 using ::testing::status::StatusIs;
 
@@ -161,6 +166,61 @@ TEST(JsonParserUtilsTest, EmptyInputString) {
 TEST(JsonParserUtilsTest, EmptyJsonArray) {
   EXPECT_THAT(ParseJsonExpression("[]"),
               IsOkAndHolds(nlohmann::ordered_json::parse("[]")));
+}
+
+// Model output may not be NUL-terminated or valid UTF-8.
+
+TEST(JsonParserUtilsTest, UsesViewSizeInsteadOfNulTerminator) {
+  constexpr absl::string_view kToolCall =
+      R"json({"name":"print","arguments":{"x":1}})json";
+  const nlohmann::ordered_json expected =
+      nlohmann::ordered_json::parse(R"json([{
+        "name": "print",
+        "arguments": {
+          "x": 1
+        }
+      }])json");
+
+  // A view into a larger buffer; the trailing "]]]" must not be read.
+  constexpr absl::string_view kBuffer =
+      R"json([[[{"name":"print","arguments":{"x":1}}]]])json";
+  const absl::string_view sub_view = kBuffer.substr(3, kToolCall.size());
+  ASSERT_EQ(sub_view, kToolCall);
+  EXPECT_THAT(ParseJsonExpression(sub_view), IsOkAndHolds(expected));
+
+  // No terminator; ASan catches a read past the end.
+  const std::vector<char> unterminated(kToolCall.begin(), kToolCall.end());
+  EXPECT_THAT(ParseJsonExpression(
+                  absl::string_view(unterminated.data(), unterminated.size())),
+              IsOkAndHolds(expected));
+}
+
+TEST(JsonParserUtilsTest, DefaultConstructedViewIsEmptyInput) {
+  // The data pointer is null. Empty input is not valid JSON.
+  EXPECT_THAT(ParseJsonExpression(absl::string_view()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(JsonParserUtilsTest, EmbeddedNulDoesNotEndInput) {
+  // The "]]]" after the NUL must reach the parser and fail.
+  std::string text = R"json({"name":"print","arguments":{"x":1}})json";
+  text.push_back('\0');
+  text.append("]]]");
+  EXPECT_THAT(ParseJsonExpression(text),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(JsonParserUtilsTest, InvalidUtf8ReturnsError) {
+  EXPECT_THAT(ParseJsonExpression(
+                  "{\"name\":\"print\",\"arguments\":{\"x\":\"\xFF\xFE\"}}"),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("UTF-8")));
+}
+
+TEST(JsonParserUtilsTest, ViewEndingInsideMultiByteCharacterReturnsError) {
+  // The view ends inside a two-byte character (C3 A9).
+  constexpr absl::string_view kText = "{\"name\":\"\xC3\xA9";
+  EXPECT_THAT(ParseJsonExpression(kText.substr(0, kText.size() - 1)),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("UTF-8")));
 }
 
 }  // namespace

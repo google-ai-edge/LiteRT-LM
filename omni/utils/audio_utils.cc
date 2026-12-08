@@ -15,11 +15,14 @@
 #include "omni/utils/audio_utils.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <utility>
 #include <vector>
 
+#include "absl/status/status.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "support/preprocessor/audio_preprocessor.h"
 
 namespace litert::omni {
@@ -123,6 +126,62 @@ std::vector<float> FlattenMelSpectrogram(
     }
   }
   return result;
+}
+
+litert::support::AudioPreprocessorConfig BuildNemoLogMelPreprocessorConfig(
+    int sample_rate_hz, int win_length, int hop_length, int n_fft,
+    int num_mel_bins, float log_zero_guard) {
+  litert::support::AudioPreprocessorConfig mel_config =
+      litert::support::AudioPreprocessorConfig::Create(
+          /*sample_rate_hz=*/sample_rate_hz,
+          /*num_channels=*/1,
+          /*frame_length=*/win_length,
+          /*hop_length=*/hop_length,
+          /*fft_length=*/n_fft,
+          /*input_scale=*/1.0f,
+          /*pre_emphasis_factor=*/0.0f,
+          /*num_mel_bins=*/num_mel_bins,
+          /*mel_low_hz=*/0.0f,
+          /*mel_high_hz=*/0.5f * static_cast<float>(sample_rate_hz),
+          /*mel_floor=*/log_zero_guard,
+          /*normalize_mel=*/false,
+          /*add_floor_to_mel_before_log=*/true,
+          /*semicausal_padding=*/false,
+          /*non_zero_hanning=*/false,
+          /*periodic_hanning=*/false,
+          /*fft_padding_type=*/
+          litert::support::AudioPreprocessorConfig::FftPaddingType::kCenter,
+          /*skip_mel_spectrogram_extraction=*/false,
+          /*buffer_last_frame=*/true);
+  mel_config.SetSlaneyMel(true);
+  mel_config.SetPowerSpectrum(true);
+  return mel_config;
+}
+
+absl::Status ApplyContinuousPreemphasis(absl::Span<const float> pcm_samples,
+                                        float preemphasis,
+                                        ContinuousPreemphasisState& state,
+                                        std::vector<float>& out_samples) {
+  if (!std::isfinite(preemphasis)) {
+    return absl::InvalidArgumentError(
+        "ApplyContinuousPreemphasis preemphasis must be finite.");
+  }
+  for (float sample : pcm_samples) {
+    if (!std::isfinite(sample)) {
+      return absl::InvalidArgumentError(
+          "AudioInput contains non-finite (NaN/Inf) PCM sample.");
+    }
+  }
+  out_samples.reserve(out_samples.size() + pcm_samples.size());
+  for (float sample : pcm_samples) {
+    const float preemph = state.has_prev_sample
+                              ? (sample - preemphasis * state.prev_sample)
+                              : sample;
+    state.prev_sample = sample;
+    state.has_prev_sample = true;
+    out_samples.push_back(preemph);
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace litert::omni

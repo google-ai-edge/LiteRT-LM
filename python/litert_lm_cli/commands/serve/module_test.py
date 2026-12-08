@@ -15,6 +15,7 @@
 """Unit tests for the LiteRT-LM serve command."""
 
 import http.server
+import io
 import json
 import socket
 import sys
@@ -31,6 +32,25 @@ from absl.testing import parameterized
 mock_ffi = mock.MagicMock()
 mock_ffi.LogSeverity = type("LogSeverity", (), {})
 mock_ffi.set_min_log_severity = mock.Mock()
+
+
+class _FakeStatusCode:
+  OK = 0
+  INVALID_ARGUMENT = 3
+  NOT_FOUND = 5
+  RESOURCE_EXHAUSTED = 8
+  INTERNAL = 13
+
+
+class _FakeLiteRtLmError(RuntimeError):
+
+  def __init__(self, message, *, status_code=None):
+    super().__init__(message)
+    self.status_code = status_code
+
+
+mock_ffi.StatusCode = _FakeStatusCode
+mock_ffi.LiteRtLmError = _FakeLiteRtLmError
 
 mock_benchmark = mock.MagicMock()
 mock_benchmark.Benchmark = type("Benchmark", (), {})
@@ -349,7 +369,7 @@ class ServeTest(parameterized.TestCase):
     mock_conv.send_message.return_value = mock_litert_lm.Message.from_json(
         answer | end_of_turn
     )
-    mock_conv.send_message_async.return_value = [
+    mock_conv.send_message_stream.return_value = [
         mock_litert_lm.Message.from_json(answer),
         mock_litert_lm.Message.from_json(end_of_turn),
     ]
@@ -695,6 +715,187 @@ class ServeTest(parameterized.TestCase):
         ValueError, "Tool message must have a tool_call_id"
     ):
       openai_handler._translate_openai_message(message, name_by_tool_call_id)
+
+  def _parallel_tool_messages(self, result_ids):
+    messages = [
+        {"role": "user", "content": "Weather in London and Paris?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_london",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": '{"city": "London"}',
+                    },
+                },
+                {
+                    "id": "call_paris",
+                    "type": "function",
+                    "function": {
+                        "name": "get_time",
+                        "arguments": '{"city": "Paris"}',
+                    },
+                },
+            ],
+        },
+    ]
+    for call_id in result_ids:
+      messages.append(
+          {"role": "tool", "tool_call_id": call_id, "content": call_id}
+      )
+    return messages
+
+  def test_translate_openai_messages_sorts_tool_results_into_call_order(self):
+    messages = self._parallel_tool_messages(["call_paris", "call_london"])
+    translated = openai_common.translate_openai_messages(
+        messages, openai_common.build_name_by_tool_call_id_map(messages)
+    )
+
+    self.assertLen(translated, 3)
+    self.assertEqual(translated[-1]["role"], "tool")
+    self.assertEqual(
+        translated[-1]["content"],
+        [
+            {
+                "type": "tool_response",
+                "name": "get_weather",
+                "response": "call_london",
+            },
+            {
+                "type": "tool_response",
+                "name": "get_time",
+                "response": "call_paris",
+            },
+        ],
+    )
+
+  def test_translate_openai_messages_multi_turn_after_tool_run(self):
+    messages = self._parallel_tool_messages(["call_paris", "call_london"])
+    messages.extend([
+        {"role": "assistant", "content": "London is sunny; Paris is noon."},
+        {"role": "user", "content": "Thanks!"},
+    ])
+    translated = openai_common.translate_openai_messages(
+        messages, openai_common.build_name_by_tool_call_id_map(messages)
+    )
+
+    self.assertLen(translated, 5)
+    self.assertEqual(
+        [msg["role"] for msg in translated],
+        ["user", "assistant", "tool", "assistant", "user"],
+    )
+    self.assertEqual(
+        [part["response"] for part in translated[2]["content"]],
+        ["call_london", "call_paris"],
+    )
+    self.assertEqual(
+        translated[3]["content"], "London is sunny; Paris is noon."
+    )
+    self.assertEqual(translated[4]["content"], "Thanks!")
+
+  def test_translate_openai_messages_keeps_order_of_unmatched_tool_run(self):
+    messages = self._parallel_tool_messages(["call_paris", "call_london"])
+    # A result for a call of an earlier assistant turn: keep the input order.
+    messages.insert(
+        0,
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": "call_old",
+                "type": "function",
+                "function": {"name": "ping", "arguments": "{}"},
+            }],
+        },
+    )
+    messages.append({"role": "tool", "tool_call_id": "call_old", "content": ""})
+    translated = openai_common.translate_openai_messages(
+        messages, openai_common.build_name_by_tool_call_id_map(messages)
+    )
+
+    self.assertEqual(
+        [part["name"] for part in translated[-1]["content"]],
+        ["get_time", "get_weather", "ping"],
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="plain_assistant",
+          intervening_message={
+              "role": "assistant",
+              "content": "Let me check.",
+          },
+      ),
+      dict(
+          testcase_name="user_message",
+          intervening_message={
+              "role": "user",
+              "content": "Actually wait.",
+          },
+      ),
+  )
+  def test_translate_openai_messages_resets_order_after_intervening_message(
+      self, intervening_message: dict[str, Any]
+  ):
+    messages = self._parallel_tool_messages([])
+    messages.append(intervening_message)
+    messages.append(
+        {"role": "tool", "tool_call_id": "call_paris", "content": "p"}
+    )
+    messages.append(
+        {"role": "tool", "tool_call_id": "call_london", "content": "l"}
+    )
+    translated = openai_common.translate_openai_messages(
+        messages, openai_common.build_name_by_tool_call_id_map(messages)
+    )
+
+    self.assertEqual(
+        [part["response"] for part in translated[-1]["content"]], ["p", "l"]
+    )
+
+  def test_translate_openai_messages_ignores_unhashable_tool_call_id(self):
+    messages = [
+        {"role": "user", "content": "Hi"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": ["bad"], "type": "function", "function": {}},
+                {
+                    "id": "call_ok",
+                    "type": "function",
+                    "function": {"name": "ping", "arguments": "{}"},
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_ok", "content": "pong"},
+    ]
+    translated = openai_common.translate_openai_messages(
+        messages, openai_common.build_name_by_tool_call_id_map(messages)
+    )
+
+    self.assertEqual(translated[-1]["content"][0]["response"], "pong")
+
+  def test_translate_openai_messages_duplicate_call_ids_use_first_position(
+      self,
+  ):
+    messages = self._parallel_tool_messages(["call_paris", "call_london"])
+    messages[1]["tool_calls"].append({
+        "id": "call_london",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": "{}"},
+    })
+    translated = openai_common.translate_openai_messages(
+        messages, openai_common.build_name_by_tool_call_id_map(messages)
+    )
+
+    self.assertEqual(
+        [part["response"] for part in translated[-1]["content"]],
+        ["call_london", "call_paris"],
+    )
 
   def test_translate_openai_message_tool_resolution_none_mapping(self):
     message = {
@@ -1457,7 +1658,7 @@ class ServeTest(parameterized.TestCase):
     mock_conv.send_message.return_value = mock_litert_lm.Message.from_json(
         {"content": [{"type": "text", "text": "Non-streaming answer"}]}
     )
-    mock_conv.send_message_async.return_value = [
+    mock_conv.send_message_stream.return_value = [
         mock_litert_lm.Message.from_json(
             {"content": [{"type": "text", "text": "Streamed "}]}
         ),
@@ -1633,7 +1834,7 @@ class ServeTest(parameterized.TestCase):
     mock_conv.get_benchmark_info.return_value = mock.MagicMock(
         last_prefill_token_count=10, last_decode_token_count=5
     )
-    mock_conv.send_message_async.return_value = [
+    mock_conv.send_message_stream.return_value = [
         mock_litert_lm.Message.from_json(
             {"channels": {"thought": "thinking..."}}
         ),
@@ -1686,7 +1887,7 @@ class ServeTest(parameterized.TestCase):
             "get_weather",
         )
       self.assertIsNone(
-          mock_conv.send_message_async.call_args.kwargs["tool_choice"]
+          mock_conv.send_message_stream.call_args.kwargs["tool_choice"]
       )
 
       # 1b. Non-streaming with tool_choice, which is passed with the message.
@@ -1705,7 +1906,7 @@ class ServeTest(parameterized.TestCase):
       with urllib.request.urlopen(req) as resp:
         self.assertEqual(resp.status, 200)
       self.assertEqual(
-          mock_conv.send_message_async.call_args.kwargs["tool_choice"],
+          mock_conv.send_message_stream.call_args.kwargs["tool_choice"],
           "required",
       )
 
@@ -1730,7 +1931,7 @@ class ServeTest(parameterized.TestCase):
         self.assertIn("get_weather", raw)
         self.assertIn("data: [DONE]", raw)
       self.assertEqual(
-          mock_conv.send_message_async.call_args.kwargs["tool_choice"], "none"
+          mock_conv.send_message_stream.call_args.kwargs["tool_choice"], "none"
       )
     finally:
       server.shutdown()
@@ -2377,7 +2578,7 @@ class ServeTest(parameterized.TestCase):
     mock_engine_instance.create_conversation.return_value.__enter__.return_value = (
         mock_conv
     )
-    mock_conv.send_message_async.side_effect = [
+    mock_conv.send_message_stream.side_effect = [
         iter([
             mock_litert_lm.Message.from_json({
                 "role": "assistant",
@@ -2447,9 +2648,9 @@ class ServeTest(parameterized.TestCase):
 
       # Reused cached conversation without creating a second one.
       self.assertEqual(mock_engine_instance.create_conversation.call_count, 1)
-      self.assertEqual(mock_conv.send_message_async.call_count, 2)
+      self.assertEqual(mock_conv.send_message_stream.call_count, 2)
       self.assertEqual(
-          mock_conv.send_message_async.call_args_list[1].args[0],
+          mock_conv.send_message_stream.call_args_list[1].args[0],
           {"role": "user", "content": "How are you?"},
       )
     finally:
@@ -2471,7 +2672,7 @@ class ServeTest(parameterized.TestCase):
     mock_engine_instance.create_conversation.return_value.__enter__.return_value = (
         mock_conv
     )
-    mock_conv.send_message_async.side_effect = [
+    mock_conv.send_message_stream.side_effect = [
         iter([
             mock_litert_lm.Message.from_json({
                 "role": "assistant",
@@ -2528,7 +2729,7 @@ class ServeTest(parameterized.TestCase):
         _ = response.read().decode("utf-8")
 
       self.assertEqual(mock_engine_instance.create_conversation.call_count, 1)
-      self.assertEqual(mock_conv.send_message_async.call_count, 2)
+      self.assertEqual(mock_conv.send_message_stream.call_count, 2)
     finally:
       server.close_conversation()
       server.shutdown()
@@ -2548,7 +2749,7 @@ class ServeTest(parameterized.TestCase):
     mock_engine_instance.create_conversation.return_value.__enter__.return_value = (
         mock_conv
     )
-    mock_conv.send_message_async.side_effect = [
+    mock_conv.send_message_stream.side_effect = [
         iter([
             mock_litert_lm.Message.from_json({
                 "role": "assistant",
@@ -2618,7 +2819,7 @@ class ServeTest(parameterized.TestCase):
         )
 
       self.assertEqual(mock_engine_instance.create_conversation.call_count, 1)
-      self.assertEqual(mock_conv.send_message_async.call_count, 2)
+      self.assertEqual(mock_conv.send_message_stream.call_count, 2)
     finally:
       server.close_conversation()
       server.shutdown()
@@ -2644,13 +2845,13 @@ class ServeTest(parameterized.TestCase):
     cm2.__enter__.return_value = mock_conv2
     mock_engine_instance.create_conversation.side_effect = [cm1, cm2]
 
-    mock_conv1.send_message_async.return_value = iter([
+    mock_conv1.send_message_stream.return_value = iter([
         mock_litert_lm.Message.from_json({
             "role": "assistant",
             "content": [{"type": "text", "text": "First"}],
         })
     ])
-    mock_conv2.send_message_async.return_value = iter([
+    mock_conv2.send_message_stream.return_value = iter([
         mock_litert_lm.Message.from_json({
             "role": "assistant",
             "content": [{"type": "text", "text": "Second"}],
@@ -2710,7 +2911,7 @@ class ServeTest(parameterized.TestCase):
     mock_engine_instance.create_conversation.return_value.__enter__.return_value = (
         mock_conv
     )
-    mock_conv.send_message_async.side_effect = [
+    mock_conv.send_message_stream.side_effect = [
         iter([
             mock_litert_lm.Message.from_json({
                 "role": "assistant",
@@ -2799,9 +3000,9 @@ class ServeTest(parameterized.TestCase):
         )
 
       self.assertEqual(mock_engine_instance.create_conversation.call_count, 1)
-      self.assertEqual(mock_conv.send_message_async.call_count, 2)
+      self.assertEqual(mock_conv.send_message_stream.call_count, 2)
       self.assertEqual(
-          mock_conv.send_message_async.call_args_list[1].args[0],
+          mock_conv.send_message_stream.call_args_list[1].args[0],
           {
               "role": "tool",
               "content": [
@@ -2839,7 +3040,7 @@ class ServeTest(parameterized.TestCase):
     mock_engine_instance.create_conversation.return_value.__enter__.return_value = (
         mock_conv
     )
-    mock_conv.send_message_async.side_effect = [
+    mock_conv.send_message_stream.side_effect = [
         iter([
             mock_litert_lm.Message.from_json({
                 "role": "assistant",
@@ -2894,7 +3095,7 @@ class ServeTest(parameterized.TestCase):
         self.assertEqual(response.getcode(), 200)
 
       self.assertEqual(mock_engine_instance.create_conversation.call_count, 1)
-      self.assertEqual(mock_conv.send_message_async.call_count, 2)
+      self.assertEqual(mock_conv.send_message_stream.call_count, 2)
     finally:
       server.close_conversation()
       server.shutdown()
@@ -2912,7 +3113,7 @@ class ServeTest(parameterized.TestCase):
     mock_conv = mock.create_autospec(
         interfaces.AbstractConversation, instance=True
     )
-    mock_conv.send_message_async.return_value = iter([
+    mock_conv.send_message_stream.return_value = iter([
         mock_litert_lm.Message.from_json({
             "role": "assistant",
             "content": [{"type": "text", "text": "chunk1"}],
@@ -2951,7 +3152,7 @@ class ServeTest(parameterized.TestCase):
     )
     mock_conv.__enter__.return_value = mock_conv
     mock_conv.__exit__.return_value = False
-    mock_conv.send_message_async.return_value = iter([
+    mock_conv.send_message_stream.return_value = iter([
         mock_litert_lm.Message.from_json({
             "role": "assistant",
             "content": [{"type": "text", "text": "chunk1"}],
@@ -2995,7 +3196,7 @@ class ServeTest(parameterized.TestCase):
     )
     mock_conv.__enter__.return_value = mock_conv
     mock_conv.__exit__.return_value = False
-    mock_conv.send_message_async.return_value = _failing_stream()
+    mock_conv.send_message_stream.return_value = _failing_stream()
     mock_engine_instance = mock.create_autospec(
         interfaces.AbstractEngine, instance=True
     )
@@ -3030,7 +3231,7 @@ class ServeTest(parameterized.TestCase):
     )
     mock_conv.__enter__.return_value = mock_conv
     mock_conv.__exit__.return_value = False
-    mock_conv.send_message_async.return_value = iter([
+    mock_conv.send_message_stream.return_value = iter([
         mock_litert_lm.Message.from_json({
             "role": "assistant",
             "content": [{"type": "text", "text": "Hello"}],
@@ -3163,7 +3364,7 @@ class ServeTest(parameterized.TestCase):
     mock_engine_instance.create_conversation.return_value.__enter__.return_value = (
         mock_conv
     )
-    mock_conv.send_message_async.return_value = iter([
+    mock_conv.send_message_stream.return_value = iter([
         mock_litert_lm.Message.from_json({
             "role": "assistant",
             "content": [{"type": "text", "text": "Hello!"}],
@@ -3193,7 +3394,7 @@ class ServeTest(parameterized.TestCase):
         response.read()
 
       self.assertEqual(
-          mock_conv.send_message_async.call_args.kwargs["max_output_tokens"],
+          mock_conv.send_message_stream.call_args.kwargs["max_output_tokens"],
           expected_max_output_tokens,
       )
     finally:
@@ -3222,7 +3423,7 @@ class ServeTest(parameterized.TestCase):
         "content": [{"type": "text", "text": "Hi"}],
     })
     mock_conv.send_message.return_value = msg
-    mock_conv.send_message_async.return_value = iter([msg])
+    mock_conv.send_message_stream.return_value = iter([msg])
     mock_litert_lm.Engine.return_value = mock_engine_instance
 
     server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
@@ -3247,7 +3448,7 @@ class ServeTest(parameterized.TestCase):
 
       if stream:
         self.assertEqual(
-            mock_conv.send_message_async.call_args.kwargs["max_output_tokens"],
+            mock_conv.send_message_stream.call_args.kwargs["max_output_tokens"],
             48,
         )
       else:
@@ -3298,7 +3499,7 @@ class ServeTest(parameterized.TestCase):
         "content": [{"type": "text", "text": "Partial"}],
         "finish_reason": "max_tokens",
     })
-    mock_conv.send_message_async.return_value = [
+    mock_conv.send_message_stream.return_value = [
         mock_litert_lm.Message.from_json({
             "role": "assistant",
             "content": [{"type": "text", "text": "Partial"}],
@@ -3362,6 +3563,543 @@ class ServeTest(parameterized.TestCase):
       self.assertIn('"reason": "max_output_tokens"', raw)
     finally:
       server.close_conversation()
+      server.shutdown()
+      thread.join()
+
+  def test_openai_errors_are_json(self):
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      req = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/chat/completions",
+          data=json.dumps({"input": "hi"}).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with self.assertRaises(urllib.error.HTTPError) as cm:
+        urllib.request.urlopen(req)
+      self.assertEqual(cm.exception.code, 400)
+      self.assertEqual(
+          cm.exception.headers.get("Content-Type"), "application/json"
+      )
+      body = json.loads(cm.exception.read().decode("utf-8"))
+      self.assertEqual(
+          body,
+          {
+              "error": {
+                  "message": "Missing model",
+                  "type": "invalid_request_error",
+                  "param": None,
+                  "code": None,
+              }
+          },
+      )
+
+      req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/unknown")
+      with self.assertRaises(urllib.error.HTTPError) as cm:
+        urllib.request.urlopen(req)
+      self.assertEqual(cm.exception.code, 404)
+      self.assertEqual(
+          cm.exception.headers.get("Content-Type"), "application/json"
+      )
+      body = json.loads(cm.exception.read().decode("utf-8"))
+      self.assertEqual(body["error"]["type"], "not_found_error")
+    finally:
+      server.shutdown()
+      thread.join()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="default_401_auth_error",
+          code=401,
+          kwargs={},
+          expected_error={
+              "message": "Unauthorized",
+              "type": "authentication_error",
+              "param": None,
+              "code": None,
+          },
+      ),
+      dict(
+          testcase_name="default_403_auth_error",
+          code=403,
+          kwargs={"message": "Forbidden access"},
+          expected_error={
+              "message": "Forbidden access",
+              "type": "authentication_error",
+              "param": None,
+              "code": None,
+          },
+      ),
+      dict(
+          testcase_name="500_server_error_with_explain",
+          code=500,
+          kwargs={
+              "message": "Internal\nFailure",
+              "explain": "Detailed\nerror\n",
+          },
+          expected_error={
+              "message": "Detailed\nerror",
+              "type": "server_error",
+              "param": None,
+              "code": None,
+          },
+      ),
+      dict(
+          testcase_name="custom_fields",
+          code=400,
+          kwargs={
+              "message": "Bad input",
+              "error_type": "custom_error",
+              "param": "messages",
+              "error_code": "invalid_value",
+          },
+          expected_error={
+              "message": "Bad input",
+              "type": "custom_error",
+              "param": "messages",
+              "code": "invalid_value",
+          },
+      ),
+  )
+  def test_openai_send_error_options(self, code, kwargs, expected_error):
+    handler = object.__new__(openai_handler.OpenAIHandler)
+    handler._headers_sent = False
+    handler.command = "POST"
+    handler.wfile = io.BytesIO()
+    handler.log_error = mock.MagicMock()
+    handler.send_response = mock.MagicMock()
+    handler.send_header = mock.MagicMock()
+    handler.end_headers = mock.MagicMock()
+
+    handler.send_error(code, **kwargs)
+
+    self.assertTrue(handler.headers_sent)
+    body = json.loads(handler.wfile.getvalue().decode("utf-8"))
+    self.assertEqual(body, {"error": expected_error})
+    handler.send_header.assert_any_call("Content-Type", "application/json")
+
+  def test_openai_send_error_head_omits_body(self):
+    handler = object.__new__(openai_handler.OpenAIHandler)
+    handler._headers_sent = False
+    handler.command = "HEAD"
+    handler.wfile = io.BytesIO()
+    handler.log_error = mock.MagicMock()
+    handler.send_response = mock.MagicMock()
+    handler.send_header = mock.MagicMock()
+    handler.end_headers = mock.MagicMock()
+
+    handler.send_error(404, "Not Found")
+
+    self.assertTrue(handler.headers_sent)
+    self.assertEqual(handler.wfile.getvalue(), b"")
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="chat_completions_invalid_argument",
+          path="/v1/chat/completions",
+          body={
+              "model": "gemma3-1b",
+              "messages": [{"role": "user", "content": "hi"}],
+              "stream": False,
+          },
+          failing_method="send_message_stream",
+          error=_FakeLiteRtLmError(
+              "Input sequence length exceeds max.",
+              status_code=_FakeStatusCode.INVALID_ARGUMENT,
+          ),
+          expected_code=400,
+      ),
+      dict(
+          testcase_name="responses_invalid_argument",
+          path="/v1/responses",
+          body={"model": "gemma3-1b", "input": "hi", "stream": False},
+          failing_method="send_message",
+          error=_FakeLiteRtLmError(
+              "Input sequence length exceeds max.",
+              status_code=_FakeStatusCode.INVALID_ARGUMENT,
+          ),
+          expected_code=400,
+      ),
+      dict(
+          testcase_name="chat_completions_resource_exhausted",
+          path="/v1/chat/completions",
+          body={
+              "model": "gemma3-1b",
+              "messages": [{"role": "user", "content": "hi"}],
+              "stream": False,
+          },
+          failing_method="send_message_stream",
+          error=_FakeLiteRtLmError(
+              "Input sequence length exceeds max.",
+              status_code=_FakeStatusCode.RESOURCE_EXHAUSTED,
+          ),
+          expected_code=400,
+      ),
+      dict(
+          testcase_name="responses_resource_exhausted",
+          path="/v1/responses",
+          body={"model": "gemma3-1b", "input": "hi", "stream": False},
+          failing_method="send_message",
+          error=_FakeLiteRtLmError(
+              "Input sequence length exceeds max.",
+              status_code=_FakeStatusCode.RESOURCE_EXHAUSTED,
+          ),
+          expected_code=400,
+      ),
+      dict(
+          testcase_name="embeddings_invalid_argument",
+          path="/v1/embeddings",
+          body={"model": "embeddinggemma", "input": "hi"},
+          failing_method="compute_embedding_batch",
+          error=_FakeLiteRtLmError(
+              "Input sequence length exceeds max.",
+              status_code=_FakeStatusCode.INVALID_ARGUMENT,
+          ),
+          expected_code=400,
+      ),
+      dict(
+          testcase_name="responses_internal_error_stays_500",
+          path="/v1/responses",
+          body={"model": "gemma3-1b", "input": "hi", "stream": False},
+          failing_method="create_conversation",
+          error=_FakeLiteRtLmError(
+              "Input sequence length exceeds max.",
+              status_code=_FakeStatusCode.INTERNAL,
+          ),
+          expected_code=500,
+      ),
+      dict(
+          testcase_name="responses_plain_runtime_error_stays_500",
+          path="/v1/responses",
+          body={"model": "gemma3-1b", "input": "hi", "stream": False},
+          failing_method="create_conversation",
+          error=RuntimeError(
+              "INVALID_ARGUMENT: Input sequence length exceeds max."
+          ),
+          expected_code=500,
+      ),
+  )
+  def test_openai_inference_error_status(
+      self, path, body, failing_method, error, expected_code
+  ):
+    if path == "/v1/embeddings":
+      mock_embedding_engine = mock.MagicMock()
+      getattr(mock_embedding_engine, failing_method).side_effect = error
+      self.enter_context(
+          mock.patch.object(
+              openai_handler.OpenAIHandler,
+              "_get_embedding_engine",
+              return_value=mock_embedding_engine,
+          )
+      )
+    else:
+      mock_conv = mock.MagicMock()
+      mock_conv.__enter__.return_value = mock_conv
+      mock_conv.__exit__.return_value = False
+      mock_engine_instance = mock.MagicMock()
+      mock_engine_instance.create_conversation.return_value = mock_conv
+      if failing_method == "create_conversation":
+        mock_engine_instance.create_conversation.side_effect = error
+      else:
+        getattr(mock_conv, failing_method).side_effect = error
+      self.enter_context(
+          mock.patch.object(
+              openai_handler.OpenAIHandler,
+              "_get_engine",
+              return_value=mock_engine_instance,
+          )
+      )
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      req = urllib.request.Request(
+          f"http://127.0.0.1:{port}{path}",
+          data=json.dumps(body).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with self.assertRaises(urllib.error.HTTPError) as cm:
+        urllib.request.urlopen(req)
+      self.assertEqual(cm.exception.code, expected_code)
+      self.assertEqual(
+          cm.exception.headers.get("Content-Type"), "application/json"
+      )
+      error_body = json.loads(cm.exception.read().decode("utf-8"))["error"]
+      self.assertIn("Input sequence length exceeds max.", error_body["message"])
+      self.assertEqual(
+          error_body["type"],
+          "invalid_request_error" if expected_code == 400 else "server_error",
+      )
+    finally:
+      server.shutdown()
+      thread.join()
+
+  @parameterized.named_parameters(
+      dict(testcase_name="absent", body={}, expected=None),
+      dict(
+          testcase_name="explicit_none",
+          body={"presence_penalty": None, "frequency_penalty": None},
+          expected=None,
+      ),
+      dict(
+          testcase_name="presence_only",
+          body={"presence_penalty": 0.5},
+          expected=interfaces.RepetitionPenaltyConfig(
+              presence_penalty=0.5, frequency_penalty=None
+          ),
+      ),
+      dict(
+          testcase_name="frequency_only",
+          body={"frequency_penalty": -1.25},
+          expected=interfaces.RepetitionPenaltyConfig(
+              presence_penalty=None, frequency_penalty=-1.25
+          ),
+      ),
+      dict(
+          testcase_name="both_boundaries_and_ints",
+          body={"presence_penalty": -2, "frequency_penalty": 2},
+          expected=interfaces.RepetitionPenaltyConfig(
+              presence_penalty=-2.0, frequency_penalty=2.0
+          ),
+      ),
+      dict(
+          testcase_name="explicit_zeros",
+          body={"presence_penalty": 0, "frequency_penalty": 0.0},
+          expected=interfaces.RepetitionPenaltyConfig(
+              presence_penalty=0.0, frequency_penalty=0.0
+          ),
+      ),
+  )
+  def test_parse_repetition_penalty_config_valid(self, body, expected):
+    self.assertEqual(
+        openai_chat_completions.parse_repetition_penalty_config(body),
+        expected,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="presence_below_min",
+          body={"presence_penalty": -2.1},
+          error_regex="presence_penalty must be between -2.0 and 2.0",
+      ),
+      dict(
+          testcase_name="presence_above_max",
+          body={"presence_penalty": 2.1},
+          error_regex="presence_penalty must be between -2.0 and 2.0",
+      ),
+      dict(
+          testcase_name="frequency_below_min",
+          body={"frequency_penalty": -2.01},
+          error_regex="frequency_penalty must be between -2.0 and 2.0",
+      ),
+      dict(
+          testcase_name="frequency_above_max",
+          body={"frequency_penalty": 2.01},
+          error_regex="frequency_penalty must be between -2.0 and 2.0",
+      ),
+      dict(
+          testcase_name="presence_bool",
+          body={"presence_penalty": True},
+          error_regex="presence_penalty must be a number",
+      ),
+      dict(
+          testcase_name="frequency_bool",
+          body={"frequency_penalty": False},
+          error_regex="frequency_penalty must be a number",
+      ),
+      dict(
+          testcase_name="presence_string",
+          body={"presence_penalty": "0.5"},
+          error_regex="presence_penalty must be a number",
+      ),
+      dict(
+          testcase_name="presence_nan",
+          body={"presence_penalty": float("nan")},
+          error_regex="presence_penalty must be between -2.0 and 2.0",
+      ),
+      dict(
+          testcase_name="frequency_inf",
+          body={"frequency_penalty": float("inf")},
+          error_regex="frequency_penalty must be between -2.0 and 2.0",
+      ),
+      dict(
+          testcase_name="frequency_neg_inf",
+          body={"frequency_penalty": float("-inf")},
+          error_regex="frequency_penalty must be between -2.0 and 2.0",
+      ),
+      dict(
+          testcase_name="presence_huge_int",
+          body={"presence_penalty": 10**400},
+          error_regex="presence_penalty must be between -2.0 and 2.0",
+      ),
+  )
+  def test_parse_repetition_penalty_config_invalid(self, body, error_regex):
+    with self.assertRaisesRegex(ValueError, error_regex):
+      openai_chat_completions.parse_repetition_penalty_config(body)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="non_stream_with_penalties",
+          stream=False,
+          extra_fields={"presence_penalty": 0.6, "frequency_penalty": -0.4},
+          expected_config=interfaces.RepetitionPenaltyConfig(
+              presence_penalty=0.6, frequency_penalty=-0.4
+          ),
+      ),
+      dict(
+          testcase_name="stream_with_penalties",
+          stream=True,
+          extra_fields={"presence_penalty": 1.0, "frequency_penalty": 0.5},
+          expected_config=interfaces.RepetitionPenaltyConfig(
+              presence_penalty=1.0, frequency_penalty=0.5
+          ),
+      ),
+      dict(
+          testcase_name="non_stream_without_penalties",
+          stream=False,
+          extra_fields={},
+          expected_config=None,
+      ),
+      dict(
+          testcase_name="stream_without_penalties",
+          stream=True,
+          extra_fields={},
+          expected_config=None,
+      ),
+  )
+  def test_chat_completions_repetition_penalty_forwarding(
+      self, stream, extra_fields, expected_config
+  ):
+    mock_conv = mock.create_autospec(
+        interfaces.AbstractConversation, instance=True
+    )
+    mock_conv.__enter__.return_value = mock_conv
+    mock_conv.__exit__.return_value = False
+    msg = mock_litert_lm.Message.from_json({
+        "role": "assistant",
+        "content": [{"type": "text", "text": "Hi"}],
+    })
+    mock_conv.send_message_stream.return_value = iter([msg])
+    mock_conv.get_benchmark_info.return_value = interfaces.BenchmarkInfo(
+        init_time_in_second=0.0,
+        time_to_first_token_in_second=0.0,
+        last_prefill_token_count=10,
+        last_prefill_tokens_per_second=100.0,
+        last_decode_token_count=5,
+        last_decode_tokens_per_second=50.0,
+    )
+
+    mock_engine_instance = mock.create_autospec(
+        interfaces.AbstractEngine, instance=True
+    )
+    mock_engine_instance.create_conversation.return_value = mock_conv
+    self.enter_context(
+        mock.patch.object(
+            openai_handler.OpenAIHandler,
+            "_get_engine",
+            autospec=True,
+            return_value=mock_engine_instance,
+        )
+    )
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      payload = {
+          "model": "gemma3-1b",
+          "messages": [{"role": "user", "content": "Hello"}],
+          "stream": stream,
+          **extra_fields,
+      }
+      req = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/chat/completions",
+          data=json.dumps(payload).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with urllib.request.urlopen(req) as response:
+        self.assertEqual(response.getcode(), 200)
+        raw_body = response.read().decode("utf-8")
+
+      if stream:
+        self.assertIn("data: [DONE]", raw_body)
+        self.assertIn('"content": "Hi"', raw_body)
+      else:
+        resp_body = json.loads(raw_body)
+        self.assertEqual(resp_body["choices"][0]["message"]["content"], "Hi")
+
+      self.assertEqual(
+          mock_conv.send_message_stream.call_args.kwargs[
+              "repetition_penalty_config"
+          ],
+          expected_config,
+      )
+    finally:
+      server.close_conversation()
+      server.shutdown()
+      thread.join()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="presence_penalty_out_of_range",
+          extra_fields={"presence_penalty": 2.5},
+      ),
+      dict(
+          testcase_name="frequency_penalty_out_of_range",
+          extra_fields={"frequency_penalty": -2.5},
+      ),
+      dict(
+          testcase_name="presence_penalty_invalid_type",
+          extra_fields={"presence_penalty": "high"},
+      ),
+      dict(
+          testcase_name="frequency_penalty_bool",
+          extra_fields={"frequency_penalty": True},
+      ),
+  )
+  def test_chat_completions_invalid_penalty_returns_400(self, extra_fields):
+    mock_engine_instance = mock.create_autospec(
+        interfaces.AbstractEngine, instance=True
+    )
+    self.enter_context(
+        mock.patch.object(
+            openai_handler.OpenAIHandler,
+            "_get_engine",
+            autospec=True,
+            return_value=mock_engine_instance,
+        )
+    )
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      req = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/chat/completions",
+          data=json.dumps({
+              "model": "gemma3-1b",
+              "messages": [{"role": "user", "content": "Hello"}],
+              "stream": False,
+              **extra_fields,
+          }).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with self.assertRaises(urllib.error.HTTPError) as cm:
+        urllib.request.urlopen(req)
+      self.assertEqual(cm.exception.code, 400)
+      error_body = json.loads(cm.exception.read().decode("utf-8"))["error"]
+      self.assertIn("Invalid penalty parameters", error_body["message"])
+    finally:
       server.shutdown()
       thread.join()
 

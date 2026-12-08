@@ -101,12 +101,12 @@ def _execute_prompt(
     if prompt:
       content.append({"type": "text", "text": prompt})
 
-    stream = conversation.send_message_async({
+    stream = conversation.send_message_stream({
         "role": "user",
         "content": content,
     })
   else:
-    stream = conversation.send_message_async(prompt)
+    stream = conversation.send_message_stream(prompt)
 
   try:
     for chunk in stream:
@@ -136,7 +136,7 @@ def _execute_prompt(
 def _execute_raw_prompt(session: litert_lm.AbstractSession, prompt: str):
   """Executes a single raw prompt and prints the result."""
   session.run_prefill([prompt])
-  stream = session.run_decode_async()
+  stream = session.run_decode_stream()
   try:
     for chunk in stream:
       if chunk.texts:

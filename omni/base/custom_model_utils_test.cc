@@ -20,9 +20,13 @@
 #include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
+#include "runtime/proto/any2any_metadata.pb.h"
 #include "runtime/proto/any2any_model_type.pb.h"
 #include "runtime/proto/image_gen_model_type.pb.h"
+#include "runtime/proto/speech2text_metadata.pb.h"
 #include "runtime/proto/speech2text_model_type.pb.h"
+#include "runtime/proto/text2image_metadata.pb.h"
+#include "runtime/proto/text2speech_metadata.pb.h"
 #include "runtime/proto/text2speech_model_type.pb.h"
 #include "support/util/test_utils.h"  // IWYU pragma: keep for ASSERT_OK
 
@@ -125,6 +129,58 @@ TEST(CustomModelUtilsTest, UnpackCustomModelRejectsCorruptPayload) {
   EXPECT_THAT(UnpackCustomModel<lm::proto::Flux2Params>(model_type),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("Failed to unpack")));
+}
+
+TEST(CustomModelUtilsTest, ResolveAndUnpackCustomMetadataCases) {
+  // Null metadata uses default_custom.
+  lm::proto::MiniCpmO def_any2any;
+  def_any2any.set_llm_hidden_size(256);
+  ASSERT_OK_AND_ASSIGN(
+      auto resolved_default,
+      (ResolveAndUnpackCustomMetadata<lm::proto::Any2AnyMetadata,
+                                      lm::proto::MiniCpmO>(
+          /*metadata=*/nullptr, def_any2any)));
+  EXPECT_EQ(resolved_default.custom.llm_hidden_size(), 256);
+
+  // Provided Text2SpeechMetadata merges and unpacks existing custom proto.
+  lm::proto::Text2SpeechMetadata tts_in;
+  tts_in.add_supported_languages("ko-KR");
+  lm::proto::Kokoro kokoro_in;
+  kokoro_in.set_voice_name("kf_alpha");
+  ASSERT_TRUE(tts_in.mutable_tts_model_type()->mutable_custom_model()->PackFrom(
+      kokoro_in));
+  ASSERT_OK_AND_ASSIGN(
+      auto resolved_tts,
+      (ResolveAndUnpackCustomMetadata<lm::proto::Text2SpeechMetadata,
+                                      lm::proto::Kokoro>(&tts_in)));
+  EXPECT_THAT(resolved_tts.metadata.supported_languages(),
+              testing::ElementsAre("ko-KR"));
+  EXPECT_EQ(resolved_tts.custom.voice_name(), "kf_alpha");
+
+  // Text2ImageMetadata and Speech2TextMetadata auto-discovery overloads.
+  lm::proto::Flux2Params def_flux;
+  def_flux.set_img_size(256);
+  ASSERT_OK_AND_ASSIGN(
+      auto resolved_t2i,
+      (ResolveAndUnpackCustomMetadata<lm::proto::Text2ImageMetadata,
+                                      lm::proto::Flux2Params>(
+          /*metadata=*/nullptr, def_flux)));
+  EXPECT_EQ(resolved_t2i.custom.img_size(), 256);
+
+  lm::proto::Kokoro def_asr_custom;
+  def_asr_custom.set_voice_name("asr_default");
+  ASSERT_OK_AND_ASSIGN(
+      auto resolved_asr,
+      (ResolveAndUnpackCustomMetadata<lm::proto::Speech2TextMetadata,
+                                      lm::proto::Kokoro>(
+          /*metadata=*/nullptr, def_asr_custom)));
+  EXPECT_EQ(resolved_asr.custom.voice_name(), "asr_default");
+
+  // Mismatched metadata proto type is rejected with InvalidArgumentError.
+  EXPECT_THAT((ResolveAndUnpackCustomMetadata<lm::proto::Any2AnyMetadata,
+                                              lm::proto::MiniCpmO>(&tts_in)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Text2SpeechMetadata")));
 }
 
 }  // namespace

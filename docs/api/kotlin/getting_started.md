@@ -21,7 +21,7 @@ suspend fun main() {
     engine.createConversation().use { conversation ->
       while (true) {
         print("\n>>> ")
-        conversation.sendMessageAsync(readln()).collect { print(it) }
+        conversation.sendMessageStream(readln()).collect { print(it) }
       }
     }
   }
@@ -131,6 +131,97 @@ val engineConfig = EngineConfig(
 )
 ```
 
+#### Delivering the model on Android with Play for On-device AI
+
+`.litertlm` models are often hundreds of MB or more, so a released Android app
+usually does not bundle the model in its APK. Google Play can deliver the model
+to users' devices with
+[Play for On-device AI](https://developer.android.com/google/play/on-device-ai):
+put the model file in an AI pack module (under `src/main/assets/`), add the
+module to your app bundle, and use the `AiPackManager` API from the Play AI
+delivery library at runtime. Each AI pack can be up to 1.5 GB of compressed
+download size. See the Play documentation for the project setup, overall app
+size limits, and device targeting.
+
+`EngineConfig` takes a file path, so choose the delivery mode accordingly:
+
+-   **`fast-follow` or `on-demand` (recommended)**: Play extracts the pack into
+    the app's internal storage. Once the pack status is `COMPLETED`,
+    `getPackLocation(pack)?.assetsPath()` returns the directory that contains
+    the model file, and you can pass the file path directly to `EngineConfig`.
+-   **`install-time`**: The pack is installed as an APK and its assets are only
+    readable as streams through `AssetManager`, with no file path.
+    `getPackLocation(pack)?.assetsPath()` returns `null` for these packs. To use
+    one, you would need to copy the model into app storage (e.g.,
+    `context.filesDir`) first, which keeps two copies of the model on the
+    device.
+
+Files in the pack directory should not be modified, so set `cacheDir` to a
+writable directory such as `context.cacheDir.path`. Otherwise, the engine places
+its cache files next to the model, inside the pack directory.
+
+```kotlin
+import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Engine
+import com.google.ai.edge.litertlm.EngineConfig
+import com.google.android.play.core.aipacks.AiPackManagerFactory
+import com.google.android.play.core.aipacks.AiPackState
+import com.google.android.play.core.aipacks.AiPackStateUpdateListener
+import com.google.android.play.core.aipacks.model.AiPackStatus
+import java.io.File
+
+val packName = "model_pack" // The name of your AI pack.
+val modelFileName = "model.litertlm" // In the pack's src/main/assets/.
+val aiPackManager = AiPackManagerFactory.getInstance(context.applicationContext)
+
+fun createEngine(assetsPath: String): Engine {
+    val engineConfig = EngineConfig(
+        modelPath = File(assetsPath, modelFileName).path,
+        backend = Backend.CPU(),
+        // Keep cache files out of the pack directory.
+        cacheDir = context.cacheDir.path,
+    )
+    // Remember to call engine.initialize() on a background thread.
+    return Engine(engineConfig)
+}
+
+// `getPackLocation` returns null until the pack has been downloaded.
+val assetsPath = aiPackManager.getPackLocation(packName)?.assetsPath()
+if (assetsPath != null) {
+    val engine = createEngine(assetsPath)
+    // ... Initialize and use the engine ...
+} else {
+    aiPackManager.registerListener(object : AiPackStateUpdateListener {
+        override fun onStateUpdate(state: AiPackState) {
+            if (state.name() != packName) return
+            when (state.status()) {
+                AiPackStatus.COMPLETED -> {
+                    aiPackManager.unregisterListener(this)
+                    val path =
+                        aiPackManager.getPackLocation(packName)?.assetsPath() ?: return
+                    val engine = createEngine(path)
+                    // ... Initialize and use the engine ...
+                }
+                AiPackStatus.FAILED, AiPackStatus.CANCELED -> {
+                    aiPackManager.unregisterListener(this)
+                    // Handle the error, e.g., with state.errorCode().
+                }
+                else -> {
+                    // Show progress with state.bytesDownloaded() and
+                    // state.totalBytesToDownload().
+                }
+            }
+        }
+    })
+    // Requests the download. This fails if the app is not in the foreground.
+    aiPackManager.fetch(listOf(packName))
+}
+```
+
+Downloads can also wait for Wi-Fi or for user confirmation (`WAITING_FOR_WIFI`
+and `REQUIRES_USER_CONFIRMATION` statuses). See the Play documentation for how
+to handle these states with `showConfirmationDialog`.
+
 ### 3. Create a Conversation
 
 Once the engine is initialized, create a `Conversation` instance. You can
@@ -178,12 +269,16 @@ There are three ways to send messages:
 -   **`sendMessage(contents, extraContext): Message`**: Synchronous call that
     blocks until the model returns a complete response. This is simpler for
     basic request/response interactions.
--   **`sendMessageAsync(contents, callback, extraContext)`**: Asynchronous call
-    for streaming responses. This is better for long-running requests or when
-    you want to display the response as it's being generated.
--   **`sendMessageAsync(contents, extraContext): Flow<Message>`**: Asynchronous
-    call that returns a Kotlin Flow for streaming responses. This is the
-    recommended approach for Coroutine users.
+-   **`sendMessageStream(contents, callback, extraContext)`**: Streaming call
+    that returns right away and streams the response to a callback. This is
+    better for long-running requests or when you want to display the response
+    as it's being generated.
+-   **`sendMessageStream(contents, extraContext): Flow<Message>`**: Streaming
+    call that returns a Kotlin Flow of the response. This is the recommended
+    approach for Coroutine users.
+
+`sendMessageStream` was named `sendMessageAsync` before. `sendMessageAsync` is
+deprecated and will be removed in a later release.
 
 **Synchronous Example:**
 
@@ -194,9 +289,9 @@ import com.google.ai.edge.litertlm.Message
 print(conversation.sendMessage("What is the capital of France?"))
 ```
 
-**Asynchronous Example with callback:**
+**Streaming Example with callback:**
 
-Use `sendMessageAsync` to send a message to the model and receive responses
+Use `sendMessageStream` to send a message to the model and receive responses
 through a callback.
 
 ```kotlin
@@ -220,13 +315,13 @@ val callback = object : MessageCallback {
     }
 }
 
-conversation.sendMessageAsync("What is the capital of France?", callback)
+conversation.sendMessageStream("What is the capital of France?", callback)
 ```
 
-**Asynchronous Example with Flow:**
+**Streaming Example with Flow:**
 
-Use `sendMessageAsync` (without the callback arg) to send a message to the model
-and receive responses through a Kotlin Flow.
+Use `sendMessageStream` (without the callback arg) to send a message to the
+model and receive responses through a Kotlin Flow.
 
 ```kotlin
 import com.google.ai.edge.litertlm.Content
@@ -235,7 +330,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 
 // Within a coroutine scope
-conversation.sendMessageAsync("What is the capital of France?")
+conversation.sendMessageStream("What is the capital of France?")
     .catch { ... } // Error during streaming
     .collect { print(it.toString()) }
 ```
@@ -257,7 +352,7 @@ turn has none. `finishReason` is one of:
 More values may be added, so treat unknown ones as the end of the turn too.
 
 ```kotlin
-conversation.sendMessageAsync("What is the capital of France?").collect { message ->
+conversation.sendMessageStream("What is the capital of France?").collect { message ->
     if (message.finishReason == null) {
         print(message)
     } else {
@@ -423,7 +518,7 @@ val conversation = engine.createConversation(
 )
 
 // Send messages that might trigger the tool
-conversation.sendMessageAsync("What's the weather like in London?", callback)
+conversation.sendMessageStream("What's the weather like in London?", callback)
 ```
 
 The model will decide when to call the tool based on the conversation. The
@@ -497,8 +592,8 @@ You can pass extra context variables to the prompt template for rendering.
 This allows you to customize the model's behavior based on dynamic values.
 
 `extraContext` is an optional `Map<String, Any>` that can be passed to
-`sendMessage` and `sendMessageAsync`. These variables are merged with the extra
-context provided in the `Preface` (if any), with keys in the message-level
+`sendMessage` and `sendMessageStream`. These variables are merged with the
+extra context provided in the `Preface` (if any), with keys in the message-level
 context overwriting those in the `Preface`.
 
 ```kotlin
@@ -510,8 +605,8 @@ val extraContext = mapOf(
 // Synchronous
 val response = conversation.sendMessage("Hello!", extraContext = extraContext)
 
-// Asynchronous with Flow
-conversation.sendMessageAsync("Hello!", extraContext = extraContext)
+// Streaming with Flow
+conversation.sendMessageStream("Hello!", extraContext = extraContext)
     .collect { ... }
 ```
 

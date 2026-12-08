@@ -339,6 +339,18 @@ absl::Status SetNpuOptions(const NpuOptions& npu_options,
                            litert::Options& options);
 #endif  // !defined(LITERT_DISABLE_NPU)
 
+// Applies Apple CoreAI runtime options
+// (`litert::apple_coreai::AppleCoreAiOptions`) to `options` for NPU execution:
+// sets `ComputeUnit` from `executor_settings.GetAppleCoreAiComputeUnit()`
+// (`kNeuralEngine` if unset), plumbs `executor_settings.GetCacheDir()` (and
+// sets `keep_model_cache = true` when a cache directory is configured), applies
+// any CLI overrides from LiteRT's `apple_coreai_flags`
+// (`UpdateAppleCoreAiOptionsFromFlags`), and ensures any non-empty model cache
+// directory exists on disk. A no-op unless built with
+// LITERT_LM_APPLE_COREAI_ENABLED (the `enable_apple_coreai_backend` flag).
+absl::Status SetAppleCoreAiOptions(
+    const ExecutorSettingsBase& executor_settings, litert::Options& options);
+
 // Set the CPU weight cache options for XNNPACK.
 // Args:
 //   - weight_cache_file: An optional weight cache file path.
@@ -454,13 +466,22 @@ absl::Status SetExternalWeightOptions(ModelResources& resources,
       resources, TfLiteModelTypeToWireString(model_type), compilation_options);
 }
 
-// Returns true if the TFLite model contains an SDPA composite op
-// ("odml.scaled_dot_product_attention" or "odml.sdpa_transposed").
-bool ModelContainsSdpa(const tflite::Model* model);
+// Result of inspecting a model's SDPA ops.
+struct ModelSdpaOps {
+  // True if the model contains "odml.scaled_dot_product_attention" or
+  // "odml.sdpa_transposed".
+  bool has_sdpa = false;
+  // True if the model contains "odml.fused_sdpa_cache_update".
+  bool has_fused_sdpa_cache_update = false;
+};
 
-// Returns true if the main text decoder (prefill/decode) model in resources
-// contains an SDPA composite op.
-bool ModelResourcesContainSdpa(ModelResources& resources);
+// Inspects the TFLite model in a single pass and reports which SDPA custom or
+// StableHLO composite ops are present.
+ModelSdpaOps GetModelSdpaOps(const tflite::Model* model);
+
+// Inspects the main text decoder (prefill/decode) model in resources in a
+// single pass and reports which SDPA ops are present.
+ModelSdpaOps GetModelResourcesSdpaOps(ModelResources& resources);
 
 // Initializes the embedding lookup and per-layer embedding lookup managers from
 // the given model resources and environment.

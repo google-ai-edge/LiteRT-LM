@@ -35,6 +35,22 @@ except ImportError:
   from runtime.proto import llm_metadata_pb2
 
 
+def sanitize_reason_phrase(message: str) -> str:
+  """Returns `message` as a single-line Latin-1 HTTP reason phrase.
+
+  HTTP status reason-phrases must be single-line Latin-1 (RFC 9112), whereas
+  C++ runtime errors may contain newlines and Unicode (e.g. '└').
+
+  Args:
+    message: The error message.
+  """
+  return (
+      " ".join(message.splitlines())
+      .encode("latin-1", errors="replace")
+      .decode("latin-1")
+  )
+
+
 class LiteRTLMServer(http.server.HTTPServer):
   """Custom HTTP server tracking persistent LiteRT-LM engine lifecycles.
 
@@ -161,13 +177,7 @@ class CORSRequestHandler(http.server.BaseHTTPRequestHandler):
     if message is not None:
       if explain is None:
         explain = message
-      # HTTP status reason-phrases must be single-line Latin-1 (RFC 9112),
-      # whereas C++ runtime errors may contain newlines and Unicode (e.g. '└').
-      message = (
-          " ".join(message.splitlines())
-          .encode("latin-1", errors="replace")
-          .decode("latin-1")
-      )
+      message = sanitize_reason_phrase(message)
     super().send_error(code, message, explain)
 
 

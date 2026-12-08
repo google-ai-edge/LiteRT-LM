@@ -76,6 +76,48 @@ cc_test(
 )
 
 cc_library(
+    name = "leased_session",
+    srcs = ["leased_session.cc"],
+    hdrs = ["leased_session.h"],
+    deps = [
+        ":multi_staged_session",
+        ":omni_session",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/functional:any_invocable",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "//omni/base:io_types",
+        "//omni/base:model_resources",
+        "//omni/base:stage",
+        "//runtime/framework:threadpool",
+        "//support/tokenizer",
+    ],
+)
+
+cc_test(
+    name = "leased_session_test",
+    srcs = ["leased_session_test.cc"],
+    deps = [
+        ":leased_session",
+        ":omni_session",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "//omni/base:io_types",
+        "//omni/base:model_resources",
+        "//omni/base:stage",
+        "//support/util:test_utils",
+    ],
+)
+
+cc_library(
     name = "omni_engine_header",
     hdrs = ["omni_engine.h"],
     deps = [

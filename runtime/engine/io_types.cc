@@ -249,6 +249,19 @@ absl::Status BenchmarkInfo::TimeDecodeTurnEnd(uint64_t num_decode_tokens) {
   return absl::OkStatus();
 }
 
+void BenchmarkInfo::TimeInitToFirstTokenEnd() {
+  if (init_to_first_token_duration_.has_value()) {
+    return;
+  }
+  const auto it =
+      start_time_map_.find(std::string(InitPhaseToString(InitPhase::kTotal)));
+  if (it == start_time_map_.end()) {
+    return;
+  }
+  init_to_first_token_duration_ =
+      ToAbslDuration(std::chrono::steady_clock::now() - it->second);
+}
+
 absl::Status BenchmarkInfo::TimeTextToTokenIdsStart() {
   const std::string phase_name =
       absl::StrCat("text_to_token_ids:", text_to_token_ids_turn_index_);
@@ -366,6 +379,10 @@ double BenchmarkInfo::GetTimeToFirstToken() const {
   return first_decode_token_seconds + first_prefill_token_seconds;
 }
 
+absl::Duration BenchmarkInfo::GetInitToFirstTokenTime() const {
+  return init_to_first_token_duration_.value_or(absl::ZeroDuration());
+}
+
 absl::Duration BenchmarkInfo::GetTotalInitTime() const {
   const auto total =
       init_phases_.find(std::string(InitPhaseToString(InitPhase::kTotal)));
@@ -438,6 +455,12 @@ std::ostream& operator<<(std::ostream& os, const BenchmarkInfo& info) {
   os << "--------------------------------------------------" << std::endl;
   os << "  Time to first token: " << info.GetTimeToFirstToken() << " s"
      << std::endl;
+  if (const absl::Duration init_to_first_token =
+          info.GetInitToFirstTokenTime();
+      init_to_first_token > absl::ZeroDuration()) {
+    os << "  Init to first token: "
+       << absl::ToDoubleSeconds(init_to_first_token) << " s" << std::endl;
+  }
 
   os << "--------------------------------------------------" << std::endl;
   os << "  Prefill Turns (Total " << info.GetTotalPrefillTurns()

@@ -12,8 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Sequence
+import ctypes
+from importlib import resources
 import os
 import pathlib
+import platform as platform_module
+import sys
+import types
 from unittest import mock
 import warnings
 
@@ -249,6 +255,18 @@ class EngineTest(LiteRtLmTestBase):
       self.assertNotEqual(cpu_4, cpu_2)
     with self.subTest("CPU vs GPU inequality"):
       self.assertNotEqual(cpu_4, gpu)
+
+  def test_backend_custom(self):
+    custom_a = litert_lm.Backend.CUSTOM("my_custom_cpu")
+    custom_a_upper = litert_lm.Backend.CUSTOM(" MY_CUSTOM_CPU ")
+    custom_b = litert_lm.Backend.CUSTOM("my_custom_gpu")
+    self.assertEqual(custom_a.get_name(), "my_custom_cpu")
+    self.assertEqual(custom_a, custom_a_upper)
+    self.assertNotEqual(custom_a, custom_b)
+    self.assertNotEqual(custom_a, litert_lm.Backend.CPU())
+    self.assertNotEqual(custom_b, litert_lm.Backend.GPU())
+    with self.assertRaises(ValueError):
+      litert_lm.Backend.CUSTOM("   ")
 
   def test_engine_init_with_cpu_thread_counts(self):
     lib = litert_lm._ffi._get_lib()
@@ -609,10 +627,10 @@ class EngineTest(LiteRtLmTestBase):
           conversation.send_message("Hello world!")
         mock_set_visual_token_budget.assert_called_once_with(mock.ANY, 70)
 
-      with self.subTest("send_message_async"):
+      with self.subTest("send_message_stream"):
         mock_set_visual_token_budget.reset_mock()
         with engine.create_conversation(visual_token_budget=70) as conversation:
-          self._extract_text(conversation.send_message_async("Hello world!"))
+          self._extract_text(conversation.send_message_stream("Hello world!"))
         mock_set_visual_token_budget.assert_called_once_with(mock.ANY, 70)
 
   @mock.patch("sys.platform", "win32")
@@ -647,81 +665,156 @@ class EngineTest(LiteRtLmTestBase):
 
             mock_set_dir.assert_called_once_with(mock.ANY, "my_custom_dir")
 
+  @mock.patch("sys.platform", "win32")
+  def test_benchmark_init_with_npu_backend(self):
+    lib = litert_lm._ffi._get_lib()
+    if hasattr(lib, "litert_lm_engine_settings_set_litert_dispatch_lib_dir"):
+      orig_set_dir = lib.litert_lm_engine_settings_set_litert_dispatch_lib_dir
+
+      mock_ov = mock.MagicMock()
+      mock_ov.__file__ = "path/to/openvino/__init__.py"
+      mock_ov.Core.return_value.available_devices = ["CPU", "NPU"]
+
+      with mock.patch.object(
+          lib,
+          "litert_lm_engine_settings_set_litert_dispatch_lib_dir",
+          autospec=True,
+          side_effect=orig_set_dir,
+      ) as mock_set_dir:
+        with mock.patch.dict("sys.modules", {"openvino": mock_ov}):
+          with mock.patch("importlib.resources.files") as unused_mock_files:
+            try:
+              npu = litert_lm.Backend.NPU(
+                  litert_dispatch_lib_dir="my_custom_dir"
+              )
+              litert_lm.Benchmark(
+                  self.model_path,
+                  npu,
+                  prefill_tokens=10,
+                  decode_tokens=10,
+                  cache_dir=":nocache",
+              ).run()
+            except RuntimeError:
+              pass
+
+            mock_set_dir.assert_called_once_with(mock.ANY, "my_custom_dir")
+
+  def test_benchmark_init_with_npu_backend_empty_dir(self):
+    lib = litert_lm._ffi._get_lib()
+    if hasattr(lib, "litert_lm_engine_settings_set_litert_dispatch_lib_dir"):
+      orig_set_dir = lib.litert_lm_engine_settings_set_litert_dispatch_lib_dir
+
+      with mock.patch.object(
+          lib,
+          "litert_lm_engine_settings_set_litert_dispatch_lib_dir",
+          autospec=True,
+          side_effect=orig_set_dir,
+      ) as mock_set_dir:
+        try:
+          npu = litert_lm.Backend.NPU(litert_dispatch_lib_dir="")
+          litert_lm.Benchmark(
+              self.model_path,
+              npu,
+              prefill_tokens=10,
+              decode_tokens=10,
+              cache_dir=":nocache",
+          ).run()
+        except RuntimeError:
+          pass
+
+        mock_set_dir.assert_not_called()
+
   @mock.patch("sys.platform", "linux")
   def test_npu_backend_non_windows(self):
     with self.assertRaisesRegex(
         RuntimeError,
-        "NPU is supported only for Intel OpenVINO on Windows. Current"
-        " platform is 'linux'.",
+        r"NPU is supported only for NVIDIA TensorRT-RTX and on Windows \(Intel"
+        r" OpenVINO on x64, Qualcomm on ARM64\). NVIDIA's dispatch library or"
+        r" driver was not found. Current platform is 'linux'.",
     ):
       litert_lm.Backend.NPU()
 
   @mock.patch("sys.platform", "win32")
-  def test_npu_backend_windows_no_openvino(self):
+  @mock.patch.object(
+      platform_module, "machine", autospec=True, return_value="AMD64"
+  )
+  def test_npu_backend_windows_no_openvino(self, unused_mock_machine):
     with mock.patch.dict("sys.modules", {"openvino": None}):
       with self.assertRaisesRegex(
           RuntimeError,
-          "NPU is supported only for Intel OpenVINO on Windows. Failed to"
+          "NVIDIA's dispatch library or driver was not found. Failed to"
           " import the 'openvino' package. Please ensure 'openvino' is"
           " installed.",
       ):
         litert_lm.Backend.NPU()
 
   @mock.patch("sys.platform", "win32")
-  def test_npu_backend_windows_openvino_no_npu(self):
+  @mock.patch.object(
+      platform_module, "machine", autospec=True, return_value="AMD64"
+  )
+  def test_npu_backend_windows_openvino_no_npu(self, unused_mock_machine):
     mock_ov = mock.MagicMock()
     mock_ov.Core.return_value.available_devices = ["CPU", "GPU"]
     with mock.patch.dict("sys.modules", {"openvino": mock_ov}):
       with self.assertRaisesRegex(
           RuntimeError,
-          "NPU is supported only for Intel OpenVINO on Windows. No NPU"
+          "NVIDIA's dispatch library or driver was not found. No NPU"
           r" device detected by OpenVINO \(available devices: \['CPU',"
           r" 'GPU'\]\).",
       ):
         litert_lm.Backend.NPU()
 
   @mock.patch("sys.platform", "win32")
-  def test_npu_backend_windows_openvino_with_npu(self):
+  @mock.patch.object(
+      platform_module, "machine", autospec=True, return_value="AMD64"
+  )
+  def test_npu_backend_windows_openvino_with_npu(self, unused_mock_machine):
     mock_ov = mock.MagicMock()
     mock_ov.__file__ = "path/to/openvino/__init__.py"
     mock_ov.Core.return_value.available_devices = ["CPU", "NPU"]
 
-    mock_path = mock.MagicMock()
-    mock_path.__truediv__.return_value = "mocked_resolved_path"
+    package_dir = pathlib.Path(self.create_tempdir().full_path)
 
     with (
         mock.patch.dict("sys.modules", {"openvino": mock_ov}),
         mock.patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True),
-        mock.patch("importlib.resources.files") as mock_files,
+        mock.patch.object(
+            resources, "files", autospec=True, return_value=package_dir
+        ) as mock_files,
     ):
-      mock_files.return_value = mock_path
       npu = litert_lm.Backend.NPU()
 
-      mock_files.assert_called_once_with(
+      mock_files.assert_called_with(
           "litert_lm"
       )
-      mock_path.__truediv__.assert_called_once_with(
-          "vendors/intel_openvino/dispatch/"
+      self.assertEqual(
+          npu.litert_dispatch_lib_dir,
+          str(package_dir / "vendors/intel_openvino/dispatch/"),
       )
-      self.assertEqual(npu.litert_dispatch_lib_dir, "mocked_resolved_path")
       expected_libs_dir = os.path.join("path/to/openvino", "libs")
       self.assertEqual(
           os.environ["PATH"], f"/usr/bin{os.pathsep}{expected_libs_dir}"
       )
 
   @mock.patch("sys.platform", "win32")
-  def test_npu_backend_windows_openvino_path_deduplication(self):
+  @mock.patch.object(
+      platform_module, "machine", autospec=True, return_value="AMD64"
+  )
+  def test_npu_backend_windows_openvino_path_deduplication(
+      self, unused_mock_machine
+  ):
     mock_ov = mock.MagicMock()
     mock_ov.__file__ = "path/to/openvino/__init__.py"
     mock_ov.Core.return_value.available_devices = ["CPU", "NPU"]
 
-    mock_path = mock.MagicMock()
-    mock_path.__truediv__.return_value = "mocked_resolved_path"
+    package_dir = pathlib.Path(self.create_tempdir().full_path)
     expected_libs_dir = os.path.join("path/to/openvino", "libs")
 
     with (
         mock.patch.dict("sys.modules", {"openvino": mock_ov}),
-        mock.patch("importlib.resources.files", return_value=mock_path),
+        mock.patch.object(
+            resources, "files", autospec=True, return_value=package_dir
+        ),
     ):
       with mock.patch.dict(os.environ, {}, clear=True):
         litert_lm.Backend.NPU()
@@ -739,6 +832,390 @@ class EngineTest(LiteRtLmTestBase):
             os.environ["PATH"],
             f"{prefix_match_dir}{os.pathsep}{expected_libs_dir}",
         )
+
+  def _install_nvidia_dispatch_lib(self) -> pathlib.Path:
+    """Returns a directory with NVIDIA's dispatch library installed."""
+    lib_dir = pathlib.Path(self.create_tempdir().full_path)
+    (lib_dir / "libLiteRtDispatch_Nvidia.so").touch()
+    return lib_dir
+
+  def _install_nvidia_sdk(self, lib_dir: pathlib.Path | None) -> None:
+    """Installs an ai_edge_litert_sdk_nvidia package that holds `lib_dir`."""
+    self.enter_context(
+        mock.patch.dict(
+            sys.modules,
+            {
+                "ai_edge_litert_sdk_nvidia": types.SimpleNamespace(
+                    get_dispatch_lib_dir=lambda: lib_dir
+                )
+            },
+        )
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="linux",
+          platform="linux",
+          driver_lib="libcuda.so.1",
+      ),
+      dict(
+          testcase_name="windows",
+          platform="win32",
+          driver_lib="nvcuda.dll",
+      ),
+  )
+  def test_npu_backend_finds_nvidia(self, platform: str, driver_lib: str):
+    lib_dir = self._install_nvidia_dispatch_lib()
+    self._install_nvidia_sdk(lib_dir)
+
+    with (
+        mock.patch.object(sys, "platform", platform),
+        mock.patch.object(ctypes, "CDLL", autospec=True) as mock_cdll,
+    ):
+      npu = litert_lm.Backend.NPU()
+
+    self.assertEqual(npu.litert_dispatch_lib_dir, str(lib_dir))
+    mock_cdll.assert_called_once_with(driver_lib)
+
+  def test_npu_backend_nvidia_sdk_without_libs(self):
+    self._install_nvidia_sdk(None)
+
+    with (
+        mock.patch.object(sys, "platform", "linux"),
+        mock.patch.object(ctypes, "CDLL", autospec=True) as mock_cdll,
+        self.assertRaisesRegex(
+            RuntimeError,
+            "NVIDIA's dispatch library or driver was not found. Current"
+            " platform is 'linux'.",
+        ),
+    ):
+      litert_lm.Backend.NPU()
+
+    mock_cdll.assert_not_called()
+
+  def test_npu_backend_prefers_nvidia_to_openvino(self):
+    lib_dir = self._install_nvidia_dispatch_lib()
+    self._install_nvidia_sdk(lib_dir)
+    fake_openvino = types.SimpleNamespace(
+        __file__="path/to/openvino/__init__.py",
+        Core=lambda: types.SimpleNamespace(available_devices=["CPU", "NPU"]),
+    )
+
+    with (
+        mock.patch.object(sys, "platform", "win32"),
+        mock.patch.dict(sys.modules, {"openvino": fake_openvino}),
+        mock.patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True),
+        mock.patch.object(ctypes, "CDLL", autospec=True),
+    ):
+      npu = litert_lm.Backend.NPU()
+      path = os.environ["PATH"]
+
+    self.assertEqual(npu.litert_dispatch_lib_dir, str(lib_dir))
+    self.assertEqual(path, "/usr/bin")
+
+  def test_npu_backend_nvidia_without_driver(self):
+    self._install_nvidia_sdk(self._install_nvidia_dispatch_lib())
+
+    with (
+        mock.patch.object(sys, "platform", "linux"),
+        mock.patch.object(
+            ctypes, "CDLL", autospec=True, side_effect=OSError("no such file")
+        ),
+        self.assertLogs(level="WARNING") as logs,
+        self.assertRaisesRegex(
+            RuntimeError,
+            "NVIDIA's dispatch library or driver was not found. Current"
+            " platform is 'linux'.",
+        ),
+    ):
+      litert_lm.Backend.NPU()
+
+    self.assertIn(
+        "could not load the NVIDIA driver library libcuda.so.1: no such file",
+        "\n".join(logs.output),
+    )
+
+  def test_npu_backend_explicit_dir_skips_nvidia(self):
+    self._install_nvidia_sdk(self._install_nvidia_dispatch_lib())
+
+    with mock.patch.object(ctypes, "CDLL", autospec=True) as mock_cdll:
+      npu = litert_lm.Backend.NPU(litert_dispatch_lib_dir="my_custom_dir")
+
+    self.assertEqual(npu.litert_dispatch_lib_dir, "my_custom_dir")
+    mock_cdll.assert_not_called()
+
+  def _install_pypi_package(
+      self, site_dir: pathlib.Path, name: str, files: Sequence[str]
+  ) -> None:
+    """Installs a PyPI package that holds the empty `files` in `site_dir`."""
+    dist_info_dir = site_dir / f"{name}-1.0.dist-info"
+    dist_info_dir.mkdir()
+    (dist_info_dir / "METADATA").write_text(f"Name: {name}\nVersion: 1.0\n")
+    (dist_info_dir / "RECORD").write_text(
+        "".join(f"{file},,\n" for file in files)
+    )
+    for file in files:
+      (site_dir / file).parent.mkdir(parents=True, exist_ok=True)
+      (site_dir / file).touch()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="linux_cuda_12",
+          platform="linux",
+          driver_lib="libcuda.so.1",
+          cuda_runtime_package="nvidia_cuda_runtime_cu12",
+          cuda_runtime_lib="nvidia/cuda_runtime/lib/libcudart.so.12",
+          tensorrt_rtx_package="tensorrt_rtx_cu12_libs",
+          tensorrt_rtx_lib="tensorrt_rtx_libs/libtensorrt_rtx.so.1",
+          unused_lib="tensorrt_rtx_libs/libtensorrt_onnxparser_rtx.so.1",
+      ),
+      dict(
+          testcase_name="windows_cuda_12",
+          platform="win32",
+          driver_lib="nvcuda.dll",
+          cuda_runtime_package="nvidia_cuda_runtime_cu12",
+          cuda_runtime_lib="nvidia/cuda_runtime/bin/cudart64_12.dll",
+          tensorrt_rtx_package="tensorrt_rtx_cu12_libs",
+          tensorrt_rtx_lib="tensorrt_rtx_libs/tensorrt_rtx_1_7.dll",
+          unused_lib="tensorrt_rtx_libs/tensorrt_onnxparser_rtx_1_7.dll",
+      ),
+      dict(
+          testcase_name="windows_cuda_13",
+          platform="win32",
+          driver_lib="nvcuda.dll",
+          cuda_runtime_package="nvidia_cuda_runtime",
+          cuda_runtime_lib="nvidia/cu13/bin/arm64/cudart64_13.dll",
+          tensorrt_rtx_package="tensorrt_rtx_cu13_libs",
+          tensorrt_rtx_lib="tensorrt_rtx_libs/tensorrt_rtx_1_7.dll",
+          unused_lib="tensorrt_rtx_libs/tensorrt_onnxparser_rtx_1_7.dll",
+      ),
+  )
+  def test_npu_backend_loads_nvidia_runtime_libs(
+      self,
+      platform: str,
+      driver_lib: str,
+      cuda_runtime_package: str,
+      cuda_runtime_lib: str,
+      tensorrt_rtx_package: str,
+      tensorrt_rtx_lib: str,
+      unused_lib: str,
+  ):
+    self._install_nvidia_sdk(self._install_nvidia_dispatch_lib())
+    site_dir = pathlib.Path(self.create_tempdir().full_path)
+    self._install_pypi_package(
+        site_dir, tensorrt_rtx_package, [tensorrt_rtx_lib, unused_lib]
+    )
+    self._install_pypi_package(
+        site_dir, cuda_runtime_package, [cuda_runtime_lib]
+    )
+
+    with (
+        mock.patch.object(sys, "platform", platform),
+        mock.patch.object(sys, "path", [str(site_dir), *sys.path]),
+        mock.patch.object(ctypes, "CDLL", autospec=True) as mock_cdll,
+    ):
+      litert_lm.Backend.NPU()
+
+    # TensorRT-RTX needs the CUDA runtime, so the CUDA runtime is loaded first.
+    self.assertEqual(
+        mock_cdll.mock_calls,
+        [
+            mock.call(driver_lib),
+            mock.call(str(site_dir / cuda_runtime_lib)),
+            mock.call(str(site_dir / tensorrt_rtx_lib)),
+        ],
+    )
+
+  def test_npu_backend_explicit_nvidia_dir_loads_runtime_libs(self):
+    dispatch_lib_dir = str(self._install_nvidia_dispatch_lib())
+    cuda_runtime_lib = "nvidia/cuda_runtime/lib/libcudart.so.12"
+    site_dir = pathlib.Path(self.create_tempdir().full_path)
+    self._install_pypi_package(
+        site_dir, "nvidia_cuda_runtime_cu12", [cuda_runtime_lib]
+    )
+
+    with (
+        mock.patch.object(sys, "path", [str(site_dir), *sys.path]),
+        mock.patch.object(ctypes, "CDLL", autospec=True) as mock_cdll,
+    ):
+      npu = litert_lm.Backend.NPU(litert_dispatch_lib_dir=dispatch_lib_dir)
+
+    self.assertEqual(npu.litert_dispatch_lib_dir, dispatch_lib_dir)
+    mock_cdll.assert_called_once_with(str(site_dir / cuda_runtime_lib))
+
+  def test_npu_backend_nvidia_runtime_lib_fails_to_load(self):
+    dispatch_lib_dir = str(self._install_nvidia_dispatch_lib())
+    cuda_runtime_lib = "nvidia/cuda_runtime/lib/libcudart.so.12"
+    site_dir = pathlib.Path(self.create_tempdir().full_path)
+    self._install_pypi_package(
+        site_dir, "nvidia_cuda_runtime_cu12", [cuda_runtime_lib]
+    )
+
+    with (
+        mock.patch.object(sys, "path", [str(site_dir), *sys.path]),
+        mock.patch.object(
+            ctypes, "CDLL", autospec=True, side_effect=OSError("bad library")
+        ),
+        self.assertLogs(level="WARNING") as logs,
+    ):
+      npu = litert_lm.Backend.NPU(litert_dispatch_lib_dir=dispatch_lib_dir)
+
+    self.assertEqual(npu.litert_dispatch_lib_dir, dispatch_lib_dir)
+    self.assertIn(
+        f"Could not load {site_dir / cuda_runtime_lib} of the"
+        " nvidia-cuda-runtime-cu12 package: bad library",
+        "\n".join(logs.output),
+    )
+
+  def _create_qualcomm_package_dir(
+      self, with_dispatch_lib: bool = True
+  ) -> tuple[pathlib.Path, pathlib.Path]:
+    """Returns a fake (package dir, Qualcomm dispatch lib dir) of the wheel."""
+    package_dir = pathlib.Path(self.create_tempdir().full_path)
+    dispatch_lib_dir = package_dir / "vendors" / "qualcomm" / "dispatch"
+    dispatch_lib_dir.mkdir(parents=True)
+    if with_dispatch_lib:
+      (dispatch_lib_dir / "LiteRtDispatch_Qualcomm.dll").touch()
+    return package_dir, dispatch_lib_dir
+
+  @parameterized.parameters("ARM64", "aarch64")
+  def test_npu_backend_windows_arm64_with_qualcomm_sdk(self, machine):
+    package_dir, dispatch_lib_dir = self._create_qualcomm_package_dir()
+    qnn_lib_dir = pathlib.Path(self.create_tempdir().full_path)
+    (qnn_lib_dir / "QnnHtp.dll").touch()
+    fake_sdk = types.SimpleNamespace(
+        default_qualcomm_paths=lambda: (qnn_lib_dir, "skel_v73;skel_v75")
+    )
+
+    with (
+        mock.patch.object(sys, "platform", "win32"),
+        mock.patch.object(
+            platform_module, "machine", autospec=True, return_value=machine
+        ),
+        # A None entry makes the import fail: openvino must not be imported.
+        mock.patch.dict(
+            sys.modules,
+            {"openvino": None, "ai_edge_litert_sdk_qualcomm": fake_sdk},
+        ),
+        mock.patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True),
+        mock.patch.object(
+            resources, "files", autospec=True, return_value=package_dir
+        ),
+    ):
+      npu = litert_lm.Backend.NPU()
+      self.assertEqual(npu.litert_dispatch_lib_dir, str(dispatch_lib_dir))
+      self.assertEqual(os.environ["PATH"], f"{qnn_lib_dir}{os.pathsep}/usr/bin")
+      self.assertEqual(os.environ["ADSP_LIBRARY_PATH"], "skel_v73;skel_v75")
+
+      # Creating the backend again must not duplicate the environment entries,
+      # including case-insensitive duplicates on Windows.
+      os.environ["ADSP_LIBRARY_PATH"] = "SKEL_V73;SKEL_V75"
+      litert_lm.Backend.NPU()
+
+      self.assertEqual(os.environ["PATH"], f"{qnn_lib_dir}{os.pathsep}/usr/bin")
+      self.assertEqual(os.environ["ADSP_LIBRARY_PATH"], "SKEL_V73;SKEL_V75")
+
+  def test_npu_backend_windows_arm64_qnn_libs_on_path(self):
+    package_dir, dispatch_lib_dir = self._create_qualcomm_package_dir()
+    qnn_lib_dir = pathlib.Path(self.create_tempdir().full_path)
+    (qnn_lib_dir / "QnnHtp.dll").touch()
+    path = f"/usr/bin{os.pathsep}{qnn_lib_dir}"
+
+    with (
+        mock.patch.object(sys, "platform", "win32"),
+        mock.patch.object(
+            platform_module, "machine", autospec=True, return_value="ARM64"
+        ),
+        mock.patch.dict(
+            sys.modules,
+            {"openvino": None, "ai_edge_litert_sdk_qualcomm": None},
+        ),
+        mock.patch.dict(os.environ, {"PATH": path}, clear=True),
+        mock.patch.object(
+            resources, "files", autospec=True, return_value=package_dir
+        ),
+    ):
+      npu = litert_lm.Backend.NPU()
+
+      self.assertEqual(npu.litert_dispatch_lib_dir, str(dispatch_lib_dir))
+      self.assertEqual(os.environ["PATH"], path)
+      self.assertNotIn("ADSP_LIBRARY_PATH", os.environ)
+
+  def test_npu_backend_windows_arm64_qnn_libs_next_to_dispatch_lib(self):
+    package_dir, dispatch_lib_dir = self._create_qualcomm_package_dir()
+    (dispatch_lib_dir / "QnnHtp.dll").touch()
+
+    with (
+        mock.patch.object(sys, "platform", "win32"),
+        mock.patch.object(
+            platform_module, "machine", autospec=True, return_value="ARM64"
+        ),
+        mock.patch.dict(
+            sys.modules,
+            {"openvino": None, "ai_edge_litert_sdk_qualcomm": None},
+        ),
+        mock.patch.dict(os.environ, {}, clear=True),
+        mock.patch.object(
+            resources, "files", autospec=True, return_value=package_dir
+        ),
+    ):
+      npu = litert_lm.Backend.NPU()
+
+      self.assertEqual(npu.litert_dispatch_lib_dir, str(dispatch_lib_dir))
+
+  def test_npu_backend_windows_arm64_no_dispatch_lib(self):
+    # E.g. the x64 wheel installed with an x64 Python on Windows ARM64.
+    package_dir, _ = self._create_qualcomm_package_dir(with_dispatch_lib=False)
+
+    with (
+        mock.patch.object(sys, "platform", "win32"),
+        mock.patch.object(
+            platform_module, "machine", autospec=True, return_value="ARM64"
+        ),
+        mock.patch.dict(sys.modules, {"openvino": None}),
+        mock.patch.object(
+            resources, "files", autospec=True, return_value=package_dir
+        ),
+    ):
+      with self.assertRaisesRegex(
+          RuntimeError,
+          "NPU on Windows ARM64 requires the Qualcomm dispatch library"
+          " 'LiteRtDispatch_Qualcomm.dll', which was not found in",
+      ):
+        litert_lm.Backend.NPU()
+
+  @parameterized.named_parameters(
+      ("sdk_not_installed", None),
+      ("sdk_without_default_qualcomm_paths", types.SimpleNamespace()),
+      (
+          "sdk_without_libs_for_this_device",
+          types.SimpleNamespace(default_qualcomm_paths=lambda: None),
+      ),
+  )
+  def test_npu_backend_windows_arm64_no_qnn_libs(self, sdk):
+    package_dir, _ = self._create_qualcomm_package_dir()
+
+    with (
+        mock.patch.object(sys, "platform", "win32"),
+        mock.patch.object(
+            platform_module, "machine", autospec=True, return_value="ARM64"
+        ),
+        mock.patch.dict(
+            sys.modules,
+            {"openvino": None, "ai_edge_litert_sdk_qualcomm": sdk},
+        ),
+        mock.patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True),
+        mock.patch.object(
+            resources, "files", autospec=True, return_value=package_dir
+        ),
+    ):
+      with self.assertRaisesRegex(
+          RuntimeError,
+          "NPU on Windows ARM64 requires the Qualcomm AI Runtime \\(QNN\\)"
+          " libraries, but 'QnnHtp.dll' was not found. Install them with 'pip"
+          " install ai-edge-litert-sdk-qualcomm'",
+      ):
+        litert_lm.Backend.NPU()
 
   def test_engine_init_with_legacy_backend_class(self):
     with warnings.catch_warnings(record=True) as w:
@@ -834,14 +1311,14 @@ class EngineTest(LiteRtLmTestBase):
       self.assertIsInstance(rendered, str)
       self.assertIn("Hello world!", rendered)
 
-  def test_conversation_send_message_async(self):
+  def test_conversation_send_message_stream(self):
     with (
         self._create_engine() as engine,
         engine.create_conversation() as conversation,
     ):
       self.assertIsNotNone(engine)
       self.assertIsNotNone(conversation)
-      *chunks, end_of_turn = conversation.send_message_async("Hello world!")
+      *chunks, end_of_turn = conversation.send_message_stream("Hello world!")
       text_pieces = self._extract_text(chunks)
 
       self.assertEqual("".join(text_pieces), self._EXPECTED_RESPONSE)
@@ -851,12 +1328,12 @@ class EngineTest(LiteRtLmTestBase):
       self.assertEqual(end_of_turn, {"role": "assistant"})
       self.assertIn(end_of_turn.finish_reason, ("stop", "max_tokens"))
 
-  def test_conversation_send_message_async_cancel(self):
+  def test_conversation_send_message_stream_cancel(self):
     with (
         self._create_engine() as engine,
         engine.create_conversation() as conversation,
     ):
-      stream = conversation.send_message_async("Hello world!")
+      stream = conversation.send_message_stream("Hello world!")
 
       text_pieces = []
       for chunk in stream:
@@ -872,6 +1349,20 @@ class EngineTest(LiteRtLmTestBase):
       # (like Mac arm64) the generation might complete before the cancellation
       # signal is processed by the background thread.
 
+  def test_conversation_send_message_async_is_deprecated(self):
+    with self._create_engine() as engine:
+      with engine.create_conversation() as conversation:
+        expected = list(conversation.send_message_stream("Hello world!"))
+      with engine.create_conversation() as conversation:
+        with self.assertWarns(DeprecationWarning):
+          stream = conversation.send_message_async("Hello world!")
+        chunks = list(stream)
+
+    self.assertEqual(chunks, expected)
+    self.assertEqual(
+        "".join(self._extract_text(chunks)), self._EXPECTED_RESPONSE
+    )
+
   def test_benchmark_class(self):
     with litert_lm.Benchmark(
         self.model_path,
@@ -885,6 +1376,9 @@ class EngineTest(LiteRtLmTestBase):
       self.assertIsInstance(result, litert_lm.BenchmarkInfo)
       self.assertGreater(result.init_time_in_second, 0)
       self.assertGreater(result.time_to_first_token_in_second, 0)
+      self.assertGreater(
+          result.init_to_first_token_time_in_second, result.init_time_in_second
+      )
       self.assertGreater(result.last_prefill_token_count, 0)
       self.assertGreater(result.last_prefill_tokens_per_second, 0)
       self.assertGreater(result.last_decode_token_count, 0)
@@ -1451,7 +1945,7 @@ class EngineTest(LiteRtLmTestBase):
         self._create_engine() as engine,
         engine.create_conversation(max_output_tokens=1) as conversation,
     ):
-      stream = conversation.send_message_async("Hello world!")
+      stream = conversation.send_message_stream("Hello world!")
       text_pieces = self._extract_text(stream)
       self.assertLen(text_pieces, 1)
       self.assertLess(len("".join(text_pieces)), 15)
@@ -1508,7 +2002,7 @@ class EngineTest(LiteRtLmTestBase):
     ):
       user_message = {"role": "user", "content": "Hello world!"}
       responses = list(
-          conversation.send_message_async(
+          conversation.send_message_stream(
               user_message, thinking_config=thinking_config
           )
       )
@@ -1809,19 +2303,34 @@ class EngineTest(LiteRtLmTestBase):
 
       self.assertAlmostEqual(score_again_case_a, score_again_case_b, places=3)
 
-  def test_session_api_run_decode_async(self):
+  def test_session_api_run_decode_stream(self):
     with (
         self._create_engine() as engine,
         engine.create_session() as session,
     ):
       self.assertIsInstance(session, litert_lm.AbstractSession)
       session.run_prefill(["Hello", " world!"])
-      stream = session.run_decode_async()
+      stream = session.run_decode_stream()
       responses = list(stream)
       self.assertNotEmpty(responses)
       self.assertLen(responses, 6)
       full_text = "".join(["".join(r.texts) for r in responses])
       self.assertEqual(full_text, self._EXPECTED_RESPONSE)
+
+  def test_session_api_run_decode_async_is_deprecated(self):
+    with self._create_engine() as engine:
+      with engine.create_session() as session:
+        session.run_prefill(["Hello", " world!"])
+        expected = list(session.run_decode_stream())
+      with engine.create_session() as session:
+        session.run_prefill(["Hello", " world!"])
+        with self.assertWarns(DeprecationWarning):
+          stream = session.run_decode_async()
+        responses = list(stream)
+
+    self.assertEqual(responses, expected)
+    full_text = "".join(["".join(r.texts) for r in responses])
+    self.assertEqual(full_text, self._EXPECTED_RESPONSE)
 
   def test_session_api_cancel_process(self):
     with (
@@ -1830,7 +2339,7 @@ class EngineTest(LiteRtLmTestBase):
     ):
       self.assertIsInstance(session, litert_lm.AbstractSession)
       session.run_prefill(["Hello world!"])
-      stream = session.run_decode_async()
+      stream = session.run_decode_stream()
 
       responses = []
       for response in stream:
@@ -1859,7 +2368,7 @@ class EngineTest(LiteRtLmTestBase):
       )
       self.assertEqual(message.role, litert_lm.Role.MODEL)
 
-  def test_conversation_send_message_async_with_repetition_penalty_config(self):
+  def test_conversation_send_message_stream_with_repetition_penalty(self):
     repetition_penalty_config = litert_lm.RepetitionPenaltyConfig(
         repetition_penalty=1.2,
         presence_penalty=0.1,
@@ -1870,7 +2379,7 @@ class EngineTest(LiteRtLmTestBase):
         self._create_engine() as engine,
         engine.create_conversation() as conversation,
     ):
-      stream = conversation.send_message_async(
+      stream = conversation.send_message_stream(
           "Hello world!",
           repetition_penalty_config=repetition_penalty_config,
       )
@@ -1892,7 +2401,7 @@ class EngineTest(LiteRtLmTestBase):
       )
       self.assertEqual(message.role, litert_lm.Role.MODEL)
 
-  def test_conversation_send_message_async_with_no_repeat_ngram_config(self):
+  def test_conversation_send_message_stream_with_no_repeat_ngram_config(self):
     no_repeat_ngram_config = litert_lm.NoRepeatNgramConfig(
         no_repeat_ngram_size=3,
         window_size=10,
@@ -1901,7 +2410,7 @@ class EngineTest(LiteRtLmTestBase):
         self._create_engine() as engine,
         engine.create_conversation() as conversation,
     ):
-      stream = conversation.send_message_async(
+      stream = conversation.send_message_stream(
           "Hello world!",
           no_repeat_ngram_config=no_repeat_ngram_config,
       )
@@ -1922,7 +2431,7 @@ class EngineTest(LiteRtLmTestBase):
       )
       self.assertEqual(message.role, litert_lm.Role.MODEL)
 
-  def test_conversation_send_message_async_with_suppress_tokens_config(self):
+  def test_conversation_send_message_stream_with_suppress_tokens_config(self):
     suppress_tokens_config = litert_lm.SuppressTokensConfig(
         suppress_tokens=[1, 2, 3],
     )
@@ -1930,7 +2439,7 @@ class EngineTest(LiteRtLmTestBase):
         self._create_engine() as engine,
         engine.create_conversation() as conversation,
     ):
-      stream = conversation.send_message_async(
+      stream = conversation.send_message_stream(
           "Hello world!",
           suppress_tokens_config=suppress_tokens_config,
       )
@@ -1948,12 +2457,12 @@ class EngineTest(LiteRtLmTestBase):
       text = str(message)
       self.assertLess(len(text), 15)
 
-  def test_conversation_send_message_async_with_max_output_tokens(self):
+  def test_conversation_send_message_stream_with_max_output_tokens(self):
     with (
         self._create_engine() as engine,
         engine.create_conversation() as conversation,
     ):
-      stream = conversation.send_message_async(
+      stream = conversation.send_message_stream(
           "Hello world!", max_output_tokens=1
       )
       text_pieces = self._extract_text(stream)
@@ -1992,7 +2501,7 @@ class EngineTest(LiteRtLmTestBase):
       ):
         # We must iterate the generator to trigger the exception
         next(
-            conversation.send_message_async(
+            conversation.send_message_stream(
                 "What is the capital of France?",
                 response_format=litert_lm.ResponseFormat.regex("[0-9]{3}"),
             )
@@ -2064,7 +2573,7 @@ class FunctionCallingTest(LiteRtLmTestBase):
     ):
       self.assertEqual(conversation.tools, tools)
 
-  def test_send_message_async_with_tools(self):
+  def test_send_message_stream_with_tools(self):
 
     def get_weather(location: str):
       """Gets weather for a location."""
@@ -2079,7 +2588,7 @@ class FunctionCallingTest(LiteRtLmTestBase):
           "role": "user",
           "content": "What's the weather in London?",
       }
-      stream = conversation.send_message_async(user_message)
+      stream = conversation.send_message_stream(user_message)
       text_pieces = self._extract_text(stream)
       self.assertNotEmpty(text_pieces)
 
@@ -2103,7 +2612,7 @@ class FunctionCallingTest(LiteRtLmTestBase):
 
       mock_set_tool_choice.reset_mock()
       self._extract_text(
-          conversation.send_message_async(
+          conversation.send_message_stream(
               "Hello",
               tool_choice={
                   "type": "function",
@@ -2130,7 +2639,7 @@ class FunctionCallingTest(LiteRtLmTestBase):
       with self.assertRaisesRegex(
           ValueError, "tool_choice must be a str or Mapping"
       ):
-        next(conversation.send_message_async("Hello", tool_choice=1))  # pyrefly: ignore[bad-argument-type]
+        next(conversation.send_message_stream("Hello", tool_choice=1))  # pyrefly: ignore[bad-argument-type]
 
       with self.assertRaisesRegex(RuntimeError, "Unsupported tool_choice"):
         conversation.send_message("Hello", tool_choice="sometimes")

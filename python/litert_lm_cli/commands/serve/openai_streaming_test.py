@@ -464,7 +464,7 @@ class ServeOpenAIStreamingTest(absltest.TestCase):
     )
     mock_get_engine.return_value = mock_engine
 
-    mock_conv.send_message_async.return_value = [
+    mock_conv.send_message_stream.return_value = [
         litert_lm.Message.model(channels={"thought": "Thinking..."}),
         litert_lm.Message.model(channels={"thought": "more"}),
         litert_lm.Message.model(litert_lm.Contents.of("Hi")),
@@ -516,7 +516,7 @@ class ServeOpenAIStreamingTest(absltest.TestCase):
     )
     mock_get_engine.return_value = mock_engine
     mock_conv.get_benchmark_info.side_effect = RuntimeError("No usage")
-    mock_conv.send_message_async.side_effect = lambda *args, **kwargs: iter([
+    mock_conv.send_message_stream.side_effect = lambda *args, **kwargs: iter([
         litert_lm.Message.model(litert_lm.Contents.of("Hi")),
         # The context window filled up and ended the turn.
         litert_lm.Message.from_json(

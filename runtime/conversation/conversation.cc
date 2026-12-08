@@ -93,7 +93,7 @@ absl::Status IgnoreEmptyInputError(const absl::Status& status) {
 // `kMaxNumTokensReached` end state of the decode that filled it.
 bool IsContextWindowFull(const absl::StatusOr<Responses>& responses) {
   if (!responses.ok()) {
-    return absl::IsResourceExhausted(responses.status());
+    return IsContextLimitReachedError(responses.status());
   }
   return responses->GetTaskState() == TaskState::kMaxNumTokensReached;
 }
@@ -105,7 +105,7 @@ absl::Status ContextWindowFullError(
   if (!responses.ok()) {
     return responses.status();
   }
-  return absl::ResourceExhaustedError(
+  return ContextLimitReachedError(
       "Max number of tokens reached, the context window is full.");
 }
 
@@ -359,6 +359,31 @@ bool ShouldEnableRewindingByDefault(const EngineSettings& engine_settings) {
     default:
       return true;
   }
+}
+
+// Builds the JSON array of messages passed to
+// `ModelDataProcessor::ToInputDataVector`. If `include_preface` is true and
+// `preface` is a `JsonPreface`, its messages are prepended to `messages` so
+// that media referenced by the rendered preface is also extracted.
+nlohmann::ordered_json BuildMessagesForConversion(
+    const Preface& preface, absl::Span<const Message> messages,
+    bool include_preface) {
+  nlohmann::ordered_json messages_for_conversion =
+      nlohmann::ordered_json::array();
+  if (include_preface && std::holds_alternative<JsonPreface>(preface)) {
+    const auto& json_preface = std::get<JsonPreface>(preface);
+    if (json_preface.messages.is_array()) {
+      for (const auto& preface_message : json_preface.messages) {
+        messages_for_conversion.push_back(preface_message);
+      }
+    } else if (!json_preface.messages.is_null()) {
+      messages_for_conversion.push_back(json_preface.messages);
+    }
+  }
+  for (const auto& message : messages) {
+    messages_for_conversion.push_back(message);
+  }
+  return messages_for_conversion;
 }
 
 }  // namespace
@@ -908,23 +933,10 @@ absl::Status Conversation::SendMessageAsync(
     checkpoint_after_user_prefill_ = false;
   }
 
-  nlohmann::ordered_json messages_for_conversion;
-  if (was_history_empty && !config_.prefill_preface_on_init()) {
-    if (std::holds_alternative<JsonPreface>(preface_)) {
-      const auto& json_preface = std::get<JsonPreface>(preface_);
-      if (json_preface.messages.is_array()) {
-        messages_for_conversion = json_preface.messages;
-      } else {
-        messages_for_conversion =
-            nlohmann::ordered_json::array({json_preface.messages});
-      }
-    }
-  }
-  if (messages_for_conversion.is_array()) {
-    messages_for_conversion.push_back(message);
-  } else {
-    messages_for_conversion = nlohmann::ordered_json::array({message});
-  }
+  const nlohmann::ordered_json messages_for_conversion =
+      BuildMessagesForConversion(preface_, absl::MakeConstSpan(&message, 1),
+                                 /*include_preface=*/was_history_empty &&
+                                     !config_.prefill_preface_on_init());
 
   ABSL_ASSIGN_OR_RETURN(auto session_inputs,
                         model_data_processor_->ToInputDataVector(
@@ -985,6 +997,12 @@ absl::Status Conversation::SendMessageAsync(
                              TaskState::kDependentTaskCancelled) {
                 remove_turn_from_history();
                 callback(absl::CancelledError("Task cancelled"));
+              } else if (responses->GetTaskState() ==
+                         TaskState::kDependentTaskFailed) {
+                remove_turn_from_history();
+                callback(DependentTaskFailedError(absl::StrCat(
+                    "Prefill failed with task state: ",
+                    TaskStateToString(responses->GetTaskState()))));
               } else if (IsTaskEndState(responses->GetTaskState())) {
                 callback(absl::InternalError(absl::StrCat(
                     "Prefill failed with task state: ",
@@ -1126,6 +1144,10 @@ absl::Status Conversation::SendMessageAsync(
             } else if (responses.ok() &&
                        IsTaskEndState(responses->GetTaskState()) &&
                        responses->GetTaskState() != TaskState::kDone) {
+              if (responses->GetTaskState() ==
+                  TaskState::kDependentTaskFailed) {
+                remove_turn_from_history();
+              }
               (*callback)(responses);
             } else if (IsEmptyInputError(responses.status()) ||
                        (responses.ok() &&
@@ -1234,16 +1256,18 @@ absl::StatusOr<int> Conversation::CountTokens(
 
   // const_cast is needed because GetPrefillTextForMessages() is non-const,
   // even though rendering the prefill text does not mutate conversation state.
+  const bool include_preface =
+      history_.empty() && !config_.prefill_preface_on_init();
   ABSL_ASSIGN_OR_RETURN(
       std::string prefill_text,
       const_cast<Conversation*>(this)->GetPrefillTextForMessages(
-          history_, messages, optional_args,
-          /*include_preface=*/history_.empty() &&
-              !config_.prefill_preface_on_init()));
+          history_, messages, optional_args, include_preface));
+  const nlohmann::ordered_json messages_for_conversion =
+      BuildMessagesForConversion(preface_, messages, include_preface);
   ABSL_ASSIGN_OR_RETURN(
       std::vector<InputData> input_data,
       model_data_processor_->ToInputDataVector(
-          prefill_text, nlohmann::ordered_json(messages), dry_run_args));
+          prefill_text, messages_for_conversion, dry_run_args));
 
   return CalculateInputDataTokens(input_data, engine_);
 }
@@ -1436,10 +1460,9 @@ Conversation::GetInputDataVectorForMessages(
       GetPrefillTextForMessages(old_messages, new_messages, optional_args,
                                 include_preface, add_generation_prompt_to_old));
 
-  nlohmann::ordered_json prefill_messages = nlohmann::ordered_json::array();
-  for (const auto& message : new_messages) {
-    prefill_messages.push_back(message);
-  }
+  const nlohmann::ordered_json prefill_messages = BuildMessagesForConversion(
+      preface_, new_messages,
+      /*include_preface=*/old_messages.empty() && include_preface);
 
   return model_data_processor_->ToInputDataVector(
       prefill_text, prefill_messages,

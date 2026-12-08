@@ -46,9 +46,20 @@ for arg in "$@"; do
     echo "Skipping verification suite because wheel was built for Android."
     exit 0
   fi
+  if [[ "${arg}" == "--define=wheel_platform=windows_arm64" ]]; then
+    # Skip verification if the Windows ARM64 wheel was packaged on a non-ARM64
+    # host (e.g. Windows x86_64), which cannot load ARM64 DLLs. Under x64 Git
+    # Bash on a Windows ARM64 device, PROCESSOR_ARCHITECTURE is AMD64 while
+    # PROCESSOR_ARCHITEW6432 is ARM64.
+    if [[ "${PROCESSOR_ARCHITECTURE:-}" != "ARM64" \
+      && "${PROCESSOR_ARCHITEW6432:-}" != "ARM64" ]]; then
+      echo "Skipping verification suite because wheel was built for Windows ARM64."
+      exit 0
+    fi
+  fi
 done
 # Run this Verification Suite isolated inside every target Python version
-for PY_VER in "3.10" "3.11" "3.12" "3.13" "3.14"; do
+for PY_VER in "3.11" "3.12" "3.13" "3.14"; do
   echo "------------------------------------------------"
   echo "Setting up temporary virtual environment for Python ${PY_VER}..."
   echo "------------------------------------------------"
@@ -67,7 +78,7 @@ for PY_VER in "3.10" "3.11" "3.12" "3.13" "3.14"; do
   fi
 
   echo "Installing the freshly built wheel..."
-  uv pip install --index-url https://pypi.org/simple "${WHEEL_DIR}"/*.whl
+  uv pip install --no-deps --no-index "${WHEEL_DIR}"/*.whl
 
   # CRITICAL: We move your Current Working Directory into the isolated venv folder before running!
   # This entirely prevents the classic Python sys.path gotcha where Python accidentally imports your
@@ -87,14 +98,7 @@ for PY_VER in "3.10" "3.11" "3.12" "3.13" "3.14"; do
   fi
 
   # Execute our standalone checked-in verification script directly.
-  # Python 3.10 is deprecated (upstream EOL 2026-10-01) and will be dropped in
-  # the next release; its verification result is informational and non-blocking.
-  if [[ "${PY_VER}" == "3.10" ]]; then
-    ${PY_EXE} "${WORKSPACE_ROOT}/python/litert_lm/api_test.py" ${TEST_ARGS} || \
-      echo "⚠️ Verification failed on deprecated Python ${PY_VER} (non-blocking)."
-  else
-    ${PY_EXE} "${WORKSPACE_ROOT}/python/litert_lm/api_test.py" ${TEST_ARGS}
-  fi
+  ${PY_EXE} "${WORKSPACE_ROOT}/python/litert_lm/api_test.py" ${TEST_ARGS}
 
   # Return to workspace root for next step
   cd "${WORKSPACE_ROOT}"

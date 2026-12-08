@@ -105,6 +105,8 @@ cc_library(
     deps = [
         ":embedding_lookup",
         "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
@@ -119,7 +121,7 @@ cc_library(
         "@litert//litert/cc:litert_model",
         "@litert//litert/cc:litert_options",
         "@litert//litert/cc:litert_tensor_buffer",
-        "@litert//litert/cc/internal:litert_handle",
+        "@litert//litert/cc/internal:scoped_file",
         "@litert//litert/cc/options:litert_qualcomm_options",
         "//runtime/util:litert_status_util",
         "@litert//tflite:framework_stable",

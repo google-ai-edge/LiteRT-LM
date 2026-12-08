@@ -41,9 +41,7 @@ bazel build //sync:model_sync_cli
 | `--local` | `string` | `""` | Path to the existing local `.litertlm` file on disk to compare against and reuse unchanged sections from. |
 | `--output` | `string` | `""` | Path where the synced model will be written. If omitted, updates `--local` **in-place**. |
 | `--diff` | `bool` | `false` | **Dry-run inspection mode:** compares local and remote models and prints the section diff plan without downloading any payloads. |
-| `--clean` | `bool` | `false` | Deletes the local model upfront to reclaim disk space before downloading, reducing peak disk overhead from 2× to 1× on storage-constrained devices. |
 | `--threshold` | `double` | `0.80` | Change ratio threshold (0.0 to 1.0). If more than this fraction of bytes changed, automatically falls back to a direct full sequential download. |
-| `--check_disk` | `bool` | `true` | Validates available disk space before starting the download to prevent mid-transfer out-of-disk failures. |
 
 <!-- enableFinding(LINE_OVER_80) -->
 
@@ -126,23 +124,8 @@ Section Comparison:
 
 ---
 
-### 5. `--clean` (Constrained Storage Mode)
-Under standard differential sync, a temporary file is assembled before replacing
-the original, which briefly requires disk space for both files (~2× model size).
-Passing `--clean` deletes the local copy upfront when disk space is constrained
-or when a full download is required, reducing peak disk overhead from 2× to 1×:
+### 5. `--threshold` (Differential vs. Full Fallback Threshold)
 
-```bash
-# Cleanly remove existing model before download on low-storage devices:
-bazel run //sync:model_sync_cli -- \
-  --clean \
-  --local=/data/models/model.litertlm \
-  --remote=https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm
-```
-
----
-
-### 6. `--threshold` (Differential vs. Full Fallback Threshold)
 Defines the fraction of changed bytes (between `0.0` and `1.0`) at which
 differential slicing is abandoned in favor of a direct sequential full download.
 The default is `0.80` (80%):
@@ -151,22 +134,6 @@ The default is `0.80` (80%):
 # Fall back to full download if more than 50% of the model changed:
 bazel run //sync:model_sync_cli -- \
   --threshold=0.50 \
-  --local=/data/models/model.litertlm \
-  --remote=https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm
-```
-
----
-
-### 7. `--check_disk` (Pre-Flight Disk Space Validation)
-By default (`--check_disk=true`), the tool queries available filesystem capacity
-and halts before downloading if disk space is insufficient. You can disable this
-check in specialized environments (e.g. containers, RAM disks, or custom virtual
-filesystems):
-
-```bash
-# Bypass pre-flight disk space validation:
-bazel run //sync:model_sync_cli -- \
-  --check_disk=false \
   --local=/data/models/model.litertlm \
   --remote=https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm
 ```

@@ -185,11 +185,12 @@ def run_benchmark(
       click.echo("Target                     : Android")
 
     info_list = []
+    warmup_info = None
 
     with benchmark_obj:
       if not skip_warmup:
         click.echo("Running warmup..")
-        benchmark_obj.run()
+        warmup_info = benchmark_obj.run()
 
       for i in range(runs):
         click.echo(f"Running iteration {i + 1} of {runs}..")
@@ -199,8 +200,9 @@ def run_benchmark(
     if not info_list:
       raise RuntimeError("No benchmark info collected")
 
+    cold_start_info = warmup_info if warmup_info is not None else info_list[0]
     avg_info = litert_lm.interfaces.BenchmarkInfo(
-        init_time_in_second=info_list[0].init_time_in_second,
+        init_time_in_second=cold_start_info.init_time_in_second,
         time_to_first_token_in_second=sum(
             i.time_to_first_token_in_second for i in info_list
         ) / len(info_list),
@@ -212,6 +214,9 @@ def run_benchmark(
         last_decode_tokens_per_second=sum(
             i.last_decode_tokens_per_second for i in info_list
         ) / len(info_list),
+        init_to_first_token_time_in_second=(
+            cold_start_info.init_to_first_token_time_in_second
+        ),
     )
 
     click.echo("----- Results -----")
@@ -227,6 +232,11 @@ def run_benchmark(
     click.echo(
         f"Time to first token:  {avg_info.time_to_first_token_in_second:.4f} s"
     )
+    if avg_info.init_to_first_token_time_in_second > 0:
+      click.echo(
+          "Init to first token: "
+          f" {avg_info.init_to_first_token_time_in_second:.4f} s"
+      )
 
   except click.ClickException:
     raise

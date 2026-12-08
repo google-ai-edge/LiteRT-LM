@@ -37,7 +37,7 @@ suspend fun main(args: Array<String>) {
     engine.createConversation(conversationConfig).use { conversation ->
       while (true) {
         print("\n>>> ")
-        conversation.sendMessageAsync(readln()).collect { print(YELLOW + it + RESET) }
+        conversation.sendMessageStream(readln()).collect { print(YELLOW + it + RESET) }
       }
     }
   }

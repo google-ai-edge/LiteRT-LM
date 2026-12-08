@@ -165,24 +165,21 @@ ExtractBufferKeyAndTfLiteSectionHint(const schema::SectionObject* section) {
     std::string model_type;
     for (size_t j = 0; j < items->size(); ++j) {
       auto item = items->Get(j);
-      if (item->key() &&
-          absl::AsciiStrToLower(item->key()->str()) == "model_type" &&
-          item->value()) {
+      if (item == nullptr || item->key() == nullptr) {
+        continue;
+      }
+      const auto* sv = item->value_as_StringValue();
+      if (sv == nullptr || sv->value() == nullptr) {
+        continue;
+      }
+      const std::string key = absl::AsciiStrToLower(item->key()->str());
+      if (key == "model_type") {
         found_model_type = true;
-        model_type = *(item->value_as_StringValue()->value());
-      }
-      if (item->key() &&
-          absl::AsciiStrToLower(item->key()->str()) == "backend_constraint" &&
-          item->value()) {
-        section_hint.backend_constraint =
-            *(item->value_as_StringValue()->value());
-      }
-      if (item->key() &&
-          absl::AsciiStrToLower(item->key()->str()) ==
-              "prefer_activation_type" &&
-          item->value()) {
-        section_hint.prefer_activation_type =
-            *(item->value_as_StringValue()->value());
+        model_type = sv->value()->str();
+      } else if (key == "backend_constraint") {
+        section_hint.backend_constraint = sv->value()->str();
+      } else if (key == "prefer_activation_type") {
+        section_hint.prefer_activation_type = sv->value()->str();
       }
     }
     if (found_model_type) {

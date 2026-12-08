@@ -28,6 +28,7 @@
 #include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/cc/litert_buffer_ref.h"  // from @litert
 #include "litert/cc/litert_common.h"  // from @litert
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_element_type.h"  // from @litert
@@ -40,6 +41,8 @@
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/test/matchers.h"  // from @litert
+#include "runtime/components/embedding_lookup/windowed_cast_embedder_test_util.h"
+#include "tflite/schema/schema_generated.h"  // from @litert
 
 #ifndef EXPECT_OK
 #define EXPECT_OK(status) EXPECT_TRUE((status).ok())
@@ -742,6 +745,153 @@ TEST_F(EmbeddingLookupTextTest, CreateFromCompiledModel) {
   std::vector<float> output_vector(4 * 32);
   int32_t token = 1;
   EXPECT_OK(embedding->LookupDecode(token, output_vector));
+}
+
+TEST_F(EmbeddingLookupTextTest, WindowedRejectsNonInt32Input) {
+  std::vector<uint8_t> model_bytes =
+      BuildWindowedCastEmbedderModelBuffer(3, tflite::TensorType_FLOAT32);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  auto status = EmbeddingLookupText::Create(*env_, &model);
+  EXPECT_EQ(status.status().code(), absl::StatusCode::kInvalidArgument);
+}
+
+TEST_F(EmbeddingLookupTextTest, WindowedRejectsNonUnitLeadingDimensions) {
+  // A batched [2, 2] input must not be treated as a window of 4 tokens.
+  std::vector<uint8_t> model_bytes =
+      BuildCastEmbedderModelBufferWithDims({2, 2});
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  auto status = EmbeddingLookupText::Create(*env_, &model);
+  EXPECT_EQ(status.status().code(), absl::StatusCode::kInvalidArgument);
+}
+
+TEST_F(EmbeddingLookupTextTest, WindowedStatelessPrefillAndDecode) {
+  constexpr int kWindowSize = 3;
+  std::vector<uint8_t> model_bytes =
+      BuildWindowedCastEmbedderModelBuffer(kWindowSize);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  ASSERT_OK_AND_ASSIGN(auto embedding,
+                       EmbeddingLookupText::Create(*env_, &model));
+  EXPECT_EQ(embedding->GetTokenWindowSize(), kWindowSize);
+  EXPECT_THAT(embedding->GetDefaultEmbeddingVector(),
+              testing::ElementsAre(-1.0f, -1.0f, 0.0f));
+
+  // Prefill without preceding tokens left-pads with -1.
+  std::vector<int> chunk1 = {10, 20, 30, 40};
+  Dimensions dims({1, static_cast<int>(chunk1.size()), kWindowSize});
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer output_tensor,
+                              GetTensorBuffer(dims));
+  ASSERT_OK(embedding->LookupPrefill(chunk1, &output_tensor, 0));
+
+  {
+    auto lock_and_addr = ::litert::TensorBufferScopedLock::Create(
+        output_tensor, ::litert::TensorBuffer::LockMode::kRead);
+    const auto* out = reinterpret_cast<const float*>(lock_and_addr->second);
+    EXPECT_THAT(absl::MakeConstSpan(out, chunk1.size() * kWindowSize),
+                testing::ElementsAre(-1.0f, -1.0f, 10.0f,  // token 0
+                                     -1.0f, 10.0f, 20.0f,  // token 1
+                                     10.0f, 20.0f, 30.0f,  // token 2
+                                     20.0f, 30.0f, 40.0f   // token 3
+                                     ));
+  }
+
+  // Subsequent prefill with explicit preceding_tokens continues seamlessly.
+  std::vector<int> chunk2 = {50, 60};
+  Dimensions dims2({1, static_cast<int>(chunk2.size()), kWindowSize});
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer output_tensor2,
+                              GetTensorBuffer(dims2));
+  ASSERT_OK(embedding->LookupPrefill(chunk2, &output_tensor2, 0,
+                                     /*preceding_tokens=*/{20, 30, 40}));
+  {
+    auto lock_and_addr = ::litert::TensorBufferScopedLock::Create(
+        output_tensor2, ::litert::TensorBuffer::LockMode::kRead);
+    const auto* out = reinterpret_cast<const float*>(lock_and_addr->second);
+    EXPECT_THAT(absl::MakeConstSpan(out, chunk2.size() * kWindowSize),
+                testing::ElementsAre(30.0f, 40.0f, 50.0f,  // token 0
+                                     40.0f, 50.0f, 60.0f   // token 1
+                                     ));
+  }
+
+  // Stateless check: single-token LookupDecode does NOT inherit state from
+  // previous calls.
+  std::vector<float> decode_vec(kWindowSize);
+  ASSERT_OK(embedding->LookupDecode(70, decode_vec));
+  EXPECT_THAT(decode_vec, testing::ElementsAre(-1.0f, -1.0f, 70.0f));
+
+  // Windowed LookupDecode takes `[preceding..., current_token]`.
+  ASSERT_OK(
+      embedding->LookupDecode(absl::MakeConstSpan({50, 60, 70}), decode_vec));
+  EXPECT_THAT(decode_vec, testing::ElementsAre(50.0f, 60.0f, 70.0f));
+}
+
+TEST_F(EmbeddingLookupTextTest, WindowedPrecedingTokensVariants) {
+  constexpr int kWindowSize = 3;
+  std::vector<uint8_t> model_bytes =
+      BuildWindowedCastEmbedderModelBuffer(kWindowSize);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  ASSERT_OK_AND_ASSIGN(auto embedding,
+                       EmbeddingLookupText::Create(*env_, &model));
+
+  std::vector<float> out(kWindowSize);
+
+  // Single token -> left-padded with `-1`: `[-1, -1, 7]`.
+  ASSERT_OK(embedding->LookupDecode(absl::MakeConstSpan({7}), out));
+  EXPECT_THAT(out, testing::ElementsAre(-1.0f, -1.0f, 7.0f));
+
+  // Short window (2 < window_size) -> `[-1, 42, 8]`.
+  ASSERT_OK(embedding->LookupDecode(absl::MakeConstSpan({42, 8}), out));
+  EXPECT_THAT(out, testing::ElementsAre(-1.0f, 42.0f, 8.0f));
+
+  // Exact window (3 == window_size) -> `[100, 200, 9]`.
+  ASSERT_OK(embedding->LookupDecode(absl::MakeConstSpan({100, 200, 9}), out));
+  EXPECT_THAT(out, testing::ElementsAre(100.0f, 200.0f, 9.0f));
+
+  // Long window (> window_size) keeps only the trailing 3 -> `[4, 5, 10]`.
+  ASSERT_OK(
+      embedding->LookupDecode(absl::MakeConstSpan({1, 2, 3, 4, 5, 10}), out));
+  EXPECT_THAT(out, testing::ElementsAre(4.0f, 5.0f, 10.0f));
+
+  // Empty window is rejected.
+  EXPECT_FALSE(embedding->LookupDecode(absl::Span<const int>(), out).ok());
+}
+
+TEST_F(EmbeddingLookupTextTest, WindowedNegativeTokenPassthrough) {
+  constexpr int kWindowSize = 3;
+  std::vector<uint8_t> model_bytes =
+      BuildWindowedCastEmbedderModelBuffer(kWindowSize);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  ASSERT_OK_AND_ASSIGN(auto embedding,
+                       EmbeddingLookupText::Create(*env_, &model));
+
+  std::vector<int> tokens = {10, -2, 20};
+  Dimensions dims({1, static_cast<int>(tokens.size()), kWindowSize});
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer output_tensor,
+                              GetTensorBuffer(dims));
+  ASSERT_OK(embedding->LookupPrefill(tokens, &output_tensor, 0));
+
+  auto lock_and_addr = ::litert::TensorBufferScopedLock::Create(
+      output_tensor, ::litert::TensorBuffer::LockMode::kRead);
+  const auto* out = reinterpret_cast<const float*>(lock_and_addr->second);
+  EXPECT_THAT(absl::MakeConstSpan(out, tokens.size() * kWindowSize),
+              testing::ElementsAre(
+                  -1.0f, -1.0f, 10.0f,  // token 0
+                  -1.0f, 10.0f, -2.0f,  // negative token passed through
+                  10.0f, -2.0f, 20.0f   // negative token retained in window
+                  ));
+
+  std::vector<float> single_out(kWindowSize);
+  ASSERT_OK(
+      embedding->LookupPrefill(absl::MakeConstSpan({-2, 20, -3}), single_out));
+  EXPECT_THAT(single_out, testing::ElementsAre(-2.0f, 20.0f, -3.0f));
 }
 
 }  // namespace litert::lm

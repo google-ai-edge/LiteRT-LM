@@ -20,15 +20,13 @@ import abc
 import collections.abc
 import ctypes
 import dataclasses
-from importlib import resources
 import json
 import logging
-import os
 import pathlib
-import sys
 from typing import Any
 import warnings
 
+from . import _npu
 from ._ffi import ActivationDataType
 from ._ffi import create_optional_checked
 from ._ffi import get_checked
@@ -53,6 +51,7 @@ class Backend(abc.ABC):
   CPU: type[CPU]
   GPU: type[GPU]
   NPU: type[NPU]
+  CUSTOM: type[Custom]
   # pylint: enable=invalid-name
 
   def get_name(self) -> str:
@@ -92,8 +91,22 @@ class GPU(Backend):
 class NPU(Backend):
   """NPU hardware backend for LiteRT-LM.
 
+  The model runs through a LiteRT dispatch library. When
+  `litert_dispatch_lib_dir` is None, the library is NVIDIA TensorRT-RTX's if
+  the ai-edge-litert-sdk-nvidia package is installed and the NVIDIA driver is
+  present, and otherwise the dispatch library bundled in the Windows wheels
+  (Intel OpenVINO on x64 or Qualcomm on ARM64).
+
+  NVIDIA's library needs the CUDA runtime and TensorRT-RTX. They are loaded from
+  NVIDIA's PyPI packages (nvidia-cuda-runtime-cu12 and tensorrt-rtx-cu12-libs,
+  or their CUDA 13 counterparts) when those are installed.
+
   Attributes:
-    litert_dispatch_lib_dir: The directory containing LiteRT dispatch libs.
+    litert_dispatch_lib_dir: The directory containing LiteRT dispatch libs. If
+      None, NVIDIA TensorRT-RTX is tried first, followed by the dispatch library
+      bundled in the Windows wheels: Intel OpenVINO on x64 (requires the
+      'openvino' package) and Qualcomm on ARM64 (requires the Qualcomm AI
+      Runtime libraries, e.g. from the 'ai-edge-litert-sdk-qualcomm' package).
   """
 
   litert_dispatch_lib_dir: str | None = None
@@ -102,9 +115,11 @@ class NPU(Backend):
     """Initializes the NPU backend.
 
     Raises:
-      RuntimeError: If the NPU backend is not supported on the current platform,
-        if the 'openvino' package fails to import, or if no NPU device is
-        detected.
+      RuntimeError: If no dispatch library can be used: NVIDIA's dispatch
+        library or driver is not found and the platform is not Windows, the
+        'openvino' package fails to import or detects no NPU device (Windows
+        x64), or the Qualcomm dispatch or QNN runtime libraries are not found
+        (Windows ARM64).
     """
     if self.litert_dispatch_lib_dir == "":  # pylint: disable=g-explicit-bool-comparison
       logging.warning(
@@ -115,46 +130,12 @@ class NPU(Backend):
       object.__setattr__(self, "litert_dispatch_lib_dir", "")
       return
     elif self.litert_dispatch_lib_dir is None:
-      if sys.platform != "win32":
-        raise RuntimeError(
-            "NPU is supported only for Intel OpenVINO on Windows. Current"
-            f" platform is '{sys.platform}'."
-        )
-
-      try:
-        import openvino as ov  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
-      except ImportError as e:
-        raise RuntimeError(
-            "NPU is supported only for Intel OpenVINO on Windows. Failed to"
-            " import the 'openvino' package. Please ensure 'openvino' is"
-            " installed."
-        ) from e
-
-      available_devices = ov.Core().available_devices  # pyrefly: ignore[unbound-name]
-      if "NPU" not in available_devices:
-        raise RuntimeError(
-            "NPU is supported only for Intel OpenVINO on Windows. No NPU"
-            " device detected by OpenVINO (available devices:"
-            f" {available_devices})."
-        )
-
-      litert_dispatch_lib_dir = str(
-          resources.files(__package__) / "vendors/intel_openvino/dispatch/"
-      )
       object.__setattr__(
-          self, "litert_dispatch_lib_dir", litert_dispatch_lib_dir
+          self, "litert_dispatch_lib_dir", _npu.resolve_dispatch_lib_dir()
       )
-
-      # openvino package place the NPU libs in "libs".
-      # Includes to PATH so Windows can load it.
-      libs_dir = os.path.join(os.path.dirname(ov.__file__), "libs")
-      current_path = os.environ.get("PATH", "")
-      if libs_dir not in current_path.split(os.pathsep):
-        os.environ["PATH"] = (
-            f"{current_path}{os.pathsep}{libs_dir}"
-            if current_path
-            else libs_dir
-        )
+      return
+    elif _npu.has_nvidia_dispatch_lib(self.litert_dispatch_lib_dir):
+      _npu.load_nvidia_runtime_libs()
 
     if not self.litert_dispatch_lib_dir:
       raise RuntimeError(
@@ -169,9 +150,30 @@ class NPU(Backend):
     return self.litert_dispatch_lib_dir == other.litert_dispatch_lib_dir
 
 
+@dataclasses.dataclass(frozen=True)
+class Custom(Backend):
+  """Dynamically registered custom backend looked up by name in the registry.
+
+  Attributes:
+    name: Registered backend name (case-insensitive, e.g., 'tensor_api_cpu').
+  """
+
+  name: str
+
+  def __post_init__(self):
+    normalized = self.name.strip().lower()
+    if not normalized:
+      raise ValueError("Custom backend name must be non-empty.")
+    object.__setattr__(self, "name", normalized)
+
+  def get_name(self) -> str:
+    return self.name
+
+
 Backend.CPU = CPU
 Backend.GPU = GPU
 Backend.NPU = NPU
+Backend.CUSTOM = Custom
 
 
 class ToolEventHandler(abc.ABC):
@@ -485,7 +487,9 @@ class AbstractEngine(abc.ABC):
         for example ["prefill_1024", "decode"]. To run complete token
         generation, keep at least one prefill signature and "decode". When MTP
         is enabled, make sure "verify" is also included. If None, every
-        signature of the model is used.
+        signature of the model is used, except that NVIDIA's TensorRT-RTX
+        backend leaves out every prefill signature but the largest. To use a
+        smaller one there, select it.
   """
 
   model_path: str
@@ -792,7 +796,7 @@ class AbstractConversation(abc.ABC):
     """
 
   @abc.abstractmethod
-  def send_message_async(
+  def send_message_stream(
       self,
       message: str | Contents | Message | collections.abc.Mapping[str, Any],
       *,
@@ -839,6 +843,52 @@ class AbstractConversation(abc.ABC):
         cancelled or failed turn has no such element. Conversations that can't
         tell how a turn ended (e.g. ADB conversations) don't yield it either.
     """
+
+  def send_message_async(
+      self,
+      message: str | Contents | Message | collections.abc.Mapping[str, Any],
+      *,
+      repetition_penalty_config: RepetitionPenaltyConfig | None = None,
+      no_repeat_ngram_config: NoRepeatNgramConfig | None = None,
+      suppress_tokens_config: SuppressTokensConfig | None = None,
+      max_output_tokens: int | None = None,
+      thinking_config: ThinkingConfig | None = None,
+      response_format: ResponseFormat | None = None,
+      tool_choice: str | collections.abc.Mapping[str, Any] | None = None,
+  ) -> collections.abc.Iterator[Message]:
+    """Deprecated: use `send_message_stream` instead.
+
+    It has the same arguments and behavior as `send_message_stream`, and will be
+    removed in a later release.
+
+    Args:
+        message: See `send_message_stream`.
+        repetition_penalty_config: See `send_message_stream`.
+        no_repeat_ngram_config: See `send_message_stream`.
+        suppress_tokens_config: See `send_message_stream`.
+        max_output_tokens: See `send_message_stream`.
+        thinking_config: See `send_message_stream`.
+        response_format: See `send_message_stream`.
+        tool_choice: See `send_message_stream`.
+
+    Returns:
+        The iterator returned by `send_message_stream`.
+    """
+    warnings.warn(
+        "send_message_async is deprecated, use send_message_stream instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return self.send_message_stream(
+        message,
+        repetition_penalty_config=repetition_penalty_config,
+        no_repeat_ngram_config=no_repeat_ngram_config,
+        suppress_tokens_config=suppress_tokens_config,
+        max_output_tokens=max_output_tokens,
+        thinking_config=thinking_config,
+        response_format=response_format,
+        tool_choice=tool_choice,
+    )
 
   @abc.abstractmethod
   def render_message_to_string(
@@ -905,6 +955,10 @@ class BenchmarkInfo:
       last_decode_token_count: The number of tokens in the last decode.
       last_decode_tokens_per_second: The number of tokens processed per second
         in the last decode.
+      init_to_first_token_time_in_second: The elapsed time in seconds from
+        engine initialization start to completion of the first decode step. Only
+        meaningful for back-to-back cold-start runs on a freshly created engine.
+        0 if not recorded.
   """
 
   init_time_in_second: float
@@ -913,6 +967,7 @@ class BenchmarkInfo:
   last_prefill_tokens_per_second: float
   last_decode_token_count: int
   last_decode_tokens_per_second: float
+  init_to_first_token_time_in_second: float = 0.0
 
 
 def create_benchmark_info(lib: Any, info_ptr: Any) -> BenchmarkInfo:
@@ -984,6 +1039,12 @@ def create_benchmark_info(lib: Any, info_ptr: Any) -> BenchmarkInfo:
       last_prefill_tokens_per_second=last_prefill_tps,
       last_decode_token_count=last_decode_count,
       last_decode_tokens_per_second=last_decode_tps,
+      init_to_first_token_time_in_second=get_checked(
+          lib,
+          "litert_lm_benchmark_info_get_init_to_first_token_time_in_second",
+          ctypes.c_double,
+          info_ptr,
+      ),
   )
 
 
@@ -1141,12 +1202,28 @@ class AbstractSession(abc.ABC):
     """
 
   @abc.abstractmethod
-  def run_decode_async(self) -> collections.abc.Iterator[Responses]:
-    """Runs the decode stage of the session asynchronously.
+  def run_decode_stream(self) -> collections.abc.Iterator[Responses]:
+    """Runs the decode stage of the session and streams the response.
 
     Returns:
         An iterator yielding chunks of the generated response (Responses).
     """
+
+  def run_decode_async(self) -> collections.abc.Iterator[Responses]:
+    """Deprecated: use `run_decode_stream` instead.
+
+    It has the same behavior as `run_decode_stream`, and will be removed in a
+    later release.
+
+    Returns:
+        The iterator returned by `run_decode_stream`.
+    """
+    warnings.warn(
+        "run_decode_async is deprecated, use run_decode_stream instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return self.run_decode_stream()
 
   @abc.abstractmethod
   def run_text_scoring(

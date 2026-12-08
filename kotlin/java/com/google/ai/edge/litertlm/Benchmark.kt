@@ -48,6 +48,10 @@ package com.google.ai.edge.litertlm
  * @property maxNumTokens The max number of tokens, i.e. the KV cache size, that the engine used. It
  *   can differ from the requested one, e.g. for a model whose KV cache size is fixed when it is
  *   compiled. Returns 0 if the engine didn't report it.
+ * @property initToFirstTokenTimeInSecond The elapsed time in seconds from the start of engine
+ *   initialization to the completion of the first decode step, measured with a single monotonic
+ *   clock. Only meaningful for back-to-back cold-start runs on a freshly created engine. Returns 0
+ *   if not recorded.
  */
 data class BenchmarkInfo(
   val initTimeInSecond: Double,
@@ -58,6 +62,7 @@ data class BenchmarkInfo(
   val lastDecodeTokensPerSecond: Double,
   val markDurationsInSecond: Map<String, Double> = emptyMap(),
   val maxNumTokens: Int = 0,
+  val initToFirstTokenTimeInSecond: Double = 0.0,
 )
 
 /**

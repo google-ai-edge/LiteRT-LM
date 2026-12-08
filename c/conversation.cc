@@ -19,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 
 #include "absl/functional/any_invocable.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
@@ -41,6 +42,7 @@
 #include "runtime/conversation/io_types.h"
 #include "runtime/conversation/model_data_processor/config_registry.h"
 #include "runtime/conversation/model_data_processor/gemma4_data_processor_config.h"
+#include "runtime/conversation/model_data_processor/qwen4_data_processor_config.h"
 #include "runtime/conversation/thinking_config.h"
 #include "runtime/engine/engine_settings.h"
 #include "runtime/engine/io_types.h"
@@ -59,8 +61,11 @@ CreateConversationCallback(LiteRtLmStreamCallback callback, void* user_data) {
   return [callback, user_data](absl::StatusOr<litert::lm::Message> message) {
     if (!message.ok()) {
       std::string error_str = message.status().ToString();
-      EmitStreamChunk(callback, user_data, /*text=*/nullptr, /*is_final=*/true,
-                      error_str.c_str());
+      EmitStreamChunk(
+          callback, user_data, /*text=*/nullptr, /*is_final=*/true,
+          error_str.c_str(), /*finish_reason=*/nullptr,
+          /*executor_stats_json=*/nullptr,
+          litert::lm::c::ToLiteRtLmStatusCode(message.status().code()));
       return;
     }
     if (litert::lm::IsEndOfTurnMessage(*message)) {
@@ -104,11 +109,16 @@ absl::StatusOr<nlohmann::json> ParseMessageJson(
 std::optional<litert::lm::DataProcessorArguments> GetDataProcessorArguments(
     const litert::lm::Conversation* conversation,
     const int visual_token_budget) {
-  const auto& llm_model_type =
-      conversation->GetConfig().GetSessionConfig().GetLlmModelType();
-  if (llm_model_type.has_gemma4()) {
+  if (std::holds_alternative<litert::lm::Gemma4DataProcessorConfig>(
+          conversation->GetConfig().GetProcessorConfig())) {
     return litert::lm::Gemma4DataProcessorArguments{.visual_token_budget =
                                                         visual_token_budget};
+  }
+  const auto& llm_model_type =
+      conversation->GetConfig().GetSessionConfig().GetLlmModelType();
+  if (llm_model_type.has_qwen4()) {
+    return litert::lm::Qwen4DataProcessorArguments{.visual_token_budget =
+                                                       visual_token_budget};
   }
   return std::nullopt;
 }

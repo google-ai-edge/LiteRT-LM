@@ -14,6 +14,8 @@
 
 #include "runtime/components/tool_use/python_parser_utils.h"
 
+#include <cstdint>
+
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
@@ -26,7 +28,9 @@ namespace litert::lm {
 
 absl::StatusOr<nlohmann::ordered_json> ParsePythonExpression(
     absl::string_view text) {
-  auto tool_calls = parse_python_expression(text.data());
+  // Model output may not be NUL-terminated or valid UTF-8; Rust checks it.
+  auto tool_calls = parse_python_expression(rust::Slice<const uint8_t>(
+      reinterpret_cast<const uint8_t*>(text.data()), text.size()));
   if (!tool_calls.is_ok) {
     absl::string_view error_message =
         absl::string_view(tool_calls.error.data(), tool_calls.error.size());

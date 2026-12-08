@@ -173,15 +173,15 @@ export class LlmChatStateController implements ReactiveController {
 
   hostDisconnected() {
     if (this.chatSession.activeConversation) {
-      this.chatSession.activeConversation.delete();
+      void this.chatSession.activeConversation.close().catch((e) => {
+        console.error('[LiteRT-LM] Failed to close conversation:', e);
+      });
       this.chatSession.activeConversation = null;
     }
     if (this.modelLoader.engine) {
-      try {
-        this.modelLoader.engine.delete();
-      } catch (e) {
-        console.error('[LiteRT-LM] Failed to delete engine:', e);
-      }
+      void this.modelLoader.engine.close().catch((e) => {
+        console.error('[LiteRT-LM] Failed to close engine:', e);
+      });
       this.modelLoader.engine = null;
     }
   }

@@ -22,6 +22,8 @@
 
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "omni/base/io_types.h"
+#include "omni/text2image/io_types.h"
 
 namespace litert::omni::text2image {
 
@@ -70,6 +72,40 @@ absl::StatusOr<std::pair<std::vector<float>, std::vector<float>>>
 BuildMultiAxisRotaryPosEmbed(absl::Span<const float> joint_ids, int num_tokens,
                              absl::Span<const int> axes_dim,
                              float theta = 2000.0f);
+
+// Packs planar NCHW latents `[1, channels, latent_h, latent_w]` into patchified
+// sequence tokens `[1, (latent_h / patch_size) * (latent_w / patch_size),
+// patch_size * patch_size * channels]`.
+absl::StatusOr<std::vector<float>> PackPatchLatents(
+    absl::Span<const float> latents_nchw, int channels, int latent_h,
+    int latent_w, int patch_size);
+
+// Unpacks patchified latent tokens `[1, (latent_h / patch_size) * (latent_w /
+// patch_size), patch_size * patch_size * channels]` back to planar NCHW
+// `[1, channels, latent_h, latent_w]` and applies affine VAE denormalization
+// `z / vae_scaling_factor + vae_shift_factor` (identity when `1.0f, 0.0f`).
+absl::StatusOr<std::vector<float>> UnpackPatchLatents(
+    absl::Span<const float> packed_latents, int channels, int latent_h,
+    int latent_w, int patch_size, float vae_scaling_factor = 1.0f,
+    float vae_shift_factor = 0.0f);
+
+// Unpacks patchified latent tokens into planar NCHW and applies per-channel VAE
+// denormalization `z * channel_std[c] + channel_mean[c]`.
+absl::StatusOr<std::vector<float>> UnpackPatchLatents(
+    absl::Span<const float> packed_latents, int channels, int latent_h,
+    int latent_w, int patch_size, absl::Span<const float> channel_mean,
+    absl::Span<const float> channel_std);
+
+// Returns the index after the last non-zero caption token row in
+// `[seq_len, hidden_dim]` (or `seq_len` if all rows are zero).
+absl::StatusOr<int> CountActiveCaptionTokens(
+    absl::Span<const float> prompt_embeds, int seq_len, int hidden_dim);
+
+// Constructs a `DenoisedLatents` output packet preserving `input_metadata`
+// with updated `width`, `height`, `num_inference_steps`, and `seed`.
+DenoisedLatents BuildDenoisedLatents(
+    const ImageGenInputMetadata& input_metadata, int width, int height,
+    int num_inference_steps, uint64_t seed, std::vector<float> packed_latents);
 
 }  // namespace litert::omni::text2image
 

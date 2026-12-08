@@ -55,6 +55,7 @@
 #include "runtime/executor/litert/state.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/state_interface.h"
+#include "runtime/proto/executor_metadata.pb.h"
 #include "runtime/proto/sampler_params.pb.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 #include "tflite/types/half.h"  // from @litert
@@ -97,6 +98,10 @@ constexpr FakeLm kEmbeddingInputLm = {"EmbeddingInput",
 // Without verify signatures.
 constexpr FakeLm kNoVerifyLm = {"NoVerify", "checksum_fake_lm_no_verify.tflite",
                                 nullptr};
+// With a `verify` signature and a recurrent state, which is not rewindable: a
+// verify pass would change it for the draft tokens that it rejects.
+constexpr FakeLm kRecurrentStateLm = {
+    "RecurrentState", "checksum_fake_lm_recurrent.tflite", nullptr};
 // With a valid `verify` signature and verify signatures that each break one
 // rule of the contract.
 constexpr FakeLm kInvalidVerifyLm = {
@@ -876,6 +881,43 @@ TEST_F(FindVerifySignaturesTest, ReportsWhySignaturesBreakTheContract) {
                   Unusable("verify_unknown_input", "unknown input: unknown"))));
 }
 
+TEST_F(FindVerifySignaturesTest, NoSignatureIsUsableWithARecurrentState) {
+  ASSERT_NO_FATAL_FAILURE(LoadFakeLm(kRecurrentStateLm));
+  EXPECT_THAT(
+      Find(),
+      IsOkAndHolds(ElementsAre(Unusable("verify", "cannot be rewound"))));
+}
+
+TEST_F(FindVerifySignaturesTest, NoSignatureIsUsableWithALocalKvCache) {
+  ASSERT_NO_FATAL_FAILURE(LoadFakeLm(kTokenInputLm));
+  // The same model, with executor metadata that declares its value cache as a
+  // local KV cache. The model has no local attention mask.
+  proto::ExecutorMetadata metadata;
+  const auto add_state_buffer = [&metadata](const std::string& name,
+                                            proto::StateBuffer::Type type) {
+    proto::StateBuffer* state_buffer =
+        metadata.mutable_llm_executor_metadata()->add_state_buffers();
+    state_buffer->set_decode_input_name(name);
+    state_buffer->set_type(type);
+    state_buffer->set_sequence_axis(2);
+  };
+  add_state_buffer("kv_cache_k_0", proto::StateBuffer::TYPE_GLOBAL_KEY_CACHE);
+  add_state_buffer("kv_cache_v_0", proto::StateBuffer::TYPE_LOCAL_VALUE_CACHE);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<LitertState> state,
+      LitertState::Create(*env_, *model_, "prefill_8", &metadata,
+                          LitertState::AllocationPolicy::kInplace,
+                          /*batch_size=*/1));
+
+  EXPECT_THAT(FindVerifySignatures(*model_, "decode", *state,
+                                   /*selected_signatures=*/{},
+                                   /*has_embedding_lookup=*/false,
+                                   /*has_per_layer_embedding_lookup=*/false),
+              IsOkAndHolds(UnorderedElementsAre(
+                  Unusable("verify", "cannot be rewound"),
+                  Unusable("verify_8", "cannot be rewound"))));
+}
+
 TEST_F(FindVerifySignaturesTest, EmbeddingsMustHaveTheShapeOfDecodes) {
   ASSERT_NO_FATAL_FAILURE(LoadFakeLm(kEmbeddingInputInvalidVerifyLm));
   EXPECT_THAT(Find({}, /*has_embedding_lookup=*/true),
@@ -898,6 +940,7 @@ class FewerEntriesState : public StateInterface {
   bool Contains(absl::string_view tensor_name) const override {
     return state_.Contains(tensor_name);
   }
+  bool IsRewindable() const override { return state_.IsRewindable(); }
   absl::StatusOr<std::string> Serialize() const override {
     return absl::UnimplementedError("Serialize");
   }

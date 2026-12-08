@@ -14,6 +14,7 @@
 
 #include "omni/text2speech/tts_session.h"
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -29,7 +30,11 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "omni/base/io_types.h"
 #include "omni/base/model_resources.h"
+#include "omni/base/stage.h"
+#include "omni/leased_session.h"
+#include "omni/multi_staged_session.h"
 #include "omni/omni_engine.h"
 #include "omni/omni_session.h"
 #include "omni/text2speech/stream_text_source.h"
@@ -169,7 +174,7 @@ TtsSessionFactory::TtsSessionFactory(
       metadata_(metadata),
       available_voices_(std::move(available_voices)),
       model_resources_(std::move(model_resources)),
-      thread_pool_(std::make_unique<lm::ThreadPool>(
+      thread_pool_(std::make_shared<lm::ThreadPool>(
           "tts_engine_pool",
           settings.num_threads > 0 ? settings.num_threads : 4)) {}
 
@@ -242,6 +247,58 @@ lm::proto::Text2SpeechSessionConfig TtsSessionFactory::MergeSessionConfig(
         session_config.text_chunk_config().delimiters();
   }
   return effective;
+}
+
+LeasedTtsSessionFactory::LeasedTtsSessionFactory(
+    const OmniEngine::Settings& settings,
+    const MessageLite* absl_nullable session_config,
+    const lm::proto::Text2SpeechMetadata& metadata,
+    std::vector<std::string> available_voices,
+    std::shared_ptr<ModelResources> absl_nullable model_resources,
+    ComponentBuilder component_builder, LeasedTtsSessionOptions options)
+    : TtsSessionFactory(settings, session_config, metadata,
+                        std::move(available_voices),
+                        std::move(model_resources)),
+      component_builder_(std::move(component_builder)),
+      model_display_name_(std::move(options.model_display_name)),
+      fallback_default_voice_(std::move(options.fallback_default_voice)),
+      active_session_(std::make_shared<std::atomic<bool>>(false)) {}
+
+std::string LeasedTtsSessionFactory::GetDefaultVoice(
+    absl::string_view /*language*/) const {
+  if (!available_voices().empty()) {
+    return available_voices().front();
+  }
+  return fallback_default_voice_;
+}
+
+absl::StatusOr<std::unique_ptr<MultiStagedSession>>
+LeasedTtsSessionFactory::CreateWithTextSource(
+    const lm::proto::Text2SpeechSessionConfig& session_config,
+    std::unique_ptr<StreamTextSource> absl_nullable text_source) {
+  if (model_resources() == nullptr) {
+    return absl::FailedPreconditionError("ModelResources must not be null.");
+  }
+  if (!component_builder_) {
+    return absl::FailedPreconditionError("ComponentBuilder must not be null.");
+  }
+
+  const lm::proto::Text2SpeechSessionConfig effective =
+      MergeSessionConfig(session_config);
+  if (text_source == nullptr) {
+    text_source =
+        std::make_unique<StreamTextSource>(ResolveTextChunkConfig(effective));
+  }
+  const absl::string_view display_name =
+      model_display_name_.empty() ? absl::string_view("TTS")
+                                  : absl::string_view(model_display_name_);
+  return CreateLeasedMultiStagedSession(
+      active_session_, display_name, model_resources(), /*tokenizer=*/nullptr,
+      shared_thread_pool(),
+      [&](std::vector<std::unique_ptr<internal::StageBase>>& stages) {
+        return component_builder_(effective, std::move(text_source),
+                                  model_resources(), stages);
+      });
 }
 
 }  // namespace litert::omni::tts

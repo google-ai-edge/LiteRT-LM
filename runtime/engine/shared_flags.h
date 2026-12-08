@@ -25,6 +25,7 @@
 #include "absl/flags/declare.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/executor/ynnpack_mode.h"
 
@@ -54,6 +55,7 @@ ABSL_DECLARE_FLAG(litert::lm::YnnpackMode, enable_ynnpack);
 ABSL_DECLARE_FLAG(bool, gpu_external_tensor_mode);
 ABSL_DECLARE_FLAG(bool, configure_magic_numbers);
 ABSL_DECLARE_FLAG(bool, allow_context_length_expansion);
+ABSL_DECLARE_FLAG(std::optional<bool>, enable_thinking);
 ABSL_DECLARE_FLAG(bool, verify_magic_numbers);
 ABSL_DECLARE_FLAG(bool, clear_kv_cache_before_prefill);
 ABSL_DECLARE_FLAG(int, num_logits_to_print_after_decode);
@@ -71,6 +73,7 @@ ABSL_DECLARE_FLAG(bool, wait_for_weights_conversion_complete_in_benchmark);
 ABSL_DECLARE_FLAG(bool, optimize_shader_compilation);
 ABSL_DECLARE_FLAG(bool, share_constant_tensors);
 ABSL_DECLARE_FLAG(int, num_iterations);
+ABSL_DECLARE_FLAG(absl::Duration, sleep_between_iterations);
 ABSL_DECLARE_FLAG(std::string, litert_dispatch_lib_dir);
 ABSL_DECLARE_FLAG(std::string, litert_compiler_lib_dir);
 ABSL_DECLARE_FLAG(bool, sampler_handles_input);
@@ -103,6 +106,7 @@ ABSL_DECLARE_FLAG(std::optional<bool>, enable_neon_for_npu_greedy_sampling);
 ABSL_DECLARE_FLAG(std::optional<bool>, use_hw_masking_for_npu);
 ABSL_DECLARE_FLAG(std::optional<bool>, use_hw_cache_update_for_npu);
 ABSL_DECLARE_FLAG(std::optional<bool>, use_hw_ple_for_npu);
+ABSL_DECLARE_FLAG(std::optional<bool>, enable_npu_non_greedy_sampling);
 ABSL_DECLARE_FLAG(bool, enable_npu_debug_logging);
 ABSL_DECLARE_FLAG(bool, disable_input_prompt_as_hint);
 ABSL_DECLARE_FLAG(bool, gpu_enable_metal_residency_set);

@@ -18,9 +18,12 @@
 #include <string>
 #include <tuple>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
+#include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/ascii.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
@@ -59,14 +62,50 @@ std::string SanitizeLarkRuleName(absl::string_view name) {
   return sanitized;
 }
 
+std::string LarkStringLiteral(absl::string_view text) {
+  std::string literal;
+  literal.reserve(text.size() + 2);
+  literal.push_back('"');
+  for (const char c : text) {
+    switch (c) {
+      case '"':
+        literal.append("\\\"");
+        break;
+      case '\\':
+        literal.append("\\\\");
+        break;
+      case '\n':
+        literal.append("\\n");
+        break;
+      case '\r':
+        literal.append("\\r");
+        break;
+      case '\t':
+        literal.append("\\t");
+        break;
+      default:
+        // LLGuidance reads string literals like JSON strings, which can't hold
+        // control characters as they are. It doesn't allow DEL either.
+        if (absl::ascii_iscntrl(c)) {
+          absl::StrAppendFormat(&literal, "\\u%04x",
+                                static_cast<unsigned char>(c));
+        } else {
+          literal.push_back(c);
+        }
+    }
+  }
+  literal.push_back('"');
+  return literal;
+}
+
 namespace {
 
-void ExtractSchemaProperties(const nlohmann::ordered_json& schema,
-                             absl::string_view sanitized_prefix,
-                             const ToolFormatConfig& config,
-                             std::vector<std::string>& tool_blocks,
-                             std::vector<std::string>& required_props,
-                             std::vector<std::string>& optional_props) {
+absl::Status ExtractSchemaProperties(const nlohmann::ordered_json& schema,
+                                     absl::string_view sanitized_prefix,
+                                     const ToolFormatConfig& config,
+                                     std::vector<std::string>& tool_blocks,
+                                     std::vector<std::string>& required_props,
+                                     std::vector<std::string>& optional_props) {
   const bool has_properties =
       schema.contains("properties") && schema["properties"].is_object();
   std::unordered_set<std::string> required_set;
@@ -83,20 +122,31 @@ void ExtractSchemaProperties(const nlohmann::ordered_json& schema,
   }
   if (has_properties) {
     for (const auto& [prop_name, prop_schema] : schema["properties"].items()) {
+      std::string key_expr;
+      if (config.format_key) {
+        absl::StatusOr<std::string> formatted_key =
+            config.format_key(prop_name);
+        if (!formatted_key.ok()) {
+          return formatted_key.status();
+        }
+        key_expr = *std::move(formatted_key);
+      } else {
+        key_expr = LarkStringLiteral(prop_name);
+      }
       bool is_req = required_set.contains(prop_name);
       std::string sanitized_prop = SanitizeLarkRuleName(prop_name);
       // Hyphenated `-req-`/`-opt-` separators prevent `(tool, prop)` boundary
       // collisions. See `SanitizeLarkRuleName` for details.
       std::string rule_name = absl::StrFormat(
           "%s-%s-%s", sanitized_prefix, is_req ? "req" : "opt", sanitized_prop);
-      std::string value_rule = config.generate_value_rule(
+      absl::StatusOr<std::string> value_rule = config.generate_value_rule(
           prop_schema, is_req, rule_name, tool_blocks);
-      std::string key_expr =
-          config.quote_keys
-              ? absl::StrFormat(R"(("\"%s\"" | "'%s'"))", prop_name, prop_name)
-              : absl::StrFormat(R"("%s")", prop_name);
+      if (!value_rule.ok()) {
+        return value_rule.status();
+      }
       std::string pair_rule = absl::StrFormat(
-          R"(%s "%s" %s)", key_expr, config.pair_separator, value_rule);
+          "%s %s %s", key_expr, LarkStringLiteral(config.pair_separator),
+          *value_rule);
 
       if (!is_req) {
         optional_props.push_back(prop_name);
@@ -104,21 +154,23 @@ void ExtractSchemaProperties(const nlohmann::ordered_json& schema,
       tool_blocks.push_back(absl::StrFormat(R"(%s: %s)", rule_name, pair_rule));
     }
   }
+  return absl::OkStatus();
 }
 
 }  // namespace
 
-void ExtractToolProperties(const nlohmann::ordered_json& tool,
-                           const std::string& tool_name,
-                           const ToolFormatConfig& config,
-                           std::vector<std::string>& tool_blocks,
-                           std::vector<std::string>& required_props,
-                           std::vector<std::string>& optional_props) {
+absl::Status ExtractToolProperties(const nlohmann::ordered_json& tool,
+                                   const std::string& tool_name,
+                                   const ToolFormatConfig& config,
+                                   std::vector<std::string>& tool_blocks,
+                                   std::vector<std::string>& required_props,
+                                   std::vector<std::string>& optional_props) {
   if (!tool.contains("parameters") || !tool["parameters"].is_object()) {
-    return;
+    return absl::OkStatus();
   }
-  ExtractSchemaProperties(tool["parameters"], SanitizeLarkRuleName(tool_name),
-                          config, tool_blocks, required_props, optional_props);
+  return ExtractSchemaProperties(tool["parameters"],
+                                 SanitizeLarkRuleName(tool_name), config,
+                                 tool_blocks, required_props, optional_props);
 }
 
 void AppendRequiredProperties(const std::vector<std::string>& required_props,
@@ -251,17 +303,20 @@ std::string GetAlphabeticalPropertiesBody(
 
 }  // namespace
 
-std::string AppendSchemaObjectRules(const nlohmann::ordered_json& schema,
-                                    absl::string_view sanitized_prefix,
-                                    const ToolFormatConfig& config,
-                                    std::vector<std::string>& tool_blocks) {
+absl::StatusOr<std::string> AppendSchemaObjectRules(
+    const nlohmann::ordered_json& schema, absl::string_view sanitized_prefix,
+    const ToolFormatConfig& config, std::vector<std::string>& tool_blocks) {
   std::string object_rule = absl::StrCat(sanitized_prefix, config.rule_suffix);
 
   std::vector<std::string> required_props;
   std::vector<std::string> optional_props;
 
-  ExtractSchemaProperties(schema, sanitized_prefix, config, tool_blocks,
-                          required_props, optional_props);
+  absl::Status status =
+      ExtractSchemaProperties(schema, sanitized_prefix, config, tool_blocks,
+                              required_props, optional_props);
+  if (!status.ok()) {
+    return status;
+  }
 
   std::string body;
   if (config.alphabetical_properties) {
@@ -277,9 +332,9 @@ std::string AppendSchemaObjectRules(const nlohmann::ordered_json& schema,
   if (config.start_wrap.empty() && config.end_wrap.empty()) {
     tool_blocks.push_back(absl::StrFormat(R"(%s: %s)", object_rule, body));
   } else {
-    tool_blocks.push_back(absl::StrFormat(R"(%s: "%s" %s "%s")", object_rule,
-                                          config.start_wrap, body,
-                                          config.end_wrap));
+    tool_blocks.push_back(absl::StrFormat(
+        "%s: %s %s %s", object_rule, LarkStringLiteral(config.start_wrap), body,
+        LarkStringLiteral(config.end_wrap)));
   }
   return object_rule;
 }
@@ -288,21 +343,22 @@ namespace {
 
 // Returns the rule for the values of `type` in `schema`. See
 // `AppendTypeOrUnionRules`.
-std::string AppendRulesForType(const std::string& type,
-                               const nlohmann::ordered_json& schema,
-                               absl::string_view rule_prefix,
-                               const ToolFormatConfig& config,
-                               absl::string_view map_key,
-                               absl::string_view fallback_rule,
-                               std::vector<std::string>& tool_blocks) {
+absl::StatusOr<std::string> AppendRulesForType(
+    const std::string& type, const nlohmann::ordered_json& schema,
+    absl::string_view rule_prefix, const ToolFormatConfig& config,
+    absl::string_view map_key, absl::string_view fallback_rule,
+    std::vector<std::string>& tool_blocks) {
   if (type == "array" && schema.contains("items") &&
       schema["items"].is_object()) {
-    std::string item_rule = config.generate_value_rule(
+    absl::StatusOr<std::string> item_rule = config.generate_value_rule(
         schema["items"], /*is_req=*/true, absl::StrCat(rule_prefix, "-items"),
         tool_blocks);
+    if (!item_rule.ok()) {
+      return item_rule.status();
+    }
     std::string arr_rule = absl::StrCat(rule_prefix, "-arr");
     tool_blocks.push_back(absl::StrFormat(R"(%s: "[" [%s ("," %s)*] "]")",
-                                          arr_rule, item_rule, item_rule));
+                                          arr_rule, *item_rule, *item_rule));
     return arr_rule;
   }
   if (type == "object") {
@@ -312,13 +368,16 @@ std::string AppendRulesForType(const std::string& type,
     if (schema.contains("additionalProperties")) {
       const auto& add_props = schema["additionalProperties"];
       if (add_props.is_object()) {
-        std::string val_rule = config.generate_value_rule(
+        absl::StatusOr<std::string> val_rule = config.generate_value_rule(
             add_props, /*is_req=*/true, absl::StrCat(rule_prefix, "-addprop"),
             tool_blocks);
+        if (!val_rule.ok()) {
+          return val_rule.status();
+        }
         std::string map_rule = absl::StrCat(rule_prefix, "-map");
         tool_blocks.push_back(
             absl::StrFormat(R"(%s: "{" [%s ":" %s ("," %s ":" %s)*] "}")",
-                            map_rule, map_key, val_rule, map_key, val_rule));
+                            map_rule, map_key, *val_rule, map_key, *val_rule));
         return map_rule;
       }
       if (add_props.is_boolean() && !add_props.get<bool>()) {
@@ -333,21 +392,23 @@ std::string AppendRulesForType(const std::string& type,
 
 }  // namespace
 
-std::string AppendTypeOrUnionRules(const nlohmann::ordered_json& schema,
-                                   absl::string_view rule_prefix,
-                                   const ToolFormatConfig& config,
-                                   absl::string_view map_key,
-                                   absl::string_view fallback_rule,
-                                   std::vector<std::string>& tool_blocks) {
+absl::StatusOr<std::string> AppendTypeOrUnionRules(
+    const nlohmann::ordered_json& schema, absl::string_view rule_prefix,
+    const ToolFormatConfig& config, absl::string_view map_key,
+    absl::string_view fallback_rule, std::vector<std::string>& tool_blocks) {
   for (const char* key : {"one_of", "oneOf", "any_of", "anyOf"}) {
     if (schema.contains(key) && schema[key].is_array()) {
       std::vector<std::string> sub_rules;
       sub_rules.reserve(schema[key].size());
       int alt_idx = 0;
       for (const auto& sub_schema : schema[key]) {
-        sub_rules.push_back(config.generate_value_rule(
+        absl::StatusOr<std::string> sub_rule = config.generate_value_rule(
             sub_schema, /*is_req=*/true,
-            absl::StrFormat("%s-alt%d", rule_prefix, alt_idx++), tool_blocks));
+            absl::StrFormat("%s-alt%d", rule_prefix, alt_idx++), tool_blocks);
+        if (!sub_rule.ok()) {
+          return sub_rule.status();
+        }
+        sub_rules.push_back(*std::move(sub_rule));
       }
       if (!sub_rules.empty()) {
         return absl::StrFormat("(%s)", absl::StrJoin(sub_rules, " | "));
@@ -377,7 +438,12 @@ std::string AppendTypeOrUnionRules(const nlohmann::ordered_json& schema,
   if (type_node.is_array()) {
     for (const auto& t : type_node) {
       if (t.is_string()) {
-        types.push_back(append_rules_for_type(t.get<std::string>()));
+        absl::StatusOr<std::string> type_rule =
+            append_rules_for_type(t.get<std::string>());
+        if (!type_rule.ok()) {
+          return type_rule.status();
+        }
+        types.push_back(*std::move(type_rule));
       }
     }
   }
@@ -387,14 +453,15 @@ std::string AppendTypeOrUnionRules(const nlohmann::ordered_json& schema,
   return absl::StrFormat("(%s)", absl::StrJoin(types, " | "));
 }
 
-void AppendToolRules(const nlohmann::ordered_json& tool,
-                     const std::string& tool_name,
-                     const ToolFormatConfig& config,
-                     std::vector<std::string>& tool_blocks) {
+absl::Status AppendToolRules(const nlohmann::ordered_json& tool,
+                             const std::string& tool_name,
+                             const ToolFormatConfig& config,
+                             std::vector<std::string>& tool_blocks) {
   const nlohmann::ordered_json empty_schema = nlohmann::ordered_json::object();
-  AppendSchemaObjectRules(
-      tool.contains("parameters") ? tool["parameters"] : empty_schema,
-      SanitizeLarkRuleName(tool_name), config, tool_blocks);
+  return AppendSchemaObjectRules(
+             tool.contains("parameters") ? tool["parameters"] : empty_schema,
+             SanitizeLarkRuleName(tool_name), config, tool_blocks)
+      .status();
 }
 
 std::string EscapeForLarkRegex(absl::string_view text) {

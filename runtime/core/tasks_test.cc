@@ -173,11 +173,12 @@ TEST_F(TasksTest, PrefillTooLong) {
   ExecutorTextData text_data(std::move(token_ids_buffer));
   ExecutorInputs inputs(std::move(text_data), std::nullopt, std::nullopt);
 
-  auto task_respones = Tasks::Prefill(*executor_, inputs,
-                                      /*wait_for_completion=*/true,
-                                      benchmark_info, random_state_);
+  auto task_responses = Tasks::Prefill(*executor_, inputs,
+                                       /*wait_for_completion=*/true,
+                                       benchmark_info, random_state_);
 
-  EXPECT_THAT(task_respones, StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(task_responses, StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_TRUE(IsContextLimitReachedError(task_responses.status()));
 }
 
 TEST_F(TasksTest, PrefillExceedsRemainingContext) {
@@ -205,6 +206,7 @@ TEST_F(TasksTest, PrefillExceedsRemainingContext) {
                                        benchmark_info, random_state_);
 
   EXPECT_THAT(task_responses, StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_TRUE(IsContextLimitReachedError(task_responses.status()));
   // The prefill must not have reached the executor.
   ASSERT_OK_AND_ASSIGN(int current_step, executor_->GetCurrentStep());
   EXPECT_EQ(current_step, 5);
@@ -235,6 +237,7 @@ TEST_F(TasksTest, PrefillFillingRemainingContextFails) {
                                        benchmark_info, random_state_);
 
   EXPECT_THAT(task_responses, StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_TRUE(IsContextLimitReachedError(task_responses.status()));
   // The prefill must not have reached the executor.
   ASSERT_OK_AND_ASSIGN(int current_step, executor_->GetCurrentStep());
   EXPECT_EQ(current_step, 5);
@@ -457,6 +460,47 @@ TEST_F(TasksTest, DecodeWithBenchmarkResetsAndReportsExecutorStats) {
   EXPECT_EQ(executor.num_resets_, 1);
   ASSERT_TRUE(benchmark_info->GetExecutorStats().has_value());
   EXPECT_EQ(benchmark_info->GetExecutorStats()->plain_steps(), 2);
+}
+
+TEST_F(TasksTest, DecodeWithBenchmarkRecordsInitToFirstTokenOnce) {
+  StatsFakeLlmExecutor executor(
+      tokenizer_->GetVocabSize(),
+      {{2, 90, 547, 58, 735, 210, 466, 2294}, {2, 90}},
+      {{224}, {24}, {2294}, {224}, {2294}});
+  std::optional<BenchmarkInfo> benchmark_info(std::in_place,
+                                              proto::BenchmarkParams());
+  ASSERT_OK(
+      benchmark_info->TimeInitPhaseStart(BenchmarkInfo::InitPhase::kTotal));
+  ASSERT_OK(benchmark_info->TimeInitPhaseEnd(BenchmarkInfo::InitPhase::kTotal));
+  constexpr int kNumOutputCandidates = 1;
+  StopTokenDetector stop_token_detector(kNumOutputCandidates);
+  ASSERT_OK(stop_token_detector.AddStopTokenSequence({2294}));
+
+  const auto run_turn = [&](const std::vector<int>& prefill_token_ids) {
+    ASSERT_OK_AND_ASSIGN(auto token_ids_buffer,
+                         tokenizer_->TokenIdsToTensorBuffer(prefill_token_ids));
+    ExecutorTextData text_data(std::move(token_ids_buffer));
+    ExecutorInputs inputs(std::move(text_data), std::nullopt, std::nullopt);
+    ASSERT_OK(Tasks::Prefill(executor, inputs, /*wait_for_completion=*/true,
+                             benchmark_info, random_state_));
+    absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback = nullptr;
+    ASSERT_OK(Tasks::Decode(
+        executor, *tokenizer_, stop_token_detector, kNumOutputCandidates,
+        benchmark_info,
+        /*sampler=*/nullptr, random_state_, RepetitionPenaltyConfig::Default(),
+        NoRepeatNgramConfig::Default(), SuppressTokensConfig::Default(),
+        /*constraint=*/nullptr, /*decoded_ids=*/std::nullopt,
+        /*callback=*/callback, /*cancelled=*/nullptr));
+  };
+
+  run_turn({2, 90, 547, 58, 735, 210, 466, 2294});
+  const absl::Duration first_recorded =
+      benchmark_info->GetInitToFirstTokenTime();
+  EXPECT_GT(first_recorded, absl::ZeroDuration());
+
+  // Subsequent decode turns must preserve the first-turn measurement.
+  run_turn({2, 90});
+  EXPECT_EQ(benchmark_info->GetInitToFirstTokenTime(), first_recorded);
 }
 
 TEST_F(TasksTest, DecodeCancelledWithBenchmarkReportsExecutorStats) {
@@ -2336,7 +2380,50 @@ TEST_F(TasksCustomSamplingTest, PrefillTooLong) {
   auto task_responses = Tasks::Prefill(executor, inputs,
                                        /*wait_for_completion=*/true,
                                        benchmark_info, random_state_);
-  EXPECT_THAT(task_responses, StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(task_responses, StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_TRUE(IsContextLimitReachedError(task_responses.status()));
+}
+
+TEST_F(TasksCustomSamplingTest, ScoreExceedsContextLimitReturnsTaggedError) {
+  // 1. Target alone exceeds `max_num_tokens`.
+  {
+    auto executor = CreateFakeLlmExecutor(
+        /*prefill_tokens=*/{{2}}, /*decode_tokens=*/{}, /*vocab_size=*/2560,
+        /*batch_size=*/1);
+    ASSERT_OK_AND_ASSIGN(LlmExecutorSettings* executor_settings,
+                         executor.GetMutableExecutorSettings());
+    executor_settings->SetMaxNumTokens(3);
+    auto decoded_ids = CreateTensorBuffer<int>({1, 1});
+    ASSERT_TRUE(decoded_ids.HasValue());
+    auto responses =
+        Tasks::Score(executor, *tokenizer_, {"Hello World!"},
+                     /*temperature=*/1.0f, std::move(decoded_ids.Value()),
+                     /*store_token_lengths=*/false);
+    EXPECT_THAT(responses, StatusIs(absl::StatusCode::kResourceExhausted));
+    EXPECT_TRUE(IsContextLimitReachedError(responses.status()));
+  }
+
+  // 2. Target fits in an empty context, but `current_step + target_tokens`
+  // exceeds `max_num_tokens`.
+  {
+    ASSERT_OK_AND_ASSIGN(std::vector<int> target_ids,
+                         tokenizer_->TextToTokenIds("Hello World!"));
+    auto executor = CreateFakeLlmExecutor(
+        /*prefill_tokens=*/{{2}}, /*decode_tokens=*/{}, /*vocab_size=*/2560,
+        /*batch_size=*/1);
+    ASSERT_OK_AND_ASSIGN(LlmExecutorSettings* executor_settings,
+                         executor.GetMutableExecutorSettings());
+    executor_settings->SetMaxNumTokens(static_cast<int>(target_ids.size()) + 4);
+    ASSERT_OK(executor.SetCurrentStep(5));
+    auto decoded_ids = CreateTensorBuffer<int>({1, 1});
+    ASSERT_TRUE(decoded_ids.HasValue());
+    auto responses =
+        Tasks::Score(executor, *tokenizer_, {"Hello World!"},
+                     /*temperature=*/1.0f, std::move(decoded_ids.Value()),
+                     /*store_token_lengths=*/false);
+    EXPECT_THAT(responses, StatusIs(absl::StatusCode::kResourceExhausted));
+    EXPECT_TRUE(IsContextLimitReachedError(responses.status()));
+  }
 }
 
 TEST_F(TasksCustomSamplingTest, DecodeCustomSampling) {

@@ -64,6 +64,7 @@ cc_library(
         "//omni/base:litert_runner",
         "//omni/base:sequenced",
         "//omni/base:stage",
+        "//omni/utils:image_utils",
         "//runtime/components/preprocessor:image_preprocessor",
         "//runtime/components/preprocessor:image_preprocessor_impl",  # build_cleaner: keep
     ],
@@ -461,13 +462,12 @@ cc_library(
     deps = [
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:nullability",
-        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "//omni:leased_session",
         "//omni:multi_staged_session",
         "//omni:omni_engine_header",
         "//omni:omni_session",

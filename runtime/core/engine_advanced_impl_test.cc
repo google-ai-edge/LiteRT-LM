@@ -30,6 +30,7 @@
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "runtime/components/model_resources.h"
 #include "runtime/engine/engine.h"
@@ -44,6 +45,7 @@
 #include "runtime/executor/executor_backend_registry.h"
 #include "runtime/executor/executor_stats.h"
 #include "runtime/executor/llm_executor.h"
+#include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/util/file_data_stream.h"
 #endif
@@ -94,6 +96,54 @@ TEST(EngineTest, CreateEngine_RegisteredBackendReturningNullExecutorFails) {
       CreateEngine(std::move(engine_settings)),
       testing::status::StatusIs(absl::StatusCode::kInternal,
                                 ::testing::HasSubstr("null llm_executor")));
+}
+
+TEST(EngineTest, CreateEngine_RegisteredBackendSkipsUnusedLitertEnvironment) {
+  class MinimalCustomLlmExecutor : public LlmExecutor {
+   public:
+    explicit MinimalCustomLlmExecutor(LlmExecutorSettings settings)
+        : settings_(std::move(settings)) {}
+    absl::Status Prefill(const ExecutorInputs&) override {
+      return absl::OkStatus();
+    }
+    absl::StatusOr<std::vector<std::vector<int>>> Decode() override {
+      return std::vector<std::vector<int>>{};
+    }
+    absl::string_view ExecutorBackendName() const override {
+      return "MinimalCustomLlmExecutor";
+    }
+    absl::StatusOr<LlmExecutorSettings> GetExecutorSettings() const override {
+      return settings_;
+    }
+
+   private:
+    LlmExecutorSettings settings_;
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      const Backend backend,
+      ExecutorBackendRegistry::Instance().TryRegister(
+          "engine_test_no_env_backend",
+          [](const LlmExecutorSettings& settings,
+             ModelResources&) -> absl::StatusOr<std::unique_ptr<LlmExecutor>> {
+            return std::make_unique<MinimalCustomLlmExecutor>(settings);
+          }));
+  absl::Cleanup unregister = [backend] {
+    ExecutorBackendRegistry::Instance().Unregister(backend).IgnoreError();
+  };
+
+  auto task_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm_new_metadata.task";
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create(task_path.string()));
+  ASSERT_OK_AND_ASSIGN(auto engine_settings,
+                       EngineSettings::CreateDefault(model_assets, backend));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Engine> engine,
+                       CreateEngine(std::move(engine_settings)));
+  EXPECT_THAT(engine->GetEnvironment(),
+              testing::status::StatusIs(absl::StatusCode::kNotFound));
 }
 #endif  // ENGINE_ADVANCED
 

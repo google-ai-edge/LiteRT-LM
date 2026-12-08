@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>  // IWYU pragma: keep  // NOLINT: Required for path manipulation.
 #include <limits>
 #include <memory>
 #include <optional>
@@ -48,11 +49,16 @@
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+#include "litert/cc/options/litert_apple_coreai_options.h"  // from @litert  // IWYU pragma: keep
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include "litert/test/matchers.h"  // from @litert
 #include "runtime/components/model_resources.h"
+#include "runtime/components/random_state.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
 #include "runtime/executor/llm_executor_io_types.h"
+#include "runtime/executor/llm_executor_processed_tokens.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_litert_npu_compiled_model_executor.h"
 #include "runtime/executor/npu/llm_litert_npu_embedder.h"
@@ -61,6 +67,7 @@
 #include "runtime/executor/npu/llm_litert_npu_rope.h"
 #include "runtime/proto/executor_metadata.pb.h"
 #include "runtime/proto/llm_metadata.pb.h"
+#include "runtime/proto/sampler_params.pb.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 #include "tflite/schema/schema_generated.h"  // from @litert
 
@@ -695,6 +702,33 @@ TEST_F(ExecutorUtilsTest, ResolveGraphLayout_UniformNoRingbuffer) {
   EXPECT_FALSE(layout.local_cache_length.has_value());
   EXPECT_EQ(layout.sliding_window_size, 512);
 }
+
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+TEST_F(ExecutorUtilsTest, CreateLiteRtNpuOptions_SetsAppleCoreAiOptions) {
+  ASSERT_OK_AND_ASSIGN(auto model_assets, ModelAssets::Create("dummy_model"));
+  ASSERT_OK_AND_ASSIGN(
+      auto settings, LlmExecutorSettings::CreateDefault(std::move(model_assets),
+                                                        Backend::NPU));
+  const std::string cache_dir =
+      (std::filesystem::path(::testing::TempDir()) / "aot_npu_cache").string();
+  settings.SetCacheDir(cache_dir);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto options,
+      CreateLiteRtNpuOptions(settings, /*is_dynamic_model=*/false));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto& coreai_options,
+      options.GetOptions<::litert::apple_coreai::AppleCoreAiOptions>());
+  EXPECT_THAT(coreai_options.GetComputeUnit(),
+              ::testing::litert::IsOkAndHolds(
+                  ::litert::apple_coreai::AppleCoreAiOptions::ComputeUnit::
+                      kNeuralEngine));
+  EXPECT_THAT(coreai_options.GetModelCacheDirectory(),
+              ::testing::litert::IsOkAndHolds(cache_dir));
+  EXPECT_THAT(coreai_options.GetKeepModelCache(),
+              ::testing::litert::IsOkAndHolds(true));
+}
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 
 // Builds a drafter-like model with one signature per entry of `signatures`
 // (signature key -> context size). Every signature has the inputs
@@ -1999,6 +2033,94 @@ class LlmLiteRtNpuCloneContextTest : public DrafterContextTest {
       LlmLiteRtNpuCompiledModelExecutor& executor, int index = 0) {
     return executor.context_groups_[index];
   }
+
+  static bool UseNonGreedySampling(
+      const LlmLiteRtNpuCompiledModelExecutor& executor) {
+    return executor.UseNonGreedySampling();
+  }
+
+  static void SetEnableNonGreedySampling(
+      LlmLiteRtNpuCompiledModelExecutor& executor,
+      std::optional<bool> enabled) {
+    executor.npu_config_.enable_npu_non_greedy_sampling = enabled;
+  }
+
+  static absl::StatusOr<int> SampleFromFloatLogits(
+      LlmLiteRtNpuCompiledModelExecutor& executor,
+      const ::litert::TensorBuffer& float_logits, RandomState* random_state) {
+    return executor.SampleFromFloatLogits(float_logits, random_state);
+  }
+
+  static ProcessedTokens& MutableProcessedTokens(
+      LlmLiteRtNpuCompiledModelExecutor& executor) {
+    return executor.processed_tokens_;
+  }
+
+  static int& MutableActiveContextGroupIndex(
+      LlmLiteRtNpuCompiledModelExecutor& executor) {
+    return executor.active_context_group_index_;
+  }
+
+  // A context group with a `kv_cache_k_0` / `kv_cache_v_0` KV cache of
+  // `seq_len` entries, filled with `value`.
+  NpuContextGroup MakeKVCacheGroup(int seq_len, int16_t value) {
+    constexpr int kHeadDim = 2;
+    NpuContextGroup group;
+    group.context_size = seq_len;
+    group.input_kv_cache_buffers.emplace(
+        "kv_cache_k_0", CreateTensorBufferWithDims(
+                            std::vector<int16_t>(seq_len * kHeadDim, value),
+                            ElementType::Int16, {1, 1, seq_len, kHeadDim}));
+    group.input_kv_cache_buffers.emplace(
+        "kv_cache_v_0", CreateTensorBufferWithDims(
+                            std::vector<int16_t>(seq_len * kHeadDim, value),
+                            ElementType::Int16, {1, 1, kHeadDim, seq_len}));
+    group.layout =
+        NpuGraphLayout::Resolve(/*prefill_chunk_size=*/2, seq_len,
+                                group.input_kv_cache_buffers, nullptr);
+    InferenceContext& ctx = group.text_decoder_inference_context;
+    for (absl::string_view name : {"kv_cache_k_0", "kv_cache_v_0"}) {
+      auto prefill_dup = group.input_kv_cache_buffers.at(name).Duplicate();
+      ABSL_CHECK(prefill_dup.HasValue());
+      ctx.prefill_input_buffers.insert_or_assign(name, std::move(*prefill_dup));
+      auto decode_dup = group.input_kv_cache_buffers.at(name).Duplicate();
+      ABSL_CHECK(decode_dup.HasValue());
+      ctx.decode_input_buffers.insert_or_assign(name, std::move(*decode_dup));
+    }
+    return group;
+  }
+
+  // Returns whether all the entries of the KV cache buffer `name` of context
+  // group `index` are `value`.
+  static bool KVCacheIs(LlmLiteRtNpuCompiledModelExecutor& executor, int index,
+                        absl::string_view name, int16_t value) {
+    auto& buffer =
+        MutableContextGroup(executor, index).input_kv_cache_buffers.at(name);
+    auto size = buffer.PackedSize();
+    ABSL_CHECK(size.HasValue());
+    auto lock = TensorBufferScopedLock::Create<int16_t>(
+        buffer, TensorBuffer::LockMode::kRead);
+    ABSL_CHECK(lock.HasValue());
+    for (size_t i = 0; i < *size / sizeof(int16_t); ++i) {
+      if (lock->second[i] != value) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static void FillKVCache(LlmLiteRtNpuCompiledModelExecutor& executor,
+                          int index, int16_t value) {
+    for (auto& [name, buffer] :
+         MutableContextGroup(executor, index).input_kv_cache_buffers) {
+      auto size = buffer.PackedSize();
+      ABSL_CHECK(size.HasValue());
+      auto lock = TensorBufferScopedLock::Create<int16_t>(
+          buffer, TensorBuffer::LockMode::kWrite);
+      ABSL_CHECK(lock.HasValue());
+      std::fill_n(lock->second, *size / sizeof(int16_t), value);
+    }
+  }
 };
 
 namespace {
@@ -2162,6 +2284,145 @@ TEST_F(LlmLiteRtNpuCloneContextTest,
   for (int i = kNumElems; i < kNumElems * 2; ++i) {
     EXPECT_EQ(read_lock->second[i], kGuardCanary) << "Guard clobbered at " << i;
   }
+}
+
+TEST_F(LlmLiteRtNpuCloneContextTest, NonGreedySamplingRespectsOptInGate) {
+  std::vector<NpuContextGroup> groups;
+  groups.push_back(NpuContextGroup{});
+  std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor> executor =
+      MakeExecutor(std::move(groups), {16}, /*current_step=*/0);
+
+  proto::SamplerParameters top_p;
+  top_p.set_type(proto::SamplerParameters::TOP_P);
+  top_p.set_k(64);
+  top_p.set_p(0.95f);
+  top_p.set_temperature(1.0f);
+  ASSERT_OK(executor->UpdateRuntimeConfig({.sampler_params = top_p}));
+
+  // Default (unset) and explicit false both keep greedy behavior.
+  EXPECT_FALSE(UseNonGreedySampling(*executor));
+  SetEnableNonGreedySampling(*executor, false);
+  EXPECT_FALSE(UseNonGreedySampling(*executor));
+
+  // Explicit opt-in enables non-greedy sampling for TOP_P (k > 1, T > 0).
+  SetEnableNonGreedySampling(*executor, true);
+  EXPECT_TRUE(UseNonGreedySampling(*executor));
+
+  // Greedy sampler params still take the greedy fast path even when opted in.
+  proto::SamplerParameters greedy_top_k1 = top_p;
+  greedy_top_k1.set_k(1);
+  ASSERT_OK(executor->UpdateRuntimeConfig({.sampler_params = greedy_top_k1}));
+  EXPECT_FALSE(UseNonGreedySampling(*executor));
+
+  proto::SamplerParameters greedy_temp0 = top_p;
+  greedy_temp0.set_temperature(0.0f);
+  ASSERT_OK(executor->UpdateRuntimeConfig({.sampler_params = greedy_temp0}));
+  EXPECT_FALSE(UseNonGreedySampling(*executor));
+}
+
+TEST_F(LlmLiteRtNpuCloneContextTest,
+       SampleFromFloatLogitsRespectsTopPAndRandomState) {
+  std::vector<NpuContextGroup> groups;
+  groups.push_back(NpuContextGroup{});
+  std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor> executor =
+      MakeExecutor(std::move(groups), {16}, /*current_step=*/0);
+  SetEnableNonGreedySampling(*executor, true);
+
+  proto::SamplerParameters top_p;
+  top_p.set_type(proto::SamplerParameters::TOP_P);
+  top_p.set_k(4);
+  top_p.set_p(0.95f);
+  top_p.set_temperature(1.0f);
+  ASSERT_OK(executor->UpdateRuntimeConfig({.sampler_params = top_p}));
+
+  std::vector<float> values = {-100.0f, -100.0f, 10.0f,   -100.0f,
+                               -100.0f, 10.0f,   -100.0f, -100.0f};
+  TensorBuffer logits = CreateTensorBuffer<float>(values, ElementType::Float32);
+
+  // Non-greedy sampling requires the session's lent RandomState.
+  EXPECT_THAT(
+      SampleFromFloatLogits(*executor, logits, /*random_state=*/nullptr),
+      StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  // Same seed produces identical non-greedy draws covering both tied tokens.
+  RandomState rng_a = RandomState::FromSeed(42);
+  RandomState rng_b = RandomState::FromSeed(42);
+  bool saw_2 = false;
+  bool saw_5 = false;
+  for (int i = 0; i < 32; ++i) {
+    ASSERT_OK_AND_ASSIGN(int token_a,
+                         SampleFromFloatLogits(*executor, logits, &rng_a));
+    ASSERT_OK_AND_ASSIGN(int token_b,
+                         SampleFromFloatLogits(*executor, logits, &rng_b));
+    EXPECT_EQ(token_a, token_b);
+    EXPECT_TRUE(token_a == 2 || token_a == 5);
+    saw_2 |= (token_a == 2);
+    saw_5 |= (token_a == 5);
+  }
+  EXPECT_TRUE(saw_2);
+  EXPECT_TRUE(saw_5);
+
+  // Updating sampler params rebuilds the sampler cleanly (e.g., tighter top-k).
+  proto::SamplerParameters top_k1 = top_p;
+  top_k1.set_k(1);
+  ASSERT_OK(executor->UpdateRuntimeConfig({.sampler_params = top_k1}));
+  values[5] = 20.0f;
+  ASSERT_TRUE(logits.Write<float>(absl::MakeConstSpan(values)).HasValue());
+  ASSERT_OK_AND_ASSIGN(
+      int greedy_token,
+      SampleFromFloatLogits(*executor, logits, /*random_state=*/nullptr));
+  EXPECT_EQ(greedy_token, 5);
+}
+
+// A context restored at a step before its processed tokens (those of a clone
+// that shares it and went ahead) keeps the KV cache entries of all the
+// processed tokens, which the clone switches to later (`UpdateRuntimeState`):
+// here at step 0, which must not clear the KV cache.
+TEST_F(LlmLiteRtNpuCloneContextTest,
+       RestoreBeforeProcessedTokensAtStepZeroKeepsKVCache) {
+  std::vector<NpuContextGroup> groups;
+  groups.push_back(MakeKVCacheGroup(/*seq_len=*/4, /*value=*/10));
+  std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor> executor =
+      MakeExecutor(std::move(groups), {4}, /*current_step=*/3);
+  MutableProcessedTokens(*executor).AddProcessedTokens({1, 2, 3});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmContext> context,
+                       executor->CloneContext());
+  // The source of the clone was at step 0.
+  context->runtime_state().current_step = 0;
+  FillKVCache(*executor, /*index=*/0, /*value=*/99);
+
+  ASSERT_OK(executor->RestoreContext(std::move(context)));
+  EXPECT_THAT(executor->GetCurrentStep(), IsOkAndHolds(0));
+  EXPECT_TRUE(KVCacheIs(*executor, 0, "kv_cache_k_0", 10));
+  EXPECT_TRUE(KVCacheIs(*executor, 0, "kv_cache_v_0", 10));
+  ASSERT_OK_AND_ASSIGN(const ProcessedTokens* processed_tokens,
+                       executor->GetProcessedTokens());
+  EXPECT_EQ(processed_tokens->TokenCount(), 3);
+}
+
+// Same, with context sizes: the context group is chosen for the processed
+// tokens, not for the step, so that the entries after the smaller context size
+// are not dropped.
+TEST_F(LlmLiteRtNpuCloneContextTest,
+       RestoreBeforeProcessedTokensSelectsContextGroupForProcessedTokens) {
+  std::vector<NpuContextGroup> groups;
+  groups.push_back(MakeKVCacheGroup(/*seq_len=*/2, /*value=*/20));
+  groups.push_back(MakeKVCacheGroup(/*seq_len=*/4, /*value=*/10));
+  std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor> executor =
+      MakeExecutor(std::move(groups), {2, 4}, /*current_step=*/3);
+  MutableActiveContextGroupIndex(*executor) = 1;
+  MutableProcessedTokens(*executor).AddProcessedTokens({1, 2, 3});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmContext> context,
+                       executor->CloneContext());
+  // The source of the clone was at a step that fits the smaller context size.
+  context->runtime_state().current_step = 1;
+  FillKVCache(*executor, /*index=*/1, /*value=*/99);
+
+  ASSERT_OK(executor->RestoreContext(std::move(context)));
+  EXPECT_THAT(executor->GetCurrentStep(), IsOkAndHolds(1));
+  EXPECT_EQ(MutableActiveContextGroupIndex(*executor), 1);
+  EXPECT_TRUE(KVCacheIs(*executor, 1, "kv_cache_k_0", 10));
+  EXPECT_TRUE(KVCacheIs(*executor, 1, "kv_cache_v_0", 10));
 }
 
 // Builds a synthetic MTP drafter model with a separate `rope_cos` [1, 1, 8]
@@ -2736,6 +2997,257 @@ TEST_F(DrafterContextTest,
                                         groups, MaskUpdateMethod::kModel),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("centroid_logits")));
+}
+
+// Builds a synthetic text-decoder model with `prefill_128` and `decode`
+// signatures whose KV cache inputs carry dynamic (`-1`) context dimensions.
+std::vector<uint8_t> BuildDynamicKvTextDecoderModelBuffer(
+    tflite::TensorType prefill_kv_type, tflite::TensorType decode_kv_type,
+    bool include_decode_only_kv = false) {
+  flatbuffers::FlatBufferBuilder builder;
+  auto opcode =
+      tflite::CreateOperatorCode(builder, tflite::BuiltinOperator_ABS);
+  auto opcodes_vec = builder.CreateVector({opcode});
+
+  auto create_tensor = [&](std::vector<int32_t> dims,
+                           std::vector<int32_t> shape_signature,
+                           tflite::TensorType type, absl::string_view name) {
+    auto sig_vec = shape_signature.empty()
+                       ? 0
+                       : builder.CreateVector(shape_signature);
+    return tflite::CreateTensor(
+        builder, builder.CreateVector(dims), type, /*buffer=*/0,
+        builder.CreateString(name.data(), name.size()), /*quantization=*/0,
+        /*is_variable=*/false, /*sparsity=*/0, sig_vec, /*has_rank=*/true);
+  };
+  auto create_map = [&](absl::string_view name, uint32_t tensor_index) {
+    return tflite::CreateTensorMap(
+        builder, builder.CreateString(name.data(), name.size()), tensor_index);
+  };
+
+  std::vector<flatbuffers::Offset<tflite::SubGraph>> subgraphs;
+  std::vector<flatbuffers::Offset<tflite::SignatureDef>> sig_defs;
+
+  auto add_signature = [&](absl::string_view sig_name,
+                           tflite::TensorType kv_type, bool add_extra_kv) {
+    std::vector<flatbuffers::Offset<tflite::Tensor>> tensors = {
+        create_tensor({1, 1, 8}, {}, tflite::TensorType_FLOAT32, "activations"),
+        create_tensor({1, 1, 1, 4}, {1, 1, -1, 4}, kv_type, "kv_cache_k_0"),
+        create_tensor({1, 1, 4, 1}, {1, 1, 4, -1}, kv_type, "kv_cache_v_0"),
+        create_tensor({1, 1, 8}, {}, tflite::TensorType_FLOAT32, "logits"),
+    };
+    std::vector<int32_t> sg_inputs = {0, 1, 2};
+    std::vector<flatbuffers::Offset<tflite::TensorMap>> inputs_map = {
+        create_map("activations", 0),
+        create_map("kv_cache_k_0", 1),
+        create_map("kv_cache_v_0", 2),
+    };
+    if (add_extra_kv) {
+      tensors.push_back(
+          create_tensor({1, 1, 1, 4}, {1, 1, -1, 4}, kv_type, "kv_cache_k_1"));
+      sg_inputs.push_back(4);
+      inputs_map.push_back(create_map("kv_cache_k_1", 4));
+    }
+    auto op = tflite::CreateOperator(builder, /*opcode_index=*/0,
+                                     builder.CreateVector<int32_t>({0}),
+                                     builder.CreateVector<int32_t>({3}));
+    const uint32_t subgraph_index = subgraphs.size();
+    subgraphs.push_back(tflite::CreateSubGraph(
+        builder, builder.CreateVector(tensors), builder.CreateVector(sg_inputs),
+        builder.CreateVector<int32_t>({3}), builder.CreateVector({op}),
+        builder.CreateString(sig_name.data(), sig_name.size())));
+    sig_defs.push_back(tflite::CreateSignatureDef(
+        builder, builder.CreateVector(inputs_map),
+        builder.CreateVector({create_map("logits", 3)}),
+        builder.CreateString(sig_name.data(), sig_name.size()),
+        subgraph_index));
+  };
+
+  add_signature("prefill_128", prefill_kv_type, /*add_extra_kv=*/false);
+  add_signature("decode", decode_kv_type, include_decode_only_kv);
+
+  auto buffers_vec = builder.CreateVector({tflite::CreateBuffer(builder)});
+  auto model = tflite::CreateModel(
+      builder, /*version=*/3, opcodes_vec, builder.CreateVector(subgraphs),
+      builder.CreateString("dynamic_kv_text_decoder"), buffers_vec,
+      /*metadata_buffer=*/0, /*metadata=*/0, builder.CreateVector(sig_defs));
+  tflite::FinishModelBuffer(builder, model);
+  return std::vector<uint8_t>(builder.GetBufferPointer(),
+                              builder.GetBufferPointer() + builder.GetSize());
+}
+
+}  // namespace
+
+// Exercises CreateTextDecoderInferenceContext on dynamic-shape KV cache
+// signatures.
+class LlmLiteRtNpuInferenceContextTest : public DrafterContextTest {
+ protected:
+  static absl::StatusOr<InferenceContext> CallCreateTextDecoderInferenceContext(
+      ::litert::Environment& env,
+      ::litert::CompiledModel& text_decoder_compiled_model,
+      const ResolvedPrefillSignatures& prefill_signatures,
+      absl::string_view decode_signature,
+      absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>&
+          input_kv_cache_buffers) {
+    absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer> empty;
+    return LlmLiteRtNpuCompiledModelExecutor::CreateTextDecoderInferenceContext(
+        env, text_decoder_compiled_model, prefill_signatures, decode_signature,
+        TextDecoderSignatures::kVerify, input_kv_cache_buffers, empty, empty,
+        empty, empty, empty, empty);
+  }
+
+  static void ResizeKvSignature(::litert::CompiledModel& compiled_model,
+                                absl::string_view signature_name,
+                                int context_len, bool include_extra_k = false) {
+    const std::vector<int> k_dims = {1, 1, context_len, 4};
+    const std::vector<int> v_dims = {1, 1, 4, context_len};
+    LITERT_ASSERT_OK(compiled_model.ResizeInputTensor(
+        signature_name, "kv_cache_k_0", absl::MakeConstSpan(k_dims)));
+    LITERT_ASSERT_OK(compiled_model.ResizeInputTensor(
+        signature_name, "kv_cache_v_0", absl::MakeConstSpan(v_dims)));
+    if (include_extra_k) {
+      LITERT_ASSERT_OK(compiled_model.ResizeInputTensor(
+          signature_name, "kv_cache_k_1", absl::MakeConstSpan(k_dims)));
+    }
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        size_t sig_idx, compiled_model.GetSignatureIndex(signature_name));
+    LITERT_ASSERT_OK(compiled_model.GetOutputTensorLayouts(
+        sig_idx, /*update_allocation=*/true));
+  }
+};
+
+namespace {
+
+TEST_F(LlmLiteRtNpuInferenceContextTest,
+       ResizedDynamicKvCacheInputsMatchDecodeBuffers) {
+  const std::vector<uint8_t> model_buffer =
+      BuildDynamicKvTextDecoderModelBuffer(tflite::TensorType_INT8,
+                                           tflite::TensorType_INT8,
+                                           /*include_decode_only_kv=*/true);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto compiled_model,
+      ::litert::CompiledModel::Create(
+          *env_,
+          ::litert::BufferRef<uint8_t>(model_buffer.data(),
+                                       model_buffer.size()),
+          ::litert::HwAccelerators::kCpu));
+
+  // Verify the static signature still carries the dynamic dim before resizing.
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto static_prefill_type,
+      compiled_model.GetInputTensorType("prefill_128", "kv_cache_k_0"));
+  EXPECT_THAT(static_prefill_type.Layout().Dimensions(),
+              ElementsAre(1, 1, -1, 4));
+
+  ResizeKvSignature(compiled_model, "prefill_128", /*context_len=*/8);
+  ResizeKvSignature(compiled_model, "decode", /*context_len=*/8,
+                    /*include_extra_k=*/true);
+
+  absl::flat_hash_map<absl::string_view, TensorBuffer> input_kv_cache_buffers;
+  for (absl::string_view key :
+       {"kv_cache_k_0", "kv_cache_v_0", "kv_cache_k_1"}) {
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        TensorBuffer buf, compiled_model.CreateInputBuffer("decode", key));
+    input_kv_cache_buffers.insert_or_assign(key, std::move(buf));
+  }
+
+  ResolvedPrefillSignatures prefill_sigs;
+  prefill_sigs.prefill = "prefill_128";
+  ASSERT_OK_AND_ASSIGN(
+      InferenceContext ctx,
+      CallCreateTextDecoderInferenceContext(*env_, compiled_model, prefill_sigs,
+                                            "decode", input_kv_cache_buffers));
+
+  EXPECT_TRUE(ctx.verify_input_buffers.empty());
+  ASSERT_TRUE(ctx.prefill_input_buffers.contains("kv_cache_k_0"));
+  ASSERT_TRUE(ctx.prefill_input_buffers.contains("kv_cache_v_0"));
+  EXPECT_FALSE(ctx.prefill_input_buffers.contains("kv_cache_k_1"));
+  EXPECT_EQ(HostAddressOf(ctx.prefill_input_buffers.at("kv_cache_k_0")),
+            HostAddressOf(input_kv_cache_buffers.at("kv_cache_k_0")));
+  EXPECT_EQ(HostAddressOf(ctx.prefill_input_buffers.at("kv_cache_v_0")),
+            HostAddressOf(input_kv_cache_buffers.at("kv_cache_v_0")));
+}
+
+TEST_F(LlmLiteRtNpuInferenceContextTest,
+       MismatchedDynamicKvCacheDimsReturnErrorWithShapes) {
+  const std::vector<uint8_t> model_buffer =
+      BuildDynamicKvTextDecoderModelBuffer(tflite::TensorType_INT8,
+                                           tflite::TensorType_INT8);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto compiled_model,
+      ::litert::CompiledModel::Create(
+          *env_,
+          ::litert::BufferRef<uint8_t>(model_buffer.data(),
+                                       model_buffer.size()),
+          ::litert::HwAccelerators::kCpu));
+
+  ResizeKvSignature(compiled_model, "prefill_128", /*context_len=*/4);
+  ResizeKvSignature(compiled_model, "decode", /*context_len=*/8);
+
+  absl::flat_hash_map<absl::string_view, TensorBuffer> input_kv_cache_buffers;
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer k_buf,
+      compiled_model.CreateInputBuffer("decode", "kv_cache_k_0"));
+  input_kv_cache_buffers.insert_or_assign("kv_cache_k_0", std::move(k_buf));
+
+  ResolvedPrefillSignatures prefill_sigs;
+  prefill_sigs.prefill = "prefill_128";
+  EXPECT_THAT(
+      CallCreateTextDecoderInferenceContext(*env_, compiled_model, prefill_sigs,
+                                            "decode", input_kv_cache_buffers),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               ::testing::AllOf(HasSubstr("dims=[1, 1, 4, 4]"),
+                                HasSubstr("dims=[1, 1, 8, 4]"))));
+}
+
+TEST_F(LlmLiteRtNpuInferenceContextTest,
+       ResizedDynamicFloat32PrefillKvAllocatesSeparateBuffer) {
+  const std::vector<uint8_t> model_buffer =
+      BuildDynamicKvTextDecoderModelBuffer(tflite::TensorType_FLOAT32,
+                                           tflite::TensorType_INT8);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto compiled_model,
+      ::litert::CompiledModel::Create(
+          *env_,
+          ::litert::BufferRef<uint8_t>(model_buffer.data(),
+                                       model_buffer.size()),
+          ::litert::HwAccelerators::kCpu));
+
+  ResizeKvSignature(compiled_model, "prefill_128", /*context_len=*/8);
+  ResizeKvSignature(compiled_model, "decode", /*context_len=*/8);
+
+  absl::flat_hash_map<absl::string_view, TensorBuffer> input_kv_cache_buffers;
+  for (absl::string_view key : {"kv_cache_k_0", "kv_cache_v_0"}) {
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        TensorBuffer buf, compiled_model.CreateInputBuffer("decode", key));
+    input_kv_cache_buffers.insert_or_assign(key, std::move(buf));
+  }
+
+  ResolvedPrefillSignatures prefill_sigs;
+  prefill_sigs.prefill = "prefill_128";
+  ASSERT_OK_AND_ASSIGN(
+      InferenceContext ctx,
+      CallCreateTextDecoderInferenceContext(*env_, compiled_model, prefill_sigs,
+                                            "decode", input_kv_cache_buffers));
+
+  EXPECT_TRUE(ctx.verify_input_buffers.empty());
+  ASSERT_TRUE(ctx.prefill_input_buffers.contains("kv_cache_k_0"));
+  EXPECT_NE(HostAddressOf(ctx.prefill_input_buffers.at("kv_cache_k_0")),
+            HostAddressOf(input_kv_cache_buffers.at("kv_cache_k_0")));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      RankedTensorType prefill_k_type,
+      ctx.prefill_input_buffers.at("kv_cache_k_0").TensorType());
+  EXPECT_EQ(prefill_k_type.ElementType(), ElementType::Float32);
+  EXPECT_THAT(prefill_k_type.Layout().Dimensions(), ElementsAre(1, 1, 8, 4));
+
+  ASSERT_TRUE(ctx.prefill_input_buffers.contains("kv_cache_v_0"));
+  EXPECT_NE(HostAddressOf(ctx.prefill_input_buffers.at("kv_cache_v_0")),
+            HostAddressOf(input_kv_cache_buffers.at("kv_cache_v_0")));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      RankedTensorType prefill_v_type,
+      ctx.prefill_input_buffers.at("kv_cache_v_0").TensorType());
+  EXPECT_EQ(prefill_v_type.ElementType(), ElementType::Float32);
+  EXPECT_THAT(prefill_v_type.Layout().Dimensions(), ElementsAre(1, 1, 4, 8));
 }
 
 }  // namespace

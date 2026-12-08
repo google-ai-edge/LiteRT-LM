@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <random>
@@ -24,7 +25,9 @@
 #include <variant>
 #include <vector>
 
+#include "absl/base/attributes.h"  // from @com_google_absl
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/memory/memory.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
@@ -36,6 +39,7 @@
 #include "ml_drift/cl/cl_command_queue.h"  // from @ml_drift
 #include "ml_drift/cl/cl_context.h"  // from @ml_drift
 #include "ml_drift/cl/cl_device.h"  // from @ml_drift
+#include "ml_drift/cl/cl_event.h"  // from @ml_drift
 #include "ml_drift/cl/cl_operation.h"  // from @ml_drift
 #include "ml_drift/cl/environment.h"  // from @ml_drift
 #include "ml_drift/cl/inference_context.h"  // from @ml_drift
@@ -102,10 +106,10 @@ using ::ml_drift::TensorDescriptor;
 using ::ml_drift::TensorStorageType;
 using ::ml_drift::TensorToGrid;
 using ::ml_drift::cl::CLCommandQueue;
-using ::ml_drift::cl::CLCommandQueueOptions;
 using ::ml_drift::cl::CLContext;
 using ::ml_drift::cl::CLDevice;
 using ::ml_drift::cl::CLErrorCodeToString;
+using ::ml_drift::cl::CLEvent;
 using ::ml_drift::cl::ClOperation;
 using ::ml_drift::cl::CreateTensorShared;
 using ::ml_drift::cl::GetFastestStorageType;
@@ -113,6 +117,48 @@ using ::ml_drift::cl::InferenceContext;
 using ::ml_drift::cl::ProfilingCommandQueue;
 using ::ml_drift::cl::Tensor;
 using ClEnv = ::ml_drift::cl::Environment;
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
+cl_int EnqueueBarrierWithWaitList(cl_command_queue queue,
+                                  const cl_event* event) {
+  return ml_drift::cl::clEnqueueBarrierWithWaitList(queue, 1, event, nullptr);
+}
+
+// Enqueues a non-blocking read of `buffer` into `dst` on `queue` and flushes
+// `queue` so prior sampling kernels and the read start before subsequent work
+// is enqueued.
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
+absl::StatusOr<CLEvent> EnqueueAsyncBufferReadAndFlush(cl_command_queue queue,
+                                                       cl_mem buffer,
+                                                       size_t size, void* dst) {
+  cl_event raw_event = nullptr;
+  const cl_int read_error = ml_drift::cl::clEnqueueReadBuffer(
+      queue, buffer, CL_FALSE, /*offset=*/0, size, dst,
+      /*num_events_in_wait_list=*/0, /*event_wait_list=*/nullptr, &raw_event);
+  if (read_error != CL_SUCCESS) {
+    return absl::UnknownError(absl::StrCat("Failed to clEnqueueReadBuffer - ",
+                                           CLErrorCodeToString(read_error)));
+  }
+  CLEvent read_event(raw_event);
+  const cl_int flush_error = ml_drift::cl::clFlush(queue);
+  if (flush_error != CL_SUCCESS) {
+    read_event.Wait();
+    return absl::UnknownError(
+        absl::StrCat("Failed to clFlush - ", CLErrorCodeToString(flush_error)));
+  }
+  return read_event;
+}
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
+absl::Status WaitForClEvent(const CLEvent& event) {
+  const cl_event raw_event = event.event();
+  const cl_int error_code = ml_drift::cl::clWaitForEvents(1, &raw_event);
+  if (error_code != CL_SUCCESS) {
+    return absl::UnknownError(absl::StrCat("Failed to clWaitForEvents - ",
+                                           CLErrorCodeToString(error_code)));
+  }
+  return absl::OkStatus();
+}
 
 absl::Status InitClOp(ClEnv* env, std::unique_ptr<GPUOperation>&& gpu_op,
                       ClOperation* cl_op) {
@@ -391,10 +437,6 @@ absl::Status TopKOpenClSampler::InitSampling() {
 
   ABSL_RETURN_IF_ERROR(InitHelperOps(env_.get()));
 
-  CLCommandQueueOptions queue_options;
-  ABSL_RETURN_IF_ERROR(CreateCLCommandQueue(env_->device(), env_->context(),
-                                            &reading_queue_, queue_options));
-
   return absl::OkStatus();
 }
 
@@ -447,24 +489,36 @@ absl::Status TopKOpenClSampler::SampleToIdAndScoreBuffer(
     TensorBuffer* scores_tensor, absl::Span<const float> uniforms) {
   RET_CHECK_EQ(scores_tensor, nullptr)
       << "This backend does not support scoring for now.";
-  // Check the uniforms before any GPU work, so that invalid ones fail the call
-  // without side effects.
+  // Check the uniforms and ids_tensor capacity before any GPU work so invalid
+  // arguments fail cleanly without side effects or out-of-bounds writes.
   ABSL_ASSIGN_OR_RETURN(
       const std::vector<float> float_params,
       CreateFloatParams(sampler_params_, uniforms, params_f32_->Channels()));
+  const size_t ids_count =
+      static_cast<size_t>(config_.sequence_size) * config_.batch_size;
+  const size_t ids_size = ids_count * sizeof(int32_t);
+  LITERT_ASSIGN_OR_RETURN(const size_t ids_tensor_size,
+                          ids_tensor.PackedSize());
+  if (ids_tensor_size < ids_size) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("ids_tensor has ", ids_tensor_size,
+                     " bytes, but the sampled ids need ", ids_size, " bytes."));
+  }
 
   if (logits_tensor.HasEvent()) {
     LITERT_ASSIGN_OR_RETURN(auto event, logits_tensor.GetEvent());
     LITERT_ASSIGN_OR_RETURN(auto cl_event, event.GetOpenClEvent());
-    if (ml_drift::cl::clEnqueueBarrierWithWaitList(
-            env_->queue()->queue(), 1, &cl_event, nullptr) != CL_SUCCESS) {
+    if (EnqueueBarrierWithWaitList(env_->queue()->queue(), &cl_event) !=
+        CL_SUCCESS) {
       return absl::InternalError("Failed to enqueue barrier for logits tensor");
     }
   }
 
   // Create CL tensor from TensorBuffer, and set the tensor as sampler input.
   LITERT_ASSIGN_OR_RETURN(cl_mem logits_mem, logits_tensor.GetOpenClMemory());
-  // This shared tensor can be local since downloading is blocking.
+  // `shared_logits_tensor` can stay local: normal returns wait for sampling to
+  // finish, and on early errors OpenCL retains any `cl_mem` arguments until
+  // queued kernels complete (the wrapper does not own `logits_mem`).
   auto shared_logits_tensor = std::make_unique<Tensor>(Tensor());
   ABSL_RETURN_IF_ERROR(CreateTensorShared(env_->context(), logits_mem,
                                           logits_tensor_desc_,
@@ -478,26 +532,51 @@ absl::Status TopKOpenClSampler::SampleToIdAndScoreBuffer(
   ABSL_RETURN_IF_ERROR(
       ExecuteUpdateParams(env_.get(), params_f32_.get(), float_params));
 
-  ABSL_RETURN_IF_ERROR(sampling_->AddToQueue(env_->queue(), &sample_event_));
+  ABSL_RETURN_IF_ERROR(sampling_->AddToQueue(env_->queue()));
+
+  if (HandlesInput()) {
+    // Enqueue a non-blocking read on `env_->queue()` right behind sampling and
+    // flush before queueing the next decode step, so the sampled ids become
+    // ready on the host while the GPU runs the next step.
+    sampled_ids_.resize(ids_count);
+    ABSL_ASSIGN_OR_RETURN(
+        CLEvent ids_read_event,
+        EnqueueAsyncBufferReadAndFlush(env_->queue()->queue(),
+                                       tokens_ids_->GetMemoryPtr(), ids_size,
+                                       sampled_ids_.data()));
+    // Wait before returning on any error so the in-flight read does not write
+    // into `sampled_ids_` after this call returns.
+    absl::Cleanup wait_for_ids_read = [&ids_read_event] {
+      ids_read_event.Wait();
+    };
+
+    ABSL_RETURN_IF_ERROR(input_handling_->AddToQueue(env_->queue()));
+    const int ret = run_inference_func_(run_inference_arg_);
+    if (ret != 0) {
+      return absl::Status(static_cast<absl::StatusCode>(ret),
+                          "Failed to run inference.");
+    }
+
+    std::move(wait_for_ids_read).Cancel();
+    ABSL_RETURN_IF_ERROR(WaitForClEvent(ids_read_event));
+    LITERT_ASSIGN_OR_RETURN(auto lock_and_addr,
+                            TensorBufferScopedLock::Create(
+                                ids_tensor, TensorBuffer::LockMode::kWrite));
+    std::memcpy(lock_and_addr.second, sampled_ids_.data(), ids_size);
+    return absl::OkStatus();
+  }
 
   if (input_handling_ != nullptr) {
     ABSL_RETURN_IF_ERROR(input_handling_->AddToQueue(env_->queue()));
-    if (run_inference_func_ != nullptr) {
-      int ret = run_inference_func_(run_inference_arg_);
-      if (ret != 0) {
-        return absl::Status(static_cast<absl::StatusCode>(ret),
-                            "Failed to run inference.");
-      }
-    }
   }
 
-  // Download the sampled ids from GPU to CPU.
+  // Download the sampled ids from GPU to CPU directly on `env_->queue()`.
   LITERT_ASSIGN_OR_RETURN(auto lock_and_addr,
                           TensorBufferScopedLock::Create(
                               ids_tensor, TensorBuffer::LockMode::kWrite));
-  auto* ids_data = lock_and_addr.second;
-  ABSL_RETURN_IF_ERROR(DownloadSampledIds(ids_data));
-  return absl::OkStatus();
+  return env_->queue()->EnqueueReadBuffer(tokens_ids_->GetMemoryPtr(), ids_size,
+                                          lock_and_addr.second,
+                                          /*async=*/false);
 }
 
 bool TopKOpenClSampler::CanHandleInput() const { return true; }
@@ -635,42 +714,6 @@ absl::Status TopKOpenClSampler::SetInferenceFuncAndInputTensors(
   run_inference_func_ = run_inference_func;
   run_inference_arg_ = arg;
 
-  return absl::OkStatus();
-}
-
-absl::Status TopKOpenClSampler::DownloadSampledIds(void* dst) {
-  if (!sample_event_.is_valid()) {
-    return absl::FailedPreconditionError(
-        "No valid sampling event created before downloading.");
-  }
-  cl_event event = sample_event_.event();
-  cl_command_queue transfer_queue =
-      // Using same queue for reading on CLVK to avoid stall.
-      // For performance reasons, ml_drift does not flush after queueing
-      // kernels when using CLVK.
-      // But when using different queues for enqueue and reading, flush is
-      // needed after enqueue:
-      //
-      // To use event objects that refer to commands enqueued in a
-      // command-queue as event objects to wait on by commands enqueued in a
-      // different command-queue, the application must call a clFlush or any
-      // blocking commands that perform an implicit flush of the
-      // command-queue where the commands that refer to these event objects
-      // are enqueued.
-      // https://registry.khronos.org/OpenCL/specs/3.0-unified/html/OpenCL_API.html#_flush_and_finish
-      env_->device().GetInfo().opencl_info.IsCLVK() ? env_->queue()->queue()
-                                                    : reading_queue_.queue();
-
-  cl_int error_code = ml_drift::cl::clEnqueueReadBuffer(
-      transfer_queue, tokens_ids_->GetMemoryPtr(), CL_TRUE,
-      /*time_step=*/0 * config_.batch_size * sizeof(int32_t),
-      /*size=*/config_.sequence_size * config_.batch_size * sizeof(int32_t),
-      static_cast<int32_t*>(dst),
-      /*num_events_in_wait_list=*/1, &event, nullptr);
-  if (error_code != CL_SUCCESS) {
-    return absl::UnknownError(absl::StrCat("Failed to clEnqueueReadBuffer - ",
-                                           CLErrorCodeToString(error_code)));
-  }
   return absl::OkStatus();
 }
 }  // namespace litert::lm

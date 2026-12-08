@@ -14,6 +14,7 @@
 
 #include "runtime/components/embedding_lookup/embedding_lookup_manager.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -54,13 +55,15 @@ EmbeddingLookupManager::Create(
     std::optional<ScopedFile> external_weight_file,
     litert::Options::ScopedWeightSectionMap external_weight_sections,
     const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
-        weight_in_memory_map) {
+        weight_in_memory_map,
+    absl::flat_hash_map<int, EndOfMultiModalEmbedding::ExternalWeightConfig>
+        end_of_multi_modal_external_weights) {
   auto embedding_lookup_manager = std::make_unique<EmbeddingLookupManager>();
   ABSL_RETURN_IF_ERROR(embedding_lookup_manager->Initialize(
       env, text_embedding_model, end_of_multi_modal_embedding_models,
       fully_supports_multi_modal, std::move(signature_key),
       std::move(external_weight_file), std::move(external_weight_sections),
-      weight_in_memory_map));
+      weight_in_memory_map, std::move(end_of_multi_modal_external_weights)));
   return std::move(embedding_lookup_manager);
 }
 
@@ -155,20 +158,28 @@ absl::Status EmbeddingLookupManager::CleanupMultiModalEmbeddings() {
 
 absl::Status EmbeddingLookupManager::LookupDecode(
     int token, std::vector<float>& output_vector) {
+  return LookupDecode(absl::MakeConstSpan(&token, 1), output_vector);
+}
+
+absl::Status EmbeddingLookupManager::LookupDecode(
+    absl::Span<const int> tokens, std::vector<float>& output_vector) {
   if (text_embedding_lookup_ == nullptr) {
     return absl::InternalError(
         "Text embedding lookup is null. Please ensure that the "
         "EmbeddingLookupManager is initialized properly.");
   }
+  if (tokens.empty()) {
+    return absl::InvalidArgumentError("Token window must not be empty.");
+  }
   const size_t floats_per_token = text_embedding_lookup_->GetFloatsPerToken();
   output_vector.resize(floats_per_token);
 
-  if (token < 0) {
+  if (tokens.back() < 0) {
     return absl::InvalidArgumentError(
         "Multimodal embeddings are not supported during decode.");
   }
 
-  return text_embedding_lookup_->LookupDecode(token, output_vector);
+  return text_embedding_lookup_->LookupDecode(tokens, output_vector);
 }
 
 absl::Status EmbeddingLookupManager::LookupDecode(
@@ -189,16 +200,25 @@ absl::Status EmbeddingLookupManager::LookupDecode(
 
 absl::Status EmbeddingLookupManager::LookupPrefill(
     int token, std::vector<float>& output_vector) {
+  return LookupPrefill(absl::MakeConstSpan(&token, 1), output_vector);
+}
+
+absl::Status EmbeddingLookupManager::LookupPrefill(
+    absl::Span<const int> tokens, std::vector<float>& output_vector) {
   if (text_embedding_lookup_ == nullptr) {
     return absl::InternalError(
         "Text embedding lookup is null. Please ensure that the "
         "EmbeddingLookupManager is initialized properly.");
   }
+  if (tokens.empty()) {
+    return absl::InvalidArgumentError("Token window must not be empty.");
+  }
   const size_t floats_per_token = text_embedding_lookup_->GetFloatsPerToken();
   output_vector.resize(floats_per_token);
 
+  const int token = tokens.back();
   if (token >= 0) {
-    return text_embedding_lookup_->LookupPrefill(token, output_vector);
+    return text_embedding_lookup_->LookupPrefill(tokens, output_vector);
   } else if (fully_supports_multi_modal_) {
     for (const auto& embedding_lookup : multi_modal_embedding_lookups_) {
       ABSL_RETURN_IF_ERROR(
@@ -208,12 +228,15 @@ absl::Status EmbeddingLookupManager::LookupPrefill(
       ABSL_RETURN_IF_ERROR(
           embedding_lookup->LookupPrefill(token, output_vector));
     }
+  } else if (text_embedding_lookup_->GetTokenWindowSize() > 1) {
+    // Windowed embedders consume negative/multimodal token IDs directly so
+    // their context-reset semantics stay intact.
+    return text_embedding_lookup_->LookupPrefill(tokens, output_vector);
   } else {
     // If fully_supports_multi_modal_ is false, then we need to fill in the
     // missing embeddings with the default embedding vector.
-    memcpy(output_vector.data(),
-           text_embedding_lookup_->GetDefaultEmbeddingVector().data(),
-           floats_per_token * sizeof(float));
+    std::copy_n(text_embedding_lookup_->GetDefaultEmbeddingVector().data(),
+                floats_per_token, output_vector.data());
   }
   return absl::OkStatus();
 }
@@ -221,6 +244,13 @@ absl::Status EmbeddingLookupManager::LookupPrefill(
 absl::Status EmbeddingLookupManager::LookupPrefill(
     absl::Span<const int> tokens, litert::TensorBuffer* output_tensor,
     size_t token_offset) {
+  return LookupPrefill(tokens, output_tensor, token_offset,
+                       /*preceding_tokens=*/{});
+}
+
+absl::Status EmbeddingLookupManager::LookupPrefill(
+    absl::Span<const int> tokens, litert::TensorBuffer* output_tensor,
+    size_t token_offset, absl::Span<const int> preceding_tokens) {
   if (text_embedding_lookup_ == nullptr) {
     return absl::InternalError(
         "Text embedding lookup is null. Please ensure that the "
@@ -230,7 +260,7 @@ absl::Status EmbeddingLookupManager::LookupPrefill(
   const size_t byte_offset = token_offset * sizeof(float) * floats_per_token;
 
   ABSL_RETURN_IF_ERROR(text_embedding_lookup_->LookupPrefill(
-      tokens, output_tensor, byte_offset));
+      tokens, output_tensor, byte_offset, preceding_tokens));
 
   if (fully_supports_multi_modal_) {
     for (const auto& embedding_lookup : multi_modal_embedding_lookups_) {
@@ -241,7 +271,7 @@ absl::Status EmbeddingLookupManager::LookupPrefill(
       ABSL_RETURN_IF_ERROR(
           embedding_lookup->LookupPrefill(tokens, output_tensor, byte_offset));
     }
-  } else {
+  } else if (text_embedding_lookup_->GetTokenWindowSize() == 1) {
     // If fully_supports_multi_modal_ is false, then we need to fill in the
     // missing embeddings with the default embedding vector.
     const size_t bytes_per_token = floats_per_token * sizeof(float);
@@ -292,7 +322,9 @@ absl::Status EmbeddingLookupManager::Initialize(
     std::optional<ScopedFile> external_weight_file,
     litert::Options::ScopedWeightSectionMap external_weight_sections,
     const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
-        weight_in_memory_map) {
+        weight_in_memory_map,
+    absl::flat_hash_map<int, EndOfMultiModalEmbedding::ExternalWeightConfig>
+        end_of_multi_modal_external_weights) {
   if (!fully_supports_multi_modal &&
       !end_of_multi_modal_embedding_models.empty()) {
     return absl::InvalidArgumentError(
@@ -308,9 +340,18 @@ absl::Status EmbeddingLookupManager::Initialize(
           weight_in_memory_map));
   for (const auto& [special_token, embedding_model] :
        end_of_multi_modal_embedding_models) {
-    ABSL_ASSIGN_OR_RETURN(auto end_of_multi_modal_embedding_lookup,
-                          EndOfMultiModalEmbedding::Create(
-                              env, std::move(embedding_model), special_token));
+    EndOfMultiModalEmbedding::ExternalWeightConfig external_weights;
+    if (auto it = end_of_multi_modal_external_weights.find(special_token);
+        it != end_of_multi_modal_external_weights.end()) {
+      external_weights = std::move(it->second);
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        auto end_of_multi_modal_embedding_lookup,
+        EndOfMultiModalEmbedding::Create(
+            env, std::move(embedding_model), special_token,
+            std::move(external_weights.external_weight_file),
+            std::move(external_weights.external_weight_sections),
+            external_weights.weight_in_memory_map));
     end_of_multi_modal_embedding_lookups_.push_back(
         std::move(end_of_multi_modal_embedding_lookup));
   }

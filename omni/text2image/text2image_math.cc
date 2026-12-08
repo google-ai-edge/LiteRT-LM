@@ -24,9 +24,15 @@
 #include <vector>
 
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/str_format.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "omni/base/io_types.h"
+#include "omni/text2image/io_types.h"
+#include "omni/utils/tensor_utils.h"
 
 namespace litert::omni::text2image {
 namespace {
@@ -38,6 +44,33 @@ uint8_t FloatToUint8Channel(float v) {
   const float clamped = std::clamp(v * 0.5f + 0.5f, 0.0f, 1.0f);
   return static_cast<uint8_t>(
       std::lround(std::isfinite(clamped) ? clamped * 255.0f : 0.0f));
+}
+
+// Validates positive patchable latent dimensions (`channels`, `latent_h`,
+// `latent_w`, `patch_size`) and checks that `buf` has exactly
+// `channels * latent_h * latent_w` elements without overflowing
+// `kMaxFloatBufferElements`. Returns the verified element count on success.
+absl::StatusOr<size_t> ValidatePatchLatentGeometry(absl::Span<const float> buf,
+                                                   int channels, int latent_h,
+                                                   int latent_w, int patch_size,
+                                                   absl::string_view label) {
+  if (channels <= 0 || latent_h <= 0 || latent_w <= 0 || patch_size <= 0 ||
+      latent_h % patch_size != 0 || latent_w % patch_size != 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "%s invalid dimensions: channels=%d, latent_h=%d, latent_w=%d, "
+        "patch_size=%d.",
+        label, channels, latent_h, latent_w, patch_size));
+  }
+  ABSL_ASSIGN_OR_RETURN(const int64_t expected_elements,
+                        CheckedProductAtMost({channels, latent_h, latent_w},
+                                             kMaxFloatBufferElements, label));
+  const size_t expected_size = static_cast<size_t>(expected_elements);
+  if (buf.size() != expected_size) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("%s expected %zu elements, got %zu.", label,
+                        expected_size, buf.size()));
+  }
+  return expected_size;
 }
 
 }  // namespace
@@ -185,6 +218,172 @@ BuildMultiAxisRotaryPosEmbed(absl::Span<const float> joint_ids, int num_tokens,
     }
   }
   return std::make_pair(std::move(cos_out), std::move(sin_out));
+}
+
+absl::StatusOr<std::vector<float>> PackPatchLatents(
+    absl::Span<const float> latents_nchw, int channels, int latent_h,
+    int latent_w, int patch_size) {
+  ABSL_ASSIGN_OR_RETURN(
+      const size_t expected_size,
+      ValidatePatchLatentGeometry(latents_nchw, channels, latent_h, latent_w,
+                                  patch_size, "PackPatchLatents"));
+  const int grid_h = latent_h / patch_size;
+  const int grid_w = latent_w / patch_size;
+  const int packed_ch = patch_size * patch_size * channels;
+  std::vector<float> packed(expected_size, 0.0f);
+
+  for (int gh = 0; gh < grid_h; ++gh) {
+    for (int gw = 0; gw < grid_w; ++gw) {
+      const size_t token_idx =
+          static_cast<size_t>(gh * grid_w + gw) * packed_ch;
+      for (int p1 = 0; p1 < patch_size; ++p1) {
+        const int y = gh * patch_size + p1;
+        for (int p2 = 0; p2 < patch_size; ++p2) {
+          const int x = gw * patch_size + p2;
+          const size_t patch_offset =
+              static_cast<size_t>(p1 * patch_size + p2) * channels;
+          for (int c = 0; c < channels; ++c) {
+            const size_t nchw_idx =
+                (static_cast<size_t>(c) * latent_h + y) * latent_w + x;
+            packed[token_idx + patch_offset + c] = latents_nchw[nchw_idx];
+          }
+        }
+      }
+    }
+  }
+  return packed;
+}
+
+absl::StatusOr<std::vector<float>> UnpackPatchLatents(
+    absl::Span<const float> packed_latents, int channels, int latent_h,
+    int latent_w, int patch_size, float vae_scaling_factor,
+    float vae_shift_factor) {
+  ABSL_ASSIGN_OR_RETURN(
+      const size_t expected_size,
+      ValidatePatchLatentGeometry(packed_latents, channels, latent_h, latent_w,
+                                  patch_size, "UnpackPatchLatents"));
+  if (!std::isfinite(vae_scaling_factor) || vae_scaling_factor <= 0.0f ||
+      !std::isfinite(vae_shift_factor)) {
+    return absl::InvalidArgumentError(
+        "UnpackPatchLatents: vae_scaling_factor must be finite and > 0, and "
+        "vae_shift_factor must be finite.");
+  }
+
+  const int grid_h = latent_h / patch_size;
+  const int grid_w = latent_w / patch_size;
+  const int packed_ch = patch_size * patch_size * channels;
+  std::vector<float> nchw(expected_size, 0.0f);
+  const float inv_scale = 1.0f / vae_scaling_factor;
+
+  for (int gh = 0; gh < grid_h; ++gh) {
+    for (int gw = 0; gw < grid_w; ++gw) {
+      const size_t token_idx =
+          static_cast<size_t>(gh * grid_w + gw) * packed_ch;
+      for (int p1 = 0; p1 < patch_size; ++p1) {
+        const int y = gh * patch_size + p1;
+        for (int p2 = 0; p2 < patch_size; ++p2) {
+          const int x = gw * patch_size + p2;
+          const size_t patch_offset =
+              static_cast<size_t>(p1 * patch_size + p2) * channels;
+          for (int c = 0; c < channels; ++c) {
+            const size_t nchw_idx =
+                (static_cast<size_t>(c) * latent_h + y) * latent_w + x;
+            nchw[nchw_idx] =
+                packed_latents[token_idx + patch_offset + c] * inv_scale +
+                vae_shift_factor;
+          }
+        }
+      }
+    }
+  }
+  return nchw;
+}
+
+absl::StatusOr<std::vector<float>> UnpackPatchLatents(
+    absl::Span<const float> packed_latents, int channels, int latent_h,
+    int latent_w, int patch_size, absl::Span<const float> channel_mean,
+    absl::Span<const float> channel_std) {
+  ABSL_ASSIGN_OR_RETURN(
+      const size_t expected_size,
+      ValidatePatchLatentGeometry(packed_latents, channels, latent_h, latent_w,
+                                  patch_size, "UnpackPatchLatents"));
+  if (channel_mean.size() != static_cast<size_t>(channels) ||
+      channel_std.size() != static_cast<size_t>(channels)) {
+    return absl::InvalidArgumentError(
+        "UnpackPatchLatents: channel_mean and channel_std must match "
+        "channels.");
+  }
+  for (int c = 0; c < channels; ++c) {
+    if (!std::isfinite(channel_mean[c]) || !std::isfinite(channel_std[c])) {
+      return absl::InvalidArgumentError(
+          "UnpackPatchLatents: channel_mean and channel_std must be finite.");
+    }
+  }
+
+  const int grid_h = latent_h / patch_size;
+  const int grid_w = latent_w / patch_size;
+  const int packed_ch = patch_size * patch_size * channels;
+  std::vector<float> nchw(expected_size, 0.0f);
+
+  for (int gh = 0; gh < grid_h; ++gh) {
+    for (int gw = 0; gw < grid_w; ++gw) {
+      const size_t token_idx =
+          static_cast<size_t>(gh * grid_w + gw) * packed_ch;
+      for (int p1 = 0; p1 < patch_size; ++p1) {
+        const int y = gh * patch_size + p1;
+        for (int p2 = 0; p2 < patch_size; ++p2) {
+          const int x = gw * patch_size + p2;
+          const size_t patch_offset =
+              static_cast<size_t>(p1 * patch_size + p2) * channels;
+          for (int c = 0; c < channels; ++c) {
+            const size_t nchw_idx =
+                (static_cast<size_t>(c) * latent_h + y) * latent_w + x;
+            nchw[nchw_idx] =
+                packed_latents[token_idx + patch_offset + c] * channel_std[c] +
+                channel_mean[c];
+          }
+        }
+      }
+    }
+  }
+  return nchw;
+}
+
+absl::StatusOr<int> CountActiveCaptionTokens(
+    absl::Span<const float> prompt_embeds, int seq_len, int hidden_dim) {
+  ABSL_ASSIGN_OR_RETURN(
+      const int64_t expected_elements,
+      CheckedProductAtMost({seq_len, hidden_dim}, kMaxFloatBufferElements,
+                           "CountActiveCaptionTokens"));
+  if (prompt_embeds.size() != static_cast<size_t>(expected_elements)) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("CountActiveCaptionTokens expected %d elements, got "
+                        "%zu.",
+                        expected_elements, prompt_embeds.size()));
+  }
+  for (int s = seq_len - 1; s >= 0; --s) {
+    const size_t row_offset =
+        static_cast<size_t>(s) * static_cast<size_t>(hidden_dim);
+    for (int d = 0; d < hidden_dim; ++d) {
+      if (std::abs(prompt_embeds[row_offset + d]) > 0.0f) {
+        return s + 1;
+      }
+    }
+  }
+  return seq_len;
+}
+
+DenoisedLatents BuildDenoisedLatents(
+    const ImageGenInputMetadata& input_metadata, int width, int height,
+    int num_inference_steps, uint64_t seed, std::vector<float> packed_latents) {
+  DenoisedLatents output;
+  output.metadata = input_metadata;
+  output.metadata.width = width;
+  output.metadata.height = height;
+  output.metadata.num_inference_steps = num_inference_steps;
+  output.metadata.seed = seed;
+  output.packed_latents = std::move(packed_latents);
+  return output;
 }
 
 }  // namespace litert::omni::text2image

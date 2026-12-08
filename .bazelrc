@@ -19,6 +19,11 @@
 # Macosx options
 #     darwin_arm64:
 #
+# Windows options (common `windows` config is auto-applied on Windows hosts):
+#     windows:                Common Windows (MSVC) build flags.
+#     windows_x86_64:         Windows x86_64 with AVX2 (MSVC).
+#     windows_arm64:          Windows ARM64 native or cross-compiled (MSVC).
+#
 # Compiler options:
 #     avx_linux:              Build with avx instruction set on linux.
 #     avx_win:                Build with avx instruction set on windows
@@ -267,6 +272,19 @@ build:release_cpu_linux --repo_env=TF_SYSROOT="/dt9"
 build:linux_arm64 --copt="-mtune=generic" --copt="-march=armv8-a" --copt="-O3"
 build:linux_arm64 --define=litert_enable_ynnpack=true
 
+# Build YNNPACK into the CPU backend on Linux, macOS and iOS. The engine then
+# uses YNNPACK for the models that --enable_ynnpack=auto, the default, selects.
+# Android and Windows builds keep XNNPACK only. Windows stays off because
+# slinky, which YNNPACK depends on, does not compile with MSVC yet.
+#
+# `build:linux` and `build:macos` apply by host OS. iOS and Android builds pass
+# --config=ios_* or --config=android_*, so `build:ios` and `build:android` come
+# after the host's line and decide for those targets.
+build:linux --define=litert_enable_ynnpack=true
+build:macos --define=litert_enable_ynnpack=true
+build:ios --define=litert_enable_ynnpack=true
+build:android --define=litert_enable_ynnpack=false
+
 # On Windows, `__cplusplus` is wrongly defined without this switch
 # See https://devblogs.microsoft.com/cppblog/msvc-now-correctly-reports-__cplusplus/
 build:windows --copt=/Zc:__cplusplus
@@ -381,9 +399,6 @@ build:windows --spawn_strategy=local
 # protobuf can't find its headers on windows when built locally with bazelisk.
 build:windows --host_copt=/Iexternal/com_google_protobuf/src
 
-# Use Git Bash for genrules
-build:windows --shell_executable="C:/Program Files/Git/bin/bash.exe"
-
 # Verbose failure logs when something goes wrong
 build:windows --verbose_failures
 
@@ -406,9 +421,22 @@ build:avx_linux --copt=-mavx
 build:avx_linux --host_copt=-mavx
 build:avx_win --copt=/arch:AVX
 
-# Assume AVX2 x86_64 platforms for linux and windows.
+# Assume AVX2 x86_64 platforms for linux and windows x86_64.
+# windows_x86_64 and windows_arm64 inherit build:windows automatically via
+# --enable_platform_specific_config (do not add --config=windows here, which
+# expands repeatable build:windows copts/linkopts twice).
 build:linux_x86_64 --copt=-mavx2
-build:windows --copt=/arch:AVX2
+build:windows_x86_64 --copt=/arch:AVX2
+
+# Windows ARM64 (native or cross-compiled from x86_64) with MSVC.
+# --cpu is needed by deps that select on it (e.g. XNNPACK); cl.exe lacks
+# ACLE support for XNNPACK's fp16-vector and SME kernels.
+build:windows_arm64 --cpu=arm64_windows
+build:windows_arm64 --platforms=@litert//platforms:windows_arm64
+build:windows_arm64 --extra_toolchains=@local_config_cc//:cc-toolchain-arm64_windows
+build:windows_arm64 --define=xnn_enable_arm_fp16_vector=false
+build:windows_arm64 --define=xnn_enable_arm_sme=false
+build:windows_arm64 --define=xnn_enable_arm_sme2=false
 
 # Enable all targets in XLA
 build:cpu_cross --define=with_cross_compiler_support=true

@@ -136,13 +136,49 @@ constexpr absl::string_view kMaskOutName = "mask_out";
 constexpr absl::string_view kSegmentMaskName = "segment_mask";
 constexpr absl::string_view kPrevMaskName = "prev_mask";
 
+// Holds a read lock on a `TensorBuffer` alongside a typed view of its elements.
+// `span` views memory that is unlocked when `lock` is destroyed, so the
+// underlying `TensorBuffer` must outlive `LockedConstSpan`.
 template <typename T>
-absl::StatusOr<std::vector<T>> GetDataAsVector(TensorBuffer& tensor_buffer) {
+struct LockedConstSpan {
+  TensorBufferScopedLock lock;
+  absl::Span<const T> span;
+};
+
+// Returns true if the elements of a tensor of `element_type` can be viewed as
+// `T`. Masks are viewed as `uint8_t` and may be stored as bool or 8-bit
+// integers.
+template <typename T>
+constexpr bool CanViewElementsAs(litert::ElementType element_type) {
+  if constexpr (std::is_same_v<T, uint8_t>) {
+    return element_type == litert::ElementType::Bool ||
+           element_type == litert::ElementType::UInt8 ||
+           element_type == litert::ElementType::Int8;
+  } else {
+    return element_type == GetElementType<T>();
+  }
+}
+
+template <typename T>
+absl::StatusOr<LockedConstSpan<T>> LockTensorBufferAsSpan(
+    const TensorBuffer& tensor_buffer) {
   LITERT_ASSIGN_OR_RETURN(auto tensor_type, tensor_buffer.TensorType());
-  LITERT_ASSIGN_OR_RETURN(auto elements, tensor_type.Layout().NumElements());
-  std::vector<T> data(elements);
-  LITERT_RETURN_IF_ERROR(tensor_buffer.Read<T>(absl::MakeSpan(data)));
-  return data;
+  if (!CanViewElementsAs<T>(tensor_type.ElementType())) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Unexpected tensor element type: ",
+                     static_cast<int>(tensor_type.ElementType())));
+  }
+  LITERT_ASSIGN_OR_RETURN(const size_t num_elements,
+                          tensor_type.Layout().NumElements());
+  LITERT_ASSIGN_OR_RETURN(const size_t packed_size, tensor_buffer.PackedSize());
+  RET_CHECK_LE(num_elements, packed_size / sizeof(T));
+  LITERT_ASSIGN_OR_RETURN(
+      auto lock_and_addr,
+      TensorBufferScopedLock::Create<const T>(tensor_buffer,
+                                              TensorBuffer::LockMode::kRead));
+  return LockedConstSpan<T>{
+      std::move(lock_and_addr.first),
+      absl::MakeConstSpan(lock_and_addr.second, num_elements)};
 }
 
 // Returns the first valid token count from the mask span.
@@ -155,16 +191,26 @@ int GetValidCount(absl::Span<const uint8_t> mask) {
   return 0;
 }
 
-// Returns the first valid token count from the mask tensor.
-absl::StatusOr<int> GetValidCount(const TensorBuffer& mask_buffer) {
-  ABSL_ASSIGN_OR_RETURN(auto mask, GetDataAsVector<uint8_t>(
-                                       const_cast<TensorBuffer&>(mask_buffer)));
-  return GetValidCount(mask);
-}
-
 absl::Status ClearBuffers(absl::Span<TensorBuffer> buffers) {
   for (TensorBuffer& buffer : buffers) {
     LITERT_RETURN_IF_ERROR(buffer.Clear());
+  }
+  return absl::OkStatus();
+}
+
+// Writes `num_ones` 1-bytes into `buffer` and zero-fills any trailing bytes
+// under a single write lock.
+absl::Status FillOnesWithZeroPadding(TensorBuffer& buffer, size_t num_ones) {
+  LITERT_ASSIGN_OR_RETURN(const size_t packed_size, buffer.PackedSize());
+  RET_CHECK_LE(num_ones, packed_size);
+  LITERT_ASSIGN_OR_RETURN(auto lock_and_addr,
+                          TensorBufferScopedLock::Create<uint8_t>(
+                              buffer, TensorBuffer::LockMode::kWrite));
+  if (num_ones > 0) {
+    std::memset(lock_and_addr.second, 1, num_ones);
+  }
+  if (num_ones < packed_size) {
+    std::memset(lock_and_addr.second + num_ones, 0, packed_size - num_ones);
   }
   return absl::OkStatus();
 }
@@ -175,19 +221,7 @@ absl::Status FillPrevMaskWithOnes(TensorBuffer& buffer) {
   LITERT_ASSIGN_OR_RETURN(auto mask_type, buffer.TensorType());
   LITERT_ASSIGN_OR_RETURN(const size_t num_elements,
                           mask_type.Layout().NumElements());
-  LITERT_ASSIGN_OR_RETURN(const size_t packed_size, buffer.PackedSize());
-  RET_CHECK_LE(num_elements, packed_size);
-  LITERT_ASSIGN_OR_RETURN(auto lock_and_addr,
-                          TensorBufferScopedLock::Create<uint8_t>(
-                              buffer, TensorBuffer::LockMode::kWrite));
-  if (num_elements > 0) {
-    std::memset(lock_and_addr.second, 1, num_elements);
-  }
-  if (num_elements < packed_size) {
-    std::memset(lock_and_addr.second + num_elements, 0,
-                packed_size - num_elements);
-  }
-  return absl::OkStatus();
+  return FillOnesWithZeroPadding(buffer, num_elements);
 }
 
 // Returns true if `name` is an internal streaming-encoder state buffer
@@ -209,8 +243,6 @@ absl::StatusOr<TensorBuffer> ShrinkAudioTensor(Environment& env,
                           TensorBuffer::CreateManaged(
                               env, TensorBufferType::kHostMemory, tensor_type,
                               buffer_tokens * embedding_dim * sizeof(float)));
-  LITERT_RETURN_IF_ERROR(shrunked_tensor.Clear());
-
   {
     LITERT_ASSIGN_OR_RETURN(auto src_lock_and_addr,
                             TensorBufferScopedLock::Create<float>(
@@ -251,11 +283,12 @@ absl::Status WriteWithZeroPadding(TensorBuffer& buffer,
 
 // Fills the encoder spectrogram input buffer (converted to fp16 if the model
 // expects it) and the optional mask input buffer, zero-padding the unused
-// trailing bytes. Each buffer is locked only once.
-absl::Status FillEncoderInputBuffers(TensorBuffer& spectrogram_buffer,
-                                     TensorBuffer* mask_buffer,
-                                     absl::Span<const float> spectrogram,
-                                     absl::Span<const uint8_t> mask) {
+// trailing bytes. Each buffer is locked only once. When `mask` is nullopt,
+// `num_frames` 1-bytes are written directly without allocating a mask vector.
+absl::Status FillEncoderInputBuffers(
+    TensorBuffer& spectrogram_buffer, TensorBuffer* mask_buffer,
+    absl::Span<const float> spectrogram,
+    std::optional<absl::Span<const uint8_t>> mask, size_t num_frames) {
   LITERT_ASSIGN_OR_RETURN(auto tensor_type, spectrogram_buffer.TensorType());
   if (tensor_type.ElementType() == litert::ElementType::Float16) {
     ABSL_RETURN_IF_ERROR(
@@ -265,7 +298,11 @@ absl::Status FillEncoderInputBuffers(TensorBuffer& spectrogram_buffer,
         WriteWithZeroPadding<float>(spectrogram_buffer, spectrogram));
   }
   if (mask_buffer != nullptr) {
-    ABSL_RETURN_IF_ERROR(WriteWithZeroPadding<uint8_t>(*mask_buffer, mask));
+    if (mask.has_value()) {
+      ABSL_RETURN_IF_ERROR(WriteWithZeroPadding<uint8_t>(*mask_buffer, *mask));
+    } else {
+      ABSL_RETURN_IF_ERROR(FillOnesWithZeroPadding(*mask_buffer, num_frames));
+    }
   }
   return absl::OkStatus();
 }
@@ -345,6 +382,7 @@ AudioLiteRtCompiledModelExecutor::CompileAudioSubmodel(
         options.GetOptions<google_tensor::GoogleTensorOptions>());
     google_tensor_options.SetPerformanceMode(
         google_tensor::GoogleTensorOptions::PerformanceMode::kBurst);
+    ABSL_RETURN_IF_ERROR(SetAppleCoreAiOptions(executor_settings, options));
     options.SetHardwareAccelerators(litert::HwAccelerators::kNpu |
                                     litert::HwAccelerators::kCpu);
 #endif  // !defined(LITERT_DISABLE_NPU)
@@ -742,15 +780,20 @@ AudioLiteRtCompiledModelExecutor::Create(
       auto encoder_output_tensor_type,
       audio_encoder->GetOutputFeaturesBuffer().TensorType());
   const auto encoder_dims = encoder_output_tensor_type.Layout().Dimensions();
+  RET_CHECK_GE(encoder_dims.size(), 2);
+  int output_sequence_length = encoder_dims[encoder_dims.size() - 2];
   const int audio_embedding_dimensions = encoder_dims.back();
 
   int projected_audio_embedding_dimensions = audio_embedding_dimensions;
   if (audio_adapter != nullptr) {
     LITERT_ASSIGN_OR_RETURN(auto adapter_output_tensor_type,
                             audio_adapter->GetOutputBuffers()[0].TensorType());
-    projected_audio_embedding_dimensions =
-        adapter_output_tensor_type.Layout().Dimensions().back();
+    const auto adapter_dims = adapter_output_tensor_type.Layout().Dimensions();
+    RET_CHECK_GE(adapter_dims.size(), 2);
+    output_sequence_length = adapter_dims[adapter_dims.size() - 2];
+    projected_audio_embedding_dimensions = adapter_dims.back();
   }
+  RET_CHECK_GT(output_sequence_length, 0);
   const int encoder_shrinking_factor = executor_properties.audio_shrink_factor;
   if (!executor_properties.is_streaming_model) {
     if (audio_adapter != nullptr) {
@@ -828,20 +871,22 @@ AudioLiteRtCompiledModelExecutor::Create(
   return absl::WrapUnique(new AudioLiteRtCompiledModelExecutor(
       std::move(executor_settings), std::move(executor_properties), env,
       /*resources=*/nullptr, std::move(audio_encoder), std::move(audio_adapter),
-      sequence_length, spectrogram_feature_dimensions,
+      sequence_length, output_sequence_length, spectrogram_feature_dimensions,
       projected_audio_embedding_dimensions, audio_embedding_dimensions,
       encoder_shrinking_factor));
 }
 
 absl::StatusOr<int> AudioLiteRtCompiledModelExecutor::EncodeInternal(
     absl::Span<const float> spectrogram_tensor,
-    absl::Span<const uint8_t> spectrogram_mask,
+    std::optional<absl::Span<const uint8_t>> spectrogram_mask,
     absl::Span<float> projected_audio_embeddings,
     absl::Span<float> audio_embeddings) {
+  const size_t num_frames =
+      spectrogram_tensor.size() / spectrogram_feature_dimensions_;
   ABSL_RETURN_IF_ERROR(FillEncoderInputBuffers(
       audio_encoder_->GetMutableInputSpectrogramBuffer(),
       audio_encoder_->GetMutableInputMaskBuffer(), spectrogram_tensor,
-      spectrogram_mask));
+      spectrogram_mask, num_frames));
 
   auto& input_buffers_map = audio_encoder_->GetMutableInputBuffersMap();
   if (audio_encoder_->GetMutableLoraManager() != nullptr) {
@@ -868,26 +913,43 @@ absl::StatusOr<int> AudioLiteRtCompiledModelExecutor::EncodeInternal(
 
   int chunk_valid_tokens = 0;
   if (audio_encoder_->GetOutputMaskBuffer() != nullptr) {
-    // Read the encoder's output mask back once. It gives the valid token count
-    // and, when the adapter's mask input does not share the encoder's buffer
-    // (host-memory adapter behind a device encoder), it is also the adapter's
-    // mask input.
-    ABSL_ASSIGN_OR_RETURN(const std::vector<uint8_t> encoder_mask,
-                          GetDataAsVector<uint8_t>(
-                              *audio_encoder_->GetMutableOutputMaskBuffer()));
-    chunk_valid_tokens = GetValidCount(encoder_mask);
+    // Lock and scan the encoder's output mask in place once. It gives the valid
+    // token count and, when the adapter's mask input does not share the
+    // encoder's buffer (host-memory adapter behind a device encoder), it is
+    // copied directly into the adapter's mask input.
+    auto& encoder_output_mask = *audio_encoder_->GetMutableOutputMaskBuffer();
+    ABSL_ASSIGN_OR_RETURN(auto locked_encoder_mask,
+                          LockTensorBufferAsSpan<uint8_t>(encoder_output_mask));
+    chunk_valid_tokens = GetValidCount(locked_encoder_mask.span);
     if (audio_adapter_ != nullptr &&
         audio_adapter_->GetMaskBuffer() != nullptr &&
-        audio_adapter_->GetMaskBuffer()->Get() !=
-            audio_encoder_->GetOutputMaskBuffer()->Get()) {
+        audio_adapter_->GetMaskBuffer()->Get() != encoder_output_mask.Get()) {
       LITERT_RETURN_IF_ERROR(
           audio_adapter_->GetMutableMaskBuffer()->Write<uint8_t>(
-              absl::MakeConstSpan(encoder_mask)));
+              locked_encoder_mask.span));
     }
   } else {
-    int input_valid_tokens = GetValidCount(spectrogram_mask);
+    const int input_valid_tokens = spectrogram_mask.has_value()
+                                       ? GetValidCount(*spectrogram_mask)
+                                       : static_cast<int>(num_frames);
     chunk_valid_tokens =
-        CeilIntDiv(input_valid_tokens, encoder_shrinking_factor_);
+        std::min(output_sequence_length_,
+                 CeilIntDiv(input_valid_tokens, encoder_shrinking_factor_));
+  }
+  RET_CHECK_GE(chunk_valid_tokens, 0);
+  RET_CHECK_LE(chunk_valid_tokens, output_sequence_length_);
+  const size_t required_projected_elements =
+      static_cast<size_t>(chunk_valid_tokens) *
+      projected_audio_embedding_dimensions_;
+  RET_CHECK_LE(required_projected_elements, projected_audio_embeddings.size())
+      << "Projected audio embeddings slice too small for " << chunk_valid_tokens
+      << " valid tokens.";
+  if (!audio_embeddings.empty()) {
+    const size_t required_audio_elements =
+        static_cast<size_t>(chunk_valid_tokens) * audio_embedding_dimensions_;
+    RET_CHECK_LE(required_audio_elements, audio_embeddings.size())
+        << "Audio embeddings slice too small for " << chunk_valid_tokens
+        << " valid tokens.";
   }
   auto& encoder_output = audio_encoder_->GetMutableOutputFeaturesBuffer();
 
@@ -1015,29 +1077,84 @@ absl::StatusOr<ExecutorAudioData> AudioLiteRtCompiledModelExecutor::Encode(
                      spectrogram_feature_dimensions_, ")"));
   }
 
-  ABSL_ASSIGN_OR_RETURN(int input_sequence_length,
-                        GetValidCount(spectrogram_mask));
-  LITERT_ASSIGN_OR_RETURN(
-      auto spectrogram_host_buffer,
-      GetDataAsVector<float>(const_cast<TensorBuffer&>(spectrogram_tensor)));
-  LITERT_ASSIGN_OR_RETURN(
-      auto spectrogram_mask_host_buffer,
-      GetDataAsVector<uint8_t>(const_cast<TensorBuffer&>(spectrogram_mask)));
-  // If there are buffered spectrogram from the previous inference, add them to
-  // the beginning of the spectrogram host buffer.
+  ABSL_ASSIGN_OR_RETURN(auto locked_spectrogram,
+                        LockTensorBufferAsSpan<float>(spectrogram_tensor));
+  ABSL_ASSIGN_OR_RETURN(auto locked_mask,
+                        LockTensorBufferAsSpan<uint8_t>(spectrogram_mask));
+  // Only a single sequence is supported: the leading dimensions must have a
+  // product of 1, so that the frame count matches the locked data.
+  if (locked_spectrogram.span.size() !=
+          static_cast<size_t>(spec_seq_len) * spectrogram_feature_dimensions_ ||
+      locked_mask.span.size() != static_cast<size_t>(mask_seq_len)) {
+    return absl::InvalidArgumentError(
+        "Spectrogram and mask tensors must hold exactly one sequence.");
+  }
+  const int input_sequence_length = GetValidCount(locked_mask.span);
+  return EncodeSpectrogramData(locked_spectrogram.span, locked_mask.span,
+                               input_sequence_length);
+}
+
+absl::StatusOr<ExecutorAudioData> AudioLiteRtCompiledModelExecutor::Encode(
+    const TensorBuffer& spectrogram_tensor) {
+  LITERT_ASSIGN_OR_RETURN(auto tensor_type, spectrogram_tensor.TensorType());
+  const auto& dimensions = tensor_type.Layout().Dimensions();
+  if (dimensions.size() < 2) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Spectrogram tensor must have at least 2 dimensions, but got ",
+        dimensions.size()));
+  }
+  const int spec_seq_len = dimensions[dimensions.size() - 2];
+  const int spec_feature_dim = dimensions.back();
+  if (spec_feature_dim != spectrogram_feature_dimensions_) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Spectrogram feature dimension (", spec_feature_dim,
+                     ") must match model expectation (",
+                     spectrogram_feature_dimensions_, ")"));
+  }
+  ABSL_ASSIGN_OR_RETURN(auto locked_spectrogram,
+                        LockTensorBufferAsSpan<float>(spectrogram_tensor));
+  // Only a single sequence is supported: the leading dimensions must have a
+  // product of 1, so that the frame count matches the locked data.
+  if (locked_spectrogram.span.size() !=
+      static_cast<size_t>(spec_seq_len) * spectrogram_feature_dimensions_) {
+    return absl::InvalidArgumentError(
+        "Spectrogram tensor must hold exactly one sequence.");
+  }
+  return EncodeSpectrogramData(locked_spectrogram.span,
+                               /*spectrogram_mask_span=*/std::nullopt,
+                               spec_seq_len);
+}
+
+absl::StatusOr<ExecutorAudioData>
+AudioLiteRtCompiledModelExecutor::EncodeSpectrogramData(
+    absl::Span<const float> spectrogram_span,
+    std::optional<absl::Span<const uint8_t>> spectrogram_mask_span,
+    int input_sequence_length) {
+  // If there are buffered spectrogram frames from the previous inference,
+  // prepend them to the new frames.
+  std::vector<float> combined_spectrogram;
+  std::vector<uint8_t> combined_mask;
   if (!audio_encoder_->GetBufferedSpectrogram().empty() &&
       executor_settings_.GetAudioBufferingEnabled()) {
     auto& buffered_spectrogram =
         audio_encoder_->GetMutableBufferedSpectrogram();
     const int buffer_length =
         buffered_spectrogram.size() / spectrogram_feature_dimensions_;
-    spectrogram_host_buffer.insert(spectrogram_host_buffer.begin(),
-                                   buffered_spectrogram.begin(),
-                                   buffered_spectrogram.end());
-    std::vector<uint8_t> mask_padding(buffer_length, 1);
-    spectrogram_mask_host_buffer.insert(spectrogram_mask_host_buffer.begin(),
-                                        mask_padding.begin(),
-                                        mask_padding.end());
+    combined_spectrogram.reserve(buffered_spectrogram.size() +
+                                 spectrogram_span.size());
+    combined_spectrogram.assign(buffered_spectrogram.begin(),
+                                buffered_spectrogram.end());
+    combined_spectrogram.insert(combined_spectrogram.end(),
+                                spectrogram_span.begin(),
+                                spectrogram_span.end());
+    spectrogram_span = combined_spectrogram;
+    if (spectrogram_mask_span.has_value()) {
+      combined_mask.reserve(buffer_length + spectrogram_mask_span->size());
+      combined_mask.assign(buffer_length, 1);
+      combined_mask.insert(combined_mask.end(), spectrogram_mask_span->begin(),
+                           spectrogram_mask_span->end());
+      spectrogram_mask_span = combined_mask;
+    }
     input_sequence_length += buffer_length;
     buffered_spectrogram.clear();
   }
@@ -1045,31 +1162,8 @@ absl::StatusOr<ExecutorAudioData> AudioLiteRtCompiledModelExecutor::Encode(
   // If buffering is enabled, we don't flush the spectrogram frames in the
   // Encode function.
   return EncodeSpecsAndMasks(
-      spectrogram_host_buffer, spectrogram_mask_host_buffer,
-      input_sequence_length,
+      spectrogram_span, spectrogram_mask_span, input_sequence_length,
       /*is_flush=*/!executor_settings_.GetAudioBufferingEnabled());
-}
-
-absl::StatusOr<ExecutorAudioData> AudioLiteRtCompiledModelExecutor::Encode(
-    const TensorBuffer& spectrogram_tensor) {
-  LITERT_ASSIGN_OR_RETURN(auto tensor_type, spectrogram_tensor.TensorType());
-  auto dimensions = tensor_type.Layout().Dimensions();
-  if (dimensions.size() < 2) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "Spectrogram tensor must have at least 2 dimensions, but got ",
-        dimensions.size()));
-  }
-  int input_sequence_length = dimensions[dimensions.size() - 2];
-  LITERT_ASSIGN_OR_RETURN(
-      auto mask_tensor,
-      TensorBuffer::CreateManaged(
-          env_, TensorBufferType::kHostMemory,
-          RankedTensorType(GetElementType<uint8_t>(),
-                           Layout(Dimensions({1, input_sequence_length}))),
-          input_sequence_length * sizeof(uint8_t)));
-  std::vector<uint8_t> all_ones(input_sequence_length, 1);
-  LITERT_RETURN_IF_ERROR(mask_tensor.Write<uint8_t>(absl::MakeSpan(all_ones)));
-  return Encode(spectrogram_tensor, mask_tensor);
 }
 
 absl::StatusOr<ExecutorAudioData> AudioLiteRtCompiledModelExecutor::Flush() {
@@ -1087,19 +1181,17 @@ absl::StatusOr<ExecutorAudioData> AudioLiteRtCompiledModelExecutor::Flush() {
   const int feature_dim = spectrogram_feature_dimensions_;
   const int total_frames = buffered_spectrogram.size() / feature_dim;
 
-  // Create a mask of all ones for the buffered frames.
-  std::vector<uint8_t> spectrogram_mask_host_buffer(total_frames, 1);
-
-  return EncodeSpecsAndMasks(buffered_spectrogram, spectrogram_mask_host_buffer,
+  return EncodeSpecsAndMasks(buffered_spectrogram,
+                             /*spectrogram_mask_host_buffer=*/std::nullopt,
                              total_frames,
                              /*is_flush=*/true);
 }
 
 absl::StatusOr<ExecutorAudioData>
 AudioLiteRtCompiledModelExecutor::EncodeSpecsAndMasks(
-    const std::vector<float>& spectrogram_host_buffer,
-    const std::vector<uint8_t>& spectrogram_mask_host_buffer, int total_frames,
-    bool is_flush) {
+    absl::Span<const float> spectrogram_host_buffer,
+    std::optional<absl::Span<const uint8_t>> spectrogram_mask_host_buffer,
+    int total_frames, bool is_flush) {
   ScopedLatency scoped_total_latency(latency_stats_);
   const int feature_dim = spectrogram_feature_dimensions_;
 
@@ -1143,8 +1235,9 @@ AudioLiteRtCompiledModelExecutor::EncodeSpecsAndMasks(
   // by `overlap_size` frames relative to the non-streaming encoder.
   std::vector<float> padded_spectrogram;
   std::vector<uint8_t> padded_mask;
-  const std::vector<float>* spectrogram = &spectrogram_host_buffer;
-  const std::vector<uint8_t>* spectrogram_mask = &spectrogram_mask_host_buffer;
+  absl::Span<const float> spectrogram = spectrogram_host_buffer;
+  std::optional<absl::Span<const uint8_t>> spectrogram_mask =
+      spectrogram_mask_host_buffer;
   if (audio_encoder_->IsStreaming() && overlap_size > 0 && total_frames > 0) {
     auto* streaming_encoder =
         static_cast<AudioStreamingEncoder*>(audio_encoder_.get());
@@ -1155,13 +1248,20 @@ AudioLiteRtCompiledModelExecutor::EncodeSpecsAndMasks(
       padded_spectrogram.insert(padded_spectrogram.end(),
                                 spectrogram_host_buffer.begin(),
                                 spectrogram_host_buffer.end());
-      padded_mask.reserve(spectrogram_mask_host_buffer.size() + overlap_size);
-      padded_mask.assign(overlap_size, 0);
-      padded_mask.insert(padded_mask.end(),
-                         spectrogram_mask_host_buffer.begin(),
-                         spectrogram_mask_host_buffer.end());
-      spectrogram = &padded_spectrogram;
-      spectrogram_mask = &padded_mask;
+      if (spectrogram_mask_host_buffer.has_value()) {
+        padded_mask.reserve(spectrogram_mask_host_buffer->size() +
+                            overlap_size);
+        padded_mask.assign(overlap_size, 0);
+        padded_mask.insert(padded_mask.end(),
+                           spectrogram_mask_host_buffer->begin(),
+                           spectrogram_mask_host_buffer->end());
+      } else {
+        padded_mask.reserve(total_frames + overlap_size);
+        padded_mask.assign(overlap_size, 0);
+        padded_mask.insert(padded_mask.end(), total_frames, 1);
+      }
+      spectrogram = padded_spectrogram;
+      spectrogram_mask = padded_mask;
       total_frames += overlap_size;
       streaming_encoder->SetIsFirstChunk(false);
     }
@@ -1172,8 +1272,8 @@ AudioLiteRtCompiledModelExecutor::EncodeSpecsAndMasks(
   if (total_frames > window_size) {
     N = CeilIntDiv(total_frames - overlap_size, stride);
   }
-  int chunk_max_tokens = CeilIntDiv(stride, encoder_shrinking_factor_);
-  int max_tokens = N * chunk_max_tokens;
+  const int chunk_max_tokens = output_sequence_length_;
+  const int max_tokens = N * chunk_max_tokens;
 
   // Create the final audio embeddings tensor upfront.
   LITERT_ASSIGN_OR_RETURN(
@@ -1203,27 +1303,36 @@ AudioLiteRtCompiledModelExecutor::EncodeSpecsAndMasks(
          (is_flush && pos + overlap_size < total_frames)) {
     int chunk_len = std::min(window_size, total_frames - pos);
     auto spectrogram_slice =
-        absl::MakeConstSpan(*spectrogram)
-            .subspan(pos * feature_dim, chunk_len * feature_dim);
-    auto spectrogram_mask_slice =
-        absl::MakeConstSpan(*spectrogram_mask).subspan(pos, chunk_len);
+        spectrogram.subspan(pos * feature_dim, chunk_len * feature_dim);
+    std::optional<absl::Span<const uint8_t>> spectrogram_mask_slice;
+    if (spectrogram_mask.has_value()) {
+      spectrogram_mask_slice = spectrogram_mask->subspan(pos, chunk_len);
+    }
 
-    int current_chunk_len =
-        overlap_size > 0 ? (chunk_len - overlap_size) : chunk_len;
-    int current_chunk_max_tokens =
-        CeilIntDiv(current_chunk_len, encoder_shrinking_factor_);
+    // Size each chunk's destination slice to the model's per-chunk output
+    // capacity (capped to the remaining buffer) rather than estimating from
+    // `(chunk_len - overlap_size) / encoder_shrinking_factor_`. For partial
+    // flush windows whose overlap frames contribute to subsampling, the
+    // encoder's output mask can emit one more valid token than that heuristic
+    // predicts; undersizing the span caused `absl::Span::subspan` in
+    // `EncodeInternal` to silently truncate the trailing token while still
+    // advancing `total_valid_tokens`.
+    const int current_chunk_capacity =
+        std::min(chunk_max_tokens, max_tokens - total_valid_tokens);
     auto projected_audio_embeddings_slice = absl::MakeSpan(
         projected_audio_embeddings_locked.ptr +
             total_valid_tokens * projected_audio_embedding_dimensions_,
-        current_chunk_max_tokens * projected_audio_embedding_dimensions_);
+        static_cast<size_t>(current_chunk_capacity) *
+            projected_audio_embedding_dimensions_);
 
     // Only construct the slice if audio_embeddings_locked is present.
     absl::Span<float> audio_embeddings_slice;
     if (audio_embeddings_locked.has_value()) {
-      audio_embeddings_slice = absl::MakeSpan(
-          audio_embeddings_locked->ptr +
-              total_valid_tokens * audio_embedding_dimensions_,
-          current_chunk_max_tokens * audio_embedding_dimensions_);
+      audio_embeddings_slice =
+          absl::MakeSpan(audio_embeddings_locked->ptr +
+                             total_valid_tokens * audio_embedding_dimensions_,
+                         static_cast<size_t>(current_chunk_capacity) *
+                             audio_embedding_dimensions_);
     }
 
     ABSL_ASSIGN_OR_RETURN(
@@ -1241,8 +1350,8 @@ AudioLiteRtCompiledModelExecutor::EncodeSpecsAndMasks(
     auto& buffered_spectrogram =
         audio_encoder_->GetMutableBufferedSpectrogram();
     buffered_spectrogram.insert(buffered_spectrogram.end(),
-                                spectrogram->begin() + pos * feature_dim,
-                                spectrogram->end());
+                                spectrogram.begin() + pos * feature_dim,
+                                spectrogram.end());
   } else {
     audio_encoder_->GetMutableBufferedSpectrogram().clear();
   }

@@ -24,12 +24,14 @@ from ._ffi import ActivationDataType
 from ._ffi import KvCacheType
 from ._ffi import LiteRtLmBackendType
 from ._ffi import LiteRtLmConstraintProviderType
+from ._ffi import LiteRtLmError
 from ._ffi import LiteRtLmModality
 from ._ffi import LiteRtLmModelType
 from ._ffi import LiteRtLmNpuBrand
 from ._ffi import LogSeverity
 from ._ffi import set_min_log_severity
 from ._ffi import SpeculativeDecodingMode
+from ._ffi import StatusCode
 from ._messages import Content
 from ._messages import Contents
 from ._messages import ExecutorStats
@@ -110,6 +112,7 @@ __all__ = (
     "KvCacheType",
     "LiteRtLmBackendType",
     "LiteRtLmConstraintProviderType",
+    "LiteRtLmError",
     "LiteRtLmModality",
     "LiteRtLmModelType",
     "LiteRtLmNpuBrand",
@@ -129,6 +132,7 @@ __all__ = (
     "Session",
     "SpeculativeDecodingConfig",
     "SpeculativeDecodingMode",
+    "StatusCode",
     "SupportedModalities",
     "SuppressTokensConfig",
     "ThinkingConfig",

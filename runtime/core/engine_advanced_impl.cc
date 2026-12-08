@@ -554,12 +554,15 @@ absl::StatusOr<std::unique_ptr<Engine>> EngineAdvancedImpl::Create(
   }
 
   std::unique_ptr<OwnedEnvironment> owned_env;
-  {
-    ABSL_ASSIGN_OR_RETURN(
-        auto temp_owned_env,
-        CreateEnvironment(engine_settings, model_resources.get()));
-    owned_env = std::make_unique<OwnedEnvironment>(std::move(temp_owned_env));
-  }
+  auto ensure_env = [&]() -> absl::StatusOr<::litert::Environment*> {
+    if (owned_env == nullptr) {
+      ABSL_ASSIGN_OR_RETURN(
+          auto temp_owned_env,
+          CreateEnvironment(engine_settings, model_resources.get()));
+      owned_env = std::make_unique<OwnedEnvironment>(std::move(temp_owned_env));
+    }
+    return &owned_env->env;
+  };
 
   std::unique_ptr<LlmExecutor> executor;
   std::shared_ptr<RuntimeDebugger> runtime_debugger = nullptr;
@@ -572,9 +575,10 @@ absl::StatusOr<std::unique_ptr<Engine>> EngineAdvancedImpl::Create(
                           backend, main_executor_settings, *model_resources));
         break;
       }
-      ABSL_ASSIGN_OR_RETURN(executor, CreateLlmLiteRtCompiledModelExecutor(
-                                          main_executor_settings,
-                                          owned_env->env, *model_resources));
+      ABSL_ASSIGN_OR_RETURN(auto* env, ensure_env());
+      ABSL_ASSIGN_OR_RETURN(
+          executor, CreateLlmLiteRtCompiledModelExecutor(
+                        main_executor_settings, *env, *model_resources));
       if (main_executor_settings.GetBackend() == Backend::CPU ||
           main_executor_settings.GetBackend() == Backend::GPU) {
         if (auto* litert_executor =
@@ -617,6 +621,11 @@ absl::StatusOr<std::unique_ptr<Engine>> EngineAdvancedImpl::Create(
         std::move(engine_settings.GetAudioExecutorSettings().value()));
   }
 
+  if (vision_executor_settings_ptr != nullptr ||
+      audio_executor_settings_ptr != nullptr) {
+    ABSL_RETURN_IF_ERROR(ensure_env().status());
+  }
+
   if (benchmark_info.has_value()) {
     ABSL_RETURN_IF_ERROR(
         benchmark_info->TimeInitPhaseEnd(BenchmarkInfo::InitPhase::kExecutor));
@@ -650,13 +659,15 @@ absl::StatusOr<std::unique_ptr<Engine>> EngineAdvancedImpl::Create(
         BenchmarkInfo::InitPhase::kTokenizer, tokenizer_duration));
   }
   std::unique_ptr<ExecutionManager> execution_manager;
+  ::litert::Environment* const litert_env =
+      owned_env != nullptr ? &owned_env->env : nullptr;
   if (!engine_settings.GetSingleThreadedExecution()) {
     ABSL_ASSIGN_OR_RETURN(
         execution_manager,
         ThreadedExecutionManager::Create(
             tokenizer.get(), model_resources.get(), std::move(executor),
             std::move(vision_executor_settings_ptr),
-            std::move(audio_executor_settings_ptr), &owned_env->env,
+            std::move(audio_executor_settings_ptr), litert_env,
             /*audio_executor=*/nullptr, runtime_debugger));
   } else {
     ABSL_ASSIGN_OR_RETURN(
@@ -664,7 +675,7 @@ absl::StatusOr<std::unique_ptr<Engine>> EngineAdvancedImpl::Create(
         SerialExecutionManager::Create(
             tokenizer.get(), model_resources.get(), std::move(executor),
             std::move(vision_executor_settings_ptr),
-            std::move(audio_executor_settings_ptr), &owned_env->env,
+            std::move(audio_executor_settings_ptr), litert_env,
             /*audio_executor=*/nullptr, runtime_debugger));
   }
 

@@ -41,7 +41,9 @@
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/ascii.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/str_join.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/options/litert_gpu_options.h"  // from @litert
@@ -56,10 +58,12 @@
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/options/litert_cpu_options.h"  // from @litert
 #include "litert/cc/options/litert_gpu_options.h"  // from @litert
+#include "litert/cc/options/litert_runtime_options.h"  // from @litert
 #include "litert/experimental/custom_ops/bidirectional_lstm/bidirectional_lstm_custom_op.h"  // from @litert
 #include "omni/base/litert_lm_engine_runner.h"
 #include "omni/base/litert_lm_runner.h"
 #include "omni/base/model_cache.h"
+#include "omni/base/model_resources.h"
 #include "omni/omni_engine.h"
 #include "runtime/components/model_resources.h"
 #include "runtime/components/model_resources_litert_lm.h"
@@ -81,6 +85,7 @@
 #include "support/tokenizer/huggingface_tokenizer.h"
 #include "support/tokenizer/tokenizer.h"
 #include "support/util/convert_tensor_buffer.h"
+#include "tflite/delegates/xnnpack/xnnpack_delegate.h"  // from @litert
 
 namespace litert::omni {
 
@@ -726,6 +731,314 @@ absl::StatusOr<lm::ExecutorInputs> CreateExecutorInputsWithVision(
   lm::ExecutorTextData text_data(std::move(token_buf));
   return lm::ExecutorInputs(std::move(text_data), std::move(vision_data),
                             std::nullopt);
+}
+
+bool HasSignature(const CompiledModel& model, absl::string_view signature_key) {
+  if (signature_key.empty()) {
+    return false;
+  }
+  return model.GetSignatureIndex(signature_key).HasValue();
+}
+
+absl::StatusOr<std::vector<std::string>> GetSignatureTensorNames(
+    const CompiledModel& model, absl::string_view signature_key,
+    bool is_input) {
+  auto names_res =
+      signature_key.empty()
+          ? (is_input ? model.GetSignatureInputNames()
+                      : model.GetSignatureOutputNames())
+          : (is_input ? model.GetSignatureInputNames(signature_key)
+                      : model.GetSignatureOutputNames(signature_key));
+  if (!names_res.HasValue()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Failed to inspect ", is_input ? "input" : "output",
+                     " tensor names for signature '", signature_key, "'."));
+  }
+  std::vector<std::string> names;
+  names.reserve(names_res->size());
+  for (absl::string_view name : *names_res) {
+    names.emplace_back(name);
+  }
+  return names;
+}
+
+absl::StatusOr<size_t> ResolveTensorIndex(
+    absl::Span<const std::string> names,
+    absl::Span<const absl::string_view> candidate_names,
+    absl::string_view label) {
+  if (candidate_names.empty()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "ResolveTensorIndex candidate_names must not be empty for '", label,
+        "'."));
+  }
+  for (absl::string_view candidate : candidate_names) {
+    for (size_t i = 0; i < names.size(); ++i) {
+      if (names[i] == candidate) {
+        return i;
+      }
+    }
+  }
+  return absl::InvalidArgumentError(
+      absl::StrCat("Missing required tensor '", label, "' (expected one of [",
+                   absl::StrJoin(candidate_names, ", "), "], got [",
+                   absl::StrJoin(names, ", "), "])."));
+}
+
+namespace {
+
+absl::Status BindTensorList(const std::vector<std::string>& names,
+                            absl::Span<const SignatureTensorBinding> bindings) {
+  for (const SignatureTensorBinding& b : bindings) {
+    if (b.index_out == nullptr) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "SignatureTensorBinding index_out must not be null for '", b.label,
+          "'."));
+    }
+    if (b.candidate_names.empty()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "SignatureTensorBinding candidate_names must not be empty for '",
+          b.label, "'."));
+    }
+    absl::StatusOr<size_t> idx =
+        ResolveTensorIndex(names, b.candidate_names, b.label);
+    if (idx.ok()) {
+      *b.index_out = *idx;
+      if (b.found_out != nullptr) {
+        *b.found_out = true;
+      }
+    } else if (b.required) {
+      return idx.status();
+    } else if (b.found_out != nullptr) {
+      *b.found_out = false;
+    }
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::Status ResolveSignatureTensorIndices(
+    const CompiledModel& model, absl::string_view signature_key,
+    absl::Span<const SignatureTensorBinding> input_bindings,
+    absl::Span<const SignatureTensorBinding> output_bindings) {
+  if (!input_bindings.empty()) {
+    ABSL_ASSIGN_OR_RETURN(
+        const std::vector<std::string> in_names,
+        GetSignatureTensorNames(model, signature_key, /*is_input=*/true));
+    ABSL_RETURN_IF_ERROR(BindTensorList(in_names, input_bindings));
+  }
+  if (!output_bindings.empty()) {
+    ABSL_ASSIGN_OR_RETURN(
+        const std::vector<std::string> out_names,
+        GetSignatureTensorNames(model, signature_key, /*is_input=*/false));
+    ABSL_RETURN_IF_ERROR(BindTensorList(out_names, output_bindings));
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<size_t> ResolveSignatureArgInputIndex(
+    const CompiledModel& model, size_t arg_index,
+    absl::string_view fallback_name, absl::string_view signature_key) {
+  ABSL_ASSIGN_OR_RETURN(
+      const std::vector<std::string> names,
+      GetSignatureTensorNames(model, signature_key, /*is_input=*/true));
+  const std::string exact_arg = absl::StrCat("args_", arg_index);
+  const std::string suffixed_arg = absl::StrCat("_", exact_arg);
+  const std::string prefixed_arg = absl::StrCat("args_", arg_index, ":");
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (names[i] == exact_arg || absl::EndsWith(names[i], suffixed_arg) ||
+        absl::StrContains(names[i], prefixed_arg)) {
+      return i;
+    }
+  }
+  if (!fallback_name.empty()) {
+    for (size_t i = 0; i < names.size(); ++i) {
+      if (names[i] == fallback_name) {
+        return i;
+      }
+    }
+  }
+  if (arg_index < names.size()) {
+    return arg_index;
+  }
+  return absl::NotFoundError(absl::StrCat(
+      "Input argument ", exact_arg, " exceeds model signature input count (",
+      names.size(), ")."));
+}
+
+ModelOptions MakeModelOptions(absl::string_view model_dir,
+                              absl::string_view cache_dir, lm::Backend backend,
+                              int num_threads, bool force_fp32_on_gpu) {
+  ModelOptions options;
+  options.model_dir = std::string(model_dir);
+  options.cache_dir = std::string(cache_dir);
+  options.backend = backend;
+  options.num_threads = num_threads;
+  options.force_fp32_on_gpu = force_fp32_on_gpu;
+  return options;
+}
+
+absl::StatusOr<std::shared_ptr<lm::ModelResources>> ResolveOrOpenLmResources(
+    absl::string_view model_path,
+    std::shared_ptr<lm::ModelResources> absl_nullable existing_resources,
+    absl::string_view model_label) {
+  if (existing_resources != nullptr) {
+    return existing_resources;
+  }
+  if (model_path.empty()) {
+    return absl::NotFoundError(absl::StrCat(
+        "No .litertlm model container provided for ", model_label, "."));
+  }
+  const std::string litertlm_path = ResolveLitertLmPath(model_path);
+  if (litertlm_path.empty()) {
+    return absl::NotFoundError(
+        absl::StrCat("No .litertlm model container found in: ", model_path));
+  }
+  return CreateLmModelResources(litertlm_path);
+}
+
+namespace {
+
+absl::Status EnsureLmModelResourcesAttached(
+    ModelResources& resources,
+    const std::shared_ptr<lm::ModelResources>& lm_resources) {
+  if (lm_resources == nullptr) {
+    return absl::InvalidArgumentError("lm_resources must not be null.");
+  }
+  const std::shared_ptr<lm::ModelResources> existing =
+      resources.GetLmModelResources();
+  if (existing == nullptr) {
+    resources.SetLmModelResources(lm_resources);
+  } else if (existing.get() != lm_resources.get()) {
+    return absl::InvalidArgumentError(
+        "ModelResources already has a different lm::ModelResources attached.");
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::Status CompileAndRegisterTfLiteSection(
+    Environment& env, const std::shared_ptr<lm::ModelResources>& lm_resources,
+    const ModelOptions& options, absl::string_view model_type_wire_string,
+    absl::string_view resource_name, ModelResources& resources) {
+  ABSL_RETURN_IF_ERROR(EnsureLmModelResourcesAttached(resources, lm_resources));
+  ABSL_ASSIGN_OR_RETURN(
+      absl::string_view buffer,
+      lm_resources->GetTFLiteModelBuffer(model_type_wire_string));
+  ABSL_ASSIGN_OR_RETURN(
+      CompiledModel compiled,
+      CreateCompiledModelFromBuffer(env, options, buffer, resource_name));
+  return resources.AddCompiledModel(
+      resource_name, std::make_shared<CompiledModel>(std::move(compiled)));
+}
+
+absl::Status CompileAndRegisterGenericBinarySection(
+    Environment& env, const std::shared_ptr<lm::ModelResources>& lm_resources,
+    const ModelOptions& options, absl::string_view section_name,
+    absl::string_view resource_name, ModelResources& resources) {
+  ABSL_RETURN_IF_ERROR(EnsureLmModelResourcesAttached(resources, lm_resources));
+  ABSL_ASSIGN_OR_RETURN(absl::string_view buffer,
+                        lm_resources->GetGenericBinaryDataBuffer(section_name));
+  ABSL_ASSIGN_OR_RETURN(
+      CompiledModel compiled,
+      CreateCompiledModelFromBuffer(env, options, buffer, resource_name));
+  return resources.AddCompiledModel(
+      resource_name, std::make_shared<CompiledModel>(std::move(compiled)));
+}
+
+absl::Status CompileIndexedTfLiteSections(
+    Environment& env, const std::shared_ptr<lm::ModelResources>& lm_resources,
+    const ModelOptions& options,
+    absl::Span<const absl::string_view> model_type_wire_strings,
+    absl::string_view resource_prefix, ModelResources& resources,
+    size_t start_index) {
+  ABSL_RETURN_IF_ERROR(EnsureLmModelResourcesAttached(resources, lm_resources));
+  for (size_t i = 0; i < model_type_wire_strings.size(); ++i) {
+    ABSL_RETURN_IF_ERROR(CompileAndRegisterTfLiteSection(
+        env, lm_resources, options, model_type_wire_strings[i],
+        absl::StrCat(resource_prefix, start_index + i), resources));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status SetSelectedSignatures(
+    Options& options, absl::Span<const absl::string_view> signature_keys) {
+  if (signature_keys.empty()) {
+    return absl::OkStatus();
+  }
+  LITERT_ASSIGN_OR_RETURN(auto& runtime_options,
+                          options.GetOptions<::litert::RuntimeOptions>());
+  std::vector<::litert::StringView> litert_keys;
+  litert_keys.reserve(signature_keys.size());
+  for (absl::string_view key : signature_keys) {
+    litert_keys.emplace_back(key.data(), key.size());
+  }
+  LITERT_RETURN_IF_ERROR(runtime_options.SetSelectedSignatures(litert_keys));
+  return absl::OkStatus();
+}
+
+namespace internal {
+
+absl::StatusOr<Options> CreateCpuSubmodelOptions(
+    absl::string_view cache_submodel_name, const OmniEngine::Settings& settings,
+    bool has_lm_resources,
+    absl::Span<const absl::string_view> selected_signatures,
+    bool enable_dynamic_xnnpack) {
+  LITERT_ASSIGN_OR_RETURN(auto sub_options, ::litert::Options::Create());
+  LITERT_RETURN_IF_ERROR(
+      sub_options.SetHardwareAccelerators(::litert::HwAccelerators::kCpu));
+  const std::string resolved_cache_model_path =
+      has_lm_resources ? ResolveLitertLmPath(settings.model_path)
+                       : std::string();
+  const absl::string_view cache_model_path =
+      resolved_cache_model_path.empty()
+          ? absl::string_view(settings.model_path)
+          : absl::string_view(resolved_cache_model_path);
+  ABSL_ASSIGN_OR_RETURN(const ModelCacheConfig cache,
+                        ResolveModelCache(cache_submodel_name, cache_model_path,
+                                          settings.cache_dir));
+  LITERT_ASSIGN_OR_RETURN(auto& cpu_options,
+                          sub_options.GetOptions<::litert::CpuOptions>());
+  if (settings.num_threads > 0) {
+    LITERT_RETURN_IF_ERROR(cpu_options.SetNumThreads(settings.num_threads));
+  }
+  if (enable_dynamic_xnnpack) {
+    const uint32_t xnn_flags =
+        TfLiteXNNPackDelegateOptionsDefault().flags |
+        TFLITE_XNNPACK_DELEGATE_FLAG_DYNAMIC_FULLY_CONNECTED |
+        TFLITE_XNNPACK_DELEGATE_FLAG_ENABLE_LATEST_OPERATORS;
+    LITERT_RETURN_IF_ERROR(cpu_options.SetXNNPackFlags(xnn_flags));
+  }
+  if (!cache.key.empty()) {
+    ABSL_RETURN_IF_ERROR(
+        ConfigureCpuModelCache(cache_submodel_name, cache, cpu_options));
+  }
+  // Register custom bidirectional LSTM op before compilation (matching
+  // `CreateCompilationOptions`).
+  LITERT_RETURN_IF_ERROR(
+      litert::custom_ops::RegisterBidirectionalLstmCustomOp(sub_options));
+  ABSL_RETURN_IF_ERROR(SetSelectedSignatures(sub_options, selected_signatures));
+  return sub_options;
+}
+
+}  // namespace internal
+
+absl::StatusOr<std::unique_ptr<CompiledModel>> CreateCpuSubmodelCompiledModel(
+    absl::string_view cache_submodel_name, const OmniEngine::Settings& settings,
+    Environment& env, lm::ModelResources* absl_nullable lm_resources,
+    absl::string_view model_type_wire_string,
+    absl::Span<const absl::string_view> selected_signatures,
+    bool enable_dynamic_xnnpack) {
+  ABSL_ASSIGN_OR_RETURN(
+      Options sub_options,
+      internal::CreateCpuSubmodelOptions(
+          cache_submodel_name, settings, lm_resources != nullptr,
+          selected_signatures, enable_dynamic_xnnpack));
+  OmniEngine::Settings cpu_settings = settings;
+  cpu_settings.backend = OmniEngine::Settings::Backend::kCpu;
+  return CreateCompiledModel(cpu_settings, env, sub_options, lm_resources,
+                             model_type_wire_string);
 }
 
 }  // namespace litert::omni

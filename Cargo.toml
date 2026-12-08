@@ -10,13 +10,13 @@ edition = "2021"
 publish = false
 
 [dependencies]
-antlr4rust = "0.5"
+antlr4rust = "0.6"
 chrono = "0.4"
 cxx = "=1.0.149"
 googletest = "0.14"
 indexmap = "2.12"
 llguidance = { version = "=1.9.1", default-features = false, features = ["lark", "rayon", "ahash"] }
-minijinja = { version = "=3.0.5", features = ["json", "preserve_order", "serde"] }
+minijinja = { version = "=3.1.0", features = ["json", "preserve_order", "serde"] }
 paste = "1.0"
 quote = "1.0"
 tokenizers = { version = "=0.21.0", default-features = false, features = ["onig"] }

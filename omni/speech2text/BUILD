@@ -19,6 +19,38 @@
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "audio_input_source_drainer",
+    srcs = ["audio_input_source_drainer.cc"],
+    hdrs = ["audio_input_source_drainer.h"],
+    deps = [
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "//omni:omni_session",
+        "//omni/utils:audio_resampler",
+    ],
+)
+
+cc_test(
+    name = "audio_input_source_drainer_test",
+    srcs = ["audio_input_source_drainer_test.cc"],
+    deps = [
+        ":audio_input_source_drainer",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/types:span",
+        "//omni:omni_session",
+        "//support/util:test_utils",
+    ],
+)
+
+cc_library(
     name = "audio_source",
     hdrs = ["audio_source.h"],
     deps = ["//omni/base:stage"],

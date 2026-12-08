@@ -21,12 +21,14 @@ import {BenchmarkInfo, Conversation as WasmConversation, Engine as WasmEngine, u
 
 const BUSY_MESSAGE =
     'Conversation is busy. A generation is already in progress.';
+const CLOSED_MESSAGE = 'Conversation is closed.';
 
 /**
  * LiteRT-LM Conversation
  */
 export class Conversation implements ChatInterface {
   private isBusy = false;
+  private isClosed = false;
 
   constructor(
       private readonly conversation: WasmConversation,
@@ -44,6 +46,9 @@ export class Conversation implements ChatInterface {
    * turn's `finish_reason` and `executor_stats`.
    */
   async sendMessage(message: MessageLike): Promise<Message> {
+    if (this.isClosed) {
+      throw new Error(CLOSED_MESSAGE);
+    }
     if (this.isBusy) {
       throw new Error(BUSY_MESSAGE);
     }
@@ -51,6 +56,9 @@ export class Conversation implements ChatInterface {
     try {
       const {json, blobs} = await serializeMessage(message);
       return await this.mutexes.executor.acquireAndRun(async () => {
+        if (this.isClosed) {
+          throw new Error(CLOSED_MESSAGE);
+        }
         const resultStr = unwrapWasmResult(await this.conversation.sendMessage(
             json, blobs, this.visualTokenBudget));
         return JSON.parse(resultStr) as Message;
@@ -64,8 +72,15 @@ export class Conversation implements ChatInterface {
    * Sends a message to the LLM and returns a ReadableStream that yields
    * message chunks as they are generated. The last element of a turn that
    * ends has no content, only the turn's `finish_reason` and `executor_stats`.
+   *
+   * Cancelling the returned stream (for example via `reader.cancel()` or
+   * exiting a `for await...of` loop early) calls `cancel()`, which leaves this
+   * `Conversation` unusable afterwards (see `cancel()`).
    */
   sendMessageStreaming(message: MessageLike): ReadableStream<Message> {
+    if (this.isClosed) {
+      throw new Error(CLOSED_MESSAGE);
+    }
     if (this.isBusy) {
       throw new Error(BUSY_MESSAGE);
     }
@@ -82,7 +97,10 @@ export class Conversation implements ChatInterface {
         const executeGeneration = async(): Promise<void> => {
           const {json, blobs} = await serializeMessage(message);
           await this.mutexes.executor.acquireAndRun(async () => {
-            await this.conversation.sendMessageAsync(
+            if (this.isClosed) {
+              throw new Error(CLOSED_MESSAGE);
+            }
+            unwrapWasmResult(await this.conversation.sendMessageAsync(
                 json, blobs,
                 (chunk: string|null, isDone: boolean, error: string|null) => {
                   if (isCancelled || hasErrored) return;
@@ -105,7 +123,7 @@ export class Conversation implements ChatInterface {
                     controller.error(e);
                   }
                 },
-                this.visualTokenBudget);
+                this.visualTokenBudget));
             // Since we're using the synchronus execution manager in C++, which
             // lazily executes tasks, we must queue the message and call
             // waitUntilDone to start the execution concurrently while holding
@@ -123,6 +141,7 @@ export class Conversation implements ChatInterface {
 
         executeGeneration().catch((e) => {
           if (isCancelled || hasErrored) return;
+          hasErrored = true;
           this.isBusy = false;
           controller.error(e);
         });
@@ -137,13 +156,25 @@ export class Conversation implements ChatInterface {
 
   /**
    * Sends a signal to cancel any current generation.
+   *
+   * Reusing a `Conversation` after cancelling an ongoing generation is not
+   * supported: the underlying session is left in a cancelled state, and
+   * subsequent `sendMessage()` or `sendMessageStreaming()` calls will fail
+   * with `Task cancelled`. Call `close()` to release resources and create a
+   * new `Conversation` instead. To continue from prior turns without
+   * re-prefilling if a turn is cancelled, call `clone()` before starting the
+   * turn.
    */
   cancel() {
+    if (this.isClosed) return;
     this.conversation.cancelProcess();
   }
 
   async getHistory(): Promise<Message[]> {
     return this.mutexes.executor.acquireAndRun(() => {
+      if (this.isClosed) {
+        throw new Error(CLOSED_MESSAGE);
+      }
       const historyStr = this.conversation.getHistory();
       return JSON.parse(historyStr) as Message[];
     });
@@ -151,12 +182,18 @@ export class Conversation implements ChatInterface {
 
   async getTokenCount(): Promise<number> {
     return this.mutexes.executor.acquireAndRun(() => {
+      if (this.isClosed) {
+        throw new Error(CLOSED_MESSAGE);
+      }
       return unwrapWasmResult(this.conversation.getTokenCount());
     });
   }
 
   async getBenchmarkInfo(): Promise<BenchmarkInfo> {
     return this.mutexes.executor.acquireAndRun(() => {
+      if (this.isClosed) {
+        throw new Error(CLOSED_MESSAGE);
+      }
       return this.conversation.getBenchmarkInfo();
     });
   }
@@ -172,6 +209,9 @@ export class Conversation implements ChatInterface {
     this.isBusy = true;
     try {
       return await this.mutexes.executor.acquireAndRun(() => {
+        if (this.isClosed) {
+          throw new Error(CLOSED_MESSAGE);
+        }
         const wasmClonedConversation =
             unwrapWasmResult(this.conversation.clone());
         return new Conversation(
@@ -183,8 +223,11 @@ export class Conversation implements ChatInterface {
     }
   }
 
-  async delete(): Promise<void> {
+  /** Closes the conversation and releases its native resources. Idempotent. */
+  async close(): Promise<void> {
     await this.mutexes.executor.acquireAndRun(() => {
+      if (this.isClosed) return;
+      this.isClosed = true;
       this.conversation.delete();
     });
   }

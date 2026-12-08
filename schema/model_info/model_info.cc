@@ -967,6 +967,13 @@ int CalculateMaxVisionTokenBudget(const proto::LlmModelType& model_type) {
           lfm2.pooling_kernel_size() > 0 ? lfm2.pooling_kernel_size() : 2;
       return lfm2.max_num_patches() / (pool * pool);
     }
+  } else if (model_type.has_qwen4()) {
+    const auto& qwen4 = model_type.qwen4();
+    int max_patches =
+        qwen4.max_num_patches() > 0 ? qwen4.max_num_patches() : 2304;
+    int pool =
+        qwen4.pooling_kernel_size() > 0 ? qwen4.pooling_kernel_size() : 2;
+    return max_patches / (pool * pool);
   }
   return -1;
 }
@@ -1021,6 +1028,14 @@ absl::Status LoadLlmMetadataProtoIfPresent(SectionReader& reader,
       int budget =
           CalculateMaxVisionTokenBudget(proto_metadata.llm_model_type());
       if (budget > 0) llm_cap.max_vision_token_budget = budget;
+    }
+    // Qwen4 encodes video frame pairs with its vision encoder when it takes
+    // the second `images_t1` frame input (no separate video encoder section).
+    if (proto_metadata.llm_model_type().has_qwen4() &&
+        proto_metadata.llm_model_type().qwen4().temporal_patch_size() == 2 &&
+        llm_cap.input_modalities.vision) {
+      llm_cap.input_modalities.video = true;
+      llm_cap.video_supported_backends = llm_cap.vision_supported_backends;
     }
   }
 

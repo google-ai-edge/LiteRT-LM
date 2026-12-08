@@ -78,8 +78,11 @@ absl::AnyInvocable<void(absl::StatusOr<litert::lm::Responses>)> CreateCallback(
           callback_data](absl::StatusOr<litert::lm::Responses> responses) {
     if (!responses.ok()) {
       std::string error_str = responses.status().ToString();
-      EmitStreamChunk(callback, callback_data, /*text=*/nullptr,
-                      /*is_final=*/true, error_str.c_str());
+      EmitStreamChunk(
+          callback, callback_data, /*text=*/nullptr, /*is_final=*/true,
+          error_str.c_str(), /*finish_reason=*/nullptr,
+          /*executor_stats_json=*/nullptr,
+          litert::lm::c::ToLiteRtLmStatusCode(responses.status().code()));
       return;
     }
     if (responses->GetTaskState() == litert::lm::TaskState::kDone) {
@@ -88,10 +91,16 @@ absl::AnyInvocable<void(absl::StatusOr<litert::lm::Responses>)> CreateCallback(
     } else if (responses->GetTaskState() ==
                litert::lm::TaskState::kMaxNumTokensReached) {
       EmitStreamChunk(callback, callback_data, /*text=*/nullptr,
-                      /*is_final=*/true, "Max number of tokens reached.");
+                      /*is_final=*/true, "Max number of tokens reached.",
+                      /*finish_reason=*/nullptr,
+                      /*executor_stats_json=*/nullptr,
+                      kLiteRtLmStatusResourceExhausted);
     } else if (responses->GetTaskState() == litert::lm::TaskState::kCancelled) {
       EmitStreamChunk(callback, callback_data, /*text=*/nullptr,
-                      /*is_final=*/true, "CANCELLED.");
+                      /*is_final=*/true, "CANCELLED.",
+                      /*finish_reason=*/nullptr,
+                      /*executor_stats_json=*/nullptr,
+                      kLiteRtLmStatusCancelled);
     } else {
       for (const std::string& text : responses->GetTexts()) {
         EmitStreamChunk(callback, callback_data, text.c_str(),
@@ -272,8 +281,9 @@ CreateEngineSettingsHelper(ModelAssets model_assets,
                            absl::string_view backend_str,
                            absl::string_view vision_backend_str,
                            absl::string_view audio_backend_str) {
-  absl::StatusOr<litert::lm::Backend> backend =
-      litert::lm::GetBackendFromString(backend_str);
+  // An empty (or NULL) main backend leaves the choice to the engine.
+  absl::StatusOr<std::optional<litert::lm::Backend>> backend =
+      ParseOptionalBackend(backend_str);
   if (!backend.ok()) {
     return backend.status();
   }
@@ -288,8 +298,10 @@ CreateEngineSettingsHelper(ModelAssets model_assets,
     return audio_backend.status();
   }
   absl::StatusOr<EngineSettings> engine_settings =
-      EngineSettings::CreateDefault(std::move(model_assets), *backend,
-                                    *vision_backend, *audio_backend);
+      EngineSettings::CreateDefault(
+          std::move(model_assets),
+          backend->value_or(litert::lm::Backend::UNSPECIFIED), *vision_backend,
+          *audio_backend);
   if (!engine_settings.ok()) {
     return engine_settings.status();
   }
@@ -689,17 +701,19 @@ LiteRtLmStatusCode litert_lm_engine_settings_create_from_raw_file_descriptor(
     return litert::lm::c::ReturnError(absl::StatusCode::kInvalidArgument,
                                       "Invalid file descriptor.");
   }
+  // The #if stays outside the macro call: a preprocessor directive inside
+  // macro arguments is undefined behavior, and MSVC rejects it.
+#if defined(_WIN32)
+  litert::lm::ScopedFile scoped_file(
+      reinterpret_cast<litert::lm::ScopedFile::PlatformFile>(
+          _get_osfhandle(fd)));
+#else
+  litert::lm::ScopedFile scoped_file(fd);
+#endif
   LITERT_LM_C_ASSIGN_OR_RETURN(
       ModelAssets model_assets,
       ModelAssets::Create(
-#if defined(_WIN32)
-          std::make_shared<litert::lm::ScopedFile>(litert::lm::ScopedFile(
-              reinterpret_cast<litert::lm::ScopedFile::PlatformFile>(
-                  _get_osfhandle(fd))))));
-#else
-          std::make_shared<litert::lm::ScopedFile>(
-              litert::lm::ScopedFile(fd))));
-#endif
+          std::make_shared<litert::lm::ScopedFile>(std::move(scoped_file))));
   ABSL_VLOG(1) << "LiteRT-LM successfully created EngineSettings directly "
                   "from raw File Descriptor: "
                << fd;
@@ -1368,6 +1382,16 @@ LiteRtLmStatusCode litert_lm_benchmark_info_get_total_init_time_in_second(
   return kLiteRtLmStatusOk;
 }
 
+LiteRtLmStatusCode
+litert_lm_benchmark_info_get_init_to_first_token_time_in_second(
+    const LiteRtLmBenchmarkInfo* benchmark_info, double* out_seconds) {
+  LITERT_LM_C_RETURN_IF_NULL(out_seconds);
+  LITERT_LM_C_RETURN_IF_NULL(benchmark_info);
+  *out_seconds = absl::ToDoubleSeconds(
+      benchmark_info->benchmark_info.GetInitToFirstTokenTime());
+  return kLiteRtLmStatusOk;
+}
+
 LiteRtLmStatusCode litert_lm_benchmark_info_get_num_prefill_turns(
     const LiteRtLmBenchmarkInfo* benchmark_info, size_t* out_num_turns) {
   LITERT_LM_C_RETURN_IF_NULL(out_num_turns);
@@ -1649,7 +1673,16 @@ LiteRtLmStatusCode litert_lm_stream_chunk_get_error(
   *out_error = nullptr;
   LITERT_LM_C_RETURN_IF_NULL(chunk);
   // A chunk without an error yields success with a NULL result.
-  *out_error = chunk->error_msg;
+  *out_error = chunk->error.has_value() ? chunk->error->message : nullptr;
+  return kLiteRtLmStatusOk;
+}
+
+LiteRtLmStatusCode litert_lm_stream_chunk_get_status_code(
+    const LiteRtLmStreamChunk* chunk, LiteRtLmStatusCode* out_status) {
+  LITERT_LM_C_RETURN_IF_NULL(out_status);
+  LITERT_LM_C_RETURN_IF_NULL(chunk);
+  *out_status =
+      chunk->error.has_value() ? chunk->error->code : kLiteRtLmStatusOk;
   return kLiteRtLmStatusOk;
 }
 
