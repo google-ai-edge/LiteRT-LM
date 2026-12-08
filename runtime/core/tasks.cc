@@ -922,6 +922,9 @@ absl::StatusOr<Responses> Decode(
     if (!all_done.ok()) {
       return all_done.status();
     }
+    if (cancelled != nullptr && cancelled->load(std::memory_order_acquire)) {
+      continue;
+    }
     if (benchmark_info.has_value() && !first_decode_step_timed) {
       benchmark_info->TimeInitToFirstTokenEnd();
       first_decode_step_timed = true;
@@ -992,7 +995,8 @@ absl::StatusOr<Responses> Decode(
           step_token_ids[j] = run_one_step->GetResultTokenIds()[j];
         }
       }
-      if (any_updates) {
+      if (any_updates && (cancelled == nullptr ||
+                          !cancelled->load(std::memory_order_acquire))) {
         callback(Responses(TaskState::kProcessing, std::move(step_texts),
                            /*scores=*/{}, /*token_lengths=*/{},
                            std::move(step_token_ids)));

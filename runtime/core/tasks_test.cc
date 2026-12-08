@@ -3852,5 +3852,63 @@ TEST_F(TasksTest, DecodeWithThinkingTokenBudgetAndStartTokens) {
   EXPECT_EQ(step_texts[4], "s");
 }
 
+TEST_F(TasksTest, DecodeCancelledDuringStepDoesNotInvokeStreamingCallback) {
+  class CancelDuringDecodeExecutor : public FakeLlmExecutor {
+   public:
+    CancelDuringDecodeExecutor(int vocab_size,
+                               std::vector<std::vector<int>> prefill_tokens,
+                               std::vector<std::vector<int>> decode_tokens,
+                               std::atomic<bool>* cancelled)
+        : FakeLlmExecutor(vocab_size, std::move(prefill_tokens),
+                          std::move(decode_tokens)),
+          cancelled_(cancelled) {}
+
+    absl::StatusOr<std::vector<std::vector<int>>> Decode(
+        const ExecutorDecodeParams& decode_params) override {
+      auto tokens = FakeLlmExecutor::Decode(decode_params);
+      cancelled_->store(true, std::memory_order_release);
+      return tokens;
+    }
+
+   private:
+    std::atomic<bool>* cancelled_;
+  };
+
+  std::atomic<bool> cancelled{false};
+  CancelDuringDecodeExecutor executor(
+      tokenizer_->GetVocabSize(),
+      /*prefill_tokens=*/{{2, 90, 547, 58, 735, 210, 466, 2294}},
+      /*decode_tokens=*/{{224}, {2294}}, &cancelled);
+
+  std::optional<BenchmarkInfo> benchmark_info;
+  std::vector<int> prefill_token_ids = {2, 90, 547, 58, 735, 210, 466, 2294};
+  ASSERT_OK_AND_ASSIGN(auto token_ids_buffer,
+                       tokenizer_->TokenIdsToTensorBuffer(prefill_token_ids));
+  ExecutorTextData text_data(std::move(token_ids_buffer));
+  ExecutorInputs inputs(std::move(text_data), std::nullopt, std::nullopt);
+  ASSERT_OK(Tasks::Prefill(executor, inputs, /*wait_for_completion=*/true,
+                           benchmark_info, random_state_));
+
+  constexpr int kNumOutputCandidates = 1;
+  StopTokenDetector stop_token_detector(kNumOutputCandidates);
+  ASSERT_OK(stop_token_detector.AddStopTokenSequence({2294}));
+
+  int streaming_callbacks = 0;
+  absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback =
+      [&streaming_callbacks](absl::StatusOr<Responses> responses) {
+        ++streaming_callbacks;
+      };
+  EXPECT_THAT(
+      Tasks::Decode(
+          executor, *tokenizer_, stop_token_detector, kNumOutputCandidates,
+          benchmark_info,
+          /*sampler=*/nullptr, random_state_,
+          RepetitionPenaltyConfig::Default(), NoRepeatNgramConfig::Default(),
+          SuppressTokensConfig::Default(), /*constraint=*/nullptr,
+          /*decoded_ids=*/std::nullopt, callback, &cancelled),
+      testing::status::StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_EQ(streaming_callbacks, 0);
+}
+
 }  // namespace
 }  // namespace litert::lm

@@ -505,6 +505,7 @@ cc_test(
         "@litert//litert/cc:litert_tensor_buffer",
         "@litert//litert/test:matchers",
         "//runtime/components:model_resources",
+        "//runtime/components/constrained_decoding:constraint",
         "//runtime/components/constrained_decoding:fake_constraint",
         "//runtime/components/constrained_decoding:no_repeat_ngram_config",
         "//runtime/components/constrained_decoding:repetition_penalty_config",

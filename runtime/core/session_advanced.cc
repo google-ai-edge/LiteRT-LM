@@ -138,15 +138,18 @@ SessionAdvanced::ForgetPrefillIfInputDoesNotFit(
 
 absl::Status SessionAdvanced::RunPrefill(
     const std::vector<InputData>& contents) {
-  absl::Status status = absl::OkStatus();
+  auto status = std::make_shared<absl::Status>(absl::OkStatus());
   ABSL_RETURN_IF_ERROR(
-      RunPrefillAsync(contents, [&status](absl::StatusOr<Responses> responses) {
-        status = responses.status();
+      RunPrefillAsync(contents, [status](absl::StatusOr<Responses> responses) {
+        *status = responses.status();
       }).status());
   // Waits on the session, whose timeout restarts on progress, rather than on
   // the task, whose timeout is a total deadline.
-  ABSL_RETURN_IF_ERROR(WaitUntilDone());
-  return status;
+  if (absl::Status wait_status = WaitUntilDone(); !wait_status.ok()) {
+    CancelProcess();
+    return wait_status;
+  }
+  return *status;
 }
 
 absl::StatusOr<std::unique_ptr<TaskController>>
@@ -198,8 +201,8 @@ SessionAdvanced::RunPrefillAsync(
   session_state_ = SessionState::kPrefilled;
   last_task_ids_ = {task_id};
 
-  return std::make_unique<AdvancedTaskController>(task_id, cancelled,
-                                                  execution_manager_);
+  return std::make_unique<AdvancedTaskController>(
+      task_id, cancelled, execution_manager_, wait_timed_out_);
 }
 
 absl::StatusOr<std::unique_ptr<TaskController>>
@@ -220,8 +223,8 @@ SessionAdvanced::PrefillPreprocessedContents(
   session_state_ = SessionState::kPrefilled;
   last_task_ids_ = {task_id};
 
-  return std::make_unique<AdvancedTaskController>(task_id, cancelled,
-                                                  execution_manager_);
+  return std::make_unique<AdvancedTaskController>(
+      task_id, cancelled, execution_manager_, wait_timed_out_);
 }
 
 absl::StatusOr<Responses> SessionAdvanced::RunDecode() {
@@ -235,17 +238,20 @@ absl::StatusOr<Responses> SessionAdvanced::RunDecode(
     return absl::FailedPreconditionError("Execution manager is not available.");
   }
 
-  absl::StatusOr<Responses> collected_responses;
+  struct DecodeSyncState {
+    absl::StatusOr<Responses> collected_responses;
+    int num_decode_tokens = 0;
+  };
+  auto state = std::make_shared<DecodeSyncState>();
   int num_candidates = session_info_->session_config.GetNumOutputCandidates();
-  collected_responses =
+  state->collected_responses =
       Responses(TaskState::kCreated,
                 /*response_texts=*/std::vector<std::string>(num_candidates),
                 /*scores=*/std::vector<float>(num_candidates),
                 /*token_lengths=*/{},
                 /*token_ids=*/std::vector<std::vector<int>>(num_candidates));
-  int num_decode_tokens = 0;
-  auto decode_sync_callback = [&collected_responses, &num_decode_tokens](
-                                  absl::StatusOr<Responses> responses) {
+  auto decode_sync_callback = [state](absl::StatusOr<Responses> responses) {
+    auto& collected_responses = state->collected_responses;
     if (!collected_responses.ok()) return;
     if (!responses.ok()) {
       collected_responses = responses.status();
@@ -268,7 +274,7 @@ absl::StatusOr<Responses> SessionAdvanced::RunDecode(
     // Accumulating the texts.
     if (collected_responses->GetMutableTexts().size() ==
         responses->GetTexts().size()) {
-      num_decode_tokens += 1;
+      state->num_decode_tokens += 1;
       for (int i = 0; i < responses->GetTexts().size(); ++i) {
         collected_responses->GetMutableTexts()[i] += responses->GetTexts()[i];
       }
@@ -294,15 +300,18 @@ absl::StatusOr<Responses> SessionAdvanced::RunDecode(
       collected_responses->SetExecutorStats(responses->GetExecutorStats());
       for (int i = 0; i < responses->GetScores().size(); ++i) {
         collected_responses->GetMutableScores()[i] /=
-            std::max(1, num_decode_tokens);
+            std::max(1, state->num_decode_tokens);
       }
     }
   };
 
   ABSL_RETURN_IF_ERROR(
       RunDecodeAsync(std::move(decode_sync_callback), decode_config).status());
-  ABSL_RETURN_IF_ERROR(WaitUntilDone());
-  return collected_responses;
+  if (absl::Status wait_status = WaitUntilDone(); !wait_status.ok()) {
+    CancelProcess();
+    return wait_status;
+  }
+  return std::move(state->collected_responses);
 }
 
 absl::StatusOr<std::unique_ptr<TaskController>> SessionAdvanced::RunDecodeAsync(
@@ -369,8 +378,8 @@ absl::StatusOr<std::unique_ptr<TaskController>> SessionAdvanced::RunDecodeAsync(
 
   last_task_ids_ = {task_id};
 
-  return std::make_unique<AdvancedTaskController>(task_id, cancelled,
-                                                  execution_manager_);
+  return std::make_unique<AdvancedTaskController>(
+      task_id, cancelled, execution_manager_, wait_timed_out_);
 }
 
 absl::StatusOr<Responses> SessionAdvanced::RunTextScoring(
@@ -381,18 +390,21 @@ absl::StatusOr<Responses> SessionAdvanced::RunTextScoring(
     return absl::FailedPreconditionError("Execution manager is not available.");
   }
 
-  absl::StatusOr<Responses> collected_responses;
+  auto collected_responses = std::make_shared<absl::StatusOr<Responses>>();
   auto scoring_sync_callback =
-      [&collected_responses](absl::StatusOr<Responses> responses) {
-        collected_responses = std::move(responses);
+      [collected_responses](absl::StatusOr<Responses> responses) {
+        *collected_responses = std::move(responses);
       };
 
   ABSL_RETURN_IF_ERROR(RunTextScoringAsync(target_text,
                                            std::move(scoring_sync_callback),
                                            store_token_lengths)
                            .status());
-  ABSL_RETURN_IF_ERROR(WaitUntilDone());
-  return collected_responses;
+  if (absl::Status wait_status = WaitUntilDone(); !wait_status.ok()) {
+    CancelProcess();
+    return wait_status;
+  }
+  return std::move(*collected_responses);
 }
 
 absl::StatusOr<std::unique_ptr<SessionInterface::TaskController>>
@@ -415,8 +427,8 @@ SessionAdvanced::RunTextScoringAsync(
       session_id_, task_id, last_task_ids_, target_text, store_token_lengths,
       cancelled, std::move(callback)));
 
-  return std::make_unique<AdvancedTaskController>(task_id, cancelled,
-                                                  execution_manager_);
+  return std::make_unique<AdvancedTaskController>(
+      task_id, cancelled, execution_manager_, wait_timed_out_);
 }
 
 absl::StatusOr<Responses> SessionAdvanced::GenerateContent(
@@ -487,18 +499,21 @@ absl::StatusOr<BenchmarkInfo*> SessionAdvanced::GetMutableBenchmarkInfo() {
 }
 
 absl::StatusOr<std::unique_ptr<SessionInterface>> SessionAdvanced::Clone() {
-  absl::Status status = absl::OkStatus();
+  auto status = std::make_shared<absl::Status>(absl::OkStatus());
   std::unique_ptr<SessionInterface> session;
   {
     absl::MutexLock lock(mutex_);
     ABSL_ASSIGN_OR_RETURN(
         session,
-        CloneAsyncLocked([&status](absl::StatusOr<Responses> responses) {
-          status = responses.status();
+        CloneAsyncLocked([status](absl::StatusOr<Responses> responses) {
+          *status = responses.status();
         }));
   }
-  ABSL_RETURN_IF_ERROR(session->WaitUntilDone());
-  ABSL_RETURN_IF_ERROR(status);
+  if (absl::Status wait_status = session->WaitUntilDone(); !wait_status.ok()) {
+    session->CancelProcess();
+    return wait_status;
+  }
+  ABSL_RETURN_IF_ERROR(*status);
   return session;
 }
 
@@ -538,11 +553,33 @@ SessionAdvanced::CloneAsyncLocked(
 }
 
 SessionAdvanced::~SessionAdvanced() {
-  WaitUntilDone().IgnoreError();
   auto execution_manager_lock = execution_manager_.lock();
   if (execution_manager_lock == nullptr) {
     ABSL_LOG(ERROR) << "Execution manager is not available.";
     return;
+  }
+  if (wait_timed_out_->load(std::memory_order_acquire)) {
+    ABSL_LOG(WARNING)
+        << "Session " << session_id_
+        << " already timed out waiting for in-flight tasks; cancelling and "
+           "releasing without waiting again.";
+    execution_manager_lock->CancelAllTasksInSession(session_id_).IgnoreError();
+  } else {
+    if (execution_manager_lock->HasActiveTasks(session_id_)) {
+      ABSL_LOG(WARNING)
+          << "Session " << session_id_
+          << " destroyed before in-flight tasks finished; waiting for "
+             "completion before releasing the session.";
+    }
+    if (absl::Status wait_status = execution_manager_lock->WaitUntilSessionDone(
+            session_id_, Engine::kDefaultTimeout);
+        !wait_status.ok()) {
+      ABSL_LOG(WARNING)
+          << "Waiting for in-flight tasks during ~SessionAdvanced() failed: "
+          << wait_status;
+      execution_manager_lock->CancelAllTasksInSession(session_id_)
+          .IgnoreError();
+    }
   }
   auto status = execution_manager_lock->ReleaseSession(session_id_);
   if (!status.ok()) {
@@ -551,7 +588,7 @@ SessionAdvanced::~SessionAdvanced() {
   if (living_sessions_count_) {
     (*living_sessions_count_)--;
   }
-};
+}
 
 absl::Status SessionAdvanced::SaveCheckpoint(absl::string_view label) {
   absl::MutexLock lock(mutex_);

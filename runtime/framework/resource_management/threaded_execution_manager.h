@@ -132,6 +132,9 @@ class ThreadedExecutionManager : public ExecutionManager {
   absl::Status CancelAllTasksInSession(SessionId session_id) override
       ABSL_LOCKS_EXCLUDED(session_and_task_lookup_mutex_);
 
+  bool HasActiveTasks(SessionId session_id) const override
+      ABSL_LOCKS_EXCLUDED(session_and_task_lookup_mutex_);
+
   // Returns the session info with the given session ID.
   // Returns:
   // - The session info.
@@ -399,7 +402,7 @@ class ThreadedExecutionManager : public ExecutionManager {
   std::atomic<TaskId> next_task_id_ = 0;
 
   // The mutex for protecting the session and task lookup.
-  absl::Mutex session_and_task_lookup_mutex_;
+  mutable absl::Mutex session_and_task_lookup_mutex_;
   // The session lookup map.
   // The key is the session ID.
   // The value is the session states.

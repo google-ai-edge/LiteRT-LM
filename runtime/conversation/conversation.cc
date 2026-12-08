@@ -14,6 +14,7 @@
 
 #include "runtime/conversation/conversation.h"
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
@@ -21,6 +22,7 @@
 #include <variant>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/functional/any_invocable.h"  // from @com_google_absl
@@ -33,7 +35,6 @@
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
-#include "absl/synchronization/notification.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
@@ -779,7 +780,14 @@ absl::StatusOr<std::unique_ptr<Conversation>> Conversation::Create(
             std::get<JsonPreface>(config.GetPreface()).messages,
             std::monostate()));
     if (!session_inputs.empty()) {
-      ABSL_RETURN_IF_ERROR(conversation->session_->RunPrefill(session_inputs));
+      if (absl::Status prefill_status =
+              conversation->session_->RunPrefill(session_inputs);
+          !prefill_status.ok()) {
+        if (absl::IsDeadlineExceeded(prefill_status)) {
+          conversation->wait_timed_out_.store(true, std::memory_order_release);
+        }
+        return prefill_status;
+      }
     }
   }
 
@@ -793,6 +801,22 @@ absl::StatusOr<std::unique_ptr<Conversation>> Conversation::Create(
   return conversation;
 }
 
+Conversation::~Conversation() {
+  if (session_ != nullptr) {
+    if (wait_timed_out_.load(std::memory_order_acquire)) {
+      ABSL_LOG(WARNING)
+          << "Session already timed out waiting for in-flight tasks; "
+             "cancelling in ~Conversation() without waiting again.";
+      CancelProcess();
+    } else if (absl::Status status = session_->WaitUntilDone(); !status.ok()) {
+      ABSL_LOG(WARNING)
+          << "Waiting for in-flight tasks during ~Conversation() failed: "
+          << status;
+      CancelProcess();
+    }
+  }
+}
+
 void Conversation::AddTaskController(
     const std::optional<std::string>& task_group_id,
     std::unique_ptr<Engine::Session::TaskController> task_controller) {
@@ -804,27 +828,33 @@ void Conversation::AddTaskController(
 
 absl::StatusOr<Message> Conversation::SendMessage(const Message& message,
                                                   OptionalArgs optional_args) {
-  absl::Notification done;
-  absl::Status error_status;
-  Message end_of_turn;
+
+  struct SyncState {
+    absl::Mutex mu;
+    bool finished ABSL_GUARDED_BY(mu) = false;
+    absl::Status error_status ABSL_GUARDED_BY(mu);
+    Message end_of_turn ABSL_GUARDED_BY(mu);
+  };
+  auto state = std::make_shared<SyncState>();
   const bool appending = optional_args.has_pending_message;
 
   absl::Status status = SendMessageAsync(
       message,
-      [&](absl::StatusOr<Message> message) {
+      [state](absl::StatusOr<Message> message) {
         if (!message.ok()) {
-          // If the message is an error, set the error status and notify done.
-          error_status = message.status();
-          if (!done.HasBeenNotified()) {
-            done.Notify();
+          absl::MutexLock lock(state->mu);
+          if (!state->finished) {
+            state->error_status = message.status();
+            state->finished = true;
           }
           return;
         }
 
         if (IsEndOfTurnMessage(*message)) {
-          if (!done.HasBeenNotified()) {
-            end_of_turn = *std::move(message);
-            done.Notify();
+          absl::MutexLock lock(state->mu);
+          if (!state->finished) {
+            state->end_of_turn = *std::move(message);
+            state->finished = true;
           }
         }
       },
@@ -838,8 +868,19 @@ absl::StatusOr<Message> Conversation::SendMessage(const Message& message,
   // executor, which lazily runs tasks only when they're waited on.
   // This should not slow down the threaded execution manager since it will
   // need to wait for all the session's tasks to complete anyway.
-  ABSL_RETURN_IF_ERROR(session_->WaitUntilDone());
-  done.WaitForNotification();
+  if (absl::Status wait_status = WaitUntilDone(); !wait_status.ok()) {
+    CancelProcess();
+    return wait_status;
+  }
+
+  absl::Status error_status;
+  Message end_of_turn;
+  {
+    absl::MutexLock lock(state->mu);
+    state->mu.Await(absl::Condition(&state->finished));
+    error_status = state->error_status;
+    end_of_turn = std::move(state->end_of_turn);
+  }
 
   if (!error_status.ok()) {
     return error_status;
@@ -922,7 +963,7 @@ absl::Status Conversation::SendMessageAsync(
     // the calling thread rather than scheduling a dependent task, so wait for
     // any background KV-cache refill task from the previous turn to finish
     // first.
-    ABSL_RETURN_IF_ERROR(session_->WaitUntilDone());
+    ABSL_RETURN_IF_ERROR(WaitUntilDone());
     if (config_.enable_rewinding()) {
       ABSL_RETURN_IF_ERROR(session_->SaveCheckpoint(kChannelContentCheckpoint));
     } else {

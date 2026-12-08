@@ -222,6 +222,10 @@ absl::Status ThreadedExecutionManager::ReleaseSession(SessionId session_id) {
     return absl::InvalidArgumentError(
         absl::StrCat("Session ", session_id, " not found in session list."));
   }
+  if (session_lookup_.at(session_id)->is_released != nullptr) {
+    session_lookup_.at(session_id)
+        ->is_released->store(true, std::memory_order_release);
+  }
   // If the session is the only session and it is audio modality enabled, we
   // need to reset the audio executor, so the streaming audio executor would
   // have a clean state for the next usage.
@@ -261,6 +265,29 @@ absl::Status ThreadedExecutionManager::CancelAllTasksInSession(
     task_lookup_.at(task_id).cancelled->store(true);
   }
   return absl::OkStatus();
+}
+
+bool ThreadedExecutionManager::HasActiveTasks(SessionId session_id) const {
+  const int current_callback_count =
+      (active_callback_context.runner == this &&
+       active_callback_context.session_ids != nullptr)
+          ? static_cast<int>(std::count(
+                active_callback_context.session_ids->begin(),
+                active_callback_context.session_ids->end(), session_id))
+          : 0;
+  absl::MutexLock lock(session_and_task_lookup_mutex_);
+  auto it = session_lookup_.find(session_id);
+  if (it == session_lookup_.end()) {
+    return false;
+  }
+  if (!it->second->active_tasks.empty()) {
+    return true;
+  }
+  auto cb_it = pending_callback_sessions_.find(session_id);
+  if (cb_it == pending_callback_sessions_.end()) {
+    return false;
+  }
+  return cb_it->second > current_callback_count;
 }
 
 absl::StatusOr<std::shared_ptr<const SessionInfo>>
@@ -1245,11 +1272,24 @@ absl::Status ThreadedExecutionManager::AddDecodeTask(
     // the two snapshots holds this turn's steps only.
     const std::optional<ExecutorStats> stats_before_decode =
         llm_executor.value()->GetCumulativeExecutorStats();
-    // Records each decode step as progress for WaitUntilSessionDone.
+    // Records each decode step as progress for WaitUntilSessionDone and skips
+    // streaming callbacks once the task is cancelled or the session is
+    // released. Uses the atomic `is_released` flag rather than locking
+    // `session_and_task_lookup_mutex_` because the executor mutex is held here.
     absl::AnyInvocable<void(absl::StatusOr<Responses>)> decode_callback;
     if (callback != nullptr) {
-      decode_callback = [this, &callback](absl::StatusOr<Responses> responses) {
+      std::shared_ptr<std::atomic<bool>> session_released =
+          session_info->is_released;
+      decode_callback = [this, session_released = std::move(session_released),
+                         &cancelled,
+                         &callback](absl::StatusOr<Responses> responses) {
         RecordProgress();
+        if ((cancelled != nullptr &&
+             cancelled->load(std::memory_order_acquire)) ||
+            (session_released != nullptr &&
+             session_released->load(std::memory_order_acquire))) {
+          return;
+        }
         callback(std::move(responses));
       };
     }

@@ -66,6 +66,11 @@ struct SessionInfo {
   std::unique_ptr<StopTokenDetector> stop_token_detector;
   std::optional<BenchmarkInfo> benchmark_info = std::nullopt;
   absl::flat_hash_set<TaskId> active_tasks = {};
+  // Set to true when ReleaseSession() is called so streaming callbacks running
+  // under the executor lock can check session liveness without acquiring
+  // session_and_task_lookup_mutex_.
+  std::shared_ptr<std::atomic<bool>> is_released =
+      std::make_shared<std::atomic<bool>>(false);
 };
 
 // All the information about a task.
@@ -146,6 +151,11 @@ class ExecutionManager {
 
   // Cancels all tasks in the session with the given session ID.
   virtual absl::Status CancelAllTasksInSession(SessionId session_id) = 0;
+
+  // Returns true if the session currently has any active tasks or pending
+  // terminal callbacks (excluding callbacks in the batch currently executing
+  // on this thread when called re-entrantly).
+  virtual bool HasActiveTasks(SessionId session_id) const = 0;
 
   // Returns the session info with the given session ID.
   // Returns:

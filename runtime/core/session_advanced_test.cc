@@ -15,6 +15,7 @@
 #include "runtime/core/session_advanced.h"
 
 #include <array>
+#include <atomic>
 #include <filesystem>  // NOLINT: Required for path manipulation.
 #include <limits>
 #include <memory>
@@ -43,6 +44,7 @@
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/test/matchers.h"  // from @litert
+#include "runtime/components/constrained_decoding/constraint.h"
 #include "runtime/components/constrained_decoding/fake_constraint.h"
 #include "runtime/components/constrained_decoding/no_repeat_ngram_config.h"
 #include "runtime/components/constrained_decoding/repetition_penalty_config.h"
@@ -3059,6 +3061,351 @@ TEST_F(SessionAdvancedTest, RunDecodeReportsTheExecutorStatsOfEachTurn) {
   ASSERT_TRUE(async_terminal_stats.has_value());
   EXPECT_EQ(async_terminal_stats->plain_steps(), 2);
   EXPECT_EQ(async_terminal_stats->plain_step_time(), absl::Milliseconds(8));
+}
+
+// ExecutionManager test double that stores submitted callbacks without running
+// them and lets tests configure WaitUntilSessionDone failures.
+class TimeoutExecutionManager : public ExecutionManager {
+ public:
+  absl::Status WaitUntilDone(TaskId task_id, absl::Duration timeout) override {
+    return wait_status_;
+  }
+  absl::Status WaitUntilSessionDone(SessionId session_id,
+                                    absl::Duration stall_timeout) override {
+    waited_sessions_.push_back(session_id);
+    return wait_status_;
+  }
+  absl::Status WaitUntilAllDone(absl::Duration timeout) override {
+    return wait_status_;
+  }
+  absl::StatusOr<SessionId> RegisterNewSession(
+      SessionConfig session_config,
+      std::optional<BenchmarkInfo> benchmark_info) override {
+    SessionId id = next_session_id_++;
+    auto info = std::make_shared<SessionInfo>(SessionInfo{
+        .session_config = std::move(session_config),
+        .benchmark_info = std::move(benchmark_info),
+    });
+    sessions_[id] = std::move(info);
+    return id;
+  }
+  absl::Status ReleaseSession(SessionId session_id) override {
+    events_.push_back("release");
+    released_sessions_.push_back(session_id);
+    sessions_.erase(session_id);
+    return absl::OkStatus();
+  }
+  absl::Status CancelAllTasksInSession(SessionId session_id) override {
+    events_.push_back("cancel");
+    cancelled_sessions_.push_back(session_id);
+    return absl::OkStatus();
+  }
+  bool HasActiveTasks(SessionId session_id) const override {
+    return has_active_tasks_;
+  }
+  absl::StatusOr<std::shared_ptr<const SessionInfo>> GetSessionInfo(
+      SessionId session_id) override {
+    auto it = sessions_.find(session_id);
+    if (it == sessions_.end()) {
+      return absl::NotFoundError("Session not found");
+    }
+    return it->second;
+  }
+  absl::StatusOr<BenchmarkInfo*> GetMutableBenchmarkInfo(
+      SessionId session_id) override {
+    return absl::UnimplementedError("Not implemented");
+  }
+  absl::StatusOr<TaskId> GetNewTaskId() override { return next_task_id_++; }
+  absl::Status AddPrefillTask(
+      SessionId session_id, TaskId task_id, std::vector<InputData> inputs,
+      absl::flat_hash_set<TaskId> dep_tasks,
+      std::shared_ptr<std::atomic<bool>> cancelled,
+      absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback) override {
+    stored_callback_ = std::move(callback);
+    return absl::OkStatus();
+  }
+  absl::Status AddDecodeTask(
+      SessionId session_id, TaskId task_id,
+      absl::flat_hash_set<TaskId> dep_tasks,
+      RepetitionPenaltyConfig repetition_penalty_config,
+      NoRepeatNgramConfig no_repeat_ngram_config,
+      SuppressTokensConfig suppress_tokens_config, Constraint* constraint,
+      std::shared_ptr<std::atomic<bool>> cancelled,
+      absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback,
+      int max_output_tokens, std::optional<int> thinking_token_budget,
+      std::vector<int> thinking_start_token_ids,
+      std::vector<int> thinking_end_token_ids,
+      std::vector<int> draft_token_ids) override {
+    stored_callback_ = std::move(callback);
+    return absl::OkStatus();
+  }
+  absl::Status AddCloneSessionTask(
+      SessionId session_id, TaskId task_id,
+      absl::flat_hash_set<TaskId> dep_tasks, SessionId cloned_session_id,
+      std::shared_ptr<std::atomic<bool>> cancelled,
+      absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback) override {
+    stored_callback_ = std::move(callback);
+    return absl::OkStatus();
+  }
+  absl::Status AddTextScoringTask(
+      SessionId session_id, TaskId task_id,
+      absl::flat_hash_set<TaskId> dep_tasks,
+      const std::vector<absl::string_view>& target_text,
+      bool store_token_lengths, std::shared_ptr<std::atomic<bool>> cancelled,
+      absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback) override {
+    stored_callback_ = std::move(callback);
+    return absl::OkStatus();
+  }
+  absl::StatusOr<int> GetCurrentStep(const SessionInfo& session_info) override {
+    return 0;
+  }
+  absl::Status SetCurrentStep(const SessionInfo& session_info,
+                              int target_step) override {
+    return absl::OkStatus();
+  }
+  absl::StatusOr<std::unique_ptr<ProcessedContext>> SaveContext(
+      const SessionInfo& session_info) override {
+    return absl::UnimplementedError("Not implemented");
+  }
+  absl::Status RestoreContext(
+      const SessionInfo& session_info,
+      std::unique_ptr<ProcessedContext> processed_context) override {
+    return absl::UnimplementedError("Not implemented");
+  }
+  absl::StatusOr<AudioExecutorProperties> GetAudioExecutorProperties()
+      const override {
+    return absl::UnimplementedError("Not implemented");
+  }
+  absl::StatusOr<ExecutorAudioData> EncodeAudio(
+      const SessionInfo& session_info,
+      const TensorBuffer& spectrogram_tensor) override {
+    return absl::UnimplementedError("Not implemented");
+  }
+  absl::Status ResetAudio(const SessionInfo& session_info) override {
+    return absl::UnimplementedError("Not implemented");
+  }
+  absl::StatusOr<ExecutorAudioData> FlushAudio(
+      const SessionInfo& session_info) override {
+    return absl::UnimplementedError("Not implemented");
+  }
+  absl::StatusOr<VisionExecutorProperties> GetVisionExecutorProperties()
+      const override {
+    return absl::UnimplementedError("Not implemented");
+  }
+
+  absl::Status wait_status_ = absl::DeadlineExceededError("Session stalled");
+  bool has_active_tasks_ = false;
+  absl::AnyInvocable<void(absl::StatusOr<Responses>)> stored_callback_;
+  std::vector<SessionId> waited_sessions_;
+  std::vector<SessionId> cancelled_sessions_;
+  std::vector<SessionId> released_sessions_;
+  std::vector<std::string> events_;
+
+ private:
+  SessionId next_session_id_ = 1;
+  TaskId next_task_id_ = 1;
+  absl::flat_hash_map<SessionId, std::shared_ptr<SessionInfo>> sessions_;
+};
+
+TEST_F(SessionAdvancedTest,
+       RunPrefillTimeoutCancelsAndAvoidsStackUseAfterFree) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  SessionConfig config = SessionConfig::CreateDefault();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(), config, std::nullopt));
+
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello"));
+  EXPECT_THAT(session->RunPrefill(inputs),
+              StatusIs(absl::StatusCode::kDeadlineExceeded));
+  EXPECT_EQ(em->cancelled_sessions_, std::vector<SessionId>({1}));
+
+  // Invoke the late callback after RunPrefill has returned.
+  ASSERT_TRUE(em->stored_callback_ != nullptr);
+  em->stored_callback_(Responses(TaskState::kCancelled));
+  em->wait_status_ = absl::OkStatus();
+}
+
+TEST_F(SessionAdvancedTest, RunDecodeTimeoutCancelsAndAvoidsStackUseAfterFree) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  SessionConfig config = SessionConfig::CreateDefault();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(), config, std::nullopt));
+
+  // Transition the session to kPrefilled before invoking RunDecode.
+  em->wait_status_ = absl::OkStatus();
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello"));
+  ASSERT_OK(session->RunPrefill(inputs));
+
+  em->wait_status_ = absl::DeadlineExceededError("Session stalled");
+  EXPECT_THAT(session->RunDecode(),
+              StatusIs(absl::StatusCode::kDeadlineExceeded));
+  EXPECT_EQ(em->cancelled_sessions_, std::vector<SessionId>({1}));
+
+  // Deliver both streaming and terminal callbacks after RunDecode has returned.
+  ASSERT_TRUE(em->stored_callback_ != nullptr);
+  em->stored_callback_(Responses(TaskState::kProcessing, {"hi"}, {0.5f}));
+  em->stored_callback_(Responses(TaskState::kCancelled));
+  em->wait_status_ = absl::OkStatus();
+}
+
+TEST_F(SessionAdvancedTest,
+       RunTextScoringTimeoutCancelsAndAvoidsStackUseAfterFree) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  SessionConfig config = SessionConfig::CreateDefault();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(), config, std::nullopt));
+
+  EXPECT_THAT(session->RunTextScoring({"world"}, /*store_token_lengths=*/false),
+              StatusIs(absl::StatusCode::kDeadlineExceeded));
+  EXPECT_EQ(em->cancelled_sessions_, std::vector<SessionId>({1}));
+
+  ASSERT_TRUE(em->stored_callback_ != nullptr);
+  em->stored_callback_(Responses(TaskState::kCancelled));
+  em->wait_status_ = absl::OkStatus();
+}
+
+TEST_F(SessionAdvancedTest, CloneTimeoutCancelsAndAvoidsStackUseAfterFree) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  SessionConfig config = SessionConfig::CreateDefault();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(), config, std::nullopt));
+
+  EXPECT_THAT(session->Clone(), StatusIs(absl::StatusCode::kDeadlineExceeded));
+  // Cloned session (id 2) was cancelled on timeout and destroyed without
+  // waiting a second Engine::kDefaultTimeout in ~SessionAdvanced.
+  EXPECT_EQ(em->waited_sessions_, std::vector<SessionId>({2}));
+  EXPECT_THAT(em->cancelled_sessions_, testing::Contains(2));
+
+  ASSERT_TRUE(em->stored_callback_ != nullptr);
+  em->stored_callback_(Responses(TaskState::kCancelled));
+  em->wait_status_ = absl::OkStatus();
+}
+
+TEST_F(SessionAdvancedTest,
+       DestroyWithActiveTasksWaitsAndCancelsOnWaitTimeout) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  em->has_active_tasks_ = true;
+  SessionConfig config = SessionConfig::CreateDefault();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(), config, std::nullopt));
+
+  // Case 1: wait succeeds -> releases without cancelling.
+  em->wait_status_ = absl::OkStatus();
+  session.reset();
+  EXPECT_TRUE(em->cancelled_sessions_.empty());
+  EXPECT_EQ(em->released_sessions_, std::vector<SessionId>({1}));
+
+  // Case 2: wait times out -> cancels before releasing.
+  em->events_.clear();
+  em->cancelled_sessions_.clear();
+  em->released_sessions_.clear();
+  em->wait_status_ = absl::DeadlineExceededError("Session stalled");
+  ASSERT_OK_AND_ASSIGN(session, SessionAdvanced::Create(em, tokenizer_.get(),
+                                                        config, std::nullopt));
+  session.reset();
+  EXPECT_EQ(em->events_, std::vector<std::string>({"cancel", "release"}));
+  EXPECT_EQ(em->cancelled_sessions_, std::vector<SessionId>({2}));
+  EXPECT_EQ(em->released_sessions_, std::vector<SessionId>({2}));
+}
+
+TEST_F(SessionAdvancedTest, DestroyWhenExecutionManagerExpiredDoesNotCrash) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  SessionConfig config = SessionConfig::CreateDefault();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(), config, std::nullopt));
+  em.reset();
+  session.reset();
+}
+
+TEST_F(SessionAdvancedTest,
+       DestroyAfterWaitTimeoutCancelsAndReleasesWithoutWaitingAgain) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  SessionConfig config = SessionConfig::CreateDefault();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(), config, std::nullopt));
+
+  // Case 1: WaitUntilDone times out -> destructor cancels and releases without
+  // waiting a second Engine::kDefaultTimeout.
+  em->wait_status_ = absl::DeadlineExceededError("Session stalled");
+  EXPECT_THAT(session->WaitUntilDone(),
+              StatusIs(absl::StatusCode::kDeadlineExceeded));
+  session.reset();
+  EXPECT_EQ(em->waited_sessions_, std::vector<SessionId>({1}));
+  EXPECT_EQ(em->events_, std::vector<std::string>({"cancel", "release"}));
+
+  // Case 2: A subsequent successful WaitUntilDone clears the timeout state so
+  // destruction waits normally.
+  em->waited_sessions_.clear();
+  em->events_.clear();
+  ASSERT_OK_AND_ASSIGN(session, SessionAdvanced::Create(em, tokenizer_.get(),
+                                                        config, std::nullopt));
+  em->wait_status_ = absl::DeadlineExceededError("Session stalled");
+  EXPECT_THAT(session->WaitUntilDone(),
+              StatusIs(absl::StatusCode::kDeadlineExceeded));
+  em->wait_status_ = absl::OkStatus();
+  EXPECT_OK(session->WaitUntilDone());
+  session.reset();
+  EXPECT_EQ(em->waited_sessions_, std::vector<SessionId>({2, 2, 2}));
+  EXPECT_EQ(em->events_, std::vector<std::string>({"release"}));
+}
+
+TEST_F(SessionAdvancedTest,
+       DestroyAfterTaskControllerDefaultTimeoutSkipsSecondWait) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  SessionConfig config = SessionConfig::CreateDefault();
+
+  // Case 1: Short poll timeout (< Engine::kDefaultTimeout) does not suppress
+  // draining in ~SessionAdvanced.
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto session,
+        SessionAdvanced::Create(em, tokenizer_.get(), config, std::nullopt));
+    std::vector<InputData> inputs;
+    inputs.emplace_back(InputText("Hello"));
+    ASSERT_OK_AND_ASSIGN(auto controller,
+                         session->RunPrefillAsync(inputs, [](auto) {}));
+    em->wait_status_ = absl::DeadlineExceededError("Short poll");
+    EXPECT_THAT(controller->WaitUntilDone(absl::Seconds(1)),
+                StatusIs(absl::StatusCode::kDeadlineExceeded));
+    em->wait_status_ = absl::OkStatus();
+    session.reset();
+    EXPECT_EQ(em->waited_sessions_, std::vector<SessionId>({1}));
+    EXPECT_EQ(em->events_, std::vector<std::string>({"release"}));
+  }
+
+  // Case 2: Full Engine::kDefaultTimeout via TaskController marks the session
+  // timed out so ~SessionAdvanced cancels and releases without waiting again.
+  {
+    em->waited_sessions_.clear();
+    em->events_.clear();
+    ASSERT_OK_AND_ASSIGN(
+        auto session,
+        SessionAdvanced::Create(em, tokenizer_.get(), config, std::nullopt));
+    std::vector<InputData> inputs;
+    inputs.emplace_back(InputText("Hello"));
+    ASSERT_OK_AND_ASSIGN(auto controller,
+                         session->RunPrefillAsync(inputs, [](auto) {}));
+    em->wait_status_ = absl::DeadlineExceededError("Prefill stalled");
+    EXPECT_THAT(controller->WaitUntilDone(Engine::kDefaultTimeout),
+                StatusIs(absl::StatusCode::kDeadlineExceeded));
+    // Completing another task controller wait must not clear the session-wide
+    // timeout flag (only SessionAdvanced::WaitUntilDone confirms the whole
+    // session is idle).
+    em->wait_status_ = absl::OkStatus();
+    EXPECT_OK(controller->WaitUntilDone(absl::Seconds(1)));
+    session.reset();
+    EXPECT_TRUE(em->waited_sessions_.empty());
+    EXPECT_EQ(em->events_, std::vector<std::string>({"cancel", "release"}));
+  }
 }
 
 }  // namespace

@@ -343,11 +343,11 @@ absl::StatusOr<ConversionResult> ConvertToCacheElements(
 CachedSession::CachedSession(std::unique_ptr<SessionInterface> session,
                              support::Tokenizer* tokenizer,
                              const CachedSessionOptions& options)
-    : session_(std::move(session)),
-      tokenizer_(tokenizer),
+    : tokenizer_(tokenizer),
       vision_properties_(options.vision_properties),
       audio_properties_(options.audio_properties),
-      insert_bos_token_id_(options.insert_bos_token_id) {}
+      insert_bos_token_id_(options.insert_bos_token_id),
+      session_(std::move(session)) {}
 
 absl::StatusOr<std::unique_ptr<SessionInterface::TaskController>>
 CachedSession::RunPrefillAsync(
@@ -437,14 +437,19 @@ CachedSession::RunPrefillAsync(
 }
 
 absl::Status CachedSession::RunPrefill(const std::vector<InputData>& contents) {
-  absl::Status status = absl::OkStatus();
+  auto status = std::make_shared<absl::Status>(absl::OkStatus());
   ABSL_ASSIGN_OR_RETURN(
       auto task_controller,
-      RunPrefillAsync(contents, [&status](absl::StatusOr<Responses> responses) {
-        status = responses.status();
+      RunPrefillAsync(contents, [status](absl::StatusOr<Responses> responses) {
+        *status = responses.status();
       }));
-  ABSL_RETURN_IF_ERROR(task_controller->WaitUntilDone(Engine::kDefaultTimeout));
-  return status;
+  if (absl::Status wait_status =
+          task_controller->WaitUntilDone(Engine::kDefaultTimeout);
+      !wait_status.ok()) {
+    task_controller->Cancel().IgnoreError();
+    return wait_status;
+  }
+  return *status;
 }
 
 absl::Status CachedSession::Reset() {
@@ -512,22 +517,30 @@ absl::StatusOr<Responses> CachedSession::RunDecode() {
 absl::StatusOr<Responses> CachedSession::RunTextScoring(
     const std::vector<absl::string_view>& target_text,
     bool store_token_lengths) {
-  absl::Status status = absl::OkStatus();
-  Responses collected_responses(TaskState::kUnknown);
-  ABSL_ASSIGN_OR_RETURN(
-      auto task_controller,
-      RunTextScoringAsync(
-          target_text,
-          [&status, &collected_responses](absl::StatusOr<Responses> responses) {
-            status = responses.status();
-            if (responses.ok()) {
-              collected_responses = std::move(responses.value());
-            }
-          },
-          store_token_lengths));
-  ABSL_RETURN_IF_ERROR(task_controller->WaitUntilDone(Engine::kDefaultTimeout));
-  ABSL_RETURN_IF_ERROR(status);
-  return collected_responses;
+  struct ScoringSyncState {
+    absl::Status status = absl::OkStatus();
+    Responses collected_responses{TaskState::kUnknown};
+  };
+  auto state = std::make_shared<ScoringSyncState>();
+  ABSL_ASSIGN_OR_RETURN(auto task_controller,
+                        RunTextScoringAsync(
+                            target_text,
+                            [state](absl::StatusOr<Responses> responses) {
+                              state->status = responses.status();
+                              if (responses.ok()) {
+                                state->collected_responses =
+                                    std::move(responses.value());
+                              }
+                            },
+                            store_token_lengths));
+  if (absl::Status wait_status =
+          task_controller->WaitUntilDone(Engine::kDefaultTimeout);
+      !wait_status.ok()) {
+    task_controller->Cancel().IgnoreError();
+    return wait_status;
+  }
+  ABSL_RETURN_IF_ERROR(state->status);
+  return std::move(state->collected_responses);
 }
 
 absl::StatusOr<std::unique_ptr<SessionInterface::TaskController>>

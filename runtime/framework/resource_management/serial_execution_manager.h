@@ -119,6 +119,8 @@ class SerialExecutionManager : public ExecutionManager {
   // Cancels all tasks in the session with the given session ID.
   absl::Status CancelAllTasksInSession(SessionId session_id) override;
 
+  bool HasActiveTasks(SessionId session_id) const override;
+
   // Returns the session info with the given session ID.
   // Returns:
   // - The session info.

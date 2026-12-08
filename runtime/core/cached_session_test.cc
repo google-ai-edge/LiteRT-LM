@@ -1318,5 +1318,121 @@ TEST_F(CachedSessionTest, RunDecodeAsyncStreamingSuccess) {
             std::vector<CacheElement>({10, 20, 30}));
 }
 
+class TimeoutTaskController : public SessionInterface::TaskController {
+ public:
+  explicit TimeoutTaskController(bool* cancelled) : cancelled_(cancelled) {}
+  absl::Status WaitUntilDone(absl::Duration timeout) override {
+    return absl::DeadlineExceededError("Task timed out");
+  }
+  absl::Status Cancel() override {
+    *cancelled_ = true;
+    return absl::OkStatus();
+  }
+
+ private:
+  bool* cancelled_;
+};
+
+TEST_F(CachedSessionTest, RunPrefillTimeoutCancelsAndAvoidsStackUseAfterFree) {
+  auto mock_session = std::make_unique<testing::NiceMock<MockSession>>();
+  auto* mock_session_ptr = mock_session.get();
+  CachedSession cached_session(std::move(mock_session), tokenizer_.get());
+
+  bool cancelled = false;
+  absl::AnyInvocable<void(absl::StatusOr<Responses>)> stored_callback;
+  EXPECT_CALL(*mock_session_ptr,
+              PrefillPreprocessedContents(testing::_, testing::_))
+      .WillOnce([&](std::vector<InputData> contents,
+                    absl::AnyInvocable<void(absl::StatusOr<Responses>)> cb) {
+        stored_callback = std::move(cb);
+        return std::make_unique<TimeoutTaskController>(&cancelled);
+      });
+
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello"));
+  EXPECT_EQ(cached_session.RunPrefill(inputs).code(),
+            absl::StatusCode::kDeadlineExceeded);
+  EXPECT_TRUE(cancelled);
+
+  // RunPrefill's stack frame has returned; invoking the late callback must not
+  // touch destroyed stack state.
+  ASSERT_TRUE(stored_callback != nullptr);
+  stored_callback(Responses(TaskState::kCancelled));
+}
+
+TEST_F(CachedSessionTest,
+       RunTextScoringTimeoutCancelsAndAvoidsStackUseAfterFree) {
+  auto mock_session = std::make_unique<testing::NiceMock<MockSession>>();
+  auto* mock_session_ptr = mock_session.get();
+  CachedSession cached_session(std::move(mock_session), tokenizer_.get());
+
+  bool cancelled = false;
+  absl::AnyInvocable<void(absl::StatusOr<Responses>)> stored_callback;
+  EXPECT_CALL(*mock_session_ptr,
+              RunTextScoringAsync(testing::_, testing::_, testing::_))
+      .WillOnce([&](const std::vector<absl::string_view>& target_text,
+                    absl::AnyInvocable<void(absl::StatusOr<Responses>)> cb,
+                    bool store_token_lengths) {
+        stored_callback = std::move(cb);
+        return std::make_unique<TimeoutTaskController>(&cancelled);
+      });
+
+  auto result = cached_session.RunTextScoring({"world"},
+                                              /*store_token_lengths=*/false);
+  EXPECT_EQ(result.status().code(), absl::StatusCode::kDeadlineExceeded);
+  EXPECT_TRUE(cancelled);
+
+  // RunTextScoring's stack frame has returned; invoking the late callback must
+  // not touch destroyed stack state.
+  ASSERT_TRUE(stored_callback != nullptr);
+  stored_callback(Responses(TaskState::kCancelled));
+}
+
+TEST_F(CachedSessionTest,
+       DestroyWhileDecodeInFlightWaitsBeforeDestroyingPrefixCache) {
+  class DrainOnDestroyMockSession : public MockSession {
+   public:
+    ~DrainOnDestroyMockSession() override {
+      if (stored_callback_) {
+        auto cb = std::move(stored_callback_);
+        Responses done(TaskState::kDone);
+        done.GetMutableTokenIds() = {{10, 20}};
+        cb(std::move(done));
+      }
+    }
+
+    absl::AnyInvocable<void(absl::StatusOr<Responses>)> stored_callback_;
+  };
+
+  auto mock_session =
+      std::make_unique<testing::NiceMock<DrainOnDestroyMockSession>>();
+  auto* mock_session_ptr = mock_session.get();
+  auto cached_session = std::make_unique<CachedSession>(std::move(mock_session),
+                                                        tokenizer_.get());
+
+  EXPECT_CALL(*mock_session_ptr, RunDecodeAsync(testing::_, testing::_))
+      .WillOnce([mock_session_ptr](
+                    absl::AnyInvocable<void(absl::StatusOr<Responses>)> cb,
+                    const DecodeConfig&) {
+        mock_session_ptr->stored_callback_ = std::move(cb);
+        return std::make_unique<NoOpTaskController>();
+      });
+
+  bool callback_done = false;
+  ASSERT_TRUE(
+      cached_session
+          ->RunDecodeAsync([&callback_done](absl::StatusOr<Responses> r) {
+            if (r.ok() && r->GetTaskState() == TaskState::kDone) {
+              callback_done = true;
+            }
+          })
+          .ok());
+
+  // Destroying CachedSession destroys `session_` before `prefix_cache_`, so
+  // callbacks drained during `~Session` safely append to `prefix_cache_`.
+  cached_session.reset();
+  EXPECT_TRUE(callback_done);
+}
+
 }  // namespace
 }  // namespace litert::lm

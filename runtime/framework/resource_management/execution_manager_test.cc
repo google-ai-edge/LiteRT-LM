@@ -41,6 +41,7 @@
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
+#include "absl/synchronization/notification.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
@@ -1701,6 +1702,235 @@ TEST_P(ExecutionManagerTest, WaitUntilSessionDoneTimesOutWhenPrefillStalls) {
   // Wait for the prefill to actually finish to avoid use after free.
   EXPECT_OK(
       execution_manager_->WaitUntilSessionDone(session_id, absl::Seconds(3)));
+}
+
+TEST_P(ExecutionManagerTest, HasActiveTasksTracksPendingAndCompletedWork) {
+  CreateExecutionManager(std::make_unique<SlowPrefillChunkFakeLlmExecutor>(
+      kVocabSize, /*prefill_tokens=*/std::vector<std::vector<int>>{{1, 2, 3}},
+      /*decode_tokens=*/std::vector<std::vector<int>>{{6}},
+      /*num_chunks=*/1, /*chunk_delay=*/absl::Milliseconds(200),
+      /*record_progress=*/false));
+  EXPECT_FALSE(execution_manager_->HasActiveTasks(/*session_id=*/9999));
+  ASSERT_OK_AND_ASSIGN(auto session_config, CreateDefaultSessionConfig());
+  ASSERT_OK_AND_ASSIGN(const SessionId session_id,
+                       execution_manager_->RegisterNewSession(session_config));
+  EXPECT_FALSE(execution_manager_->HasActiveTasks(session_id));
+
+  ASSERT_OK(AddPrefillAndDecodeTasks(session_id, /*with_decode=*/false));
+  EXPECT_TRUE(execution_manager_->HasActiveTasks(session_id));
+
+  EXPECT_OK(
+      execution_manager_->WaitUntilSessionDone(session_id, absl::Seconds(3)));
+  EXPECT_FALSE(execution_manager_->HasActiveTasks(session_id));
+}
+
+TEST_P(ExecutionManagerTest, HasActiveTasksTracksPendingTerminalCallback) {
+  if (GetParam() == ExecutionManagerType::kSerial) {
+    GTEST_SKIP()
+        << "SerialExecutionManager runs callbacks inline on the waiting "
+           "thread.";
+  }
+  CreateExecutionManager(CreateDefaultFakeLlmExecutor());
+  ASSERT_OK_AND_ASSIGN(auto session_config, CreateDefaultSessionConfig());
+  ASSERT_OK_AND_ASSIGN(const SessionId session_id,
+                       execution_manager_->RegisterNewSession(session_config));
+
+  std::vector<InputData> inputs;
+  ASSERT_OK_AND_ASSIGN(auto input_text,
+                       tokenizer_->TokenIdsToTensorBuffer({1, 2, 3}));
+  inputs.push_back(InputText(std::move(input_text)));
+  ASSERT_OK_AND_ASSIGN(const TaskId task_id,
+                       execution_manager_->GetNewTaskId());
+
+  absl::Notification callback_entered;
+  absl::Notification release_callback;
+  bool has_active_inside_callback = true;
+  ASSERT_OK(execution_manager_->AddPrefillTask(
+      session_id, task_id, std::move(inputs), /*dep_tasks=*/{},
+      std::make_shared<std::atomic<bool>>(false),
+      [this, session_id, &callback_entered, &release_callback,
+       &has_active_inside_callback](absl::StatusOr<Responses> responses) {
+        ASSERT_OK(responses);
+        if (responses->GetTaskState() != TaskState::kDone) {
+          return;
+        }
+        has_active_inside_callback =
+            execution_manager_->HasActiveTasks(session_id);
+        callback_entered.Notify();
+        release_callback.WaitForNotification();
+      }));
+
+  ASSERT_TRUE(
+      callback_entered.WaitForNotificationWithTimeout(absl::Seconds(3)));
+  // The prefill task itself finished, so only the terminal callback is pending.
+  EXPECT_FALSE(has_active_inside_callback);
+  EXPECT_TRUE(execution_manager_->HasActiveTasks(session_id));
+
+  release_callback.Notify();
+  EXPECT_OK(
+      execution_manager_->WaitUntilSessionDone(session_id, absl::Seconds(3)));
+  EXPECT_FALSE(execution_manager_->HasActiveTasks(session_id));
+}
+
+TEST_P(ExecutionManagerTest,
+       HasActiveTasksExcludesAllCallbacksInReentrantDependentFailureBatch) {
+  if (GetParam() == ExecutionManagerType::kSerial) {
+    GTEST_SKIP()
+        << "SerialExecutionManager runs callbacks inline on the waiting "
+           "thread.";
+  }
+  class GatedFailingPrefillExecutor : public FakeLlmExecutor {
+   public:
+    GatedFailingPrefillExecutor(int vocab_size, absl::Notification* gate)
+        : FakeLlmExecutor(vocab_size, /*prefill_tokens_set=*/{{1, 2, 3}},
+                          /*decode_tokens_set=*/{{6}}),
+          gate_(gate) {}
+    absl::Status Prefill(const ExecutorInputs& inputs,
+                         const ExecutorPrefillParams& prefill_params) override {
+      gate_->WaitForNotification();
+      return absl::InternalError("Prefill failed");
+    }
+
+   private:
+    absl::Notification* gate_;
+  };
+
+  absl::Notification allow_prefill_fail;
+  CreateExecutionManager(std::make_unique<GatedFailingPrefillExecutor>(
+      kVocabSize, &allow_prefill_fail));
+  ASSERT_OK_AND_ASSIGN(auto session_config, CreateDefaultSessionConfig());
+  ASSERT_OK_AND_ASSIGN(const SessionId session_id,
+                       execution_manager_->RegisterNewSession(session_config));
+
+  std::vector<InputData> inputs;
+  ASSERT_OK_AND_ASSIGN(auto input_text,
+                       tokenizer_->TokenIdsToTensorBuffer({1, 2, 3}));
+  inputs.push_back(InputText(std::move(input_text)));
+  ASSERT_OK_AND_ASSIGN(const TaskId prefill_task_id,
+                       execution_manager_->GetNewTaskId());
+  ASSERT_OK_AND_ASSIGN(const TaskId decode_task_id,
+                       execution_manager_->GetNewTaskId());
+
+  absl::Notification dep_callback_done;
+  bool has_active_in_prefill_callback = true;
+  bool has_active_in_dep_callback = true;
+  ASSERT_OK(execution_manager_->AddPrefillTask(
+      session_id, prefill_task_id, std::move(inputs), /*dep_tasks=*/{},
+      std::make_shared<std::atomic<bool>>(false),
+      [this, session_id,
+       &has_active_in_prefill_callback](absl::StatusOr<Responses> responses) {
+        if (responses.ok()) {
+          return;
+        }
+        has_active_in_prefill_callback =
+            execution_manager_->HasActiveTasks(session_id);
+      }));
+  ASSERT_OK(execution_manager_->AddDecodeTask(
+      session_id, decode_task_id, /*dep_tasks=*/{prefill_task_id},
+      RepetitionPenaltyConfig::Default(), NoRepeatNgramConfig::Default(),
+      SuppressTokensConfig::Default(), /*constraint=*/nullptr,
+      std::make_shared<std::atomic<bool>>(false),
+      [this, session_id, &dep_callback_done,
+       &has_active_in_dep_callback](absl::StatusOr<Responses> responses) {
+        ASSERT_OK(responses);
+        if (responses->GetTaskState() != TaskState::kDependentTaskFailed) {
+          return;
+        }
+        has_active_in_dep_callback =
+            execution_manager_->HasActiveTasks(session_id);
+        dep_callback_done.Notify();
+      }));
+
+  allow_prefill_fail.Notify();
+  ASSERT_TRUE(
+      dep_callback_done.WaitForNotificationWithTimeout(absl::Seconds(3)));
+  EXPECT_FALSE(has_active_in_prefill_callback);
+  EXPECT_FALSE(has_active_in_dep_callback);
+  EXPECT_OK(
+      execution_manager_->WaitUntilSessionDone(session_id, absl::Seconds(3)));
+  EXPECT_FALSE(execution_manager_->HasActiveTasks(session_id));
+}
+
+TEST_P(ExecutionManagerTest,
+       StreamingDecodeCallbackSkippedAfterSessionReleased) {
+  if (GetParam() == ExecutionManagerType::kSerial) {
+    GTEST_SKIP()
+        << "SerialExecutionManager runs decode inline on the waiting thread.";
+  }
+  class GatedDecodeExecutor : public FakeLlmExecutor {
+   public:
+    GatedDecodeExecutor(int vocab_size, absl::Notification* decode_started,
+                        absl::Notification* allow_resume)
+        : FakeLlmExecutor(vocab_size, /*prefill_tokens_set=*/{{1, 2, 3}},
+                          /*decode_tokens_set=*/{{6}, {0}}),
+          decode_started_(decode_started),
+          allow_resume_(allow_resume) {}
+
+    absl::StatusOr<std::vector<std::vector<int>>> Decode(
+        const ExecutorDecodeParams& decode_params) override {
+      if (!decode_started_->HasBeenNotified()) {
+        decode_started_->Notify();
+        allow_resume_->WaitForNotification();
+      }
+      return FakeLlmExecutor::Decode(decode_params);
+    }
+
+   private:
+    absl::Notification* decode_started_;
+    absl::Notification* allow_resume_;
+  };
+
+  absl::Notification decode_started;
+  absl::Notification allow_resume;
+  CreateExecutionManager(std::make_unique<GatedDecodeExecutor>(
+      kVocabSize, &decode_started, &allow_resume));
+  ASSERT_OK_AND_ASSIGN(auto session_config, CreateDefaultSessionConfig());
+  ASSERT_OK_AND_ASSIGN(const SessionId session_id,
+                       execution_manager_->RegisterNewSession(session_config));
+  // Keep a second session registered so ReleaseSession(session_id) returns
+  // immediately without blocking in ResourceManager::ResetCurrentHandler().
+  ASSERT_OK_AND_ASSIGN(const SessionId other_session_id,
+                       execution_manager_->RegisterNewSession(session_config));
+
+  std::vector<InputData> inputs;
+  ASSERT_OK_AND_ASSIGN(auto input_text,
+                       tokenizer_->TokenIdsToTensorBuffer({1, 2, 3}));
+  inputs.push_back(InputText(std::move(input_text)));
+  ASSERT_OK_AND_ASSIGN(const TaskId prefill_task_id,
+                       execution_manager_->GetNewTaskId());
+  ASSERT_OK(execution_manager_->AddPrefillTask(
+      session_id, prefill_task_id, std::move(inputs), /*dep_tasks=*/{},
+      std::make_shared<std::atomic<bool>>(false), nullptr));
+  ASSERT_OK(
+      execution_manager_->WaitUntilDone(prefill_task_id, absl::Seconds(3)));
+
+  ASSERT_OK_AND_ASSIGN(const TaskId decode_task_id,
+                       execution_manager_->GetNewTaskId());
+  std::atomic<int> callbacks_after_release{0};
+  std::atomic<bool> session_released{false};
+  ASSERT_OK(execution_manager_->AddDecodeTask(
+      session_id, decode_task_id, /*dep_tasks=*/{prefill_task_id},
+      RepetitionPenaltyConfig::Default(), NoRepeatNgramConfig::Default(),
+      SuppressTokensConfig::Default(), /*constraint=*/nullptr,
+      std::make_shared<std::atomic<bool>>(false),
+      [&callbacks_after_release,
+       &session_released](absl::StatusOr<Responses> responses) {
+        if (session_released.load(std::memory_order_acquire)) {
+          callbacks_after_release.fetch_add(1, std::memory_order_relaxed);
+        }
+      }));
+
+  ASSERT_TRUE(decode_started.WaitForNotificationWithTimeout(absl::Seconds(3)));
+  // Release the session without waiting for the stalled decode step (even
+  // without setting cancelled) to verify the streaming callback checks session
+  // liveness before invoking the user callback.
+  ASSERT_OK(execution_manager_->ReleaseSession(session_id));
+  session_released.store(true, std::memory_order_release);
+  allow_resume.Notify();
+
+  ASSERT_OK(execution_manager_->WaitUntilAllDone(absl::Seconds(3)));
+  EXPECT_EQ(callbacks_after_release.load(std::memory_order_relaxed), 0);
+  EXPECT_OK(execution_manager_->ReleaseSession(other_session_id));
 }
 
 TEST_P(ExecutionManagerTest, TaskReturnsError) {

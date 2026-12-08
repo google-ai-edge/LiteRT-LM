@@ -252,6 +252,10 @@ absl::Status SerialExecutionManager::ReleaseSession(SessionId session_id) {
     return absl::InvalidArgumentError(
         absl::StrCat("Session ", session_id, " not found in session list."));
   }
+  if (session_lookup_.at(session_id)->is_released != nullptr) {
+    session_lookup_.at(session_id)
+        ->is_released->store(true, std::memory_order_release);
+  }
   if (session_lookup_.at(session_id)->session_config.AudioModalityEnabled() &&
       session_lookup_.size() == 1) {
     ABSL_ASSIGN_OR_RETURN(auto audio_executor,
@@ -290,6 +294,14 @@ absl::Status SerialExecutionManager::CancelAllTasksInSession(
     task_lookup_.at(task_id).cancelled->store(true);
   }
   return absl::OkStatus();
+}
+
+bool SerialExecutionManager::HasActiveTasks(SessionId session_id) const {
+  auto it = session_lookup_.find(session_id);
+  if (it == session_lookup_.end()) {
+    return false;
+  }
+  return !it->second->active_tasks.empty();
 }
 
 absl::StatusOr<std::shared_ptr<const SessionInfo>>
