@@ -673,8 +673,12 @@ http_archive(
 
 # Portable SIMD with runtime dispatch, used by the image preprocessor.
 # Dual-licensed Apache-2.0 / BSD-3-Clause.
+# Patch out HWY_SHARED_DEFINE on MSVC/clang-cl since LiteRT-LM links Highway
+# statically under Windows monolithic builds (avoids LNK2019 on __imp_hwy::*).
 http_archive(
     name = "highway",
+    patch_args = ["-p1"],
+    patches = ["@//third_party/highway:highway.patch"],
     sha256 = "e72241ac9524bb653ae52ced768b508045d4438726a303f10181a38f764a453c",
     strip_prefix = "highway-1.4.0",
     url = "https://github.com/google/highway/archive/refs/tags/1.4.0.tar.gz",
