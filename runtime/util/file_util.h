@@ -39,11 +39,20 @@ absl::string_view Basename(absl::string_view path);
 // TODO: b/419286976 - Support Windows. This currently assumes POSIX paths.
 absl::string_view Dirname(absl::string_view path);
 
+// Strips trailing path separators from `path`, preserving bare root paths
+// (e.g. `/` or `C:\`).
+absl::string_view StripTrailingPathSeparators(absl::string_view path);
+
 // Returns a unique identifier for the file based on its metadata (timestamp
 // + file size).
 absl::StatusOr<std::string> GetFileCacheIdentifier(absl::string_view path);
 absl::StatusOr<std::string> GetFileCacheIdentifier(
     const ScopedFile& scoped_file);
+
+// Returns a deterministic cache identifier for a directory derived from the
+// filenames, timestamps, and sizes of its top-level regular files.
+absl::StatusOr<std::string> GetDirectoryCacheIdentifier(
+    absl::string_view dir_path);
 
 // Returns true if the file exists.
 bool FileExists(absl::string_view path);

@@ -14,10 +14,12 @@
 
 #include "runtime/executor/executor_settings_base.h"
 
+#include <filesystem>  // NOLINT: Required for directory check.
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>  // NOLINT: Required for std::filesystem::is_directory.
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -524,6 +526,15 @@ ModelAssets::ModelAssets(
 ModelAssets::ModelAssets(std::shared_ptr<litert::lm::DataStream> data_stream)
     : data_stream_(std::move(data_stream)) {}
 
+bool ModelAssets::IsDirectory() const {
+  if (HasMemoryMappedFile() || HasScopedFile() || HasDataStream() ||
+      path_.empty()) {
+    return false;
+  }
+  std::error_code ec;
+  return std::filesystem::is_directory(std::filesystem::path(path_), ec);
+}
+
 absl::StatusOr<absl::string_view> ModelAssets::GetPath() const {
   if (!path_.empty()) {
     return path_;
@@ -626,9 +637,11 @@ ExecutorSettingsBase::GetCacheSuffix(Backend backend,
         module_name.empty()
             ? kMlDriftCacheSuffix
             : absl::StrCat(".mldrift_program_cache.", module_name, ".bin");
+    const absl::string_view clean_basename =
+        Basename(StripTrailingPathSeparators(model_path));
     naming.gpu_weight_cache_suffix =
-        module_name.empty() ? std::string(Basename(model_path))
-                            : absl::StrCat(Basename(model_path), module_part);
+        module_name.empty() ? std::string(clean_basename)
+                            : absl::StrCat(clean_basename, module_part);
   }
   return naming;
 }
@@ -668,28 +681,50 @@ ExecutorSettingsBase::GetWeightCacheFile(absl::string_view suffix,
     return file;
   }
 
-  const auto& model_path = GetModelAssets().GetPath().value_or("");
+  const absl::string_view model_path =
+      StripTrailingPathSeparators(GetModelAssets().GetPath().value_or(""));
   if (model_path.empty()) {
     // No model path to suffix and rest of the processing can be skipped.
     return absl::InvalidArgumentError(
         "Weight cache path cannot be computed with an empty model path.");
   }
 
-  // Get unique identifier based on the model file's content and metadata.
+  const bool is_directory = GetModelAssets().IsDirectory();
+  // Get unique identifier based on the model file or directory metadata.
   std::string metadata_id = "";
-  if (auto id_or = GetFileCacheIdentifier(model_path); id_or.ok()) {
+  if (auto id_or = is_directory ? GetDirectoryCacheIdentifier(model_path)
+                                : GetFileCacheIdentifier(model_path);
+      id_or.ok()) {
     metadata_id = absl::StrCat("_", *id_or);
   } else {
-    ABSL_LOG(WARNING) << "GetFileCacheIdentifier failed for " << model_path
-                      << ": " << id_or.status();
+    ABSL_LOG(WARNING) << (is_directory ? "GetDirectoryCacheIdentifier"
+                                       : "GetFileCacheIdentifier")
+                      << " failed for " << model_path << ": " << id_or.status();
+  }
+
+  const absl::string_view model_basename = Basename(model_path);
+  if (model_basename.empty() || model_basename == "." ||
+      model_basename == "..") {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Weight cache path cannot be computed for model path: ", model_path));
   }
 
   std::string cache_path;
   if (GetCacheDir().empty()) {
     cache_path = absl::StrCat(model_path, metadata_id, suffix);
   } else {
+    if (is_directory) {
+      std::error_code eq_ec;
+      if (std::filesystem::equivalent(
+              std::filesystem::path(std::string(model_path)),
+              std::filesystem::path(GetCacheDir()), eq_ec) &&
+          !eq_ec) {
+        return absl::InvalidArgumentError(
+            "cache_dir must not point to the model directory itself.");
+      }
+    }
     ABSL_ASSIGN_OR_RETURN(
-        cache_path, JoinPath(GetCacheDir(), absl::StrCat(Basename(model_path),
+        cache_path, JoinPath(GetCacheDir(), absl::StrCat(model_basename,
                                                          metadata_id, suffix)));
   }
 
@@ -699,8 +734,14 @@ ExecutorSettingsBase::GetWeightCacheFile(absl::string_view suffix,
       std::string dir_to_clean = GetCacheDir().empty()
                                      ? std::string(Dirname(model_path))
                                      : GetCacheDir();
+      // Require the `_dir_` delimiter for directory caches so extensionless
+      // directory names (e.g. `qwen3`) never delete sibling models sharing a
+      // prefix (e.g. `qwen3-4b_dir_...` or `qwen3_32b_dir_...`).
+      const std::string stale_prefix =
+          is_directory ? absl::StrCat(model_basename, "_dir_")
+                       : std::string(model_basename);
       auto num_deleted_or =
-          DeleteStaleCaches(dir_to_clean, Basename(model_path), suffix);
+          DeleteStaleCaches(dir_to_clean, stale_prefix, suffix);
       if (!num_deleted_or.ok()) {
         ABSL_LOG(WARNING) << "Failed to clean stale caches: "
                           << num_deleted_or.status();
@@ -727,28 +768,50 @@ ExecutorSettingsBase::GetProgramCacheFile(absl::string_view suffix,
     return file;
   }
 
-  const auto& model_path = GetModelAssets().GetPath().value_or("");
+  const absl::string_view model_path =
+      StripTrailingPathSeparators(GetModelAssets().GetPath().value_or(""));
   if (model_path.empty()) {
     // No model path to suffix and rest of the processing can be skipped.
     return absl::InvalidArgumentError(
         "Program cache path cannot be computed with an empty model path.");
   }
 
-  // Get unique identifier based on the model file's content and metadata.
+  const bool is_directory = GetModelAssets().IsDirectory();
+  // Get unique identifier based on the model file or directory metadata.
   std::string metadata_id = "";
-  if (auto id_or = GetFileCacheIdentifier(model_path); id_or.ok()) {
+  if (auto id_or = is_directory ? GetDirectoryCacheIdentifier(model_path)
+                                : GetFileCacheIdentifier(model_path);
+      id_or.ok()) {
     metadata_id = absl::StrCat("_", *id_or);
   } else {
-    ABSL_LOG(WARNING) << "GetFileCacheIdentifier failed for " << model_path
-                      << ": " << id_or.status();
+    ABSL_LOG(WARNING) << (is_directory ? "GetDirectoryCacheIdentifier"
+                                       : "GetFileCacheIdentifier")
+                      << " failed for " << model_path << ": " << id_or.status();
+  }
+
+  const absl::string_view model_basename = Basename(model_path);
+  if (model_basename.empty() || model_basename == "." ||
+      model_basename == "..") {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Program cache path cannot be computed for model path: ", model_path));
   }
 
   std::string cache_path;
   if (GetCacheDir().empty()) {
     cache_path = absl::StrCat(model_path, metadata_id, suffix);
   } else {
+    if (is_directory) {
+      std::error_code eq_ec;
+      if (std::filesystem::equivalent(
+              std::filesystem::path(std::string(model_path)),
+              std::filesystem::path(GetCacheDir()), eq_ec) &&
+          !eq_ec) {
+        return absl::InvalidArgumentError(
+            "cache_dir must not point to the model directory itself.");
+      }
+    }
     ABSL_ASSIGN_OR_RETURN(
-        cache_path, JoinPath(GetCacheDir(), absl::StrCat(Basename(model_path),
+        cache_path, JoinPath(GetCacheDir(), absl::StrCat(model_basename,
                                                          metadata_id, suffix)));
   }
 
@@ -760,8 +823,11 @@ ExecutorSettingsBase::GetProgramCacheFile(absl::string_view suffix,
       std::string dir_to_clean = GetCacheDir().empty()
                                      ? std::string(Dirname(model_path))
                                      : GetCacheDir();
+      const std::string stale_prefix =
+          is_directory ? absl::StrCat(model_basename, "_dir_")
+                       : std::string(model_basename);
       auto num_deleted_or =
-          DeleteStaleCaches(dir_to_clean, Basename(model_path), suffix);
+          DeleteStaleCaches(dir_to_clean, stale_prefix, suffix);
       if (!num_deleted_or.ok()) {
         ABSL_LOG(WARNING) << "Failed to clean stale caches: "
                           << num_deleted_or.status();
