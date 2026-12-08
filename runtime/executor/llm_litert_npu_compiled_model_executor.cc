@@ -2878,15 +2878,16 @@ LlmLiteRtNpuCompiledModelExecutor::GetRuntimeState() const {
   RuntimeState runtime_state;
   runtime_state.current_step = current_step_;
   runtime_state.ran_decode = ran_decode_;
+  // A copy of the ring buffers that the steps after `current_step_` have
+  // overwritten would not be the handler's.
+  ABSL_RETURN_IF_ERROR(CheckRingBufferRestored());
   const NpuContextGroup& group = ActiveContextGroup();
-  if (group.layout.uses_ringbuffer) {
-    // A copy of the ring buffers that the steps after `current_step_` have
-    // overwritten would not be the handler's.
-    ABSL_RETURN_IF_ERROR(CheckRingBufferRestored());
-    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<LegacyMapState> ring_buffers,
-                          RingBufferState::Save(env_, group.layout,
-                                                group.input_kv_cache_buffers));
-    runtime_state.local_state = std::move(ring_buffers);
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<LegacyMapState> saved,
+      RingBufferState::Save(env_, group.layout, group.input_kv_cache_buffers));
+  // Without a ring buffer or a recurrent state, a switch only moves the step.
+  if (!saved->buffers().empty()) {
+    runtime_state.local_state = std::move(saved);
   }
   return runtime_state;
 }
@@ -2909,7 +2910,8 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::UpdateRuntimeState(
     ring_buffer_restore_required_ = false;
     current_step_ = new_step;
   } else {
-    // No copy of the ring buffers (none for models without a ring buffer):
+    // No copy of the ring buffers (none for models without a ring buffer or a
+    // recurrent state):
     // like `SetCurrentStep`, which also checks whether the ring buffer may
     // have wrapped around since (forward moves included).
     if (new_step != current_step_) {

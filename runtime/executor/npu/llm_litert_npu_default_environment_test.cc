@@ -449,7 +449,9 @@ TEST_F(LlmLiteRtNpuDefaultEnvironmentTest,
 // detects from the shorter KV cache. `kRingLen` differs from `kDim`, so that
 // the sequence axis of the KV cache buffers is unambiguous. Layer 2 is a
 // convolution layer with a recurrent state. Prefill outputs ones and decode
-// twos, so that the buffers show whether a prefill or a decode wrote them.
+// twos, so that the buffers show whether a prefill or a decode wrote them. With
+// a `ring_len` of `kRingModelContextLen`, layer 1 is global and the model has
+// no ring buffer, only the conv state.
 constexpr int kRingModelContextLen = 16;
 constexpr int kRingLen = 8;
 
@@ -459,13 +461,14 @@ TensorSpec ConvStateSpec(absl::string_view name) {
   return TensorSpec{name, {1, 2, kRingModelContextLen}};
 }
 
-SyntheticSigSpec RingCacheUpdateSpec(absl::string_view key, int seq_len) {
+SyntheticSigSpec RingCacheUpdateSpec(absl::string_view key, int seq_len,
+                                     int ring_len) {
   return SyntheticSigSpec{key,
                           {Int32Spec("input_pos", {seq_len}),
                            {"kv_cache_k_0", {1, 1, kRingModelContextLen, kDim}},
                            {"kv_cache_v_0", {1, 1, kDim, kRingModelContextLen}},
-                           {"kv_cache_k_1", {1, 1, kRingLen, kDim}},
-                           {"kv_cache_v_1", {1, 1, kDim, kRingLen}},
+                           {"kv_cache_k_1", {1, 1, ring_len, kDim}},
+                           {"kv_cache_v_1", {1, 1, kDim, ring_len}},
                            ConvStateSpec("kv_cache_c_2"),
                            {"kv_slice_k_0", {1, 1, seq_len, kDim}},
                            {"kv_slice_v_0", {1, 1, kDim, seq_len}},
@@ -474,13 +477,13 @@ SyntheticSigSpec RingCacheUpdateSpec(absl::string_view key, int seq_len) {
                            ConvStateSpec("kv_slice_c_2")},
                           {{"kv_cache_k_0", {1, 1, kRingModelContextLen, kDim}},
                            {"kv_cache_v_0", {1, 1, kDim, kRingModelContextLen}},
-                           {"kv_cache_k_1", {1, 1, kRingLen, kDim}},
-                           {"kv_cache_v_1", {1, 1, kDim, kRingLen}},
+                           {"kv_cache_k_1", {1, 1, ring_len, kDim}},
+                           {"kv_cache_v_1", {1, 1, kDim, ring_len}},
                            ConvStateSpec("kv_cache_c_2")}};
 }
 
 std::unique_ptr<SyntheticNpuModelResources> MakeSyntheticRingBufferNpuModel(
-    ::litert::Environment& env) {
+    ::litert::Environment& env, int ring_len) {
   auto decoder_inputs = [&](int seq_len) {
     return std::vector<TensorSpec>{
         {"mask_global", {1, 1, seq_len, kRingModelContextLen}},
@@ -488,8 +491,8 @@ std::unique_ptr<SyntheticNpuModelResources> MakeSyntheticRingBufferNpuModel(
         {"pos_emb_sin", {1, seq_len, 1, kDim}},
         {"kv_cache_k_0", {1, 1, kRingModelContextLen, kDim}},
         {"kv_cache_v_0", {1, 1, kDim, kRingModelContextLen}},
-        {"kv_cache_k_1", {1, 1, kRingLen, kDim}},
-        {"kv_cache_v_1", {1, 1, kDim, kRingLen}},
+        {"kv_cache_k_1", {1, 1, ring_len, kDim}},
+        {"kv_cache_v_1", {1, 1, kDim, ring_len}},
         ConvStateSpec("kv_cache_c_2"),
         {"embeddings", {1, seq_len, kDim}}};
   };
@@ -526,8 +529,8 @@ std::unique_ptr<SyntheticNpuModelResources> MakeSyntheticRingBufferNpuModel(
        {"decode_rope",
         {Int32Spec("input_pos", {1})},
         {{"pos_emb_cos", {1, 1, 1, kDim}}, {"pos_emb_sin", {1, 1, 1, kDim}}}},
-       RingCacheUpdateSpec("prefill_cache_update_4", kPrefillLen),
-       RingCacheUpdateSpec("decode_cache_update", 1)});
+       RingCacheUpdateSpec("prefill_cache_update_4", kPrefillLen, ring_len),
+       RingCacheUpdateSpec("decode_cache_update", 1, ring_len)});
   resources->AddModel(env, proto::LlmMetadata::TF_LITE_EMBEDDER,
                       {{"prefill_embedder_4",
                         {Int32Spec("token_ids", {1, kPrefillLen})},
@@ -586,9 +589,9 @@ class LlmLiteRtNpuSaveContextTest : public LlmLiteRtNpuDefaultEnvironmentTest {
   // Creates an executor for the ring buffer model, which needs the HW KV cache
   // update.
   absl::StatusOr<std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor>>
-  CreateRingBufferExecutor() {
+  CreateRingBufferExecutor(int ring_len = kRingLen) {
     if (ring_resources_ == nullptr) {
-      ring_resources_ = MakeSyntheticRingBufferNpuModel(*env_);
+      ring_resources_ = MakeSyntheticRingBufferNpuModel(*env_, ring_len);
     }
     LlmExecutorSettings settings = *settings_;
     settings.SetMaxNumTokens(kRingModelContextLen);
@@ -769,8 +772,8 @@ LocalStateBytes(const RuntimeState& runtime_state) {
 }
 
 // Returns `runtime_state` with a copy of its `local_state` whose bytes are all
-// `byte`, to tell which copy the executor restored (the synthetic model writes
-// zeros to the KV cache).
+// `byte`, to tell which copy the executor restored (the synthetic models write
+// zeros, ones or twos to the KV cache).
 absl::StatusOr<RuntimeState> WithMarkedLocalState(RuntimeState runtime_state,
                                                   char byte) {
   if (runtime_state.local_state == nullptr) {
@@ -893,10 +896,12 @@ TEST_F(LlmLiteRtNpuSaveContextTest, RuntimeStateRestoresRingBuffers) {
   ASSERT_OK_AND_ASSIGN(RuntimeState source_state, executor->GetRuntimeState());
   ASSERT_NE(source_state.local_state, nullptr);
   ASSERT_OK_AND_ASSIGN(auto source_ring, LocalStateBytes(source_state));
-  // Only the ring buffers (layer 1), not the global KV cache (layer 0).
-  ASSERT_EQ(source_ring.size(), 2);
-  EXPECT_EQ(source_ring[0].first, "kv_cache_k_1");
-  EXPECT_EQ(source_ring[1].first, "kv_cache_v_1");
+  // The ring buffers (layer 1) and the conv state (layer 2), not the global KV
+  // cache (layer 0).
+  ASSERT_EQ(source_ring.size(), 3);
+  EXPECT_EQ(source_ring[0].first, "kv_cache_c_2");
+  EXPECT_EQ(source_ring[1].first, "kv_cache_k_1");
+  EXPECT_EQ(source_ring[2].first, "kv_cache_v_1");
   ASSERT_OK_AND_ASSIGN(RuntimeState marked_source_state,
                        WithMarkedLocalState(source_state, 0x11));
 
@@ -929,6 +934,33 @@ TEST_F(LlmLiteRtNpuSaveContextTest, RuntimeStateRestoresRingBuffers) {
   EXPECT_THAT(executor->GetCurrentStep(),
               IsOkAndHolds(source_state.current_step + 1));
   ASSERT_OK(executor->DecodeLogits(ExecutorInputs()).status());
+}
+
+// Without a ring buffer, the runtime state holds a copy of the conv state,
+// which every step of the clone overwrites, so that switching back to the
+// source restores the source's conv state.
+TEST_F(LlmLiteRtNpuSaveContextTest,
+       RuntimeStateRestoresConvStateWithoutRingBuffer) {
+  ASSERT_OK_AND_ASSIGN(auto executor,
+                       CreateRingBufferExecutor(kRingModelContextLen));
+  ASSERT_OK(PrefillIds(*executor, *env_, {1, 2, 3}));
+  ASSERT_OK_AND_ASSIGN(RuntimeState source_state, executor->GetRuntimeState());
+  ASSERT_OK_AND_ASSIGN(auto source_copy, LocalStateBytes(source_state));
+  ASSERT_EQ(source_copy.size(), 1);
+  EXPECT_EQ(source_copy[0].first, "kv_cache_c_2");
+  ASSERT_OK_AND_ASSIGN(RuntimeState marked_source_state,
+                       WithMarkedLocalState(source_state, 0x44));
+
+  // The clone's turn.
+  ASSERT_OK(executor->Decode());
+  ASSERT_OK_AND_ASSIGN(RuntimeState clone_state, executor->GetRuntimeState());
+  EXPECT_FALSE(LocalStateIsMarked(clone_state, 0x44));
+
+  ASSERT_OK(executor->UpdateRuntimeState(marked_source_state));
+  ASSERT_OK_AND_ASSIGN(RuntimeState restored, executor->GetRuntimeState());
+  EXPECT_EQ(restored.current_step, source_state.current_step);
+  EXPECT_TRUE(LocalStateIsMarked(restored, 0x44));
+  ASSERT_OK(PrefillIds(*executor, *env_, {4}));
 }
 
 // A runtime state without the copy of the ring buffers (e.g. from another

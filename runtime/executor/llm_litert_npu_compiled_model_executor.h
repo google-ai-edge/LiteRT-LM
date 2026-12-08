@@ -225,8 +225,9 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
   // back. The global KV cache entries before the handler's step are position
   // indexed, so the other handler does not overwrite them, but it overwrites
   // ring buffer entries the handler still needs once the ring buffer wraps
-  // around, hence the copy. It is taken on every call, also when the ring
-  // buffer may never wrap around: copying a bit more keeps this simple.
+  // around, and the recurrent state (`kv_cache_c_*`) on every step, hence the
+  // copy (see `RingBufferState`). It is taken on every call, also when the
+  // ring buffer may never wrap around: copying a bit more keeps this simple.
   absl::StatusOr<RuntimeState> GetRuntimeState() const override;
 
   // Switches to the runtime state of another context handler that shares the
