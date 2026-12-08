@@ -149,15 +149,30 @@ class Engine(interfaces.AbstractEngine):
     if enable_benchmark:
       call_checked(lib, "litert_lm_engine_settings_enable_benchmark", settings)
 
-    if (
-        isinstance(self.backend, interfaces.Backend.NPU)
-        and self.backend.litert_dispatch_lib_dir
-    ):
+    # The engine creates one LiteRT environment for the main, vision and audio
+    # executors. If any of them uses the NPU, the environment loads the
+    # dispatch library from the main executor settings' directory (see
+    # `PopulateNpuOptions` in runtime/util/litert_util.cc). So forward the
+    # directory of the NPU backend(s), e.g. for `--backend=gpu
+    # --vision-backend=npu`, and reject different directories, which one
+    # engine cannot load.
+    npu_dispatch_lib_dirs = {
+        b.litert_dispatch_lib_dir
+        for b in (self.backend, self.vision_backend, self.audio_backend)
+        if isinstance(b, interfaces.Backend.NPU) and b.litert_dispatch_lib_dir
+    }
+    if len(npu_dispatch_lib_dirs) > 1:
+      raise ValueError(
+          "The NPU backends of an engine must use the same"
+          " litert_dispatch_lib_dir, got"
+          f" {sorted(npu_dispatch_lib_dirs)}."
+      )
+    if npu_dispatch_lib_dirs:
       call_checked(
           lib,
           "litert_lm_engine_settings_set_litert_dispatch_lib_dir",
           settings,
-          self.backend.litert_dispatch_lib_dir,
+          npu_dispatch_lib_dirs.pop(),
       )
 
     if self.selected_signatures is not None:

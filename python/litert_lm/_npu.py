@@ -25,6 +25,9 @@ import platform
 import re
 import sys
 
+# The file name of the LiteRT dispatch library for Apple CoreAI on macOS.
+_APPLE_COREAI_DISPATCH_LIB_NAME = "libLiteRtDispatch_AppleCoreAI.dylib"
+
 # The file names of the LiteRT dispatch library for NVIDIA TensorRT-RTX on Linux
 # and on Windows.
 _NVIDIA_DISPATCH_LIB_NAMES = (
@@ -127,6 +130,43 @@ def _find_nvidia_dispatch_lib_dir() -> str | None:
     )
     return None
   return lib_dir
+
+
+def _find_apple_coreai_dispatch_lib_dir() -> str | None:
+  """Finds the LiteRT dispatch library for Apple CoreAI on macOS.
+
+  Looks in the ai-edge-litert-sdk-apple-coreai package, then next to this
+  package in Bazel/Blaze runfiles (Google3 tests add the library there). Both
+  locations are unpacked filesystem directories, which the LiteRT runtime loads
+  the library from by path.
+
+  Returns:
+    The directory that holds the dispatch library, or None if not found.
+  """
+  # 1. The ai-edge-litert-sdk-apple-coreai package (OSS pip installs).
+  try:
+    import ai_edge_litert_sdk_apple_coreai  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+  except ImportError:
+    pass
+  else:
+    sdk_lib_dir = ai_edge_litert_sdk_apple_coreai.get_dispatch_lib_dir()
+    if sdk_lib_dir is not None and os.path.isfile(
+        os.path.join(str(sdk_lib_dir), _APPLE_COREAI_DISPATCH_LIB_NAME)
+    ):
+      return str(sdk_lib_dir)
+
+  # 2. Next to this package in Bazel/Blaze runfiles.
+  runfiles_dir = os.path.normpath(
+      os.path.join(
+          os.path.dirname(__file__),
+          "../../../litert/litert/vendors/apple_coreai/dispatch",
+      )
+  )
+  if os.path.isfile(
+      os.path.join(runfiles_dir, _APPLE_COREAI_DISPATCH_LIB_NAME)
+  ):
+    return runfiles_dir
+  return None
 
 
 def _is_windows_arm64() -> bool:
@@ -252,12 +292,22 @@ def resolve_dispatch_lib_dir() -> str:
     The path to the directory containing the LiteRT dispatch library.
 
   Raises:
-    RuntimeError: If no dispatch library can be used: NVIDIA's dispatch
-      library or driver is not found and the platform is not Windows, the
-      'openvino' package fails to import or detects no NPU device (Windows
-      x64), or the Qualcomm dispatch or QNN runtime libraries are not found
-      (Windows ARM64).
+    RuntimeError: If no dispatch library can be used: the Apple CoreAI
+      dispatch library is not found (macOS), NVIDIA's dispatch library or
+      driver is not found and the platform is not Windows, the 'openvino'
+      package fails to import or detects no NPU device (Windows x64), or the
+      Qualcomm dispatch or QNN runtime libraries are not found (Windows ARM64).
   """
+  if sys.platform == "darwin":
+    apple_dispatch_lib_dir = _find_apple_coreai_dispatch_lib_dir()
+    if apple_dispatch_lib_dir is None:
+      raise RuntimeError(
+          "Apple CoreAI dispatch library"
+          f" ({_APPLE_COREAI_DISPATCH_LIB_NAME}) was not found. Install the"
+          " 'ai-edge-litert-sdk-apple-coreai' package on macOS arm64."
+      )
+    return apple_dispatch_lib_dir
+
   nvidia_dispatch_lib_dir = _find_nvidia_dispatch_lib_dir()
   if nvidia_dispatch_lib_dir is not None:
     load_nvidia_runtime_libs()

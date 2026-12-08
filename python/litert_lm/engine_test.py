@@ -734,6 +734,92 @@ class EngineTest(LiteRtLmTestBase):
     ):
       litert_lm.Backend.NPU()
 
+  @mock.patch("sys.platform", "darwin")
+  def test_npu_backend_darwin_with_runfiles_dispatch_lib(self):
+    runfiles_root = pathlib.Path(self.create_tempdir().full_path)
+    fake_npu_module = runfiles_root / "litert_lm/python/litert_lm/_npu.py"
+    dispatch_dir = runfiles_root / "litert/litert/vendors/apple_coreai/dispatch"
+    dispatch_dir.mkdir(parents=True)
+    (dispatch_dir / "libLiteRtDispatch_AppleCoreAI.dylib").write_bytes(b"")
+
+    with (
+        # Hide an installed SDK package so that the runfiles lookup is used.
+        mock.patch.dict(
+            "sys.modules", {"ai_edge_litert_sdk_apple_coreai": None}
+        ),
+        mock.patch.object(
+            litert_lm.interfaces._npu, "__file__", str(fake_npu_module)
+        ),
+    ):
+      npu = litert_lm.Backend.NPU()
+
+    self.assertEqual(npu.litert_dispatch_lib_dir, str(dispatch_dir))
+
+  @mock.patch("sys.platform", "darwin")
+  def test_npu_backend_darwin_with_sdk_package(self):
+    sdk_dir = pathlib.Path(self.create_tempdir().full_path)
+    (sdk_dir / "libLiteRtDispatch_AppleCoreAI.dylib").write_bytes(b"")
+    mock_sdk = mock.MagicMock()
+    mock_sdk.get_dispatch_lib_dir.return_value = sdk_dir
+
+    with mock.patch.dict(
+        "sys.modules", {"ai_edge_litert_sdk_apple_coreai": mock_sdk}
+    ):
+      npu = litert_lm.Backend.NPU()
+
+    self.assertEqual(npu.litert_dispatch_lib_dir, str(sdk_dir))
+
+  def test_engine_forwards_dispatch_lib_dir_of_vision_npu_backend(self):
+    lib = litert_lm._ffi._get_lib()
+    orig_set_dir = lib.litert_lm_engine_settings_set_litert_dispatch_lib_dir
+    with mock.patch.object(
+        lib,
+        "litert_lm_engine_settings_set_litert_dispatch_lib_dir",
+        autospec=True,
+        side_effect=orig_set_dir,
+    ) as mock_set_dir:
+      try:
+        litert_lm.Engine(
+            self.model_path,
+            litert_lm.Backend.CPU(),
+            vision_backend=litert_lm.Backend.NPU(
+                litert_dispatch_lib_dir="my_vision_dir"
+            ),
+            cache_dir=":nocache",
+        )
+      except RuntimeError:
+        pass  # The text-only test model has no vision encoder.
+
+      mock_set_dir.assert_called_once_with(mock.ANY, "my_vision_dir")
+
+  def test_engine_rejects_different_npu_dispatch_lib_dirs(self):
+    with self.assertRaisesRegex(
+        ValueError, "must use the same litert_dispatch_lib_dir"
+    ):
+      litert_lm.Engine(
+          self.model_path,
+          litert_lm.Backend.NPU(litert_dispatch_lib_dir="main_dir"),
+          vision_backend=litert_lm.Backend.NPU(
+              litert_dispatch_lib_dir="vision_dir"
+          ),
+          cache_dir=":nocache",
+      )
+
+  @mock.patch("sys.platform", "darwin")
+  def test_npu_backend_darwin_missing_dispatch_lib(self):
+    with (
+        mock.patch.dict(
+            "sys.modules", {"ai_edge_litert_sdk_apple_coreai": None}
+        ),
+        mock.patch("os.path.isfile", return_value=False),
+        self.assertRaisesRegex(
+            RuntimeError,
+            r"Apple CoreAI dispatch library"
+            r" \(libLiteRtDispatch_AppleCoreAI\.dylib\) was not found\.",
+        ),
+    ):
+      litert_lm.Backend.NPU()
+
   @mock.patch("sys.platform", "win32")
   @mock.patch.object(
       platform_module, "machine", autospec=True, return_value="AMD64"

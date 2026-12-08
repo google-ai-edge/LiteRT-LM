@@ -92,10 +92,11 @@ class NPU(Backend):
   """NPU hardware backend for LiteRT-LM.
 
   The model runs through a LiteRT dispatch library. When
-  `litert_dispatch_lib_dir` is None, the library is NVIDIA TensorRT-RTX's if
-  the ai-edge-litert-sdk-nvidia package is installed and the NVIDIA driver is
-  present, and otherwise the dispatch library bundled in the Windows wheels
-  (Intel OpenVINO on x64 or Qualcomm on ARM64).
+  `litert_dispatch_lib_dir` is None, the library is Apple CoreAI's on macOS
+  (from the ai-edge-litert-sdk-apple-coreai package or Bazel runfiles),
+  NVIDIA TensorRT-RTX's if the ai-edge-litert-sdk-nvidia package is installed
+  and the NVIDIA driver is present, and otherwise the dispatch library bundled
+  in the Windows wheels (Intel OpenVINO on x64 or Qualcomm on ARM64).
 
   NVIDIA's library needs the CUDA runtime and TensorRT-RTX. They are loaded from
   NVIDIA's PyPI packages (nvidia-cuda-runtime-cu12 and tensorrt-rtx-cu12-libs,
@@ -103,10 +104,11 @@ class NPU(Backend):
 
   Attributes:
     litert_dispatch_lib_dir: The directory containing LiteRT dispatch libs. If
-      None, NVIDIA TensorRT-RTX is tried first, followed by the dispatch library
-      bundled in the Windows wheels: Intel OpenVINO on x64 (requires the
-      'openvino' package) and Qualcomm on ARM64 (requires the Qualcomm AI
-      Runtime libraries, e.g. from the 'ai-edge-litert-sdk-qualcomm' package).
+      None, Apple CoreAI is used on macOS. Elsewhere NVIDIA TensorRT-RTX is
+      tried first, followed by the dispatch library bundled in the Windows
+      wheels: Intel OpenVINO on x64 (requires the 'openvino' package) and
+      Qualcomm on ARM64 (requires the Qualcomm AI Runtime libraries, e.g. from
+      the 'ai-edge-litert-sdk-qualcomm' package).
   """
 
   litert_dispatch_lib_dir: str | None = None
