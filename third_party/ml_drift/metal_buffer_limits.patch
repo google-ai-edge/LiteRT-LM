@@ -1,3 +1,4 @@
+diff --git ml_drift/common/gpu_info.cc ml_drift/common/gpu_info.cc
 --- ml_drift/common/gpu_info.cc
 +++ ml_drift/common/gpu_info.cc
 @@ -2014,6 +2014,26 @@
@@ -54,6 +55,8 @@
    }
    if (IsApiOpenCl()) {
      return 128;
+
+diff --git ml_drift/common/gpu_model_builder.cc ml_drift/common/gpu_model_builder.cc
 --- ml_drift/common/gpu_model_builder.cc
 +++ ml_drift/common/gpu_model_builder.cc
 @@ -3580,7 +3580,7 @@
