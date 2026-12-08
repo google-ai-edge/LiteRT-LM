@@ -293,6 +293,39 @@ cc_library(
 )
 
 cc_test(
+    name = "resource_manager_checksum_fake_lm_test",
+    srcs = ["resource_manager_checksum_fake_lm_test.cc"],
+    data = ["//runtime/testdata:checksum_fake_lm_models"],
+    deps = [
+        ":resource_manager",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_macros",
+        "@litert//litert/cc:litert_model",
+        "@litert//litert/test:matchers",
+        "//runtime/components:model_resources",
+        "//runtime/components:sampler_params_util",
+        "//runtime/engine:engine_settings",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/executor:llm_executor",
+        "//runtime/executor:llm_executor_io_types",
+        "//runtime/executor:llm_executor_settings",
+        "//runtime/executor:llm_litert_compiled_model_executor",
+        "//runtime/framework/resource_management/context_handler",
+        "//runtime/proto:executor_metadata_cc_proto",
+        "//runtime/proto:llm_metadata_cc_proto",
+        "//runtime/util:convert_tensor_buffer",
+        "//support/util:test_utils",
+    ],
+)
+
+cc_test(
     name = "resource_manager_test",
     srcs = ["resource_manager_test.cc"],
     deps = [

@@ -412,6 +412,7 @@ class LockedLlmExecutor : public LlmExecutor {
 
   absl::Status RestoreContext(
       std::unique_ptr<LlmContext> llm_context) override {
+    ABSL_RETURN_IF_ERROR(CopyContextIfShared());
     return llm_executor_->RestoreContext(std::move(llm_context));
   }
 
@@ -422,6 +423,7 @@ class LockedLlmExecutor : public LlmExecutor {
 
   absl::Status RestoreContext(
       std::unique_ptr<ProcessedContext> processed_context) override {
+    ABSL_RETURN_IF_ERROR(CopyContextIfShared());
     return llm_executor_->RestoreContext(std::move(processed_context));
   }
 
@@ -456,6 +458,13 @@ class LockedLlmExecutor : public LlmExecutor {
   }
 
   absl::Status SetCurrentStep(int new_step) override {
+    ABSL_ASSIGN_OR_RETURN(int current_step, llm_executor_->GetCurrentStep());
+    if (new_step < current_step) {
+      // A rewind diverges from a shared context, so the handler gets its own
+      // copy first. This does not depend on when the executor's rewind
+      // changes the context.
+      ABSL_RETURN_IF_ERROR(CopyContextIfShared());
+    }
     return llm_executor_->SetCurrentStep(new_step);
   }
 
@@ -488,7 +497,10 @@ class LockedLlmExecutor : public LlmExecutor {
     return llm_executor_->VerifyDraft(draft_token_ids, decode_params);
   }
 
-  absl::Status Reset() override { return llm_executor_->Reset(); }
+  absl::Status Reset() override {
+    ABSL_RETURN_IF_ERROR(CopyContextIfShared());
+    return llm_executor_->Reset();
+  }
 
   absl::StatusOr<int> GetVocabSize() override {
     return llm_executor_->GetVocabSize();
@@ -534,6 +546,19 @@ class LockedLlmExecutor : public LlmExecutor {
     // TODO: b/418002952 - Consider setting the current step within Decode
     // rather than relying on the caller.
     return llm_executor_->SetCurrentStep(current_step);
+  }
+
+  // Enforces that handlers sharing a context never change it for each other.
+  // Called before the current handler rewinds, resets or restores its context:
+  // the other handlers keep the shared context as it is, and the current
+  // handler goes on with its own copy.
+  absl::Status CopyContextIfShared() {
+    if (current_handler_ == nullptr ||
+        !current_handler_->shared_processed_context()->HasMultipleHandlers()) {
+      return absl::OkStatus();
+    }
+    return SaveProcessedContextAndSeparateLoadedHandler(current_handler_,
+                                                        llm_executor_);
   }
 
   // The current context handler;

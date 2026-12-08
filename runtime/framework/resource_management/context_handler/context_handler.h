@@ -172,6 +172,12 @@ class ContextHandler::SharedProcessedContext {
   // Returns the number of tokens in the longest handler.
   absl::StatusOr<int> LongestHandlerTimeStep(LlmExecutor& llm_executor) const;
 
+  // Returns true if more than one handler shares this context.
+  bool HasMultipleHandlers() const {
+    absl::MutexLock lock(&handlers_mutex_);
+    return handlers_.size() > 1;
+  }
+
   // Returns true if the processed context is set.
   bool HasProcessedContext() const { return processed_context_ != nullptr; }
 
