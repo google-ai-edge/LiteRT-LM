@@ -20,6 +20,7 @@ import ctypes
 import enum
 from importlib import resources
 import os
+import sys
 from typing import Any
 
 
@@ -275,7 +276,6 @@ def _get_lib() -> ctypes.CDLL:
   if _LIB is not None:
     return _LIB
 
-  import sys
   if sys.platform == "win32":
     lib_name = "litert-lm.dll"
   else:

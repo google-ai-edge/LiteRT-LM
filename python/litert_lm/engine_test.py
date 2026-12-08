@@ -634,6 +634,25 @@ class EngineTest(LiteRtLmTestBase):
         mock_set_visual_token_budget.assert_called_once_with(mock.ANY, 70)
 
   @mock.patch("sys.platform", "win32")
+  def test_get_lib_selects_dll_on_windows(self):
+    fake_dir = pathlib.Path(self.create_tempdir().full_path)
+    fake_dll = fake_dir / "litert-lm.dll"
+    fake_dll.write_bytes(b"")
+    fake_cdll = mock.MagicMock()
+
+    with (
+        mock.patch.object(litert_lm._ffi, "_LIB", None),
+        mock.patch("importlib.resources.files", return_value=fake_dir),
+        mock.patch.object(litert_lm._ffi, "_register_windows_dll_dir"),
+        mock.patch.object(litert_lm._ffi, "_setup_lib_signatures"),
+        mock.patch("ctypes.CDLL", return_value=fake_cdll) as mock_cdll,
+    ):
+      lib = litert_lm._ffi._get_lib()
+
+    self.assertIs(lib, fake_cdll)
+    mock_cdll.assert_called_once_with(str(fake_dll))
+
+  @mock.patch("sys.platform", "win32")
   def test_engine_init_with_npu_backend(self):
     lib = litert_lm._ffi._get_lib()
     if hasattr(lib, "litert_lm_engine_settings_set_litert_dispatch_lib_dir"):
