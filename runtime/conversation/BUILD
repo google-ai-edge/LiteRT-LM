@@ -405,6 +405,7 @@ cc_test(
         ":io_types",
         ":prompt_utils",
         "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
         "@nlohmann_json//:json",
         "//runtime/components:prompt_template",
         "//runtime/conversation/model_data_processor:gemma3_data_processor",

@@ -377,8 +377,6 @@ nlohmann::ordered_json BuildMessagesForConversion(
       for (const auto& preface_message : json_preface.messages) {
         messages_for_conversion.push_back(preface_message);
       }
-    } else if (!json_preface.messages.is_null()) {
-      messages_for_conversion.push_back(json_preface.messages);
     }
   }
   for (const auto& message : messages) {
@@ -407,8 +405,8 @@ absl::StatusOr<ConversationConfig> ConversationConfig::CreateInternal(
     std::optional<ThinkingConfig> thinking_config, bool stream_tool_calls,
     const std::string& stream_tool_calls_channel_name,
     std::optional<bool> enable_rewinding) {
-  if (preface.has_value() && !std::holds_alternative<JsonPreface>(*preface)) {
-    return absl::InvalidArgumentError("Only JsonPreface is supported for now.");
+  if (preface.has_value()) {
+    ABSL_RETURN_IF_ERROR(ValidatePreface(*preface));
   }
 
   SessionConfig session_config_copy = session_config;
@@ -718,9 +716,7 @@ absl::StatusOr<DecodeConfig> Conversation::CreateDecodeConfig(
 absl::StatusOr<std::unique_ptr<Conversation>> Conversation::Create(
     Engine& engine, const ConversationConfig& config) {
   absl::Time start_time = absl::Now();
-  if (!std::holds_alternative<JsonPreface>(config.GetPreface())) {
-    return absl::InvalidArgumentError("Only JsonPreface is supported for now.");
-  }
+  ABSL_RETURN_IF_ERROR(ValidatePreface(config.GetPreface()));
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<Engine::Session> session,
                         engine.CreateSession(config.GetSessionConfig()));
   ABSL_ASSIGN_OR_RETURN(

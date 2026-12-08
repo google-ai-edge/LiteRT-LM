@@ -401,10 +401,12 @@ thinking mode.
 
 ```cpp
 Preface preface = JsonPreface({
-  .messages = {
+  .messages = nlohmann::ordered_json::array({
+    {
       {"role", "system"},
-      {"content", {"You are a model that can do function calling."}}
-    },
+      {"content", "You are a model that can do function calling."}
+    }
+  }),
   .tools = {
     {
       {"name", "get_weather"},
@@ -436,7 +438,7 @@ Preface preface = JsonPreface({
     }
   },
   .extra_context = {
-    {"enable_thinking": false}
+    {"enable_thinking", false}
   }
 });
 ```

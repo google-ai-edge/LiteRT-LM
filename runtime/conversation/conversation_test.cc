@@ -377,6 +377,48 @@ TEST(ConversationConfigTest, CreateWithBuilder) {
   EXPECT_OK(Conversation::Create(*engine, config));
 }
 
+TEST(ConversationConfigTest, RejectsInvalidJsonPrefaceFields) {
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create(GetTestdataPath(kTestLlmPath)));
+  ASSERT_OK_AND_ASSIGN(auto engine_settings, EngineSettings::CreateDefault(
+                                                 model_assets, Backend::CPU));
+  engine_settings.GetMutableMainExecutorSettings().SetCacheDir(":nocache");
+  engine_settings.GetMutableMainExecutorSettings().SetMaxNumTokens(10);
+  ASSERT_OK_AND_ASSIGN(auto engine,
+                       EngineFactory::CreateDefault(engine_settings));
+
+  // Two pairs of braces construct a JSON object instead of an array of message
+  // objects.
+  EXPECT_THAT(
+      ConversationConfig::Builder()
+          .SetPreface(JsonPreface{
+              .messages = {{"role", "system"}, {"content", "Be concise."}}})
+          .Build(*engine),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("JsonPreface.messages")));
+
+  EXPECT_THAT(ConversationConfig::Builder()
+                  .SetPreface(JsonPreface{
+                      .messages = nlohmann::ordered_json::array({"bad"})})
+                  .Build(*engine),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("JsonPreface.messages")));
+
+  EXPECT_THAT(ConversationConfig::Builder()
+                  .SetPreface(JsonPreface{
+                      .tools = nlohmann::ordered_json::object({{"a", 1}})})
+                  .Build(*engine),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("JsonPreface.tools")));
+
+  EXPECT_THAT(ConversationConfig::Builder()
+                  .SetPreface(JsonPreface{
+                      .extra_context = nlohmann::ordered_json::array({"bad"})})
+                  .Build(*engine),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("JsonPreface.extra_context")));
+}
+
 TEST(ConversationConfigTest, FilterChannelContentFromKvCache) {
   ASSERT_OK_AND_ASSIGN(auto model_assets,
                        ModelAssets::Create(GetTestdataPath(kTestLlmPath)));
