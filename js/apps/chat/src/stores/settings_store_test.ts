@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {CPU_TEXT_WASM_WARNING_BYTES, CPU_TEXT_WASM_WARNING_LABEL, DEFAULT_EXPERIMENTAL_CONFIG, EXPERIMENTAL_SETTING_KEYS, findModel, formatCpuTextWasmLimitLabel, getCpuTextMemoryWarning, getExperimentalNote, getMediaUiCopy, getModalityConfigs, getNonDefaultBackendSummary, isGpuOnlyTextModel, migrateModelPath, MODELS, parseModelSizeBytes, selectCustomModel, SettingsStore} from './settings_store.js';
+import {CPU_TEXT_WASM_WARNING_BYTES, CPU_TEXT_WASM_WARNING_LABEL, DEFAULT_EXPERIMENTAL_CONFIG, EXPERIMENTAL_SETTING_KEYS, findModel, formatCpuTextWasmLimitLabel, getCpuTextMemoryWarning, getMediaUiCopy, getModalityConfigs, getNonDefaultBackendSummary, isGpuOnlyTextModel, migrateModelPath, MODELS, parseModelSizeBytes, selectCustomModel, SettingsStore} from './settings_store.js';
 
 describe('SettingsStore', () => {
   let mockCallbackCount = 0;
@@ -451,81 +451,6 @@ describe('SettingsStore', () => {
        // -gpu.litertlm uses its own WebGPU-only block rather than the size warning
        expect(getCpuTextMemoryWarning(MODELS[0]!.path, models, 2_300_000_000))
            .toBeNull();
-     });
-
-  it('returns the experimental panel note for every model and backend branch',
-     () => {
-       const store = new SettingsStore(mockUpdateCallback);
-       store.customModels = [
-         {
-           name: 'Large Standard',
-           filename: 'large.litertlm',
-           path: 'https://example.com/large.litertlm',
-           size: '2.40 GB',
-         },
-         {
-           name: 'Small Standard',
-           filename: 'small.litertlm',
-           path: 'https://example.com/small.litertlm',
-           size: '0.95 GB',
-         },
-       ];
-
-       // 1. WebGPU-only (-gpu.litertlm) model
-       expect(getExperimentalNote(store)).toEqual({
-         text:
-             'This model\'s text is WebGPU-only (-gpu.litertlm). Use a standard .litertlm for CPU.',
-         warning: false,
-       });
-
-       // 2. All-GPU standard .litertlm default note
-       store.selectedModelPath = 'https://example.com/small.litertlm';
-       expect(getExperimentalNote(store)).toEqual({
-         text:
-             'Experimental overrides. Set Vision or Audio to Off to skip loading weights.',
-         warning: false,
-       });
-
-       // 2b. Vision or Audio turned off while Text stays on GPU
-       store.visionBackend = 'off';
-       expect(getExperimentalNote(store)).toEqual({
-         text:
-             'Off modalities skip weight loading to save memory. GPU defaults: Text FP16, Vision/Audio FP32.',
-         warning: false,
-       });
-
-       // 3. Vision or Audio on CPU while Text stays on GPU
-       store.visionBackend = 'cpu';
-       expect(getExperimentalNote(store)).toEqual({
-         text:
-             'CPU modalities run in WASM (FP32). GPU defaults: Text FP16, Vision/Audio FP32.',
-         warning: false,
-       });
-
-       // 4. Text on CPU with known size below threshold
-       store.visionBackend = 'gpu';
-       store.textBackend = 'cpu';
-       expect(getExperimentalNote(store)).toEqual({
-         text:
-             'Text CPU runs in WASM (FP32; ~1.5 GB practical WASM memory limit).',
-         warning: false,
-       });
-
-       // 5. Text on CPU with unknown model size
-       store.selectedModelPath = 'https://example.com/unlisted.litertlm';
-       expect(getExperimentalNote(store)).toEqual({
-         text:
-             'Text CPU runs in WASM (FP32). May not fit in WASM memory (~1.5 GB practical limit); loading may fail.',
-         warning: false,
-       });
-
-       // 6. Text on CPU with known or cached size at/above threshold
-       store.selectedModelPath = 'https://example.com/large.litertlm';
-       expect(getExperimentalNote(store)).toEqual({
-         text:
-             '2.40 GB may not fit in WASM memory (~1.5 GB practical limit); loading may fail.',
-         warning: true,
-       });
      });
 
   it('falls back to DEFAULT_EXPERIMENTAL_CONFIG when optional modality fields are omitted',

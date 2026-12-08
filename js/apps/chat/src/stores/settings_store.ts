@@ -406,68 +406,6 @@ export function coerceGpuOnlyTextBackend(
   }
 }
 
-/** Status note displayed at the bottom of the Experimental settings panel. */
-export interface ExperimentalNote {
-  text: string;
-  warning: boolean;
-}
-
-/**
- * Returns the explanatory or warning note for the Experimental settings panel
- * based on the selected model and modality backend configuration.
- */
-export function getExperimentalNote(
-    settings: ExperimentalSettingsInput,
-    cachedSizeBytes?: number): ExperimentalNote {
-  const modelPath = settings.selectedModelPath ?? '';
-  if (isGpuOnlyTextModel(modelPath, settings)) {
-    return {
-      text:
-          'This model\'s text is WebGPU-only (-gpu.litertlm). Use a standard .litertlm for CPU.',
-      warning: false,
-    };
-  }
-  const configs = getModalityConfigs(settings);
-  if (configs.text.backend === 'cpu') {
-    const cpuMemoryWarning =
-        getCpuTextMemoryWarning(modelPath, settings, cachedSizeBytes);
-    if (cpuMemoryWarning !== null) {
-      return {text: cpuMemoryWarning, warning: true};
-    }
-    if (getKnownModelSizeBytes(modelPath, settings, cachedSizeBytes) === null) {
-      return {
-        text: `Text CPU runs in WASM (FP32). May not fit in WASM memory (${
-            CPU_TEXT_WASM_WARNING_LABEL} practical limit); loading may fail.`,
-        warning: false,
-      };
-    }
-    return {
-      text: `Text CPU runs in WASM (FP32; ${
-          CPU_TEXT_WASM_WARNING_LABEL} practical WASM memory limit).`,
-      warning: false,
-    };
-  }
-  if (configs.vision.backend === 'off' || configs.audio.backend === 'off') {
-    return {
-      text:
-          'Off modalities skip weight loading to save memory. GPU defaults: Text FP16, Vision/Audio FP32.',
-      warning: false,
-    };
-  }
-  if (configs.vision.backend === 'cpu' || configs.audio.backend === 'cpu') {
-    return {
-      text:
-          'CPU modalities run in WASM (FP32). GPU defaults: Text FP16, Vision/Audio FP32.',
-      warning: false,
-    };
-  }
-  return {
-    text:
-        'Experimental overrides. Set Vision or Audio to Off to skip loading weights.',
-    warning: false,
-  };
-}
-
 /** Summary of non-default modality backend or disabled-modality overrides. */
 export interface NonDefaultBackendSummary {
   label: 'WebGPU · CPU'|'CPU'|'Text only'|'No Vision'|'No Audio';
