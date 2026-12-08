@@ -1281,7 +1281,14 @@ export class LitertSidebar extends LitElement {
   private updateSettings(changes: Record<string, unknown>) {
     const parseResult = PartialSettingsSchema.safeParse(changes);
     if (parseResult.success) {
-      Object.assign(this.state.settings, parseResult.data);
+      const parsed = parseResult.data as Record<string, unknown>;
+      const applied: Record<string, unknown> = {};
+      for (const key of Object.keys(changes)) {
+        if (Object.prototype.hasOwnProperty.call(parsed, key)) {
+          applied[key] = parsed[key];
+        }
+      }
+      Object.assign(this.state.settings, applied);
       this.state.settings.saveSettings();
     } else {
       console.warn('[LiteRT-LM] Invalid settings input:', parseResult.error);

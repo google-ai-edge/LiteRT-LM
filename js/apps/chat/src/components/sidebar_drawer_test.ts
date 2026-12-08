@@ -595,6 +595,51 @@ describe('litert-sidebar', () => {
              .toHaveBeenCalledWith('experimental');
        });
 
+    it('allows disabling both Vision and Audio without clobbering other settings',
+       async () => {
+         const customModel = {
+           name: 'Custom Model',
+           filename: 'custom.litertlm',
+           path: 'https://example.com/custom.litertlm',
+           size: '1.20 GB',
+         };
+         const localModel = {
+           name: 'Local Model',
+           filename: 'local.litertlm',
+           path: 'local-dir://local.litertlm',
+           size: '0.80 GB',
+         };
+         mockSettings.customModels = [customModel];
+         mockSettings.localDirModels = [localModel];
+         mockSettings.useAutosizedRingbuffers = false;
+         element.requestUpdate();
+         await element.updateComplete;
+
+         const visionBackend =
+             element.shadowRoot!.querySelector<HTMLSelectElement>(
+                 '#vision-backend')!;
+         const audioBackend =
+             element.shadowRoot!.querySelector<HTMLSelectElement>(
+                 '#audio-backend')!;
+
+         visionBackend.value = 'off';
+         visionBackend.dispatchEvent(new Event('change'));
+         element.requestUpdate();
+         await element.updateComplete;
+         expect(mockSettings.visionBackend).toBe('off');
+
+         audioBackend.value = 'off';
+         audioBackend.dispatchEvent(new Event('change'));
+         element.requestUpdate();
+         await element.updateComplete;
+
+         expect(mockSettings.visionBackend).toBe('off');
+         expect(mockSettings.audioBackend).toBe('off');
+         expect(mockSettings.useAutosizedRingbuffers).toBeFalse();
+         expect(mockSettings.customModels).toEqual([customModel]);
+         expect(mockSettings.localDirModels).toEqual([localModel]);
+       });
+
     it('surfaces non-default backend badge in Runtime card only when a modality uses CPU',
        async () => {
          expect(element.shadowRoot!.querySelector('#runtime-backend-badge'))

@@ -96,22 +96,15 @@ export const SettingsSchema = z.object({
   systemPrompt: z.string(),
   /** Names of the tools in `CHAT_TOOLS` that the model can't use. */
   disabledTools: z.array(z.string()),
-  textBackend:
-      ModalityBackendSchema.default(DEFAULT_EXPERIMENTAL_CONFIG.textBackend),
-  visionBackend: OptionalModalityBackendSchema.default(
-      DEFAULT_EXPERIMENTAL_CONFIG.visionBackend),
-  audioBackend: OptionalModalityBackendSchema.default(
-      DEFAULT_EXPERIMENTAL_CONFIG.audioBackend),
-  textPrecision: ActivationPrecisionSchema.default(
-      DEFAULT_EXPERIMENTAL_CONFIG.textPrecision),
-  visionPrecision: ActivationPrecisionSchema.default(
-      DEFAULT_EXPERIMENTAL_CONFIG.visionPrecision),
-  audioPrecision: ActivationPrecisionSchema.default(
-      DEFAULT_EXPERIMENTAL_CONFIG.audioPrecision),
-  useAutosizedRingbuffers:
-      z.boolean().default(DEFAULT_EXPERIMENTAL_CONFIG.useAutosizedRingbuffers),
-  customModels: z.array(CustomModelSchema).default([]),
-  localDirModels: z.array(CustomModelSchema).default([]),
+  textBackend: ModalityBackendSchema,
+  visionBackend: OptionalModalityBackendSchema,
+  audioBackend: OptionalModalityBackendSchema,
+  textPrecision: ActivationPrecisionSchema,
+  visionPrecision: ActivationPrecisionSchema,
+  audioPrecision: ActivationPrecisionSchema,
+  useAutosizedRingbuffers: z.boolean(),
+  customModels: z.array(CustomModelSchema),
+  localDirModels: z.array(CustomModelSchema),
 });
 
 /** Schema for partial settings, used for parsing saved settings. */

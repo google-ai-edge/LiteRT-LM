@@ -380,6 +380,7 @@ export class ModelLoaderService {
   engine: Engine|null = null;
   downloadAbortController: AbortController|null = null;
   isDownloadAborted = false;
+  private loadGeneration = 0;
 
   loadedSettings: ModelSettings|null = null;
   /** Asks the user to confirm a destructive action. */
@@ -597,6 +598,7 @@ export class ModelLoaderService {
       settings: ModelSettings, onModelLoaded: () => Promise<void>) {
     if (this.isModelLoading) return;
 
+    const generation = ++this.loadGeneration;
     const modelPath = settings.selectedModelPath;
     const modelFilename = modelPath.split('/').pop() || modelPath;
     const modelKey = getModelKey(modelPath);
@@ -608,6 +610,26 @@ export class ModelLoaderService {
     this.updateStatus('Preparing runtime & model...');
 
     const startTime = performance.now();
+    let abortController: AbortController|null = null;
+
+    const makeTrackedProgressStream =
+        (source: ReadableStream<Uint8Array>, totalBytes: number) => {
+          let bytesRead = 0;
+          return this.makeProgressStream(source, (chunkLength) => {
+            if (generation !== this.loadGeneration || !this.isModelLoading) {
+              return;
+            }
+            bytesRead += chunkLength;
+            const percent =
+                totalBytes > 0 ? (bytesRead / totalBytes) * 100 : 0;
+            this.downloadProgresses.set(modelKey, Math.round(percent));
+            this.downloadSpeeds.set(
+                modelKey,
+                `${(bytesRead / 1e6).toFixed(1)} MB / ${
+                    (totalBytes / 1e6).toFixed(1)} MB`);
+            this.updateCallback();
+          });
+        };
 
     try {
       if (!this.isWasmLoaded) {
@@ -651,9 +673,10 @@ export class ModelLoaderService {
           this.updateCallback();
           this.updateStatus(`Downloading weights (${modelFilename})...`);
 
-          this.downloadAbortController = new AbortController();
+          abortController = new AbortController();
+          this.downloadAbortController = abortController;
           const response = await fetch(modelUrl, {
-            signal: this.downloadAbortController.signal,
+            signal: abortController.signal,
           });
           if (!response.ok) {
             throw new Error(`Failed to fetch model: ${response.statusText}`);
@@ -664,19 +687,7 @@ export class ModelLoaderService {
 
           const totalBytes =
               Number(response.headers.get('content-length') || '0');
-          let bytesRead = 0;
-          modelInput =
-              this.makeProgressStream(response.body, (chunkLength) => {
-                bytesRead += chunkLength;
-                const percent =
-                    totalBytes > 0 ? (bytesRead / totalBytes) * 100 : 0;
-                this.downloadProgresses.set(modelKey, Math.round(percent));
-                this.downloadSpeeds.set(
-                    modelKey,
-                    `${(bytesRead / 1e6).toFixed(1)} MB / ${
-                        (totalBytes / 1e6).toFixed(1)} MB`);
-                this.updateCallback();
-              });
+          modelInput = makeTrackedProgressStream(response.body, totalBytes);
         }
       } else {
         const cache = await window.caches.open('litertlm-models');
@@ -700,31 +711,18 @@ export class ModelLoaderService {
 
           const totalBytes =
               Number(cachedResponse.headers.get('content-length') || '0');
-          let bytesRead = 0;
-
-          const progressStream =
-              this.makeProgressStream(cachedResponse.body, (chunkLength) => {
-                bytesRead += chunkLength;
-                const percent =
-                    totalBytes > 0 ? (bytesRead / totalBytes) * 100 : 0;
-                this.downloadProgresses.set(modelKey, Math.round(percent));
-                this.downloadSpeeds.set(
-                    modelKey,
-                    `${(bytesRead / 1e6).toFixed(1)} MB / ${
-                        (totalBytes / 1e6).toFixed(1)} MB`);
-                this.updateCallback();
-              });
-
-          modelInput = progressStream;
+          modelInput =
+              makeTrackedProgressStream(cachedResponse.body, totalBytes);
         } else if (modelPath.startsWith('https://local-model/')) {
           throw new Error('Local model file not found in cache. Please re-upload the file.');
         } else {
           this.updateStatus(`Downloading weights (${modelFilename})...`);
 
-          this.downloadAbortController = new AbortController();
+          abortController = new AbortController();
+          this.downloadAbortController = abortController;
 
           const response = await fetch(modelUrl, {
-            signal: this.downloadAbortController.signal,
+            signal: abortController.signal,
           });
           if (!response.ok) {
             throw new Error(`Failed to fetch model: ${response.statusText}`);
@@ -735,20 +733,8 @@ export class ModelLoaderService {
 
           const totalBytes =
               Number(response.headers.get('content-length') || '0');
-          let bytesRead = 0;
-
           const progressStream =
-              this.makeProgressStream(response.body, (chunkLength) => {
-                bytesRead += chunkLength;
-                const percent =
-                    totalBytes > 0 ? (bytesRead / totalBytes) * 100 : 0;
-                this.downloadProgresses.set(modelKey, Math.round(percent));
-                this.downloadSpeeds.set(
-                    modelKey,
-                    `${(bytesRead / 1e6).toFixed(1)} MB / ${
-                        (totalBytes / 1e6).toFixed(1)} MB`);
-                this.updateCallback();
-              });
+              makeTrackedProgressStream(response.body, totalBytes);
 
           const [loaderStream, cacheStream] = teeStream(progressStream);
 
@@ -759,6 +745,7 @@ export class ModelLoaderService {
             }
           });
 
+          const fetchAbortController = abortController;
           void cache.put(modelUrl, cacheResponse)
               .then(async () => {
                 this.setHfModelUrl(modelPath, modelUrl, textBackend);
@@ -769,13 +756,16 @@ export class ModelLoaderService {
                 await this.updateCacheSize();
               })
               .catch(err => {
-                if (this.isDownloadAborted) {
+                if (this.isDownloadAborted ||
+                    fetchAbortController.signal.aborted) {
                   console.log('[LiteRT-LM] Cache write aborted.');
                   return;
                 }
                 console.error('[LiteRT-LM] Cache write failed:', err);
-                this.updateStatus(
-                    '⚠ Cache Failed: Disk quota exceeded. (Running from memory)');
+                if (generation === this.loadGeneration) {
+                  this.updateStatus(
+                      '⚠ Cache Failed: Disk quota exceeded. (Running from memory)');
+                }
               });
 
           modelInput = loaderStream;
@@ -803,6 +793,9 @@ export class ModelLoaderService {
 
     } catch (err: unknown) {
       console.error(err);
+      if (abortController && !abortController.signal.aborted) {
+        abortController.abort();
+      }
       this.isModelLoading = false;
       this.downloadProgresses.delete(modelKey);
       this.downloadSpeeds.delete(modelKey);
@@ -810,7 +803,9 @@ export class ModelLoaderService {
       this.updateStatus(formatModelLoadError(err, settings));
       this.updateCallback();
     } finally {
-      this.downloadAbortController = null;
+      if (this.downloadAbortController === abortController) {
+        this.downloadAbortController = null;
+      }
     }
   }
 

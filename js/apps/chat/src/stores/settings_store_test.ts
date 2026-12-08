@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {CPU_TEXT_WASM_WARNING_BYTES, CPU_TEXT_WASM_WARNING_LABEL, DEFAULT_EXPERIMENTAL_CONFIG, EXPERIMENTAL_SETTING_KEYS, findModel, formatCpuTextWasmLimitLabel, getCpuTextMemoryWarning, getMediaUiCopy, getModalityConfigs, getNonDefaultBackendSummary, isGpuOnlyTextModel, migrateModelPath, MODELS, parseModelSizeBytes, selectCustomModel, SettingsStore} from './settings_store.js';
+import {CPU_TEXT_WASM_WARNING_BYTES, CPU_TEXT_WASM_WARNING_LABEL, DEFAULT_EXPERIMENTAL_CONFIG, EXPERIMENTAL_SETTING_KEYS, findModel, formatCpuTextWasmLimitLabel, getCpuTextMemoryWarning, getMediaUiCopy, getModalityConfigs, getNonDefaultBackendSummary, isGpuOnlyTextModel, migrateModelPath, MODELS, parseModelSizeBytes, PartialSettingsSchema, selectCustomModel, SettingsStore} from './settings_store.js';
 
 describe('SettingsStore', () => {
   let mockCallbackCount = 0;
@@ -588,5 +588,42 @@ describe('SettingsStore', () => {
 
        expect(store.customModels).toEqual([rawModel]);
        expect(findModel(store, encodedModel.path)).toEqual(rawModel);
+     });
+
+  it('PartialSettingsSchema does not inject defaults for omitted keys while loadSettings defaults legacy partial JSON',
+     () => {
+       const parsed = PartialSettingsSchema.safeParse({audioBackend: 'off'});
+       expect(parsed.success).toBeTrue();
+       if (parsed.success) {
+         expect(parsed.data).toEqual({audioBackend: 'off'});
+         expect(Object.keys(parsed.data)).toEqual(['audioBackend']);
+       }
+
+       // Legacy/partial JSON in localStorage still fills all omitted fields
+       // from SettingsStore defaults.
+       window.localStorage.setItem(
+           'litertlm-chat-settings', JSON.stringify({
+             selectedModelPath: 'https://example.com/custom.litertlm',
+             temperature: 0.5,
+           }));
+       const store = new SettingsStore(mockUpdateCallback);
+       expect(store.selectedModelPath)
+           .toBe('https://example.com/custom.litertlm');
+       expect(store.temperature).toBe(0.5);
+       expect(store.textBackend).toBe(DEFAULT_EXPERIMENTAL_CONFIG.textBackend);
+       expect(store.visionBackend)
+           .toBe(DEFAULT_EXPERIMENTAL_CONFIG.visionBackend);
+       expect(store.audioBackend)
+           .toBe(DEFAULT_EXPERIMENTAL_CONFIG.audioBackend);
+       expect(store.textPrecision)
+           .toBe(DEFAULT_EXPERIMENTAL_CONFIG.textPrecision);
+       expect(store.visionPrecision)
+           .toBe(DEFAULT_EXPERIMENTAL_CONFIG.visionPrecision);
+       expect(store.audioPrecision)
+           .toBe(DEFAULT_EXPERIMENTAL_CONFIG.audioPrecision);
+       expect(store.useAutosizedRingbuffers)
+           .toBe(DEFAULT_EXPERIMENTAL_CONFIG.useAutosizedRingbuffers);
+       expect(store.customModels).toEqual([]);
+       expect(store.localDirModels).toEqual([]);
      });
 });
