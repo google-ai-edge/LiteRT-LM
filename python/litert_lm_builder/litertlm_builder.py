@@ -50,6 +50,7 @@ import os
 import pathlib
 import shutil
 import tempfile
+import tomllib
 from typing import Any, BinaryIO, Callable, Optional, TypeVar, cast
 import uuid
 import zlib
@@ -57,9 +58,6 @@ import zlib
 import flatbuffers
 from google.protobuf import message
 from google.protobuf import text_format
-# TODO(b/514828153): Migrate to standard library tomllib when Python 3.10
-# support is dropped.
-import tomli as tomllib
 
 from litert_lm_builder import externalize_tflite_flatbuffer
 from litert_lm_builder import litertlm_core

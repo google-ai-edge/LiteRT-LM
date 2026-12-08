@@ -142,10 +142,10 @@ pytype_strict_library(
     srcs = ["litertlm_builder.py"],
     visibility = ["//visibility:public"],
     deps = [
+        ":externalize_tflite_flatbuffer",
         ":litertlm_core",
         ":litertlm_header_schema_py",
         ":litertlm_peek",
-        ":externalize_tflite_flatbuffer",
         "@flatbuffers//:runtime_py",
         "//runtime/proto:any2any_metadata_py_pb2",
         "//runtime/proto:embedding_metadata_py_pb2",
@@ -155,7 +155,6 @@ pytype_strict_library(
         "//runtime/proto:text2image_metadata_py_pb2",
         "//runtime/proto:text2speech_metadata_py_pb2",
         "@com_google_protobuf//:protobuf_python",
-        requirement("tomli"),
     ],
 )
 
@@ -351,7 +350,6 @@ genrule(
         echo 'protobuf' > $@
         echo 'flatbuffers' >> $@
         echo 'absl-py' >> $@
-        echo 'tomli' >> $@
         echo 'numpy' >> $@
     """,
 )
