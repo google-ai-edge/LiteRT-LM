@@ -151,6 +151,15 @@ ClassAndMethod GetClassAndMethod(JNIEnv* env, const char* class_name,
 // chars.
 std::string JStringToString(JNIEnv* env, jstring jstr);
 
+// Converts a Java UTF-16 jstring to Standard UTF-8 so non-BMP code points
+// (such as emojis in filesystem paths) round-trip losslessly with Java File
+// and NewStringStandardUTF instead of JNI's Modified UTF-8 / CESU-8 surrogates.
+// When `allow_nul` is false, rejects embedded U+0000 characters with
+// IllegalArgumentException so C API strings cannot be silently truncated.
+// Returns false if a Java exception is pending or thrown.
+bool JStringToStandardUtf8(JNIEnv* env, jstring jstr, bool allow_nul,
+                           std::string* out);
+
 // Replacement of env->NewStringUTF(str.c_str()) to handle standard UTF-8.
 jstring NewStringStandardUTF(JNIEnv* env, const std::string& standard_utf8_str);
 

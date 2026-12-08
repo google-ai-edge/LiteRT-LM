@@ -24,6 +24,7 @@
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/executor/ynnpack_mode.h"
 
@@ -98,9 +99,12 @@ ABSL_FLAG(int, num_cpu_threads, 0,
           "If greater than 0, the number of CPU threads to use for the LLM "
           "execution with CPU backend.");
 ABSL_FLAG(litert::lm::YnnpackMode, enable_ynnpack,
-          litert::lm::YnnpackMode::kOff,
+          litert::lm::YnnpackMode::kAuto,
           "Delegate supported CPU operations to YNNPACK before XNNPACK. "
-          "Supported values: true, false, auto.");
+          "Supported values: true, false, auto. Auto enables YNNPACK for "
+          "non-Gemma models that have SDPA ops and no "
+          "odml.fused_sdpa_cache_update op, and only in builds that have "
+          "YNNPACK (--define=litert_enable_ynnpack=true).");
 ABSL_FLAG(bool, gpu_external_tensor_mode, false,
           "If false (by default), the GPU backend will use no external tensor "
           "mode which runs slightly faster during decode. It should be set "
@@ -114,6 +118,13 @@ ABSL_FLAG(bool, allow_context_length_expansion, false,
           "magic number. Requires --configure_magic_numbers and a model whose "
           "position encoding and constants support the requested length. Does "
           "not extend prefill/decode batch limits or establish model quality.");
+ABSL_FLAG(
+    std::optional<bool>, enable_thinking, std::nullopt,
+    "If set (pass --enable_thinking=true or --enable_thinking=false), "
+    "overrides the model's default thinking behavior (the chat template's "
+    "enable_thinking), with no thinking token budget. When unset, uses the "
+    "model default. The thinking and the answer both count towards "
+    "--max_output_tokens.");
 ABSL_FLAG(bool, verify_magic_numbers, false,
           "If true and the model contains magic numbers and test signatures, "
           "verify magic number configs when the real dimensions that replaced "
@@ -165,6 +176,10 @@ ABSL_FLAG(bool, share_constant_tensors, true,
           "If true, the executor will enable constant tensor sharing.");
 ABSL_FLAG(int, num_iterations, 1,
           "Number of iterations to run the model. By default, it's 1.");
+ABSL_FLAG(absl::Duration, sleep_between_iterations, absl::ZeroDuration(),
+          "Duration to sleep between consecutive iterations when "
+          "--num_iterations > 1 (e.g., 60s or 1m). Only supported by "
+          "litert_lm_advanced_main.");
 ABSL_FLAG(std::string, litert_dispatch_lib_dir, "",
           "Directory of the LiteRT dispatch library. If not set, the runtime "
           "will look for the library in the path defined as the environment "
@@ -270,6 +285,9 @@ ABSL_FLAG(std::optional<bool>, use_hw_cache_update_for_npu, std::nullopt,
           "If true, use handwritten cache update for NPU.");
 ABSL_FLAG(std::optional<bool>, use_hw_ple_for_npu, std::nullopt,
           "If true, use handwritten PLE for NPU.");
+ABSL_FLAG(std::optional<bool>, enable_npu_non_greedy_sampling, std::nullopt,
+          "If true, enable non-greedy CPU sampling (e.g., TOP_P) inside the "
+          "NPU executor when non-greedy sampler parameters are configured.");
 ABSL_FLAG(bool, enable_npu_debug_logging, false,
           "If true, enable debug logging for NPU.");
 ABSL_FLAG(

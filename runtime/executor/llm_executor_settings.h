@@ -163,9 +163,11 @@ struct CpuConfig {
   uint32_t number_of_threads = 4;
 
   // Whether YNNPACK should delegate supported operations before XNNPACK.
-  // Can be true (on), false (off), or auto (enabled only if SDPA ops are
-  // present).
-  YnnpackMode enable_ynnpack = YnnpackMode::kOff;
+  // Can be true (on), false (off), or auto (enabled only for non-Gemma models
+  // if SDPA ops are present and odml.fused_sdpa_cache_update is absent). Auto
+  // enables YNNPACK only in builds that have it, i.e. built with
+  // --define=litert_enable_ynnpack=true. Other builds keep using XNNPACK.
+  YnnpackMode enable_ynnpack = YnnpackMode::kAuto;
 };
 std::ostream& operator<<(std::ostream& os, const CpuConfig& config);
 
@@ -190,6 +192,11 @@ struct NpuConfig {
 
   // Whether to use manual per-layer embedding lookup on NPU.
   std::optional<bool> use_hw_ple_for_npu = std::nullopt;
+
+  // Whether to enable non-greedy CPU sampling (e.g., TOP_P) inside the NPU
+  // executor when non-greedy sampler parameters are configured. Defaults to
+  // false (greedy) when unset in both user config and model metadata.
+  std::optional<bool> enable_npu_non_greedy_sampling = std::nullopt;
 
   // Whether enable debug logging for NPU.
   bool enable_npu_debug_logging = false;

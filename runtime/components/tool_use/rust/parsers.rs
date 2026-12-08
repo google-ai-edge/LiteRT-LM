@@ -47,9 +47,11 @@ mod ffi {
         fn object_keys(self: &JsonValue) -> Vec<String>;
         fn object_get(self: &JsonValue, key: &str) -> Box<JsonValue>;
 
-        fn parse_python_expression(text: &str) -> ToolCalls;
-        fn parse_fc_expression(text: &str) -> ToolCalls;
-        fn parse_json_expression(text: &str) -> ToolCalls;
+        // Takes bytes, not `&str`: the input is untrusted model output, and
+        // building a `rust::Str` in C++ throws or aborts on invalid UTF-8.
+        fn parse_python_expression(text: &[u8]) -> ToolCalls;
+        fn parse_fc_expression(text: &[u8]) -> ToolCalls;
+        fn parse_json_expression(text: &[u8]) -> ToolCalls;
     }
 }
 
@@ -169,8 +171,13 @@ impl JsonValue {
     }
 }
 
-pub fn parse_python_expression(text: &str) -> ffi::ToolCalls {
-    match python_parser::parse_python_expression(text) {
+/// Validates the bytes from C++ as UTF-8; invalid input is a parse error.
+fn decode_utf8(text: &[u8]) -> Result<&str, String> {
+    std::str::from_utf8(text).map_err(|e| format!("Input is not valid UTF-8: {}", e))
+}
+
+pub fn parse_python_expression(text: &[u8]) -> ffi::ToolCalls {
+    match decode_utf8(text).and_then(python_parser::parse_python_expression) {
         Ok(v) => ffi::ToolCalls {
             tool_calls: v
                 .into_iter()
@@ -183,8 +190,8 @@ pub fn parse_python_expression(text: &str) -> ffi::ToolCalls {
     }
 }
 
-pub fn parse_fc_expression(text: &str) -> ffi::ToolCalls {
-    match fc_parser::parse_fc_expression(text) {
+pub fn parse_fc_expression(text: &[u8]) -> ffi::ToolCalls {
+    match decode_utf8(text).and_then(fc_parser::parse_fc_expression) {
         Ok(v) => ffi::ToolCalls {
             tool_calls: v
                 .into_iter()
@@ -197,8 +204,8 @@ pub fn parse_fc_expression(text: &str) -> ffi::ToolCalls {
     }
 }
 
-pub fn parse_json_expression(text: &str) -> ffi::ToolCalls {
-    match json_parser::parse_json_expression(text) {
+pub fn parse_json_expression(text: &[u8]) -> ffi::ToolCalls {
+    match decode_utf8(text).and_then(json_parser::parse_json_expression) {
         Ok(v) => ffi::ToolCalls {
             tool_calls: v
                 .into_iter()

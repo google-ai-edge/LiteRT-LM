@@ -121,6 +121,86 @@ inline int MaxElement(const float* logits, int size) {
   return max_idx;
 }
 
+struct LogitIndex {
+  float logit;
+  int index;
+};
+
+// Writes the indices of the `actual_k` largest values of
+// logits[0..vocab_size) to out_indices[0..actual_k), ordered by descending
+// logit and then ascending index. `min_heap` is scratch space that the caller
+// reuses across rows.
+void TopKMinHeapRow(const float* logits, int vocab_size, int actual_k,
+                    std::vector<LogitIndex>& min_heap, int* out_indices) {
+  if (actual_k <= 0) return;
+
+  auto min_heap_comp = [](const LogitIndex& l, const LogitIndex& r) {
+    return l.logit > r.logit;
+  };
+  min_heap.clear();
+  for (int i = 0; i < actual_k; ++i) {
+    min_heap.push_back({logits[i], i});
+  }
+  absl::c_make_heap(min_heap, min_heap_comp);
+
+  float threshold = min_heap.front().logit;
+  auto maybe_replace_heap_root = [&](float val, int index) {
+    if (val > threshold) {
+      absl::c_pop_heap(min_heap, min_heap_comp);
+      min_heap.back() = {val, index};
+      absl::c_push_heap(min_heap, min_heap_comp);
+      threshold = min_heap.front().logit;
+    }
+  };
+
+  int i = actual_k;
+#if defined(LITERT_LM_SAMPLING_HAS_SIMD)
+  const hn::ScalableTag<float> d;
+  const int lanes = static_cast<int>(hn::Lanes(d));
+  const int block_size = 4 * lanes;
+  auto v_thresh = hn::Set(d, threshold);
+  // `gt` tests against `v_thresh` from the start of the 4-vector block; an
+  // earlier `scan_vector` call in the same block may have raised `threshold`,
+  // so `maybe_replace_heap_root` re-checks against the live `threshold`.
+  auto scan_vector = [&](auto gt, const float* vec_ptr, int base_idx) {
+    if (HWY_UNLIKELY(!hn::AllFalse(d, gt))) {
+      for (int j = 0; j < lanes; ++j) {
+        maybe_replace_heap_root(vec_ptr[j], base_idx + j);
+      }
+    }
+  };
+  for (; i + block_size <= vocab_size; i += block_size) {
+    const float* block = logits + i;
+    const auto gt0 = hn::Gt(hn::LoadU(d, block), v_thresh);
+    const auto gt1 = hn::Gt(hn::LoadU(d, block + lanes), v_thresh);
+    const auto gt2 = hn::Gt(hn::LoadU(d, block + 2 * lanes), v_thresh);
+    const auto gt3 = hn::Gt(hn::LoadU(d, block + 3 * lanes), v_thresh);
+    const auto any_gt = hn::Or(hn::Or(gt0, gt1), hn::Or(gt2, gt3));
+    if (HWY_UNLIKELY(!hn::AllFalse(d, any_gt))) {
+      scan_vector(gt0, block, i);
+      scan_vector(gt1, block + lanes, i + lanes);
+      scan_vector(gt2, block + 2 * lanes, i + 2 * lanes);
+      scan_vector(gt3, block + 3 * lanes, i + 3 * lanes);
+      v_thresh = hn::Set(d, threshold);
+    }
+  }
+#endif
+  for (; i < vocab_size; ++i) {
+    maybe_replace_heap_root(logits[i], i);
+  }
+
+  std::sort(min_heap.begin(), min_heap.end(),
+            [](const LogitIndex& a, const LogitIndex& b) {
+              if (a.logit != b.logit) {
+                return a.logit > b.logit;
+              }
+              return a.index < b.index;
+            });
+  for (int idx = 0; idx < actual_k; ++idx) {
+    out_indices[idx] = min_heap[idx].index;
+  }
+}
+
 }  // namespace
 
 absl::StatusOr<std::vector<std::vector<int>>> TopKTokenIds(
@@ -144,44 +224,15 @@ absl::StatusOr<std::vector<std::vector<int>>> TopKTokenIds(
       }
     }
   } else if (k <= 1024) {
-    struct LogitIndex {
-      float logit;
-      int index;
-    };
-    auto min_heap_comp = [](const LogitIndex& l, const LogitIndex& r) {
-      return l.logit > r.logit;
-    };
+    const int actual_k = std::min(k, vocab_size);
+    std::vector<LogitIndex> min_heap;
+    min_heap.reserve(actual_k);
     for (int b = 0; b < batch_size; ++b) {
       for (int s = 0; s < sequence_size; ++s) {
-        int offset = (b * sequence_size + s) * vocab_size;
-        int actual_k = std::min(k, vocab_size);
-
-        std::vector<LogitIndex> min_heap;
-        min_heap.reserve(actual_k);
-        for (int i = 0; i < actual_k; ++i) {
-          min_heap.push_back({logits[offset + i], i});
-        }
-        absl::c_make_heap(min_heap, min_heap_comp);
-
-        for (int i = actual_k; i < vocab_size; ++i) {
-          float val = logits[offset + i];
-          if (val > min_heap.front().logit) {
-            absl::c_pop_heap(min_heap, min_heap_comp);
-            min_heap.back() = {val, i};
-            absl::c_push_heap(min_heap, min_heap_comp);
-          }
-        }
-
-        std::sort(min_heap.begin(), min_heap.end(),
-                  [](const LogitIndex& a, const LogitIndex& b) {
-                    if (a.logit != b.logit) {
-                      return a.logit > b.logit;
-                    }
-                    return a.index < b.index;
-                  });
-        for (int i = 0; i < actual_k; ++i) {
-          output_indices[b][s * k + i] = min_heap[i].index;
-        }
+        const float* sub_logits =
+            logits.data() + (b * sequence_size + s) * vocab_size;
+        TopKMinHeapRow(sub_logits, vocab_size, actual_k, min_heap,
+                       output_indices[b].data() + s * k);
       }
     }
   } else {
@@ -313,6 +364,11 @@ absl::StatusOr<std::vector<std::vector<int>>> TopKTopPSampling(
   if (p < 0.0 || p > 1.0) {
     return absl::InvalidArgumentError("p must be in the range [0.0, 1.0].");
   }
+  // Written so that NaN fails the check too.
+  if (!(temperature >= 0.0f)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Temperature must be >= 0, but got ", temperature));
+  }
   if (absl::Status status =
           ValidateUniforms(uniforms, batch_size * sequence_size);
       !status.ok()) {
@@ -324,6 +380,11 @@ absl::StatusOr<std::vector<std::vector<int>>> TopKTopPSampling(
 
   auto topk_token_ids = TopKTokenIds(logits, k, batch_size, sequence_size);
   if (!topk_token_ids.ok()) return topk_token_ids.status();
+
+  if (k == 1) {  // Greedy sampling. Skip Softmax and return directly.
+    sampled_scores.assign(batch_size, std::vector<float>(sequence_size, 1.0f));
+    return topk_token_ids;
+  }
 
   std::vector<int> flat_topk_token_ids(batch_size * sequence_size * k);
   for (int b = 0; b < batch_size; ++b) {
@@ -339,17 +400,9 @@ absl::StatusOr<std::vector<std::vector<int>>> TopKTopPSampling(
   std::vector<std::vector<int>> sampled_ids(batch_size,
                                             std::vector<int>(sequence_size));
   sampled_scores.assign(batch_size, std::vector<float>(sequence_size));
-  if (k == 1) {  // Greedy sampling. Return the topk_token_ids directly.
-    for (int b = 0; b < batch_size; ++b) {
-      for (int s = 0; s < sequence_size; ++s) {
-        sampled_ids[b][s] = (*topk_token_ids)[b][s];
-        sampled_scores[b][s] = 1.0f;
-      }
-    }
-    return sampled_ids;
-  }
   float current_temp =
       std::max(temperature, std::numeric_limits<float>::epsilon());
+  std::vector<int> index_of_topk(k);
   for (int b = 0; b < batch_size; ++b) {
     for (int s = 0; s < sequence_size; ++s) {
       // Define the comparator for descending probability
@@ -363,7 +416,6 @@ absl::StatusOr<std::vector<std::vector<int>>> TopKTopPSampling(
       // Sorts the indices of the top k elements based on their probabilities.
       // - index_of_topk[i] stores the offset within the current batch's top-k
       // range.
-      std::vector<int> index_of_topk(k);
       std::iota(index_of_topk.begin(), index_of_topk.end(), 0);
       std::sort(index_of_topk.begin(), index_of_topk.end(), desc_prob_comp);
 

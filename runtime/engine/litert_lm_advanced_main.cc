@@ -42,6 +42,7 @@
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_split.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "runtime/components/constrained_decoding/no_repeat_ngram_config.h"
 #include "runtime/components/constrained_decoding/repetition_penalty_config.h"
 #include "runtime/components/constrained_decoding/suppress_tokens_config.h"
@@ -71,8 +72,10 @@ ABSL_FLAG(std::string, input_prompt_file, "", "File path to the input prompt.");
 ABSL_FLAG(std::vector<std::string>, selected_signatures, {},
           "Optional comma-separated main-model signatures to initialize. "
           "Uses LiteRT runtime signature selection to prune inactive "
-          "graphs. Empty keeps all signatures. Include decode and a prefill "
-          "signature; include verify when using speculative decoding.");
+          "graphs. Empty keeps all signatures, except that NVIDIA's "
+          "TensorRT-RTX backend leaves out every prefill signature but the "
+          "largest. Include decode and a prefill signature; include verify "
+          "when using speculative decoding.");
 ABSL_FLAG(std::string, metric_proto_file_path, "",
           "Path to the file where the benchmark metrics will be saved in "
           "protobuf format. Only collected when --benchmark is true.");
@@ -227,6 +230,7 @@ absl::Status MainHelper(int argc, char** argv) {
            "[--gpu_external_tensor_mode=<true|false>] "
            "[--configure_magic_numbers=<true|false>] "
            "[--allow_context_length_expansion=<true|false>] "
+           "[--enable_thinking=<true|false>] "
            "[--verify_magic_numbers=<true|false>] "
            "[--clear_kv_cache_before_prefill=<true|false>] "
            "[--num_logits_to_print_after_decode=<num_logits_to_print>] "
@@ -242,6 +246,7 @@ absl::Status MainHelper(int argc, char** argv) {
            "[--optimize_shader_compilation=<true|false>] "
            "[--share_constant_tensors=<true|false>] "
            "[--num_iterations=<num_iterations>] "
+           "[--sleep_between_iterations=<duration>] "
            "[--litert_dispatch_lib_dir=<litert_dispatch_lib_dir>] "
            "[--litert_compiler_lib_dir=<litert_compiler_lib_dir>] "
            "[--sampler_handles_input=<true|false>] "
@@ -315,6 +320,7 @@ absl::Status MainHelper(int argc, char** argv) {
       absl::GetFlag(FLAGS_configure_magic_numbers);
   settings.allow_context_length_expansion =
       absl::GetFlag(FLAGS_allow_context_length_expansion);
+  settings.enable_thinking = absl::GetFlag(FLAGS_enable_thinking);
   settings.verify_magic_numbers = absl::GetFlag(FLAGS_verify_magic_numbers);
   settings.clear_kv_cache_before_prefill =
       absl::GetFlag(FLAGS_clear_kv_cache_before_prefill);
@@ -347,6 +353,8 @@ absl::Status MainHelper(int argc, char** argv) {
   settings.share_constant_tensors = absl::GetFlag(FLAGS_share_constant_tensors);
   settings.use_session = absl::GetFlag(FLAGS_use_session);
   settings.num_iterations = absl::GetFlag(FLAGS_num_iterations);
+  settings.sleep_between_iterations =
+      absl::GetFlag(FLAGS_sleep_between_iterations);
   settings.litert_dispatch_lib_dir =
       absl::GetFlag(FLAGS_litert_dispatch_lib_dir);
   settings.litert_compiler_lib_dir =
@@ -391,6 +399,8 @@ absl::Status MainHelper(int argc, char** argv) {
   settings.use_hw_cache_update_for_npu =
       absl::GetFlag(FLAGS_use_hw_cache_update_for_npu);
   settings.use_hw_ple_for_npu = absl::GetFlag(FLAGS_use_hw_ple_for_npu);
+  settings.enable_npu_non_greedy_sampling =
+      absl::GetFlag(FLAGS_enable_npu_non_greedy_sampling);
   settings.enable_npu_debug_logging =
       absl::GetFlag(FLAGS_enable_npu_debug_logging);
   settings.disable_input_prompt_as_hint =

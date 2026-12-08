@@ -40,6 +40,7 @@
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/speculative_decoding_mode.h"
+#include "runtime/executor/ynnpack_mode.h"
 #include "runtime/proto/engine.pb.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/proto/llm_model_type.pb.h"
@@ -154,6 +155,20 @@ TEST(EngineSettingsTest, MainExecutorSettingsDefaultExecutorBackend) {
   ASSERT_OK(settings);
   EXPECT_THAT(settings->GetMainExecutorSettings().GetBackend(),
               Eq(Backend::CPU));
+}
+
+TEST(EngineSettingsTest, UnspecifiedBackendResolvesToDefaultBackend) {
+  auto model_assets = ModelAssets::Create("test_model_path_1");
+  ASSERT_OK(model_assets);
+  auto settings =
+      EngineSettings::CreateDefault(*model_assets, Backend::UNSPECIFIED);
+  ASSERT_OK(settings);
+  EXPECT_THAT(settings->GetMainExecutorSettings().GetBackend(),
+              Eq(GetDefaultBackend()));
+  EXPECT_THAT(settings->GetMainExecutorSettings().GetBackend(),
+              Eq(Backend::CPU));
+  EXPECT_FALSE(settings->GetVisionExecutorSettings().has_value());
+  EXPECT_FALSE(settings->GetAudioExecutorSettings().has_value());
 }
 
 std::string WriteLitertLmWithModelTypes(
@@ -2040,6 +2055,305 @@ TEST(EngineSettingsTest,
       const GpuConfig updated_top_k_config,
       top_k_settings.GetMainExecutorSettings().GetBackendConfig<GpuConfig>());
   EXPECT_EQ(updated_top_k_config.max_top_k, 128u);
+}
+
+TEST(EngineSettingsTest,
+     MaybeUpdateAndValidateRejectsNegativeBenchmarkTokenCounts) {
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create("test_model_path_1"));
+  MockTokenizer tokenizer;
+  EXPECT_CALL(tokenizer, TokenIdsToText).WillRepeatedly(Return("fake_text"));
+  EXPECT_CALL(tokenizer, TokenToId).WillRepeatedly(Return(1));
+  EXPECT_CALL(tokenizer, TextToTokenIds)
+      .WillRepeatedly(Return(std::vector<int>{1}));
+  proto::LlmMetadata llm_metadata = CreateLlmMetadata();
+
+  {
+    ASSERT_OK_AND_ASSIGN(EngineSettings settings,
+                         EngineSettings::CreateDefault(model_assets));
+    settings.GetMutableBenchmarkParams().set_num_prefill_tokens(-1);
+    EXPECT_THAT(settings.MaybeUpdateAndValidate(&tokenizer, &llm_metadata),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    ASSERT_OK_AND_ASSIGN(EngineSettings settings,
+                         EngineSettings::CreateDefault(model_assets));
+    settings.GetMutableBenchmarkParams().set_num_decode_tokens(-1);
+    EXPECT_THAT(settings.MaybeUpdateAndValidate(&tokenizer, &llm_metadata),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
+TEST(EngineSettingsTest,
+     MaybeUpdateAndValidateRejectsSpeculativeDecodingWithFixedTokenBenchmark) {
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create("test_model_path_1"));
+  MockTokenizer tokenizer;
+  EXPECT_CALL(tokenizer, TokenIdsToText).WillRepeatedly(Return("fake_text"));
+  EXPECT_CALL(tokenizer, TokenToId).WillRepeatedly(Return(1));
+  EXPECT_CALL(tokenizer, TextToTokenIds)
+      .WillRepeatedly(Return(std::vector<int>{1}));
+  proto::LlmMetadata llm_metadata = CreateLlmMetadata();
+
+  struct BenchmarkCase {
+    int prefill_tokens;
+    int decode_tokens;
+  };
+  for (const SpeculativeDecodingMode mode :
+       {SpeculativeDecodingMode::kOn, SpeculativeDecodingMode::kAdaptive}) {
+    for (const BenchmarkCase& bc :
+         {BenchmarkCase{16, 128}, BenchmarkCase{16, 0},
+          BenchmarkCase{0, 128}}) {
+      SCOPED_TRACE(absl::StrCat("mode=", mode, ", p=", bc.prefill_tokens,
+                                ", d=", bc.decode_tokens));
+      ASSERT_OK_AND_ASSIGN(EngineSettings settings,
+                           EngineSettings::CreateDefault(model_assets));
+      settings.SetSpeculativeDecodingConfig({.mode = mode});
+      settings.GetMutableBenchmarkParams().set_num_prefill_tokens(
+          bc.prefill_tokens);
+      settings.GetMutableBenchmarkParams().set_num_decode_tokens(
+          bc.decode_tokens);
+      EXPECT_THAT(settings.MaybeUpdateAndValidate(&tokenizer, &llm_metadata),
+                  StatusIs(absl::StatusCode::kInvalidArgument));
+    }
+
+    // Real-prompt benchmarking (`0` / `0`) with speculative decoding is
+    // allowed.
+    ASSERT_OK_AND_ASSIGN(EngineSettings real_prompt_settings,
+                         EngineSettings::CreateDefault(model_assets));
+    real_prompt_settings.SetSpeculativeDecodingConfig({.mode = mode});
+    real_prompt_settings.GetMutableBenchmarkParams().set_num_prefill_tokens(0);
+    real_prompt_settings.GetMutableBenchmarkParams().set_num_decode_tokens(0);
+    EXPECT_OK(
+        real_prompt_settings.MaybeUpdateAndValidate(&tokenizer, &llm_metadata));
+  }
+
+  // Legacy `AdvancedSettings::enable_speculative_decoding` is also rejected.
+  {
+    ASSERT_OK_AND_ASSIGN(EngineSettings legacy_settings,
+                         EngineSettings::CreateDefault(model_assets));
+    AdvancedSettings advanced_settings;
+    advanced_settings.enable_speculative_decoding = true;
+    legacy_settings.GetMutableMainExecutorSettings().SetAdvancedSettings(
+        advanced_settings);
+    legacy_settings.GetMutableBenchmarkParams().set_num_prefill_tokens(16);
+    legacy_settings.GetMutableBenchmarkParams().set_num_decode_tokens(128);
+    EXPECT_THAT(
+        legacy_settings.MaybeUpdateAndValidate(&tokenizer, &llm_metadata),
+        StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Disabling or leaving speculative decoding unset still allows fixed-token
+  // benchmarking.
+  for (const std::optional<SpeculativeDecodingMode> mode :
+       {std::optional<SpeculativeDecodingMode>{std::nullopt},
+        std::optional<SpeculativeDecodingMode>{
+            SpeculativeDecodingMode::kOff}}) {
+    ASSERT_OK_AND_ASSIGN(EngineSettings settings,
+                         EngineSettings::CreateDefault(model_assets));
+    if (mode.has_value()) {
+      settings.SetSpeculativeDecodingConfig({.mode = *mode});
+    }
+    settings.GetMutableBenchmarkParams().set_num_prefill_tokens(16);
+    settings.GetMutableBenchmarkParams().set_num_decode_tokens(128);
+    EXPECT_OK(settings.MaybeUpdateAndValidate(&tokenizer, &llm_metadata));
+  }
+}
+
+TEST(SessionConfigTest,
+     MaybeUpdateAndValidateRejectsSpeculativeDecodingWithFixedTokenBenchmark) {
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create("test_model_path_1"));
+  MockTokenizer tokenizer;
+  EXPECT_CALL(tokenizer, TokenIdsToText).WillRepeatedly(Return("fake_text"));
+  EXPECT_CALL(tokenizer, TokenToId).WillRepeatedly(Return(1));
+  EXPECT_CALL(tokenizer, TextToTokenIds)
+      .WillRepeatedly(Return(std::vector<int>{1}));
+  proto::LlmMetadata llm_metadata = CreateLlmMetadata();
+
+  ASSERT_OK_AND_ASSIGN(EngineSettings fixed_token_settings,
+                       EngineSettings::CreateDefault(model_assets));
+  fixed_token_settings.GetMutableBenchmarkParams().set_num_prefill_tokens(16);
+  fixed_token_settings.GetMutableBenchmarkParams().set_num_decode_tokens(128);
+  ASSERT_OK(
+      fixed_token_settings.MaybeUpdateAndValidate(&tokenizer, &llm_metadata));
+
+  for (const SpeculativeDecodingMode mode :
+       {SpeculativeDecodingMode::kOn, SpeculativeDecodingMode::kAdaptive}) {
+    SessionConfig session_config = SessionConfig::CreateDefault();
+    session_config.SetSpeculativeDecodingConfig({.mode = mode});
+    EXPECT_THAT(session_config.MaybeUpdateAndValidate(fixed_token_settings),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  SessionConfig off_config = SessionConfig::CreateDefault();
+  off_config.SetSpeculativeDecodingConfig(
+      {.mode = SpeculativeDecodingMode::kOff});
+  EXPECT_OK(off_config.MaybeUpdateAndValidate(fixed_token_settings));
+
+  // Real-prompt benchmarking (`0` / `0`) allows session-level speculative
+  // decoding.
+  ASSERT_OK_AND_ASSIGN(EngineSettings real_prompt_settings,
+                       EngineSettings::CreateDefault(model_assets));
+  real_prompt_settings.GetMutableBenchmarkParams().set_num_prefill_tokens(0);
+  real_prompt_settings.GetMutableBenchmarkParams().set_num_decode_tokens(0);
+  ASSERT_OK(
+      real_prompt_settings.MaybeUpdateAndValidate(&tokenizer, &llm_metadata));
+  SessionConfig on_config = SessionConfig::CreateDefault();
+  on_config.SetSpeculativeDecodingConfig(
+      {.mode = SpeculativeDecodingMode::kOn});
+  EXPECT_OK(on_config.MaybeUpdateAndValidate(real_prompt_settings));
+}
+
+TEST(EngineSettingsTest,
+     MaybeUpdateAndValidate_DisablesAutoYnnpackForGemmaModels) {
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create("test_model_path_1"));
+  MockTokenizer tokenizer;
+  EXPECT_CALL(tokenizer, TokenToId).WillRepeatedly(Return(1));
+  EXPECT_CALL(tokenizer, TextToTokenIds)
+      .WillRepeatedly(Return(std::vector<int>{1}));
+  EXPECT_CALL(tokenizer, TokenIdsToText).WillRepeatedly(Return("fake_text"));
+
+  std::vector<proto::LlmModelType> gemma_types;
+  {
+    proto::LlmModelType mt;
+    mt.mutable_gemma3();
+    gemma_types.push_back(mt);
+  }
+  {
+    proto::LlmModelType mt;
+    mt.mutable_gemma3n();
+    gemma_types.push_back(mt);
+  }
+  {
+    proto::LlmModelType mt;
+    mt.mutable_function_gemma();
+    gemma_types.push_back(mt);
+  }
+  {
+    proto::LlmModelType mt;
+    mt.mutable_gemma4();
+    gemma_types.push_back(mt);
+  }
+
+  for (const auto& gemma_type : gemma_types) {
+    ASSERT_OK_AND_ASSIGN(
+        EngineSettings settings,
+        EngineSettings::CreateDefault(model_assets, Backend::CPU));
+    ASSERT_OK_AND_ASSIGN(CpuConfig cpu_config,
+                         settings.GetMutableMainExecutorSettings()
+                             .MutableBackendConfig<CpuConfig>());
+    cpu_config.enable_ynnpack = YnnpackMode::kAuto;
+    settings.GetMutableMainExecutorSettings().SetBackendConfig(cpu_config);
+
+    proto::LlmMetadata metadata = CreateLlmMetadata();
+    *metadata.mutable_llm_model_type() = gemma_type;
+    ASSERT_OK(settings.MaybeUpdateAndValidate(&tokenizer, &metadata));
+
+    ASSERT_OK_AND_ASSIGN(
+        const CpuConfig updated_config,
+        settings.GetMainExecutorSettings().GetBackendConfig<CpuConfig>());
+    EXPECT_EQ(updated_config.enable_ynnpack, YnnpackMode::kOff);
+  }
+
+  // Also verify legacy Gemma bundles where llm_model_type is inferred from the
+  // tokenizer rather than set explicitly in LlmMetadata.
+  MockTokenizer gemma_tokenizer;
+  EXPECT_CALL(gemma_tokenizer, TokenToId).WillRepeatedly(Return(1));
+  EXPECT_CALL(gemma_tokenizer, TextToTokenIds("<eos>"))
+      .WillRepeatedly(Return(std::vector<int>{1}));
+  EXPECT_CALL(gemma_tokenizer, TextToTokenIds("<ctrl>"))
+      .WillRepeatedly(Return(std::vector<int>{1}));
+  EXPECT_CALL(gemma_tokenizer, TextToTokenIds("<end_of_turn>"))
+      .WillRepeatedly(Return(std::vector<int>{1}));
+  EXPECT_CALL(gemma_tokenizer,
+              TokenIdsToText(::testing::ElementsAre(105), false))
+      .WillRepeatedly(Return("<start_of_turn>"));
+  EXPECT_CALL(gemma_tokenizer, TextToTokenIds("<start_of_audio>"))
+      .WillRepeatedly(Return(std::vector<int>{236820, 3041}));
+
+  ASSERT_OK_AND_ASSIGN(
+      EngineSettings inferred_settings,
+      EngineSettings::CreateDefault(model_assets, Backend::CPU));
+  ASSERT_OK_AND_ASSIGN(CpuConfig inferred_cpu_config,
+                       inferred_settings.GetMutableMainExecutorSettings()
+                           .MutableBackendConfig<CpuConfig>());
+  inferred_cpu_config.enable_ynnpack = YnnpackMode::kAuto;
+  inferred_settings.GetMutableMainExecutorSettings().SetBackendConfig(
+      inferred_cpu_config);
+
+  proto::LlmMetadata legacy_metadata = CreateLlmMetadata();
+  ASSERT_FALSE(legacy_metadata.has_llm_model_type());
+  ASSERT_OK(inferred_settings.MaybeUpdateAndValidate(&gemma_tokenizer,
+                                                     &legacy_metadata));
+  ASSERT_OK_AND_ASSIGN(const CpuConfig updated_inferred_config,
+                       inferred_settings.GetMainExecutorSettings()
+                           .GetBackendConfig<CpuConfig>());
+  EXPECT_EQ(updated_inferred_config.enable_ynnpack, YnnpackMode::kOff);
+}
+
+TEST(EngineSettingsTest,
+     MaybeUpdateAndValidate_PreservesAutoForNonGemmaAndExplicitOnForGemma) {
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create("test_model_path_1"));
+  MockTokenizer tokenizer;
+  EXPECT_CALL(tokenizer, TokenToId).WillRepeatedly(Return(1));
+  EXPECT_CALL(tokenizer, TextToTokenIds)
+      .WillRepeatedly(Return(std::vector<int>{1}));
+  EXPECT_CALL(tokenizer, TokenIdsToText).WillRepeatedly(Return("fake_text"));
+
+  // Non-Gemma models keep YnnpackMode::kAuto.
+  std::vector<proto::LlmModelType> non_gemma_types;
+  {
+    proto::LlmModelType mt;
+    mt.mutable_generic_model();
+    non_gemma_types.push_back(mt);
+  }
+  {
+    proto::LlmModelType mt;
+    mt.mutable_qwen3();
+    non_gemma_types.push_back(mt);
+  }
+  for (const auto& non_gemma_type : non_gemma_types) {
+    ASSERT_OK_AND_ASSIGN(
+        EngineSettings settings,
+        EngineSettings::CreateDefault(model_assets, Backend::CPU));
+    ASSERT_OK_AND_ASSIGN(CpuConfig cpu_config,
+                         settings.GetMutableMainExecutorSettings()
+                             .MutableBackendConfig<CpuConfig>());
+    cpu_config.enable_ynnpack = YnnpackMode::kAuto;
+    settings.GetMutableMainExecutorSettings().SetBackendConfig(cpu_config);
+
+    proto::LlmMetadata metadata = CreateLlmMetadata();
+    *metadata.mutable_llm_model_type() = non_gemma_type;
+    ASSERT_OK(settings.MaybeUpdateAndValidate(&tokenizer, &metadata));
+
+    ASSERT_OK_AND_ASSIGN(
+        const CpuConfig updated_config,
+        settings.GetMainExecutorSettings().GetBackendConfig<CpuConfig>());
+    EXPECT_EQ(updated_config.enable_ynnpack, YnnpackMode::kAuto);
+  }
+
+  // Explicit YnnpackMode::kOn on a Gemma model is not overridden.
+  ASSERT_OK_AND_ASSIGN(
+      EngineSettings explicit_on_settings,
+      EngineSettings::CreateDefault(model_assets, Backend::CPU));
+  ASSERT_OK_AND_ASSIGN(CpuConfig explicit_on_config,
+                       explicit_on_settings.GetMutableMainExecutorSettings()
+                           .MutableBackendConfig<CpuConfig>());
+  explicit_on_config.enable_ynnpack = YnnpackMode::kOn;
+  explicit_on_settings.GetMutableMainExecutorSettings().SetBackendConfig(
+      explicit_on_config);
+
+  proto::LlmMetadata gemma_metadata = CreateLlmMetadata();
+  gemma_metadata.mutable_llm_model_type()->mutable_gemma4();
+  ASSERT_OK(
+      explicit_on_settings.MaybeUpdateAndValidate(&tokenizer, &gemma_metadata));
+  ASSERT_OK_AND_ASSIGN(const CpuConfig updated_on_config,
+                       explicit_on_settings.GetMainExecutorSettings()
+                           .GetBackendConfig<CpuConfig>());
+  EXPECT_EQ(updated_on_config.enable_ynnpack, YnnpackMode::kOn);
 }
 
 }  // namespace

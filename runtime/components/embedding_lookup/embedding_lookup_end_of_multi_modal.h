@@ -19,13 +19,17 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/cc/internal/scoped_file.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_layout.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
@@ -39,6 +43,13 @@ namespace litert::lm {
 // end of audio or end of image embeddings.
 class EndOfMultiModalEmbedding : public EmbeddingLookup {
  public:
+  struct ExternalWeightConfig {
+    std::optional<ScopedFile> external_weight_file = std::nullopt;
+    litert::Options::ScopedWeightSectionMap external_weight_sections = {};
+    const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
+        weight_in_memory_map = nullptr;
+  };
+
   ~EndOfMultiModalEmbedding() override = default;
 
   // Creates a EndOfMultiModalEmbedding instance.
@@ -47,7 +58,11 @@ class EndOfMultiModalEmbedding : public EmbeddingLookup {
   // the end of multi-modal embedding will not be inserted.
   static absl::StatusOr<std::unique_ptr<EndOfMultiModalEmbedding>> Create(
       litert::Environment& env, const litert::Model* absl_nonnull model,
-      int special_token);
+      int special_token,
+      std::optional<ScopedFile> external_weight_file = std::nullopt,
+      litert::Options::ScopedWeightSectionMap external_weight_sections = {},
+      const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
+          weight_in_memory_map = nullptr);
 
   // Multimodal embeddings are not supported during decode.
   absl::Status LookupDecode(int token,
@@ -81,7 +96,11 @@ class EndOfMultiModalEmbedding : public EmbeddingLookup {
       : env_(env), model_(*model), special_token_(special_token) {}
 
   // Loads the provided model. This must be called before Lookup functions.
-  absl::Status Initialize();
+  absl::Status Initialize(
+      std::optional<ScopedFile> external_weight_file = std::nullopt,
+      litert::Options::ScopedWeightSectionMap external_weight_sections = {},
+      const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
+          weight_in_memory_map = nullptr);
 
   // The environment for the embedding lookup.
   litert::Environment& env_;

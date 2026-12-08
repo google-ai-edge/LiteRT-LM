@@ -86,6 +86,71 @@ class OpenAIHandler(util.CORSRequestHandler):
     """Sets whether HTTP response headers have already been sent."""
     self._headers_sent = value
 
+  def send_error(
+      self,
+      code: int,
+      message: str | None = None,
+      explain: str | None = None,
+      *,
+      error_type: str | None = None,
+      param: str | None = None,
+      error_code: str | None = None,
+  ) -> None:
+    """Sends an OpenAI API compatible JSON error response.
+
+    The body is `{"error": {"message", "type", "param", "code"}}`, which OpenAI
+    client libraries parse, instead of the default HTML error page.
+
+    Args:
+      code: The HTTP status code.
+      message: Optional short error message. If None, the standard HTTP reason
+        phrase for `code` is used.
+      explain: Optional detailed error message for the JSON body. If None,
+        defaults to `message`.
+      error_type: Optional OpenAI error type. If None, it is derived from `code`
+        (e.g. "invalid_request_error" for 4xx, "server_error" for 5xx).
+      param: Optional name of the request parameter that caused the error.
+      error_code: Optional machine-readable error code.
+    """
+    short_message, _ = self.responses.get(code, ("Error", ""))
+    if message is None:
+      message = short_message
+    if explain is None:
+      explain = message
+    reason = util.sanitize_reason_phrase(message)
+    if error_type is None:
+      if code in (401, 403):
+        error_type = "authentication_error"
+      elif code == 404:
+        error_type = "not_found_error"
+      elif code >= 500:
+        error_type = "server_error"
+      else:
+        error_type = "invalid_request_error"
+
+    self.log_error("code %d, message %s", code, reason)
+    self.send_response(code, reason)
+    self.send_header("Connection", "close")
+    body = b""
+    if code >= 200 and code not in (204, 205, 304):
+      body = (
+          openai_common.dump_json({
+              "error": {
+                  "message": explain.strip(),
+                  "type": error_type,
+                  "param": param,
+                  "code": error_code,
+              }
+          })
+          + "\n"
+      ).encode("utf-8")
+      self.send_header("Content-Type", "application/json")
+      self.send_header("Content-Length", str(len(body)))
+    self.end_headers()
+    self._headers_sent = True
+    if self.command != "HEAD" and body:
+      self.wfile.write(body)
+
   def _stream_response(
       self,
       conv: litert_lm.Conversation,
@@ -96,6 +161,9 @@ class OpenAIHandler(util.CORSRequestHandler):
       include_usage: bool = False,
       response_format: litert_lm.ResponseFormat | None = None,
       tool_choice: str | dict[str, Any] | None = None,
+      repetition_penalty_config: (
+          litert_lm.RepetitionPenaltyConfig | None
+      ) = None,
   ) -> dict[str, Any] | None:
     """Streams server-sent events using the provided formatter.
 
@@ -107,6 +175,7 @@ class OpenAIHandler(util.CORSRequestHandler):
       include_usage: Whether to emit a token usage chunk right before [DONE].
       response_format: Optional response format for constrained decoding.
       tool_choice: Optional OpenAI `tool_choice` for this request.
+      repetition_penalty_config: Optional repetition penalty configuration.
 
     Returns:
       The accumulated LiteRT-LM assistant message dictionary on success, or None
@@ -126,12 +195,18 @@ class OpenAIHandler(util.CORSRequestHandler):
       all_tool_calls: list[dict[str, Any]] = []
       has_tool_calls = False
       reasoning_tokens = 0
-      for chunk in conv.send_message_async(
+      litert_finish_reason = None
+      for chunk in conv.send_message_stream(
           prompt,
+          repetition_penalty_config=repetition_penalty_config,
           max_output_tokens=max_completion_tokens,
           response_format=response_format,
           tool_choice=tool_choice,
       ):
+        if chunk.finish_reason is not None:
+          # The content-less message that ends the turn.
+          litert_finish_reason = chunk.finish_reason
+          continue
         if chunk.channels:
           reasoning_tokens += 1
         text_output = "".join(
@@ -155,7 +230,10 @@ class OpenAIHandler(util.CORSRequestHandler):
             )
             self.wfile.flush()
 
-      finish_reason = "tool_calls" if has_tool_calls else "stop"
+      finish_reason = openai_common.openai_finish_reason(
+          has_tool_calls=has_tool_calls,
+          litert_finish_reason=litert_finish_reason,
+      )
       self.wfile.write(formatter.format_complete(finish_reason=finish_reason))
       self.wfile.flush()
       if include_usage and hasattr(formatter, "format_usage"):
@@ -175,6 +253,15 @@ class OpenAIHandler(util.CORSRequestHandler):
             **({"content": full_text_output} if full_text_output else {}),
         }
       return {"role": "assistant", "content": full_text_output or None}
+    except ConnectionError:
+      click.echo(
+          click.style(
+              "Client disconnected during streaming; cancelling generation.",
+              fg="yellow",
+          )
+      )
+      conv.cancel_process()
+      return None
     except Exception as e:  # pylint: disable=broad-exception-caught
       click.echo(
           click.style(
@@ -201,6 +288,9 @@ class OpenAIHandler(util.CORSRequestHandler):
       include_usage: bool = False,
       response_format: litert_lm.ResponseFormat | None = None,
       tool_choice: str | dict[str, Any] | None = None,
+      repetition_penalty_config: (
+          litert_lm.RepetitionPenaltyConfig | None
+      ) = None,
   ) -> dict[str, Any] | None:
     """Streams server-sent events using the provided formatter."""
     return self._stream_response(
@@ -211,6 +301,7 @@ class OpenAIHandler(util.CORSRequestHandler):
         include_usage=include_usage,
         response_format=response_format,
         tool_choice=tool_choice,
+        repetition_penalty_config=repetition_penalty_config,
     )
 
   def do_GET(self) -> None:  # pylint: disable=invalid-name
@@ -349,7 +440,7 @@ class OpenAIHandler(util.CORSRequestHandler):
   def _handle_inference_error(
       self, e: Exception, model_id: str, prompt: Any
   ) -> None:
-    """Handles errors occurring during inference by logging and sending 500.
+    """Handles inference errors by logging and sending an HTTP error.
 
     Args:
       e: The caught exception.
@@ -364,15 +455,28 @@ class OpenAIHandler(util.CORSRequestHandler):
         )
     )
     if not self.wfile.closed and not self._headers_sent:
+      # Map runtime INVALID_ARGUMENT and RESOURCE_EXHAUSTED errors to HTTP 400,
+      # since they are mostly caused by the request (e.g. a prompt exceeding
+      # the context window) and the OpenAI SDK treats HTTP 500 as a transient
+      # server failure and retries it. This is a heuristic: the runtime also
+      # reports some internal precondition or memory failures with these codes,
+      # so the full traceback is logged above.
+      is_client_error = isinstance(
+          e, litert_lm.LiteRtLmError
+      ) and e.status_code in (
+          litert_lm.StatusCode.INVALID_ARGUMENT,
+          litert_lm.StatusCode.RESOURCE_EXHAUSTED,
+      )
+      code = 400 if is_client_error else 500
       try:
-        self.send_error(500, "".join(traceback.format_exception_only(e)))
+        self.send_error(code, "".join(traceback.format_exception_only(e)))
       except BrokenPipeError:
         pass
 
   def handle_inference_error(
       self, e: Exception, model_id: str, prompt: Any
   ) -> None:
-    """Handles errors occurring during inference by logging and sending 500."""
+    """Handles inference errors by logging and sending an HTTP error."""
     self._handle_inference_error(e, model_id, prompt)
 
   def do_POST(self) -> None:  # pylint: disable=invalid-name

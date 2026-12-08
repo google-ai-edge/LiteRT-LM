@@ -17,9 +17,14 @@
 // function-local static and logs its creation only once per process, so these
 // tests live in their own binary and each one checks the logs: no other test
 // may create it first.
+//
+// The `SaveContext` / `RestoreContext` tests also check the executor's rollback
+// logic with a synthetic model whose second layer has a ring buffer KV cache.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -46,6 +51,7 @@
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_environment_options.h"  // from @litert
 #include "litert/cc/litert_layout.h"  // from @litert
+#include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
@@ -53,9 +59,13 @@
 #include "litert/test/matchers.h"  // from @litert
 #include "runtime/components/model_resources.h"
 #include "runtime/executor/executor_settings_base.h"
+#include "runtime/executor/litert/legacy_map_state.h"
 #include "runtime/executor/llm_executor_io_types.h"
+#include "runtime/executor/llm_executor_processed_tokens.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_litert_npu_compiled_model_executor.h"
+#include "runtime/executor/llm_processed_context.h"
+#include "runtime/executor/run_options_test_util.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 #include "tflite/schema/schema_generated.h"  // from @litert
@@ -70,6 +80,7 @@ using ::litert::TensorBuffer;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::Not;
+using ::testing::status::IsOkAndHolds;
 using ::testing::status::StatusIs;
 
 RankedTensorType MakeType(ElementType type, const std::vector<int32_t>& dims) {
@@ -358,6 +369,66 @@ TEST_F(LlmLiteRtNpuDefaultEnvironmentTest,
 }
 
 TEST_F(LlmLiteRtNpuDefaultEnvironmentTest,
+       RunOptionsAreCreatedForTextDecoderRuns) {
+  ::litert::Environment& env = *env_;
+  std::unique_ptr<SyntheticNpuModelResources> resources =
+      MakeSyntheticNpuModel(env);
+  auto prefill = [&](LlmLiteRtNpuCompiledModelExecutor& executor,
+                     const std::vector<int32_t>& token_ids) -> absl::Status {
+    LITERT_ASSIGN_OR_RETURN(
+        TensorBuffer tokens,
+        TensorBuffer::CreateManaged(
+            env, ::litert::TensorBufferType::kHostMemory,
+            MakeType(ElementType::Int32,
+                     {1, static_cast<int>(token_ids.size())}),
+            token_ids.size() * sizeof(int32_t)));
+    LITERT_RETURN_IF_ERROR(
+        tokens.Write<int32_t>(absl::MakeConstSpan(token_ids)));
+    return executor.Prefill(ExecutorInputs(ExecutorTextData(std::move(tokens)),
+                                           std::nullopt, std::nullopt));
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor> executor,
+      LlmLiteRtNpuCompiledModelExecutor::Create(*settings_, *resources, env));
+
+  // The synthetic models run on the CPU, which ignores the run options. Every
+  // text decoder run gets new options.
+  int num_calls = 0;
+  ASSERT_OK(executor->SetRunOptions(CountingRunOptionsFactory(&num_calls)));
+  ASSERT_OK(prefill(*executor, {1, 2, 3}));
+  const int num_prefill_calls = num_calls;
+  EXPECT_GT(num_prefill_calls, 0);
+
+  ASSERT_OK_AND_ASSIGN(TensorBuffer logits,
+                       executor->DecodeLogits(ExecutorInputs()));
+  EXPECT_THAT(DimensionsOf(logits), ElementsAre(1, 1, kVocabSize));
+  EXPECT_GT(num_calls, num_prefill_calls);
+
+  // An empty factory reverts to the compile-time options.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor> reset_executor,
+      LlmLiteRtNpuCompiledModelExecutor::Create(*settings_, *resources, env));
+  ASSERT_OK(
+      reset_executor->SetRunOptions(CountingRunOptionsFactory(&num_calls)));
+  ASSERT_OK(reset_executor->SetRunOptions(nullptr));
+  const int num_calls_before_reset = num_calls;
+  EXPECT_OK(prefill(*reset_executor, {1, 2, 3}));
+  EXPECT_OK(reset_executor->DecodeLogits(ExecutorInputs()));
+  EXPECT_EQ(num_calls, num_calls_before_reset);
+
+  // A failure to create the options fails the call.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor> failing_executor,
+      LlmLiteRtNpuCompiledModelExecutor::Create(*settings_, *resources, env));
+  ASSERT_OK(failing_executor->SetRunOptions(
+      FailingRunOptionsFactory(absl::InvalidArgumentError("bad options"))));
+  const absl::Status failed_prefill = prefill(*failing_executor, {1, 2, 3});
+  EXPECT_FALSE(failed_prefill.ok());
+  EXPECT_THAT(failed_prefill.message(), HasSubstr("bad options"));
+}
+
+TEST_F(LlmLiteRtNpuDefaultEnvironmentTest,
        CreateFailsWhenTextDecoderHasNoEmbeddingsInput) {
   std::unique_ptr<SyntheticNpuModelResources> resources =
       MakeSyntheticNpuModel(*env_, /*decoder_takes_embeddings=*/false);
@@ -365,6 +436,460 @@ TEST_F(LlmLiteRtNpuDefaultEnvironmentTest,
       LlmLiteRtNpuCompiledModelExecutor::Create(*settings_, *resources, *env_),
       StatusIs(absl::StatusCode::kNotFound,
                HasSubstr("has no input \"embeddings\"")));
+}
+
+// Ring buffer model: layer 0 has a global KV cache of `kRingModelContextLen`
+// entries, layer 1 a ring buffer of `kRingLen` entries, which the NPU executor
+// detects from the shorter KV cache. `kRingLen` differs from `kDim`, so that
+// the sequence axis of the KV cache buffers is unambiguous.
+constexpr int kRingModelContextLen = 16;
+constexpr int kRingLen = 8;
+
+SyntheticSigSpec RingCacheUpdateSpec(absl::string_view key, int seq_len) {
+  return SyntheticSigSpec{key,
+                          {Int32Spec("input_pos", {seq_len}),
+                           {"kv_cache_k_0", {1, 1, kRingModelContextLen, kDim}},
+                           {"kv_cache_v_0", {1, 1, kDim, kRingModelContextLen}},
+                           {"kv_cache_k_1", {1, 1, kRingLen, kDim}},
+                           {"kv_cache_v_1", {1, 1, kDim, kRingLen}},
+                           {"kv_slice_k_0", {1, 1, seq_len, kDim}},
+                           {"kv_slice_v_0", {1, 1, kDim, seq_len}},
+                           {"kv_slice_k_1", {1, 1, seq_len, kDim}},
+                           {"kv_slice_v_1", {1, 1, kDim, seq_len}}},
+                          {{"kv_cache_k_0", {1, 1, kRingModelContextLen, kDim}},
+                           {"kv_cache_v_0", {1, 1, kDim, kRingModelContextLen}},
+                           {"kv_cache_k_1", {1, 1, kRingLen, kDim}},
+                           {"kv_cache_v_1", {1, 1, kDim, kRingLen}}}};
+}
+
+std::unique_ptr<SyntheticNpuModelResources> MakeSyntheticRingBufferNpuModel(
+    ::litert::Environment& env) {
+  auto decoder_inputs = [&](int seq_len) {
+    return std::vector<TensorSpec>{
+        {"mask_global", {1, 1, seq_len, kRingModelContextLen}},
+        {"pos_emb_cos", {1, seq_len, 1, kDim}},
+        {"pos_emb_sin", {1, seq_len, 1, kDim}},
+        {"kv_cache_k_0", {1, 1, kRingModelContextLen, kDim}},
+        {"kv_cache_v_0", {1, 1, kDim, kRingModelContextLen}},
+        {"kv_cache_k_1", {1, 1, kRingLen, kDim}},
+        {"kv_cache_v_1", {1, 1, kDim, kRingLen}},
+        {"embeddings", {1, seq_len, kDim}}};
+  };
+  auto decoder_outputs = [&](int seq_len) {
+    return std::vector<TensorSpec>{{"kv_slice_k_0", {1, 1, seq_len, kDim}},
+                                   {"kv_slice_v_0", {1, 1, kDim, seq_len}},
+                                   {"kv_slice_k_1", {1, 1, seq_len, kDim}},
+                                   {"kv_slice_v_1", {1, 1, kDim, seq_len}}};
+  };
+  std::vector<TensorSpec> decode_outputs = decoder_outputs(1);
+  decode_outputs.push_back({"logits", {1, 1, kVocabSize}});
+
+  auto resources =
+      std::make_unique<SyntheticNpuModelResources>(kRingModelContextLen);
+  resources->AddModel(
+      env, proto::LlmMetadata::TF_LITE_PREFILL_DECODE,
+      {{"prefill_4", decoder_inputs(kPrefillLen), decoder_outputs(kPrefillLen)},
+       {"decode", decoder_inputs(1), decode_outputs}});
+  resources->AddModel(
+      env, proto::LlmMetadata::TF_LITE_AUX,
+      {{"prefill_mask_4",
+        {Int32Spec("time_step", {1}),
+         Int32Spec("input_tokens", {1, kPrefillLen})},
+        {{"mask_global", {1, 1, kPrefillLen, kRingModelContextLen}}}},
+       {"decode_mask",
+        {Int32Spec("time_step", {1}), Int32Spec("input_tokens", {1, 1})},
+        {{"mask_global", {1, 1, 1, kRingModelContextLen}}}},
+       {"prefill_rope_4",
+        {Int32Spec("input_pos", {kPrefillLen})},
+        {{"pos_emb_cos", {1, kPrefillLen, 1, kDim}},
+         {"pos_emb_sin", {1, kPrefillLen, 1, kDim}}}},
+       {"decode_rope",
+        {Int32Spec("input_pos", {1})},
+        {{"pos_emb_cos", {1, 1, 1, kDim}}, {"pos_emb_sin", {1, 1, 1, kDim}}}},
+       RingCacheUpdateSpec("prefill_cache_update_4", kPrefillLen),
+       RingCacheUpdateSpec("decode_cache_update", 1)});
+  resources->AddModel(env, proto::LlmMetadata::TF_LITE_EMBEDDER,
+                      {{"prefill_embedder_4",
+                        {Int32Spec("token_ids", {1, kPrefillLen})},
+                        {{"embeddings", {1, kPrefillLen, kDim}}}},
+                       {"decode_embedder",
+                        {Int32Spec("token_ids", {1, 1})},
+                        {{"embeddings", {1, 1, kDim}}}}});
+  return resources;
+}
+
+// Prefills `ids` (as one prefill call).
+absl::Status PrefillIds(LlmLiteRtNpuCompiledModelExecutor& executor,
+                        ::litert::Environment& env,
+                        const std::vector<int32_t>& ids) {
+  auto tokens = TensorBuffer::CreateManaged(
+      env, ::litert::TensorBufferType::kHostMemory,
+      MakeType(ElementType::Int32, {1, static_cast<int32_t>(ids.size())}),
+      ids.size() * sizeof(int32_t));
+  if (!tokens.HasValue()) {
+    return absl::InternalError(tokens.Error().Message());
+  }
+  if (auto written = tokens->Write<int32_t>(absl::MakeConstSpan(ids));
+      !written.HasValue()) {
+    return absl::InternalError(written.Error().Message());
+  }
+  return executor.Prefill(ExecutorInputs(ExecutorTextData(std::move(*tokens)),
+                                         std::nullopt, std::nullopt));
+}
+
+class LlmLiteRtNpuSaveContextTest : public LlmLiteRtNpuDefaultEnvironmentTest {
+ protected:
+  // Creates an executor for the ring buffer model, which needs the HW KV cache
+  // update.
+  absl::StatusOr<std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor>>
+  CreateRingBufferExecutor() {
+    if (ring_resources_ == nullptr) {
+      ring_resources_ = MakeSyntheticRingBufferNpuModel(*env_);
+    }
+    LlmExecutorSettings settings = *settings_;
+    settings.SetMaxNumTokens(kRingModelContextLen);
+    absl::StatusOr<NpuConfig> npu_config =
+        settings.MutableBackendConfig<NpuConfig>();
+    if (!npu_config.ok()) {
+      return npu_config.status();
+    }
+    npu_config->use_hw_cache_update_for_npu = true;
+    settings.SetBackendConfig(*npu_config);
+    return LlmLiteRtNpuCompiledModelExecutor::Create(settings, *ring_resources_,
+                                                     *env_);
+  }
+
+  std::unique_ptr<SyntheticNpuModelResources> ring_resources_;
+};
+
+// Rolling back more than one token after the ring buffer wrapped around
+// requires restoring a saved context: until then, prefill, `CloneContext`,
+// `SaveContext` and moving to another step fail, since the ring buffer holds
+// the entries of the rolled back steps.
+TEST_F(LlmLiteRtNpuSaveContextTest, RollbackAfterWrapAroundRequiresRestore) {
+  ASSERT_OK_AND_ASSIGN(auto executor, CreateRingBufferExecutor());
+  ASSERT_OK(PrefillIds(*executor, *env_, {1, 2, 3}));
+  ASSERT_OK_AND_ASSIGN(const int saved_step, executor->GetCurrentStep());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<ProcessedContext> saved,
+                       executor->SaveContext());
+  // The ring buffer (layer 1) is saved, the global KV cache (layer 0) is not.
+  auto* saved_context = dynamic_cast<LlmProcessedContext*>(saved.get());
+  ASSERT_NE(saved_context, nullptr);
+  auto* saved_state =
+      dynamic_cast<LegacyMapState*>(saved_context->state().get());
+  ASSERT_NE(saved_state, nullptr);
+  EXPECT_EQ(saved_state->buffers().size(), 2);
+  EXPECT_TRUE(saved_state->Contains("kv_cache_k_1"));
+  EXPECT_TRUE(saved_state->Contains("kv_cache_v_1"));
+  EXPECT_EQ(saved_context->processed_tokens().TokenCount(), saved_step);
+
+  // Wraps the ring buffer around.
+  ASSERT_OK(PrefillIds(*executor, *env_, {4, 5, 6, 7, 8, 9, 10, 11}));
+  ASSERT_OK_AND_ASSIGN(const int wrapped_step, executor->GetCurrentStep());
+  ASSERT_GT(wrapped_step, kRingLen);
+
+  ASSERT_OK(executor->SetCurrentStep(saved_step));
+  EXPECT_THAT(PrefillIds(*executor, *env_, {4}),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(executor->CloneContext(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(executor->SaveContext(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(executor->SetCurrentStep(saved_step + 1),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  ASSERT_OK(executor->RestoreContext(std::move(saved)));
+  ASSERT_OK_AND_ASSIGN(const int restored_step, executor->GetCurrentStep());
+  EXPECT_EQ(restored_step, saved_step);
+  ASSERT_OK(PrefillIds(*executor, *env_, {4, 5}));
+  ASSERT_OK(executor->CloneContext().status());
+}
+
+// A one-token rollback (e.g. dropping a stop token) and rolling back before the
+// ring buffer wrapped around need no restore.
+TEST_F(LlmLiteRtNpuSaveContextTest, RollbackWithoutWrapAroundNeedsNoRestore) {
+  ASSERT_OK_AND_ASSIGN(auto executor, CreateRingBufferExecutor());
+  ASSERT_OK(PrefillIds(*executor, *env_, {1, 2, 3}));
+  ASSERT_OK(executor->SetCurrentStep(1));
+  ASSERT_OK(PrefillIds(*executor, *env_, {2, 3, 4, 5, 6, 7, 8, 9, 10, 11}));
+  ASSERT_OK_AND_ASSIGN(const int step, executor->GetCurrentStep());
+  ASSERT_OK(executor->SetCurrentStep(step - 1));
+  ASSERT_OK(PrefillIds(*executor, *env_, {12}));
+}
+
+// A context saved before the executor switches to a context size with other
+// ring buffers can't restore them, and restoring it changes no state.
+TEST_F(LlmLiteRtNpuSaveContextTest, RestoreFailsForOtherRingBuffers) {
+  ASSERT_OK_AND_ASSIGN(auto executor, CreateRingBufferExecutor());
+  ASSERT_OK(PrefillIds(*executor, *env_, {1, 2, 3}));
+  ASSERT_OK_AND_ASSIGN(const int step, executor->GetCurrentStep());
+  auto other = std::make_unique<LlmProcessedContext>(
+      /*lora_id=*/std::nullopt,
+      std::make_unique<LegacyMapState>(
+          absl::flat_hash_map<std::string, ::litert::TensorBuffer>()));
+  EXPECT_THAT(executor->RestoreContext(std::move(other)),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  ASSERT_OK_AND_ASSIGN(const int step_after, executor->GetCurrentStep());
+  EXPECT_EQ(step_after, step);
+  ASSERT_OK(PrefillIds(*executor, *env_, {4}));
+}
+
+// Without a ring buffer, `SaveContext` copies no buffers, and rolling back more
+// than one token needs no restore. A context saved after a rollback holds the
+// processed tokens up to the current step (they are rolled back lazily).
+TEST_F(LlmLiteRtNpuSaveContextTest, WithoutRingBufferSavesNoBuffers) {
+  std::unique_ptr<SyntheticNpuModelResources> resources =
+      MakeSyntheticNpuModel(*env_);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor> executor,
+      LlmLiteRtNpuCompiledModelExecutor::Create(*settings_, *resources, *env_));
+  ASSERT_OK(PrefillIds(*executor, *env_, {1, 2, 3, 4, 5}));
+  EXPECT_THAT(executor->SetCurrentStep(6),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  ASSERT_OK(executor->SetCurrentStep(2));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<ProcessedContext> saved,
+                       executor->SaveContext());
+  auto* saved_context = dynamic_cast<LlmProcessedContext*>(saved.get());
+  ASSERT_NE(saved_context, nullptr);
+  auto* saved_state =
+      dynamic_cast<LegacyMapState*>(saved_context->state().get());
+  ASSERT_NE(saved_state, nullptr);
+  EXPECT_TRUE(saved_state->buffers().empty());
+  EXPECT_EQ(saved_context->processed_tokens().TokenCount(), 2);
+  ASSERT_OK(PrefillIds(*executor, *env_, {6, 7}));
+  ASSERT_OK(executor->SetCurrentStep(2));
+  ASSERT_OK(executor->RestoreContext(std::move(saved)));
+  ASSERT_OK_AND_ASSIGN(const int step, executor->GetCurrentStep());
+  EXPECT_EQ(step, 2);
+  ASSERT_OK(PrefillIds(*executor, *env_, {6, 7}));
+}
+
+// Returns the bytes of the buffers of a `RuntimeState::local_state`, by name.
+absl::StatusOr<std::vector<std::pair<std::string, std::vector<char>>>>
+LocalStateBytes(const RuntimeState& runtime_state) {
+  const auto* state =
+      dynamic_cast<const LegacyMapState*>(runtime_state.local_state.get());
+  if (state == nullptr) {
+    return absl::InvalidArgumentError("No LegacyMapState local_state.");
+  }
+  std::vector<std::pair<std::string, std::vector<char>>> bytes;
+  for (const auto& [name, buffer] : state->buffers()) {
+    auto size = buffer.PackedSize();
+    if (!size.HasValue()) {
+      return absl::InternalError(size.Error().Message());
+    }
+    auto lock = ::litert::TensorBufferScopedLock::Create(
+        const_cast<TensorBuffer&>(buffer), TensorBuffer::LockMode::kRead);
+    if (!lock.HasValue()) {
+      return absl::InternalError(lock.Error().Message());
+    }
+    const char* data = static_cast<const char*>(lock->second);
+    bytes.push_back({name, std::vector<char>(data, data + *size)});
+  }
+  std::sort(bytes.begin(), bytes.end());
+  return bytes;
+}
+
+// Returns `runtime_state` with a copy of its `local_state` whose bytes are all
+// `byte`, to tell which copy the executor restored (the synthetic model writes
+// zeros to the KV cache).
+absl::StatusOr<RuntimeState> WithMarkedLocalState(RuntimeState runtime_state,
+                                                  char byte) {
+  if (runtime_state.local_state == nullptr) {
+    return absl::InvalidArgumentError("No local_state.");
+  }
+  auto copy = runtime_state.local_state->DeepCopy();
+  if (!copy.ok()) {
+    return copy.status();
+  }
+  auto* state = dynamic_cast<LegacyMapState*>(copy->get());
+  if (state == nullptr) {
+    return absl::InvalidArgumentError("No LegacyMapState local_state.");
+  }
+  for (auto& [name, buffer] : state->buffers()) {
+    auto size = buffer.PackedSize();
+    if (!size.HasValue()) {
+      return absl::InternalError(size.Error().Message());
+    }
+    auto lock = ::litert::TensorBufferScopedLock::Create(
+        buffer, TensorBuffer::LockMode::kWrite);
+    if (!lock.HasValue()) {
+      return absl::InternalError(lock.Error().Message());
+    }
+    std::memset(lock->second, byte, *size);
+  }
+  runtime_state.local_state = *std::move(copy);
+  return runtime_state;
+}
+
+// Returns whether all the bytes of the `local_state` of `runtime_state` are
+// `byte`.
+bool LocalStateIsMarked(const RuntimeState& runtime_state, char byte) {
+  auto bytes = LocalStateBytes(runtime_state);
+  if (!bytes.ok() || bytes->empty()) {
+    return false;
+  }
+  for (const auto& [name, data] : *bytes) {
+    for (char c : data) {
+      if (c != byte) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// The resource manager clones a context handler (e.g. `Conversation::Clone()`)
+// with the executor's runtime config and state, and switches between a clone
+// and its source, which share the processed context, with
+// `UpdateRuntimeState`: backward and forward, up to the processed tokens, which
+// are rolled back lazily (the resource manager tells from them which handler
+// is the longest).
+TEST_F(LlmLiteRtNpuSaveContextTest, RuntimeStateSwitchesBackwardAndForward) {
+  std::unique_ptr<SyntheticNpuModelResources> resources =
+      MakeSyntheticNpuModel(*env_);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor> executor,
+      LlmLiteRtNpuCompiledModelExecutor::Create(*settings_, *resources, *env_));
+  ASSERT_OK(PrefillIds(*executor, *env_, {1, 2, 3}));
+  ASSERT_OK_AND_ASSIGN(RuntimeConfig runtime_config,
+                       executor->GetRuntimeConfig());
+  EXPECT_TRUE(runtime_config.sampler_params.has_value());
+  ASSERT_OK_AND_ASSIGN(RuntimeState source_state, executor->GetRuntimeState());
+  EXPECT_EQ(source_state.current_step, 3);
+  // No ring buffer: nothing to copy.
+  EXPECT_EQ(source_state.local_state, nullptr);
+
+  // The clone continues past the source's step.
+  ASSERT_OK(PrefillIds(*executor, *env_, {4, 5}));
+  ASSERT_OK_AND_ASSIGN(RuntimeState clone_state, executor->GetRuntimeState());
+  EXPECT_EQ(clone_state.current_step, 5);
+
+  // Switches back to the source: the processed tokens are not rolled back yet.
+  ASSERT_OK(executor->UpdateRuntimeState(source_state));
+  EXPECT_THAT(executor->GetCurrentStep(), IsOkAndHolds(3));
+  ASSERT_OK_AND_ASSIGN(const ProcessedTokens* processed_tokens,
+                       executor->GetProcessedTokens());
+  EXPECT_EQ(processed_tokens->TokenCount(), 5);
+  // And forward to the clone again.
+  ASSERT_OK(executor->UpdateRuntimeState(clone_state));
+  EXPECT_THAT(executor->GetCurrentStep(), IsOkAndHolds(5));
+  // Not past the processed tokens.
+  RuntimeState past_state = clone_state;
+  past_state.current_step = 6;
+  EXPECT_THAT(executor->UpdateRuntimeState(past_state),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // The source prefills and decodes from its step.
+  ASSERT_OK(executor->UpdateRuntimeState(source_state));
+  ASSERT_OK(PrefillIds(*executor, *env_, {6, 7}));
+  EXPECT_THAT(executor->GetCurrentStep(), IsOkAndHolds(5));
+  ASSERT_OK(executor->DecodeLogits(ExecutorInputs()).status());
+}
+
+// A decode right after switching back to the source (without a prefill)
+// processes the token before the source's step again: it was the source's
+// pending input token, which the clone's later steps processed.
+TEST_F(LlmLiteRtNpuSaveContextTest, RuntimeStateSwitchThenDecode) {
+  std::unique_ptr<SyntheticNpuModelResources> resources =
+      MakeSyntheticNpuModel(*env_);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor> executor,
+      LlmLiteRtNpuCompiledModelExecutor::Create(*settings_, *resources, *env_));
+  ASSERT_OK(PrefillIds(*executor, *env_, {1, 2, 3}));
+  ASSERT_OK_AND_ASSIGN(RuntimeState source_state, executor->GetRuntimeState());
+  // The clone's turn.
+  ASSERT_OK(PrefillIds(*executor, *env_, {4, 5}));
+  ASSERT_OK(executor->UpdateRuntimeState(source_state));
+  ASSERT_OK(executor->DecodeLogits(ExecutorInputs()).status());
+  EXPECT_THAT(executor->GetCurrentStep(), IsOkAndHolds(4));
+}
+
+// With a ring buffer, the runtime state holds a copy of the ring buffers, so
+// that switching back to the source after the clone wrapped the ring buffer
+// around restores the source's ring buffers, and switching to the clone again
+// restores the clone's.
+TEST_F(LlmLiteRtNpuSaveContextTest, RuntimeStateRestoresRingBuffers) {
+  ASSERT_OK_AND_ASSIGN(auto executor, CreateRingBufferExecutor());
+  ASSERT_OK(PrefillIds(*executor, *env_, {1, 2, 3}));
+  ASSERT_OK_AND_ASSIGN(RuntimeState source_state, executor->GetRuntimeState());
+  ASSERT_NE(source_state.local_state, nullptr);
+  ASSERT_OK_AND_ASSIGN(auto source_ring, LocalStateBytes(source_state));
+  // Only the ring buffers (layer 1), not the global KV cache (layer 0).
+  ASSERT_EQ(source_ring.size(), 2);
+  EXPECT_EQ(source_ring[0].first, "kv_cache_k_1");
+  EXPECT_EQ(source_ring[1].first, "kv_cache_v_1");
+  ASSERT_OK_AND_ASSIGN(RuntimeState marked_source_state,
+                       WithMarkedLocalState(source_state, 0x11));
+
+  // The clone wraps the ring buffer around.
+  ASSERT_OK(PrefillIds(*executor, *env_, {4, 5, 6, 7, 8, 9, 10, 11}));
+  ASSERT_OK_AND_ASSIGN(RuntimeState clone_state, executor->GetRuntimeState());
+  ASSERT_GT(clone_state.current_step, kRingLen);
+  ASSERT_OK_AND_ASSIGN(RuntimeState marked_clone_state,
+                       WithMarkedLocalState(clone_state, 0x22));
+
+  // Back to the source: its ring buffers.
+  ASSERT_OK(executor->UpdateRuntimeState(marked_source_state));
+  ASSERT_OK_AND_ASSIGN(RuntimeState restored, executor->GetRuntimeState());
+  EXPECT_EQ(restored.current_step, source_state.current_step);
+  EXPECT_TRUE(LocalStateIsMarked(restored, 0x11));
+  // The ring buffers don't hold the clone's entries after the source's step,
+  // so the step can't move forward over them.
+  EXPECT_THAT(executor->SetCurrentStep(source_state.current_step + 1),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  // To the clone again: its ring buffers.
+  ASSERT_OK(executor->UpdateRuntimeState(marked_clone_state));
+  ASSERT_OK_AND_ASSIGN(restored, executor->GetRuntimeState());
+  EXPECT_EQ(restored.current_step, clone_state.current_step);
+  EXPECT_TRUE(LocalStateIsMarked(restored, 0x22));
+
+  // The source continues, processing its last token again (the copy of its
+  // ring buffers was taken while it was pending).
+  ASSERT_OK(executor->UpdateRuntimeState(source_state));
+  ASSERT_OK(PrefillIds(*executor, *env_, {4}));
+  EXPECT_THAT(executor->GetCurrentStep(),
+              IsOkAndHolds(source_state.current_step + 1));
+  ASSERT_OK(executor->DecodeLogits(ExecutorInputs()).status());
+}
+
+// A runtime state without the copy of the ring buffers (e.g. from another
+// executor) can't restore them: after the ring buffer wrapped around, the next
+// prefill fails instead of using the clone's entries.
+TEST_F(LlmLiteRtNpuSaveContextTest,
+       RuntimeStateWithoutRingBufferCopyRequiresRestore) {
+  ASSERT_OK_AND_ASSIGN(auto executor, CreateRingBufferExecutor());
+  ASSERT_OK(PrefillIds(*executor, *env_, {1, 2, 3}));
+  ASSERT_OK_AND_ASSIGN(RuntimeState source_state, executor->GetRuntimeState());
+  source_state.local_state = nullptr;
+  ASSERT_OK(PrefillIds(*executor, *env_, {4, 5, 6, 7, 8, 9, 10, 11}));
+  ASSERT_OK(executor->UpdateRuntimeState(source_state));
+  EXPECT_THAT(PrefillIds(*executor, *env_, {4}),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+// `CloneContext` (with which the resource manager parks a context handler that
+// does not share the processed context of the next one) includes the copy of
+// the ring buffers in its runtime state, and `RestoreContext` applies it after
+// restoring the whole KV cache, which may hold another handler's ring buffers.
+TEST_F(LlmLiteRtNpuSaveContextTest, RestoreContextAppliesRingBufferCopy) {
+  ASSERT_OK_AND_ASSIGN(auto executor, CreateRingBufferExecutor());
+  ASSERT_OK(PrefillIds(*executor, *env_, {1, 2, 3}));
+  ASSERT_OK_AND_ASSIGN(RuntimeState source_state, executor->GetRuntimeState());
+  ASSERT_OK_AND_ASSIGN(RuntimeState marked_source_state,
+                       WithMarkedLocalState(source_state, 0x33));
+  ASSERT_OK(PrefillIds(*executor, *env_, {4, 5, 6, 7, 8, 9, 10, 11}));
+  // A full copy at the clone's step, with the source's runtime state.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmContext> context,
+                       executor->CloneContext());
+  EXPECT_NE(context->runtime_state().local_state, nullptr);
+  context->runtime_state() = marked_source_state;
+  ASSERT_OK(executor->RestoreContext(std::move(context)));
+  ASSERT_OK_AND_ASSIGN(RuntimeState restored, executor->GetRuntimeState());
+  EXPECT_EQ(restored.current_step, source_state.current_step);
+  EXPECT_TRUE(LocalStateIsMarked(restored, 0x33));
+  ASSERT_OK(PrefillIds(*executor, *env_, {4}));
 }
 
 }  // namespace

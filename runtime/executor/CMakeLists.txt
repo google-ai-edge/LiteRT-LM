@@ -497,10 +497,16 @@ target_link_libraries(runtime_executor_llm_litert_npu_compiled_model_executor
     LiteRTLM::Runtime::Executor::Npu::Embedder
     LiteRTLM::Runtime::Executor::Npu::KVCache
     LiteRTLM::Runtime::Executor::Npu::Mask
+    LiteRTLM::Runtime::Executor::Npu::RingBufferState
     LiteRTLM::Runtime::Executor::Npu::Rope
     LiteRTLM::Runtime::Executor::LlmExecutorInterface
     LiteRTLM::Runtime::Components::ModelResourcesInterface
     LiteRTLM::Runtime::Components::ModelResourcesTask
+    LiteRTLM::Runtime::Components::RandomState
+    LiteRTLM::Runtime::Components::SamplerInterface
+    LiteRTLM::Runtime::Components::SamplerFactory
+    LiteRTLM::Runtime::Components::SamplerParamsUtil
+    LiteRTLM::Runtime::Components::SamplingUniforms
     LiteRTLM::Runtime::Components::EmbeddingLookup::Manager
     LiteRTLM::Runtime::Executor::LlmExecutorProcessedTokens
     runtime_util_convert_tensor_buffer
@@ -688,11 +694,14 @@ target_include_directories(runtime_executor_nvidia_mtp_drafter_support
 target_link_libraries(runtime_executor_nvidia_mtp_drafter_support
   PUBLIC
     LiteRTLM::Runtime::Executor::ExecutorSettingsBase
+    LiteRTLM::Runtime::Executor::LitertCompiledModelExecutorUtils
+    LiteRTLM::Runtime::Executor::LlmExecutorSettings
     LiteRTLM::Runtime::Components::SamplerInterface
     LiteRTLM::Runtime::Components::SamplerFactory
     LiteRTLM::Runtime::Components::SamplerParamsUtil
     LiteRTLM::Runtime::Components::SamplingCpuUtil
     LiteRTLM::Runtime::Components::SamplingUniforms
+    LiteRTLM::Runtime::Util::FileUtil
     LiteRTLM::Generated::Protobuf
     LITERTLM_DEPS
 )
@@ -794,7 +803,27 @@ target_link_libraries(runtime_executor_llm_litert_mtp_drafter
     LITERTLM_DEPS
 )
 
+# ==============================================================================
+# Embedding LiteRT Compiled Model Executor Utils
+# ==============================================================================
+add_litertlm_library(runtime_executor_embedding_litert_compiled_model_executor_utils STATIC
+  embedding_litert_compiled_model_executor_utils.cc
+)
+add_library(LiteRTLM::Runtime::Executor::EmbeddingLitertCompiledModelExecutorUtils ALIAS
+  runtime_executor_embedding_litert_compiled_model_executor_utils)
 
+target_include_directories(runtime_executor_embedding_litert_compiled_model_executor_utils
+  PRIVATE
+    ${LITERTLM_GENERATED_SRC_DIR}
+    ${LITERT_INCLUDE_DIR}
+    ${LITERTLM_INCLUDE_PATHS}
+)
+
+target_link_libraries(runtime_executor_embedding_litert_compiled_model_executor_utils
+  PUBLIC
+    LiteRTLM::Runtime::Util
+    LITERTLM_DEPS
+)
 
 # ==============================================================================
 # Embedding LiteRT Compiled Model Executor
@@ -815,6 +844,7 @@ target_include_directories(runtime_executor_embedding_litert_compiled_model_exec
 target_link_libraries(runtime_executor_embedding_litert_compiled_model_executor
   PUBLIC
     LiteRTLM::Runtime::Executor::CancellationLatch
+    LiteRTLM::Runtime::Executor::EmbeddingLitertCompiledModelExecutorUtils
     LiteRTLM::Runtime::Executor
     LiteRTLM::Runtime::Components
     LiteRTLM::Runtime::Util
@@ -883,5 +913,6 @@ target_link_libraries(runtime_executor_libs INTERFACE
   LiteRTLM::Runtime::Executor::Litert
   LiteRTLM::Runtime::Executor::Embedding
   LiteRTLM::Runtime::Executor::EmbeddingLitertCompiledModelExecutor
+  LiteRTLM::Runtime::Executor::EmbeddingLitertCompiledModelExecutorUtils
   LiteRTLM::Runtime::Executor::ModelSignatureUtils
 )

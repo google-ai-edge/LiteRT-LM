@@ -33,6 +33,7 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/synchronization/notification.h"  // from @com_google_absl
 #include "omni/base/io_types.h"
+#include "omni/base/model_resources.h"
 #include "omni/base/stage.h"
 #include "omni/multi_staged_session.h"
 #include "omni/omni_engine.h"
@@ -596,6 +597,81 @@ TEST_F(TtsSessionTest, Qwen3TtsLanguageResolutionAndIds) {
   EXPECT_THAT(GetLanguageId("korean"), absl_testing::IsOkAndHolds(2064));
   EXPECT_THAT(GetLanguageId("unknown"),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(TtsSessionTest, LeasedTtsSessionFactoryEnforcesLeaseAndFallbackVoice) {
+  struct TestLeasedTtsSessionFactory : public LeasedTtsSessionFactory {
+    using LeasedTtsSessionFactory::CreateWithTextSource;
+    using LeasedTtsSessionFactory::LeasedTtsSessionFactory;
+  };
+  TestLeasedTtsSessionFactory factory(
+      OmniEngine::Settings{}, /*session_config=*/nullptr,
+      lm::proto::Text2SpeechMetadata{}, /*available_voices=*/{},
+      std::make_shared<ModelResources>(),
+      [](const lm::proto::Text2SpeechSessionConfig&,
+         std::unique_ptr<StreamTextSource> absl_nullable text_source,
+         std::shared_ptr<ModelResources> absl_nonnull,
+         std::vector<std::unique_ptr<internal::StageBase>>& stages)
+          -> absl::StatusOr<Stage<Output>* absl_nonnull> {
+        EXPECT_NE(text_source.get(), nullptr);
+        auto vocoder = std::make_unique<FakeLengthVocoder>(text_source.get());
+        Stage<Output>* raw = vocoder.get();
+        stages.push_back(std::move(text_source));
+        stages.push_back(std::move(vocoder));
+        return raw;
+      },
+      LeasedTtsSessionOptions{
+          .model_display_name = "TestTts",
+          .fallback_default_voice = "default_voice",
+      });
+  EXPECT_EQ(factory.GetDefaultVoice("en-US"), "default_voice");
+
+  auto push1 = std::make_unique<PushInputSource>();
+  auto* raw_push1 = push1.get();
+  ASSERT_OK_AND_ASSIGN(auto session1, factory.Create(std::move(push1)));
+  EXPECT_THAT(factory.Create(std::make_unique<PushInputSource>()),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       testing::HasSubstr("TestTts")));
+
+  ASSERT_OK(raw_push1->PushInput(OmniSession::TextInput{.text = "Hi"}));
+  ASSERT_OK_AND_ASSIGN(Output out, session1->Flush());
+  ASSERT_TRUE(std::holds_alternative<AudioOutput>(out));
+  EXPECT_THAT(std::get<AudioOutput>(out).pcm_samples, ElementsAre(2.0f));
+
+  session1.reset();
+  ASSERT_OK_AND_ASSIGN(auto session2,
+                       factory.Create(std::make_unique<PushInputSource>()));
+  session2.reset();
+
+  // Null text_source falls back to a default StreamTextSource.
+  ASSERT_OK_AND_ASSIGN(auto session3, factory.CreateWithTextSource(
+                                          lm::proto::Text2SpeechSessionConfig{},
+                                          /*text_source=*/nullptr));
+  session3.reset();
+
+  // Non-empty available_voices overrides fallback_default_voice.
+  TestLeasedTtsSessionFactory voice_factory(
+      OmniEngine::Settings{}, /*session_config=*/nullptr,
+      lm::proto::Text2SpeechMetadata{}, /*available_voices=*/{"voice_a"},
+      std::make_shared<ModelResources>(),
+      /*component_builder=*/nullptr,
+      LeasedTtsSessionOptions{.model_display_name = "",
+                              .fallback_default_voice = "fallback"});
+  EXPECT_EQ(voice_factory.GetDefaultVoice("en-US"), "voice_a");
+  EXPECT_THAT(voice_factory.Create(std::make_unique<PushInputSource>()),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       testing::HasSubstr("ComponentBuilder")));
+
+  // Null model_resources fails with FailedPreconditionError.
+  TestLeasedTtsSessionFactory null_resources_factory(
+      OmniEngine::Settings{}, /*session_config=*/nullptr,
+      lm::proto::Text2SpeechMetadata{}, /*available_voices=*/{},
+      /*model_resources=*/nullptr,
+      /*component_builder=*/nullptr);
+  EXPECT_THAT(
+      null_resources_factory.Create(std::make_unique<PushInputSource>()),
+      StatusIs(absl::StatusCode::kFailedPrecondition,
+               testing::HasSubstr("ModelResources")));
 }
 
 }  // namespace

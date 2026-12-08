@@ -1,0 +1,6 @@
+<|im_start|>system
+Reasoning effort is set to off.<|im_end|>
+<|im_start|>user
+2 + 2 = ?<|im_end|>
+<|im_start|>assistant
+<think></think>

@@ -35,6 +35,7 @@
 #include "runtime/conversation/model_data_processor/gemma3_data_processor_config.h"
 #include "runtime/engine/io_types.h"
 #include "runtime/executor/executor_stats.h"
+#include "runtime/util/status_macros.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 
 namespace litert::lm {
@@ -904,6 +905,38 @@ TEST_F(InternalCallbackTest, MaxNumTokensReachedReturnsError) {
   EXPECT_FALSE(complete_called);
   EXPECT_TRUE(done_);
   EXPECT_THAT(status_, StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_TRUE(IsContextLimitReachedError(status_));
+}
+
+TEST_F(InternalCallbackTest, DependentTaskFailedCarriesPayloadUnlikeFailed) {
+  {
+    auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+    auto callback = CreateInternalCallback(
+        *model_data_processor_, processor_args_, channels_,
+        std::move(user_callback), /*cancel_callback=*/nullptr,
+        /*complete_message_callback=*/[](const Message&) {},
+        /*open_channel_name=*/std::nullopt);
+    callback(Responses(TaskState::kDependentTaskFailed));
+    EXPECT_TRUE(done_);
+    EXPECT_THAT(status_, StatusIs(absl::StatusCode::kInternal));
+    EXPECT_TRUE(IsDependentTaskFailedError(status_));
+    EXPECT_FALSE(IsContextLimitReachedError(status_));
+  }
+
+  done_ = false;
+  status_ = absl::OkStatus();
+  {
+    auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+    auto callback = CreateInternalCallback(
+        *model_data_processor_, processor_args_, channels_,
+        std::move(user_callback), /*cancel_callback=*/nullptr,
+        /*complete_message_callback=*/[](const Message&) {},
+        /*open_channel_name=*/std::nullopt);
+    callback(Responses(TaskState::kFailed));
+    EXPECT_TRUE(done_);
+    EXPECT_THAT(status_, StatusIs(absl::StatusCode::kInternal));
+    EXPECT_FALSE(IsDependentTaskFailedError(status_));
+  }
 }
 
 TEST_F(InternalCallbackTest, MaxNumTokensReachedTreatedAsDoneWhenFlagIsFalse) {
@@ -938,6 +971,39 @@ TEST_F(InternalCallbackTest, MaxNumTokensReachedTreatedAsDoneWhenFlagIsFalse) {
               })json")));
   EXPECT_EQ(end_of_turn,
             CreateEndOfTurnMessage(FinishReason::kMaxTokens, std::nullopt));
+}
+
+TEST_F(InternalCallbackTest, EmptyToolCallFenceDoesNotEmitEmptyMessage) {
+  auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+  auto callback =
+      CreateInternalCallback(*model_data_processor_, processor_args_, channels_,
+                             std::move(user_callback));
+
+  callback(Responses(TaskState::kProcessing, {"```tool_code\n"}));
+  callback(Responses(TaskState::kProcessing, {"\n```"}));
+  callback(Responses(TaskState::kProcessing, {"Hello"}));
+  callback(Responses(TaskState::kDone));
+
+  EXPECT_THAT(output_, ElementsAre(TextMessage("Hello")));
+  EXPECT_TRUE(done_);
+  EXPECT_OK(status_);
+}
+
+TEST_F(InternalCallbackTest, WhitespaceOnlyTextChunkIsPreserved) {
+  auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+  auto callback =
+      CreateInternalCallback(*model_data_processor_, processor_args_, channels_,
+                             std::move(user_callback));
+
+  callback(Responses(TaskState::kProcessing, {" "}));
+  callback(Responses(TaskState::kProcessing, {"\n"}));
+  callback(Responses(TaskState::kProcessing, {"Hello"}));
+  callback(Responses(TaskState::kDone));
+
+  EXPECT_THAT(output_, ElementsAre(TextMessage(" "), TextMessage("\n"),
+                                   TextMessage("Hello")));
+  EXPECT_TRUE(done_);
+  EXPECT_OK(status_);
 }
 
 }  // namespace

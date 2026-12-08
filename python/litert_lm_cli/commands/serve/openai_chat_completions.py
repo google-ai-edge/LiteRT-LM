@@ -31,6 +31,51 @@ from litert_lm_cli.commands.serve import openai_common
 from litert_lm_cli.commands.serve import util
 
 
+_MIN_PENALTY = -2.0
+_MAX_PENALTY = 2.0
+
+
+def _parse_penalty_param(body: Mapping[str, Any], name: str) -> float | None:
+  """Parses and validates an optional OpenAI penalty parameter in [-2.0, 2.0]."""
+  value = body.get(name)
+  if value is None:
+    return None
+  # bool is a subclass of int in Python, so isinstance(True, int) is True.
+  if isinstance(value, bool) or not isinstance(value, (int, float)):
+    raise ValueError(f"{name} must be a number")
+  if not (_MIN_PENALTY <= value <= _MAX_PENALTY):
+    raise ValueError(
+        f"{name} must be between {_MIN_PENALTY} and {_MAX_PENALTY}, got {value}"
+    )
+  return float(value)
+
+
+def parse_repetition_penalty_config(
+    body: Mapping[str, Any],
+) -> litert_lm.RepetitionPenaltyConfig | None:
+  """Parses presence_penalty and frequency_penalty from a request body.
+
+  Args:
+    body: The parsed JSON request body.
+
+  Returns:
+    A `RepetitionPenaltyConfig` if either `presence_penalty` or
+    `frequency_penalty` is provided, or `None` if both are absent or `None`.
+
+  Raises:
+    ValueError: If either penalty is not a finite number (including booleans)
+      or is outside `[-2.0, 2.0]`.
+  """
+  presence_penalty = _parse_penalty_param(body, "presence_penalty")
+  frequency_penalty = _parse_penalty_param(body, "frequency_penalty")
+  if presence_penalty is None and frequency_penalty is None:
+    return None
+  return litert_lm.RepetitionPenaltyConfig(
+      presence_penalty=presence_penalty,
+      frequency_penalty=frequency_penalty,
+  )
+
+
 def parse_sampler_config(
     body: dict[str, Any],
 ) -> litert_lm.SamplerConfig | None:
@@ -202,6 +247,7 @@ def _handle_chat_completions(
     stream_options: dict[str, Any] | None = None,
     response_format: litert_lm.ResponseFormat | None = None,
     tool_choice: str | dict[str, Any] | None = None,
+    repetition_penalty_config: litert_lm.RepetitionPenaltyConfig | None = None,
 ) -> dict[str, Any] | None:
   """Generates responses for the OpenAI Chat Completions endpoint.
 
@@ -229,6 +275,8 @@ def _handle_chat_completions(
     response_format: Optional response format for constrained decoding.
     tool_choice: Optional OpenAI `tool_choice` for this request: "auto", "none",
       "required", a function object, or an allowed_tools object.
+    repetition_penalty_config: Optional repetition penalty configuration for
+      `presence_penalty` and `frequency_penalty`.
 
   Returns:
     The generated LiteRT-LM assistant message dictionary on success, or None if
@@ -238,12 +286,18 @@ def _handle_chat_completions(
     text_parts = []
     tool_calls = []
     reasoning_tokens = 0
-    for chunk in conv.send_message_async(
+    litert_finish_reason = None
+    for chunk in conv.send_message_stream(
         prompt,
+        repetition_penalty_config=repetition_penalty_config,
         max_output_tokens=max_completion_tokens,
         response_format=response_format,
         tool_choice=tool_choice,
     ):
+      if chunk.finish_reason is not None:
+        # The content-less message that ends the turn.
+        litert_finish_reason = chunk.finish_reason
+        continue
       if chunk.channels:
         reasoning_tokens += 1
       for content in chunk.contents:
@@ -282,7 +336,10 @@ def _handle_chat_completions(
                     else {}
                 ),
             },
-            "finish_reason": "tool_calls" if openai_tool_calls else "stop",
+            "finish_reason": openai_common.openai_finish_reason(
+                has_tool_calls=bool(openai_tool_calls),
+                litert_finish_reason=litert_finish_reason,
+            ),
         }],
         "usage": openai_common.compute_token_usage(
             conv, reasoning_tokens=reasoning_tokens
@@ -317,6 +374,7 @@ def _handle_chat_completions(
       include_usage=include_usage,
       response_format=response_format,
       tool_choice=tool_choice,
+      repetition_penalty_config=repetition_penalty_config,
   )
 
 
@@ -387,14 +445,12 @@ def handle_post_chat_completions(handler: Any) -> None:
     return
 
   stream = body.get("stream", False)
-  max_completion_tokens = body.get("max_completion_tokens")
-  # bool is a subclass of int in Python, so isinstance(True, int) is True.
-  # We must explicitly check for bool to prevent boolean values from passing.
-  if max_completion_tokens is not None and (
-      isinstance(max_completion_tokens, bool)
-      or not isinstance(max_completion_tokens, int)
-  ):
-    handler.send_error(400, "max_completion_tokens must be an integer")
+  try:
+    max_completion_tokens = openai_common.parse_positive_int_param(
+        body, "max_completion_tokens"
+    ) or openai_common.parse_positive_int_param(body, "max_tokens")
+  except ValueError as e:
+    handler.send_error(400, str(e))
     return
 
   try:
@@ -403,6 +459,16 @@ def handle_post_chat_completions(handler: Any) -> None:
     handler.send_error(
         400,
         "Invalid sampler parameters: "
+        + "".join(traceback.format_exception_only(e)),
+    )
+    return
+
+  try:
+    repetition_penalty_config = parse_repetition_penalty_config(body)
+  except ValueError as e:
+    handler.send_error(
+        400,
+        "Invalid penalty parameters: "
         + "".join(traceback.format_exception_only(e)),
     )
     return
@@ -479,6 +545,7 @@ def handle_post_chat_completions(handler: Any) -> None:
           stream_options=stream_options,
           response_format=response_format,
           tool_choice=body.get("tool_choice"),
+          repetition_penalty_config=repetition_penalty_config,
       )
       save_assistant(assistant_message)
   except Exception as e:  # pylint: disable=broad-exception-caught

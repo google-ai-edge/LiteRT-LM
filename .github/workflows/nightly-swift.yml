@@ -55,14 +55,17 @@ jobs:
 
           IOS_ZIP_NAME="CLiteRTLM_${PKG_VERSION}-${TARGET_DATE}.xcframework.zip"
           MAC_ZIP_NAME="CLiteRTLM_mac_${PKG_VERSION}-${TARGET_DATE}.xcframework.zip"
+          # Each nightly build is uploaded to a folder named after its date.
+          NIGHTLY_BASE="${GCS_BASE}/${TARGET_DATE}"
 
           echo "Checking for ${IOS_ZIP_NAME}.sha256 and ${MAC_ZIP_NAME}.sha256..."
-          if ! curl -fsI "${GCS_BASE}/${IOS_ZIP_NAME}.sha256" > /dev/null || \
-             ! curl -fsI "${GCS_BASE}/${MAC_ZIP_NAME}.sha256" > /dev/null; then
+          if ! curl -fsI "${NIGHTLY_BASE}/${IOS_ZIP_NAME}.sha256" > /dev/null || \
+             ! curl -fsI "${NIGHTLY_BASE}/${MAC_ZIP_NAME}.sha256" > /dev/null; then
             # Fallback to previous day if today's build is still pending
             TARGET_DATE=$(TZ='America/Los_Angeles' date -d "yesterday" +%Y%m%d 2>/dev/null || date -v-1d +%Y%m%d)
             IOS_ZIP_NAME="CLiteRTLM_${PKG_VERSION}-${TARGET_DATE}.xcframework.zip"
             MAC_ZIP_NAME="CLiteRTLM_mac_${PKG_VERSION}-${TARGET_DATE}.xcframework.zip"
+            NIGHTLY_BASE="${GCS_BASE}/${TARGET_DATE}"
           fi
 
           echo "Using target date: ${TARGET_DATE}"
@@ -70,8 +73,8 @@ jobs:
           echo "PKG_VERSION=${PKG_VERSION}" >> "$GITHUB_ENV"
 
           echo "Fetching checksums directly from GCS..."
-          IOS_CHECKSUM=$(curl -fsSL "${GCS_BASE}/${IOS_ZIP_NAME}.sha256" | awk '{print $1}')
-          MAC_CHECKSUM=$(curl -fsSL "${GCS_BASE}/${MAC_ZIP_NAME}.sha256" | awk '{print $1}')
+          IOS_CHECKSUM=$(curl -fsSL "${NIGHTLY_BASE}/${IOS_ZIP_NAME}.sha256" | awk '{print $1}')
+          MAC_CHECKSUM=$(curl -fsSL "${NIGHTLY_BASE}/${MAC_ZIP_NAME}.sha256" | awk '{print $1}')
 
           if [[ ! "${IOS_CHECKSUM}" =~ ^[0-9a-fA-F]{64}$ ]] || \
              [[ ! "${MAC_CHECKSUM}" =~ ^[0-9a-fA-F]{64}$ ]]; then
@@ -86,8 +89,8 @@ jobs:
           python3 -c "
           import re
 
-          ios_url = '${GCS_BASE}/${IOS_ZIP_NAME}'
-          mac_url = '${GCS_BASE}/${MAC_ZIP_NAME}'
+          ios_url = '${NIGHTLY_BASE}/${IOS_ZIP_NAME}'
+          mac_url = '${NIGHTLY_BASE}/${MAC_ZIP_NAME}'
           ios_sum = '${IOS_CHECKSUM}'
           mac_sum = '${MAC_CHECKSUM}'
 

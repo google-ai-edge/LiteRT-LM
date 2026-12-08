@@ -38,6 +38,12 @@ namespace litert::omni::text2image {
 struct TextEncoderOutput {
   ImageGenInputMetadata metadata;
   std::vector<float> prompt_embeds;
+  // Active (unpadded) token count for the primary prompt, or 0 if unset.
+  int active_len = 0;
+  // Optional unconditional / negative prompt embeddings + active token count
+  // populated when `TextEncoderConfig::encode_negative_prompt` is true.
+  std::vector<float> negative_prompt_embeds;
+  int negative_active_len = 0;
 };
 
 // Configuration for `TextEncoderStage`.
@@ -72,6 +78,12 @@ struct TextEncoderConfig {
                                            151667, 271, 151668, 271};
   // Input buffer indices for the runner.
   InputIndices input_indices;
+  // Whether to also encode `negative_prompt` into
+  // `TextEncoderOutput::negative_prompt_embeds` for Classifier-Free Guidance.
+  bool encode_negative_prompt = false;
+  // Negative / unconditional prompt encoded when `encode_negative_prompt` is
+  // true.
+  std::string negative_prompt;
 };
 
 // Text frontend and prompt encoder stage for text-to-image pipelines.
@@ -86,8 +98,8 @@ class TextEncoderStage
 
   static absl::StatusOr<std::unique_ptr<TextEncoderStage>> Create(
       Stage<Text2ImagePrompt>* absl_nonnull prompt_source,
-      std::unique_ptr<support::Tokenizer> absl_nonnull tokenizer,
-      std::unique_ptr<LiteRtRunner> absl_nonnull runner,
+      std::unique_ptr<support::Tokenizer> absl_nullable tokenizer,
+      std::unique_ptr<LiteRtRunner> absl_nullable runner,
       const Config& config = {});
 
   ~TextEncoderStage() override = default;

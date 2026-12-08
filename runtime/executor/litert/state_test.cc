@@ -129,6 +129,7 @@ TEST_F(LitertStateTest, CanCreateKVWithStaticModelInPlace) {
                                   LitertState::AllocationPolicy::kInplace,
                                   /*batch_size=*/1));
   EXPECT_EQ(kv_cache_->GetNumEntries(), 128);
+  EXPECT_TRUE(kv_cache_->IsRewindable());
 }
 
 TEST_F(LitertStateTest, CanCreateKVWithClearFlagFalse) {

@@ -21,11 +21,9 @@
 #include <utility>
 #include <vector>
 
-#include "absl/status/status.h"  // from @com_google_absl        // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl      // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json           // from @nlohmann_json
-#include "runtime/components/constrained_decoding/constraint.h"
 #include "runtime/conversation/io_types.h"
 #include "runtime/conversation/model_data_processor/lfm2_data_processor_config.h"
 #include "runtime/conversation/model_data_processor/model_data_processor.h"
@@ -52,9 +50,6 @@ class Lfm2DataProcessor
 
   // Returns the config of the Lfm2DataProcessor.
   const Lfm2DataProcessorConfig& GetConfig() const override { return config_; }
-
-  absl::StatusOr<std::unique_ptr<Constraint>> CreateConstraint(
-      const nlohmann::ordered_json& tools) const override;
 
   // Returns the start of tool call blocks.
   absl::string_view CodeFenceStart() const override;

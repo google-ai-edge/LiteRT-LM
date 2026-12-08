@@ -100,6 +100,7 @@ cc_test(
         ":sampling_cpu_util",
         ":sampling_uniforms",
         "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/time",
@@ -304,7 +305,10 @@ cc_library(
 # created from the device published by the accelerator, so linking a sampler for a different
 # backend makes GPU sampler creation fail and silently degrades to CPU sampling. That is why the
 # Apple and Android conditions below follow the same
-# //runtime/executor:gpu_accelerator flag.
+# //runtime/executor:gpu_accelerator flag. When set to "none",
+# downstream libraries link their own GPU accelerator while this target keeps the platform default
+# GPU sampler; if the downstream accelerator publishes a different backend, callers must link a
+# matching sampler or GPU sampling will silently fall back to CPU.
 cc_library(
     name = "default_static_gpu_samplers",
     deps = select({
@@ -329,8 +333,16 @@ cc_test(
         ":sampler_factory",
         ":top_p_cpu_sampler",
         "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
+        "@litert//litert/c:litert_any",
+        "@litert//litert/c:litert_common",
+        "@litert//litert/c:litert_environment_options",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_expected",
+        "@litert//litert/cc:litert_macros",
+        "@litert//litert/test:matchers",
         "//runtime/executor:executor_settings_base",
         "//runtime/proto:sampler_params_cc_proto",
         "//runtime/util:test_utils",
@@ -345,7 +357,12 @@ cc_test(
         ":sampler_factory",
         ":top_p_cpu_sampler",
         "@com_google_googletest//:gtest_main",
+        "@litert//litert/c:litert_any",
+        "@litert//litert/c:litert_common",
+        "@litert//litert/c:litert_environment_options",
         "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_expected",
+        "@litert//litert/cc:litert_macros",
         "@litert//litert/test:matchers",
         "//runtime/executor:executor_settings_base",
         "//runtime/proto:sampler_params_cc_proto",
@@ -503,6 +520,7 @@ METAL_SAMPLER_COMMON_DEPS = [
     "@ml_drift//ml_drift/common:model_hints",
     "@ml_drift//ml_drift/common:precision",
     "@ml_drift//ml_drift/common:shape",
+    "@ml_drift//ml_drift/common:types",
     "@ml_drift//ml_drift/common:util",
     "@ml_drift//ml_drift/common/task:gpu_operation",
     "@ml_drift//ml_drift/common/task:tensor_desc",
@@ -533,10 +551,12 @@ objc_library(
         "@com_google_absl//absl/debugging:leak_check",
         "@com_google_absl//absl/status:status_macros",
         "@litert//litert/c:litert_common",
+        "@litert//litert/cc:litert_element_type",
         "@litert//litert/cc:litert_environment",
         "@litert//litert/cc:litert_event",
         "@litert//litert/cc:litert_macros",
         "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/cc:litert_tensor_buffer_types",
         "@litert//litert/cc/internal:litert_handle",
     ],
     alwayslink = 1,
@@ -561,10 +581,12 @@ objc_library(
         "@com_google_absl//absl/status:status_macros",
         "@litert//litert/c:litert_common",
         "@litert//litert/c/internal:litert_runtime_builtin_none",
+        "@litert//litert/cc:litert_element_type",
         "@litert//litert/cc:litert_environment_api",
         "@litert//litert/cc:litert_event",
         "@litert//litert/cc:litert_macros",
         "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/cc:litert_tensor_buffer_types",
         "@litert//litert/cc/internal:litert_handle",
     ],
 )
@@ -572,12 +594,15 @@ objc_library(
 OPENCL_SAMPLER_COMMON_DEPS = [
     ":sampler_params_util",
     ":top_k_gpu_sampler",
+    "@com_google_absl//absl/base:core_headers",
     "@com_google_absl//absl/base:nullability",
+    "@com_google_absl//absl/cleanup",
     "@com_google_absl//absl/log:absl_log",
     "@com_google_absl//absl/memory",
     "@com_google_absl//absl/status",
     "@com_google_absl//absl/status:statusor",
     "@com_google_absl//absl/strings",
+    "@com_google_absl//absl/strings:string_view",
     "@com_google_absl//absl/types:span",
     "@ml_drift//ml_drift/cl:cl_command_queue",
     "@ml_drift//ml_drift/cl:cl_context",
@@ -603,7 +628,6 @@ OPENCL_SAMPLER_COMMON_DEPS = [
     "//runtime/executor:executor_settings_base",
     "//runtime/proto:sampler_params_cc_proto",
     "//runtime/util:litert_status_util",
-    "@litert//tflite/delegates/gpu/cl:opencl_wrapper",
 ]
 
 # Basic version of TopKOpenClSampler that can be directly used with #include.
@@ -618,7 +642,6 @@ cc_library(
     }),
     deps = OPENCL_SAMPLER_COMMON_DEPS + [
         "@com_google_absl//absl/status:status_macros",
-        "@litert//litert/cc:litert_any",
         "@litert//litert/cc:litert_element_type",
         "@litert//litert/cc:litert_environment",
         "@litert//litert/cc:litert_environment_options",
@@ -645,7 +668,6 @@ cc_library(
     }),
     deps = OPENCL_SAMPLER_COMMON_DEPS + [
         "@com_google_absl//absl/status:status_macros",
-        "@litert//litert/cc:litert_any",
         "@litert//litert/cc:litert_element_type",
         "@litert//litert/cc:litert_environment",
         "@litert//litert/cc:litert_environment_options",
@@ -672,7 +694,6 @@ cc_library(
     deps = OPENCL_SAMPLER_COMMON_DEPS + [
         "@com_google_absl//absl/status:status_macros",
         "@litert//litert/c/internal:litert_runtime_builtin_none",
-        "@litert//litert/cc:litert_any",
         "@litert//litert/cc:litert_element_type",
         "@litert//litert/cc:litert_environment_api",
         "@litert//litert/cc:litert_environment_options",
@@ -724,6 +745,7 @@ cc_test(
         "//runtime/util:convert_tensor_buffer",
         "//runtime/util:model_asset_bundle_resources",
         "//runtime/util:scoped_file",
+        "//runtime/util:test_utils",
     ],
 )
 
@@ -902,6 +924,7 @@ cc_library(
         "//build_config:linux_x86_64": ["//prebuilt/linux_x86_64:libwebgpu_dawn.so"],
         "//build_config:linux_arm64": ["//prebuilt/linux_arm64:libwebgpu_dawn.so"],
         "@platforms//os:macos": ["//prebuilt/macos_arm64:libwebgpu_dawn.dylib"],
+        "//build_config:windows_arm64": ["//prebuilt/windows_arm64:webgpu_dawn.dll"],
         "@platforms//os:windows": ["//prebuilt/windows_x86_64:webgpu_dawn.dll"],
         "//conditions:default": [],
     }),
@@ -930,6 +953,7 @@ TOP_K_WEBGPU_SAMPLER_COMMON_DEPS = [
     "@com_google_absl//absl/status",
     "@com_google_absl//absl/status:statusor",
     "@com_google_absl//absl/strings",
+    "@com_google_absl//absl/strings:string_view",
     "@com_google_absl//absl/types:span",
     "@com_google_absl//absl/time",
     "@ml_drift//ml_drift/common:data_type",

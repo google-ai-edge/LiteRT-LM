@@ -446,7 +446,18 @@ TEST_F(TextEncoderStageTest, RejectsInvalidCreateArguments) {
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
-  // 2. Null runner.
+  // 2. Null tokenizer.
+  {
+    std::unique_ptr<support::Tokenizer> null_tokenizer;
+    TextEncoderStage::Config config;
+    config.seq_len = kSeqLen;
+    EXPECT_THAT(
+        TextEncoderStage::Create(&prompt_source, std::move(null_tokenizer),
+                                 std::make_unique<MockLiteRtRunner>(), config),
+        StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // 3. Null runner.
   {
     std::unique_ptr<LiteRtRunner> null_runner;
     TextEncoderStage::Config config;
@@ -455,6 +466,23 @@ TEST_F(TextEncoderStageTest, RejectsInvalidCreateArguments) {
                     &prompt_source,
                     std::make_unique<FakeTokenizer>(support::TokenIds{1}),
                     std::move(null_runner), config),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // 4. Out-of-bounds input indices.
+  {
+    auto runner = std::make_unique<MockLiteRtRunner>();
+    ExpectBuffers(*runner,
+                  {{ElementType::Int32, {1, kSeqLen}, 4},
+                   {ElementType::Int32, {1, kSeqLen}, 4}},
+                  {{ElementType::Float32, {1, kSeqLen, kPromptDim}, 4}});
+    TextEncoderStage::Config config;
+    config.seq_len = kSeqLen;
+    config.input_indices = {.input_ids = 0, .attention_mask = 2};
+    EXPECT_THAT(TextEncoderStage::Create(
+                    &prompt_source,
+                    std::make_unique<FakeTokenizer>(support::TokenIds{1}),
+                    std::move(runner), config),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
@@ -581,6 +609,94 @@ TEST_F(TextEncoderStageTest, RejectsNonFloat32OutputBuffer) {
       &prompt_source, std::make_unique<FakeTokenizer>(support::TokenIds{1}),
       std::move(runner), config);
   EXPECT_THAT(textenc_stage, StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(TextEncoderStageTest, EncodesNegativePromptAndTracksActiveLen) {
+  constexpr int kSeqLen = 16;
+  constexpr int kPromptDim = 4;
+
+  PushPromptSource prompt_source;
+  auto runner = std::make_unique<MockLiteRtRunner>();
+  ExpectBuffers(*runner,
+                {{ElementType::Int32, {1, kSeqLen}, 4},
+                 {ElementType::Int32, {1, kSeqLen}, 4}},
+                {{ElementType::Float32, {1, kSeqLen, kPromptDim}, 4}});
+  std::string last_prompt;
+  int call_count = 0;
+  EXPECT_CALL(*runner, Run(absl::string_view(""), _, _))
+      .Times(2)
+      .WillRepeatedly([&](absl::string_view, absl::Span<const TensorBuffer>,
+                          absl::Span<const TensorBuffer> outputs) {
+        const float val = (++call_count == 1) ? 1.5f : -0.5f;
+        std::vector<float> fake_embeds(kSeqLen * kPromptDim, val);
+        auto& out = const_cast<TensorBuffer&>(outputs[0]);
+        EXPECT_TRUE(out.Write<float>(fake_embeds).HasValue());
+        return absl::OkStatus();
+      });
+
+  TextEncoderStage::Config config;
+  config.seq_len = kSeqLen;
+  config.prompt_prefix = "";
+  config.prefix_token_ids = {10};
+  config.suffix_token_ids = {20, 30};
+  config.encode_negative_prompt = true;
+  config.negative_prompt = "blurry";
+
+  ASSERT_OK_AND_ASSIGN(
+      auto stage,
+      TextEncoderStage::Create(&prompt_source,
+                               std::make_unique<FakeTokenizer>(
+                                   support::TokenIds{1, 2}, &last_prompt),
+                               std::move(runner), config));
+  ASSERT_OK(prompt_source.PushPrompt("sharp cat"));
+  ASSERT_OK(stage->Schedule());
+  ASSERT_OK_AND_ASSIGN(TextEncoderOutput out, stage->GetOutput());
+  // 1 prefix + 2 user tokens + 2 suffix = 5 active tokens.
+  EXPECT_EQ(out.active_len, 5);
+  EXPECT_EQ(out.negative_active_len, 5);
+  EXPECT_FLOAT_EQ(out.prompt_embeds[0], 1.5f);
+  EXPECT_EQ(out.negative_prompt_embeds.size(), kSeqLen * kPromptDim);
+  EXPECT_FLOAT_EQ(out.negative_prompt_embeds[0], -0.5f);
+  EXPECT_EQ(last_prompt, "blurry");
+}
+
+TEST_F(TextEncoderStageTest, PropagatesNegativePromptEncodeError) {
+  constexpr int kSeqLen = 16;
+  constexpr int kPromptDim = 4;
+
+  PushPromptSource prompt_source;
+  auto runner = std::make_unique<MockLiteRtRunner>();
+  ExpectBuffers(*runner,
+                {{ElementType::Int32, {1, kSeqLen}, 4},
+                 {ElementType::Int32, {1, kSeqLen}, 4}},
+                {{ElementType::Float32, {1, kSeqLen, kPromptDim}, 4}});
+  EXPECT_CALL(*runner, Run(absl::string_view(""), _, _))
+      .WillOnce([](absl::string_view, absl::Span<const TensorBuffer>,
+                   absl::Span<const TensorBuffer> outputs) {
+        std::vector<float> fake_embeds(kSeqLen * kPromptDim, 1.0f);
+        auto& out = const_cast<TensorBuffer&>(outputs[0]);
+        EXPECT_TRUE(out.Write<float>(fake_embeds).HasValue());
+        return absl::OkStatus();
+      })
+      .WillOnce([](absl::string_view, absl::Span<const TensorBuffer>,
+                   absl::Span<const TensorBuffer>) {
+        return absl::UnavailableError("negative prompt runner failure");
+      });
+
+  TextEncoderStage::Config config;
+  config.seq_len = kSeqLen;
+  config.encode_negative_prompt = true;
+  config.negative_prompt = "blurry";
+
+  ASSERT_OK_AND_ASSIGN(
+      auto stage, TextEncoderStage::Create(
+                      &prompt_source,
+                      std::make_unique<FakeTokenizer>(support::TokenIds{1, 2}),
+                      std::move(runner), config));
+  ASSERT_OK(prompt_source.PushPrompt("sharp cat"));
+  EXPECT_THAT(stage->Schedule(), StatusIs(absl::StatusCode::kUnavailable));
+  EXPECT_TRUE(stage->IsIdle());
+  EXPECT_FALSE(stage->HasOutput());
 }
 
 }  // namespace

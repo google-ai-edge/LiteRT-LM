@@ -26,6 +26,7 @@
 #include <sstream>
 #include <streambuf>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -37,20 +38,26 @@
 #include "absl/strings/escaping.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
+#include "runtime/components/model_resources.h"
 #include "runtime/components/prompt_template.h"
 #include "runtime/conversation/conversation.h"
 #include "runtime/conversation/io_types.h"
 #include "runtime/engine/engine.h"
 #include "runtime/engine/engine_settings.h"
 #include "runtime/engine/io_types.h"
+#include "runtime/executor/executor_backend_registry.h"
 #include "runtime/executor/executor_settings_base.h"
+#include "runtime/executor/llm_executor.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/mtp_gating_policy.h"
 #include "runtime/executor/speculative_decoding_mode.h"
+#include "runtime/executor/ynnpack_mode.h"
 #include "runtime/proto/engine.pb.h"
 #include "runtime/proto/sampler_params.pb.h"
+#include "runtime/util/status_macros.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 #include "support/tokenizer/tokenizer.h"
 
@@ -224,17 +231,72 @@ TEST(LiteRtLmLibTest, RunLiteRtLmWithEmptyModelPathReturnsError) {
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST(LiteRtLmLibTest,
+     RunLiteRtLmWithNegativeSleepBetweenIterationsReturnsError) {
+  LiteRtLmSettings settings;
+  settings.sleep_between_iterations = absl::Seconds(-1);
+  EXPECT_THAT(RunLiteRtLm(settings),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(LiteRtLmLibTest, RunLiteRtLmSleepsBetweenIterations) {
+  const std::filesystem::path model_path =
+      std::filesystem::path(testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "cpu";
+  settings.disable_cache = true;
+  settings.max_num_tokens = 32;
+  settings.max_output_tokens = 2;
+  settings.num_iterations = 2;
+  settings.sleep_between_iterations = absl::Milliseconds(50);
+
+  std::vector<LitertLmMetrics> metrics;
+  const absl::Time start = absl::Now();
+  ASSERT_OK(RunLiteRtLm(settings, &metrics));
+  const absl::Duration elapsed = absl::Now() - start;
+
+  EXPECT_EQ(metrics.size(), 2);
+  EXPECT_GE(elapsed, absl::Milliseconds(50));
+}
+
+TEST(LiteRtLmLibTest, RunLiteRtLmDoesNotSleepWhenSingleIteration) {
+  const std::filesystem::path model_path =
+      std::filesystem::path(testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "cpu";
+  settings.disable_cache = true;
+  settings.max_num_tokens = 32;
+  settings.max_output_tokens = 2;
+  settings.num_iterations = 1;
+  settings.sleep_between_iterations = absl::Seconds(10);
+
+  std::vector<LitertLmMetrics> metrics;
+  const absl::Time start = absl::Now();
+  ASSERT_OK(RunLiteRtLm(settings, &metrics));
+  const absl::Duration elapsed = absl::Now() - start;
+
+  EXPECT_EQ(metrics.size(), 1);
+  EXPECT_LT(elapsed, absl::Seconds(5));
+}
+
 // Returns a LitertLmMetrics with one prefill and one decode turn, an "Init
 // Executor" phase of `init_phase` and the given peak memory usage.
 LitertLmMetrics CreateMetrics(
     absl::Duration init_phase, float peak_mem_mb, float peak_private_mb,
     std::optional<float> peak_accelerator_mb = std::nullopt) {
   BenchmarkInfo benchmark_info((proto::BenchmarkParams()));
+  ABSL_CHECK_OK(
+      benchmark_info.TimeInitPhaseStart(BenchmarkInfo::InitPhase::kTotal));
   ABSL_CHECK_OK(benchmark_info.InitPhaseRecord(
       BenchmarkInfo::InitPhase::kExecutor, init_phase));
   ABSL_CHECK_OK(benchmark_info.TimePrefillTurnStart());
   ABSL_CHECK_OK(benchmark_info.TimePrefillTurnEnd(/*num_prefill_tokens=*/128));
   ABSL_CHECK_OK(benchmark_info.TimeDecodeTurnStart());
+  benchmark_info.TimeInitToFirstTokenEnd();
   ABSL_CHECK_OK(benchmark_info.TimeDecodeTurnEnd(/*num_decode_tokens=*/32));
 
   LitertLmMetrics metrics;
@@ -262,6 +324,7 @@ TEST(ComputeMedianMetricsTest, NoMetrics) {
   EXPECT_THAT(aggregated.prefill_tokens_per_sec, testing::IsEmpty());
   EXPECT_THAT(aggregated.decode_tokens_per_sec, testing::IsEmpty());
   EXPECT_FALSE(aggregated.time_to_first_token_sec.has_value());
+  EXPECT_FALSE(aggregated.init_to_first_token_sec.has_value());
   EXPECT_FALSE(aggregated.peak_mem_mb.has_value());
   EXPECT_FALSE(aggregated.peak_private_mb.has_value());
   EXPECT_FALSE(aggregated.peak_accelerator_mb.has_value());
@@ -293,11 +356,14 @@ TEST(ComputeMedianMetricsTest, OddNumberOfIterations) {
   std::vector<double> prefill_speeds;
   std::vector<double> decode_speeds;
   std::vector<double> times_to_first_token;
+  std::vector<double> init_to_first_tokens;
   for (const LitertLmMetrics& metric : metrics) {
     prefill_speeds.push_back(metric.benchmark_info->GetPrefillTokensPerSec(0));
     decode_speeds.push_back(metric.benchmark_info->GetDecodeTokensPerSec(0));
     times_to_first_token.push_back(
         metric.benchmark_info->GetTimeToFirstToken());
+    init_to_first_tokens.push_back(absl::ToDoubleSeconds(
+        metric.benchmark_info->GetInitToFirstTokenTime()));
   }
   EXPECT_THAT(aggregated.prefill_tokens_per_sec,
               testing::ElementsAre(MedianOf(prefill_speeds)));
@@ -306,6 +372,9 @@ TEST(ComputeMedianMetricsTest, OddNumberOfIterations) {
   ASSERT_TRUE(aggregated.time_to_first_token_sec.has_value());
   EXPECT_EQ(*aggregated.time_to_first_token_sec,
             MedianOf(times_to_first_token));
+  ASSERT_TRUE(aggregated.init_to_first_token_sec.has_value());
+  EXPECT_EQ(*aggregated.init_to_first_token_sec,
+            MedianOf(init_to_first_tokens));
 }
 
 TEST(ComputeMedianMetricsTest, EvenNumberOfIterationsAveragesMiddleValues) {
@@ -331,6 +400,15 @@ TEST(ComputeMedianMetricsTest, EvenNumberOfIterationsAveragesMiddleValues) {
   EXPECT_EQ(aggregated.peak_mem_mb, 250.0f);
   EXPECT_EQ(aggregated.peak_private_mb, 25.0f);
   EXPECT_EQ(aggregated.peak_accelerator_mb, 25.0f);
+
+  std::vector<double> init_to_first_tokens;
+  for (const LitertLmMetrics& metric : metrics) {
+    init_to_first_tokens.push_back(absl::ToDoubleSeconds(
+        metric.benchmark_info->GetInitToFirstTokenTime()));
+  }
+  ASSERT_TRUE(aggregated.init_to_first_token_sec.has_value());
+  EXPECT_EQ(*aggregated.init_to_first_token_sec,
+            MedianOf(init_to_first_tokens));
 }
 
 TEST(ComputeMedianMetricsTest, MetricsWithoutBenchmarkInfoAreSkipped) {
@@ -463,10 +541,12 @@ TEST(LiteRtLmLibTest,
       "Hello world Hello world Hello world Hello world Hello world";
   settings.log_sink_file = log_sink_path.string();
 
+  const absl::Status overflow_status = RunLiteRtLm(settings);
   EXPECT_THAT(
-      RunLiteRtLm(settings),
-      StatusIs(absl::StatusCode::kInvalidArgument,
+      overflow_status,
+      StatusIs(absl::StatusCode::kResourceExhausted,
                testing::HasSubstr("Exceeding the maximum number of tokens")));
+  EXPECT_TRUE(IsContextLimitReachedError(overflow_status));
 
   // Verify the log sink was unregistered on the error return path.
   ABSL_LOG(INFO) << "PostErrorLogSinkSentinel";
@@ -492,10 +572,12 @@ TEST(LiteRtLmLibTest, RunLiteRtLmAsyncBenchmarkPrefillOverflowReturnsError) {
   settings.benchmark_prefill_tokens = 20;
   settings.benchmark_decode_tokens = 4;
 
+  const absl::Status benchmark_status = RunLiteRtLm(settings);
   EXPECT_THAT(
-      RunLiteRtLm(settings),
-      StatusIs(absl::StatusCode::kInvalidArgument,
+      benchmark_status,
+      StatusIs(absl::StatusCode::kResourceExhausted,
                testing::HasSubstr("Exceeding the maximum number of tokens")));
+  EXPECT_TRUE(IsContextLimitReachedError(benchmark_status));
 }
 
 // An Engine whose engine-wide `WaitUntilDone(timeout)` always reports that its
@@ -859,6 +941,183 @@ TEST(LiteRtLmLibTest, CreateEngineSettings_CustomBackendConfig) {
       {"other_custom_backend.num_threads", "64"}};
   EXPECT_THAT(CreateEngineSettings(settings),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+// Registers a stub executor backend with `traits` for the lifetime of the
+// object, then unregisters it so it does not leak into the process-global
+// `ExecutorBackendRegistry` used by other tests.
+class ScopedStubExecutorBackend {
+ public:
+  ScopedStubExecutorBackend(absl::string_view name, BackendTraits traits)
+      : name_(name) {
+    ExecutorBackendRegistry::Instance().Register(
+        name_,
+        [](const LlmExecutorSettings&,
+           ModelResources&) -> absl::StatusOr<std::unique_ptr<LlmExecutor>> {
+          return absl::UnimplementedError("stub");
+        },
+        std::move(traits));
+  }
+  ScopedStubExecutorBackend(const ScopedStubExecutorBackend&) = delete;
+  ScopedStubExecutorBackend& operator=(const ScopedStubExecutorBackend&) =
+      delete;
+  ~ScopedStubExecutorBackend() {
+    ABSL_CHECK_OK(ExecutorBackendRegistry::Instance().Unregister(name_));
+  }
+
+ private:
+  std::string name_;
+};
+
+TEST(LiteRtLmLibTest, CreateEngineSettings_CustomBackendNumCpuThreads) {
+  const ScopedStubExecutorBackend backend(
+      "custom_threads_backend",
+      BackendTraits{.accepted_common_options = {
+                        std::string(kCommonBackendOptionNumThreads)}});
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "custom_threads_backend";
+  settings.num_cpu_threads = 6;
+
+  // Without custom backend options, the count still becomes the `num_threads`
+  // option of the `CustomBackendConfig`.
+  ASSERT_OK_AND_ASSIGN(EngineSettings engine_settings,
+                       CreateEngineSettings(settings));
+  ASSERT_OK(engine_settings.GetMainExecutorSettings()
+                .GetBackendConfig<CustomBackendConfig>()
+                .status());
+  EXPECT_EQ(engine_settings.GetMainExecutorSettings().GetCustomBackendOption(
+                "num_threads"),
+            "6");
+
+  // With other custom backend options, both are kept.
+  settings.custom_backend_options = {
+      {"custom_threads_backend.max_clusters", "2"}};
+  ASSERT_OK_AND_ASSIGN(engine_settings, CreateEngineSettings(settings));
+  EXPECT_EQ(engine_settings.GetMainExecutorSettings().GetCustomBackendOption(
+                "num_threads"),
+            "6");
+  EXPECT_EQ(engine_settings.GetMainExecutorSettings().GetCustomBackendOption(
+                "max_clusters"),
+            "2");
+
+  // An explicit `num_threads` option wins.
+  settings.custom_backend_options = {
+      {"custom_threads_backend.num_threads", "64"}};
+  ASSERT_OK_AND_ASSIGN(engine_settings, CreateEngineSettings(settings));
+  EXPECT_EQ(engine_settings.GetMainExecutorSettings().GetCustomBackendOption(
+                "num_threads"),
+            "64");
+}
+
+TEST(LiteRtLmLibTest,
+     CreateEngineSettings_CustomBackendPreservesThreadsAndYnnpack) {
+  const ScopedStubExecutorBackend threads_only_backend(
+      "custom_threads_only_backend",
+      BackendTraits{.accepted_common_options = {
+                        std::string(kCommonBackendOptionNumThreads)}});
+  const ScopedStubExecutorBackend no_options_backend(
+      "custom_no_options_backend", BackendTraits{});
+  const ScopedStubExecutorBackend ynnpack_backend(
+      "custom_ynnpack_backend",
+      BackendTraits{.accepted_common_options = {
+                        std::string(kCommonBackendOptionNumThreads),
+                        std::string(kCommonBackendOptionEnableYnnpack)}});
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+
+  // Backends that only accept `num_threads` (e.g. `gemma_cpp`) get it
+  // forwarded without receiving an unsupported `enable_ynnpack`.
+  LiteRtLmSettings threads_only_settings;
+  threads_only_settings.model_path = model_path.string();
+  threads_only_settings.backend = "custom_threads_only_backend";
+  threads_only_settings.num_cpu_threads = 12;
+  threads_only_settings.enable_ynnpack = YnnpackMode::kOn;
+  threads_only_settings.custom_backend_options = {
+      {"custom_threads_only_backend.weights", "q4_0"}};
+  ASSERT_OK_AND_ASSIGN(EngineSettings threads_only_engine_settings,
+                       CreateEngineSettings(threads_only_settings));
+  EXPECT_EQ(threads_only_engine_settings.GetMainExecutorSettings()
+                .GetCustomBackendOption("num_threads"),
+            "12");
+  EXPECT_EQ(threads_only_engine_settings.GetMainExecutorSettings()
+                .GetCustomBackendOption("enable_ynnpack"),
+            std::nullopt);
+
+  // Backends that accept no common options (e.g. `tensor_api_gpu`) receive
+  // neither.
+  LiteRtLmSettings no_options_settings = threads_only_settings;
+  no_options_settings.backend = "custom_no_options_backend";
+  no_options_settings.custom_backend_options = {};
+  ASSERT_OK_AND_ASSIGN(EngineSettings no_options_engine_settings,
+                       CreateEngineSettings(no_options_settings));
+  EXPECT_EQ(no_options_engine_settings.GetMainExecutorSettings()
+                .GetCustomBackendOption("num_threads"),
+            std::nullopt);
+  EXPECT_EQ(no_options_engine_settings.GetMainExecutorSettings()
+                .GetCustomBackendOption("enable_ynnpack"),
+            std::nullopt);
+
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "custom_ynnpack_backend";
+  settings.num_cpu_threads = 12;
+  settings.enable_ynnpack = YnnpackMode::kOn;
+  settings.custom_backend_options = {
+      {"custom_ynnpack_backend.weights", "q4_0"}};
+
+  ASSERT_OK_AND_ASSIGN(EngineSettings engine_settings,
+                       CreateEngineSettings(settings));
+  const auto& main_settings = engine_settings.GetMainExecutorSettings();
+  EXPECT_EQ(main_settings.GetCustomBackendOption("weights"), "q4_0");
+  EXPECT_EQ(main_settings.GetCustomBackendOption("num_threads"), "12");
+  EXPECT_EQ(main_settings.GetCustomBackendOption("enable_ynnpack"), "true");
+
+  // Without other custom backend options, both are still forwarded.
+  settings.custom_backend_options = {};
+  ASSERT_OK_AND_ASSIGN(EngineSettings no_custom_options_settings,
+                       CreateEngineSettings(settings));
+  EXPECT_EQ(no_custom_options_settings.GetMainExecutorSettings()
+                .GetCustomBackendOption("num_threads"),
+            "12");
+  EXPECT_EQ(no_custom_options_settings.GetMainExecutorSettings()
+                .GetCustomBackendOption("enable_ynnpack"),
+            "true");
+
+  // Explicit custom option takes precedence over `num_cpu_threads`.
+  settings.custom_backend_options = {
+      {"custom_ynnpack_backend.weights", "q4_0"},
+      {"custom_ynnpack_backend.num_threads", "6"}};
+  ASSERT_OK_AND_ASSIGN(EngineSettings override_settings,
+                       CreateEngineSettings(settings));
+  EXPECT_EQ(override_settings.GetMainExecutorSettings().GetCustomBackendOption(
+                "num_threads"),
+            "6");
+
+  // `kAuto` is forwarded as "auto".
+  settings.custom_backend_options = {
+      {"custom_ynnpack_backend.weights", "q4_0"}};
+  settings.enable_ynnpack = YnnpackMode::kAuto;
+  ASSERT_OK_AND_ASSIGN(EngineSettings auto_settings,
+                       CreateEngineSettings(settings));
+  EXPECT_EQ(auto_settings.GetMainExecutorSettings().GetCustomBackendOption(
+                "enable_ynnpack"),
+            "auto");
+
+  // Explicit custom option takes precedence over `enable_ynnpack`.
+  settings.enable_ynnpack = YnnpackMode::kOn;
+  settings.custom_backend_options = {
+      {"custom_ynnpack_backend.weights", "q4_0"},
+      {"custom_ynnpack_backend.enable_ynnpack", "false"}};
+  ASSERT_OK_AND_ASSIGN(EngineSettings ynnpack_override_settings,
+                       CreateEngineSettings(settings));
+  EXPECT_EQ(ynnpack_override_settings.GetMainExecutorSettings()
+                .GetCustomBackendOption("enable_ynnpack"),
+            "false");
 }
 
 TEST(LiteRtLmLibTest, CreateEngineSettings_GpuConfig) {
@@ -1369,8 +1628,7 @@ TEST(LiteRtLmLibTest, CreateEngineSettingsAppendChunksValidation) {
               StatusIs(absl::StatusCode::kInvalidArgument));
 
   // test_lm.litertlm's default template does not support incremental prefill.
-  EXPECT_THAT(RunLiteRtLm(valid),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(RunLiteRtLm(valid), StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(LiteRtLmLibTest, LogMultiPrefillBenchmarkMetricsToLogSink) {
@@ -1410,16 +1668,14 @@ TEST(LiteRtLmLibTest, LogMultiPrefillBenchmarkMetricsToLogSink) {
   ASSERT_TRUE(log_file.is_open());
   const std::string log_contents((std::istreambuf_iterator<char>(log_file)),
                                  std::istreambuf_iterator<char>());
-  EXPECT_THAT(
-      log_contents,
-      testing::HasSubstr(
-          "] Benchmark flags: "
-          "benchmark_prefill_tokens=256,benchmark_decode_tokens=256,"
-          "backend=gpu,append_chunks=4\n"));
+  EXPECT_THAT(log_contents,
+              testing::HasSubstr(
+                  "] Benchmark flags: "
+                  "benchmark_prefill_tokens=256,benchmark_decode_tokens=256,"
+                  "backend=gpu,append_chunks=4\n"));
   for (int i = 0; i < 5; ++i) {
-    EXPECT_THAT(
-        log_contents,
-        testing::HasSubstr(absl::StrCat("] Prefill speed turn ", i, ": ")));
+    EXPECT_THAT(log_contents, testing::HasSubstr(absl::StrCat(
+                                  "] Prefill speed turn ", i, ": ")));
   }
   EXPECT_THAT(log_contents, testing::HasSubstr("] Decode speed turn 0: "));
   EXPECT_THAT(log_contents,
@@ -1472,13 +1728,12 @@ TEST(LiteRtLmLibTest, RunSingleTurnConversationWithAppendChunks) {
     SCOPED_TRACE(absl::StrCat("async=", async_mode));
     LiteRtLmSettings settings = base_settings;
     settings.async = async_mode;
-    ASSERT_OK_AND_ASSIGN(
-        const ConversationConfig config,
-        ConversationConfig::Builder()
-            .SetSessionConfig(session_config)
-            .SetOverwritePromptTemplate(
-                PromptTemplate(kMultiPrefillTestTemplate))
-            .Build(*engine));
+    ASSERT_OK_AND_ASSIGN(const ConversationConfig config,
+                         ConversationConfig::Builder()
+                             .SetSessionConfig(session_config)
+                             .SetOverwritePromptTemplate(
+                                 PromptTemplate(kMultiPrefillTestTemplate))
+                             .Build(*engine));
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<Conversation> conversation,
                          Conversation::Create(*engine, config));
 
@@ -1504,6 +1759,30 @@ TEST(LiteRtLmLibTest, RunSingleTurnConversationWithAppendChunks) {
                          benchmark_info.GetDecodeTurn(0));
     EXPECT_EQ(decode_turn.num_tokens, 4);
   }
+}
+
+TEST(LiteRtLmLibTest, RunLiteRtLm_EnableThinking) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "cpu";
+  settings.disable_cache = true;
+  settings.max_num_tokens = 32;
+
+  // Default (std::nullopt) leaves thinking_config unset to use model default.
+  EXPECT_EQ(settings.enable_thinking, std::nullopt);
+  EXPECT_OK(RunLiteRtLm(settings));
+
+  // Explicitly enabled.
+  settings.enable_thinking = true;
+  EXPECT_OK(RunLiteRtLm(settings));
+
+  // Explicitly disabled.
+  settings.enable_thinking = false;
+  EXPECT_OK(RunLiteRtLm(settings));
 }
 
 }  // namespace

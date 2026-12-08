@@ -499,7 +499,7 @@ export class ModelLoaderService {
 
       if (this.engine) {
         try {
-          await this.engine.delete();
+          await this.engine.close();
         } catch (e) {
         }
         this.engine = null;

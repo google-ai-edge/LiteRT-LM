@@ -22,16 +22,14 @@
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/base/nullability.h"  // from @com_google_absl
-#include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
-#include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
-#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "omni/base/io_types.h"
 #include "omni/base/model_resources.h"
 #include "omni/base/stage.h"
+#include "omni/leased_session.h"
 #include "omni/multi_staged_session.h"
 #include "omni/omni_engine.h"
 #include "omni/omni_session.h"
@@ -51,26 +49,6 @@ lm::proto::Any2AnySessionConfig ResolveAny2AnySessionConfig(
   return resolved;
 }
 
-class LeasedAny2AnySession : public MultiStagedSession {
- public:
-  LeasedAny2AnySession(std::vector<std::unique_ptr<internal::StageBase>> stages,
-                       Stage<Output>* absl_nonnull output_stage,
-                       ::litert::lm::ThreadPool* absl_nullable thread_pool,
-                       std::shared_ptr<std::atomic<bool>> active_session)
-      : MultiStagedSession(std::move(stages), output_stage, thread_pool),
-        active_session_(std::move(active_session)) {}
-
-  ~LeasedAny2AnySession() override {
-    Reset();
-    if (active_session_ != nullptr) {
-      active_session_->store(false, std::memory_order_release);
-    }
-  }
-
- private:
-  std::shared_ptr<std::atomic<bool>> active_session_;
-};
-
 }  // namespace
 
 Any2AnySessionFactory::Any2AnySessionFactory(
@@ -84,7 +62,7 @@ Any2AnySessionFactory::Any2AnySessionFactory(
       metadata_(metadata),
       available_voices_(std::move(available_voices)),
       model_resources_(std::move(model_resources)),
-      thread_pool_(std::make_unique<lm::ThreadPool>(
+      thread_pool_(std::make_shared<lm::ThreadPool>(
           "any2any_engine_pool",
           settings.num_threads > 0 ? settings.num_threads : 4)) {}
 
@@ -175,50 +153,22 @@ LeasedAny2AnySessionFactory::CreateWithInputSource(
     return absl::FailedPreconditionError("ComponentBuilder must not be null.");
   }
 
-  bool expected = false;
-  if (!active_session_->compare_exchange_strong(expected, true,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_relaxed)) {
-    const absl::string_view display_name =
-        model_display_name_.empty() ? absl::string_view("Any2Any")
-                                    : absl::string_view(model_display_name_);
-    return absl::FailedPreconditionError(
-        absl::StrCat("Another ", display_name,
-                     " session is already active on this engine."));
-  }
-  bool lease_transferred = false;
-  absl::Cleanup release_lease = [&] {
-    if (!lease_transferred) {
-      active_session_->store(false, std::memory_order_release);
-    }
-  };
-
   lm::proto::Any2AnySessionConfig effective =
       MergeSessionConfig(session_config);
   if (input_source == nullptr) {
     input_source = std::make_unique<PushInputSource>();
   }
 
-  std::vector<std::unique_ptr<internal::StageBase>> stages;
-  ABSL_ASSIGN_OR_RETURN(Stage<Output> * output_stage,
-                        component_builder_(effective, std::move(input_source),
-                                           model_resources(), stages));
-  if (output_stage == nullptr) {
-    return absl::InternalError("Output stage must not be null.");
-  }
-  if (stages.empty() || stages.back().get() != output_stage) {
-    return absl::InternalError(
-        "Component builder must append output stage as the final stage.");
-  }
-  for (const std::unique_ptr<internal::StageBase>& stage : stages) {
-    if (stage == nullptr) {
-      return absl::InternalError("Pipeline stages must not contain null.");
-    }
-  }
-
-  lease_transferred = true;
-  return std::make_unique<LeasedAny2AnySession>(std::move(stages), output_stage,
-                                                thread_pool(), active_session_);
+  const absl::string_view display_name =
+      model_display_name_.empty() ? absl::string_view("Any2Any")
+                                  : absl::string_view(model_display_name_);
+  return CreateLeasedMultiStagedSession(
+      active_session_, display_name, model_resources(), /*tokenizer=*/nullptr,
+      shared_thread_pool(),
+      [&](std::vector<std::unique_ptr<internal::StageBase>>& stages) {
+        return component_builder_(effective, std::move(input_source),
+                                  model_resources(), stages);
+      });
 }
 
 }  // namespace litert::omni::any2any

@@ -23,6 +23,39 @@ cc_library(
 )
 
 cc_library(
+    name = "custom_model_utils",
+    hdrs = ["custom_model_utils.h"],
+    deps = [
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_protobuf//:protobuf_lite",
+    ],
+)
+
+cc_test(
+    name = "custom_model_utils_test",
+    srcs = ["custom_model_utils_test.cc"],
+    deps = [
+        ":custom_model_utils",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "//runtime/proto:any2any_metadata_cc_proto",
+        "//runtime/proto:any2any_model_type_cc_proto",
+        "//runtime/proto:image_gen_model_type_cc_proto",
+        "//runtime/proto:speech2text_metadata_cc_proto",
+        "//runtime/proto:speech2text_model_type_cc_proto",
+        "//runtime/proto:text2image_metadata_cc_proto",
+        "//runtime/proto:text2speech_metadata_cc_proto",
+        "//runtime/proto:text2speech_model_type_cc_proto",
+        "//support/util:test_utils",
+    ],
+)
+
+cc_library(
     name = "model_resources",
     srcs = ["model_resources.cc"],
     hdrs = ["model_resources.h"],
@@ -101,6 +134,7 @@ cc_library(
         ":litert_lm_engine_runner",
         ":litert_lm_runner",
         ":model_cache",
+        ":model_resources",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/memory",
@@ -121,6 +155,7 @@ cc_library(
         "@litert//litert/cc:litert_tensor_buffer",
         "@litert//litert/cc/options:litert_cpu_options",
         "@litert//litert/cc/options:litert_gpu_options",
+        "@litert//litert/cc/options:litert_runtime_options",
         "@litert//litert/experimental/custom_ops/bidirectional_lstm:bidirectional_lstm_custom_op",
         "//omni:omni_engine_header",
         "//runtime/components:model_resources",
@@ -142,6 +177,7 @@ cc_library(
         "//runtime/util:scoped_file",
         "//support/tokenizer",
         "//support/util:convert_tensor_buffer",
+        "@litert//tflite/delegates/xnnpack:xnnpack_delegate_hdrs_only",
     ] + select({
         "//build_config:disable_huggingface_tokenizer": [
             "//support/tokenizer:huggingface_tokenizer_noop",
@@ -157,10 +193,13 @@ cc_test(
     srcs = ["model_utils_test.cc"],
     deps = [
         ":model_cache",
+        ":model_resources",
         ":model_utils",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@litert//litert/cc:litert_common",
         "@litert//litert/cc:litert_element_type",
         "@litert//litert/cc:litert_environment",
@@ -169,14 +208,20 @@ cc_test(
         "@litert//litert/cc:litert_ranked_tensor_type",
         "@litert//litert/cc:litert_tensor_buffer",
         "@litert//litert/cc:litert_tensor_buffer_types",
+        "@litert//litert/cc/options:litert_cpu_options",
         "@litert//litert/cc/options:litert_google_tensor_options",
         "@litert//litert/cc/options:litert_qualcomm_options",
         "//omni:omni_engine_header",
+        "//omni/testing:test_bundle_utils",
+        "//runtime/components:model_resources",
         "//runtime/core:engine_advanced_impl",  # buildcleaner: keep
         "//runtime/executor:executor_settings_base",
         "//runtime/proto:llm_metadata_cc_proto",
         "//runtime/proto:speech2text_metadata_cc_proto",
+        "//runtime/proto:text2image_metadata_cc_proto",
         "//support/util:test_utils",
+        "@litert//tflite/delegates/xnnpack:xnnpack_delegate_hdrs_only",
+        "@litert//tflite/schema:schema_fbs",
     ],
 )
 

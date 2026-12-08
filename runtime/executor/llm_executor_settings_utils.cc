@@ -37,7 +37,9 @@
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/ynnpack_mode.h"
+#include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/util/file_util.h"
+#include "runtime/util/model_type_utils.h"
 #include "runtime/util/status_macros.h"
 
 namespace litert::lm {
@@ -48,6 +50,21 @@ namespace {
 constexpr int kDefaultNumThreadsToUpload = 2;
 constexpr int kDefaultNumThreadsToCompile = 1;
 constexpr int kDefaultNumStepsOfCommandBufferPreparations = 2;
+
+// Only YnnpackMode::kAuto uses it, in builds that have YNNPACK.
+#if defined(LITERT_HAS_YNNPACK)
+// Best-effort executor-level guard for direct executor callers: only returns
+// true when LlmMetadata explicitly marks the model as Gemma. Missing metadata
+// or unset llm_model_type intentionally fails open here; the engine-level
+// override in EngineSettings::MaybeUpdateAndValidate is the primary guard and
+// also handles legacy bundles whose model type is inferred from the tokenizer.
+bool IsGemmaModelResources(ModelResources& resources) {
+  auto metadata = resources.GetLlmMetadata();
+  return metadata.ok() && *metadata != nullptr &&
+         (*metadata)->has_llm_model_type() &&
+         IsGemmaModel((*metadata)->llm_model_type());
+}
+#endif  // defined(LITERT_HAS_YNNPACK)
 
 }  // namespace
 
@@ -271,6 +288,8 @@ absl::StatusOr<litert::Options> CreateCompilationOptions(
                               compilation_options.GetRuntimeOptions());
       runtime_options.SetDisableDelegateClustering(
           advanced_settings.disable_delegate_clustering);
+      ABSL_RETURN_IF_ERROR(
+          SetAppleCoreAiOptions(executor_settings, compilation_options));
       compilation_options.SetHardwareAccelerators(HwAccelerators::kNpu |
                                                   HwAccelerators::kCpu);
       break;
@@ -290,10 +309,18 @@ absl::StatusOr<litert::Options> CreateCompilationOptions(
       } else if (cpu_config.enable_ynnpack == YnnpackMode::kOff) {
         enable_ynnpack = false;
       } else if (cpu_config.enable_ynnpack == YnnpackMode::kAuto) {
+        // LiteRT fails to compile the model when YNNPACK is requested and not
+        // linked, so auto mode enables YNNPACK only in builds that have it.
+#if defined(LITERT_HAS_YNNPACK)
         // Without the model resources, the model can't be inspected, so leave
-        // YNNPACK disabled.
-        enable_ynnpack =
-            resources != nullptr && ModelResourcesContainSdpa(*resources);
+        // YNNPACK disabled. Also keep YNNPACK disabled for Gemma models and
+        // models containing odml.fused_sdpa_cache_update.
+        if (resources != nullptr && !IsGemmaModelResources(*resources)) {
+          const ModelSdpaOps sdpa_ops = GetModelResourcesSdpaOps(*resources);
+          enable_ynnpack =
+              sdpa_ops.has_sdpa && !sdpa_ops.has_fused_sdpa_cache_update;
+        }
+#endif  // defined(LITERT_HAS_YNNPACK)
       }
       cpu_compilation_options.SetEnableYNNPack(enable_ynnpack);
       auto weight_cache_file = executor_settings.GetWeightCacheFile(

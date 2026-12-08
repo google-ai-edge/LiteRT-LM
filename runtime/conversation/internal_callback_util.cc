@@ -35,6 +35,7 @@
 #include "runtime/conversation/model_data_processor/model_data_processor.h"
 #include "runtime/engine/io_types.h"
 #include "runtime/executor/executor_stats.h"
+#include "runtime/util/status_macros.h"
 
 namespace litert::lm {
 namespace {
@@ -57,6 +58,16 @@ size_t SuffixPrefixOverlap(absl::string_view a, absl::string_view b) {
   return 0;
 };
 
+// Returns true if a `ModelDataProcessor::ToMessage` result has any content item
+// or tool call to stream.
+bool HasStreamingPayload(const Message& message) {
+  auto has_non_empty_array = [&message](const char* key) {
+    auto it = message.find(key);
+    return it != message.end() && it->is_array() && !it->empty();
+  };
+  return has_non_empty_array("tool_calls") || has_non_empty_array("content");
+}
+
 // Sends standard text and tool calls to the user callback. The text and/or tool
 // calls are first wrapped in a Message object via
 // `model_data_processor.ToMessage` before being sent.
@@ -67,8 +78,14 @@ void SendMessage(
   if (text.empty()) {
     return;
   }
-  auto message = model_data_processor.ToMessage(
+  absl::StatusOr<Message> message = model_data_processor.ToMessage(
       Responses(TaskState::kProcessing, {std::string(text)}), processor_args);
+  // Non-empty text can still produce a message with no content or tool calls
+  // (just `{"role": "assistant"}`) when `ToMessage` strips a tool-call fence
+  // whose body is empty or parses to zero tool calls.
+  if (message.ok() && !HasStreamingPayload(*message)) {
+    return;
+  }
   user_callback(std::move(message));
 }
 
@@ -312,8 +329,13 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
       return;
     }
 
-    if (responses->GetTaskState() == TaskState::kFailed ||
-        responses->GetTaskState() == TaskState::kDependentTaskFailed) {
+    if (responses->GetTaskState() == TaskState::kDependentTaskFailed) {
+      user_callback(DependentTaskFailedError(
+          absl::StrCat("Task failed with state: ",
+                       static_cast<int>(responses->GetTaskState()))));
+      return;
+    }
+    if (responses->GetTaskState() == TaskState::kFailed) {
       user_callback(absl::InternalError(
           absl::StrCat("Task failed with state: ",
                        static_cast<int>(responses->GetTaskState()))));
@@ -325,7 +347,7 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
         if (cancel_callback) {
           cancel_callback();
         }
-        user_callback(absl::ResourceExhaustedError(
+        user_callback(ContextLimitReachedError(
             "Max number of tokens reached, context window out of bounds"));
         return;
       }

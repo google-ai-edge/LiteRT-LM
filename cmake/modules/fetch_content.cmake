@@ -14,6 +14,12 @@
 
 include(FetchContent)
 
+if(WIN32)
+  # Pre-seeds options of the dependencies below: Windows has no system zlib,
+  # and every archive must be static and use the DLL C runtime.
+  include("${LITERTLM_MODULES_DIR}/windows_fetch_content.cmake")
+endif()
+
 # --- ANTLR ---
 set(LITERTLM_ANTLR_SRC_DIR 
   ${CMAKE_BINARY_DIR}/_deps/antlr_lib-src/runtime/Cpp/runtime/src 
@@ -85,6 +91,31 @@ FetchContent_Declare(
 )
 FetchContent_Populate(llguidance)
 
+# --- ZLIB ---
+# Declared before LibPNG and MiniZip so FindZLIB resolves to the bundled target
+# on platforms without a system zlib (e.g. Windows).
+set(LITERTLM_ZLIB_SRC_DIR ${LITERTLM_THIRD_PARTY_DIR}/zlib CACHE PATH "Path to zlib source directory")
+set(LITERTLM_ZLIB_TAG "v1.3.2" CACHE STRING "ZLIB git tag")
+FetchContent_Declare(
+  zlib_lib
+  GIT_REPOSITORY https://github.com/madler/zlib
+  GIT_TAG ${LITERTLM_ZLIB_TAG}
+  GIT_SHALLOW true
+  SOURCE_DIR ${LITERTLM_ZLIB_SRC_DIR}
+)
+block()
+  set(BUILD_SHARED_LIBS OFF)
+  FetchContent_MakeAvailable(zlib_lib)
+endblock()
+if(TARGET zlibstatic)
+  add_library(zlib_lib ALIAS zlibstatic)
+elseif(TARGET zlib)
+  add_library(zlib_lib ALIAS zlib)
+endif()
+if(WIN32)
+  litertlm_windows_setup_zlib()
+endif()
+
 # --- LibPNG ---
 set(LITERTLM_LIBPNG_SRC_DIR ${LITERTLM_THIRD_PARTY_DIR}/libpng CACHE PATH "Path to libpng source directory")
 set(LITERTLM_LIBPNG_TAG "v1.6.40" CACHE STRING "LibPNG git tag")
@@ -101,15 +132,9 @@ block()
   set(PNG_EXECUTABLES OFF)
   set(SKIP_INSTALL_ALL ON)
 
-  # Handle ZLIB dependency injection for PNG
-  if(TARGET zlib)
-    get_target_property(ZLIB_INCLUDE_DIR zlib INTERFACE_INCLUDE_DIRECTORIES)
-    set(ZLIB_LIBRARY zlib)
-  elseif(TARGET zlibstatic)
-    get_target_property(ZLIB_INCLUDE_DIR zlibstatic INTERFACE_INCLUDE_DIRECTORIES)
-    set(ZLIB_LIBRARY zlibstatic)
-  endif()
-
+  # On Windows, litertlm_windows_setup_zlib() pre-seeds ZLIB_LIBRARY and
+  # ZLIB_INCLUDE_DIR in the cache so FindZLIB resolves to bundled zlibstatic.
+  # Non-Windows platforms continue using FindZLIB's system/sysroot lookup.
   FetchContent_MakeAvailable(libpng_lib)
 endblock()
 if(TARGET png_static)
@@ -256,7 +281,7 @@ endif()
 # --- Highway (portable SIMD with runtime dispatch) ---
 set(LITERTLM_HIGHWAY_SRC_DIR ${LITERTLM_THIRD_PARTY_DIR}/highway CACHE PATH "Path to highway source directory")
 # Keep in sync with the `highway` http_archive in the Bazel WORKSPACE.
-set(LITERTLM_HIGHWAY_TAG "1.3.0" CACHE STRING "Highway git tag")
+set(LITERTLM_HIGHWAY_TAG "1.4.0" CACHE STRING "Highway git tag")
 FetchContent_Declare(
   highway_lib
   GIT_REPOSITORY https://github.com/google/highway
@@ -274,26 +299,6 @@ block()
 endblock()
 if(TARGET hwy)
   add_library(highway_lib ALIAS hwy)
-endif()
-
-# --- ZLIB ---
-set(LITERTLM_ZLIB_SRC_DIR ${LITERTLM_THIRD_PARTY_DIR}/zlib CACHE PATH "Path to zlib source directory")
-set(LITERTLM_ZLIB_TAG "master" CACHE STRING "ZLIB git tag")
-FetchContent_Declare(
-  zlib_lib
-  GIT_REPOSITORY https://github.com/madler/zlib
-  GIT_TAG ${LITERTLM_ZLIB_TAG}
-  GIT_SHALLOW true
-  SOURCE_DIR ${LITERTLM_ZLIB_SRC_DIR}
-)
-block()
-  set(BUILD_SHARED_LIBS OFF)
-  FetchContent_MakeAvailable(zlib_lib)
-endblock()
-if(TARGET zlibstatic)
-  add_library(zlib_lib ALIAS zlibstatic)
-elseif(TARGET zlib)
-  add_library(zlib_lib ALIAS zlib)
 endif()
 
 # --- Path Exports ---

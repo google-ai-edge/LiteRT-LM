@@ -214,6 +214,8 @@ class ConversationTests: XCTestCase {
     default:
       XCTFail("Response should be text but received \(response.contents[0])")
     }
+    // The response ends the turn.
+    XCTAssertNotNil(response.finishReason)
   }
 
   func testSendMessageStream() async throws {
@@ -221,16 +223,19 @@ class ConversationTests: XCTestCase {
     XCTAssertTrue(conversation.isAlive)
 
     let message = Message("How are you")
-    var accumulatedText = ""
-    var chunkCount = 0
+    var chunks: [Message] = []
 
     for try await chunk in conversation.sendMessageStream(message) {
-      chunkCount += 1
-      accumulatedText += chunk.toString
+      chunks.append(chunk)
     }
-    XCTAssertEqual(chunkCount, 6)
-    XCTAssertEqual(accumulatedText, "stöstöstöstöstö mengenal")
-
+    XCTAssertEqual(chunks.count, 7)
+    XCTAssertEqual(chunks.map(\.toString).joined(), "stöstöstöstöstö mengenal")
+    // Only the last element, which has no content, ends the turn.
+    XCTAssertTrue(chunks.dropLast().allSatisfy { $0.finishReason == nil })
+    let endOfTurn = try XCTUnwrap(chunks.last)
+    XCTAssertTrue(endOfTurn.contents.isEmpty)
+    XCTAssertEqual(endOfTurn.role, .model)
+    XCTAssertNotNil(endOfTurn.finishReason)
   }
 
   func testSendMessageStreamAndCancel() async throws {
@@ -269,6 +274,19 @@ class ConversationTests: XCTestCase {
         "Expected LiteRTLMError.conversation(.invalidResponse(...)) containing 'CANCELLED', but got: \(String(describing: didReceiveError))"
       )
     }
+  }
+
+  func testFailedStreamHasNoEndOfTurn() async throws {
+    let conversation = try await self.engine.createConversation(with: ConversationConfig())
+    let stream = conversation.sendMessageStream(Message("Hello"))
+    try conversation.cancel()
+
+    do {
+      for try await chunk in stream {
+        XCTAssertNil(chunk.finishReason)
+      }
+      XCTFail("Stream should have thrown an error.")
+    } catch {}
   }
 
   func testBenchmarkInfoOnEmptyConversation() async throws {
@@ -432,6 +450,29 @@ class ConversationTests: XCTestCase {
     let rendered = try conversation.renderPrefaceIntoString()
     XCTAssertFalse(rendered.isEmpty)
     XCTAssertTrue(rendered.contains("You are a helpful assistant"))
+  }
+
+  func testCreateConversationWithBothKindsOfTools() async throws {
+    let template = """
+      {%- for tool in tools -%}{{- tool | tojson -}}{%- endfor -%}
+      {%- for message in messages -%}{{- message.content[0].text -}}{%- endfor -%}
+      """
+    let config = ConversationConfig(
+      systemMessage: Message("You are a helpful assistant."),
+      tools: [WeatherOpenApiTool(), TimeTool()], chatTemplate: template)
+    let conversation = try await self.engine.createConversation(with: config)
+
+    let rendered = try conversation.renderPrefaceIntoString()
+    // The OpenApiTool comes first, so the first of each key is in its description, whose keys
+    // keep the order they are written in.
+    let keys = ["\"type\"", "\"function\"", "\"name\"", "\"description\"", "\"parameters\""]
+    let positions = try keys.map { try XCTUnwrap(rendered.range(of: $0), "\($0) in \(rendered)") }
+    XCTAssertEqual(
+      positions.map(\.lowerBound), positions.map(\.lowerBound).sorted(), "key order: \(rendered)")
+    let weather = try XCTUnwrap(rendered.range(of: "get_weather"), rendered)
+    let time = try XCTUnwrap(rendered.range(of: "get_time"), rendered)
+    XCTAssertLessThan(weather.lowerBound, time.lowerBound, "list order: \(rendered)")
+    XCTAssertTrue(rendered.contains("You are a helpful assistant."))
   }
 
   func testSendMessageWithRepetitionPenalty() async throws {
@@ -856,6 +897,48 @@ class ConversationTests: XCTestCase {
     try await assertNextConversationAnswers(on: localEngine)
   }
 
+  func testStreamHandsToolCallsToCallerWithoutAutomaticToolCalling() async throws {
+    // swift-format-ignore
+    let modelResource =
+      "runtime/testdata/fake_gemma4.litertlm"
+    let localEngine = Engine(
+      engineConfig: try EngineConfig(
+        modelPath: testDataPath(forResource: modelResource),
+        maxNumTokens: 160,
+        cacheDir: NSTemporaryDirectory()
+      )
+    )
+    try await localEngine.initialize()
+    let toolCall = ToolCall(name: CountingTool.name, id: "", arguments: [:])
+    let conversation = try await localEngine.createConversation(
+      with: ConversationConfig(
+        initialMessages: [
+          Message("Hello"),
+          Message(contents: [], role: .model, toolCalls: [toolCall]),
+        ],
+        tools: [CountingTool()],
+        automaticToolCalling: false,
+        enableResponseFormat: true))
+    defer { withExtendedLifetime(conversation) {} }
+    CountingTool.runs = 0
+
+    // With automatic tool calling off, the stream hands the model's tool call to the caller
+    // as its last message and ends.
+    let stream = conversation.sendMessageStream(
+      Message(contents: [.toolResponse(name: CountingTool.name, response: "done")], role: .tool),
+      responseFormat: ResponseFormat.regex(
+        pattern: "<\\|tool_call>call:counting\\{\\}<tool_call\\|>"))
+    var messages: [Message] = []
+    for try await message in stream {
+      messages.append(message)
+    }
+
+    let toolCalls = messages.flatMap(\.toolCalls)
+    XCTAssertEqual(toolCalls.map(\.name), [CountingTool.name])
+    XCTAssertEqual(CountingTool.runs, 0)
+    try await assertNextConversationAnswers(on: localEngine)
+  }
+
   func testCloneConversationSucceeds() async throws {
     let template = """
       {{ bos_token }}{% for message in messages %}{{ message.content[0].text }}{% endfor %}
@@ -900,4 +983,21 @@ class ConversationTests: XCTestCase {
     let response = try await cloned.sendMessage(Message("world"), maxOutputTokens: 2)
     XCTAssertFalse(response.contents.isEmpty)
   }
+}
+
+struct WeatherOpenApiTool: OpenApiTool {
+  let description = """
+    {"name": "get_weather", "description": "Get the weather for a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}
+    """
+
+  func getToolDescriptionJsonString() -> String { description }
+
+  func execute(paramsJsonString: String) async throws -> String { #"{"weather": "sunny"}"# }
+}
+
+struct TimeTool: Tool {
+  static let name = "get_time"
+  static let description = "Get the current time."
+
+  func run() async throws -> Any { "12:00" }
 }

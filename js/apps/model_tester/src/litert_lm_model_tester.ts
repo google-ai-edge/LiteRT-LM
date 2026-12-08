@@ -164,7 +164,7 @@ export class LitertLmModelTester extends LitElement {
     this.statusMessage = 'Loading model...';
     try {
       if (this.engine) {
-        await this.engine.delete();
+        await this.engine.close();
         this.engine = undefined;
       }
 

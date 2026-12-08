@@ -251,6 +251,82 @@ final class ToolTests: XCTestCase {
     XCTAssertEqual(result as? [String: Int], ["a": 1, "b": 2])
   }
 
+  // MARK: - OpenApiTool
+
+  func testToolsDescriptionConversion_openApiToolKeptAsWritten() throws {
+    let toolManager = try ToolManager(tools: [AddNumbersOpenApiTool()])
+    XCTAssertEqual(
+      toolManager.toolsJsonDescription,
+      #"[{"type":"function","function":"# + AddNumbersOpenApiTool.description + "}]")
+  }
+
+  func testToolsDescriptionConversion_bothKindsInListOrder() throws {
+    let sumList = """
+      {"type":"function","function":{"name":"sum_list","description":"Sums a list of integers.","parameters":{"type":"object","properties":{"numbers":{"type":"array","items":{"type":"integer"},"description":"List of integers to sum."}},"required":["numbers"]}}}
+      """
+    let addNumbers = #"{"type":"function","function":"# + AddNumbersOpenApiTool.description + "}"
+    try assertJsonEqual(
+      actual: try ToolManager(tools: [SumListTool(), AddNumbersOpenApiTool()]).toolsJsonDescription,
+      expected: "[\(sumList),\(addNumbers)]")
+    try assertJsonEqual(
+      actual: try ToolManager(tools: [AddNumbersOpenApiTool(), SumListTool()]).toolsJsonDescription,
+      expected: "[\(addNumbers),\(sumList)]")
+  }
+
+  func testToolManager_invalidOpenApiToolDescription() {
+    for description in ["not json", #"["addNumbers"]"#, #"{"description":"No name."}"#] {
+      XCTAssertThrowsError(
+        try ToolManager(tools: [DescriptionOnlyOpenApiTool(description: description)])
+      ) { error in
+        guard case .tool(.invalidDescription)? = error as? LiteRTLMError else {
+          return XCTFail("Expected LiteRTLMError.tool(.invalidDescription), got \(error)")
+        }
+        let prefix = "Invalid OpenAPI tool description. "
+        let message = error.localizedDescription
+        XCTAssertTrue(message.hasPrefix(prefix))
+        XCTAssertFalse(message.dropFirst(prefix.count).isEmpty)
+      }
+    }
+  }
+
+  func testToolManager_toolSchemaThatJsonCannotEncode() {
+    let tool = NonfiniteSchemaTool()
+    // JSON cannot encode NaN, so the description falls back to "{}" without crashing.
+    XCTAssertEqual(tool.getToolDescriptionJsonString(), "{}")
+
+    let tools: [ToolProtocol] = [tool]
+    XCTAssertThrowsError(try ToolManager(tools: tools)) { error in
+      guard case .tool(.invalidDescription)? = error as? LiteRTLMError else {
+        return XCTFail("Expected LiteRTLMError.tool(.invalidDescription), got \(error)")
+      }
+    }
+  }
+
+  func testToolManagerExecute_openApiTool() async throws {
+    // The name is used as written: unlike a `Tool`'s, it is not converted to snake_case.
+    let toolManager = try ToolManager(tools: [AddNumbersOpenApiTool()])
+    let result = try await toolManager.execute(
+      name: "addNumbers", arguments: ["numbers": [3.0, 4.5, 6.0]])
+    XCTAssertEqual(result as? String, #"{"sum":13.5}"#)
+  }
+
+  func testToolManagerExecute_openApiToolError() async throws {
+    let toolManager = try ToolManager(
+      tools: [DescriptionOnlyOpenApiTool(description: #"{"name":"fail"}"#)])
+    do {
+      _ = try await toolManager.execute(name: "fail", arguments: [:])
+      XCTFail("Expected the tool's error, but nothing was thrown.")
+    } catch is DescriptionOnlyOpenApiTool.Failure {
+      // Expected error
+    }
+  }
+
+  func testConversationConfigTakesToolTypedArray() {
+    // An array typed `[Tool]` still passes.
+    let typed: [Tool] = [SumListTool()]
+    XCTAssertTrue(ConversationConfig(tools: typed).tools.first is SumListTool)
+  }
+
   // MARK: - Helpers
 
   private func assertJsonEqual(
@@ -413,4 +489,46 @@ struct MapReturnTool: Tool {
   func run() async throws -> Any {
     return ["a": 1, "b": 2]
   }
+}
+
+struct AddNumbersOpenApiTool: OpenApiTool {
+  // Keys in the order the model should read them, which is not alphabetical.
+  static let description = """
+    {"name":"addNumbers","description":"Add all numbers.","parameters":{"type":"object","properties":{"numbers":{"type":"array","items":{"type":"number"},"description":"The list of numbers to sum."}},"required":["numbers"]}}
+    """
+
+  func getToolDescriptionJsonString() -> String { Self.description }
+
+  func execute(paramsJsonString: String) async throws -> String {
+    let params =
+      try JSONSerialization.jsonObject(with: Data(paramsJsonString.utf8)) as? [String: Any]
+    let numbers = params?["numbers"] as? [Double] ?? []
+    return #"{"sum":\#(numbers.reduce(0, +))}"#
+  }
+}
+
+struct DescriptionOnlyOpenApiTool: OpenApiTool {
+  struct Failure: Error {}
+
+  let description: String
+
+  func getToolDescriptionJsonString() -> String { description }
+
+  func execute(paramsJsonString: String) async throws -> String { throw Failure() }
+}
+
+private struct NonfiniteSchemaParameter: ToolParameterValue {
+  static func getJsonSchema() -> [String: Any] {
+    ["type": "number", "default": Double.nan]
+  }
+}
+
+private struct NonfiniteSchemaTool: Tool {
+  static let name = "nonfinite_schema"
+  static let description = "A tool with a nonfinite value in its schema."
+
+  @ToolParam(description: "A number.")
+  var value: NonfiniteSchemaParameter
+
+  func run() async throws -> Any { () }
 }

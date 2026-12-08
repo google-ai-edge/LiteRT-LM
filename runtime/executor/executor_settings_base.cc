@@ -14,7 +14,6 @@
 
 #include "runtime/executor/executor_settings_base.h"
 
-#include <initializer_list>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -36,6 +35,7 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/strings/strip.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_common.h"  // from @litert
 #include "runtime/util/data_stream.h"
 #include "runtime/util/file_util.h"
@@ -79,24 +79,30 @@ constexpr CacheModel kAllCacheModels[] = {
     CacheModel::kTextEncoder,
 };
 
+constexpr absl::string_view kWeightBackendSuffixes[] = {
+    ExecutorSettingsBase::kXnnpackCacheSuffix,
+    ExecutorSettingsBase::kMlDriftWeightCacheSuffix,
+    ExecutorSettingsBase::kDefaultWeightCacheSuffix,
+};
+
+constexpr absl::string_view kProgramBackendSuffixes[] = {
+    ExecutorSettingsBase::kMlDriftCacheSuffix,
+    ExecutorSettingsBase::kDefaultProgramCacheSuffix,
+};
+
 // Returns the model a cache `suffix` belongs to, from the name in front of the
 // backend suffix, e.g. kMtpDrafter for ".mtp_drafter_mldrift_weight_cache.bin".
 // Returns std::nullopt if the name isn't a known model.
 std::optional<CacheModel> GetCacheModel(absl::string_view suffix,
                                         CacheFileKind kind) {
-  const std::initializer_list<absl::string_view> backend_suffixes =
+  const absl::Span<const absl::string_view> backend_suffixes =
       kind == CacheFileKind::kWeight
-          ? std::initializer_list<
-                absl::string_view>{ExecutorSettingsBase::kXnnpackCacheSuffix,
-                                   ExecutorSettingsBase::
-                                       kMlDriftWeightCacheSuffix,
-                                   ExecutorSettingsBase::
-                                       kDefaultWeightCacheSuffix}
-          : std::initializer_list<absl::string_view>{
-                ExecutorSettingsBase::kMlDriftCacheSuffix,
-                ExecutorSettingsBase::kDefaultProgramCacheSuffix};
+          ? absl::MakeConstSpan(kWeightBackendSuffixes)
+          : absl::MakeConstSpan(kProgramBackendSuffixes);
   for (absl::string_view backend_suffix : backend_suffixes) {
-    if (absl::ConsumeSuffix(&suffix, backend_suffix)) break;
+    if (absl::ConsumeSuffix(&suffix, backend_suffix)) {
+      break;
+    }
   }
   for (CacheModel model : kAllCacheModels) {
     if (suffix == ExecutorSettingsBase::GetCacheModelName(model)) {
@@ -244,6 +250,16 @@ std::ostream& operator<<(std::ostream& os, const Backend& backend) {
 
 bool IsCpuBackend(Backend backend) { return backend == Backend::CPU; }
 
+Backend GetDefaultBackend() {
+#if defined(__EMSCRIPTEN__)
+  // WebGPU is the expected path on Web; the Wasm CPU path is much slower.
+  return Backend::GPU;
+#else
+  // CPU runs every model on every native device.
+  return Backend::CPU;
+#endif  // defined(__EMSCRIPTEN__)
+}
+
 ::litert::HwAccelerators GetHwAcceleratorForBackend(Backend backend) {
   switch (backend) {
     case Backend::GPU:
@@ -334,6 +350,41 @@ absl::StatusOr<std::optional<bool>> GetUseIrModelFromString(
                      ". Supported values are: [enabled, disabled, default]"));
   }
 }
+
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+std::ostream& operator<<(std::ostream& os,
+                         const AppleCoreAiComputeUnit& compute_unit) {
+  switch (compute_unit) {
+    case AppleCoreAiComputeUnit::AUTO:
+      return os << "AUTO";
+    case AppleCoreAiComputeUnit::CPU:
+      return os << "CPU";
+    case AppleCoreAiComputeUnit::GPU:
+      return os << "GPU";
+    case AppleCoreAiComputeUnit::NEURAL_ENGINE:
+      return os << "NEURAL_ENGINE";
+    default:
+      return os << "UNKNOWN";
+  }
+}
+
+absl::StatusOr<AppleCoreAiComputeUnit> GetAppleCoreAiComputeUnitFromString(
+    absl::string_view compute_unit) {
+  if (absl::EqualsIgnoreCase(compute_unit, "auto")) {
+    return AppleCoreAiComputeUnit::AUTO;
+  } else if (absl::EqualsIgnoreCase(compute_unit, "cpu")) {
+    return AppleCoreAiComputeUnit::CPU;
+  } else if (absl::EqualsIgnoreCase(compute_unit, "gpu")) {
+    return AppleCoreAiComputeUnit::GPU;
+  } else if (absl::EqualsIgnoreCase(compute_unit, "neural_engine")) {
+    return AppleCoreAiComputeUnit::NEURAL_ENGINE;
+  }
+  return absl::InvalidArgumentError(
+      absl::StrCat("Unsupported Apple CoreAI compute unit: ", compute_unit,
+                   ". Supported compute units are: [auto, cpu, gpu, "
+                   "neural_engine]"));
+}
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 
 std::ostream& operator<<(std::ostream& os,
                          const FakeWeightsMode& fake_weights_mode) {

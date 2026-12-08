@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LM_RUNTIME_COMPONENTS_TOP_K_OPENCL_SAMPLER_H_
 #define THIRD_PARTY_ODML_LITERT_LM_RUNTIME_COMPONENTS_TOP_K_OPENCL_SAMPLER_H_
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -24,8 +25,6 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
-#include "ml_drift/cl/cl_command_queue.h"  // from @ml_drift
-#include "ml_drift/cl/cl_event.h"  // from @ml_drift
 #include "ml_drift/cl/cl_operation.h"  // from @ml_drift
 #include "ml_drift/cl/environment.h"  // from @ml_drift
 #include "ml_drift/cl/inference_context.h"  // from @ml_drift
@@ -184,11 +183,6 @@ class TopKOpenClSampler : public TopKGpuSampler {
                                    ml_drift::cl::Tensor* tensor,
                                    const std::vector<float>& params);
 
-  // Download the sampled ids from GPU to CPU.
-  // The input pointer should have enough space >= output_batch_size *
-  // sizeof(int32_t).
-  absl::Status DownloadSampledIds(void* dst);
-
   Environment litert_env_;
   std::unique_ptr<ml_drift::cl::Environment> env_;
 
@@ -204,11 +198,9 @@ class TopKOpenClSampler : public TopKGpuSampler {
   ml_drift::ValueId logits_id_;
   ml_drift::TensorDescriptor logits_tensor_desc_;
 
-  // The queue for reading the sampled ids.
-  ml_drift::cl::CLCommandQueue reading_queue_;
-  // The event for the sampling operation. We should wait for this event before
-  // downloading the sampled ids.
-  ml_drift::cl::CLEvent sample_event_;
+  // Host staging buffer for the non-blocking read of sampled ids on
+  // `env_->queue()` when `HandlesInput()` is true.
+  std::vector<int32_t> sampled_ids_;
 
   // Holds the constraint mask tensor.
   std::unique_ptr<ml_drift::cl::Tensor> constraint_mask_;

@@ -38,15 +38,15 @@ let package = Package(
     .binaryTarget(
       name: "CLiteRTLM",
       url:
-        "https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.19.1/CLiteRTLM.xcframework.zip",
-      checksum: "21cf294b3dfdd9c8166b0f7934ed392d5c69c8bfa57cd1a20e341a7d16874017"
+        "https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.20.1/CLiteRTLM.xcframework.zip",
+      checksum: "f7f688d9e76d3648a947f1fa750b4435798fedb6aa15d02df617ead4ef5c9d28"
     ),
     // The Prebuilt Binary Target for Mac
     .binaryTarget(
       name: "CLiteRTLM_mac",
       url:
-        "https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.19.1/CLiteRTLM_mac.xcframework.zip",
-      checksum: "cedd331e78e94bf98ca8f2f28aeb3d543e20277fcd51570c12deed6d49524fb6"
+        "https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.20.1/CLiteRTLM_mac.xcframework.zip",
+      checksum: "218b155de9ec297c208033d53644250f535daba7f2338e7830eac4f7c8315095"
     ),
     // The Swift Wrapper Target
     .target(
@@ -59,6 +59,7 @@ let package = Package(
       exclude: [
         "apple_fm",
         "ModelInfoTests.swift",
+        "ModelSyncTests.swift",
         "EngineTests.swift",
         "EmbeddingEngineTests.swift",
         "ConversationTests.swift",
@@ -80,12 +81,29 @@ let package = Package(
         "AdapterTests.swift",
       ]
     ),
+    // Headless macOS driver for the adapter (swift/apple_fm/main.swift), so the
+    // same Swift path an iOS app takes can be run without a device.
+    .executableTarget(
+      name: "fmtest",
+      dependencies: ["LiteRTLM", "LiteRTLMFoundationModels"],
+      path: "swift/apple_fm",
+      exclude: [
+        "AdapterTests.swift", "BUILD", "CGImagePNG.swift", "LiteRTLanguageModel.swift",
+      ],
+      sources: ["main.swift"]
+    ),
     // Separate test targets for each file to avoid naming conflicts:
     .testTarget(
       name: "ModelInfoTests",
       dependencies: ["LiteRTLM"],
       path: "swift",
       sources: ["ModelInfoTests.swift"]
+    ),
+    .testTarget(
+      name: "ModelSyncTests",
+      dependencies: ["LiteRTLM"],
+      path: "swift",
+      sources: ["ModelSyncTests.swift"]
     ),
     .testTarget(
       name: "ConversationTests",
@@ -122,6 +140,12 @@ let package = Package(
       dependencies: ["LiteRTLM"],
       path: "swift",
       sources: ["SessionTests.swift"]
+    ),
+    .testTarget(
+      name: "AdapterTests",
+      dependencies: ["LiteRTLM", "LiteRTLMFoundationModels"],
+      path: "swift/apple_fm",
+      sources: ["AdapterTests.swift"]
     ),
   ]
 )

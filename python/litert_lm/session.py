@@ -25,6 +25,7 @@ from ._ffi import check_status
 from ._ffi import create_checked
 from ._ffi import get_checked
 from ._ffi import InputDataType
+from ._ffi import read_stream_chunk_error
 from ._ffi import StatusCode
 from ._ffi import STREAM_CALLBACK_TYPE
 
@@ -93,8 +94,7 @@ class Session(interfaces.AbstractSession):
       res = self._lib.litert_lm_session_run_prefill(
           self._ptr, inputs, num_inputs
       )
-      if res != 0:
-        raise RuntimeError("litert_lm_session_run_prefill failed")
+      check_status(self._lib, "litert_lm_session_run_prefill", res)
     finally:
       for input_ptr in created_inputs:
         self._lib.litert_lm_input_data_delete(input_ptr)
@@ -105,20 +105,17 @@ class Session(interfaces.AbstractSession):
     )
     return self._wrap_responses(resp_ptr)
 
-  def run_decode_async(self) -> collections.abc.Iterator[interfaces.Responses]:
+  def run_decode_stream(self) -> collections.abc.Iterator[interfaces.Responses]:
     q = queue.Queue()
 
     def callback(unused_data, chunk_ptr):
       # Runs on a C++ thread: report failures through the queue, not by raising.
       try:
-        error_msg = get_checked(
-            self._lib,
-            "litert_lm_stream_chunk_get_error",
-            ctypes.c_char_p,
-            chunk_ptr,
+        error = read_stream_chunk_error(
+            self._lib, chunk_ptr, get_fn=get_checked
         )
-        if error_msg:
-          q.put(RuntimeError(error_msg.decode("utf-8")))
+        if error is not None:
+          q.put(error)
         else:
           chunk = get_checked(
               self._lib,
@@ -141,8 +138,7 @@ class Session(interfaces.AbstractSession):
     res = self._lib.litert_lm_session_run_decode_async(
         self._ptr, c_callback, None
     )
-    if res != 0:
-      raise RuntimeError("litert_lm_session_run_decode_async failed")
+    check_status(self._lib, "litert_lm_session_run_decode_async", res)
 
     while True:
       item = q.get()

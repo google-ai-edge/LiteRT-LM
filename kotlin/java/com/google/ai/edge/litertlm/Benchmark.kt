@@ -48,6 +48,10 @@ package com.google.ai.edge.litertlm
  * @property maxNumTokens The max number of tokens, i.e. the KV cache size, that the engine used. It
  *   can differ from the requested one, e.g. for a model whose KV cache size is fixed when it is
  *   compiled. Returns 0 if the engine didn't report it.
+ * @property initToFirstTokenTimeInSecond The elapsed time in seconds from the start of engine
+ *   initialization to the completion of the first decode step, measured with a single monotonic
+ *   clock. Only meaningful for back-to-back cold-start runs on a freshly created engine. Returns 0
+ *   if not recorded.
  */
 data class BenchmarkInfo(
   val initTimeInSecond: Double,
@@ -58,6 +62,7 @@ data class BenchmarkInfo(
   val lastDecodeTokensPerSecond: Double,
   val markDurationsInSecond: Map<String, Double> = emptyMap(),
   val maxNumTokens: Int = 0,
+  val initToFirstTokenTimeInSecond: Double = 0.0,
 )
 
 /**
@@ -94,7 +99,9 @@ data class BenchmarkInfo(
  *   value that the engine actually used is returned in [BenchmarkInfo.maxNumTokens].
  * @param speculativeDecodingConfig The speculative decoding configuration of the benchmarked engine
  *   (see [EngineConfig.speculativeDecodingConfig]). `null` keeps the runtime default (off), unless
- *   the deprecated [ExperimentalFlags.enableSpeculativeDecoding] is set.
+ *   the deprecated [ExperimentalFlags.enableSpeculativeDecoding] is set. Modes
+ *   [SpeculativeDecodingMode.ON] and [SpeculativeDecodingMode.ADAPTIVE] require
+ *   `prefillTokens = 0` and `decodeTokens = 0`.
  * @param samplerConfig The sampler configuration of the benchmarked conversation. When `null`, use
  *   the model's default sampler, like [ConversationConfig.samplerConfig].
  * @return The benchmark info.

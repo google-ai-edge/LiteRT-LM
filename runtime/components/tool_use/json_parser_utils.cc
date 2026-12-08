@@ -14,6 +14,7 @@
 
 #include "runtime/components/tool_use/json_parser_utils.h"
 
+#include <cstdint>
 #include <string>
 
 #include "absl/status/status.h"  // from @com_google_absl
@@ -28,7 +29,9 @@ namespace litert::lm {
 
 absl::StatusOr<nlohmann::ordered_json> ParseJsonExpression(
     absl::string_view text) {
-  auto tool_calls = parse_json_expression(text.data());
+  // Model output may not be NUL-terminated or valid UTF-8; Rust checks it.
+  auto tool_calls = parse_json_expression(rust::Slice<const uint8_t>(
+      reinterpret_cast<const uint8_t*>(text.data()), text.size()));
   if (!tool_calls.is_ok) {
     absl::string_view error_message =
         absl::string_view(tool_calls.error.data(), tool_calls.error.size());

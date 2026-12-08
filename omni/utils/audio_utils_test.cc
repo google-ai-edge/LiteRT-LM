@@ -14,11 +14,15 @@
 
 #include "omni/utils/audio_utils.h"
 
+#include <limits>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "support/preprocessor/audio_preprocessor.h"
+#include "support/util/test_utils.h"  // IWYU pragma: keep
 
 namespace litert::omni {
 namespace {
@@ -133,6 +137,85 @@ TEST(AudioUtilsTest, FlattenMelSpectrogramHandlesMelMajorAndFrameMajor) {
   EXPECT_THAT(frame_major_padded,
               ElementsAre(1.0f, 4.0f, 2.0f, 5.0f, 3.0f, 6.0f, 0.0f, 0.0f));
   EXPECT_THAT(empty_result, IsEmpty());
+}
+
+TEST(AudioUtilsTest, NemoLogMelConfigAndContinuousPreemphasis) {
+  const litert::support::AudioPreprocessorConfig cfg =
+      BuildNemoLogMelPreprocessorConfig(
+          /*sample_rate_hz=*/16000, /*win_length=*/400, /*hop_length=*/160,
+          /*n_fft=*/512, /*num_mel_bins=*/80, /*log_zero_guard=*/1e-5f);
+  EXPECT_EQ(cfg.GetSampleRateHz(), 16000);
+  EXPECT_EQ(cfg.GetNumChannels(), 1);
+  EXPECT_EQ(cfg.GetFrameLength(), 400);
+  EXPECT_EQ(cfg.GetHopLength(), 160);
+  EXPECT_EQ(cfg.GetFftLength(), 512);
+  EXPECT_FLOAT_EQ(cfg.GetInputScale(), 1.0f);
+  EXPECT_FLOAT_EQ(cfg.GetPreEmphasisFactor(), 0.0f);
+  EXPECT_EQ(cfg.GetNumMelBins(), 80);
+  EXPECT_FLOAT_EQ(cfg.GetMelLowHz(), 0.0f);
+  EXPECT_FLOAT_EQ(cfg.GetMelHighHz(), 8000.0f);
+  EXPECT_FLOAT_EQ(cfg.GetMelFloor(), 1e-5f);
+  EXPECT_FALSE(cfg.GetNormalizeMel());
+  EXPECT_TRUE(cfg.GetAddFloorToMelBeforeLog());
+  EXPECT_FALSE(cfg.GetSemicausalPadding());
+  EXPECT_FALSE(cfg.GetNonZeroHanning());
+  EXPECT_FALSE(cfg.GetPeriodicHanning());
+  EXPECT_EQ(cfg.GetFftPaddingType(),
+            litert::support::AudioPreprocessorConfig::FftPaddingType::kCenter);
+  EXPECT_FALSE(cfg.SkipMelSpectrogramExtraction());
+  EXPECT_TRUE(cfg.BufferLastFrame());
+  EXPECT_TRUE(cfg.GetSlaneyMel());
+  EXPECT_TRUE(cfg.GetPowerSpectrum());
+
+  ContinuousPreemphasisState state;
+  std::vector<float> out;
+  ASSERT_OK(ApplyContinuousPreemphasis({}, 0.5f, state, out));
+  EXPECT_THAT(out, IsEmpty());
+  EXPECT_FALSE(state.has_prev_sample);
+
+  ASSERT_OK(ApplyContinuousPreemphasis({1.0f, 2.0f}, 0.5f, state, out));
+  // Chunk boundary preserves prev_sample = 2.0f across next chunk.
+  ASSERT_OK(ApplyContinuousPreemphasis({4.0f}, 0.5f, state, out));
+  EXPECT_THAT(out, ElementsAre(FloatNear(1.0f, 1e-6f), FloatNear(1.5f, 1e-6f),
+                               FloatNear(3.0f, 1e-6f)));
+
+  state.Reset();
+  EXPECT_FALSE(state.has_prev_sample);
+  EXPECT_FLOAT_EQ(state.prev_sample, 0.0f);
+}
+
+TEST(AudioUtilsTest, ApplyContinuousPreemphasisErrorsAreAtomic) {
+  ContinuousPreemphasisState state;
+  std::vector<float> out;
+  ASSERT_OK(ApplyContinuousPreemphasis({1.0f, 2.0f}, 0.5f, state, out));
+  ASSERT_TRUE(state.has_prev_sample);
+  ASSERT_FLOAT_EQ(state.prev_sample, 2.0f);
+
+  // Non-finite sample after valid samples leaves both `out` and `state` intact.
+  EXPECT_THAT(ApplyContinuousPreemphasis(
+                  {3.0f, 4.0f, std::numeric_limits<float>::quiet_NaN()}, 0.5f,
+                  state, out),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(out, ElementsAre(FloatNear(1.0f, 1e-6f), FloatNear(1.5f, 1e-6f)));
+  EXPECT_TRUE(state.has_prev_sample);
+  EXPECT_FLOAT_EQ(state.prev_sample, 2.0f);
+
+  // Infinite sample also leaves `out` and `state` intact.
+  EXPECT_THAT(
+      ApplyContinuousPreemphasis({5.0f, std::numeric_limits<float>::infinity()},
+                                 0.5f, state, out),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(out, ElementsAre(FloatNear(1.0f, 1e-6f), FloatNear(1.5f, 1e-6f)));
+  EXPECT_TRUE(state.has_prev_sample);
+  EXPECT_FLOAT_EQ(state.prev_sample, 2.0f);
+
+  // Non-finite preemphasis factor leaves `out` and `state` intact.
+  EXPECT_THAT(ApplyContinuousPreemphasis(
+                  {6.0f}, std::numeric_limits<float>::quiet_NaN(), state, out),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(out, ElementsAre(FloatNear(1.0f, 1e-6f), FloatNear(1.5f, 1e-6f)));
+  EXPECT_TRUE(state.has_prev_sample);
+  EXPECT_FLOAT_EQ(state.prev_sample, 2.0f);
 }
 
 }  // namespace

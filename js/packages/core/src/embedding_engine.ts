@@ -23,15 +23,25 @@ import {getOrLoadGlobalLiteRtLm} from './load_litertlm.js';
 import {EngineModelInput, resolveModelInput} from './model_input.js';
 import {Mutex} from './mutex.js';
 import {createStreamingModelAssets} from './stream_utils.js';
-import {Backend, Deletable, EmbeddingEngine as WasmEmbeddingEngine, EmbeddingOptions, InputOverflowStrategy, unwrapWasmResult} from './wasm_binding_types.js';
+import {Backend, EmbeddingEngine as WasmEmbeddingEngine, InputOverflowStrategy, unwrapWasmResult, WasmEmbeddingOptions} from './wasm_binding_types.js';
 import {consumeEmscriptenVectorToArray} from './wasm_utils.js';
 
 export {
-  type EmbeddingOptions,
   InputOverflowStrategy,
   SUPPORTED_AUDIO_MIME_TYPES,
   SUPPORTED_IMAGE_MIME_TYPES,
 };
+
+/**
+ * Options for configuring the embedding computation.
+ */
+export interface EmbeddingOptions {
+  normalize?: boolean;
+  insertSpecialTokens?: boolean;
+  inputOverflowStrategy?: InputOverflowStrategy;
+  visionTokensPerImage?: number;
+  outputSize?: number;
+}
 
 /**
  * A single input part to the embedding engine.
@@ -53,12 +63,14 @@ export interface EmbeddingResponse {
   numChunks: number;
 }
 
-function toWasmEmbeddingOptions(options?: EmbeddingOptions): EmbeddingOptions {
+function toWasmEmbeddingOptions(options?: EmbeddingOptions):
+    WasmEmbeddingOptions {
   return {
-    normalize: options?.normalize ?? true,
-    insertSpecialTokens: options?.insertSpecialTokens ?? true,
-    inputOverflowStrategy:
-        options?.inputOverflowStrategy ?? InputOverflowStrategy.ERROR,
+    normalize: options?.normalize,
+    insertSpecialTokens: options?.insertSpecialTokens,
+    inputOverflowStrategy: options?.inputOverflowStrategy != null ?
+        {value: options.inputOverflowStrategy} :
+        undefined,
     visionTokensPerImage: options?.visionTokensPerImage,
     outputSize: options?.outputSize,
   };
@@ -112,11 +124,14 @@ async function normalizeInput(input: EmbeddingInput):
   return normalizeInputPart(input);
 }
 
+const CLOSED_MESSAGE = 'EmbeddingEngine is closed.';
+
 /**
  * LiteRT-LM Embedding Engine
  */
-export class EmbeddingEngine implements Deletable {
+export class EmbeddingEngine {
   readonly settings: EmbeddingEngineSettings;
+  private isClosed = false;
   private readonly mutex = new Mutex();
 
   private constructor(
@@ -155,7 +170,8 @@ export class EmbeddingEngine implements Deletable {
     if (backend === Backend.GPU || backend === Backend.GPU_ARTISAN ||
         settings.visionBackend === Backend.GPU ||
         settings.audioBackend === Backend.GPU) {
-      await litertlm.setupDefaultWebGpuDevice();
+      await litertlm.setupDefaultWebGpuDevice(
+          {identifyGpuWithWebGl: settings.identifyGpuWithWebGl});
     }
 
     const cleanup = new Cleanup();
@@ -208,8 +224,14 @@ export class EmbeddingEngine implements Deletable {
       input: EmbeddingInput,
       options: EmbeddingOptions = {},
   ): Promise<EmbeddingResponse> {
+    if (this.isClosed) {
+      throw new Error(CLOSED_MESSAGE);
+    }
     const normalized = await normalizeInput(input);
     return this.mutex.acquireAndRun(async () => {
+      if (this.isClosed) {
+        throw new Error(CLOSED_MESSAGE);
+      }
       const wasmResponse = unwrapWasmResult(await this.engine.computeEmbedding(
           normalized, toWasmEmbeddingOptions(options)));
       const embedding = consumeEmscriptenVectorToArray(wasmResponse.embedding);
@@ -226,8 +248,14 @@ export class EmbeddingEngine implements Deletable {
       inputs: EmbeddingInput[],
       options: EmbeddingOptions = {},
   ): Promise<EmbeddingResponse[]> {
+    if (this.isClosed) {
+      throw new Error(CLOSED_MESSAGE);
+    }
     const normalizedBatch = await Promise.all(inputs.map(normalizeInput));
     return this.mutex.acquireAndRun(async () => {
+      if (this.isClosed) {
+        throw new Error(CLOSED_MESSAGE);
+      }
       const wasmResponses =
           unwrapWasmResult(await this.engine.computeEmbeddingBatch(
               normalizedBatch, toWasmEmbeddingOptions(options)));
@@ -252,8 +280,13 @@ export class EmbeddingEngine implements Deletable {
     });
   }
 
-  async delete(): Promise<void> {
+  /**
+   * Closes the embedding engine and releases its native resources. Idempotent.
+   */
+  async close(): Promise<void> {
     await this.mutex.acquireAndRun(() => {
+      if (this.isClosed) return;
+      this.isClosed = true;
       this.deleteCallback();
     });
   }

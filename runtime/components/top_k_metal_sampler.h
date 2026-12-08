@@ -186,7 +186,6 @@ class TopKMetalSampler : public TopKGpuSampler {
   std::unique_ptr<::ml_drift::metal::MetalSpatialTensor> params_f32_;
   std::unique_ptr<::ml_drift::metal::ComputeTask> write_f32_params_;
 
-  id<MTLBuffer> staging_logits_buffer_;
   id<MTLBuffer> staging_ids_buffer_;
 
   std::unique_ptr<::ml_drift::metal::InferenceContext> sampling_;
@@ -200,6 +199,9 @@ class TopKMetalSampler : public TopKGpuSampler {
 
   std::unique_ptr<::ml_drift::metal::InferenceContext> input_handling_;
   std::vector<::ml_drift::ValueId> input_handling_ids_;
+  std::vector<::ml_drift::TensorDescriptor> input_handling_descs_;
+  bool input_handling_has_mask_ = false;
+  bool input_handling_has_param_ = false;
   std::vector<::ml_drift::metal::MetalSpatialTensor> shared_tensors_;
   std::optional<litert::TensorBuffer> next_ids_tensor_;
 

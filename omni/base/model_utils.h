@@ -25,12 +25,14 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "omni/base/litert_lm_engine_runner.h"
 #include "omni/base/litert_lm_runner.h"
+#include "omni/base/model_resources.h"
 #include "omni/omni_engine.h"
 #include "runtime/components/model_resources.h"
 #include "runtime/executor/executor_settings_base.h"
@@ -340,6 +342,163 @@ absl::StatusOr<size_t> ResolveInputIndex(const CompiledModel& model,
 // - Resolved tensor index, or NotFoundError if not present.
 absl::StatusOr<size_t> ResolveOutputIndex(const CompiledModel& model,
                                           absl::string_view tensor_name);
+
+// Declarative binding used by `ResolveSignatureTensorIndices` to map candidate
+// tensor names in a signature to caller-owned index slots.
+struct SignatureTensorBinding {
+  absl::string_view label;
+  std::vector<absl::string_view> candidate_names;
+  size_t* absl_nullable index_out = nullptr;
+  bool required = true;
+  bool* absl_nullable found_out = nullptr;
+};
+
+// Returns true if `model` exposes `signature_key`.
+bool HasSignature(const CompiledModel& model, absl::string_view signature_key);
+
+// Returns the ordered input or output tensor names for `signature_key` (or the
+// default signature when empty).
+absl::StatusOr<std::vector<std::string>> GetSignatureTensorNames(
+    const CompiledModel& model, absl::string_view signature_key, bool is_input);
+
+// Resolves the first matching name from `candidate_names` inside `names`, or
+// returns InvalidArgumentError mentioning `label` and available names.
+absl::StatusOr<size_t> ResolveTensorIndex(
+    absl::Span<const std::string> names,
+    absl::Span<const absl::string_view> candidate_names,
+    absl::string_view label);
+
+// Resolves batches of signature input and output tensor indices from
+// candidate name lists.
+absl::Status ResolveSignatureTensorIndices(
+    const CompiledModel& model, absl::string_view signature_key,
+    absl::Span<const SignatureTensorBinding> input_bindings,
+    absl::Span<const SignatureTensorBinding> output_bindings = {});
+
+// Resolves signature input index for positional `args_<arg_index>` style names,
+// with `fallback_name` and positional fallback if `arg_index < num_inputs`.
+// Returns `InvalidArgumentError` if a non-empty `signature_key` is not present.
+absl::StatusOr<size_t> ResolveSignatureArgInputIndex(
+    const CompiledModel& model, size_t arg_index,
+    absl::string_view fallback_name = "", absl::string_view signature_key = "");
+
+// Constructs a `ModelOptions` struct with common runner defaults.
+ModelOptions MakeModelOptions(absl::string_view model_dir,
+                              absl::string_view cache_dir, lm::Backend backend,
+                              int num_threads, bool force_fp32_on_gpu = false);
+
+// Returns `existing_resources` if non-null, otherwise locates `.litertlm` in
+// `model_path` and opens shared `lm::ModelResources`.
+absl::StatusOr<std::shared_ptr<lm::ModelResources>> ResolveOrOpenLmResources(
+    absl::string_view model_path,
+    std::shared_ptr<lm::ModelResources> absl_nullable existing_resources,
+    absl::string_view model_label = "LiteRT");
+
+// Compiles a `TFLiteModel` section identified by wire string or capability
+// enum and registers it in `resources` under `resource_name`. Attaches
+// `lm_resources` to `resources` if not already set so `resources` keeps the
+// backing FlatBuffer slices alive; returns `InvalidArgumentError` if
+// `lm_resources` is null or conflicts with a different `lm::ModelResources`
+// already attached to `resources`.
+absl::Status CompileAndRegisterTfLiteSection(
+    Environment& env, const std::shared_ptr<lm::ModelResources>& lm_resources,
+    const ModelOptions& options, absl::string_view model_type_wire_string,
+    absl::string_view resource_name, ModelResources& resources);
+
+template <typename ModelTypeT,
+          typename = std::enable_if_t<std::is_enum_v<ModelTypeT>>>
+absl::Status CompileAndRegisterTfLiteSection(
+    Environment& env, const std::shared_ptr<lm::ModelResources>& lm_resources,
+    const ModelOptions& options, ModelTypeT model_type,
+    absl::string_view resource_name, ModelResources& resources) {
+  return CompileAndRegisterTfLiteSection(
+      env, lm_resources, options, lm::TfLiteModelTypeToWireString(model_type),
+      resource_name, resources);
+}
+
+// Compiles a `GenericBinaryData` TFLite section named `section_name` and
+// registers it in `resources` under `resource_name`. Attaches `lm_resources`
+// to `resources` if not already set so `resources` keeps the backing
+// FlatBuffer slices alive; returns `InvalidArgumentError` if `lm_resources` is
+// null or conflicts with a different `lm::ModelResources` already attached to
+// `resources`.
+absl::Status CompileAndRegisterGenericBinarySection(
+    Environment& env, const std::shared_ptr<lm::ModelResources>& lm_resources,
+    const ModelOptions& options, absl::string_view section_name,
+    absl::string_view resource_name, ModelResources& resources);
+
+// Compiles a contiguous sequence of `TFLiteModel` shard sections and registers
+// them under `<resource_prefix><start_index + i>`. Attaches `lm_resources` to
+// `resources` if not already set so `resources` keeps the backing FlatBuffer
+// slices alive; returns `InvalidArgumentError` if `lm_resources` is null or
+// conflicts with a different `lm::ModelResources` already attached to
+// `resources`.
+absl::Status CompileIndexedTfLiteSections(
+    Environment& env, const std::shared_ptr<lm::ModelResources>& lm_resources,
+    const ModelOptions& options,
+    absl::Span<const absl::string_view> model_type_wire_strings,
+    absl::string_view resource_prefix, ModelResources& resources,
+    size_t start_index = 0);
+
+template <typename ModelTypeT,
+          typename = std::enable_if_t<std::is_enum_v<ModelTypeT>>>
+absl::Status CompileIndexedTfLiteSections(
+    Environment& env, const std::shared_ptr<lm::ModelResources>& lm_resources,
+    const ModelOptions& options, absl::Span<const ModelTypeT> model_types,
+    absl::string_view resource_prefix, ModelResources& resources,
+    size_t start_index = 0) {
+  std::vector<std::string> wire_strings;
+  wire_strings.reserve(model_types.size());
+  for (ModelTypeT model_type : model_types) {
+    wire_strings.push_back(lm::TfLiteModelTypeToWireString(model_type));
+  }
+  std::vector<absl::string_view> wire_views;
+  wire_views.reserve(wire_strings.size());
+  for (const std::string& wire_string : wire_strings) {
+    wire_views.push_back(wire_string);
+  }
+  return CompileIndexedTfLiteSections(env, lm_resources, options, wire_views,
+                                      resource_prefix, resources, start_index);
+}
+
+// Configures `RuntimeOptions::SetSelectedSignatures` on `options`.
+absl::Status SetSelectedSignatures(
+    Options& options, absl::Span<const absl::string_view> signature_keys);
+
+namespace internal {
+
+// Builds the CPU `Options` used by `CreateCpuSubmodelCompiledModel`.
+absl::StatusOr<Options> CreateCpuSubmodelOptions(
+    absl::string_view cache_submodel_name, const OmniEngine::Settings& settings,
+    bool has_lm_resources,
+    absl::Span<const absl::string_view> selected_signatures = {},
+    bool enable_dynamic_xnnpack = true);
+
+}  // namespace internal
+
+// Compiles a CPU `CompiledModel` submodel (with optional cache, XNNPACK dynamic
+// FC/latest-op flags, and selected signatures) — useful for autoregressive
+// decoders even when outer components execute on GPU.
+absl::StatusOr<std::unique_ptr<CompiledModel>> CreateCpuSubmodelCompiledModel(
+    absl::string_view cache_submodel_name, const OmniEngine::Settings& settings,
+    Environment& env, lm::ModelResources* absl_nullable lm_resources,
+    absl::string_view model_type_wire_string,
+    absl::Span<const absl::string_view> selected_signatures = {},
+    bool enable_dynamic_xnnpack = true);
+
+template <typename ModelTypeT,
+          typename = std::enable_if_t<std::is_enum_v<ModelTypeT>>>
+absl::StatusOr<std::unique_ptr<CompiledModel>> CreateCpuSubmodelCompiledModel(
+    absl::string_view cache_submodel_name, const OmniEngine::Settings& settings,
+    Environment& env, lm::ModelResources* absl_nullable lm_resources,
+    ModelTypeT model_type,
+    absl::Span<const absl::string_view> selected_signatures = {},
+    bool enable_dynamic_xnnpack = true) {
+  return CreateCpuSubmodelCompiledModel(
+      cache_submodel_name, settings, env, lm_resources,
+      lm::TfLiteModelTypeToWireString(model_type), selected_signatures,
+      enable_dynamic_xnnpack);
+}
 
 }  // namespace litert::omni
 

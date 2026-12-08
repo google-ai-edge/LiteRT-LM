@@ -45,9 +45,6 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
-#include "flatbuffers/base.h"  // from @flatbuffers
-#include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
-#include "schema/core/litertlm_header.h"
 #include "schema/core/litertlm_header_schema_generated.h"
 #include "schema/core/litertlm_read.h"
 #include "support/util/test_utils.h"  // NOLINT
@@ -775,47 +772,32 @@ TEST_F(ModelSyncTest, Update_RangeNotSupported_FallsBackToFullDownload) {
   EXPECT_TRUE(std::filesystem::exists(output_path));
 }
 
-TEST_F(ModelSyncTest, Update_CleanFlag_DeletesOldModelUpfront) {
-  std::string model_path = (test_dir_ / "clean_model.litertlm").string();
+TEST_F(ModelSyncTest, Update_InsufficientDiskSpace_ReturnsResourceExhausted) {
+  std::string model_path = (test_dir_ / "low_space_model.litertlm").string();
   CreateTestModel(model_path, {{schema::AnySectionDataType_SP_Tokenizer, "",
                                 "old_tok", 4096},
                                {schema::AnySectionDataType_TFLiteModel,
                                 "weights", "old_weights", 8192}});
 
-  std::string remote_path = (test_dir_ / "remote_clean.litertlm").string();
+  std::string remote_path = (test_dir_ / "remote_low_space.litertlm").string();
   CreateTestModel(remote_path, {{schema::AnySectionDataType_SP_Tokenizer, "",
                                  "new_tok", 4096},
                                 {schema::AnySectionDataType_TFLiteModel,
                                  "weights", "new_weights", 8192}});
 
-  auto raw_fetcher = CreateFileRangeFetcher(remote_path, nullptr);
-  bool old_model_deleted_during_fetch = false;
-  auto fetcher = [&](uint64_t start_byte, uint64_t end_byte,
-                     std::ostream& output_stream) -> absl::Status {
-    std::error_code ec;
-    if (!std::filesystem::exists(model_path, ec) && !ec) {
-      old_model_deleted_during_fetch = true;
-    }
-    return raw_fetcher(start_byte, end_byte, output_stream);
-  };
+  auto fetcher = CreateFileRangeFetcher(remote_path, nullptr);
 
   std::error_code size_ec;
   uint64_t remote_size = std::filesystem::file_size(remote_path, size_ec);
   ASSERT_FALSE(size_ec);
 
   SyncOptions options;
-  options.clean = true;
-  // Override available space to less than remote_size to force
-  // space_constrained = true, but enough when adding old model's size.
   options.available_disk_space_override = remote_size / 2;
 
-  ASSERT_OK(ModelSync::Update(model_path, model_path, fetcher, options));
-  EXPECT_TRUE(old_model_deleted_during_fetch);
-  EXPECT_TRUE(std::filesystem::exists(model_path));
-
-  schema::LitertlmHeader updated_header;
-  ASSERT_OK(schema::ReadHeaderFromLiteRTLM(model_path, &updated_header));
-  EXPECT_EQ(updated_header.metadata->section_metadata()->objects()->size(), 2);
+  EXPECT_THAT(ModelSync::Update(model_path, model_path, fetcher, options),
+              StatusIs(absl::StatusCode::kResourceExhausted));
+  std::error_code exists_ec;
+  EXPECT_TRUE(std::filesystem::exists(model_path, exists_ec) && !exists_ec);
 }
 
 TEST_F(ModelSyncTest, Update_NonWritableDestination_ReturnsPermissionDenied) {
@@ -934,11 +916,64 @@ TEST_F(ModelSyncTest, Sync_OfflineFallback_RejectsCorruptCachedModel) {
   };
 
   SyncOptions options;
-  options.allow_offline_fallback = true;
   auto result =
       ModelSync::Sync(cache_dir, "corrupt_model", offline_fetcher, options);
   EXPECT_FALSE(result.ok());
   EXPECT_THAT(result.status(), StatusIs(absl::StatusCode::kUnavailable));
+}
+
+TEST_F(ModelSyncTest, Sync_OfflineFallback_RejectsInvalidCachedModels) {
+  std::string cache_dir = (test_dir_ / "invalid_fallback_cache").string();
+  std::error_code dir_ec;
+  std::filesystem::create_directories(cache_dir, dir_ec);
+  ASSERT_FALSE(dir_ec);
+
+  auto offline_fetcher = [](uint64_t start_byte, uint64_t end_byte,
+                            std::ostream& output_stream) -> absl::Status {
+    return absl::UnavailableError("Network offline");
+  };
+
+  // 1. Truncated section payload (header valid, file shorter than section end).
+  std::string truncated_path =
+      (std::filesystem::path(cache_dir) / "truncated_model.litertlm").string();
+  CreateTestModel(truncated_path, {{schema::AnySectionDataType_TFLiteModel,
+                                    "weights", "valid_weights_payload", 4096}});
+  std::error_code resize_ec;
+  std::filesystem::resize_file(truncated_path, 4096 + 4, resize_ec);
+  ASSERT_FALSE(resize_ec);
+  EXPECT_THAT(ModelSync::Sync(cache_dir, "truncated_model", offline_fetcher),
+              StatusIs(absl::StatusCode::kUnavailable));
+
+  // 2. Corrupted section payload (SHA-256 mismatch when verify_checksums=true).
+  std::string bad_sha_path =
+      (std::filesystem::path(cache_dir) / "bad_sha_model.litertlm").string();
+  CreateTestModel(bad_sha_path, {{schema::AnySectionDataType_TFLiteModel,
+                                  "weights", "valid_weights_payload", 4096}});
+  {
+    std::fstream f(bad_sha_path,
+                   std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(f.is_open());
+    f.seekp(4096);
+    f.put('X');
+  }
+  EXPECT_THAT(ModelSync::Sync(cache_dir, "bad_sha_model", offline_fetcher),
+              StatusIs(absl::StatusCode::kUnavailable));
+
+  // 3. Inflated header_end_offset (> kMaxHeaderBytes) is rejected safely.
+  std::string oversized_path =
+      (std::filesystem::path(cache_dir) / "oversized_header.litertlm").string();
+  {
+    std::ofstream out(oversized_path, std::ios::binary | std::ios::trunc);
+    out.write("LITERTLM", 8);
+    uint32_t ver[4] = {1, 9, 0, 0};
+    out.write(reinterpret_cast<const char*>(ver), sizeof(ver));
+    uint64_t huge_header_end = uint64_t{1} << 40;
+    out.write(reinterpret_cast<const char*>(&huge_header_end),
+              sizeof(huge_header_end));
+    out.write("padding", 7);
+  }
+  EXPECT_THAT(ModelSync::Sync(cache_dir, "oversized_header", offline_fetcher),
+              StatusIs(absl::StatusCode::kUnavailable));
 }
 
 TEST(SyncPlanTest, FormatsDataTypeNamesWithUnknownFallback) {
@@ -1179,7 +1214,6 @@ TEST_F(ModelSyncTest, HttpSync_Http404AndMissingCurlSkipOfflineFallback) {
       WriteMockCurl(test_dir_ / "mock_bin_sync", test_dir_ / "sync_args.txt");
 
   SyncOptions options;
-  options.allow_offline_fallback = true;
 
   auto not_found_res = ModelSync::Sync(
       cache_dir.string(), "my_model",

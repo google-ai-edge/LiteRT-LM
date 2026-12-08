@@ -130,7 +130,7 @@ LiteRtLmStatusCode litert_lm_experimental_engine_settings_set_gpu_use_ir_model(
 //   `settings` is NULL. If the main backend is not the Artisan GPU backend,
 //   this call has no effect and returns kLiteRtLmStatusOk.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode
 litert_lm_experimental_engine_settings_set_head_chunked_attention_mib(
@@ -138,7 +138,7 @@ litert_lm_experimental_engine_settings_set_head_chunked_attention_mib(
 
 // KV cache quantization type for inference.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 typedef enum {
   // Uses the model/backend default KV cache representation.
   kLiteRtLmKvCacheTypeDefault = 0,
@@ -161,7 +161,7 @@ typedef enum {
 // @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
 //   `settings` is NULL or `kv_cache_type` is not a valid `LiteRtLmKvCacheType`.
 //
-// Added in version 1.1.0.
+// Added in version 1.2.0.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_experimental_engine_settings_set_kv_cache_type(
     LiteRtLmEngineSettings* settings, LiteRtLmKvCacheType kv_cache_type);

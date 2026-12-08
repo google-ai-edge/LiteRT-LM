@@ -26,6 +26,11 @@ public struct BenchmarkInfo {
   /// The time in seconds to the first token.
   public let timeToFirstTokenInSecond: Double
 
+  /// The elapsed time in seconds from the start of engine initialization to the completion of the
+  /// first decode step, measured with a single monotonic clock. Only meaningful for back-to-back
+  /// cold-start runs on a freshly created engine. 0 if not recorded.
+  public let initToFirstTokenTimeInSecond: Double
+
   /// The number of tokens in the last prefill turn.
   public let lastPrefillTokenCount: Int
 
@@ -66,6 +71,9 @@ extension BenchmarkInfo {
     let timeToFirstTokenInSecond = try LiteRTLMError.get(
       0.0, "litert_lm_benchmark_info_get_time_to_first_token", makeError
     ) { litert_lm_benchmark_info_get_time_to_first_token(cBenchmarkInfo, $0) }
+    let initToFirstTokenTimeInSecond = try LiteRTLMError.get(
+      0.0, "litert_lm_benchmark_info_get_init_to_first_token_time_in_second", makeError
+    ) { litert_lm_benchmark_info_get_init_to_first_token_time_in_second(cBenchmarkInfo, $0) }
 
     var lastPrefillTokenCount = 0
     var lastPrefillTokensPerSec = 0.0
@@ -111,6 +119,7 @@ extension BenchmarkInfo {
     self.init(
       initTimeInSecond: initTimeInSecond,
       timeToFirstTokenInSecond: timeToFirstTokenInSecond,
+      initToFirstTokenTimeInSecond: initToFirstTokenTimeInSecond,
       lastPrefillTokenCount: lastPrefillTokenCount,
       lastDecodeTokenCount: lastDecodeTokenCount,
       lastPrefillTokensPerSecond: lastPrefillTokensPerSec,
@@ -144,7 +153,8 @@ extension BenchmarkInfo {
 ///       model or the engine. Note that the KV cache size affects the prefill and decode speed.
 ///   - speculativeDecodingConfig: The speculative decoding configuration of the benchmarked engine
 ///       (see `EngineConfig.speculativeDecodingConfig`). `nil` keeps the runtime default (`.off`),
-///       unless the deprecated `ExperimentalFlags.enableSpeculativeDecoding` is set.
+///       unless the deprecated `ExperimentalFlags.enableSpeculativeDecoding` is set. Modes `.on`
+///       and `.adaptive` require `prefillTokens == 0` and `decodeTokens == 0`.
 ///   - samplerConfig: The sampler configuration of the benchmarked conversation. `nil` uses the
 ///       model's default sampler, like `ConversationConfig.samplerConfig`.
 /// - Returns: The benchmark info.

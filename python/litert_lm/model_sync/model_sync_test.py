@@ -156,12 +156,6 @@ class ModelSyncTest(absltest.TestCase):
     for name, local, opts in [
         ("differential", self.local_path, None),
         ("none_base", None, None),
-        ("clean", self.local_path, model_sync.SyncOptions(clean=True)),
-        (
-            "no_disk_check",
-            self.local_path,
-            model_sync.SyncOptions(check_disk_space=False),
-        ),
     ]:
       with self.subTest(name=name):
         output_path = os.path.join(self.test_dir, f"{name}.litertlm")
@@ -293,25 +287,33 @@ class ModelSyncTest(absltest.TestCase):
     )
     self.assertEqual(fallback_path, seeded)
 
-    strict_opts = model_sync.SyncOptions(allow_offline_fallback=False)
-    with self.assertRaisesRegex(RuntimeError, "simulated timeout"):
-      model_sync.cache_sync(
-          cache_dir, "offline-model", offline_fetcher, options=strict_opts
-      )
-
   def test_sync_options_forward_only_set_fields(self):
     lib = mock.Mock()
     with mock.patch.object(_model_sync, "_ffi", autospec=True) as mock_ffi:
       mock_ffi.create_checked.return_value = 1234
       # pylint: disable-next=protected-access
       with _model_sync._c_options(
-          lib, model_sync.SyncOptions(clean=True)
+          lib, model_sync.SyncOptions(full_download_threshold=0.5)
       ) as handle:
         self.assertEqual(handle, 1234)
     mock_ffi.call_checked.assert_called_once_with(
-        lib, "litert_lm_model_sync_options_set_clean", 1234, True
+        lib,
+        "litert_lm_model_sync_options_set_full_download_threshold",
+        1234,
+        0.5,
     )
     lib.litert_lm_model_sync_options_delete.assert_called_once_with(1234)
+
+    lib_empty = mock.Mock()
+    with mock.patch.object(_model_sync, "_ffi", autospec=True) as mock_ffi:
+      mock_ffi.create_checked.return_value = 5678
+      # pylint: disable-next=protected-access
+      with _model_sync._c_options(
+          lib_empty, model_sync.SyncOptions()
+      ) as handle:
+        self.assertEqual(handle, 5678)
+    mock_ffi.call_checked.assert_not_called()
+    lib_empty.litert_lm_model_sync_options_delete.assert_called_once_with(5678)
 
   def test_cache_sync_falls_back_when_connection_drops(self):
     class _DisconnectingHandler(http.server.BaseHTTPRequestHandler):
@@ -519,7 +521,6 @@ class ModelSyncTest(absltest.TestCase):
           cache_dir,
           "cached-m",
           f"http://127.0.0.1:{port}/r404",
-          options=model_sync.SyncOptions(allow_offline_fallback=True),
       )
 
   def test_http_range_fetcher_sends_credentials_to_one_server_only(self):

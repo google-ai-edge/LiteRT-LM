@@ -14,17 +14,49 @@
  * limitations under the License.
  */
 
-import {WasmModule} from '@litertjs/wasm-utils';
+import {createDefaultWebGpuDevice, WasmModule} from '@litertjs/utils';
 // Placeholder for internal dependency on trusted resource url
 
-import {getGlobalLiteRtLm} from './global_litertlm.js';
+import {getGlobalLiteRtLm, hasGlobalLiteRtLm} from './global_litertlm.js';
 import {LiteRtLmWasm} from './wasm_binding_types.js';
+
+/** Options for `setupDefaultWebGpuDevice`. */
+export declare interface WebGpuDeviceOptions {
+  /**
+   * Whether to briefly create a WebGL context to identify the GPU, when the
+   * browser's WebGPU adapter info is too generic to pick the right kernels
+   * (for example on Apple Silicon Macs in Chrome). Defaults to true.
+   *
+   * The probe runs at most once per page and releases its context right away,
+   * but it takes one of the page's limited WebGL context slots while it runs.
+   */
+  identifyGpuWithWebGl?: boolean;
+}
+
+let pendingDefaultWebGpuDeviceOptions: WebGpuDeviceOptions|undefined;
 
 /**
  * Set up the default WebGPU device for the LiteRT LM Wasm module.
+ *
+ * Engines call this automatically. If LiteRT-LM is already loaded (via
+ * `loadLiteRtLm()` or `Engine.create()`), this creates the default WebGPU
+ * device immediately (later calls do nothing once the device exists). If called
+ * before LiteRT-LM is loaded, `options` are saved and applied when LiteRT-LM
+ * creates its default WebGPU device without triggering Wasm loading. You can
+ * also pass `identifyGpuWithWebGl` directly on `EngineSettings`,
+ * `EmbeddingEngineSettings`, or `LoadLiteRtLmOptions`.
  */
-export async function setupDefaultWebGpuDevice() {
-  await getGlobalLiteRtLm().setupDefaultWebGpuDevice();
+export async function setupDefaultWebGpuDevice(options?: WebGpuDeviceOptions) {
+  if (hasGlobalLiteRtLm()) {
+    await getGlobalLiteRtLm().setupDefaultWebGpuDevice(options);
+    return;
+  }
+  if (options?.identifyGpuWithWebGl !== undefined) {
+    pendingDefaultWebGpuDeviceOptions = {
+      ...pendingDefaultWebGpuDeviceOptions,
+      identifyGpuWithWebGl: options.identifyGpuWithWebGl,
+    };
+  }
 }
 
 /**
@@ -33,57 +65,51 @@ export async function setupDefaultWebGpuDevice() {
 export class LiteRtLm {
   readonly liteRtLmWasm: LiteRtLmWasm;
   static DEFAULT_WASM_PATH = 'https://cdn.jsdelivr.net/npm/@litert-lm/core@0.12.1/wasm';
+  private defaultWebGpuDeviceOptions: WebGpuDeviceOptions;
 
   constructor(wasmModule: WasmModule) {
     this.liteRtLmWasm = wasmModule as LiteRtLmWasm;
     this.liteRtLmWasm.setupLogging();
+    this.defaultWebGpuDeviceOptions = {...pendingDefaultWebGpuDeviceOptions};
+    pendingDefaultWebGpuDeviceOptions = undefined;
   }
 
-  async setupDefaultWebGpuDevice() {
+  /**
+   * Sets default `WebGpuDeviceOptions` applied when `setupDefaultWebGpuDevice`
+   * is called without an explicit override.
+   */
+  setDefaultWebGpuDeviceOptions(options: WebGpuDeviceOptions) {
+    if (options.identifyGpuWithWebGl !== undefined) {
+      this.defaultWebGpuDeviceOptions = {
+        ...this.defaultWebGpuDeviceOptions,
+        identifyGpuWithWebGl: options.identifyGpuWithWebGl,
+      };
+    }
+  }
+
+  /**
+   * Clears any pending options saved before Wasm loaded. Internal use only.
+   */
+  static _clearPendingWebGpuDeviceOptions() {
+    pendingDefaultWebGpuDeviceOptions = undefined;
+  }
+
+  async setupDefaultWebGpuDevice(options: WebGpuDeviceOptions = {}) {
     if (this.liteRtLmWasm.preinitializedWebGPUDevice) {
       return;
     }
+    const resolvedOptions: WebGpuDeviceOptions = {
+      ...this.defaultWebGpuDeviceOptions,
+      ...(options.identifyGpuWithWebGl !== undefined ?
+          {identifyGpuWithWebGl: options.identifyGpuWithWebGl} :
+          {}),
+    };
     this.liteRtLmWasm.preinitializedWebGPUDevice =
-        await createDefaultWebGpuDevice();
+        await createDefaultWebGpuDevice(resolvedOptions);
   }
 
-  delete() {
+  /** Closes the LiteRT-LM runtime instance. */
+  close(): void {
     // no op for now.
   }
-}
-
-// TODO: b/475939320 - Use a shared implementation with LiteRT.
-const DESIRED_WEBGPU_FEATURES = [
-  'shader-f16',
-  'subgroups' as GPUFeatureName,
-] satisfies GPUFeatureName[];
-
-async function createDefaultWebGpuDevice(): Promise<GPUDevice> {
-  const adapterDescriptor: GPURequestAdapterOptions = {
-    powerPreference: 'high-performance',
-  };
-  const adapter = await navigator.gpu.requestAdapter(adapterDescriptor);
-  if (!adapter) {
-    throw new Error('No GPU adapter found.');
-  }
-
-  const requiredLimits = {
-    maxBufferSize: adapter.limits.maxBufferSize,
-    maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
-    maxStorageBuffersPerShaderStage:
-        adapter.limits.maxStorageBuffersPerShaderStage,
-    maxTextureDimension2D: adapter.limits.maxTextureDimension2D,
-  };
-
-  const requiredFeatures: GPUFeatureName[] = [];
-  for (const feature of DESIRED_WEBGPU_FEATURES) {
-    if (adapter.features.has(feature)) {
-      requiredFeatures.push(feature);
-    }
-  }
-
-  return await adapter.requestDevice({
-    requiredFeatures,
-    requiredLimits,
-  });
 }

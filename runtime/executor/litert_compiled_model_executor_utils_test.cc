@@ -21,10 +21,14 @@
 #include <fstream>
 #include <functional>
 #include <ios>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+#include <system_error>  // NOLINT
+#endif                   // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include <utility>
 #include <variant>
 #include <vector>
@@ -32,6 +36,9 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+#include "absl/flags/flag.h"  // from @com_google_absl
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
@@ -52,6 +59,10 @@
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+#include "litert/cc/options/litert_apple_coreai_options.h"  // from @litert
+#include "litert/tools/flags/vendors/apple_coreai_flags.h"  // from @litert
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include "litert/cc/options/litert_cpu_options.h"  // from @litert
 #include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #if !defined(LITERT_DISABLE_NPU)
@@ -65,17 +76,19 @@
 #include "runtime/components/embedding_lookup/embedding_lookup_manager.h"
 #include "runtime/components/model_resources.h"
 #include "runtime/executor/executor_settings_base.h"
+#include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/proto/executor_metadata.pb.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/util/file_util.h"
 #include "runtime/util/litert_lm_loader.h"
 #include "runtime/util/memory_mapped_file.h"
 #include "runtime/util/scoped_file.h"
+#include "runtime/util/status_macros.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 #include "schema/core/litertlm_header.h"
 #include "schema/core/litertlm_header_schema_generated.h"
 #include "tensorflow/compiler/mlir/lite/allocation.h"  // from @org_tensorflow
-#include "tflite/schema/schema_generated.h"  // from @litert
+#include "tensorflow/compiler/mlir/lite/schema/schema_generated.h"  // from @org_tensorflow
 #include "tflite/types/half.h"  // from @litert
 
 namespace litert::lm {
@@ -551,9 +564,16 @@ TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
   // input_length = 300, max_prefill_sequence_length = 256.
   // 512 runner filtered out. 256 runner covers 256 tokens, remaining 44 tokens
   // cannot fit in 0 capacity.
-  EXPECT_THAT(GetOptimizedPrefillWorkGroups(
-                  prefill_runner_set, 300, /*max_prefill_sequence_length=*/256),
-              StatusIs(absl::StatusCode::kFailedPrecondition));
+  auto remainder_status = GetOptimizedPrefillWorkGroups(
+      prefill_runner_set, 300, /*max_prefill_sequence_length=*/256);
+  EXPECT_THAT(remainder_status, StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_TRUE(IsContextLimitReachedError(remainder_status.status()));
+
+  // Remaining capacity smaller than the smallest runner (64 < 128).
+  auto no_runner_status = GetOptimizedPrefillWorkGroups(
+      prefill_runner_set, 32, /*max_prefill_sequence_length=*/64);
+  EXPECT_THAT(no_runner_status, StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_TRUE(IsContextLimitReachedError(no_runner_status.status()));
 }
 
 TEST(LlmLiteRTCompiledModelExecutorUtilsTest, GetPrefillRunnerSetFromModel) {
@@ -2362,8 +2382,7 @@ TEST_P(LlmLiteRTCompiledModelExecutorMediatekSdkVersionTest,
   const MediatekSdkVersionTestCase& test_case = GetParam();
   LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
   EXPECT_OK(SetNpuOptions(
-      {.mediatek_options = {.sdk_version = test_case.input_version}},
-      options));
+      {.mediatek_options = {.sdk_version = test_case.input_version}}, options));
   auto mediatek_options = options.GetOptions<mediatek::MediatekOptions>();
   ASSERT_TRUE(mediatek_options.HasValue());
   EXPECT_EQ(mediatek_options.Value().GetNeronSDKVersionType(),
@@ -2433,18 +2452,16 @@ TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
 #if defined(__APPLE__)
   EXPECT_FALSE(prefer_texture);
   bool use_metal_argument_buffers = true;
-  EXPECT_EQ(
-      LrtGetGpuOptionsUseMetalArgumentBuffers(&use_metal_argument_buffers,
-                                              gpu_options.Get()),
-      kLiteRtStatusOk);
+  EXPECT_EQ(LrtGetGpuOptionsUseMetalArgumentBuffers(&use_metal_argument_buffers,
+                                                    gpu_options.Get()),
+            kLiteRtStatusOk);
   EXPECT_FALSE(use_metal_argument_buffers);
 #else
   EXPECT_TRUE(prefer_texture);
   bool use_metal_argument_buffers = true;
-  EXPECT_EQ(
-      LrtGetGpuOptionsUseMetalArgumentBuffers(&use_metal_argument_buffers,
-                                              gpu_options.Get()),
-      kLiteRtStatusErrorNotFound);
+  EXPECT_EQ(LrtGetGpuOptionsUseMetalArgumentBuffers(&use_metal_argument_buffers,
+                                                    gpu_options.Get()),
+            kLiteRtStatusErrorNotFound);
 #endif
 }
 
@@ -2559,11 +2576,24 @@ class FakeExternalWeightModelResources : public ModelResources {
     model_buffer_ = std::move(model_buffer);
   }
 
+  // Registers a TFLite model and its raw buffer for a given model type.
+  void SetModel(proto::LlmMetadata::TfLiteModelType model_type,
+                const litert::Model* model, std::string model_buffer) {
+    models_[model_type] = model;
+    model_buffers_[model_type] = std::move(model_buffer);
+  }
+
   // Registers the TFLiteWeights section of another model type. Model types
   // without a registered section use the constructor's `section_offset`.
   void SetWeightsSection(proto::LlmMetadata::TfLiteModelType model_type,
                          std::pair<size_t, size_t> offsets) {
     weights_sections_[model_type] = offsets;
+  }
+
+  using ModelResources::HasTFLiteModel;
+  bool HasTFLiteModel(
+      proto::LlmMetadata::TfLiteModelType model_type) override {
+    return models_.contains(model_type);
   }
 
   absl::StatusOr<std::pair<size_t, size_t>> GetWeightsSectionOffset(
@@ -2584,11 +2614,18 @@ class FakeExternalWeightModelResources : public ModelResources {
 
   absl::StatusOr<const litert::Model*> GetTFLiteModel(
       proto::LlmMetadata::TfLiteModelType model_type) override {
+    if (const auto it = models_.find(model_type); it != models_.end()) {
+      return it->second;
+    }
     return absl::UnimplementedError("Unimplemented");
   }
 
   absl::StatusOr<absl::string_view> GetTFLiteModelBuffer(
       proto::LlmMetadata::TfLiteModelType model_type) override {
+    if (const auto it = model_buffers_.find(model_type);
+        it != model_buffers_.end()) {
+      return absl::string_view(it->second);
+    }
     if (!model_buffer_.has_value()) {
       return absl::UnimplementedError("Unimplemented");
     }
@@ -2627,6 +2664,10 @@ class FakeExternalWeightModelResources : public ModelResources {
   absl::StatusOr<std::pair<size_t, size_t>> section_offset_;
   std::optional<ScopedFile> scoped_file_;
   std::optional<std::string> model_buffer_;
+  absl::flat_hash_map<proto::LlmMetadata::TfLiteModelType, const litert::Model*>
+      models_;
+  absl::flat_hash_map<proto::LlmMetadata::TfLiteModelType, std::string>
+      model_buffers_;
   absl::flat_hash_map<proto::LlmMetadata::TfLiteModelType,
                       std::pair<size_t, size_t>>
       weights_sections_;
@@ -2794,6 +2835,138 @@ TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
   EXPECT_EQ(other.offset, 1000);
   EXPECT_EQ(other.length, 600);
 }
+
+struct EndOfMultiModalExternalWeightsTestParam {
+  std::string test_name;
+  proto::LlmMetadata::TfLiteModelType model_type;
+  int end_token;
+};
+
+class InitializeEmbeddingLookupsEndOfMultiModalTest
+    : public ::testing::TestWithParam<
+          EndOfMultiModalExternalWeightsTestParam> {};
+
+TEST_P(InitializeEmbeddingLookupsEndOfMultiModalTest,
+       ResolvesExternalWeights) {
+  const EndOfMultiModalExternalWeightsTestParam& param = GetParam();
+  constexpr char kComponentsTestdataDir[] =
+      "litert_lm/runtime/components/testdata/";
+  const auto embedder_path = std::filesystem::path(::testing::SrcDir()) /
+                             kComponentsTestdataDir /
+                             "dummy_embedding_cpu_model.tflite";
+  std::ifstream embedder_in(embedder_path, std::ios::binary);
+  std::string embedder_bytes((std::istreambuf_iterator<char>(embedder_in)),
+                             std::istreambuf_iterator<char>());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto embedder_model,
+      ::litert::Model::CreateFromFile(embedder_path.string()));
+
+  // Externalize the end-of-multi-modal model's constant weights into the
+  // embedder's external weight group ("tflite_weights:tf_lite_embedder").
+  const auto eoa_path = std::filesystem::path(::testing::SrcDir()) /
+                        kComponentsTestdataDir /
+                        "dummy_end_of_multi_modal_model.tflite";
+  std::ifstream eoa_in(eoa_path, std::ios::binary);
+  std::vector<uint8_t> eoa_raw((std::istreambuf_iterator<char>(eoa_in)),
+                               std::istreambuf_iterator<char>());
+  std::unique_ptr<tflite::ModelT> eoa_tfl = tflite::UnPackModel(eoa_raw.data());
+  std::vector<uint8_t> external_weights;
+  uint32_t next_ext_id = 1;
+  for (auto& tensor : eoa_tfl->subgraphs[0]->tensors) {
+    if (tensor->buffer == 0 || eoa_tfl->buffers[tensor->buffer]->data.empty()) {
+      continue;
+    }
+    const auto& data = eoa_tfl->buffers[tensor->buffer]->data;
+    constexpr size_t kAlignment = 64;
+    const size_t aligned_offset =
+        (external_weights.size() + kAlignment - 1) & ~(kAlignment - 1);
+    external_weights.resize(aligned_offset, 0);
+    external_weights.insert(external_weights.end(), data.begin(), data.end());
+
+    auto ext_buf = std::make_unique<tflite::ExternalBufferT>();
+    ext_buf->id = next_ext_id++;
+    ext_buf->group = 1;
+    ext_buf->offset = aligned_offset;
+    ext_buf->length = data.size();
+    eoa_tfl->external_buffers.push_back(std::move(ext_buf));
+
+    eoa_tfl->buffers[tensor->buffer]->data.clear();
+    tensor->buffer = 0;
+    tensor->external_buffer = next_ext_id - 1;
+  }
+  ASSERT_FALSE(external_weights.empty());
+  auto group0 = std::make_unique<tflite::ExternalBufferGroupT>();
+  group0->name = "";
+  auto group1 = std::make_unique<tflite::ExternalBufferGroupT>();
+  group1->name = "tflite_weights:tf_lite_embedder";
+  eoa_tfl->external_buffer_groups.push_back(std::move(group0));
+  eoa_tfl->external_buffer_groups.push_back(std::move(group1));
+
+  flatbuffers::FlatBufferBuilder builder;
+  tflite::FinishModelBuffer(builder,
+                            tflite::Model::Pack(builder, eoa_tfl.get()));
+  std::string eoa_bytes(
+      reinterpret_cast<const char*>(builder.GetBufferPointer()),
+      builder.GetSize());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto eoa_model,
+      ::litert::Model::CreateFromBuffer(::litert::BufferRef<uint8_t>(
+          reinterpret_cast<const uint8_t*>(eoa_bytes.data()),
+          eoa_bytes.size())));
+
+  const auto weights_path =
+      std::filesystem::path(::testing::TempDir()) / "eoa_shared_weights.bin";
+  {
+    std::ofstream out(weights_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out.write(reinterpret_cast<const char*>(external_weights.data()),
+              external_weights.size());
+  }
+  ASSERT_OK_AND_ASSIGN(auto scoped_file,
+                       ScopedFile::Open(weights_path.string()));
+
+  // The end-of-multi-modal model has no own weights section; its weights live
+  // in TF_LITE_EMBEDDER's weights section while TF_LITE_EMBEDDER itself has no
+  // external buffers.
+  FakeExternalWeightModelResources resources(
+      absl::NotFoundError("No weights section."), std::move(scoped_file));
+  resources.SetModel(proto::LlmMetadata::TF_LITE_EMBEDDER, &embedder_model,
+                     std::move(embedder_bytes));
+  resources.SetModel(param.model_type, &eoa_model, std::move(eoa_bytes));
+  resources.SetWeightsSection(proto::LlmMetadata::TF_LITE_EMBEDDER,
+                              {0, external_weights.size()});
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, ::litert::Environment::Create({}));
+  std::unique_ptr<EmbeddingLookupManager> embedding_lookup;
+  std::unique_ptr<EmbeddingLookupManager> per_layer_embedding_lookup;
+  ASSERT_OK(InitializeEmbeddingLookups(env, resources, embedding_lookup,
+                                       per_layer_embedding_lookup));
+  ASSERT_NE(embedding_lookup, nullptr);
+
+  std::vector<float> output_vector(4 * 32);
+  ASSERT_OK(embedding_lookup->LookupPrefill(param.end_token, output_vector));
+  size_t offset = 0;
+  for (int idx2 = 0; idx2 < 4; ++idx2) {
+    for (int idx3 = 0; idx3 < 32; ++idx3) {
+      EXPECT_NEAR(output_vector[offset++], (100.0f * idx2 + idx3) * 2, 1e-5)
+          << "at idx2=" << idx2 << ", idx3=" << idx3;
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    LlmLiteRTCompiledModelExecutorUtilsTest,
+    InitializeEmbeddingLookupsEndOfMultiModalTest,
+    ::testing::ValuesIn<EndOfMultiModalExternalWeightsTestParam>({
+        {"EndOfAudio", proto::LlmMetadata::TF_LITE_END_OF_AUDIO,
+         ExecutorAudioData::kEndToken},
+        {"EndOfVision", proto::LlmMetadata::TF_LITE_END_OF_VISION,
+         ExecutorVisionData::kEndToken},
+    }),
+    [](const ::testing::TestParamInfo<
+        InitializeEmbeddingLookupsEndOfMultiModalTest::ParamType>& info) {
+      return info.param.test_name;
+    });
 
 TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
      GetExternalWeightResources_UnsupportedGroupIsSkipped) {
@@ -2987,7 +3160,186 @@ TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
       &bool_host_mask));
 }
 
-TEST(ModelContainsSdpaTest, ReturnsTrueForCustomSdpa) {
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     SetAppleCoreAiOptions_DefaultsToNeuralEngineWhenUnset) {
+  absl::SetFlag(&FLAGS_apple_coreai_compute_unit, std::nullopt);
+  absl::SetFlag(&FLAGS_apple_coreai_model_cache_directory, "");
+  absl::SetFlag(&FLAGS_apple_coreai_keep_model_cache, std::nullopt);
+
+  DummyExecutorSettings executor_settings;
+  LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
+
+  EXPECT_OK(SetAppleCoreAiOptions(executor_settings, options));
+
+  using ComputeUnit = litert::apple_coreai::AppleCoreAiOptions::ComputeUnit;
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto& apple_options,
+      options.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+  EXPECT_THAT(apple_options.GetComputeUnit(),
+              ::testing::litert::IsOkAndHolds(ComputeUnit::kNeuralEngine));
+  EXPECT_THAT(apple_options.GetModelCacheDirectory(),
+              ::testing::litert::IsOkAndHolds(""));
+  EXPECT_THAT(apple_options.GetKeepModelCache(),
+              ::testing::litert::IsOkAndHolds(false));
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     SetAppleCoreAiOptions_PlumbsCacheDirAndLitertVendorFlags) {
+  using ComputeUnit = litert::apple_coreai::AppleCoreAiOptions::ComputeUnit;
+  const std::filesystem::path base_cache_dir =
+      std::filesystem::path(::testing::TempDir()) /
+      "set_apple_coreai_options_cache_test";
+  std::error_code ec;
+  std::filesystem::remove_all(base_cache_dir, ec);
+
+  // 1. Generic ExecutorSettingsBase::SetCacheDir is plumbed and created when
+  // LiteRT vendor flag is unset, and defaults keep_model_cache to true.
+  absl::SetFlag(&FLAGS_apple_coreai_compute_unit, std::nullopt);
+  absl::SetFlag(&FLAGS_apple_coreai_model_cache_directory, "");
+  absl::SetFlag(&FLAGS_apple_coreai_keep_model_cache, std::nullopt);
+  const std::filesystem::path executor_cache_dir =
+      base_cache_dir / "executor_cache" / "nested";
+  {
+    DummyExecutorSettings executor_settings;
+    executor_settings.SetCacheDir(executor_cache_dir.string());
+    LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
+    EXPECT_OK(SetAppleCoreAiOptions(executor_settings, options));
+    EXPECT_TRUE(std::filesystem::is_directory(executor_cache_dir));
+
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto& apple_options,
+        options.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+    EXPECT_THAT(apple_options.GetComputeUnit(),
+                ::testing::litert::IsOkAndHolds(ComputeUnit::kNeuralEngine));
+    EXPECT_THAT(apple_options.GetModelCacheDirectory(),
+                ::testing::litert::IsOkAndHolds(executor_cache_dir.string()));
+    EXPECT_THAT(apple_options.GetKeepModelCache(),
+                ::testing::litert::IsOkAndHolds(true));
+  }
+
+  // 2. LiteRT vendor flags (--apple_coreai_compute_unit,
+  // --apple_coreai_model_cache_directory, and --apple_coreai_keep_model_cache)
+  // override the defaults.
+  const std::pair<absl::string_view, ComputeUnit> cases[] = {
+      {"auto", ComputeUnit::kAuto},
+      {"cpu", ComputeUnit::kCpu},
+      {"gpu", ComputeUnit::kGpu},
+      {"neural_engine", ComputeUnit::kNeuralEngine},
+  };
+  for (const auto& [unit_str, expected_unit] : cases) {
+    const std::filesystem::path unit_cache_dir =
+        base_cache_dir / std::string(unit_str) / "nested";
+    ASSERT_FALSE(std::filesystem::exists(unit_cache_dir));
+
+    absl::SetFlag(&FLAGS_apple_coreai_compute_unit, expected_unit);
+    absl::SetFlag(&FLAGS_apple_coreai_model_cache_directory,
+                  unit_cache_dir.string());
+    absl::SetFlag(&FLAGS_apple_coreai_keep_model_cache, std::nullopt);
+
+    DummyExecutorSettings executor_settings;
+    LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
+    EXPECT_OK(SetAppleCoreAiOptions(executor_settings, options));
+    EXPECT_TRUE(std::filesystem::is_directory(unit_cache_dir));
+
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto& apple_options,
+        options.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+    EXPECT_THAT(apple_options.GetComputeUnit(),
+                ::testing::litert::IsOkAndHolds(expected_unit));
+    EXPECT_THAT(apple_options.GetModelCacheDirectory(),
+                ::testing::litert::IsOkAndHolds(unit_cache_dir.string()));
+    EXPECT_THAT(apple_options.GetKeepModelCache(),
+                ::testing::litert::IsOkAndHolds(true));
+  }
+
+  // Explicit --apple_coreai_keep_model_cache=false overrides cache_dir default.
+  {
+    absl::SetFlag(&FLAGS_apple_coreai_compute_unit, std::nullopt);
+    absl::SetFlag(&FLAGS_apple_coreai_model_cache_directory, "");
+    absl::SetFlag(&FLAGS_apple_coreai_keep_model_cache, false);
+    DummyExecutorSettings executor_settings;
+    executor_settings.SetCacheDir(executor_cache_dir.string());
+    LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
+    EXPECT_OK(SetAppleCoreAiOptions(executor_settings, options));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto& apple_options,
+        options.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+    EXPECT_THAT(apple_options.GetKeepModelCache(),
+                ::testing::litert::IsOkAndHolds(false));
+  }
+
+  // 3. The ":nocache" sentinel on ExecutorSettingsBase is ignored and not
+  // created as a directory, and keep_model_cache defaults to false.
+  {
+    absl::SetFlag(&FLAGS_apple_coreai_compute_unit, std::nullopt);
+    absl::SetFlag(&FLAGS_apple_coreai_model_cache_directory, "");
+    absl::SetFlag(&FLAGS_apple_coreai_keep_model_cache, std::nullopt);
+    DummyExecutorSettings executor_settings;
+    executor_settings.SetCacheDir(":nocache");
+    LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
+    EXPECT_OK(SetAppleCoreAiOptions(executor_settings, options));
+
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto& apple_options,
+        options.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+    EXPECT_THAT(apple_options.GetModelCacheDirectory(),
+                ::testing::litert::IsOkAndHolds(""));
+    EXPECT_THAT(apple_options.GetKeepModelCache(),
+                ::testing::litert::IsOkAndHolds(false));
+  }
+
+  absl::SetFlag(&FLAGS_apple_coreai_compute_unit, std::nullopt);
+  absl::SetFlag(&FLAGS_apple_coreai_model_cache_directory, "");
+  absl::SetFlag(&FLAGS_apple_coreai_keep_model_cache, std::nullopt);
+  std::filesystem::remove_all(base_cache_dir, ec);
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     SetAppleCoreAiOptions_UsesExecutorSettingsComputeUnit) {
+  using ComputeUnit = litert::apple_coreai::AppleCoreAiOptions::ComputeUnit;
+  absl::SetFlag(&FLAGS_apple_coreai_compute_unit, std::nullopt);
+  absl::SetFlag(&FLAGS_apple_coreai_model_cache_directory, "");
+  absl::SetFlag(&FLAGS_apple_coreai_keep_model_cache, std::nullopt);
+
+  const std::pair<AppleCoreAiComputeUnit, ComputeUnit> cases[] = {
+      {AppleCoreAiComputeUnit::AUTO, ComputeUnit::kAuto},
+      {AppleCoreAiComputeUnit::CPU, ComputeUnit::kCpu},
+      {AppleCoreAiComputeUnit::GPU, ComputeUnit::kGpu},
+      {AppleCoreAiComputeUnit::NEURAL_ENGINE, ComputeUnit::kNeuralEngine},
+  };
+  for (const auto& [setting, expected_unit] : cases) {
+    DummyExecutorSettings executor_settings;
+    executor_settings.SetAppleCoreAiComputeUnit(setting);
+    LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
+    EXPECT_OK(SetAppleCoreAiOptions(executor_settings, options));
+
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto& apple_options,
+        options.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+    EXPECT_THAT(apple_options.GetComputeUnit(),
+                ::testing::litert::IsOkAndHolds(expected_unit));
+  }
+
+  // An explicit --apple_coreai_compute_unit still overrides the setting.
+  absl::SetFlag(&FLAGS_apple_coreai_compute_unit, ComputeUnit::kCpu);
+  {
+    DummyExecutorSettings executor_settings;
+    executor_settings.SetAppleCoreAiComputeUnit(AppleCoreAiComputeUnit::GPU);
+    LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
+    EXPECT_OK(SetAppleCoreAiOptions(executor_settings, options));
+
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto& apple_options,
+        options.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+    EXPECT_THAT(apple_options.GetComputeUnit(),
+                ::testing::litert::IsOkAndHolds(ComputeUnit::kCpu));
+  }
+  absl::SetFlag(&FLAGS_apple_coreai_compute_unit, std::nullopt);
+}
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
+
+TEST(GetModelSdpaOpsTest, DetectsCustomSdpa) {
   tflite::ModelT model;
   auto opcode = std::make_unique<tflite::OperatorCodeT>();
   opcode->builtin_code = tflite::BuiltinOperator_CUSTOM;
@@ -3006,10 +3358,12 @@ TEST(ModelContainsSdpaTest, ReturnsTrueForCustomSdpa) {
 
   const tflite::Model* packed_model =
       tflite::GetModel(builder.GetBufferPointer());
-  EXPECT_TRUE(ModelContainsSdpa(packed_model));
+  const ModelSdpaOps ops = GetModelSdpaOps(packed_model);
+  EXPECT_TRUE(ops.has_sdpa);
+  EXPECT_FALSE(ops.has_fused_sdpa_cache_update);
 }
 
-TEST(ModelContainsSdpaTest, ReturnsTrueForSdpaTransposed) {
+TEST(GetModelSdpaOpsTest, DetectsSdpaTransposed) {
   tflite::ModelT model;
   auto opcode = std::make_unique<tflite::OperatorCodeT>();
   opcode->builtin_code = tflite::BuiltinOperator_CUSTOM;
@@ -3028,10 +3382,12 @@ TEST(ModelContainsSdpaTest, ReturnsTrueForSdpaTransposed) {
 
   const tflite::Model* packed_model =
       tflite::GetModel(builder.GetBufferPointer());
-  EXPECT_TRUE(ModelContainsSdpa(packed_model));
+  const ModelSdpaOps ops = GetModelSdpaOps(packed_model);
+  EXPECT_TRUE(ops.has_sdpa);
+  EXPECT_FALSE(ops.has_fused_sdpa_cache_update);
 }
 
-TEST(ModelContainsSdpaTest, ReturnsTrueForStableHloCompositeSdpa) {
+TEST(GetModelSdpaOpsTest, DetectsStableHloCompositeSdpa) {
   tflite::ModelT model;
   auto opcode = std::make_unique<tflite::OperatorCodeT>();
   opcode->builtin_code = tflite::BuiltinOperator_STABLEHLO_COMPOSITE;
@@ -3052,10 +3408,71 @@ TEST(ModelContainsSdpaTest, ReturnsTrueForStableHloCompositeSdpa) {
 
   const tflite::Model* packed_model =
       tflite::GetModel(builder.GetBufferPointer());
-  EXPECT_TRUE(ModelContainsSdpa(packed_model));
+  const ModelSdpaOps ops = GetModelSdpaOps(packed_model);
+  EXPECT_TRUE(ops.has_sdpa);
+  EXPECT_FALSE(ops.has_fused_sdpa_cache_update);
 }
 
-TEST(ModelContainsSdpaTest, ReturnsFalseForNonSdpaModel) {
+TEST(GetModelSdpaOpsTest, DetectsCustomFusedSdpaCacheUpdate) {
+  tflite::ModelT model;
+  auto opcode = std::make_unique<tflite::OperatorCodeT>();
+  opcode->builtin_code = tflite::BuiltinOperator_CUSTOM;
+  opcode->custom_code = "odml.fused_sdpa_cache_update";
+  model.operator_codes.push_back(std::move(opcode));
+
+  auto subgraph = std::make_unique<tflite::SubGraphT>();
+  auto op = std::make_unique<tflite::OperatorT>();
+  op->opcode_index = 0;
+  subgraph->operators.push_back(std::move(op));
+  model.subgraphs.push_back(std::move(subgraph));
+
+  flatbuffers::FlatBufferBuilder builder;
+  auto packed = tflite::Model::Pack(builder, &model);
+  tflite::FinishModelBuffer(builder, packed);
+
+  const tflite::Model* packed_model =
+      tflite::GetModel(builder.GetBufferPointer());
+  const ModelSdpaOps ops = GetModelSdpaOps(packed_model);
+  EXPECT_FALSE(ops.has_sdpa);
+  EXPECT_TRUE(ops.has_fused_sdpa_cache_update);
+}
+
+TEST(GetModelSdpaOpsTest, DetectsBothSdpaAndFusedSdpaCacheUpdate) {
+  tflite::ModelT model;
+  auto sdpa_opcode = std::make_unique<tflite::OperatorCodeT>();
+  sdpa_opcode->builtin_code = tflite::BuiltinOperator_CUSTOM;
+  sdpa_opcode->custom_code = "odml.sdpa_transposed";
+  model.operator_codes.push_back(std::move(sdpa_opcode));
+
+  auto composite_opcode = std::make_unique<tflite::OperatorCodeT>();
+  composite_opcode->builtin_code = tflite::BuiltinOperator_STABLEHLO_COMPOSITE;
+  model.operator_codes.push_back(std::move(composite_opcode));
+
+  auto subgraph = std::make_unique<tflite::SubGraphT>();
+  auto sdpa_op = std::make_unique<tflite::OperatorT>();
+  sdpa_op->opcode_index = 0;
+  subgraph->operators.push_back(std::move(sdpa_op));
+
+  auto fused_op = std::make_unique<tflite::OperatorT>();
+  fused_op->opcode_index = 1;
+  tflite::StableHLOCompositeOptionsT composite_options;
+  composite_options.name = "odml.fused_sdpa_cache_update";
+  fused_op->builtin_options_2.Set(std::move(composite_options));
+  subgraph->operators.push_back(std::move(fused_op));
+  model.subgraphs.push_back(std::move(subgraph));
+
+  flatbuffers::FlatBufferBuilder builder;
+  auto packed = tflite::Model::Pack(builder, &model);
+  tflite::FinishModelBuffer(builder, packed);
+
+  const tflite::Model* packed_model =
+      tflite::GetModel(builder.GetBufferPointer());
+  const ModelSdpaOps ops = GetModelSdpaOps(packed_model);
+  EXPECT_TRUE(ops.has_sdpa);
+  EXPECT_TRUE(ops.has_fused_sdpa_cache_update);
+}
+
+TEST(GetModelSdpaOpsTest, ReturnsFalseForNonSdpaModel) {
   tflite::ModelT model;
   auto opcode = std::make_unique<tflite::OperatorCodeT>();
   opcode->builtin_code = tflite::BuiltinOperator_ADD;
@@ -3073,24 +3490,39 @@ TEST(ModelContainsSdpaTest, ReturnsFalseForNonSdpaModel) {
 
   const tflite::Model* packed_model =
       tflite::GetModel(builder.GetBufferPointer());
-  EXPECT_FALSE(ModelContainsSdpa(packed_model));
+  const ModelSdpaOps ops = GetModelSdpaOps(packed_model);
+  EXPECT_FALSE(ops.has_sdpa);
+  EXPECT_FALSE(ops.has_fused_sdpa_cache_update);
 }
 
-TEST(ModelContainsSdpaTest, ReturnsFalseForNullModel) {
-  EXPECT_FALSE(ModelContainsSdpa(nullptr));
+TEST(GetModelSdpaOpsTest, ReturnsFalseForNullModel) {
+  const ModelSdpaOps ops = GetModelSdpaOps(nullptr);
+  EXPECT_FALSE(ops.has_sdpa);
+  EXPECT_FALSE(ops.has_fused_sdpa_cache_update);
 }
 
-TEST(ModelResourcesContainSdpaTest, ReturnsTrueWhenPrefillDecodeHasSdpa) {
+TEST(GetModelResourcesSdpaOpsTest, InspectsPrefillDecodeModel) {
   tflite::ModelT model;
-  auto opcode = std::make_unique<tflite::OperatorCodeT>();
-  opcode->builtin_code = tflite::BuiltinOperator_CUSTOM;
-  opcode->custom_code = "odml.scaled_dot_product_attention";
-  model.operator_codes.push_back(std::move(opcode));
+  auto sdpa_opcode = std::make_unique<tflite::OperatorCodeT>();
+  sdpa_opcode->builtin_code = tflite::BuiltinOperator_CUSTOM;
+  sdpa_opcode->custom_code = "odml.scaled_dot_product_attention";
+  model.operator_codes.push_back(std::move(sdpa_opcode));
+
+  auto composite_opcode = std::make_unique<tflite::OperatorCodeT>();
+  composite_opcode->builtin_code = tflite::BuiltinOperator_STABLEHLO_COMPOSITE;
+  model.operator_codes.push_back(std::move(composite_opcode));
 
   auto subgraph = std::make_unique<tflite::SubGraphT>();
-  auto op = std::make_unique<tflite::OperatorT>();
-  op->opcode_index = 0;
-  subgraph->operators.push_back(std::move(op));
+  auto sdpa_op = std::make_unique<tflite::OperatorT>();
+  sdpa_op->opcode_index = 0;
+  subgraph->operators.push_back(std::move(sdpa_op));
+
+  auto fused_op = std::make_unique<tflite::OperatorT>();
+  fused_op->opcode_index = 1;
+  tflite::StableHLOCompositeOptionsT composite_options;
+  composite_options.name = "odml.fused_sdpa_cache_update";
+  fused_op->builtin_options_2.Set(std::move(composite_options));
+  subgraph->operators.push_back(std::move(fused_op));
   model.subgraphs.push_back(std::move(subgraph));
 
   flatbuffers::FlatBufferBuilder builder;
@@ -3137,7 +3569,9 @@ TEST(ModelResourcesContainSdpaTest, ReturnsTrueWhenPrefillDecodeHasSdpa) {
   };
 
   FakeSdpaModelResources resources(std::move(model_buffer));
-  EXPECT_TRUE(ModelResourcesContainSdpa(resources));
+  const ModelSdpaOps ops = GetModelResourcesSdpaOps(resources);
+  EXPECT_TRUE(ops.has_sdpa);
+  EXPECT_TRUE(ops.has_fused_sdpa_cache_update);
 }
 
 }  // namespace

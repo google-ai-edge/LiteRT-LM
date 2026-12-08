@@ -35,11 +35,15 @@ import kotlinx.coroutines.flow.callbackFlow
  * // Send a message and get the response.
  * val response = conversation.sendMessage("Hello world")
  *
- * // Send a message async with response chunks as Kotlin Flow.
- * conversation.sendMessageAsync("Hello world").collect { print(it) }
+ * // How the turn ended, e.g. its finish reason and executor stats.
+ * println(response.finishReason)
  *
- * // Send a message async with response chunks as a callback.
- * conversation.sendMessageAsync(
+ * // Stream the response chunks of a message as a Kotlin Flow. The last message has no content and
+ * // says how the turn ended.
+ * conversation.sendMessageStream("Hello world").collect { print(it) }
+ *
+ * // Stream the response chunks of a message to a callback.
+ * conversation.sendMessageStream(
  *   "Hello world",
  *   object : MessageCallback {
  *     override fun onMessage(message: Message) {
@@ -110,7 +114,8 @@ class Conversation(
    * @param toolChoice Optional choice of whether and which tools the model may call for this
    *   message. It is only used if the conversation has tools and was created with
    *   [ExperimentalFlags.enableConversationConstrainedDecoding] set to true.
-   * @return The model's response message.
+   * @return The model's response message. Its [Message.finishReason] and [Message.executorStats]
+   *   say how the turn ended.
    * @throws IllegalStateException if the conversation is not alive, if the native layer returns an
    *   invalid response, or if the tool call limit is exceeded.
    * @throws LiteRtLmJniException if an error occurs during the native call.
@@ -197,7 +202,8 @@ class Conversation(
    * @param toolChoice Optional choice of whether and which tools the model may call for this
    *   message. It is only used if the conversation has tools and was created with
    *   [ExperimentalFlags.enableConversationConstrainedDecoding] set to true.
-   * @return The model's response message.
+   * @return The model's response message. Its [Message.finishReason] and [Message.executorStats]
+   *   say how the turn ended.
    * @throws IllegalStateException if the conversation is not alive, if the native layer returns an
    *   invalid response, or if the tool call limit is exceeded.
    * @throws LiteRtLmJniException if an error occurs during the native call.
@@ -247,7 +253,8 @@ class Conversation(
    * @param toolChoice Optional choice of whether and which tools the model may call for this
    *   message. It is only used if the conversation has tools and was created with
    *   [ExperimentalFlags.enableConversationConstrainedDecoding] set to true.
-   * @return The model's response message.
+   * @return The model's response message. Its [Message.finishReason] and [Message.executorStats]
+   *   say how the turn ended.
    * @throws IllegalStateException if the conversation is not alive, if the native layer returns an
    *   invalid response, or if the tool call limit is exceeded.
    * @throws LiteRtLmJniException if an error occurs during the native call.
@@ -277,7 +284,7 @@ class Conversation(
     )
 
   /**
-   * Send a message to the model and returns the response async with a callback.
+   * Sends a message to the model and streams the response to a callback.
    *
    * This method handles potential tool calls returned by the model. If a tool call is detected, the
    * corresponding tool is executed, and the result is sent back to the model. This process is
@@ -301,7 +308,7 @@ class Conversation(
    *   empty.
    */
   @JvmOverloads
-  fun sendMessageAsync(
+  fun sendMessageStream(
     message: Message,
     callback: MessageCallback,
     extraContext: Map<String, Any> = emptyMap(),
@@ -355,7 +362,7 @@ class Conversation(
   }
 
   /**
-   * Send a list of contents to the model and returns the response async with a callback.
+   * Sends a list of contents to the model and streams the response to a callback.
    *
    * This method handles potential tool calls returned by the model. If a tool call is detected, the
    * corresponding tool is executed, and the result is sent back to the model. This process is
@@ -379,7 +386,7 @@ class Conversation(
    *   empty.
    */
   @JvmOverloads
-  fun sendMessageAsync(
+  fun sendMessageStream(
     contents: Contents,
     callback: MessageCallback,
     extraContext: Map<String, Any> = emptyMap(),
@@ -391,7 +398,7 @@ class Conversation(
     responseFormat: ResponseFormat? = null,
     toolChoice: ToolChoice? = null,
   ) {
-    sendMessageAsync(
+    sendMessageStream(
       Message.user(contents),
       callback,
       extraContext,
@@ -406,7 +413,7 @@ class Conversation(
   }
 
   /**
-   * Send a text to the model and returns the response async with a callback.
+   * Sends a text to the model and streams the response to a callback.
    *
    * This method handles potential tool calls returned by the model. If a tool call is detected, the
    * corresponding tool is executed, and the result is sent back to the model. This process is
@@ -430,7 +437,7 @@ class Conversation(
    *   empty.
    */
   @JvmOverloads
-  fun sendMessageAsync(
+  fun sendMessageStream(
     text: String,
     callback: MessageCallback,
     extraContext: Map<String, Any> = emptyMap(),
@@ -442,7 +449,7 @@ class Conversation(
     responseFormat: ResponseFormat? = null,
     toolChoice: ToolChoice? = null,
   ) {
-    sendMessageAsync(
+    sendMessageStream(
       Contents.of(text),
       callback,
       extraContext,
@@ -457,7 +464,7 @@ class Conversation(
   }
 
   /**
-   * Sends a message to the model and returns the response async as a [Flow].
+   * Sends a message to the model and streams the response as a [Flow].
    *
    * This method handles potential tool calls returned by the model. If a tool call is detected, the
    * corresponding tool is executed, and the result is sent back to the model. This process is
@@ -475,12 +482,13 @@ class Conversation(
    * @param toolChoice Optional choice of whether and which tools the model may call for this
    *   message. It is only used if the conversation has tools and was created with
    *   [ExperimentalFlags.enableConversationConstrainedDecoding] set to true.
-   * @return A Flow of messages representing the model's response.
+   * @return A Flow of messages representing the model's response. The last message has no content
+   *   and says how the turn ended, see [Message.finishReason].
    * @throws IllegalStateException if the conversation has already been closed or the content is
    *   empty.
    */
   @JvmOverloads
-  fun sendMessageAsync(
+  fun sendMessageStream(
     message: Message,
     extraContext: Map<String, Any> = emptyMap(),
     repetitionPenaltyConfig: RepetitionPenaltyConfig? = null,
@@ -491,7 +499,7 @@ class Conversation(
     responseFormat: ResponseFormat? = null,
     toolChoice: ToolChoice? = null,
   ): Flow<Message> = callbackFlow {
-    sendMessageAsync(
+    sendMessageStream(
       message,
       object : MessageCallback {
         override fun onMessage(message: Message) {
@@ -519,7 +527,7 @@ class Conversation(
   }
 
   /**
-   * Sends a list of contents to the model and returns the response async as a [Flow].
+   * Sends a list of contents to the model and streams the response as a [Flow].
    *
    * This method handles potential tool calls returned by the model. If a tool call is detected, the
    * corresponding tool is executed, and the result is sent back to the model. This process is
@@ -537,12 +545,13 @@ class Conversation(
    * @param toolChoice Optional choice of whether and which tools the model may call for this
    *   message. It is only used if the conversation has tools and was created with
    *   [ExperimentalFlags.enableConversationConstrainedDecoding] set to true.
-   * @return A Flow of messages representing the model's response.
+   * @return A Flow of messages representing the model's response. The last message has no content
+   *   and says how the turn ended, see [Message.finishReason].
    * @throws IllegalStateException if the conversation has already been closed or the content is
    *   empty.
    */
   @JvmOverloads
-  fun sendMessageAsync(
+  fun sendMessageStream(
     contents: Contents,
     extraContext: Map<String, Any> = emptyMap(),
     repetitionPenaltyConfig: RepetitionPenaltyConfig? = null,
@@ -553,7 +562,7 @@ class Conversation(
     responseFormat: ResponseFormat? = null,
     toolChoice: ToolChoice? = null,
   ): Flow<Message> =
-    sendMessageAsync(
+    sendMessageStream(
       Message.user(contents),
       extraContext,
       repetitionPenaltyConfig,
@@ -566,7 +575,7 @@ class Conversation(
     )
 
   /**
-   * Sends a text to the model and returns the response async as a [Flow].
+   * Sends a text to the model and streams the response as a [Flow].
    *
    * This method handles potential tool calls returned by the model. If a tool call is detected, the
    * corresponding tool is executed, and the result is sent back to the model. This process is
@@ -584,10 +593,248 @@ class Conversation(
    * @param toolChoice Optional choice of whether and which tools the model may call for this
    *   message. It is only used if the conversation has tools and was created with
    *   [ExperimentalFlags.enableConversationConstrainedDecoding] set to true.
-   * @return A Flow of messages representing the model's response.
+   * @return A Flow of messages representing the model's response. The last message has no content
+   *   and says how the turn ended, see [Message.finishReason].
    * @throws IllegalStateException if the conversation has already been closed or the content is
    *   empty.
    */
+  @JvmOverloads
+  fun sendMessageStream(
+    text: String,
+    extraContext: Map<String, Any> = emptyMap(),
+    repetitionPenaltyConfig: RepetitionPenaltyConfig? = null,
+    noRepeatNgramConfig: NoRepeatNgramConfig? = null,
+    suppressTokensConfig: SuppressTokensConfig? = null,
+    maxOutputToken: Int? = null,
+    thinkingConfig: ThinkingConfig? = null,
+    responseFormat: ResponseFormat? = null,
+    toolChoice: ToolChoice? = null,
+  ): Flow<Message> =
+    sendMessageStream(
+      Contents.of(text),
+      extraContext,
+      repetitionPenaltyConfig,
+      noRepeatNgramConfig,
+      suppressTokensConfig,
+      maxOutputToken,
+      thinkingConfig,
+      responseFormat,
+      toolChoice,
+    )
+
+  /**
+   * Sends a message to the model and streams the response to a callback.
+   *
+   * Deprecated: use [sendMessageStream] instead, which has the same parameters and behavior.
+   */
+  @Deprecated(
+    message = "Use sendMessageStream instead.",
+    replaceWith =
+      ReplaceWith(
+        "sendMessageStream(message, callback, extraContext, " +
+          "repetitionPenaltyConfig, noRepeatNgramConfig, suppressTokensConfig, " +
+          "maxOutputToken, thinkingConfig, responseFormat, toolChoice)"
+      ),
+  )
+  @JvmOverloads
+  fun sendMessageAsync(
+    message: Message,
+    callback: MessageCallback,
+    extraContext: Map<String, Any> = emptyMap(),
+    repetitionPenaltyConfig: RepetitionPenaltyConfig? = null,
+    noRepeatNgramConfig: NoRepeatNgramConfig? = null,
+    suppressTokensConfig: SuppressTokensConfig? = null,
+    maxOutputToken: Int? = null,
+    thinkingConfig: ThinkingConfig? = null,
+    responseFormat: ResponseFormat? = null,
+    toolChoice: ToolChoice? = null,
+  ) {
+    sendMessageStream(
+      message,
+      callback,
+      extraContext,
+      repetitionPenaltyConfig,
+      noRepeatNgramConfig,
+      suppressTokensConfig,
+      maxOutputToken,
+      thinkingConfig,
+      responseFormat,
+      toolChoice,
+    )
+  }
+
+  /**
+   * Sends a list of contents to the model and streams the response to a callback.
+   *
+   * Deprecated: use [sendMessageStream] instead, which has the same parameters and behavior.
+   */
+  @Deprecated(
+    message = "Use sendMessageStream instead.",
+    replaceWith =
+      ReplaceWith(
+        "sendMessageStream(contents, callback, extraContext, " +
+          "repetitionPenaltyConfig, noRepeatNgramConfig, suppressTokensConfig, " +
+          "maxOutputToken, thinkingConfig, responseFormat, toolChoice)"
+      ),
+  )
+  @JvmOverloads
+  fun sendMessageAsync(
+    contents: Contents,
+    callback: MessageCallback,
+    extraContext: Map<String, Any> = emptyMap(),
+    repetitionPenaltyConfig: RepetitionPenaltyConfig? = null,
+    noRepeatNgramConfig: NoRepeatNgramConfig? = null,
+    suppressTokensConfig: SuppressTokensConfig? = null,
+    maxOutputToken: Int? = null,
+    thinkingConfig: ThinkingConfig? = null,
+    responseFormat: ResponseFormat? = null,
+    toolChoice: ToolChoice? = null,
+  ) {
+    sendMessageStream(
+      contents,
+      callback,
+      extraContext,
+      repetitionPenaltyConfig,
+      noRepeatNgramConfig,
+      suppressTokensConfig,
+      maxOutputToken,
+      thinkingConfig,
+      responseFormat,
+      toolChoice,
+    )
+  }
+
+  /**
+   * Sends a text to the model and streams the response to a callback.
+   *
+   * Deprecated: use [sendMessageStream] instead, which has the same parameters and behavior.
+   */
+  @Deprecated(
+    message = "Use sendMessageStream instead.",
+    replaceWith =
+      ReplaceWith(
+        "sendMessageStream(text, callback, extraContext, " +
+          "repetitionPenaltyConfig, noRepeatNgramConfig, suppressTokensConfig, " +
+          "maxOutputToken, thinkingConfig, responseFormat, toolChoice)"
+      ),
+  )
+  @JvmOverloads
+  fun sendMessageAsync(
+    text: String,
+    callback: MessageCallback,
+    extraContext: Map<String, Any> = emptyMap(),
+    repetitionPenaltyConfig: RepetitionPenaltyConfig? = null,
+    noRepeatNgramConfig: NoRepeatNgramConfig? = null,
+    suppressTokensConfig: SuppressTokensConfig? = null,
+    maxOutputToken: Int? = null,
+    thinkingConfig: ThinkingConfig? = null,
+    responseFormat: ResponseFormat? = null,
+    toolChoice: ToolChoice? = null,
+  ) {
+    sendMessageStream(
+      text,
+      callback,
+      extraContext,
+      repetitionPenaltyConfig,
+      noRepeatNgramConfig,
+      suppressTokensConfig,
+      maxOutputToken,
+      thinkingConfig,
+      responseFormat,
+      toolChoice,
+    )
+  }
+
+  /**
+   * Sends a message to the model and streams the response as a [Flow].
+   *
+   * Deprecated: use [sendMessageStream] instead, which has the same parameters and behavior.
+   */
+  @Deprecated(
+    message = "Use sendMessageStream instead.",
+    replaceWith =
+      ReplaceWith(
+        "sendMessageStream(message, extraContext, repetitionPenaltyConfig, " +
+          "noRepeatNgramConfig, suppressTokensConfig, maxOutputToken, " +
+          "thinkingConfig, responseFormat, toolChoice)"
+      ),
+  )
+  @JvmOverloads
+  fun sendMessageAsync(
+    message: Message,
+    extraContext: Map<String, Any> = emptyMap(),
+    repetitionPenaltyConfig: RepetitionPenaltyConfig? = null,
+    noRepeatNgramConfig: NoRepeatNgramConfig? = null,
+    suppressTokensConfig: SuppressTokensConfig? = null,
+    maxOutputToken: Int? = null,
+    thinkingConfig: ThinkingConfig? = null,
+    responseFormat: ResponseFormat? = null,
+    toolChoice: ToolChoice? = null,
+  ): Flow<Message> =
+    sendMessageStream(
+      message,
+      extraContext,
+      repetitionPenaltyConfig,
+      noRepeatNgramConfig,
+      suppressTokensConfig,
+      maxOutputToken,
+      thinkingConfig,
+      responseFormat,
+      toolChoice,
+    )
+
+  /**
+   * Sends a list of contents to the model and streams the response as a [Flow].
+   *
+   * Deprecated: use [sendMessageStream] instead, which has the same parameters and behavior.
+   */
+  @Deprecated(
+    message = "Use sendMessageStream instead.",
+    replaceWith =
+      ReplaceWith(
+        "sendMessageStream(contents, extraContext, repetitionPenaltyConfig, " +
+          "noRepeatNgramConfig, suppressTokensConfig, maxOutputToken, " +
+          "thinkingConfig, responseFormat, toolChoice)"
+      ),
+  )
+  @JvmOverloads
+  fun sendMessageAsync(
+    contents: Contents,
+    extraContext: Map<String, Any> = emptyMap(),
+    repetitionPenaltyConfig: RepetitionPenaltyConfig? = null,
+    noRepeatNgramConfig: NoRepeatNgramConfig? = null,
+    suppressTokensConfig: SuppressTokensConfig? = null,
+    maxOutputToken: Int? = null,
+    thinkingConfig: ThinkingConfig? = null,
+    responseFormat: ResponseFormat? = null,
+    toolChoice: ToolChoice? = null,
+  ): Flow<Message> =
+    sendMessageStream(
+      contents,
+      extraContext,
+      repetitionPenaltyConfig,
+      noRepeatNgramConfig,
+      suppressTokensConfig,
+      maxOutputToken,
+      thinkingConfig,
+      responseFormat,
+      toolChoice,
+    )
+
+  /**
+   * Sends a text to the model and streams the response as a [Flow].
+   *
+   * Deprecated: use [sendMessageStream] instead, which has the same parameters and behavior.
+   */
+  @Deprecated(
+    message = "Use sendMessageStream instead.",
+    replaceWith =
+      ReplaceWith(
+        "sendMessageStream(text, extraContext, repetitionPenaltyConfig, " +
+          "noRepeatNgramConfig, suppressTokensConfig, maxOutputToken, " +
+          "thinkingConfig, responseFormat, toolChoice)"
+      ),
+  )
   @JvmOverloads
   fun sendMessageAsync(
     text: String,
@@ -600,8 +847,8 @@ class Conversation(
     responseFormat: ResponseFormat? = null,
     toolChoice: ToolChoice? = null,
   ): Flow<Message> =
-    sendMessageAsync(
-      Contents.of(text),
+    sendMessageStream(
+      text,
       extraContext,
       repetitionPenaltyConfig,
       noRepeatNgramConfig,
@@ -682,7 +929,7 @@ class Conversation(
       return handleToolCalls(toolCalls)
     }
 
-    override fun onDone() {
+    override fun onDone(endOfTurnJson: String?) {
       if (!pendingToolCalls.isEmpty) {
         if (toolCallCount >= RECURRING_TOOL_CALL_LIMIT) {
           callback.onError(
@@ -721,7 +968,19 @@ class Conversation(
           callback.onError(e)
         }
       } else {
-        // If no pending action, then call onDone to the original user callback.
+        // The turn really ended, so its end-of-turn message is the last one the caller gets. The
+        // end-of-turn of a tool call round is dropped above, as the turn goes on. This runs on the
+        // native callback thread, so a malformed end-of-turn is dropped instead of throwing, which
+        // would crash the app and skip onDone().
+        val endOfTurn =
+          try {
+            endOfTurnJson?.let { jsonToMessage(JsonParser.parseString(it).asJsonObject) }
+          } catch (_: RuntimeException) {
+            null
+          }
+        if (endOfTurn?.finishReason != null) {
+          callback.onMessage(endOfTurn)
+        }
         callback.onDone()
       }
     }
@@ -776,8 +1035,8 @@ class Conversation(
   /**
    * Renders the message into a string for testing and logging.
    *
-   * This function does not need to be called for actual message sending, as the `SendMessage` and
-   * `SendMessageAsync` functions will handle rendering internally.
+   * This function does not need to be called for actual message sending, as the [sendMessage] and
+   * [sendMessageStream] functions will handle rendering internally.
    *
    * @param message The message to render.
    * @param extraContext Optional context used for prompt template rendering.
@@ -855,7 +1114,8 @@ class Conversation(
      */
     private const val RECURRING_TOOL_CALL_LIMIT = 25
 
-    private fun jsonToMessage(messageJsonObject: JsonObject): Message {
+    /** Converts a message from the native layer to a [Message]. Internal for testing. */
+    internal fun jsonToMessage(messageJsonObject: JsonObject): Message {
       val contents = mutableListOf<Content>()
 
       if (messageJsonObject.has("content")) {
@@ -893,7 +1153,22 @@ class Conversation(
         }
       }
 
-      return Message.model(Contents.of(contents), toolCalls, channels)
+      // A null `finish_reason` counts as missing, like in the native layer. Executor stats are only
+      // kept on a message that ends a turn.
+      val finishReason = messageJsonObject.get("finish_reason")?.asStringOrNull()
+      return Message(
+        Role.MODEL,
+        Contents.of(contents),
+        toolCalls,
+        channels,
+        finishReason = finishReason,
+        executorStats =
+          if (finishReason != null) {
+            messageJsonObject.objectOrNull("executor_stats")?.let(::parseExecutorStats)
+          } else {
+            null
+          },
+      )
     }
   }
 }
@@ -903,15 +1178,17 @@ interface MessageCallback {
   /**
    * Called when a new message chunk is available from the model.
    *
-   * This method may be called multiple times for a single `sendMessageAsync` call as the model
-   * streams its response.
+   * This method may be called multiple times for a single `sendMessageStream` call as the model
+   * streams its response. Its last call, right before [onDone], gets a message without content
+   * whose [Message.finishReason] and [Message.executorStats] say how the turn ended. A turn that
+   * fails has no such message.
    *
-   * @param contents The message chunk.
+   * @param message The message chunk.
    */
   fun onMessage(message: Message)
 
   /**
-   * Called when all message chunks are sent for a given `sendMessageAsync` call.
+   * Called when all message chunks are sent for a given `sendMessageStream` call.
    *
    * If the model response includes tool calls, this method is called *after* the tool calls have
    * been executed and their responses have been sent back to the model.

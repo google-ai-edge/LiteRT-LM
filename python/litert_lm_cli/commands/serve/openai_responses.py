@@ -51,8 +51,16 @@ class _OpenAIV1ResponsesFormatter(openai_common.OpenAIStreamFormatter):
 
   @override
   def format_complete(self, finish_reason: str = "stop") -> bytes:
-    """Formats the response.completed event."""
-    del finish_reason
+    """Formats the response.completed or response.incomplete event."""
+    if finish_reason == "length":
+      return openai_common.sse_data(
+          openai_common.dump_json({
+              "id": self._resp_id,
+              "status": "incomplete",
+              "incomplete_details": {"reason": "max_output_tokens"},
+          }),
+          event="response.incomplete",
+      )
     return openai_common.sse_data(
         openai_common.dump_json({"id": self._resp_id, "status": "completed"}),
         event="response.completed",
@@ -115,6 +123,7 @@ def _handle_responses(
     now_str: str,
     created_ts: int,
     model_id: str,
+    max_output_tokens: int | None = None,
     response_format: litert_lm.ResponseFormat | None = None,
 ) -> None:
   """Generates responses for the v1/responses endpoint.
@@ -136,11 +145,18 @@ def _handle_responses(
     now_str: Timestamp string for unique identifier generation.
     created_ts: Epoch timestamp for creation metadata.
     model_id: The target model identifier.
+    max_output_tokens: Optional maximum number of tokens to generate.
     response_format: Optional response format for constrained decoding.
   """
   if not stream:
-    response = conv.send_message(prompt, response_format=response_format)
+    response = conv.send_message(
+        prompt,
+        max_output_tokens=max_output_tokens,
+        response_format=response_format,
+    )
     text_output = str(response)
+    is_max_tokens = response.finish_reason == "max_tokens"
+    status = "incomplete" if is_max_tokens else "completed"
     resp_body = OpenAIResponse(
         id=f"resp_{now_str}",
         output=[
@@ -148,7 +164,7 @@ def _handle_responses(
                 id=f"msg_{now_str}",
                 type="message",
                 role="assistant",
-                status="completed",
+                status=status,
                 content=[
                     OutputContent(
                         type="output_text",
@@ -159,21 +175,26 @@ def _handle_responses(
             )
         ],
     )
+    resp_dict: dict[str, Any] = dataclasses.asdict(resp_body)
+    if is_max_tokens:
+      resp_dict["status"] = "incomplete"
+      resp_dict["incomplete_details"] = {"reason": "max_output_tokens"}
     handler.headers_sent = True
     handler.send_response(200)
     handler.send_header("Content-Type", "application/json")
     handler.end_headers()
     handler.wfile.write(
-        (
-            openai_common.dump_json(dataclasses.asdict(resp_body), indent=2)
-            + "\n"
-        ).encode("utf-8")
+        (openai_common.dump_json(resp_dict, indent=2) + "\n").encode("utf-8")
     )
     return
 
   formatter = _OpenAIV1ResponsesFormatter(now_str, created_ts, model_id)
   handler.stream_response(
-      conv, prompt, formatter, response_format=response_format
+      conv,
+      prompt,
+      formatter,
+      max_completion_tokens=max_output_tokens,
+      response_format=response_format,
   )
 
 
@@ -236,6 +257,14 @@ def handle_post_responses(handler: Any) -> None:
     )
     return
 
+  try:
+    max_output_tokens = openai_common.parse_positive_int_param(
+        body, "max_output_tokens"
+    )
+  except ValueError as e:
+    handler.send_error(400, str(e))
+    return
+
   stream = body.get("stream", False)
 
   try:
@@ -267,6 +296,7 @@ def handle_post_responses(handler: Any) -> None:
           now_str=now_str,
           created_ts=created_ts,
           model_id=raw_model_str,
+          max_output_tokens=max_output_tokens,
           response_format=response_format,
       )
   except Exception as e:  # pylint: disable=broad-exception-caught

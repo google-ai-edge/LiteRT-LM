@@ -107,6 +107,16 @@ TEST(EmbeddingLiteRtLmLibTest, SetEmbeddingFlagInvalidInteger) {
   EXPECT_FALSE(SetEmbeddingFlag(&settings, "output_size", "big").ok());
 }
 
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+TEST(EmbeddingLiteRtLmLibTest, SetEmbeddingFlagAppleCoreAiComputeUnit) {
+  EmbeddingLiteRtLmSettings settings;
+  EXPECT_TRUE(settings.apple_coreai_compute_unit.empty());
+  EXPECT_TRUE(
+      SetEmbeddingFlag(&settings, "apple_coreai_compute_unit", "gpu").ok());
+  EXPECT_EQ(settings.apple_coreai_compute_unit, "gpu");
+}
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
+
 TEST(EmbeddingLiteRtLmLibTest, SetEmbeddingFlagUnknownFlag) {
   EmbeddingLiteRtLmSettings settings;
   absl::Status status = SetEmbeddingFlag(&settings, "non_existent_flag", "foo");

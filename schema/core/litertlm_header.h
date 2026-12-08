@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LM_SCHEMA_CORE_LITERTLM_HEADER_H_
 #define THIRD_PARTY_ODML_LITERT_LM_SCHEMA_CORE_LITERTLM_HEADER_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -36,6 +37,28 @@ namespace schema {
 constexpr uint32_t LITERTLM_MAJOR_VERSION = 1;
 constexpr uint32_t LITERTLM_MINOR_VERSION = 9;
 constexpr uint32_t LITERTLM_PATCH_VERSION = 0;
+
+// Layout of the fixed-size prefix at the start of every LiteRT-LM file.
+//
+//   Bytes [0, 8):   The magic number "LITERTLM".
+//   Bytes [8, 20):  The major, minor, and patch versions (uint32 each).
+//   Bytes [20, 24): Padding.
+//   Bytes [24, 32): The header end offset (little-endian uint64): the offset
+//                   one past the last byte of the header, i.e. the size of
+//                   the prefix plus the FlatBuffer metadata.
+//
+// The `LiteRTLMMetaData` FlatBuffer starts right after the prefix, at
+// `kLitertlmHeaderBeginByteOffset`, and ends at the header end offset.
+inline constexpr char kLitertlmMagicBytes[] = "LITERTLM";
+inline constexpr size_t kLitertlmHeaderEndLocationByteOffset = 24;
+inline constexpr size_t kLitertlmHeaderBeginByteOffset = 32;
+
+// Key of the `SectionObject.items` entry that holds the section's SHA-256
+// hash. Its value is a `StringValue` with the lowercase hex SHA-256 digest
+// (64 characters) of exactly the bytes [begin_offset, end_offset) of the
+// section in the file, without the padding between sections. A value of 64
+// '0' characters is a placeholder that means no hash was recorded.
+inline constexpr char kSectionSha256Key[] = "sha256";
 
 // Alias for a fully constructed KeyValuePair for LiteRTLM metadata.
 // Users of the CreateKeyValuePair function (see below) will get

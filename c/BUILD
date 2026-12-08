@@ -95,6 +95,7 @@ CONVERSATION_DEPS = [
     "//runtime/conversation:thinking_config",
     "//runtime/conversation/model_data_processor:config_registry",
     "//runtime/conversation/model_data_processor:gemma4_data_processor_config",
+    "//runtime/conversation/model_data_processor:qwen4_data_processor_config",
 ]
 
 EMBEDDING_ENGINE_DEPS = [
@@ -222,6 +223,12 @@ cc_library(
 cc_library(
     name = "embedding_engine_headers",
     hdrs = ["embedding_engine.h"],
+    defines = select({
+        "//build_config:enable_apple_coreai": [
+            "LITERT_LM_APPLE_COREAI_ENABLED",
+        ],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"],
     deps = [
         ":api_export_headers",
@@ -323,6 +330,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":engine_headers",
+        ":error_reporter_headers",
         "//runtime/components/constrained_decoding:no_repeat_ngram_config",
         "//runtime/components/constrained_decoding:repetition_penalty_config",
         "//runtime/components/constrained_decoding:suppress_tokens_config",
@@ -465,7 +473,9 @@ cc_library(
     deps = ENGINE_COMMON_DEPS + [
         ":model_sync",
         "//runtime/engine:engine_impl_selected",
-    ],
+    ] + select({
+        "//conditions:default": [],
+    }),
     alwayslink = True,
 )
 
@@ -558,6 +568,7 @@ cc_library(
         ":error_reporter_headers",
         ":error_reporter_internal",
         ":model_sync_headers",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings:string_view",
         "//sync:model_sync",
@@ -729,12 +740,18 @@ cc_binary(
             "-Wl,-exported_symbol,_litert_lm_*",
             # Remove unreachable code and data to reduce library size.
             "-Wl,-dead_strip",
+            # Leave room in the Mach-O header so consumers can rewrite the
+            # install name and rpaths with install_name_tool.
+            "-Wl,-headerpad_max_install_names",
         ],
         "@platforms//os:ios": [
             # Export only the public C API symbols to hide internal C++ symbols.
             "-Wl,-exported_symbol,_litert_lm_*",
             # Remove unreachable code and data to reduce library size.
             "-Wl,-dead_strip",
+            # Leave room in the Mach-O header so consumers can rewrite the
+            # install name and rpaths with install_name_tool.
+            "-Wl,-headerpad_max_install_names",
         ],
         "@platforms//os:windows": [],
         "//conditions:default": [
@@ -746,6 +763,10 @@ cc_binary(
             "-Wl,-Bsymbolic",
             # Update the rpath
             "-Wl,-rpath,$$ORIGIN",
+            # Set DT_SONAME so downstream binaries record liblitert-lm.so in
+            # DT_NEEDED rather than a build-time path (required by Android's
+            # dynamic linker when symbol versioning is enabled).
+            "-Wl,-soname=liblitert-lm.so",
             # Export only the public C API symbols, in version node
             # LITERT_LM_C_API_1.0, to hide internal C++ symbols. -fvisibility
             # above does not apply to statically linked dependencies.
@@ -775,6 +796,8 @@ cc_binary(
         "//runtime/engine:engine_impl_selected",
         "//sync:model_sync",
     ] + select({
+        "//conditions:default": [],
+    }) + select({
         "//conditions:default": [],
     }),
 )

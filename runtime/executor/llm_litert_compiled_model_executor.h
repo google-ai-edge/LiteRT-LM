@@ -51,6 +51,7 @@
 #include "runtime/executor/llm_litert_verifier.h"
 #include "runtime/executor/llm_processed_context.h"
 #include "runtime/executor/mtp_gating_policy.h"
+#include "runtime/executor/run_options.h"
 #include "runtime/executor/speculative_decoding_controller.h"
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/executor/state_interface.h"
@@ -142,12 +143,10 @@ class LlmLiteRtCompiledModelExecutorBase : public LlmExecutor {
     return llm_context_->runtime_config();
   }
 
-  // Updates the runtime configuration.
+  // Updates the runtime configuration, keeping the session sampler and MTP
+  // verifier in sync if already initialized.
   absl::Status UpdateRuntimeConfig(
-      const RuntimeConfig& runtime_config) override {
-    llm_context_->runtime_config() = runtime_config;
-    return absl::OkStatus();
-  }
+      const RuntimeConfig& runtime_config) override;
 
   // Gets the runtime state.
   absl::StatusOr<RuntimeState> GetRuntimeState() const override {
@@ -157,11 +156,7 @@ class LlmLiteRtCompiledModelExecutorBase : public LlmExecutor {
   // Updates the runtime state. The resource manager calls this, instead of
   // `RestoreContext()`, to switch to a session that shares the processed
   // context of the current one (e.g. a clone of it).
-  absl::Status UpdateRuntimeState(const RuntimeState& runtime_state) override {
-    llm_context_->runtime_state() = runtime_state;
-    OnContextSwitch();
-    return absl::OkStatus();
-  }
+  absl::Status UpdateRuntimeState(const RuntimeState& runtime_state) override;
 
   // Sets the current step of the executor.
   absl::Status SetCurrentStep(int new_step) override;
@@ -257,6 +252,13 @@ class LlmLiteRtCompiledModelExecutorBase : public LlmExecutor {
   }
 
   ::litert::Environment* GetEnvironment() const override { return &env_; }
+
+  // The options replace the default run options built from the executor
+  // settings (see GetRunOptions()). They are also used by the MTP drafter.
+  absl::Status SetRunOptions(RunOptionsFactory run_options_factory) override {
+    run_options_factory_ = std::move(run_options_factory);
+    return absl::OkStatus();
+  }
 
  protected:
   LlmLiteRtCompiledModelExecutorBase(
@@ -487,7 +489,7 @@ class LlmLiteRtCompiledModelExecutorBase : public LlmExecutor {
 
   // Drops the executor state that belongs to the previous context, when
   // `RestoreContext()` or `UpdateRuntimeState()` switches to another one.
-  void OnContextSwitch();
+  absl::Status OnContextSwitch();
 
   // Prepares the first decode step.
   // When output_batch_size_ > 1, It broadcasts KV cache buffers to
@@ -548,6 +550,10 @@ class LlmLiteRtCompiledModelExecutorBase : public LlmExecutor {
 
   // Gets the LiteRT run options based on the current executor settings.
   litert::Options GetRunOptions() const;
+
+  // The factory set with SetRunOptions(), or empty to use GetRunOptions(). The
+  // MTP drafter refers to it.
+  RunOptionsFactory run_options_factory_;
 
   LlmExecutorSettings executor_settings_;
   std::atomic<bool> gpu_enable_metal_residency_set_ = false;
@@ -773,6 +779,8 @@ class LlmLiteRtCompiledModelExecutorDynamic
 
   absl::Status Prefill(const ExecutorInputs& inputs,
                        const ExecutorPrefillParams& params) override;
+
+  absl::Status Reset() override;
 
  private:
   LlmLiteRtCompiledModelExecutorDynamic(

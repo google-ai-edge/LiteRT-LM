@@ -58,6 +58,7 @@ jobs:
       # don't have permission for androidndk rules to create symlinks.
       ANDROID_NDK_HOME:
       ANDROID_NDK_ROOT:
+      BAZEL_SH: C:\Program Files\Git\bin\bash.exe
       GH_TOKEN: ${{ github.token }}  # For gh release upload.
     steps:
       - name: Install System Dependencies
@@ -207,6 +208,7 @@ jobs:
         run: |
           bazel --output_base="$env:BAZEL_OUTPUT_BASE" `
             build --config=github_actions_bazel_cache `
+            --config=windows_x86_64 `
             --deleted_packages=swift `
             --build_tag_filters='-nowindows' `
             --action_env=TMP="$env:TMP" `
@@ -226,6 +228,7 @@ jobs:
         run: |
           bazel --output_base="$env:BAZEL_OUTPUT_BASE" `
             test --config=github_actions_bazel_cache --test_output=errors `
+            --config=windows_x86_64 `
             --deleted_packages=swift `
             --test_timeout=300,1500,5400,18000 `
             --test_tag_filters='-nowindows' `
@@ -253,6 +256,7 @@ jobs:
         run: |
           bazel --output_base="$env:BAZEL_OUTPUT_BASE" `
             build --config=github_actions_bazel_cache `
+            --config=windows_x86_64 `
             --action_env=TMP="$env:TMP" `
             --action_env=TEMP="$env:TEMP" `
             --define=litert_runtime_link_mode=dynamic `
@@ -266,6 +270,7 @@ jobs:
         run: |
           bazel --output_base="$env:BAZEL_OUTPUT_BASE" `
             test --config=github_actions_bazel_cache --test_output=errors `
+            --config=windows_x86_64 `
             --define=litert_runtime_link_mode=dynamic `
             --test_tag_filters='-nowindows' `
             --action_env=TMP="$env:TMP" `
@@ -279,3 +284,159 @@ jobs:
           & $env:PYTHON_EXE -m pytest tools/pytest/ -v `
             --backend=cpu --dynamic `
             --model-path="$env:MODEL_PATH/$env:MODEL_KEY" --build-system=bazel
+
+  # Cross-compiles LiteRT-LM for Windows ARM64 on the x86_64 runner and verifies
+  # the resulting PE machine type (0xAA64).
+  presubmit-arm64:
+    needs: gate
+    if: needs.gate.outputs.should_skip != 'true'
+    # This check is required by name, so keep the name unique across workflows.
+    name: "Presubmit-Bazel-Windows-ARM64"
+    runs-on: windows-x86-n2-16
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    env:
+      # Clear ANDROID_NDK_HOME and its fallback ANDROID_NDK_ROOT as Windows_x64 has NDK where jobs
+      # don't have permission for androidndk rules to create symlinks.
+      ANDROID_NDK_HOME:
+      ANDROID_NDK_ROOT:
+    steps:
+      - name: Install Git LFS
+        run: |
+          if (-not (Get-Command git-lfs -ErrorAction SilentlyContinue)) {
+            $zip = Join-Path $env:TEMP "git-lfs.zip"
+            $dest = "C:\tools\git-lfs"
+            Invoke-WebRequest -Uri "https://github.com/git-lfs/git-lfs/releases/download/v3.8.1/git-lfs-windows-amd64-v3.8.1.zip" -OutFile $zip
+            $expected = "5BB771C12B3DACC535E912D0270A010C209D4DA2E63819C5918E3547C2DEFED9"
+            $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+            if ($actual -ne $expected) {
+              Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+              throw "SHA256 mismatch for git-lfs: expected $expected, got $actual"
+            }
+            Expand-Archive -LiteralPath $zip -DestinationPath $dest -Force
+            Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+            $lfsExe = Get-ChildItem -Path $dest -Filter "git-lfs.exe" -Recurse | Select-Object -First 1
+            if (-not $lfsExe) { throw "git-lfs.exe not found under $dest" }
+            Add-Content -Path $env:GITHUB_PATH -Value $lfsExe.DirectoryName -Encoding utf8
+          }
+
+      - name: Checkout code
+        uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
+        with:
+          lfs: true
+          persist-credentials: false
+
+      - name: Set up Windows ARM64 toolchain and Bazel environment
+        env:
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          $vsPath = if ($env:BAZEL_VS -and (Test-Path $env:BAZEL_VS)) {
+            (Get-Item $env:BAZEL_VS).FullName
+          } else {
+            (Get-ChildItem -Path "C:\Program Files*\Microsoft Visual Studio\2022\*" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          }
+          if (-not $vsPath) { throw "Visual Studio installation not found." }
+          $vcRoot = Join-Path $vsPath "VC"
+          if (-not (Get-ChildItem -Path "$vcRoot\Tools\MSVC\*\bin\Hostx64\arm64\cl.exe" -ErrorAction SilentlyContinue)) {
+            if ($env:TEMP) { $env:TEMP = $env:TEMP.Replace('/', '\') }
+            if ($env:TMP) { $env:TMP = $env:TMP.Replace('/', '\') }
+            # The runner image's local VS Installer (`setup.exe modify`) fails
+            # without an initialized channel cache; use the pinned bootstrapper
+            # (matching LiteRT's Windows ARM64 CI).
+            $installerUrl = "https://download.visualstudio.microsoft.com/download/pr/2ae938ff-cbb6-4e4d-990c-7794a7a03745/15bc8cfc727e099aaba861eb21a811776bcbddc603c0a3f203eba5e5a7710421/vs_BuildTools.exe"
+            $expectedHash = "15BC8CFC727E099AABA861EB21A811776BCBDDC603C0A3F203EBA5E5A7710421"
+            $installerPath = Join-Path $env:TEMP "vs_BuildTools.exe"
+            Invoke-WebRequest -Uri $installerUrl -OutFile $installerPath
+            $actualHash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash
+            if ($actualHash -ne $expectedHash) {
+              Remove-Item -LiteralPath $installerPath -Force -ErrorAction SilentlyContinue
+              throw "SHA256 mismatch for vs_BuildTools.exe: expected $expectedHash, got $actualHash"
+            }
+            & $installerPath modify --installPath $vsPath `
+              --add Microsoft.VisualStudio.Component.VC.Tools.ARM64 `
+              --quiet --wait --norestart --nocache | Write-Output
+            $exitCode = $LASTEXITCODE
+            while (Get-Process -Name "vs_installer", "vs_buildtools", "setup" -ErrorAction SilentlyContinue) {
+              Start-Sleep -Seconds 3
+            }
+            Remove-Item -LiteralPath $installerPath -Force -ErrorAction SilentlyContinue
+            if ($exitCode -ne 0 -and $exitCode -ne 3010) {
+              throw "vs_BuildTools.exe modify failed with exit code $exitCode"
+            }
+            if (-not (Get-ChildItem -Path "$vcRoot\Tools\MSVC\*\bin\Hostx64\arm64\cl.exe" -ErrorAction SilentlyContinue)) {
+              throw "MSVC ARM64 build tools still not found under $vcRoot after installation."
+            }
+          }
+
+          # Patch both x64 (exec) and arm64 (target) MSVC linkers for long paths.
+          $manifestPath = "C:\TMP\longpath.manifest"
+          New-Item -ItemType Directory -Path "C:\TMP" -Force | Out-Null
+          Set-Content -Path $manifestPath -Encoding ASCII -Value @"
+          <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+          <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+            <application xmlns="urn:schemas-microsoft-com:asm.v3">
+              <windowsSettings>
+                <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+              </windowsSettings>
+            </application>
+          </assembly>
+          "@
+          $mtExe = (Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\mt.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          if (-not $mtExe) { throw "Could not locate Windows SDK mt.exe" }
+          foreach ($targetArch in @("x64", "arm64")) {
+            $linkPath = (Get-ChildItem -Path "$vcRoot\Tools\MSVC\*\bin\HostX64\$targetArch\link.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+            if (-not $linkPath) { throw "Could not locate MSVC $targetArch link.exe under $vcRoot" }
+            & $mtExe -nologo -manifest $manifestPath -outputresource:"$linkPath`;1"
+            if ($LASTEXITCODE -ne 0) { throw "mt.exe failed to patch $linkPath." }
+          }
+
+          $newTemp = "C:\_w\_tmp"
+          $bigDrivePath = "C:\_w\_b"
+          New-Item -ItemType Directory -Path $newTemp, $bigDrivePath -Force | Out-Null
+          if (-not (Test-Path "B:\")) {
+            subst B: $bigDrivePath
+            if ($LASTEXITCODE -ne 0) { throw "subst B: failed with exit code $LASTEXITCODE" }
+          }
+          $shortSha = $env:HEAD_SHA.SubString(0, 8)
+          foreach ($entry in @(
+            "BAZEL_VC=$vcRoot",
+            "TMP=$newTemp",
+            "TEMP=$newTemp",
+            "BAZEL_OUTPUT_BASE=B:\a64-$shortSha"
+          )) {
+            Add-Content -Path $env:GITHUB_ENV -Value $entry -Encoding utf8
+          }
+
+      - name: Run bazel build on Windows ARM64
+        run: |
+          bazel --output_base="$env:BAZEL_OUTPUT_BASE" `
+            build --config=github_actions_bazel_cache `
+            --config=windows_arm64 `
+            --deleted_packages=swift `
+            --build_tag_filters='-nowindows' `
+            --action_env=TMP="$env:TMP" `
+            --action_env=TEMP="$env:TEMP" `
+            -- `
+            //runtime/engine:litert_lm_main `
+            //c:litert-lm
+
+      - name: Verify Windows ARM64 PE headers
+        run: |
+          foreach ($rel in @("bazel-bin\runtime\engine\litert_lm_main.exe", "bazel-bin\c\litert-lm.dll")) {
+            if (-not (Test-Path -LiteralPath $rel)) { throw "Expected output missing: $rel" }
+            $fs = [System.IO.File]::OpenRead((Resolve-Path -LiteralPath $rel).Path)
+            try {
+              $br = New-Object System.IO.BinaryReader($fs)
+              $null = $fs.Seek(0x3C, [System.IO.SeekOrigin]::Begin)
+              $peOffset = $br.ReadInt32()
+              $null = $fs.Seek($peOffset + 4, [System.IO.SeekOrigin]::Begin)
+              $machine = $br.ReadUInt16()
+            } finally {
+              $fs.Dispose()
+            }
+            if ($machine -ne 0xAA64) {
+              throw "${rel}: expected ARM64 PE (0xAA64), got 0x$($machine.ToString('X4'))"
+            }
+            Write-Host "Verified ARM64 PE (0xAA64): $rel"
+          }

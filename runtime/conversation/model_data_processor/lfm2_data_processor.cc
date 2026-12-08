@@ -19,13 +19,12 @@
 #include <utility>
 #include <vector>
 
+#include "absl/log/absl_log.h"  // from @com_google_absl         // from @com_google_absl
 #include "absl/memory/memory.h"  // from @com_google_absl        // from @com_google_absl
-#include "absl/status/status.h"  // from @com_google_absl        // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl      // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json           // from @nlohmann_json
 #include "litert/cc/litert_layout.h"  // from @litert
-#include "runtime/components/constrained_decoding/constraint.h"
 #include "runtime/components/tool_use/parser_utils.h"
 #include "runtime/conversation/io_types.h"
 #include "runtime/conversation/model_data_processor/data_utils.h"
@@ -51,17 +50,11 @@ absl::StatusOr<std::unique_ptr<Lfm2DataProcessor>> Lfm2DataProcessor::Create(
     const std::vector<std::vector<int>>& stop_token_ids,
     bool enable_constrained_decoding) {
   if (enable_constrained_decoding) {
-    return absl::FailedPreconditionError(
-        "Constrained decoding is not supported for Lfm2DataProcessor.");
+    ABSL_LOG(WARNING)
+        << "Constrained decoding is not supported for Lfm2DataProcessor.";
   }
   return absl::WrapUnique(new Lfm2DataProcessor(
       std::move(config), preface, std::make_unique<StbImagePreprocessor>()));
-}
-
-absl::StatusOr<std::unique_ptr<Constraint>> Lfm2DataProcessor::CreateConstraint(
-    const ordered_json& tools) const {
-  return absl::FailedPreconditionError(
-      "Constrained decoding is not supported for Lfm2DataProcessor.");
 }
 
 absl::string_view Lfm2DataProcessor::CodeFenceStart() const {

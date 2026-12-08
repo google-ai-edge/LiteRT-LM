@@ -21,6 +21,7 @@
 #include <random>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
@@ -30,6 +31,7 @@
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
@@ -65,7 +67,10 @@
 
 // Maps `buffer_handle` for reading, awaiting the `mapAsync` promise directly
 // (via JSPI/Asyncify), and copies the first `copy_size` bytes into `dst`.
-// Returns 0 on success, 1 if mapping failed.
+// Returns 0 on success. On failure, writes a NUL-terminated UTF-8 error message
+// into `error_msg` (up to `error_msg_size` bytes including the NUL terminator)
+// and returns 1. All JS calls are guarded with try/catch so exceptions never
+// unwind across `-fno-exceptions` Wasm frames.
 //
 // Awaiting the promise resumes the caller as soon as the readback completes.
 // Polling with `emscripten_sleep()` instead goes through nested `setTimeout()`
@@ -73,17 +78,50 @@
 // clang-format off
 EM_ASYNC_JS(int, ReadMappableBufferJs,
             (WGPUBuffer buffer_handle, double map_size, void* dst,
-             double copy_size), {
-  const buffer = WebGPU.getJsObject(buffer_handle);
+             double copy_size, char* error_msg, int error_msg_size), {
+  let buffer;
+  let mapped = false;
   try {
+    buffer = WebGPU.getJsObject(buffer_handle);
+    if (!buffer) {
+      throw new Error("WebGPU buffer handle is null or invalid.");
+    }
     await buffer.mapAsync(GPUMapMode.READ, 0, map_size);
+    mapped = true;
+    HEAPU8.set(
+        new Uint8Array(buffer.getMappedRange(0, map_size), 0, copy_size),
+        dst >>> 0);
+    mapped = false;
+    buffer.unmap();
+    return 0;
   } catch (e) {
+    if (mapped && buffer) {
+      try {
+        buffer.unmap();
+      } catch (_) {}
+    }
+    try {
+      const errPtr = error_msg >>> 0;
+      if (errPtr && error_msg_size > 0) {
+        let msg = "";
+        if (e && typeof e === "object" && "message" in e && e.message) {
+          msg = e.name ? `${e.name}: ${e.message}` : String(e.message);
+        } else if (e !== null && e !== undefined) {
+          msg = String(e);
+        }
+        const bytes = new TextEncoder().encode(msg);
+        let len = Math.min(bytes.length, error_msg_size - 1);
+        if (len < bytes.length) {
+          while (len > 0 && (bytes[len] & 0xC0) === 0x80) {
+            len--;
+          }
+        }
+        HEAPU8.set(bytes.subarray(0, len), errPtr);
+        HEAPU8[errPtr + len] = 0;
+      }
+    } catch (_) {}
     return 1;
   }
-  HEAPU8.set(new Uint8Array(buffer.getMappedRange(0, map_size), 0, copy_size),
-             dst >>> 0);
-  buffer.unmap();
-  return 0;
 });
 // clang-format on
 #endif  // __EMSCRIPTEN__
@@ -203,24 +241,48 @@ args.dst::type result;
   return op;
 }
 
+template <typename HandleT>
+absl::StatusOr<HandleT> GetRequiredWebGpuHandle(
+    const EnvironmentOptions& env_options, EnvironmentOptions::Tag tag,
+    absl::string_view name) {
+  LITERT_ASSIGN_OR_RETURN(
+      const auto option, env_options.GetOption(tag),
+      absl::UnavailableError(
+          absl::StrCat("LiteRT environment does not provide ", name, ".")));
+  if (!std::holds_alternative<int64_t>(option)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("LiteRT environment option ", name, " is not an int64."));
+  }
+  // LiteRT treats null WebGPU handles as not provided.
+  if (std::get<int64_t>(option) == 0) {
+    return absl::UnavailableError(
+        absl::StrCat("LiteRT environment does not provide ", name, "."));
+  }
+  return reinterpret_cast<HandleT>(std::get<int64_t>(option));
+}
+
 absl::StatusOr<std::unique_ptr<WebGpuEnv>> CreateWebGpuEnvFromLiteRtEnv(
     const Environment* env) {
   LITERT_ASSIGN_OR_RETURN(auto env_options, env->GetOptions());
 
 #ifdef LITERT_SAMPLER_LINKED_DYNAMICALLY
-  LITERT_ASSIGN_OR_RETURN(
-      auto instance_ptr,
-      env_options.GetOption(EnvironmentOptions::Tag::kWebGpuInstance));
-  wgpu::Instance instance = reinterpret_cast<WGPUInstance>(  // NOLINT
-      std::get<int64_t>(instance_ptr));
-  ABSL_RETURN_IF_ERROR(ml_drift::webgpu::Instance::Set(instance));
+  ABSL_ASSIGN_OR_RETURN(
+      wgpu::Instance instance,
+      GetRequiredWebGpuHandle<WGPUInstance>(  // NOLINT(misc-include-cleaner)
+          env_options, EnvironmentOptions::Tag::kWebGpuInstance,
+          "WebGPU instance"));
 #endif  // LITERT_SAMPLER_LINKED_DYNAMICALLY
 
-  LITERT_ASSIGN_OR_RETURN(
-      auto wgpu_device_ptr,
-      env_options.GetOption(EnvironmentOptions::Tag::kWebGpuDevice));
-  wgpu::Device device = reinterpret_cast<WGPUDevice>(  // NOLINT
-      std::get<int64_t>(wgpu_device_ptr));
+  ABSL_ASSIGN_OR_RETURN(
+      wgpu::Device device,
+      GetRequiredWebGpuHandle<WGPUDevice>(  // NOLINT(misc-include-cleaner)
+          env_options, EnvironmentOptions::Tag::kWebGpuDevice,
+          "WebGPU device"));
+
+#ifdef LITERT_SAMPLER_LINKED_DYNAMICALLY
+  // Set the global instance only after both handles are validated.
+  ABSL_RETURN_IF_ERROR(ml_drift::webgpu::Instance::Set(instance));
+#endif  // LITERT_SAMPLER_LINKED_DYNAMICALLY
 
   wgpu::AdapterInfo adapter_info;
   device.GetAdapterInfo(&adapter_info);
@@ -503,10 +565,19 @@ absl::Status TopKWebGpuSampler::DownloadSampledIds(void* dst) {
       kv_cache_batch_size_ * config_.sequence_size * sizeof(int32_t);
 
 #ifdef __EMSCRIPTEN__
+  constexpr int kErrorMsgBufferSize = 512;
+  char error_msg[kErrorMsgBufferSize] = {};
   if (ReadMappableBufferJs(tokens_ids_mappable_buffer_->Get(),
                            static_cast<double>(data_size), dst,
-                           static_cast<double>(logical_size)) != 0) {
-    return absl::InternalError("MapAsync failed while reading sampled ids.");
+                           static_cast<double>(logical_size), error_msg,
+                           kErrorMsgBufferSize) != 0) {
+    error_msg[kErrorMsgBufferSize - 1] = '\0';
+    if (error_msg[0] != '\0') {
+      return absl::InternalError(absl::StrCat(
+          "Failed to read sampled ids from WebGPU buffer: ", error_msg));
+    }
+    return absl::InternalError(
+        "Failed to read sampled ids from WebGPU buffer.");
   }
   return absl::OkStatus();
 #else

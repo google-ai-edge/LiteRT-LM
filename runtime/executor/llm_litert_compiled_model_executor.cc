@@ -79,6 +79,7 @@
 #include "runtime/executor/llm_litert_verifier.h"
 #include "runtime/executor/nvidia_mtp_drafter_support.h"
 #include "runtime/executor/nvidia_token_table_support.h"
+#include "runtime/executor/run_options.h"
 #include "runtime/executor/speculative_decoding_controller.h"
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/executor/state_interface.h"
@@ -279,6 +280,33 @@ GetPerLayerEmbeddingsFromInputs(const ExecutorInputs& inputs) {
   return absl::NotFoundError("No per-layer embeddings found in inputs.");
 }
 
+size_t GetTokenWindowSize(const EmbeddingLookupManager* lookup) {
+  if (lookup == nullptr) return 1;
+  const EmbeddingLookupText* text_lookup = lookup->GetTextEmbeddingLookup();
+  return text_lookup == nullptr ? 1 : text_lookup->GetTokenWindowSize();
+}
+
+// Collects up to `num_tokens` preceding token IDs from `processed_tokens`,
+// excluding the last `num_trailing_tokens_to_skip` tokens.
+std::vector<int> GetPrecedingTokens(const ProcessedTokens& processed_tokens,
+                                    int num_tokens,
+                                    int num_trailing_tokens_to_skip = 0,
+                                    int candidate_index = 0) {
+  if (num_tokens <= 0) return {};
+  const int end = processed_tokens.TokenCount() - num_trailing_tokens_to_skip;
+  if (end <= 0) return {};
+  std::vector<int> preceding;
+  preceding.reserve(num_tokens);
+  for (int step = std::max(0, end - num_tokens); step < end; ++step) {
+    const std::vector<int> token = processed_tokens.GetTokenAtStep(step);
+    preceding.push_back(candidate_index >= 0 &&
+                                candidate_index < static_cast<int>(token.size())
+                            ? token[candidate_index]
+                            : -1);
+  }
+  return preceding;
+}
+
 // Populates `out_embedding` for the last token of a prefill batch
 // (`ids.back()`). Uses `lookup` when available; otherwise slices the final
 // token's embedding from the caller-supplied `inputs` tensor buffer of shape
@@ -288,9 +316,15 @@ absl::Status PopulateLastTokenEmbedding(
     const ExecutorInputs* inputs,
     absl::StatusOr<std::pair<const TensorBuffer*, int>> (*get_from_inputs)(
         const ExecutorInputs&),
-    std::vector<float>& out_embedding) {
+    std::vector<float>& out_embedding,
+    absl::Span<const int> preceding_tokens = {}) {
   if (lookup != nullptr) {
-    return lookup->LookupPrefill(token_id, out_embedding);
+    if (preceding_tokens.empty()) {
+      return lookup->LookupPrefill(token_id, out_embedding);
+    }
+    std::vector<int> window(preceding_tokens.begin(), preceding_tokens.end());
+    window.push_back(token_id);
+    return lookup->LookupPrefill(window, out_embedding);
   }
   if (inputs == nullptr) {
     return absl::InvalidArgumentError(
@@ -587,8 +621,34 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::LookupPendingTokenEmbeddings(
           "Pending input token requires per_layer_embedding_lookup_ when "
           "required by signature, but per_layer_embedding_lookup_ is null.");
     }
-    ABSL_RETURN_IF_ERROR(per_layer_embedding_lookup_->LookupPrefill(
-        token.id(), token.mutable_per_layer_embedding()));
+    const int history_size = static_cast<int>(GetTokenWindowSize(
+                                 per_layer_embedding_lookup_.get())) -
+                             1;
+    if (history_size > 0) {
+      const ProcessedTokens& processed_tokens =
+          llm_context_->processed_context().processed_tokens();
+      const ProcessedTokens::StepAndToken next_unprocessed_token =
+          processed_tokens.GetNextUnprocessedToken();
+      // Skipping the pending token (if any) assumes that it is `token` itself,
+      // which holds for all callers: the window must end before `token`.
+      const int skip = !next_unprocessed_token.token.empty() ? 1 : 0;
+      const auto& pending_tokens = next_unprocessed_token.token;
+      RET_CHECK(pending_tokens.empty() ||
+                absl::c_any_of(pending_tokens,
+                               [&token](const std::shared_ptr<TokenData>& t) {
+                                 return t.get() == &token;
+                               }))
+          << "Pending token embeddings must be looked up for the pending token "
+             "itself.";
+      std::vector<int> window =
+          GetPrecedingTokens(processed_tokens, history_size, skip);
+      window.push_back(token.id());
+      ABSL_RETURN_IF_ERROR(per_layer_embedding_lookup_->LookupPrefill(
+          window, token.mutable_per_layer_embedding()));
+    } else {
+      ABSL_RETURN_IF_ERROR(per_layer_embedding_lookup_->LookupPrefill(
+          token.id(), token.mutable_per_layer_embedding()));
+    }
   }
   return absl::OkStatus();
 }
@@ -665,11 +725,34 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::PrepareFirstPrefillAfterDecode(
   return absl::OkStatus();
 }
 
-void LlmLiteRtCompiledModelExecutorBase::OnContextSwitch() {
+absl::Status LlmLiteRtCompiledModelExecutorBase::OnContextSwitch() {
   // The drafter's activations and the adaptive policy's content estimates come
   // from the previous context's decode steps.
   mtp_primed_ = false;
   speculative_decoding_controller_.OnContextSwitch();
+  if (sampler_ != nullptr && sampler_->HandlesInput()) {
+    ABSL_RETURN_IF_ERROR(SetSamplerInputHandling(/*reset=*/true));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status LlmLiteRtCompiledModelExecutorBase::UpdateRuntimeConfig(
+    const RuntimeConfig& runtime_config) {
+  const int previous_output_heads =
+      llm_context_->runtime_config().output_heads.value_or(1);
+  llm_context_->runtime_config() = runtime_config;
+  ABSL_RETURN_IF_ERROR(UpdateSamplerConfig());
+  if (previous_output_heads != runtime_config.output_heads.value_or(1) &&
+      sampler_ != nullptr && sampler_->HandlesInput()) {
+    ABSL_RETURN_IF_ERROR(SetSamplerInputHandling(/*reset=*/true));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status LlmLiteRtCompiledModelExecutorBase::UpdateRuntimeState(
+    const RuntimeState& runtime_state) {
+  llm_context_->runtime_state() = runtime_state;
+  return OnContextSwitch();
 }
 
 absl::Status LlmLiteRtCompiledModelExecutorBase::PrefillInternal(
@@ -815,10 +898,25 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::PrefillInternal(
               &(prefill_input_buffers[prefill_signatures_
                                           .input_per_layer_embeddings.value()]);
           if (per_layer_embedding_lookup_ != nullptr) {
-            ABSL_RETURN_IF_ERROR(per_layer_embedding_lookup_->LookupPrefill(
-                processed_input_tokens,
-                prefill_input_per_layer_embeddings_buffer,
-                /*offset=*/input_idx));
+            const int history_size = static_cast<int>(GetTokenWindowSize(
+                                         per_layer_embedding_lookup_.get())) -
+                                     1;
+            if (history_size > 0) {
+              const std::vector<int> preceding_tokens = GetPrecedingTokens(
+                  llm_context_->processed_context().processed_tokens(),
+                  history_size,
+                  /*num_trailing_tokens_to_skip=*/
+                  static_cast<int>(processed_input_tokens.size()));
+              ABSL_RETURN_IF_ERROR(per_layer_embedding_lookup_->LookupPrefill(
+                  processed_input_tokens,
+                  prefill_input_per_layer_embeddings_buffer,
+                  /*offset=*/input_idx, preceding_tokens));
+            } else {
+              ABSL_RETURN_IF_ERROR(per_layer_embedding_lookup_->LookupPrefill(
+                  processed_input_tokens,
+                  prefill_input_per_layer_embeddings_buffer,
+                  /*offset=*/input_idx));
+            }
           } else if (inputs == nullptr) {
             return absl::InvalidArgumentError(
                 "Prefill requires inputs when per_layer_embedding_lookup_ is "
@@ -859,11 +957,16 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::PrefillInternal(
           last_input_token->id(), ids.size(), embedding_lookup_.get(), inputs,
           GetEmbeddingsFromInputs, last_input_token->mutable_embedding()));
       if (use_per_layer_embedding) {
+        const int history_size = static_cast<int>(GetTokenWindowSize(
+                                     per_layer_embedding_lookup_.get())) -
+                                 1;
+        const std::vector<int> preceding_tokens = GetPrecedingTokens(
+            llm_context_->processed_context().processed_tokens(), history_size);
         ABSL_RETURN_IF_ERROR(PopulateLastTokenEmbedding(
             last_input_token->id(), ids.size(),
             per_layer_embedding_lookup_.get(), inputs,
             GetPerLayerEmbeddingsFromInputs,
-            last_input_token->mutable_per_layer_embedding()));
+            last_input_token->mutable_per_layer_embedding(), preceding_tokens));
       }
     }
     // Add the last input token to the pending input token list.
@@ -941,13 +1044,19 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::RunSignature(
     pre_graph_run_callback_(signature, current_step, input_buffers);
   }
 
-  litert::Options run_options = GetRunOptions();
+  // The options of SetRunOptions() replace the ones built from the executor
+  // settings.
+  ABSL_ASSIGN_OR_RETURN(std::optional<litert::Options> run_options,
+                        CreateRunOptions(run_options_factory_));
+  if (!run_options.has_value()) {
+    run_options.emplace(GetRunOptions());
+  }
   if (async) {
     LITERT_RETURN_IF_ERROR(compiled_model_->RunAsync(
-        signature, input_buffers, output_buffers, async, &run_options));
+        signature, input_buffers, output_buffers, async, &*run_options));
   } else {
     LITERT_RETURN_IF_ERROR(compiled_model_->Run(signature, input_buffers,
-                                                output_buffers, &run_options));
+                                                output_buffers, &*run_options));
   }
 
   if (post_graph_run_callback_) {
@@ -1028,10 +1137,11 @@ LlmLiteRtCompiledModelExecutorBase::GetTokenToDecode(
 
   // Here we must have a pending input token to decode that's either coming from
   // the previous prefill or decode, or we just added one from the inputs.
-  for (const auto& token : llm_context_->processed_context()
-                               .processed_tokens()
-                               .GetNextUnprocessedToken()
-                               .token) {
+  const ProcessedTokens& processed_tokens =
+      llm_context_->processed_context().processed_tokens();
+  const auto& pending_tokens = processed_tokens.GetNextUnprocessedToken().token;
+  for (size_t i = 0; i < pending_tokens.size(); ++i) {
+    const auto& token = pending_tokens[i];
     // If the token has no embedding, we will look up the embedding for the
     // token here. This reduces the complexity for internal or external
     // sampling.
@@ -1050,8 +1160,21 @@ LlmLiteRtCompiledModelExecutorBase::GetTokenToDecode(
               "Decode requires per_layer_embedding_lookup_ when required by "
               "signature, but per_layer_embedding_lookup_ is null.");
         }
-        ABSL_RETURN_IF_ERROR(per_layer_embedding_lookup_->LookupDecode(
-            token->id(), token->mutable_per_layer_embedding()));
+        const int history_size = static_cast<int>(GetTokenWindowSize(
+                                     per_layer_embedding_lookup_.get())) -
+                                 1;
+        if (history_size > 0) {
+          std::vector<int> window =
+              GetPrecedingTokens(processed_tokens, history_size,
+                                 /*num_trailing_tokens_to_skip=*/1,
+                                 /*candidate_index=*/static_cast<int>(i));
+          window.push_back(token->id());
+          ABSL_RETURN_IF_ERROR(per_layer_embedding_lookup_->LookupDecode(
+              window, token->mutable_per_layer_embedding()));
+        } else {
+          ABSL_RETURN_IF_ERROR(per_layer_embedding_lookup_->LookupDecode(
+              token->id(), token->mutable_per_layer_embedding()));
+        }
       }
     }
   }
@@ -1321,6 +1444,7 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::EnsureMtpDrafterLoaded() {
                        per_layer_embedding_lookup_.get(), executor_metadata_,
                        CreateVerifyPassRunner(),
                        /*compiled_mtp_drafter_model=*/nullptr));
+  mtp_drafter_->SetRunOptionsFactory(&run_options_factory_);
   // Speculative rounds sample and verify on their own, so the sampler must no
   // longer start the next decode step by itself.
   if (sampler_handles_input_) {
@@ -1831,10 +1955,7 @@ LlmLiteRtCompiledModelExecutorBase::CloneContext() const {
 absl::Status LlmLiteRtCompiledModelExecutorBase::RestoreContext(
     std::unique_ptr<LlmContext> context_data) {
   llm_context_ = std::move(context_data);
-  OnContextSwitch();
-  if (sampler_ != nullptr && sampler_->HandlesInput()) {
-    ABSL_RETURN_IF_ERROR(SetSamplerInputHandling(/*reset=*/true));
-  }
+  ABSL_RETURN_IF_ERROR(OnContextSwitch());
 
   // A context at step 0 has no state of its own: reset the state buffers
   // instead of restoring them.
@@ -1915,13 +2036,13 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::InitializeSampler(
   proto::SamplerParameters sampler_params = ResolveExecutorSamplerParams(
       llm_context_->runtime_config().sampler_params);
 
-  gpu_sampler_max_top_k_ = sampler_params.k();
-
+  const int sampler_top_k = sampler_params.k();
   ABSL_ASSIGN_OR_RETURN(
       sampler_,
       CreateExecutorSampler(executor_settings_.GetBackend(), sampler_backend,
                             output_heads, std::move(sampler_params), env_,
                             /*sequence_size=*/1, vocab_size, data_type));
+  gpu_sampler_max_top_k_ = sampler_top_k;
 
   // The sampler can feed the sampled token straight into the next decode step
   // only when the decode signature looks up the token embedding in the graph.
@@ -1931,9 +2052,10 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::InitializeSampler(
   // Speculative decoding runs its own draft / verify passes after sampling,
   // so it must not race with a decode step the sampler already started.
   const bool speculative_decoding_off =
-      resources_ == nullptr ||
-      executor_settings_.GetEffectiveSpeculativeDecodingMode() ==
-          SpeculativeDecodingMode::kOff;
+      mtp_drafter_ == nullptr &&
+      (resources_ == nullptr ||
+       executor_settings_.GetEffectiveSpeculativeDecodingMode() ==
+           SpeculativeDecodingMode::kOff);
 
   // If the sampler can handle input, prepare the input tensors for it.
   bool sampler_handles_input = true;
@@ -2437,6 +2559,12 @@ LlmLiteRtCompiledModelExecutorStatic::Create(
       ModelSignatures signatures,
       GetModelSignaturesFromInputOutputNames(decode_signature.InputNames(),
                                              decode_signature.OutputNames()));
+  // On the NPU route, NVIDIA's backend compiles a default selection of the
+  // signatures for a caller that selected none.
+  if (executor_settings.GetBackend() == Backend::NPU) {
+    ABSL_RETURN_IF_ERROR(SelectDefaultNvidiaSignatures(
+        lrt_env, *litert_model, signatures.input_positions, executor_settings));
+  }
   LITERT_ASSIGN_OR_RETURN(
       auto compilation_options,
       CreateCompilationOptions(executor_settings, activation_data_type,
@@ -2663,6 +2791,8 @@ LlmLiteRtCompiledModelExecutorStatic::Create(
                          executor->per_layer_embedding_lookup_.get(),
                          executor_metadata, executor->CreateVerifyPassRunner(),
                          std::move(compiled_mtp_drafter_model)));
+    executor->mtp_drafter_->SetRunOptionsFactory(
+        &executor->run_options_factory_);
   }
 
   if (enable_profiling) {
@@ -2743,7 +2873,7 @@ LlmLiteRtCompiledModelExecutorStatic::VerifyDraft(
       static_cast<int>(executor_settings_.GetMaxNumTokens());
   if (current_step + static_cast<int>(draft_token_ids.size()) + 1 >
       max_num_tokens) {
-    return absl::ResourceExhaustedError(absl::StrCat(
+    return ContextLimitReachedError(absl::StrCat(
         "The draft of ", draft_token_ids.size(),
         " tokens leaves no room for the token after it in the context: ",
         current_step, " of ", max_num_tokens, " tokens are used."));
@@ -2752,7 +2882,7 @@ LlmLiteRtCompiledModelExecutorStatic::VerifyDraft(
   // stops at the end of the context.
   const int kv_cache_size = state_->GetNumEntries();
   if (!draft_verifier_->PassFits(pending.step, kv_cache_size)) {
-    return absl::ResourceExhaustedError(
+    return ContextLimitReachedError(
         absl::StrCat("No verify pass fits into the KV cache of ", kv_cache_size,
                      " entries at position ", pending.step, "."));
   }
@@ -2855,6 +2985,17 @@ LlmLiteRtCompiledModelExecutorStatic::VerifyDraft(
 /* ===========================================================================*/
 /* LlmLiteRtCompiledModelExecutorDynamic */
 /* ===========================================================================*/
+
+absl::Status LlmLiteRtCompiledModelExecutorDynamic::Reset() {
+  state_.reset();
+  ABSL_RETURN_IF_ERROR(LlmLiteRtCompiledModelExecutorBase::Reset());
+  LITERT_ASSIGN_OR_RETURN(
+      state_, LitertState::Create(
+                  env_, *compiled_model_, "prefill", executor_metadata_,
+                  LitertState::AllocationPolicy::kInplace,
+                  /*batch_size=*/1, /*clear_kv_cache_before_prefill=*/true));
+  return absl::OkStatus();
+}
 
 absl::Status LlmLiteRtCompiledModelExecutorDynamic::Prefill(
     const ExecutorInputs& inputs, const ExecutorPrefillParams& params) {
@@ -3117,6 +3258,8 @@ LlmLiteRtCompiledModelExecutorDynamic::Create(
                          executor->per_layer_embedding_lookup_.get(),
                          executor_metadata, executor->CreateVerifyPassRunner(),
                          std::move(compiled_mtp_drafter_model)));
+    executor->mtp_drafter_->SetRunOptionsFactory(
+        &executor->run_options_factory_);
   }
   if (enable_profiling) {
     auto status = executor->StartProfiling();

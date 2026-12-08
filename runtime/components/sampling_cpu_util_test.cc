@@ -24,6 +24,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
@@ -199,6 +200,24 @@ TEST(SamplingCpuUtilTest, TopKTopPSampling_InvalidInputs) {
                                  /*batch_size=*/1,
                                  /*sequence_size=*/1, sampled_scores);
   EXPECT_FALSE(sampled_ids.ok());
+  // Negative temperature (including greedy k == 1 fast path).
+  sampled_ids = TopKTopPSampling(absl::MakeConstSpan(probabilities),
+                                 /*k=*/1,
+                                 /*p=*/0.5, /*temperature=*/-0.1f,
+                                 absl::MakeConstSpan(uniforms),
+                                 /*batch_size=*/1,
+                                 /*sequence_size=*/1, sampled_scores);
+  EXPECT_THAT(sampled_ids, StatusIs(absl::StatusCode::kInvalidArgument));
+  // NaN temperature (including greedy k == 1 fast path).
+  for (int k : {1, 2}) {
+    sampled_ids = TopKTopPSampling(
+        absl::MakeConstSpan(probabilities), k, /*p=*/0.5,
+        /*temperature=*/std::numeric_limits<float>::quiet_NaN(),
+        absl::MakeConstSpan(uniforms), /*batch_size=*/1, /*sequence_size=*/1,
+        sampled_scores);
+    EXPECT_THAT(sampled_ids, StatusIs(absl::StatusCode::kInvalidArgument))
+        << "k=" << k;
+  }
 }
 
 TEST(SamplingCpuUtilTest, TopKTopPSampling_BatchSize1) {
@@ -469,6 +488,17 @@ TEST(SamplingCpuUtilTest, BenchmarkTopKTokenIds) {
 
   start = absl::Now();
   for (int i = 0; i < kIterations; ++i) {
+    auto res = TopKTokenIds(absl::MakeConstSpan(logits), /*k=*/40,
+                            /*batch_size=*/1, /*sequence_size=*/1);
+    ASSERT_TRUE(res.ok());
+  }
+  end = absl::Now();
+  duration = end - start;
+  std::printf("[BENCHMARK] TopK=40 (min-heap) execution took: %.3f ms\n",
+              absl::ToDoubleMilliseconds(duration) / kIterations);
+
+  start = absl::Now();
+  for (int i = 0; i < kIterations; ++i) {
     auto res = TopKTokenIds(absl::MakeConstSpan(logits), /*k=*/256,
                             /*batch_size=*/1, /*sequence_size=*/1);
     ASSERT_TRUE(res.ok());
@@ -595,6 +625,126 @@ TEST(SamplingCpuUtilTest, TopKTokenIds_GreedyMatchesScalarReference) {
   auto ids = TopKTokenIds(absl::MakeConstSpan(logits), /*k=*/1);
   ASSERT_TRUE(ids.ok());
   EXPECT_EQ((*ids)[0][0], ReferenceMaxElement(logits.data(), 256));
+}
+
+// A verbatim copy of the scalar min-heap Top-K selection that TopKTokenIds()
+// used for 1 < k <= 1024 before SIMD threshold pruning.
+std::vector<int> ReferenceTopKMinHeap(const float* logits, int vocab_size,
+                                      int k) {
+  struct LogitIndex {
+    float logit;
+    int index;
+  };
+  auto min_heap_comp = [](const LogitIndex& l, const LogitIndex& r) {
+    return l.logit > r.logit;
+  };
+  const int actual_k = std::min(k, vocab_size);
+  std::vector<LogitIndex> min_heap;
+  min_heap.reserve(actual_k);
+  for (int i = 0; i < actual_k; ++i) {
+    min_heap.push_back({logits[i], i});
+  }
+  absl::c_make_heap(min_heap, min_heap_comp);
+  for (int i = actual_k; i < vocab_size; ++i) {
+    const float val = logits[i];
+    if (val > min_heap.front().logit) {
+      absl::c_pop_heap(min_heap, min_heap_comp);
+      min_heap.back() = {val, i};
+      absl::c_push_heap(min_heap, min_heap_comp);
+    }
+  }
+  absl::c_sort(min_heap, [](const LogitIndex& a, const LogitIndex& b) {
+    if (a.logit != b.logit) {
+      return a.logit > b.logit;
+    }
+    return a.index < b.index;
+  });
+  std::vector<int> result(k, 0);
+  for (int i = 0; i < actual_k; ++i) {
+    result[i] = min_heap[i].index;
+  }
+  return result;
+}
+
+TEST(SamplingCpuUtilTest, TopKTokenIds_MinHeapMatchesScalarReference) {
+  const float kNaN = std::numeric_limits<float>::quiet_NaN();
+  const float kInf = std::numeric_limits<float>::infinity();
+  std::mt19937 gen(5678);
+  std::uniform_int_distribution<int> special_dis(0, 15);
+  std::uniform_int_distribution<int> small_dis(-3, 3);
+  std::uniform_real_distribution<float> dis(-5.0f, 5.0f);
+
+  for (int size : {1, 7, 16, 31, 32, 33, 64, 129, 1003, 4099}) {
+    for (int k : {2, 5, 16, 40, 256}) {
+      for (int trial = 0; trial < 12; ++trial) {
+        std::vector<float> logits(size);
+        const int actual_k = std::min(k, size);
+        for (int idx = 0; idx < size; ++idx) {
+          float& val = logits[idx];
+          if (trial < 4) {
+            val = dis(gen);
+          } else if (trial < 8) {
+            val = static_cast<float>(small_dis(gen));
+          } else {
+            val = dis(gen);
+            switch (special_dis(gen)) {
+              case 0:
+                // Only inject NaNs after the initial heap so std::sort's
+                // comparator receives a valid strict-weak ordering; verifies
+                // SIMD threshold pruning ignores NaNs without hiding larger
+                // finite values in the same vector.
+                if (idx >= actual_k) {
+                  val = kNaN;
+                }
+                break;
+              case 1:
+                val = 0.0f;
+                break;
+              case 2:
+                val = -0.0f;
+                break;
+              case 3:
+                val = kInf;
+                break;
+              case 4:
+                val = -kInf;
+                break;
+              default:
+                break;
+            }
+          }
+        }
+        auto ids = TopKTokenIds(absl::MakeConstSpan(logits), k);
+        ASSERT_TRUE(ids.ok());
+        ASSERT_EQ((*ids)[0], ReferenceTopKMinHeap(logits.data(), size, k))
+            << "size=" << size << " k=" << k << " trial=" << trial;
+      }
+    }
+  }
+
+  // Multi-batch and multi-sequence parity with shared min_heap reuse.
+  constexpr int kBatch = 2;
+  constexpr int kSeq = 3;
+  constexpr int kVocab = 517;
+  constexpr int kTopK = 40;
+  std::vector<float> batched_logits(kBatch * kSeq * kVocab);
+  for (float& val : batched_logits) {
+    val = dis(gen);
+  }
+  auto batched_ids = TopKTokenIds(absl::MakeConstSpan(batched_logits), kTopK,
+                                  kBatch, kSeq);
+  ASSERT_TRUE(batched_ids.ok());
+  for (int b = 0; b < kBatch; ++b) {
+    for (int s = 0; s < kSeq; ++s) {
+      const float* row = batched_logits.data() + (b * kSeq + s) * kVocab;
+      const std::vector<int> expected =
+          ReferenceTopKMinHeap(row, kVocab, kTopK);
+      const absl::Span<const int> actual =
+          absl::MakeConstSpan((*batched_ids)[b]).subspan(s * kTopK, kTopK);
+      EXPECT_THAT(actual, testing::ElementsAreArray(expected))
+          << "b=" << b << " s=" << s;
+    }
+  }
 }
 
 }  // namespace

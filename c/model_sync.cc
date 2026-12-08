@@ -24,6 +24,7 @@
 #include <string>
 #include <utility>
 
+#include "absl/base/attributes.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "c/error_reporter.h"
@@ -74,6 +75,12 @@ absl::Status ToAbslErrorStatus(int raw_code, absl::string_view message) {
                       message.empty() ? "Range fetch failed" : message);
 }
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI LiteRtLmStatusCode InvokeRangeFetcher(
+    LiteRtLmModelSyncRangeFetcherCallback c_fetcher, uint64_t start_byte,
+    uint64_t length, LiteRtLmModelSyncRangeWriter* writer, void* user_data) {
+  return c_fetcher(start_byte, length, writer, user_data);
+}
+
 litert::lm::sync::RangeFetcher AdaptFetcher(
     LiteRtLmModelSyncRangeFetcherCallback c_fetcher, void* user_data) {
   if (c_fetcher == nullptr) {
@@ -92,7 +99,8 @@ litert::lm::sync::RangeFetcher AdaptFetcher(
     }
 
     LiteRtLmModelSyncRangeWriter writer{out, {}};
-    LiteRtLmStatusCode code = c_fetcher(start_byte, length, &writer, user_data);
+    LiteRtLmStatusCode code =
+        InvokeRangeFetcher(c_fetcher, start_byte, length, &writer, user_data);
     static_assert(sizeof(int) == sizeof(LiteRtLmStatusCode));
     int raw_code = 0;
     std::memcpy(&raw_code, &code, sizeof(raw_code));
@@ -152,27 +160,6 @@ LiteRtLmStatusCode litert_lm_model_sync_options_set_full_download_threshold(
                        "full_download_threshold must be within [0.0, 1.0].");
   }
   options->options.full_download_threshold = threshold;
-  return kLiteRtLmStatusOk;
-}
-
-LiteRtLmStatusCode litert_lm_model_sync_options_set_clean(
-    LiteRtLmModelSyncOptions* options, bool clean) {
-  LITERT_LM_C_RETURN_IF_NULL(options);
-  options->options.clean = clean;
-  return kLiteRtLmStatusOk;
-}
-
-LiteRtLmStatusCode litert_lm_model_sync_options_set_check_disk_space(
-    LiteRtLmModelSyncOptions* options, bool check_disk_space) {
-  LITERT_LM_C_RETURN_IF_NULL(options);
-  options->options.check_disk_space = check_disk_space;
-  return kLiteRtLmStatusOk;
-}
-
-LiteRtLmStatusCode litert_lm_model_sync_options_set_allow_offline_fallback(
-    LiteRtLmModelSyncOptions* options, bool allow_offline_fallback) {
-  LITERT_LM_C_RETURN_IF_NULL(options);
-  options->options.allow_offline_fallback = allow_offline_fallback;
   return kLiteRtLmStatusOk;
 }
 

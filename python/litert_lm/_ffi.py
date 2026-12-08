@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import ctypes
 import enum
 from importlib import resources
@@ -191,6 +192,63 @@ class StatusCode(enum.IntEnum):
   UNAVAILABLE = 14
   DATA_LOSS = 15
   UNAUTHENTICATED = 16
+
+
+class LiteRtLmError(RuntimeError):
+  """Error raised when a LiteRT-LM C API or runtime operation fails.
+
+  Inherits from `RuntimeError` for backwards compatibility with callers
+  catching `RuntimeError`.
+
+  Attributes:
+    status_code: The `StatusCode` reported by the runtime, or `None` if the
+      status code is unknown.
+  """
+
+  def __init__(
+      self,
+      message: str,
+      *,
+      status_code: StatusCode | None = None,
+  ) -> None:
+    super().__init__(message)
+    self.status_code = status_code
+
+
+def status_code_from_int(status: int) -> StatusCode | None:
+  """Converts a raw C `LiteRtLmStatusCode` int to `StatusCode`, or None."""
+  try:
+    return StatusCode(status)
+  except ValueError:
+    return None
+
+
+def read_stream_chunk_error(
+    lib: ctypes.CDLL,
+    chunk_ptr: Any,
+    *,
+    get_fn: Callable[..., Any] | None = None,
+) -> LiteRtLmError | None:
+  """Returns a `LiteRtLmError` if `chunk_ptr` carries an error, else None."""
+  getter = get_checked if get_fn is None else get_fn
+  error_msg = getter(
+      lib,
+      "litert_lm_stream_chunk_get_error",
+      ctypes.c_char_p,
+      chunk_ptr,
+  )
+  if not error_msg:
+    return None
+  raw_code = getter(
+      lib,
+      "litert_lm_stream_chunk_get_status_code",
+      ctypes.c_int,
+      chunk_ptr,
+  )
+  return LiteRtLmError(
+      error_msg.decode("utf-8"),
+      status_code=status_code_from_int(raw_code),
+  )
 
 
 _LIB: ctypes.CDLL | None = None
@@ -889,6 +947,13 @@ def _setup_lib_signatures(lib):
       ctypes.c_void_p,
       ctypes.POINTER(ctypes.c_double),
   ]
+  lib.litert_lm_benchmark_info_get_init_to_first_token_time_in_second.restype = (
+      ctypes.c_int
+  )
+  lib.litert_lm_benchmark_info_get_init_to_first_token_time_in_second.argtypes = [
+      ctypes.c_void_p,
+      ctypes.POINTER(ctypes.c_double),
+  ]
   lib.litert_lm_benchmark_info_get_num_prefill_turns.restype = ctypes.c_int
   lib.litert_lm_benchmark_info_get_num_prefill_turns.argtypes = [
       ctypes.c_void_p,
@@ -1017,6 +1082,21 @@ def _setup_lib_signatures(lib):
   ]
   lib.litert_lm_stream_chunk_get_error.restype = ctypes.c_int
   lib.litert_lm_stream_chunk_get_error.argtypes = [
+      ctypes.c_void_p,
+      ctypes.POINTER(ctypes.c_char_p),
+  ]
+  lib.litert_lm_stream_chunk_get_status_code.restype = ctypes.c_int
+  lib.litert_lm_stream_chunk_get_status_code.argtypes = [
+      ctypes.c_void_p,
+      ctypes.POINTER(ctypes.c_int),
+  ]
+  lib.litert_lm_stream_chunk_get_finish_reason.restype = ctypes.c_int
+  lib.litert_lm_stream_chunk_get_finish_reason.argtypes = [
+      ctypes.c_void_p,
+      ctypes.POINTER(ctypes.c_char_p),
+  ]
+  lib.litert_lm_stream_chunk_get_executor_stats_json.restype = ctypes.c_int
+  lib.litert_lm_stream_chunk_get_executor_stats_json.argtypes = [
       ctypes.c_void_p,
       ctypes.POINTER(ctypes.c_char_p),
   ]
@@ -1393,26 +1473,6 @@ def _setup_lib_signatures(lib):
       ctypes.c_double,
   ]
 
-  lib.litert_lm_model_sync_options_set_clean.restype = ctypes.c_int
-  lib.litert_lm_model_sync_options_set_clean.argtypes = [
-      ctypes.c_void_p,
-      ctypes.c_bool,
-  ]
-
-  lib.litert_lm_model_sync_options_set_check_disk_space.restype = ctypes.c_int
-  lib.litert_lm_model_sync_options_set_check_disk_space.argtypes = [
-      ctypes.c_void_p,
-      ctypes.c_bool,
-  ]
-
-  lib.litert_lm_model_sync_options_set_allow_offline_fallback.restype = (
-      ctypes.c_int
-  )
-  lib.litert_lm_model_sync_options_set_allow_offline_fallback.argtypes = [
-      ctypes.c_void_p,
-      ctypes.c_bool,
-  ]
-
   lib.litert_lm_model_sync_plan_create_from_file.restype = ctypes.c_int
   lib.litert_lm_model_sync_plan_create_from_file.argtypes = [
       c_string_p,
@@ -1496,23 +1556,25 @@ def check_status(lib: ctypes.CDLL, func_name: str, status: int) -> None:
     status: The `LiteRtLmStatusCode` returned by `func_name`.
 
   Raises:
-    RuntimeError: If `status` is not `kLiteRtLmStatusOk`. The message contains
-      `func_name`, the status code and the C library's last error message.
+    LiteRtLmError: If `status` is not `kLiteRtLmStatusOk`. The message contains
+      `func_name`, the status code and the C library's last error message, and
+      `status_code` is set to the parsed `StatusCode` (or `None` if unknown).
   """
   if status == StatusCode.OK:
     return
-  try:
-    code_name = StatusCode(status).name
-  except ValueError:
-    code_name = "UNKNOWN_STATUS_CODE"
+  parsed_code = status_code_from_int(status)
+  code_name = (
+      parsed_code.name if parsed_code is not None else "UNKNOWN_STATUS_CODE"
+  )
   message = lib.litert_lm_get_last_error_message()
   message = (
       message.decode("utf-8", errors="replace")
       if message
       else "no error message"
   )
-  raise RuntimeError(
-      f"{func_name} failed with status {code_name} ({status}): {message}"
+  raise LiteRtLmError(
+      f"{func_name} failed with status {code_name} ({status}): {message}",
+      status_code=parsed_code,
   )
 
 

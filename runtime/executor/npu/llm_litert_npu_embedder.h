@@ -217,6 +217,7 @@ class NpuEmbedder {
   std::vector<float> GetDefaultEmbeddingVector() const;
 
   // --- Stage 1: Prefill ---
+  absl::Status LookupPrefill(TokenData* token);
   absl::Status RunPrefill(absl::string_view embedder_signature = "",
                           const TokenData* pending_token = nullptr,
                           absl::Span<const int> processed_input_tokens = {},

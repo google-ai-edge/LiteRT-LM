@@ -17,11 +17,13 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "c/engine.h"
+#include "c/error_reporter.h"
 #include "runtime/components/constrained_decoding/no_repeat_ngram_config.h"
 #include "runtime/components/constrained_decoding/repetition_penalty_config.h"
 #include "runtime/components/constrained_decoding/suppress_tokens_config.h"
@@ -44,10 +46,15 @@ struct LiteRtLmSamplerParams {
   int32_t seed;
 };
 
+struct LiteRtLmStreamChunkError {
+  LiteRtLmStatusCode code = kLiteRtLmStatusUnknown;
+  const char* message = nullptr;
+};
+
 struct LiteRtLmStreamChunk {
   const char* text = nullptr;
   bool is_final = false;
-  const char* error_msg = nullptr;
+  std::optional<LiteRtLmStreamChunkError> error;
   const char* finish_reason = nullptr;
   const char* executor_stats_json = nullptr;
 };

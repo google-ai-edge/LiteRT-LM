@@ -15,12 +15,14 @@
 #include "runtime/components/constrained_decoding/llg_fc_tool_calls.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
-
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/ascii.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/str_join.h"  // from @com_google_absl
@@ -33,11 +35,57 @@
 namespace litert::lm {
 namespace {
 
-std::string GenerateFcValueRule(const nlohmann::ordered_json& prop_schema,
-                                bool is_req, absl::string_view rule_prefix,
-                                std::vector<std::string>& tool_blocks);
+// Matches `ID` in `runtime/components/tool_use/antlr/AntlrFcLexer.g4`
+// (`[a-zA-Z_][a-zA-Z0-9_.-]*`) so unquoted tool and property names cannot break
+// out of the downstream FC parser or code fences.
+bool IsValidFcIdentifier(absl::string_view name) {
+  if (name.empty() || (!absl::ascii_isalpha(name[0]) && name[0] != '_')) {
+    return false;
+  }
+  for (const char c : name.substr(1)) {
+    if (!absl::ascii_isalnum(c) && c != '_' && c != '.' && c != '-') {
+      return false;
+    }
+  }
+  return true;
+}
 
-ToolFormatConfig GetFcConfig() {
+absl::StatusOr<std::string> FormatFcIdentifierKey(absl::string_view key) {
+  if (!IsValidFcIdentifier(key)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid property name: ", LarkStringLiteral(key)));
+  }
+  return LarkStringLiteral(key);
+}
+
+// Rejects FC enum values containing any FC string or code-fence delimiter,
+// since FC string literals have no escape syntax for embedded delimiters.
+absl::Status ValidateFcEnumString(absl::string_view text,
+                                  const LlgConstraintsOptions& options) {
+  const absl::string_view delimiters[] = {
+      "<escape>",
+      "<|\"|>",
+      options.open_quote,
+      options.close_quote,
+      options.code_fence_start,
+      options.code_fence_end,
+  };
+  for (const absl::string_view delimiter : delimiters) {
+    if (!delimiter.empty() && absl::StrContains(text, delimiter)) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("FC enum string cannot contain delimiter: ",
+                       LarkStringLiteral(text)));
+    }
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<std::string> GenerateFcValueRule(
+    const nlohmann::ordered_json& prop_schema, bool is_req,
+    absl::string_view rule_prefix, const LlgConstraintsOptions& options,
+    std::vector<std::string>& tool_blocks);
+
+ToolFormatConfig GetFcConfig(const LlgConstraintsOptions& options) {
   // See `SanitizeLarkRuleName` for why `-object` uses a hyphen separator.
   // Nested objects use this config too, so their properties are in
   // alphabetical order like the tool's arguments.
@@ -46,23 +94,36 @@ ToolFormatConfig GetFcConfig() {
       .rule_suffix = "-object",
       .start_wrap = "{",
       .end_wrap = "}",
-      .generate_value_rule = GenerateFcValueRule,
+      .generate_value_rule =
+          [&options](const nlohmann::ordered_json& prop_schema, bool is_req,
+                     absl::string_view rule_prefix,
+                     std::vector<std::string>& tool_blocks) {
+            return GenerateFcValueRule(prop_schema, is_req, rule_prefix,
+                                       options, tool_blocks);
+          },
+      .format_key = FormatFcIdentifierKey,
       .alphabetical_properties = true,
   };
 }
 
-std::string GenerateFcValueRule(const nlohmann::ordered_json& prop_schema,
-                                bool /*is_req*/, absl::string_view rule_prefix,
-                                std::vector<std::string>& tool_blocks) {
+absl::StatusOr<std::string> GenerateFcValueRule(
+    const nlohmann::ordered_json& prop_schema, bool /*is_req*/,
+    absl::string_view rule_prefix, const LlgConstraintsOptions& options,
+    std::vector<std::string>& tool_blocks) {
   std::string rule;
   if (prop_schema.contains("enum") && prop_schema["enum"].is_array()) {
     std::vector<std::string> enum_vals;
     for (const auto& val : prop_schema["enum"]) {
       if (val.is_string()) {
-        enum_vals.push_back(absl::StrFormat(R"(fc_esc_open "%s" fc_esc_close)",
-                                            val.get<std::string>()));
+        const std::string text = val.get<std::string>();
+        absl::Status status = ValidateFcEnumString(text, options);
+        if (!status.ok()) {
+          return status;
+        }
+        enum_vals.push_back(absl::StrFormat("fc_esc_open %s fc_esc_close",
+                                            LarkStringLiteral(text)));
       } else if (val.is_number() || val.is_boolean()) {
-        enum_vals.push_back(absl::StrFormat(R"("%s")", val.dump()));
+        enum_vals.push_back(LarkStringLiteral(val.dump()));
       }
     }
     if (!enum_vals.empty()) {
@@ -71,9 +132,14 @@ std::string GenerateFcValueRule(const nlohmann::ordered_json& prop_schema,
   }
 
   if (rule.empty()) {
-    rule = AppendTypeOrUnionRules(prop_schema, rule_prefix, GetFcConfig(),
-                                  /*map_key=*/"IDENTIFIER",
-                                  /*fallback_rule=*/"json_value", tool_blocks);
+    absl::StatusOr<std::string> type_rule =
+        AppendTypeOrUnionRules(prop_schema, rule_prefix, GetFcConfig(options),
+                               /*map_key=*/"IDENTIFIER",
+                               /*fallback_rule=*/"json_value", tool_blocks);
+    if (!type_rule.ok()) {
+      return type_rule.status();
+    }
+    rule = *std::move(type_rule);
   }
 
   if (rule.empty()) {
@@ -142,8 +208,16 @@ absl::StatusOr<std::string> CreateLarkGrammarForFcToolCalls(
       continue;
     }
     std::string tool_name = tool["name"].get<std::string>();
+    if (!IsValidFcIdentifier(tool_name)) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Invalid tool name: ", LarkStringLiteral(tool_name)));
+    }
     tool_names.push_back(tool_name);
-    AppendToolRules(tool, tool_name, GetFcConfig(), tool_blocks);
+    absl::Status status =
+        AppendToolRules(tool, tool_name, GetFcConfig(options), tool_blocks);
+    if (!status.ok()) {
+      return status;
+    }
   }
 
   const std::vector<std::string>& allowed_names =
@@ -158,14 +232,14 @@ absl::StatusOr<std::string> CreateLarkGrammarForFcToolCalls(
             allowed_name));
       }
       tool_call_cases.push_back(absl::StrFormat(
-          R"("call:" "%s" %s-object)", allowed_name,
+          R"("call:" %s %s-object)", LarkStringLiteral(allowed_name),
           SanitizeLarkRuleName(allowed_name)));
     }
   } else {
     tool_call_cases.reserve(tool_names.size());
     for (const auto& tool_name : tool_names) {
       tool_call_cases.push_back(absl::StrFormat(
-          R"("call:" "%s" %s-object)", tool_name,
+          R"("call:" %s %s-object)", LarkStringLiteral(tool_name),
           SanitizeLarkRuleName(tool_name)));
     }
   }

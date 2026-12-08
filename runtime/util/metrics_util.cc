@@ -100,6 +100,8 @@ absl::StatusOr<proto::LitertLmMetrics> ToProto(const LitertLmMetrics& metrics) {
     }
 
     proto_metrics.set_time_to_first_token_seconds(info.GetTimeToFirstToken());
+    proto_metrics.set_init_to_first_token_seconds(
+        absl::ToDoubleSeconds(info.GetInitToFirstTokenTime()));
   }
 
   return proto_metrics;

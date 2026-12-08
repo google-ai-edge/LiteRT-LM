@@ -34,8 +34,9 @@ message LlmModelType {
     Lfm2 lfm2 = 11;
     MiniCPM5 minicpm5 = 12;
     MiniCpmV4 minicpmv4 = 13;
+    Qwen4 qwen4 = 14;
   }
-  reserved 6, 10, 14;
+  reserved 6, 10;
 }
 
 // The default model type for the generic model.
@@ -372,3 +373,36 @@ message MiniCPM5 {
 // vision tflite bundled with the model and by compile-time constants in the
 // runtime, so there are no per-bundle configuration fields.
 message MiniCpmV4 {}
+
+// Qwen4 model.
+message Qwen4 {
+  // Vision modality.
+  // The start of image token indicates the start of image in the prompt.
+  optional TokenUnion start_of_image_token = 1;
+  // The end of image token indicates the end of image in the prompt.
+  optional TokenUnion end_of_image_token = 2;
+
+  // The patch width that the image preprocessor should patchify the image to.
+  optional int32 patch_width = 3;
+  // The patch height that the image preprocessor should patchify the image to.
+  optional int32 patch_height = 4;
+
+  // The maximum number of patches that the image preprocessor should patchify
+  // the image to. If the number of patches that the patchified input image
+  // would produce is more than this, the input image will be downsampled to the
+  // max size that can fit the max number of patches, with respect to the aspect
+  // ratio, before patchifying.
+  optional int32 max_num_patches = 5;
+
+  // The pooling kernel size that the image preprocessor should use for
+  // patchifying the image.
+  optional int32 pooling_kernel_size = 6;
+
+  // Number of frames fused into one vision patch (the ViT `Conv3d`
+  // `temporal_patch_size`). If 2, every vision encoder signature takes a
+  // second `images_t1` frame input next to `images`: a video frame pair is
+  // encoded exactly, and a still image passes the same frame in both inputs.
+  // Unset or 1 means the encoder takes a single `images` frame (the temporal
+  // weights are folded), so it supports still images only.
+  optional int32 temporal_patch_size = 7;
+}

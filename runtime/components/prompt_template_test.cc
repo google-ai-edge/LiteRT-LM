@@ -391,5 +391,93 @@ TEST(PromptTemplateTest, FunctionGemmaToolCallWithNullContent) {
                           "<escape>Paris<escape>}<end_function_call>"));
 }
 
+TEST(PromptTemplateTest, GetUndeclaredVariables) {
+  using ::testing::ElementsAre;
+
+  PromptTemplate prompt_template(
+      "{% set ns = namespace(x=None, flag=True) %}"
+      "{% for m in messages %}{{ m.content }}{% endfor %}"
+      "{% if enable_thinking | default(False) %}{{ reasoning_effort }}{% endif "
+      "%}"
+      "{{ strftime_now('%Y') }}"
+      "{% if false %}{{ raise_exception('err') }}{{ custom_var }}{% endif %}");
+  ASSERT_OK_AND_ASSIGN(std::vector<std::string> vars,
+                       prompt_template.GetUndeclaredVariables());
+  EXPECT_THAT(vars, ElementsAre("custom_var", "enable_thinking", "messages",
+                                "reasoning_effort"));
+}
+
+TEST(PromptTemplateTest, GetUndeclaredVariablesErrors) {
+  PromptTemplate invalid_template("{% if messages %}");
+  EXPECT_THAT(invalid_template.GetUndeclaredVariables(),
+              testing::status::StatusIs(absl::StatusCode::kInternal));
+
+  PromptTemplate valid_template("{{ messages }}");
+  PromptTemplate moved_to = std::move(valid_template);
+  // NOLINTNEXTLINE(bugprone-use-after-move)
+  const auto moved_result = valid_template.GetUndeclaredVariables();
+  EXPECT_THAT(moved_result,
+              testing::status::StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST(PromptTemplateTest, MapGetMethodSupportsMissingDefaultNullAndNested) {
+  PromptTemplate prompt_template(
+      "{%- if not enable_thinking | default(true) -%}"
+      "[no_think]"
+      "{%- endif -%}"
+      "{%- for message in messages -%}"
+      "{{ message.get('role', '') }}:"
+      "{{ message.get('content', '') }}:"
+      "{% if message.get('nullable', 'fallback') is none %}null{% else %}val{% "
+      "endif %}:"
+      "{{ message.get('missing_key') is none }}:"
+      "{%- for tool in message.get('tools', []) -%}"
+      "{{ tool.get('function', tool).get('name', 'unnamed') }},"
+      "{%- endfor -%}"
+      "{%- endfor -%}");
+  PromptTemplateInput input;
+  input.messages = json::array({
+      {
+          {"role", "assistant"},
+          {"content", "hello"},
+          {"nullable", nullptr},
+          {"tools",
+           json::array({
+               {{"type", "function"}, {"function", {{"name", "GetWeather"}}}},
+               json::object(),
+           })},
+      },
+  });
+  input.add_generation_prompt = false;
+  input.extra_context["enable_thinking"] = false;
+
+  ASSERT_OK_AND_ASSIGN(std::string output, prompt_template.Apply(input));
+  EXPECT_EQ(output, "[no_think]assistant:hello:null:True:GetWeather,unnamed,");
+}
+
+TEST(PromptTemplateTest, MapGetMethodErrorsAndUndeclaredVariables) {
+  PromptTemplate with_get(
+      "{% for m in messages %}{{ m.get('content', fallback_text) }}{% endfor "
+      "%}");
+  ASSERT_OK_AND_ASSIGN(std::vector<std::string> vars,
+                       with_get.GetUndeclaredVariables());
+  EXPECT_THAT(vars, testing::ElementsAre("fallback_text", "messages"));
+
+  PromptTemplateInput input;
+  input.messages = json::array({{{"role", "user"}}});
+  input.extra_context["items"] = json::array({1, 2});
+
+  EXPECT_THAT(PromptTemplate("{{ messages[0].get() }}").Apply(input),
+              testing::status::StatusIs(absl::StatusCode::kInternal));
+  EXPECT_THAT(
+      PromptTemplate("{{ messages[0].get('a', 'b', 'c') }}").Apply(input),
+      testing::status::StatusIs(absl::StatusCode::kInternal));
+  EXPECT_THAT(
+      PromptTemplate("{{ messages[0].get('a', default='b') }}").Apply(input),
+      testing::status::StatusIs(absl::StatusCode::kInternal));
+  EXPECT_THAT(PromptTemplate("{{ items.get('a') }}").Apply(input),
+              testing::status::StatusIs(absl::StatusCode::kInternal));
+}
+
 }  // namespace
 }  // namespace litert::lm

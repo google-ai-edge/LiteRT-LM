@@ -63,6 +63,7 @@
 #include "absl/strings/str_join.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
+#include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "litert/cc/internal/scoped_file.h"  // from @litert
@@ -73,14 +74,18 @@
 #include "runtime/conversation/end_of_turn.h"
 #include "runtime/conversation/io_types.h"
 #include "runtime/conversation/model_data_processor/gemma4_data_processor_config.h"
+#include "runtime/conversation/model_data_processor/qwen4_data_processor_config.h"
+#include "runtime/conversation/thinking_config.h"
 #include "runtime/engine/engine.h"
 #include "runtime/engine/engine_factory.h"
 #include "runtime/engine/engine_settings.h"
 #include "runtime/engine/io_types.h"
+#include "runtime/executor/executor_backend_registry.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/mtp_gating_policy.h"
 #include "runtime/executor/speculative_decoding_mode.h"
+#include "runtime/executor/ynnpack_mode.h"
 #include "runtime/proto/sampler_params.pb.h"
 #include "runtime/util/scoped_file.h"
 #include "runtime/util/status_macros.h"  // NOLINT
@@ -305,6 +310,9 @@ absl::StatusOr<Message> RunSingleTurnConversation(
     if (llm_model_type.has_gemma4()) {
       optional_args.args = Gemma4DataProcessorArguments{
           .visual_token_budget = settings.visual_token_budget};
+    } else if (llm_model_type.has_qwen4()) {
+      optional_args.args = Qwen4DataProcessorArguments{
+          .visual_token_budget = settings.visual_token_budget};
     }
   }
 
@@ -426,6 +434,9 @@ absl::Status RunMultiTurnConversation(const LiteRtLmSettings& settings,
           conversation->GetConfig().GetSessionConfig().GetLlmModelType();
       if (llm_model_type.has_gemma4()) {
         optional_args.args = Gemma4DataProcessorArguments{
+            .visual_token_budget = settings.visual_token_budget};
+      } else if (llm_model_type.has_qwen4()) {
+        optional_args.args = Qwen4DataProcessorArguments{
             .visual_token_budget = settings.visual_token_budget};
       }
     }
@@ -608,6 +619,13 @@ void LogBenchmarkInfo(const litert::lm::BenchmarkInfo& benchmark_info,
     }
     ABSL_LOG(INFO) << absl::StrFormat("Time to first token: %.2f s",
                                       benchmark_info.GetTimeToFirstToken());
+    if (const absl::Duration init_to_first_token =
+            benchmark_info.GetInitToFirstTokenTime();
+        init_to_first_token > absl::ZeroDuration()) {
+      ABSL_LOG(INFO) << absl::StrFormat(
+          "Init to first token: %.2f s",
+          absl::ToDoubleSeconds(init_to_first_token));
+    }
     for (int i = 0; i < benchmark_info.GetTotalPrefillTurns(); ++i) {
       ABSL_LOG(INFO) << absl::StrFormat(
           "Prefill speed turn %d: %.2f tk/s", i,
@@ -767,6 +785,10 @@ void LogAggregatedMetrics(const AggregatedLitertLmMetrics& aggregated,
     if (aggregated.time_to_first_token_sec.has_value()) {
       ss << "  Time to first token: " << *aggregated.time_to_first_token_sec
          << " s" << std::endl;
+      if (aggregated.init_to_first_token_sec.has_value()) {
+        ss << "  Init to first token: " << *aggregated.init_to_first_token_sec
+           << " s" << std::endl;
+      }
       ss << "--------------------------------------------------" << std::endl;
     }
     for (size_t i = 0; i < aggregated.prefill_tokens_per_sec.size(); ++i) {
@@ -830,6 +852,10 @@ void LogAggregatedMetrics(const AggregatedLitertLmMetrics& aggregated,
     if (aggregated.time_to_first_token_sec.has_value()) {
       ABSL_LOG(INFO) << absl::StrFormat("Time to first token: %.2f s",
                                         *aggregated.time_to_first_token_sec);
+    }
+    if (aggregated.init_to_first_token_sec.has_value()) {
+      ABSL_LOG(INFO) << absl::StrFormat("Init to first token: %.2f s",
+                                        *aggregated.init_to_first_token_sec);
     }
     for (size_t i = 0; i < aggregated.prefill_tokens_per_sec.size(); ++i) {
       ABSL_LOG(INFO) << absl::StrFormat("Prefill speed turn %zu: %.2f tk/s", i,
@@ -995,6 +1021,13 @@ absl::StatusOr<EngineSettings> CreateEngineSettings(
     engine_settings.GetMutableMainExecutorSettings().SetSelectedSignatures(
         settings.selected_signatures);
   }
+  if (!settings.custom_backend_options.empty()) {
+    auto& executor_settings = engine_settings.GetMutableMainExecutorSettings();
+    for (const auto& [key, value] : settings.custom_backend_options) {
+      ABSL_RETURN_IF_ERROR(
+          executor_settings.SetCustomBackendOption(key, value));
+    }
+  }
   if (backend == Backend::CPU) {
     auto& executor_settings = engine_settings.GetMutableMainExecutorSettings();
     ABSL_ASSIGN_OR_RETURN(
@@ -1006,12 +1039,40 @@ absl::StatusOr<EngineSettings> CreateEngineSettings(
     cpu_settings.enable_ynnpack = settings.enable_ynnpack;
     cpu_settings.prefill_chunk_size = settings.prefill_chunk_size;
     executor_settings.SetBackendConfig(cpu_settings);
-  }
-  if (!settings.custom_backend_options.empty()) {
+  } else if (IsCustomBackend(backend)) {
+    // Custom backends always use the `CustomBackendConfig` set by
+    // `LlmExecutorSettings::CreateDefault`, so the common CPU flags are routed
+    // through `SetCustomBackendOption` as `<backend>.<option>`, but only to
+    // backends whose `BackendTraits` accept them, and never over an explicit
+    // `--custom_backend_options` entry.
     auto& executor_settings = engine_settings.GetMutableMainExecutorSettings();
-    for (const auto& [key, value] : settings.custom_backend_options) {
-      ABSL_RETURN_IF_ERROR(
-          executor_settings.SetCustomBackendOption(key, value));
+    const std::optional<BackendTraits> traits =
+        ExecutorBackendRegistry::Instance().GetTraits(backend);
+    const std::string backend_name = GetBackendString(backend);
+    const auto forward_common_option =
+        [&](absl::string_view flag, absl::string_view option,
+            absl::string_view value) -> absl::Status {
+      if (executor_settings.GetCustomBackendOption(option).has_value()) {
+        return absl::OkStatus();
+      }
+      if (!traits.has_value() || !traits->AcceptsCommonOption(option)) {
+        ABSL_LOG(WARNING) << "Ignoring --" << flag << " for backend '"
+                          << backend_name << "', which does not accept the '"
+                          << option << "' option.";
+        return absl::OkStatus();
+      }
+      return executor_settings.SetCustomBackendOption(
+          absl::StrCat(backend_name, ".", option), value);
+    };
+    if (settings.num_cpu_threads > 0) {
+      ABSL_RETURN_IF_ERROR(forward_common_option(
+          "num_cpu_threads", kCommonBackendOptionNumThreads,
+          absl::StrCat(settings.num_cpu_threads)));
+    }
+    if (settings.enable_ynnpack != YnnpackMode::kOff) {
+      ABSL_RETURN_IF_ERROR(forward_common_option(
+          "enable_ynnpack", kCommonBackendOptionEnableYnnpack,
+          YnnpackModeName(settings.enable_ynnpack)));
     }
   }
   if (backend == Backend::GPU) {
@@ -1064,6 +1125,8 @@ absl::StatusOr<EngineSettings> CreateEngineSettings(
     npu_settings.use_hw_cache_update_for_npu =
         settings.use_hw_cache_update_for_npu;
     npu_settings.use_hw_ple_for_npu = settings.use_hw_ple_for_npu;
+    npu_settings.enable_npu_non_greedy_sampling =
+        settings.enable_npu_non_greedy_sampling;
     npu_settings.enable_npu_debug_logging = settings.enable_npu_debug_logging;
     executor_settings.SetBackendConfig(npu_settings);
   }
@@ -1254,6 +1317,7 @@ AggregatedLitertLmMetrics ComputeMedianMetrics(
   absl::flat_hash_map<std::string, std::vector<absl::Duration>> init_phases;
   absl::flat_hash_map<std::string, std::vector<absl::Duration>> mark_durations;
   std::vector<double> time_to_first_token_sec;
+  std::vector<double> init_to_first_token_sec;
   // Prefill / decode speeds, grouped by the turn index within an iteration.
   std::vector<std::vector<double>> prefill_tokens_per_sec;
   std::vector<std::vector<double>> decode_tokens_per_sec;
@@ -1293,6 +1357,12 @@ AggregatedLitertLmMetrics ComputeMedianMetrics(
     if (const double ttft = benchmark_info.GetTimeToFirstToken(); ttft > 0.0) {
       time_to_first_token_sec.push_back(ttft);
     }
+    if (const absl::Duration init_to_first_token =
+            benchmark_info.GetInitToFirstTokenTime();
+        init_to_first_token > absl::ZeroDuration()) {
+      init_to_first_token_sec.push_back(
+          absl::ToDoubleSeconds(init_to_first_token));
+    }
     if (prefill_tokens_per_sec.size() < benchmark_info.GetTotalPrefillTurns()) {
       prefill_tokens_per_sec.resize(benchmark_info.GetTotalPrefillTurns());
     }
@@ -1319,6 +1389,9 @@ AggregatedLitertLmMetrics ComputeMedianMetrics(
   }
   if (!time_to_first_token_sec.empty()) {
     aggregated.time_to_first_token_sec = Median(time_to_first_token_sec);
+  }
+  if (!init_to_first_token_sec.empty()) {
+    aggregated.init_to_first_token_sec = Median(init_to_first_token_sec);
   }
   aggregated.prefill_tokens_per_sec.reserve(prefill_tokens_per_sec.size());
   for (const std::vector<double>& speeds : prefill_tokens_per_sec) {
@@ -1426,6 +1499,11 @@ absl::StatusOr<nlohmann::json> BuildContentList(
 
 absl::Status RunLiteRtLm(const LiteRtLmSettings& settings,
                          std::vector<LitertLmMetrics>* metrics) {
+  if (settings.sleep_between_iterations < absl::ZeroDuration()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "sleep_between_iterations must be non-negative, but got ",
+        absl::FormatDuration(settings.sleep_between_iterations), "."));
+  }
   std::optional<ScopedFileLogSink> log_sink;
   if (settings.log_sink_file.has_value()) {
     log_sink.emplace(*settings.log_sink_file);
@@ -1489,10 +1567,15 @@ absl::Status RunLiteRtLm(const LiteRtLmSettings& settings,
       }
     } else {
       ABSL_LOG(INFO) << "Creating conversation";
+      auto conversation_builder =
+          ConversationConfig::Builder().SetSessionConfig(session_config);
+      if (settings.enable_thinking.has_value()) {
+        conversation_builder.SetThinkingConfig(
+            ThinkingConfig(/*enable_thinking=*/*settings.enable_thinking,
+                           /*thinking_token_budget=*/-1));
+      }
       ABSL_ASSIGN_OR_RETURN(auto conversation_config,
-                            ConversationConfig::Builder()
-                                .SetSessionConfig(session_config)
-                                .Build(*engine));
+                            conversation_builder.Build(*engine));
       ABSL_ASSIGN_OR_RETURN(conversation,
                             Conversation::Create(*engine, conversation_config));
       if (settings.multi_turns) {
@@ -1563,6 +1646,13 @@ absl::Status RunLiteRtLm(const LiteRtLmSettings& settings,
           peak_accelerator.has_value() ? &*peak_accelerator : nullptr);
     }
     iteration_metrics.push_back(std::move(metric));
+    if (i + 1 < settings.num_iterations &&
+        settings.sleep_between_iterations > absl::ZeroDuration()) {
+      ABSL_LOG(INFO) << "Sleeping for " << settings.sleep_between_iterations
+                     << " before iteration " << (i + 2) << " of "
+                     << settings.num_iterations << "...";
+      absl::SleepFor(settings.sleep_between_iterations);
+    }
   }
 
   // Report the median of the per-iteration metrics. A single iteration is

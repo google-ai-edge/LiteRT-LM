@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {WasmModule} from '@litertjs/wasm-utils';
+import {WasmModule} from '@litertjs/utils';
 
 import {ReadableStreamDataStreamWrapper, ReadableStreamDataStreamWrapperInterface} from './readable_stream_data_stream_wrapper.js';
 
@@ -597,6 +597,11 @@ export declare interface Conversation extends Deletable {
   sendMessage(
       messageJson: string, blobs: Uint8Array[],
       visualTokenBudget: number): Promise<WasmResult<string>>;
+  /**
+   * @param callback Called with each message chunk as JSON. The final call
+   *     has `isDone` set and the end-of-turn message as `chunk` (with
+   *     `finish_reason` and `executor_stats`), or an error.
+   */
   sendMessageAsync(
       messageJson: string, blobs: Uint8Array[],
       callback:
@@ -611,11 +616,22 @@ export declare interface Conversation extends Deletable {
 
 /** Benchmark metadata for tracking decoding efficiency. */
 export declare interface BenchmarkInfo {
+  /**
+   * Time in seconds to create the engine (session and conversation creation are
+   * not included), or 0 if not reported.
+   */
+  initTimeInSecond: number;
   lastPrefillTokensPerSecond: number;
   lastPrefillTokenCount: number;
   lastDecodeTokensPerSecond: number;
   lastDecodeTokenCount: number;
   timeToFirstTokenInSecond: number;
+  initToFirstTokenTimeInSecond: number;
+  /**
+   * Max number of tokens (KV cache size) used by the engine, or 0 before the
+   * first prefill or if not reported.
+   */
+  maxNumTokens: number;
   /**
    * Number of speculative decoding (MTP) rounds, accumulated over all decode
    * turns since the first decode turn.
@@ -675,12 +691,12 @@ export type InputOverflowStrategy =
     (typeof InputOverflowStrategy)[keyof typeof InputOverflowStrategy];
 
 /**
- * Options for configuring the embedding computation.
+ * Wasm-level options for configuring the embedding computation.
  */
-export declare interface EmbeddingOptions {
+export declare interface WasmEmbeddingOptions {
   normalize?: boolean;
   insertSpecialTokens?: boolean;
-  inputOverflowStrategy?: InputOverflowStrategy;
+  inputOverflowStrategy?: EmscriptenEnumElement<InputOverflowStrategy>;
   visionTokensPerImage?: number;
   outputSize?: number;
 }
@@ -749,9 +765,9 @@ declare const EmbeddingEngineBrand: unique symbol;
  */
 export declare interface EmbeddingEngine extends Deletable {
   [EmbeddingEngineBrand]: void;
-  computeEmbedding(input: unknown, options: EmbeddingOptions):
+  computeEmbedding(input: unknown, options: WasmEmbeddingOptions):
       Promise<WasmResult<WasmEmbeddingResponse>>;
-  computeEmbeddingBatch(inputs: unknown[], options: EmbeddingOptions):
+  computeEmbeddingBatch(inputs: unknown[], options: WasmEmbeddingOptions):
       Promise<WasmResult<EmscriptenVector<WasmEmbeddingResponse>>>;
 }
 
@@ -781,6 +797,11 @@ export declare interface LiteRtLmWasm extends WasmModule {
   SpeculativeDecodingMode: EmscriptenEnum<{
     OFF: SpeculativeDecodingMode; ON: SpeculativeDecodingMode;
     ADAPTIVE: SpeculativeDecodingMode;
+  }>;
+  InputOverflowStrategy: EmscriptenEnum<{
+    CHUNK_AND_AVERAGE: InputOverflowStrategy;
+    TRUNCATE: InputOverflowStrategy;
+    ERROR: InputOverflowStrategy;
   }>;
   ModelAssets: ModelAssetsConstructor;
   EngineSettings: EngineSettingsConstructor;

@@ -87,6 +87,12 @@ cc_library(
     name = "executor_settings_base",
     srcs = ["executor_settings_base.cc"],
     hdrs = ["executor_settings_base.h"],
+    defines = select({
+        "//build_config:enable_apple_coreai": [
+            "LITERT_LM_APPLE_COREAI_ENABLED",
+        ],
+        "//conditions:default": [],
+    }),
     deps = [
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:no_destructor",
@@ -98,6 +104,7 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
         "@litert//litert/cc:litert_common",
         "//runtime/util:data_stream",
         "//runtime/util:file_util",
@@ -219,6 +226,7 @@ cc_library(
         "//runtime/components:model_resources",
         "//runtime/components:model_resources_litert_lm",
         "//runtime/components:model_resources_task",
+        "//runtime/components/embedding_lookup:embedding_lookup_end_of_multi_modal",
         "//runtime/components/embedding_lookup:embedding_lookup_manager",
         "//runtime/components/embedding_lookup:embedding_lookup_text",
         "//runtime/proto:embedding_metadata_cc_proto",
@@ -238,13 +246,24 @@ cc_library(
         "@litert//tflite/delegates/xnnpack:xnnpack_delegate_hdrs_only",
         "@litert//tflite/schema:schema_fbs",
         "@litert//tflite/types:half",
-    ],
+    ] + select({
+        "//build_config:enable_apple_coreai": [
+            "@litert//litert/cc/options:litert_apple_coreai_options",
+            "@litert//litert/tools/flags/vendors:apple_coreai_flags",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 # Flags to configure the static GPU accelerator backend for Apple targets (iOS and macOS)
 # and Android.
 # By default, iOS uses Metal ("metal"), macOS uses WebGPU ("webgpu"), and Android uses OpenCL/OpenGL.
-# Pass --//runtime/executor:gpu_accelerator=webgpu or =metal to override.
+# Pass --//runtime/executor:gpu_accelerator=webgpu, =metal, or =none to
+# override. Passing =none omits LiteRT-LM's default GPU accelerator dependency so downstream
+# libraries can link their own LiteRT GPU accelerator target without duplicate
+# LiteRtAcceleratorImpl symbols. Note that with =none, :default_static_gpu_samplers keeps the
+# platform default GPU sampler; downstream callers whose accelerator publishes a different GPU
+# backend must link a matching sampler or GPU sampling will silently fall back to CPU.
 # This flag selects both the inference accelerator (below) and the GPU sampler linked by
 # //runtime/components:default_static_gpu_samplers; the two must always
 # agree on the backend.
@@ -254,8 +273,17 @@ string_flag(
     values = [
         "default",
         "metal",
+        "none",
         "webgpu",
     ],
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "gpu_accelerator_none_setting",
+    flag_values = {
+        ":gpu_accelerator": "none",
+    },
     visibility = ["//visibility:public"],
 )
 
@@ -335,6 +363,7 @@ selects.config_setting_group(
 cc_library(
     name = "default_dynamic_gpu_accelerator",
     data = select({
+        ":gpu_accelerator_none_setting": [],
         ":android_webgpu": [
             "@litert//litert/runtime/accelerators/gpu:ml_drift_gpu_accelerator_so",
         ],
@@ -371,6 +400,7 @@ cc_library(
     name = "default_static_gpu_accelerator",
     visibility = ["//visibility:private"],
     deps = select({
+        ":gpu_accelerator_none_setting": [],
         ":android_webgpu": [
             "@litert//litert/runtime/accelerators/gpu:ml_drift_gpu_accelerator",
             "//runtime/util:webgpu_tensor_buffer_copy",
@@ -460,6 +490,7 @@ cc_library(
         ":mtp_gating_policy",
         ":nvidia_mtp_drafter_support",
         ":nvidia_token_table_support",
+        ":run_options",
         ":speculative_decoding_controller",
         ":speculative_decoding_mode",
         ":state_interface",
@@ -543,6 +574,7 @@ cc_test(
         ":llm_executor_settings",
         ":llm_executor_settings_utils",
         ":llm_litert_compiled_model_executor",
+        ":run_options_test_util",
         ":speculative_decoding_mode",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/cleanup",
@@ -612,6 +644,7 @@ cc_test(
         "//runtime/components/constrained_decoding:constrained_decoder",
         "//runtime/components/constrained_decoding:constraint",
         "//runtime/components/constrained_decoding:fake_constraint",
+        "//runtime/proto:executor_metadata_cc_proto",
         "//runtime/proto:llm_metadata_cc_proto",
         "//runtime/proto:sampler_params_cc_proto",
         "//runtime/util:convert_tensor_buffer",
@@ -635,8 +668,6 @@ cc_library(
     hdrs = ["llm_litert_compiled_model_executor_factory.h"],
     defines = select({
         "//build_config:disable_npu_backend": ["LITERT_DISABLE_NPU"],
-        "//conditions:default": [],
-    }) + select({
         "//conditions:default": [],
     }),
     deps = [
@@ -666,8 +697,6 @@ cc_library(
     ] + select({
         "//build_config:disable_npu_backend": [],
         "//conditions:default": [":llm_litert_npu_compiled_model_executor"],
-    }) + select({
-        "//conditions:default": [],
     }),
 )
 
@@ -769,6 +798,7 @@ cc_library(
         ":llm_executor_io_types",
         ":llm_executor_processed_tokens",
         ":llm_executor_settings",
+        ":run_options",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
@@ -781,23 +811,67 @@ cc_library(
 )
 
 cc_library(
+    name = "run_options",
+    hdrs = ["run_options.h"],
+    deps = [
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@litert//litert/cc:litert_options",
+    ],
+)
+
+cc_library(
+    name = "run_options_test_util",
+    testonly = True,
+    hdrs = ["run_options_test_util.h"],
+    deps = [
+        ":run_options",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@litert//litert/c:litert_opaque_options",
+        "@litert//litert/cc:litert_macros",
+        "@litert//litert/cc:litert_opaque_options",
+        "@litert//litert/cc:litert_options",
+    ],
+)
+
+cc_test(
+    name = "run_options_test",
+    srcs = ["run_options_test.cc"],
+    deps = [
+        ":run_options",
+        ":run_options_test_util",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@litert//litert/cc:litert_options",
+        "//runtime/util:test_utils",
+    ],
+)
+
+cc_library(
     name = "llm_litert_npu_compiled_model_executor",
     srcs = ["llm_litert_npu_compiled_model_executor.cc"],
     hdrs = ["llm_litert_npu_compiled_model_executor.h"],
     deps = [
+        ":executor_settings_base",
         ":litert_compiled_model_executor_utils",
         ":llm_executor",
         ":llm_executor_io_types",
         ":llm_executor_processed_tokens",
         ":llm_executor_settings",
         ":llm_processed_context",
+        ":run_options",
         ":speculative_decoding_mode",
+        ":state_interface",
         "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
@@ -819,10 +893,12 @@ cc_library(
         "@litert//litert/cc:litert_ranked_tensor_type",
         "@litert//litert/cc:litert_tensor_buffer",
         "@litert//litert/cc:litert_tensor_buffer_types",
-        "@litert//litert/cc/options:litert_google_tensor_options",
-        "@litert//litert/cc/options:litert_mediatek_options",
-        "@litert//litert/cc/options:litert_qualcomm_options",
         "//runtime/components:model_resources",
+        "//runtime/components:random_state",
+        "//runtime/components:sampler",
+        "//runtime/components:sampler_factory",
+        "//runtime/components:sampler_params_util",
+        "//runtime/components:sampling_uniforms",
         "//runtime/components/constrained_decoding:constrained_decoder",
         "//runtime/executor/litert:legacy_map_state",
         "//runtime/executor/npu:llm_litert_npu_compiled_model_executor_utils",
@@ -830,13 +906,54 @@ cc_library(
         "//runtime/executor/npu:llm_litert_npu_embedder",
         "//runtime/executor/npu:llm_litert_npu_kv_cache",
         "//runtime/executor/npu:llm_litert_npu_mask",
+        "//runtime/executor/npu:llm_litert_npu_ring_buffer_state",
         "//runtime/executor/npu:llm_litert_npu_rope",
         "//runtime/proto:executor_metadata_cc_proto",
         "//runtime/proto:llm_metadata_cc_proto",
         "//runtime/proto:llm_model_type_cc_proto",
+        "//runtime/proto:sampler_params_cc_proto",
         "//runtime/util:convert_tensor_buffer",
         "//runtime/util:litert_status_util",
         "//runtime/util:tensor_buffer_util",
+    ],
+)
+
+cc_test(
+    name = "llm_litert_npu_compiled_model_executor_test",
+    srcs = ["llm_litert_npu_compiled_model_executor_test.cc"],
+    deps = [
+        ":executor_settings_base",
+        ":llm_executor_io_types",
+        ":llm_executor_processed_tokens",
+        ":llm_executor_settings",
+        ":llm_litert_npu_compiled_model_executor",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@flatbuffers//:runtime_cc",
+        "@litert//litert/cc:litert_buffer_ref",
+        "@litert//litert/cc:litert_common",
+        "@litert//litert/cc:litert_element_type",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_environment_options",
+        "@litert//litert/cc:litert_layout",
+        "@litert//litert/cc:litert_model",
+        "@litert//litert/cc:litert_ranked_tensor_type",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/cc:litert_tensor_buffer_types",
+        "//runtime/components:model_resources",
+        "//runtime/components/constrained_decoding:constrained_decoder",
+        "//runtime/components/constrained_decoding:fake_constraint",
+        "//runtime/proto:executor_metadata_cc_proto",
+        "//runtime/proto:llm_metadata_cc_proto",
+        "//runtime/util:test_utils",
+        "@litert//tflite/schema:schema_fbs",
     ],
 )
 
@@ -909,6 +1026,12 @@ cc_library(
     name = "llm_executor_settings_utils",
     srcs = ["llm_executor_settings_utils.cc"],
     hdrs = ["llm_executor_settings_utils.h"],
+    # LiteRT links YNNPACK under the same setting, so YnnpackMode::kAuto enables
+    # YNNPACK only in builds that have it.
+    local_defines = select({
+        "@litert//litert/build_common:litert_enable_ynnpack": ["LITERT_HAS_YNNPACK"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":executor_settings_base",
         ":litert_compiled_model_executor_utils",
@@ -930,8 +1053,10 @@ cc_library(
         "@litert//litert/cc/options:litert_samsung_options",
         "@litert//litert/experimental/custom_ops/gated_delta_net:gated_delta_update_litert_custom_op",
         "//runtime/components:model_resources",
+        "//runtime/proto:llm_metadata_cc_proto",
         "//runtime/util:file_util",
         "//runtime/util:litert_status_util",
+        "//runtime/util:model_type_utils",
     ],
 )
 
@@ -939,17 +1064,25 @@ cc_test(
     name = "llm_executor_settings_utils_test",
     srcs = ["llm_executor_settings_utils_test.cc"],
     data = ["//runtime/testdata"],
+    local_defines = select({
+        "@litert//litert/build_common:litert_enable_ynnpack": ["LITERT_HAS_YNNPACK"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":executor_settings_base",
         ":llm_executor_settings",
         ":llm_executor_settings_utils",
+        ":ynnpack_mode",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@flatbuffers",
         "@litert//litert/c:litert_common",
         "@litert//litert/c/options:litert_gpu_options",
         "@litert//litert/cc:litert_common",
+        "@litert//litert/cc:litert_model",
         "@litert//litert/cc:litert_options",
         "@litert//litert/cc/options:litert_cpu_options",
         "@litert//litert/cc/options:litert_google_tensor_options",
@@ -959,10 +1092,19 @@ cc_test(
         "@litert//litert/cc/options:litert_qualcomm_options",
         "@litert//litert/cc/options:litert_samsung_options",
         "@litert//litert/test:matchers",
+        "//runtime/components:model_resources",
+        "//runtime/proto:llm_metadata_cc_proto",
+        "//runtime/proto:llm_model_type_cc_proto",
         "//runtime/util:file_util",
         "//runtime/util:scoped_file",
         "//runtime/util:test_utils",
-    ],
+        "@litert//tflite/schema:schema_fbs",
+    ] + select({
+        "//build_config:enable_apple_coreai": [
+            "@litert//litert/cc/options:litert_apple_coreai_options",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 cc_library(
@@ -1003,6 +1145,7 @@ cc_library(
         ":llm_executor_processed_tokens",
         ":llm_executor_settings",
         ":speculative_decoding_mode",
+        ":state_interface",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
@@ -1072,6 +1215,7 @@ cc_library(
         ":executor_settings_base",
         ":executor_stats",
         ":llm_executor_io_types",
+        ":run_options",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
@@ -1090,6 +1234,7 @@ cc_library(
         ":executor_stats",
         ":litert_compiled_model_executor_utils",
         ":llm_executor_io_types",
+        ":run_options",
         ":vision_executor",
         ":vision_executor_settings",
         ":vision_executor_utils",
@@ -1158,6 +1303,7 @@ cc_test(
         ":executor_settings_base",
         ":executor_stats",
         ":llm_executor_io_types",
+        ":run_options_test_util",
         ":vision_executor_settings",
         ":vision_litert_compiled_model_executor",
         "@com_google_googletest//:gtest_main",
@@ -1201,6 +1347,7 @@ cc_library(
         ":executor_settings_base",
         ":executor_stats",
         ":llm_executor_io_types",
+        ":run_options",
         "@com_google_absl//absl/status:statusor",
         "@litert//litert/cc:litert_tensor_buffer",
         "//runtime/engine:io_types",
@@ -1238,11 +1385,57 @@ cc_library(
     deps = [
         ":executor_stats",
         ":llm_executor_io_types",
+        ":run_options",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@litert//litert/cc:litert_environment",
+    ],
+)
+
+cc_library(
+    name = "embedding_litert_compiled_model_executor_utils",
+    srcs = ["embedding_litert_compiled_model_executor_utils.cc"],
+    hdrs = ["embedding_litert_compiled_model_executor_utils.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:btree",
+        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_element_type",
+        "@litert//litert/cc:litert_macros",
+        "@litert//litert/cc:litert_model",
+        "@litert//litert/cc:litert_ranked_tensor_type",
+        "@litert//litert/cc:litert_tensor_buffer",
+    ],
+)
+
+cc_test(
+    name = "embedding_litert_compiled_model_executor_utils_test",
+    srcs = ["embedding_litert_compiled_model_executor_utils_test.cc"],
+    deps = [
+        ":embedding_litert_compiled_model_executor_utils",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@flatbuffers",
+        "@litert//litert/cc:litert_buffer_ref",
+        "@litert//litert/cc:litert_element_type",
+        "@litert//litert/cc:litert_layout",
+        "@litert//litert/cc:litert_model",
+        "@litert//litert/cc:litert_ranked_tensor_type",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "//runtime/util:test_utils",
+        "@litert//tflite/schema:schema_fbs",
     ],
 )
 
@@ -1254,10 +1447,12 @@ cc_library(
         ":cancellation_latch",
         ":embedding_executor_base",
         ":embedding_executor_settings",
+        ":embedding_litert_compiled_model_executor_utils",
         ":executor_settings_base",
         ":executor_stats",
         ":litert_compiled_model_executor_utils",
         ":llm_executor_io_types",
+        ":run_options",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:btree",
@@ -1275,7 +1470,6 @@ cc_library(
         "@litert//litert/c:litert_common",
         "@litert//litert/cc:litert_common",
         "@litert//litert/cc:litert_compiled_model",
-        "@litert//litert/cc:litert_element_type",
         "@litert//litert/cc:litert_environment",
         "@litert//litert/cc:litert_expected",
         "@litert//litert/cc:litert_macros",
@@ -1285,10 +1479,7 @@ cc_library(
         "@litert//litert/cc:litert_tensor_buffer",
         "@litert//litert/cc/options:litert_cpu_options",
         "@litert//litert/cc/options:litert_gpu_options",
-        "@litert//litert/cc/options:litert_intel_openvino_options",
-        "@litert//litert/cc/options:litert_mediatek_options",
         "@litert//litert/cc/options:litert_qualcomm_options",
-        "@litert//litert/cc/options:litert_samsung_options",
         "//runtime/components:model_resources",
         "//runtime/components/embedding_lookup:embedding_lookup_manager",
         "//runtime/components/embedding_lookup:embedding_lookup_text",
@@ -1310,13 +1501,13 @@ cc_test(
         ":executor_settings_base",
         ":executor_stats",
         ":llm_executor_io_types",
+        ":run_options_test_util",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@flatbuffers",
         "@litert//litert/c:litert_tensor_buffer_types",
@@ -1324,6 +1515,7 @@ cc_test(
         "@litert//litert/cc:litert_element_type",
         "@litert//litert/cc:litert_environment",
         "@litert//litert/cc:litert_layout",
+        "@litert//litert/cc:litert_macros",
         "@litert//litert/cc:litert_model",
         "@litert//litert/cc:litert_ranked_tensor_type",
         "@litert//litert/cc:litert_tensor_buffer",
@@ -1350,6 +1542,7 @@ cc_library(
         ":executor_stats",
         ":litert_compiled_model_executor_utils",
         ":llm_executor_io_types",
+        ":run_options",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
@@ -1397,6 +1590,8 @@ cc_test(
         ":audio_litert_compiled_model_executor",
         ":executor_settings_base",
         ":executor_stats",
+        ":llm_executor_io_types",
+        ":run_options_test_util",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
@@ -1404,6 +1599,7 @@ cc_test(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@litert//litert/c:litert_common",
         "@litert//litert/cc:litert_element_type",
@@ -1604,14 +1800,19 @@ cc_library(
     hdrs = ["nvidia_mtp_drafter_support.h"],
     deps = [
         ":executor_settings_base",
+        ":litert_compiled_model_executor_utils",
+        ":llm_executor_settings",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/types:span",
         "@litert//litert/c:litert_layout",
         "@litert//litert/cc:litert_compiled_model",
@@ -1640,6 +1841,7 @@ cc_library(
         "//runtime/components:sampling_uniforms",
         "//runtime/proto:sampler_params_cc_proto",
         "//runtime/util:litert_status_util",
+        "//runtime/util:nvidia_dispatch_library",
     ],
 )
 
@@ -1692,15 +1894,21 @@ cc_test(
     ],
     deps = [
         ":executor_settings_base",
+        ":llm_executor_settings",
         ":nvidia_mtp_drafter_support",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@litert//litert/cc:litert_common",
         "@litert//litert/cc:litert_compiled_model",
         "@litert//litert/cc:litert_element_type",
         "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_environment_options",
+        "@litert//litert/cc:litert_expected",
         "@litert//litert/cc:litert_layout",
         "@litert//litert/cc:litert_model",
         "@litert//litert/cc:litert_opaque_options",
@@ -1719,6 +1927,8 @@ cc_test(
         "//runtime/components/constrained_decoding:logit_mask",
         "//runtime/proto:sampler_params_cc_proto",
         "//runtime/util:convert_tensor_buffer",
+        "//runtime/util:litert_status_util",
+        "//runtime/util:scoped_file",
         "//runtime/util:test_utils",
         "@litert//tflite/types:half",
     ],
@@ -1841,6 +2051,7 @@ cc_library(
         ":llm_executor_settings_utils",
         ":llm_litert_verifier",
         ":nvidia_mtp_drafter_support",
+        ":run_options",
         ":state_interface",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
@@ -2000,6 +2211,7 @@ cc_test(
         "//runtime/components/constrained_decoding:suppress_tokens_constraint",
         "//runtime/components/embedding_lookup:embedding_lookup_manager",
         "//runtime/executor/litert:state",
+        "//runtime/proto:executor_metadata_cc_proto",
         "//runtime/proto:sampler_params_cc_proto",
         "//runtime/util:test_utils",
         "@litert//tflite/types:half",

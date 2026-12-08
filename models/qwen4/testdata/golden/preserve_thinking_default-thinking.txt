@@ -1,0 +1,10 @@
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>user
+What is 6 * 7?<|im_end|>
+<|im_start|>assistant
+<think></think>42.<|im_end|>
+<|im_start|>user
+And plus 8?<|im_end|>
+<|im_start|>assistant
+<think>

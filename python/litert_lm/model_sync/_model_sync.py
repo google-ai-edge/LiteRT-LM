@@ -45,18 +45,9 @@ class SyncOptions:
     full_download_threshold: Ratio of changed section bytes, in `[0.0, 1.0]`,
       above which the whole model is downloaded instead of only the changed
       sections. `0.0` disables this fallback. Engine default: `0.8`.
-    clean: Whether to delete the local model before downloading when there
-      isn't enough disk space for both copies. Engine default: `False`.
-    check_disk_space: Whether to check for enough free disk space before
-      downloading. Engine default: `True`.
-    allow_offline_fallback: Whether `cache_sync` returns the cached model when
-      the remote model is unavailable or times out. Engine default: `True`.
   """
 
   full_download_threshold: float | None = None
-  clean: bool | None = None
-  check_disk_space: bool | None = None
-  allow_offline_fallback: bool | None = None
 
 
 @contextlib.contextmanager
@@ -73,20 +64,13 @@ def _c_options(
 
   handle = _ffi.create_checked(lib, "litert_lm_model_sync_options_create")
   try:
-    threshold = options.full_download_threshold
-    for suffix, val in (
-        (
-            "full_download_threshold",
-            None if threshold is None else float(threshold),
-        ),
-        ("clean", options.clean),
-        ("check_disk_space", options.check_disk_space),
-        ("allow_offline_fallback", options.allow_offline_fallback),
-    ):
-      if val is not None:
-        _ffi.call_checked(
-            lib, f"litert_lm_model_sync_options_set_{suffix}", handle, val
-        )
+    if options.full_download_threshold is not None:
+      _ffi.call_checked(
+          lib,
+          "litert_lm_model_sync_options_set_full_download_threshold",
+          handle,
+          float(options.full_download_threshold),
+      )
     yield handle
   finally:
     lib.litert_lm_model_sync_options_delete(handle)
@@ -580,8 +564,8 @@ def cache_sync(
 
   Returns:
     The path of the synchronized model in `cache_dir`. If the remote model is
-    unavailable or times out, the path of the cached copy, unless
-    `options.allow_offline_fallback` is false.
+    unavailable or times out and a valid cached copy already exists, returns
+    the path of that cached copy.
   """
   lib = _ffi.get_lib()
   remote_fetcher = create_range_fetcher(

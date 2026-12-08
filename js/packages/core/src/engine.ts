@@ -15,8 +15,8 @@
  */
 
 import {Cleanup} from './cleanup.js';
-import {Conversation} from './conversation.js';
-import {ConversationConfig} from './conversation_config.js';
+import {Conversation, withoutEndOfTurnFields} from './conversation.js';
+import {ConversationConfig, Message, MessageLike, Preface} from './conversation_config.js';
 import {runExclusiveEngineCreation} from './engine_creation.js';
 import {EngineSettings, fillWasmEngineSettingsFromEngineSettings, ResolvedEngineSettings, wasmEngineSettingsToEngineSettings} from './engine_settings.js';
 import type {LiteRtLm} from './litertlm_web.js';
@@ -26,13 +26,16 @@ import {Mutex} from './mutex.js';
 import {Session} from './session.js';
 import {SessionConfig, sessionConfigToWasmSessionConfig} from './session_config.js';
 import {createStreamingModelAssets} from './stream_utils.js';
-import {Backend, Conversation as WasmConversation, ConversationConfig as WasmConversationConfig, Deletable, Engine as WasmEngine, LiteRtLmWasm, SessionConfig as WasmSessionConfig, unwrapWasmResult, WasmResult} from './wasm_binding_types.js';
+import {Backend, Conversation as WasmConversation, ConversationConfig as WasmConversationConfig, Engine as WasmEngine, LiteRtLmWasm, SessionConfig as WasmSessionConfig, unwrapWasmResult, WasmResult} from './wasm_binding_types.js';
+
+const CLOSED_MESSAGE = 'Engine is closed.';
 
 /**
  * LiteRT-LM Engine
  */
-export class Engine implements Deletable {
+export class Engine {
   readonly settings: ResolvedEngineSettings;
+  private isClosed = false;
   private mutexes = {
     executor: new Mutex(),
   };
@@ -87,7 +90,8 @@ export class Engine implements Deletable {
         samplerBackend === Backend.GPU ||
         samplerBackend === Backend.GPU_ARTISAN ||
         visionBackend === Backend.GPU || audioBackend === Backend.GPU) {
-      await litertlm.setupDefaultWebGpuDevice();
+      await litertlm.setupDefaultWebGpuDevice(
+          {identifyGpuWithWebGl: engineSettings.identifyGpuWithWebGl});
     }
 
     const cleanup = new Cleanup();
@@ -161,6 +165,9 @@ export class Engine implements Deletable {
 
   async createSession(sessionConfig: SessionConfig = {}): Promise<Session> {
     return this.mutexes.executor.acquireAndRun(() => {
+      if (this.isClosed) {
+        throw new Error(CLOSED_MESSAGE);
+      }
       const wasmSessionConfig = sessionConfigToWasmSessionConfig(
           this.withDefaultModalities(sessionConfig), this.wasm);
 
@@ -178,14 +185,18 @@ export class Engine implements Deletable {
       config = {};
     }
     return this.mutexes.executor.acquireAndRun(async () => {
+      if (this.isClosed) {
+        throw new Error(CLOSED_MESSAGE);
+      }
       let wasmConfigResult: WasmResult<WasmConversationConfig>;
       let wasmSessionConfig: WasmSessionConfig|undefined;
 
       if (config) {
+        const resolvedSessionConfig = resolveConversationSessionConfig(config);
+        const preface = resolveConversationPreface(config);
         wasmSessionConfig = sessionConfigToWasmSessionConfig(
-            this.withDefaultModalities(config.sessionConfig || {}), this.wasm);
-        const prefaceJson =
-            config.preface ? JSON.stringify(config.preface) : '';
+            this.withDefaultModalities(resolvedSessionConfig), this.wasm);
+        const prefaceJson = preface ? JSON.stringify(preface) : '';
         wasmConfigResult = this.wasm.ConversationConfig.createCustom(
             this.engine, wasmSessionConfig, config.enableConstrainedDecoding,
             config.prefillPrefaceOnInit, config.filterChannelContentFromKvCache,
@@ -214,10 +225,70 @@ export class Engine implements Deletable {
     });
   }
 
-  async delete(): Promise<void> {
+  /** Closes the engine and releases its native resources. Idempotent. */
+  async close(): Promise<void> {
     await this.mutexes.executor.acquireAndRun(() => {
+      if (this.isClosed) return;
+      this.isClosed = true;
       this.deleteCallback();
     });
   }
+}
+
+function resolveConversationSessionConfig(config: ConversationConfig):
+    SessionConfig {
+  if (config.samplerConfig !== undefined &&
+      config.sessionConfig?.samplerParams !== undefined) {
+    throw new Error(
+        'Provide either ConversationConfig.samplerConfig or ' +
+        'ConversationConfig.sessionConfig.samplerParams, not both.');
+  }
+  const base = config.sessionConfig ?? {};
+  if (config.samplerConfig === undefined) {
+    return base;
+  }
+  return {...base, samplerParams: config.samplerConfig};
+}
+
+function toSystemMessage(systemMessage: MessageLike): Message {
+  if (typeof systemMessage === 'string') {
+    return {role: 'system', content: systemMessage};
+  }
+  return {...withoutEndOfTurnFields(systemMessage), role: 'system'};
+}
+
+function resolveConversationPreface(config: ConversationConfig):
+    Preface|undefined {
+  if (config.initialMessages !== undefined &&
+      config.preface?.messages !== undefined) {
+    throw new Error(
+        'Provide either ConversationConfig.initialMessages or ' +
+        'ConversationConfig.preface.messages, not both.');
+  }
+  const systemMessage = config.systemMessage !== undefined ?
+      toSystemMessage(config.systemMessage) :
+      undefined;
+  const rawMessages = config.initialMessages ?? config.preface?.messages;
+  const cleanedMessages = rawMessages?.map(withoutEndOfTurnFields);
+
+  if (systemMessage !== undefined &&
+      cleanedMessages?.[0]?.role === 'system') {
+    throw new Error(
+        'Provide ConversationConfig.systemMessage or a leading system ' +
+        'message in initialMessages/preface.messages, not both.');
+  }
+
+  const messages = systemMessage !== undefined ?
+      (cleanedMessages ? [systemMessage, ...cleanedMessages] :
+                         [systemMessage]) :
+      cleanedMessages;
+
+  if (!config.preface && messages === undefined) {
+    return undefined;
+  }
+  return {
+    ...config.preface,
+    ...(messages !== undefined ? {messages} : {}),
+  };
 }
 

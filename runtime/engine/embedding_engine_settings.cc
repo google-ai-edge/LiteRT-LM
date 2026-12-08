@@ -42,6 +42,9 @@ absl::StatusOr<EmbeddingEngineSettings> EmbeddingEngineSettings::CreateDefault(
     ModelAssets model_assets, Backend backend,
     std::optional<Backend> vision_backend,
     std::optional<Backend> audio_backend) {
+  if (backend == Backend::UNSPECIFIED) {
+    backend = GetDefaultBackend();
+  }
   LITERT_ASSIGN_OR_RETURN(
       auto embedding_executor_settings,
       EmbeddingExecutorSettings::CreateDefault(model_assets, backend));

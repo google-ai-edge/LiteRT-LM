@@ -55,6 +55,7 @@
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/proto/llm_model_type.pb.h"
 #include "runtime/util/model_type_utils.h"
+#include "runtime/util/status_macros.h"
 #include "support/tokenizer/tokenizer.h"
 
 namespace litert::lm {
@@ -142,13 +143,12 @@ std::string TaskStateToString(TaskState state) {
   return os.str();
 }
 
-// Returns whether `status` is the executor's "prefill input exceeds available
-// state entries" error.
-// TODO(shuangfeng): Remove the message matching once the executor reports this
-// case with a dedicated status code (e.g. `ResourceExhausted`) or payload.
+// Returns whether `status` is the executor's context-window / state-entry
+// capacity error.
 bool IsStateEntriesCapacityError(const absl::Status& status) {
-  return absl::IsFailedPrecondition(status) &&
-         absl::StrContains(status.message(), "state entries");
+  return IsContextLimitReachedError(status) ||
+         (absl::IsFailedPrecondition(status) &&
+          absl::StrContains(status.message(), "state entries"));
 }
 
 // Concatenates `InputText` chunks from `input` with newline separators and
@@ -842,13 +842,17 @@ absl::Status LlmDecisionEngine::PrefillTokens(
             }
             const TaskState state = responses->GetTaskState();
             if (state == TaskState::kMaxNumTokensReached) {
-              *callback_status = absl::ResourceExhaustedError(
+              *callback_status = ContextLimitReachedError(
                   "Max number of tokens reached, the context window is full.");
             } else if (state == TaskState::kCancelled ||
                        state == TaskState::kDependentTaskCancelled) {
               *callback_status = absl::CancelledError(
                   absl::StrCat("Decision prefill was cancelled (",
                                TaskStateToString(state), ")."));
+            } else if (state == TaskState::kDependentTaskFailed) {
+              *callback_status = DependentTaskFailedError(
+                  absl::StrCat("Decision prefill ended in state ",
+                               TaskStateToString(state), "."));
             } else if (IsTaskEndState(state) && state != TaskState::kDone) {
               *callback_status = absl::InternalError(
                   absl::StrCat("Decision prefill ended in state ",
@@ -865,7 +869,7 @@ absl::Status LlmDecisionEngine::AnnotateCapacityError(absl::Status status,
   if (!IsStateEntriesCapacityError(status)) {
     return status;
   }
-  return absl::ResourceExhaustedError(absl::StrCat(
+  return ContextLimitReachedError(absl::StrCat(
       "The decision prompt does not fit in the context of the model: "
       "prefilling ",
       num_tokens, " tokens at position ", start_step,

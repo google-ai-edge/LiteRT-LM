@@ -21,7 +21,7 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
-#include "re2/re2.h"  // from @com_googlesource_code_re2
+#include "runtime/components/tool_use/regex_parser_utils.h"  // IWYU pragma: export
 
 namespace litert::lm {
 
@@ -37,31 +37,16 @@ enum class SyntaxType {
 // Maps from string to SyntaxType.
 SyntaxType GetSyntaxType(absl::string_view syntax_type);
 
-// Options specific to `SyntaxType::kRegex` tool call parsing.
-struct RegexParserOptions {
-  // Precompiled regex for extracting (1) function name and (2) arguments block
-  // from a fenced tool call block. Required.
-  const RE2* tool_call_regex = nullptr;
-
-  // Optional precompiled regex for extracting (1) parameter key and (2)
-  // parameter value from the arguments block. If null, the arguments block is
-  // parsed as a JSON object.
-  const RE2* argument_regex = nullptr;
-
-  // Tool declarations (JSON array) used to determine parameter types (e.g.,
-  // preserving string-typed parameters as raw strings without JSON coercion).
-  nlohmann::ordered_json tools = nlohmann::ordered_json::array();
-};
-
 // Options for parsing text and tool calls.
 struct ParserOptions {
   // If true, regex special characters within the fence strings will be escaped.
   bool escape_fence_strings = true;
 
-  // A regex with a single capture group applied line-by-line to pre-filter the
-  // fenced code block before syntax-specific parsing (e.g., stripping outer
-  // `print(...)` wrappers). If provided, only the captured substring on each
-  // matching line is passed to the syntax parser.
+  // A regex with a single capture group full-matched against each trimmed line
+  // of the fenced code block before syntax-specific parsing (e.g., stripping
+  // outer `print(...)` wrappers). For `SyntaxType::kPython`, lines starting
+  // inside an open multi-line string literal are left unchanged. If a line
+  // matches, only the captured substring is passed to the syntax parser.
   std::string tool_code_regex = "";
 
   // If true, returns an error status when a tool call fails to parse. If false,

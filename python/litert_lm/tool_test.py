@@ -477,7 +477,7 @@ class ConversationToolHandlingTest(absltest.TestCase):
         ["required", None],
     )
 
-  def test_send_message_async_applies_tool_choice_only_to_first_turn(self):
+  def test_send_message_stream_applies_tool_choice_only_to_first_turn(self):
     conv = self._create_conversation_with_lib()
     chunks = iter([
         json.dumps(_TOOL_CALL_RESPONSE).encode(),
@@ -495,7 +495,9 @@ class ConversationToolHandlingTest(absltest.TestCase):
         return next(chunks)
       if name == "litert_lm_stream_chunk_is_final":
         return True
-      return None  # No error.
+      if name == "litert_lm_stream_chunk_get_finish_reason":
+        return b"stop"
+      return None  # No error or executor stats.
 
     conv._lib.litert_lm_conversation_send_message_stream.side_effect = (
         send_message_stream
@@ -517,7 +519,9 @@ class ConversationToolHandlingTest(absltest.TestCase):
         )
     )
 
-    list(conv.send_message_async("What's the weather?", tool_choice="required"))
+    list(
+        conv.send_message_stream("What's the weather?", tool_choice="required")
+    )
 
     self.mock_tool.execute.assert_called_once_with({})
     self.assertEqual(
@@ -525,7 +529,7 @@ class ConversationToolHandlingTest(absltest.TestCase):
         ["required", None],
     )
 
-  def test_send_message_async_accumulates_streamed_parallel_tool_calls(self):
+  def test_send_message_stream_accumulates_streamed_parallel_tool_calls(self):
     mock_tool2 = mock.create_autospec(
         litert_lm.Tool, instance=True, spec_set=True
     )
@@ -602,7 +606,7 @@ class ConversationToolHandlingTest(absltest.TestCase):
         )
     )
 
-    responses = list(conv.send_message_async("Run both tools"))
+    responses = list(conv.send_message_stream("Run both tools"))
 
     self.mock_tool.execute.assert_called_once_with({"arg1": "value1"})
     mock_tool2.execute.assert_called_once_with({"arg2": "value2"})
@@ -659,7 +663,7 @@ class ConversationToolCallLimitTest(absltest.TestCase):
         )
     )
 
-  def _fake_send_message_async(self, responses):
+  def _fake_send_message_stream(self, responses):
     """Makes the model stream `responses` in order, one final chunk a turn."""
     chunks = iter([json.dumps(r).encode() for r in responses])
 
@@ -674,7 +678,9 @@ class ConversationToolCallLimitTest(absltest.TestCase):
         return next(chunks)
       if name == "litert_lm_stream_chunk_is_final":
         return True
-      return None  # No error.
+      if name == "litert_lm_stream_chunk_get_finish_reason":
+        return b"stop"
+      return None  # No error or executor stats.
 
     self.conv._lib.litert_lm_conversation_send_message_stream.side_effect = (
         send_message_stream
@@ -720,24 +726,27 @@ class ConversationToolCallLimitTest(absltest.TestCase):
     self.assertEqual(self.mock_tool.execute.call_count, 25)
     self.assertEqual(self._sent_tool_choices(), ["required"] + [None] * 25)
 
-  def test_send_message_async_answers_after_25_tool_call_rounds(self):
-    self._fake_send_message_async(
+  def test_send_message_stream_answers_after_25_tool_call_rounds(self):
+    self._fake_send_message_stream(
         [_TOOL_CALL_RESPONSE] * 25 + [_ANSWER_RESPONSE]
     )
 
-    responses = list(self.conv.send_message_async("What's the weather?"))
+    *responses, end_of_turn = self.conv.send_message_stream(
+        "What's the weather?"
+    )
 
     self.assertEqual([r.to_json() for r in responses], [_ANSWER_RESPONSE])
+    self.assertEqual(end_of_turn.finish_reason, "stop")
     self.assertEqual(self.mock_tool.execute.call_count, 25)
 
-  def test_send_message_async_raises_on_26th_tool_call_round(self):
-    self._fake_send_message_async([_TOOL_CALL_RESPONSE] * 26)
+  def test_send_message_stream_raises_on_26th_tool_call_round(self):
+    self._fake_send_message_stream([_TOOL_CALL_RESPONSE] * 26)
 
     with self.assertRaisesRegex(
         RuntimeError, "^Exceeded recurring tool call limit of 25$"
     ):
       list(
-          self.conv.send_message_async(
+          self.conv.send_message_stream(
               "What's the weather?", tool_choice="required"
           )
       )

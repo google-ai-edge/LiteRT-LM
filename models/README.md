@@ -218,6 +218,10 @@ The Minijinja engine provides several built-in utilities:
 -   `raise_exception(message)`: Raises an error during template rendering if an
     invariant is violated.
 -   `is none`: Test for undefined or null variables.
+-   `map.get(key[, default])`: Returns the value for `key` on a dictionary
+    (including `none` if explicitly null), or `default` (`none` if omitted) when
+    `key` is absent (e.g. `{{ message.get('content', '') }}`). Positional
+    arguments only; keyword arguments are not supported.
 
 ### Handling Tool Calls
 

@@ -108,6 +108,14 @@ TEST(LlmExecutorConfigTest, IsCpuBackend) {
   EXPECT_FALSE(IsCpuBackend(RegisterCustomBackend("is_cpu_backend_custom")));
 }
 
+TEST(LlmExecutorConfigTest, GetDefaultBackend) {
+#if defined(__EMSCRIPTEN__)
+  EXPECT_EQ(GetDefaultBackend(), Backend::GPU);
+#else
+  EXPECT_EQ(GetDefaultBackend(), Backend::CPU);
+#endif  // defined(__EMSCRIPTEN__)
+}
+
 TEST(LlmExecutorConfigTest, StringToActivationDataType) {
   auto activation_data_type = GetActivationDataTypeFromString("float32");
   EXPECT_EQ(*activation_data_type, ActivationDataType::FLOAT32);
@@ -152,6 +160,31 @@ TEST(LlmExecutorConfigTest, ActivatonDataType) {
   oss << act;
   EXPECT_EQ(oss.str(), "FLOAT16");
 }
+
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+TEST(LlmExecutorConfigTest, StringToAppleCoreAiComputeUnit) {
+  ASSERT_OK_AND_ASSIGN(auto compute_unit,
+                       GetAppleCoreAiComputeUnitFromString("auto"));
+  EXPECT_EQ(compute_unit, AppleCoreAiComputeUnit::AUTO);
+  ASSERT_OK_AND_ASSIGN(compute_unit,
+                       GetAppleCoreAiComputeUnitFromString("CPU"));
+  EXPECT_EQ(compute_unit, AppleCoreAiComputeUnit::CPU);
+  ASSERT_OK_AND_ASSIGN(compute_unit,
+                       GetAppleCoreAiComputeUnitFromString("gpu"));
+  EXPECT_EQ(compute_unit, AppleCoreAiComputeUnit::GPU);
+  ASSERT_OK_AND_ASSIGN(compute_unit,
+                       GetAppleCoreAiComputeUnitFromString("neural_engine"));
+  EXPECT_EQ(compute_unit, AppleCoreAiComputeUnit::NEURAL_ENGINE);
+  EXPECT_THAT(GetAppleCoreAiComputeUnitFromString("npu"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(LlmExecutorConfigTest, AppleCoreAiComputeUnit) {
+  std::stringstream oss;
+  oss << AppleCoreAiComputeUnit::NEURAL_ENGINE;
+  EXPECT_EQ(oss.str(), "NEURAL_ENGINE");
+}
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 
 TEST(LlmExecutorConfigTest, FakeWeightsMode) {
   FakeWeightsMode fake_weights_mode;
@@ -401,6 +434,17 @@ class TestExecutorSettings : public ExecutorSettingsBase {
 constexpr absl::string_view kMtpDrafterName =
     ExecutorSettingsBase::GetCacheModelName(
         ExecutorSettingsBase::CacheModel::kMtpDrafter);
+
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+TEST(LlmExecutorConfigTest, AppleCoreAiComputeUnitSetting) {
+  auto model_assets = ModelAssets::Create("/path/to/model.tflite");
+  ASSERT_OK(model_assets);
+  TestExecutorSettings settings(*model_assets);
+  EXPECT_EQ(settings.GetAppleCoreAiComputeUnit(), std::nullopt);
+  settings.SetAppleCoreAiComputeUnit(AppleCoreAiComputeUnit::GPU);
+  EXPECT_EQ(settings.GetAppleCoreAiComputeUnit(), AppleCoreAiComputeUnit::GPU);
+}
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 
 TEST(LlmExecutorConfigTest, GetWeightCacheFileWithNoCache) {
   auto model_assets = ModelAssets::Create("/path/to/model.tflite");
@@ -784,6 +828,44 @@ TEST(LlmExecutorConfigTest, UnknownSuffixGetsNoHostFile) {
 
   EXPECT_THAT(settings.GetWeightCacheFile(".custom.xnnpack_cache"),
               StatusIs(absl::StatusCode::kNotFound));
+  EXPECT_THAT(provider.requests(), IsEmpty());
+}
+
+TEST(LlmExecutorConfigTest, CacheSuffixStrippingMatchesOnlyOwnKind) {
+  ASSERT_OK_AND_ASSIGN(ModelAssets model_assets,
+                       ModelAssets::Create("/path/to/model.tflite"));
+  TestExecutorSettings settings(model_assets);
+  FakeCacheFileProvider provider;
+  settings.SetCacheFileProvider(provider.AsProvider());
+
+  // Weight cache lookup must not strip program backend suffixes.
+  static constexpr absl::string_view kProgramBackendSuffixes[] = {
+      ExecutorSettingsBase::kDefaultProgramCacheSuffix,
+      ExecutorSettingsBase::kMlDriftCacheSuffix,
+  };
+  for (absl::string_view backend_suffix : kProgramBackendSuffixes) {
+    SCOPED_TRACE(backend_suffix);
+    EXPECT_THAT(settings.GetWeightCacheFile(backend_suffix),
+                StatusIs(absl::StatusCode::kNotFound));
+    EXPECT_THAT(settings.GetWeightCacheFile(
+                    absl::StrCat(kMtpDrafterName, backend_suffix)),
+                StatusIs(absl::StatusCode::kNotFound));
+  }
+
+  // Program cache lookup must not strip weight backend suffixes.
+  static constexpr absl::string_view kWeightBackendSuffixes[] = {
+      ExecutorSettingsBase::kDefaultWeightCacheSuffix,
+      ExecutorSettingsBase::kXnnpackCacheSuffix,
+      ExecutorSettingsBase::kMlDriftWeightCacheSuffix,
+  };
+  for (absl::string_view backend_suffix : kWeightBackendSuffixes) {
+    SCOPED_TRACE(backend_suffix);
+    EXPECT_THAT(settings.GetProgramCacheFile(backend_suffix),
+                StatusIs(absl::StatusCode::kNotFound));
+    EXPECT_THAT(settings.GetProgramCacheFile(
+                    absl::StrCat(kMtpDrafterName, backend_suffix)),
+                StatusIs(absl::StatusCode::kNotFound));
+  }
   EXPECT_THAT(provider.requests(), IsEmpty());
 }
 

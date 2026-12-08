@@ -16,14 +16,17 @@
 #define THIRD_PARTY_ODML_LITERT_LM_RUNTIME_EXECUTOR_EMBEDDING_LITERT_COMPILED_MODEL_EXECUTOR_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/container/btree_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/functional/function_ref.h"  // from @com_google_absl
+#include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
@@ -37,6 +40,7 @@
 #include "runtime/executor/embedding/embedding_executor_settings.h"
 #include "runtime/executor/executor_stats.h"
 #include "runtime/executor/llm_executor_io_types.h"
+#include "runtime/executor/run_options.h"
 #include "runtime/util/data_stream.h"
 
 namespace litert::lm {
@@ -78,47 +82,6 @@ struct TextEncoderVariant {
 
   bool operator==(const TextEncoderVariant& other) const = default;
 };
-
-// A group of inputs that run together on one batched text encoder signature.
-struct BatchedTextEncoderGroup {
-  // The index of the batched signature.
-  size_t signature_index = 0;
-  // The sequence length of the batched signature.
-  int padded_sequence_length = 0;
-  // The indices of the inputs, one per row of the signature, in ascending
-  // order of length.
-  std::vector<size_t> inputs;
-
-  bool operator==(const BatchedTextEncoderGroup& other) const = default;
-};
-
-// Groups inputs of similar length to run them on batched text encoder
-// signatures with as little padding as possible.
-//
-// At each step, the shortest remaining inputs run on the batched signature
-// with the smallest padded length that they fill entirely (preferring larger
-// batches on ties), as long as the batched run does not process more padded
-// tokens than running those inputs one at a time on the batch size 1
-// signatures. Otherwise the shortest remaining input is left out and runs
-// alone.
-//
-// Args:
-//   lengths: The number of tokens of each input, or 0 for an input that must
-//     not be batched. Inputs longer than the longest batched or batch size 1
-//     signature are not batched either.
-//   single_signatures: Sequence length -> signature index, for the signatures
-//     with batch size 1.
-//   batched_signatures: Batch size (> 1) -> sequence length -> signature
-//     index.
-//
-// Returns:
-//   The groups, each referring to inputs by their index in `lengths`. Inputs
-//   in no group are meant to run one at a time.
-std::vector<BatchedTextEncoderGroup> GroupInputsForBatchedSignatures(
-    absl::Span<const size_t> lengths,
-    const absl::btree_map<int, size_t>& single_signatures,
-    const absl::btree_map<int, absl::btree_map<int, size_t>>&
-        batched_signatures);
 
 // EmbeddingLiteRtCompiledModelExecutor implements a two-stage embedding
 // pipeline:
@@ -184,6 +147,12 @@ class EmbeddingLiteRtCompiledModelExecutor : public EmbeddingExecutorBase {
 
   absl::Status StartProfiling() override;
   absl::StatusOr<ExecutorStats> StopProfiling() override;
+
+  // The options are used by the text encoder runs.
+  absl::Status SetRunOptions(RunOptionsFactory run_options_factory) override {
+    run_options_factory_ = std::move(run_options_factory);
+    return absl::OkStatus();
+  }
 
   using EmbeddingExecutorBase::ComputeEmbedding;
   using EmbeddingExecutorBase::ComputeEmbeddingBatch;
@@ -357,6 +326,9 @@ class EmbeddingLiteRtCompiledModelExecutor : public EmbeddingExecutorBase {
   std::unique_ptr<EmbeddingLookupManager> embedding_lookup_;
   std::unique_ptr<EmbeddingLookupManager> per_layer_embedding_lookup_;
   std::unique_ptr<litert::CompiledModel> compiled_model_;
+  // The factory of the LiteRT options of every text encoder run (see
+  // SetRunOptions()), or empty to use the compile-time options.
+  RunOptionsFactory run_options_factory_;
   std::vector<int> expected_input_dimension_;
   int embedding_dimension_;
   std::string backend_name_;

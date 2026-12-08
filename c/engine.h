@@ -47,7 +47,7 @@
 //
 // Added in version 1.0.0.
 #define LITERT_LM_C_API_VERSION_MAJOR 1
-#define LITERT_LM_C_API_VERSION_MINOR 1
+#define LITERT_LM_C_API_VERSION_MINOR 2
 #define LITERT_LM_C_API_VERSION_PATCH 0
 
 #ifdef __cplusplus
@@ -842,7 +842,8 @@ void litert_lm_input_data_delete(LiteRtLmInputData* input_data);
 // Creates LiteRT LM Engine Settings.
 //
 // @param model_path The path to the model file.
-// @param backend_str The backend to use (e.g., "cpu", "gpu").
+// @param backend_str The backend to use (e.g., "cpu", "gpu"), or NULL or "" to
+//   let the engine choose its default: CPU, or GPU on Web.
 // @param vision_backend_str The vision backend to use, or NULL if not set.
 // @param audio_backend_str The audio backend to use, or NULL if not set.
 // @param out_settings On success, receives the created settings, owned by the
@@ -857,6 +858,8 @@ void litert_lm_input_data_delete(LiteRtLmInputData* input_data);
 // Added in version 0.1.0.
 // Changed in version 1.0.0: returns a status code; the settings are returned
 // through out_settings.
+// Changed in version 1.2.0: a NULL or empty `backend_str` selects the engine
+// default backend instead of failing.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_engine_settings_create(
     const char* model_path, const char* backend_str,
@@ -868,7 +871,8 @@ LiteRtLmStatusCode litert_lm_engine_settings_create(
 // `out_settings` is NULL or `fd` is negative, ownership is not taken.
 //
 // @param fd The file descriptor of the model.
-// @param backend_str The backend to use (e.g., "cpu", "gpu").
+// @param backend_str The backend to use (e.g., "cpu", "gpu"), or NULL or "" to
+//   let the engine choose its default: CPU, or GPU on Web.
 // @param vision_backend_str The vision backend to use, or NULL if not set.
 // @param audio_backend_str The audio backend to use, or NULL if not set.
 // @param out_settings On success, receives the created settings, owned by the
@@ -883,6 +887,8 @@ LiteRtLmStatusCode litert_lm_engine_settings_create(
 // Added in version 0.1.0.
 // Changed in version 1.0.0: returns a status code; the settings are returned
 // through out_settings.
+// Changed in version 1.2.0: a NULL or empty `backend_str` selects the engine
+// default backend instead of failing.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_engine_settings_create_from_raw_file_descriptor(
     int fd, const char* backend_str, const char* vision_backend_str,
@@ -1028,7 +1034,8 @@ LiteRtLmStatusCode litert_lm_engine_settings_set_litert_dispatch_lib_dir(
 // the backend and used for inference. To run complete token generation, keep
 // at least one prefill signature and "decode" in the selection. When MTP is
 // enabled, make sure "verify" is also included. By default every signature of
-// the model is used.
+// the model is used, except that NVIDIA's TensorRT-RTX backend leaves out every
+// prefill signature but the largest. To use a smaller one there, select it.
 //
 // @param settings The engine settings.
 // @param signatures The signature keys to select.
@@ -1823,6 +1830,24 @@ LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_benchmark_info_get_total_init_time_in_second(
     const LiteRtLmBenchmarkInfo* benchmark_info, double* out_seconds);
 
+// Returns the elapsed time in seconds from the start of engine initialization
+// to the completion of the first decode step, measured with a single monotonic
+// clock. Only meaningful for back-to-back cold-start runs on a freshly created
+// engine. Returns 0 if not recorded.
+//
+// @param benchmark_info The benchmark info object.
+// @param out_seconds On success, receives the init-to-first-token time in
+//   seconds, or 0 if not recorded; not written on failure.
+// @return kLiteRtLmStatusOk on success, or another LiteRtLmStatusCode on
+//   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if
+//   `benchmark_info` or `out_seconds` is NULL.
+//
+// Added in version 1.2.0.
+LITERT_LM_C_API_EXPORT
+LiteRtLmStatusCode
+litert_lm_benchmark_info_get_init_to_first_token_time_in_second(
+    const LiteRtLmBenchmarkInfo* benchmark_info, double* out_seconds);
+
 // Returns the number of prefill turns.
 //
 // @param benchmark_info The benchmark info object.
@@ -2019,6 +2044,21 @@ LiteRtLmStatusCode litert_lm_stream_chunk_is_final(
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_stream_chunk_get_error(
     const LiteRtLmStreamChunk* chunk, const char** out_error);
+
+// Gets the status code associated with this chunk, if any.
+//
+// @param chunk The stream chunk.
+// @param out_status On success, receives the LiteRtLmStatusCode of the chunk
+//   (kLiteRtLmStatusOk when the chunk carries no error). Left untouched on
+//   failure.
+// @return kLiteRtLmStatusOk on success, or another LiteRtLmStatusCode on
+//   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if `chunk`
+//   or `out_status` is NULL.
+//
+// Added in version 1.2.0.
+LITERT_LM_C_API_EXPORT
+LiteRtLmStatusCode litert_lm_stream_chunk_get_status_code(
+    const LiteRtLmStreamChunk* chunk, LiteRtLmStatusCode* out_status);
 
 // Callback for streaming responses.
 // `callback_data` is a pointer to user-defined data passed to the stream

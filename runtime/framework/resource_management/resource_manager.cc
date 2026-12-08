@@ -50,6 +50,7 @@
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/llm_executor_processed_tokens.h"
 #include "runtime/executor/llm_executor_settings.h"
+#include "runtime/executor/run_options.h"
 #include "runtime/executor/vision/vision_executor.h"
 #include "runtime/executor/vision/vision_executor_settings.h"
 #include "runtime/executor/vision_litert_compiled_model_executor.h"
@@ -151,6 +152,10 @@ class LockedVisionExecutor : public VisionExecutor {
     return vision_executor_->GetVisionExecutorProperties();
   }
 
+  absl::Status SetRunOptions(RunOptionsFactory run_options_factory) override {
+    return vision_executor_->SetRunOptions(std::move(run_options_factory));
+  }
+
  private:
   std::shared_ptr<VisionExecutor> vision_executor_;
   // The mutex lock.
@@ -204,6 +209,10 @@ class LockedAudioExecutor : public AudioExecutor {
 
   absl::Status UseLoRA(std::optional<uint32_t> lora_id) override {
     return audio_executor_->UseLoRA(lora_id);
+  }
+
+  absl::Status SetRunOptions(RunOptionsFactory run_options_factory) override {
+    return audio_executor_->SetRunOptions(std::move(run_options_factory));
   }
 
  private:
@@ -291,6 +300,17 @@ class LockedLlmExecutor : public LlmExecutor {
             GpuArtisanConfig gpu_artisan_config,
             llm_executor_settings->GetBackendConfig<GpuArtisanConfig>());
         uses_ringbuffers = gpu_artisan_config.use_autosized_ringbuffers;
+      } else if (llm_executor_settings->GetBackend() ==
+                 litert::lm::Backend::NPU) {
+        // The NPU executor may use a ring buffer KV cache (sliding window
+        // layers). After it switched to a context handler that shares the
+        // processed context of another one (`UpdateRuntimeState`), it holds
+        // the handler's own ring buffers at its step, without the entries of
+        // the processed tokens after it, so it can't move forward over them.
+        // TODO: b/581158376 - Gate this on whether the NPU model uses ring
+        // buffers so non-ring-buffer NPU models can still reuse matching
+        // prefixes.
+        uses_ringbuffers = true;
       }
     }
     // If the processed tokens size is larger than the current step, update
@@ -476,6 +496,10 @@ class LockedLlmExecutor : public LlmExecutor {
 
   ::litert::Environment* GetEnvironment() const override {
     return llm_executor_->GetEnvironment();
+  }
+
+  absl::Status SetRunOptions(RunOptionsFactory run_options_factory) override {
+    return llm_executor_->SetRunOptions(std::move(run_options_factory));
   }
 
  private:

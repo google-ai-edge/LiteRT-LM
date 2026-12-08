@@ -18,11 +18,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>  // NOLINT: Required for resize_file().
 #include <fstream>
 #include <ios>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <system_error>  // NOLINT: Required for std::error_code.
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -230,6 +233,11 @@ struct TFLiteSectionConfig {
   std::string backend_constraint = "";
   std::string soc_name = "";
   std::string payload = "";
+  // Section size, if larger than `payload`, which then holds its leading bytes.
+  // The returned data ends with `payload`, so only the last section may set
+  // this, and a file written from the data must be extended to the section's
+  // end.
+  uint64_t size = 0;
 };
 
 std::string CreateTestLiteRTLMWithConfigs(
@@ -315,7 +323,8 @@ std::string CreateTestLiteRTLMWithConfigs(
     payloads.push_back(payload);
 
     uint64_t model_begin = current_offset;
-    uint64_t model_end = model_begin + payload.size();
+    uint64_t model_end =
+        model_begin + std::max<uint64_t>(payload.size(), config.size);
     current_offset = model_end;
 
     section_objects.push_back(
@@ -462,6 +471,25 @@ TEST(ModelInfoFileTest, GetModelInfo_ExtractsMaxVisionTokenBudget) {
   EXPECT_EQ(llm.max_vision_token_budget, 280);
 }
 
+// Tests that a model without a vision encoder does not report the vision token
+// budget of its model type (e.g. a text-only bundle of a multimodal family).
+TEST(ModelInfoFileTest, GetModelInfo_NoVisionEncoder_NoVisionTokenBudget) {
+  proto::LlmMetadata proto_meta;
+  auto* gemma4 = proto_meta.mutable_llm_model_type()->mutable_gemma4();
+  gemma4->set_max_num_patches(2520);
+  gemma4->set_pooling_kernel_size(3);
+
+  std::string file_data = CreateTestLiteRTLM(
+      "IT", "google/gemma-4-2b-it", {"tf_lite_prefill_decode"}, &proto_meta);
+
+  std::istringstream stream(file_data, std::ios::binary);
+  auto result_or = GetModelInfo(stream);
+  ASSERT_OK(result_or);
+  ASSERT_TRUE(result_or->llm_capability.has_value());
+  EXPECT_FALSE(result_or->llm_capability->input_modalities.vision);
+  EXPECT_EQ(result_or->llm_capability->max_vision_token_budget, -1);
+}
+
 TEST(ModelInfoFileTest,
      GetModelInfo_ExtractsMaxVisionTokenBudget_GenericModel) {
   proto::LlmMetadata proto_meta;
@@ -556,6 +584,81 @@ TEST(ModelInfoFileTest,
   ASSERT_TRUE(result.llm_capability.has_value());
   const auto& llm = *result.llm_capability;
   EXPECT_EQ(llm.max_vision_token_budget, 280);  // Defaults to 3
+}
+
+TEST(ModelInfoFileTest,
+     GetModelInfo_ExtractsMaxVisionTokenBudget_Qwen4_Defaults) {
+  proto::LlmMetadata proto_meta;
+  proto_meta.mutable_llm_model_type()->mutable_qwen4();
+
+  std::string file_data = CreateTestLiteRTLM(
+      "IT", "Qwen/Qwen4-35B-A3B", {"tf_lite_vision_encoder"}, &proto_meta);
+
+  std::istringstream stream(file_data, std::ios::binary);
+  auto result_or = GetModelInfo(stream);
+  ASSERT_OK(result_or);
+  ModelInfo result = std::move(*result_or);
+  ASSERT_TRUE(result.llm_capability.has_value());
+  const auto& llm = *result.llm_capability;
+  EXPECT_EQ(llm.max_vision_token_budget, 576);  // 2304 / (2 * 2)
+  EXPECT_FALSE(llm.input_modalities.video);
+}
+
+// Tests that a text-only Qwen4 bundle (empty `qwen4 {}`, no vision encoder)
+// does not report the default Qwen4 vision token budget.
+TEST(ModelInfoFileTest, GetModelInfo_TextOnlyQwen4_NoVisionTokenBudget) {
+  proto::LlmMetadata proto_meta;
+  proto_meta.mutable_llm_model_type()->mutable_qwen4();
+
+  std::string file_data = CreateTestLiteRTLM(
+      "IT", "Qwen/qwen4_moe_35b_a3b", {"tf_lite_prefill_decode"}, &proto_meta);
+
+  std::istringstream stream(file_data, std::ios::binary);
+  auto result_or = GetModelInfo(stream);
+  ASSERT_OK(result_or);
+  ASSERT_TRUE(result_or->llm_capability.has_value());
+  const auto& llm = *result_or->llm_capability;
+  EXPECT_FALSE(llm.input_modalities.vision);
+  EXPECT_EQ(llm.max_vision_token_budget, -1);
+}
+
+TEST(ModelInfoFileTest, GetModelInfo_Qwen4TemporalPatchSize_ReportsVideo) {
+  proto::LlmMetadata proto_meta;
+  proto_meta.mutable_llm_model_type()->mutable_qwen4()->set_temporal_patch_size(
+      2);
+
+  std::string file_data = CreateTestLiteRTLM(
+      "IT", "Qwen/Qwen4-35B-A3B", {"tf_lite_vision_encoder"}, &proto_meta);
+
+  std::istringstream stream(file_data, std::ios::binary);
+  auto result_or = GetModelInfo(stream);
+  ASSERT_OK(result_or);
+  ModelInfo result = std::move(*result_or);
+  ASSERT_TRUE(result.llm_capability.has_value());
+  const auto& llm = *result.llm_capability;
+  EXPECT_TRUE(llm.input_modalities.vision);
+  EXPECT_TRUE(llm.input_modalities.video);
+  EXPECT_EQ(llm.video_supported_backends.cpu,
+            llm.vision_supported_backends.cpu);
+  EXPECT_EQ(llm.video_supported_backends.gpu,
+            llm.vision_supported_backends.gpu);
+}
+
+TEST(ModelInfoFileTest,
+     GetModelInfo_Qwen4TemporalPatchSizeWithoutVision_NoVideo) {
+  proto::LlmMetadata proto_meta;
+  proto_meta.mutable_llm_model_type()->mutable_qwen4()->set_temporal_patch_size(
+      2);
+
+  std::string file_data =
+      CreateTestLiteRTLM("IT", "Qwen/Qwen4-35B-A3B", {}, &proto_meta);
+
+  std::istringstream stream(file_data, std::ios::binary);
+  auto result_or = GetModelInfo(stream);
+  ASSERT_OK(result_or);
+  ModelInfo result = std::move(*result_or);
+  ASSERT_TRUE(result.llm_capability.has_value());
+  EXPECT_FALSE(result.llm_capability->input_modalities.video);
 }
 
 // Tests that unconfigured capability flags return std::nullopt for
@@ -1714,6 +1817,205 @@ TEST(ModelInfoFileTest, GetModelInfo_DynamicShapes_DynamicContext) {
   EXPECT_TRUE(result_or->llm_capability->is_dynamic_context);
 }
 
+// Tests a block-sparse indexer cache whose number of context blocks P
+// (dimension 1 of `idx_block` inputs) is a magic number and whose mask is
+// R * P tokens: the context is dynamic (resized by the engine), with
+// LlmMetadata max_num_tokens as the default context size.
+TEST(ModelInfoFileTest, GetModelInfo_IdxBlockMagicNumber_DynamicContext) {
+  proto::LlmMetadata proto_meta;
+  proto_meta.set_max_num_tokens(4096);
+
+  // 65537 blocks of 4 tokens: 262148 tokens (not a prime number).
+  std::string tflite_model = CreateLlmTFLiteModel({
+      {"prefill_128",
+       {{"mask", {1, 1, 128, 262148}},
+        {"kv_cache_c_0", {1, 3, 8192}},
+        {"kv_cache_k_3", {1, 262148, 256}},
+        {"kv_cache_idx_block_k_3", {1, 65537, 128}},
+        {"kv_cache_idx_ring_k_3", {1, 4, 128}}}},
+  });
+  std::string file_data = CreateTestLiteRTLM("IT", "Abc/abc_moe_30b_a4b",
+                                             {"tf_lite_prefill_decode"},
+                                             &proto_meta, {tflite_model});
+
+  std::istringstream stream(file_data, std::ios::binary);
+  auto result_or = GetModelInfo(stream);
+  ASSERT_OK(result_or);
+  ASSERT_TRUE(result_or->llm_capability.has_value());
+  EXPECT_EQ(result_or->llm_capability->max_context_tokens, 4096);
+  EXPECT_TRUE(result_or->llm_capability->is_dynamic_context);
+}
+
+// Tests that an `idx_block` input does not make the context dynamic if its
+// number of blocks is not a magic number, or the mask is not a multiple of it.
+TEST(ModelInfoFileTest, GetModelInfo_IdxBlockWithoutMagicNumber_StaticContext) {
+  for (const auto& [num_blocks, mask_length] :
+       std::vector<std::pair<int32_t, int32_t>>{
+           {65536, 262144},  // Not a prime number.
+           {65537, 262144},  // Not a multiple of the prime number.
+           {65537, 65537},   // A multiple of 1 is the mask magic number case.
+           {7, 28},          // Primes below 11 are not magic numbers.
+       }) {
+    SCOPED_TRACE(absl::StrCat(num_blocks, " blocks, mask ", mask_length));
+    std::string tflite_model = CreateLlmTFLiteModel({
+        {"prefill_128",
+         {{"mask", {1, 1, 128, mask_length}},
+          {"kv_cache_k_3", {1, 4096, 256}},
+          {"kv_cache_idx_block_k_3", {1, num_blocks, 128}}}},
+    });
+    std::string file_data = CreateTestLiteRTLM(
+        "IT", "Abc/abc_moe_30b_a4b", {"tf_lite_prefill_decode"},
+        /*llm_metadata_proto=*/nullptr, {tflite_model});
+
+    std::istringstream stream(file_data, std::ios::binary);
+    auto result_or = GetModelInfo(stream);
+    ASSERT_OK(result_or);
+    ASSERT_TRUE(result_or->llm_capability.has_value());
+    // A prime mask length is itself a magic number.
+    EXPECT_EQ(result_or->llm_capability->is_dynamic_context,
+              mask_length == 65537);
+  }
+}
+
+// Tests that an `idx_block` input is matched to the first mask input, as in
+// SetIdxBlockIfPrime(), even if a later mask has a different length.
+TEST(ModelInfoFileTest, GetModelInfo_IdxBlockMatchesFirstMask) {
+  for (const auto& [first_mask, second_mask, expected_dynamic] :
+       std::vector<std::tuple<int32_t, int32_t, bool>>{
+           {262148, 4096, true},
+           {4096, 262148, false},
+       }) {
+    SCOPED_TRACE(absl::StrCat("masks ", first_mask, ", ", second_mask));
+    std::string tflite_model = CreateLlmTFLiteModel({
+        {"prefill_128",
+         {{"mask_global", {1, 1, 128, first_mask}},
+          {"mask_local", {1, 1, 128, second_mask}},
+          {"kv_cache_k_3", {1, 4096, 256}},
+          {"kv_cache_idx_block_k_3", {1, 65537, 128}}}},
+    });
+    std::string file_data = CreateTestLiteRTLM(
+        "IT", "Abc/abc_moe_30b_a4b", {"tf_lite_prefill_decode"},
+        /*llm_metadata_proto=*/nullptr, {tflite_model});
+
+    std::istringstream stream(file_data, std::ios::binary);
+    auto result_or = GetModelInfo(stream);
+    ASSERT_OK(result_or);
+    ASSERT_TRUE(result_or->llm_capability.has_value());
+    EXPECT_EQ(result_or->llm_capability->is_dynamic_context, expected_dynamic);
+  }
+}
+
+// Tests that a magic-number `idx_block` input is kept even if a later
+// `idx_block` input has a non-magic (e.g. placeholder) block count, as in
+// SetIdxBlockIfPrime().
+TEST(ModelInfoFileTest, GetModelInfo_IdxBlockKeepsMagicNumberInput) {
+  for (const auto& [first_blocks, second_blocks] :
+       std::vector<std::pair<int32_t, int32_t>>{
+           {65537, 1},
+           {1, 65537},
+           {65537, 65536},
+       }) {
+    SCOPED_TRACE(absl::StrCat("blocks ", first_blocks, ", ", second_blocks));
+    std::string tflite_model = CreateLlmTFLiteModel({
+        {"prefill_128",
+         {{"mask", {1, 1, 128, 262148}},
+          {"kv_cache_k_3", {1, 4096, 256}},
+          {"kv_cache_idx_block_k_3", {1, first_blocks, 128}},
+          {"kv_cache_idx_block_k_7", {1, second_blocks, 128}}}},
+    });
+    std::string file_data = CreateTestLiteRTLM(
+        "IT", "Abc/abc_moe_30b_a4b", {"tf_lite_prefill_decode"},
+        /*llm_metadata_proto=*/nullptr, {tflite_model});
+
+    std::istringstream stream(file_data, std::ios::binary);
+    auto result_or = GetModelInfo(stream);
+    ASSERT_OK(result_or);
+    ASSERT_TRUE(result_or->llm_capability.has_value());
+    EXPECT_TRUE(result_or->llm_capability->is_dynamic_context);
+  }
+}
+
+// Tests that a magic-number `idx_block` input needs a mask of R * P tokens with
+// R >= 2: without a mask input (R = 0) the context stays static.
+TEST(ModelInfoFileTest, GetModelInfo_IdxBlockWithoutMask_StaticContext) {
+  std::string tflite_model = CreateLlmTFLiteModel({
+      {"prefill_128",
+       {{"kv_cache_k_3", {1, 4096, 256}},
+        {"kv_cache_idx_block_k_3", {1, 65537, 128}}}},
+  });
+  std::string file_data = CreateTestLiteRTLM(
+      "IT", "Abc/abc_moe_30b_a4b", {"tf_lite_prefill_decode"},
+      /*llm_metadata_proto=*/nullptr, {tflite_model});
+
+  std::istringstream stream(file_data, std::ios::binary);
+  auto result_or = GetModelInfo(stream);
+  ASSERT_OK(result_or);
+  ASSERT_TRUE(result_or->llm_capability.has_value());
+  EXPECT_FALSE(result_or->llm_capability->is_dynamic_context);
+}
+
+// Tests edge cases of `idx_block` inputs: a dynamic dimension makes the graph
+// dynamic, a rank-1 tensor has no block count, an `idx_block` name with a
+// KV-cache prefix is not a KV cache, and a zero-length first mask is still the
+// mask the block count is matched to.
+TEST(ModelInfoFileTest, GetModelInfo_IdxBlockEdgeCases) {
+  struct TestCase {
+    std::string name;
+    std::vector<TestInputSpec> inputs;
+    bool expected_dynamic;
+    int expected_context_tokens;
+  };
+  for (const auto& test_case : std::vector<TestCase>{
+           {"dynamic_dim",
+            {{"mask", {1, 1, 128, 4096}},
+             {"kv_cache_k_3", {1, 4096, 256}},
+             {"kv_cache_idx_block_k_3", {1, 1, 128}, {1, -1, 128}}},
+            true,
+            4096},
+           {"rank_1",
+            {{"mask", {1, 1, 128, 262148}},
+             {"kv_cache_k_3", {1, 4096, 256}},
+             {"kv_cache_idx_block_k_3", {65537}}},
+            false,
+            4096},
+           {"kv_cache_prefix_is_idx_block",
+            {{"mask", {1, 1, 128, 262148}},
+             {"kv_cache_k_3", {1, 4096, 256}},
+             {"kv_cache_k_idx_block_3", {1, 65537, 128}}},
+            true,
+            4096},
+           {"kv_cache_prefix_not_kv_cache",
+            {{"mask", {1, 1, 128, 1024}},
+             {"kv_cache_k_3", {1, 1024, 256}},
+             {"kv_cache_k_idx_block_3", {1, 65537, 128}}},
+            false,
+            1024},
+           {"zero_first_mask",
+            {{"mask_a", {1, 1, 128, 0}},
+             {"mask_b", {1, 1, 128, 262148}},
+             {"kv_cache_k_3", {1, 4096, 256}},
+             {"kv_cache_idx_block_k_3", {1, 65537, 128}}},
+            false,
+            4096},
+       }) {
+    SCOPED_TRACE(test_case.name);
+    std::string tflite_model =
+        CreateLlmTFLiteModel({{"prefill_128", test_case.inputs}});
+    std::string file_data = CreateTestLiteRTLM(
+        "IT", "Abc/abc_moe_30b_a4b", {"tf_lite_prefill_decode"},
+        /*llm_metadata_proto=*/nullptr, {tflite_model});
+
+    std::istringstream stream(file_data, std::ios::binary);
+    auto result_or = GetModelInfo(stream);
+    ASSERT_OK(result_or);
+    ASSERT_TRUE(result_or->llm_capability.has_value());
+    EXPECT_EQ(result_or->llm_capability->is_dynamic_context,
+              test_case.expected_dynamic);
+    EXPECT_EQ(result_or->llm_capability->max_context_tokens,
+              test_case.expected_context_tokens);
+  }
+}
+
 TEST(ModelInfoFileTest, GetModelInfo_DetectsNpuFromRawBufferFallbackScan) {
   // Create a raw payload that is not a valid TFLite flatbuffer, but contains
   // the LiteRtStamp magic window and length prefix.
@@ -2007,6 +2309,108 @@ TEST(ModelInfoFileTest, GetModelInfo_FromPath_MatchesStream) {
   expected << *from_stream;
   actual << *from_path;
   EXPECT_EQ(actual.str(), expected.str());
+}
+
+// Size of the TFLite section in ModelInfoLargeSectionTest: over 2 GiB, the most
+// a FlatBuffer can address. Models that large store their weights after the
+// FlatBuffer.
+constexpr uint64_t kLargeSectionSize = uint64_t{3} << 30;
+
+// Writes `file_data` to `path` and extends the file with a hole to `file_size`
+// bytes.
+std::error_code WriteFileWithHole(const std::string& path,
+                                  const std::string& file_data,
+                                  uint64_t file_size) {
+  std::ofstream(path, std::ios::binary)
+      .write(file_data.data(), file_data.size());
+  std::error_code error;
+  std::filesystem::resize_file(path, file_size, error);
+  return error;
+}
+
+// Tests files whose only section is a TFLite model of kLargeSectionSize bytes.
+// Only the leading bytes of the section, which hold the graph, are written; the
+// rest of the file is a hole. The section begins on a 16 KB boundary, so it is
+// memory-mapped and only the pages that are read are loaded.
+class ModelInfoLargeSectionTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+#ifdef _WIN32
+    GTEST_SKIP() << "NTFS allocates disk space for holes in non-sparse files.";
+#endif
+  }
+};
+
+// Tests that a vision encoder section over 2 GiB is read only in its leading
+// bytes, which hold the graph.
+TEST_F(ModelInfoLargeSectionTest, GetModelInfo_VisionSection_ReadsGraph) {
+  const std::string vision_model = CreateMinimalTFLiteModel({256, 280});
+  const std::string file_data =
+      CreateTestLiteRTLMWithConfigs("IT", "google/gemma-4-e2b-it",
+                                    {{.model_type = "tf_lite_vision_encoder",
+                                      .payload = vision_model,
+                                      .size = kLargeSectionSize}});
+  const std::string path =
+      ::testing::TempDir() + "/model_info_test_large_vision.litertlm";
+  std::error_code error = WriteFileWithHole(
+      path, file_data,
+      file_data.size() - vision_model.size() + kLargeSectionSize);
+  ASSERT_FALSE(error) << error.message();
+
+  auto info = GetModelInfo(path);
+  std::filesystem::remove(path, error);
+  ASSERT_OK(info);
+  ASSERT_TRUE(info->llm_capability.has_value());
+  EXPECT_THAT(info->llm_capability->vision_signature_selection,
+              ::testing::Optional(::testing::ElementsAre(256, 280)));
+}
+
+// Tests that a vision encoder section over 2 GiB that ends past the end of the
+// file is rejected, although the file holds its graph.
+TEST_F(ModelInfoLargeSectionTest,
+       GetModelInfo_VisionSectionPastEndOfFile_ReturnsError) {
+  const std::string vision_model = CreateMinimalTFLiteModel({256, 280});
+  const std::string file_data =
+      CreateTestLiteRTLMWithConfigs("IT", "google/gemma-4-e2b-it",
+                                    {{.model_type = "tf_lite_vision_encoder",
+                                      .payload = vision_model,
+                                      .size = kLargeSectionSize}});
+  const std::string path =
+      ::testing::TempDir() + "/model_info_test_truncated_vision.litertlm";
+  std::error_code error = WriteFileWithHole(
+      path, file_data,
+      file_data.size() - vision_model.size() + kLargeSectionSize - 1);
+  ASSERT_FALSE(error) << error.message();
+
+  auto info = GetModelInfo(path);
+  std::filesystem::remove(path, error);
+  EXPECT_THAT(info, StatusIs(absl::StatusCode::kInternal));
+}
+
+// Tests that an embedding encoder section over 2 GiB is read only in its
+// leading bytes, which hold the graph.
+TEST_F(ModelInfoLargeSectionTest, GetModelInfo_EmbeddingEncoder_ReadsGraph) {
+  const std::string encoder_model = CreateMinimalEmbeddingTFLiteModel(
+      /*embedding_dim=*/768, /*input_lengths=*/{128, 256});
+  const std::string file_data = CreateTestLiteRTLMWithConfigs(
+      /*model_class=*/"EMBEDDING", /*tf_hub_model_id=*/"",
+      {{.model_type = "tf_lite_text_encoder",
+        .payload = encoder_model,
+        .size = kLargeSectionSize}});
+  const std::string path =
+      ::testing::TempDir() + "/model_info_test_large_encoder.litertlm";
+  std::error_code error = WriteFileWithHole(
+      path, file_data,
+      file_data.size() - encoder_model.size() + kLargeSectionSize);
+  ASSERT_FALSE(error) << error.message();
+
+  auto info = GetModelInfo(path);
+  std::filesystem::remove(path, error);
+  ASSERT_OK(info);
+  ASSERT_TRUE(info->embedding_capability.has_value());
+  EXPECT_EQ(info->embedding_capability->embedding_dimension, 768);
+  EXPECT_THAT(info->embedding_capability->supported_signature_lengths,
+              ::testing::Optional(::testing::ElementsAre(128, 256)));
 }
 
 }  // namespace

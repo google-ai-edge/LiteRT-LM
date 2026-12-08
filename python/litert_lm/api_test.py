@@ -60,7 +60,7 @@ def verify_comprehensive_e2e_suite(model_path: pathlib.Path):
       litert_lm.Engine(str(model_path), max_num_tokens=4096) as engine,
       engine.create_conversation() as conversation,
   ):
-    stream = conversation.send_message_async("What is 2 + 2?")
+    stream = conversation.send_message_stream("What is 2 + 2?")
     chunks = []
     for chunk in stream:
       assert isinstance(chunk, litert_lm.Message)

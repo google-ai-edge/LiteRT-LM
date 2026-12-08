@@ -944,5 +944,63 @@ TEST(LitertLmLoaderTest, RoundTripsCustomModelAnyInOmniMetadataSections) {
   EXPECT_EQ(std::string(custom_s2t.value()), opaque_payload);
 }
 
+TEST(LitertLmLoaderTest, IgnoresNonStringSectionItemValues) {
+  auto test_file_path = std::filesystem::path(::testing::TempDir()) /
+                        "non_string_section_items.litertlm";
+
+  flatbuffers::FlatBufferBuilder builder(1024);
+  auto model_type_key = builder.CreateString("model_type");
+  auto model_type_val = schema::CreateInt32(builder, 0);
+  auto non_string_model_type = schema::CreateKeyValuePair(
+      builder, model_type_key, schema::VData_Int32, model_type_val.Union());
+
+  auto backend_key = builder.CreateString("backend_constraint");
+  auto backend_val = schema::CreateInt32(builder, 1);
+  auto non_string_backend_constraint = schema::CreateKeyValuePair(
+      builder, backend_key, schema::VData_Int32, backend_val.Union());
+
+  auto activation_key = builder.CreateString("prefer_activation_type");
+  auto activation_val = schema::CreateInt32(builder, 2);
+  auto non_string_prefer_activation_type = schema::CreateKeyValuePair(
+      builder, activation_key, schema::VData_Int32, activation_val.Union());
+
+  std::vector<flatbuffers::Offset<schema::KeyValuePair>> item_offsets = {
+      non_string_model_type, non_string_backend_constraint,
+      non_string_prefer_activation_type};
+  auto items = builder.CreateVector(item_offsets);
+  auto section = schema::CreateSectionObject(
+      builder, items, /*begin_offset=*/512, /*end_offset=*/528,
+      schema::AnySectionDataType_TFLiteModel);
+  std::vector<flatbuffers::Offset<schema::SectionObject>> section_offsets = {
+      section};
+  auto section_metadata = schema::CreateSectionMetadata(
+      builder, builder.CreateVector(section_offsets));
+  auto metadata = schema::CreateLiteRTLMMetaData(builder, 0, section_metadata);
+
+  WriteDummyModelFile(test_file_path.string(), metadata, builder);
+  {
+    std::ofstream file(test_file_path.string(),
+                       std::ios::binary | std::ios::app);
+    std::string dummy(600, 'x');
+    file.write(dummy.data(), dummy.size());
+  }
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<MemoryMappedFile> mapped_file,
+                       MemoryMappedFile::Create(test_file_path.string()));
+  ASSERT_OK_AND_ASSIGN(auto loader,
+                       LitertLmLoader::Create(std::move(mapped_file)));
+
+  EXPECT_TRUE(
+      loader->HasTFLiteModel(proto::LlmMetadata::TF_LITE_PREFILL_DECODE));
+  EXPECT_FALSE(loader
+                   ->GetTFLiteModelBackendConstraint(
+                       proto::LlmMetadata::TF_LITE_PREFILL_DECODE)
+                   .has_value());
+  EXPECT_FALSE(loader
+                   ->GetTFLiteModelPreferActivationType(
+                       proto::LlmMetadata::TF_LITE_PREFILL_DECODE)
+                   .has_value());
+}
+
 }  // namespace
 }  // namespace litert::lm

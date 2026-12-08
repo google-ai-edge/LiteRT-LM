@@ -48,8 +48,9 @@ target_include_directories(sync_model_sync
 target_link_libraries(sync_model_sync
   PUBLIC
     LiteRTLM::Sync::Sha256
-    LiteRTLM::Schema::Core::Read
+    LiteRTLM::Schema::Core::Header
     LiteRTLM::Schema::Core::HeaderSchema
+    LiteRTLM::Schema::Core::SectionInfo
     LITERTLM_DEPS
 )
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 import abc
 import base64
 from collections.abc import Mapping, Sequence
+import itertools
 import json
 import traceback
 from typing import Any
@@ -43,6 +44,35 @@ def sse_data(data: str, event: str | None = None) -> bytes:
 def format_sse_final() -> bytes:
   """Formats the final [DONE] event for Server-Sent Events."""
   return b"data: [DONE]\n\n"
+
+
+_MAX_INT32 = 2**31 - 1
+
+
+def parse_positive_int_param(body: Mapping[str, Any], name: str) -> int | None:
+  """Parses and validates an optional positive 32-bit integer parameter.
+
+  Args:
+    body: The parsed JSON request body.
+    name: The parameter name to extract.
+
+  Returns:
+    The validated positive 32-bit integer value, or None if the parameter is
+    absent or None.
+
+  Raises:
+    ValueError: If the value is not a positive 32-bit integer (including
+      booleans).
+  """
+  value = body.get(name)
+  if value is None:
+    return None
+  # bool is a subclass of int in Python, so isinstance(True, int) is True.
+  if isinstance(value, bool) or not isinstance(value, int):
+    raise ValueError(f"{name} must be an integer")
+  if value <= 0 or value > _MAX_INT32:
+    raise ValueError(f"{name} must be a positive 32-bit integer")
+  return value
 
 
 def parse_model_parameter(
@@ -257,6 +287,29 @@ def compute_token_usage(
   }
 
 
+def openai_finish_reason(
+    *, has_tool_calls: bool, litert_finish_reason: str | None
+) -> str:
+  """Maps how a LiteRT-LM turn ended to an OpenAI `finish_reason`.
+
+  Args:
+    has_tool_calls: Whether the model called tools.
+    litert_finish_reason: The `finish_reason` of the message that ended the
+      turn, or None if no message did.
+
+  Returns:
+    "tool_calls", "length" or "stop".
+  """
+  if has_tool_calls:
+    return "tool_calls"
+  # TODO(b/587968572): Map `max_output_tokens` cutoffs to "length" once the C++
+  # runtime distinguishes them from "stop" (currently only a full context window
+  # reports "max_tokens").
+  if litert_finish_reason == "max_tokens":
+    return "length"
+  return "stop"
+
+
 class OpenAIStreamFormatter(abc.ABC):
   """A formatter for OpenAI API compatible Server-Sent Events."""
 
@@ -291,12 +344,34 @@ class OpenAIStreamFormatter(abc.ABC):
     return format_sse_final()
 
 
-def _parse_tool_arguments(args_str: str) -> dict[str, Any]:
-  """Parses a JSON string of arguments into a dictionary, returning empty dict on error."""
-  try:
-    return json.loads(args_str)
-  except json.JSONDecodeError:
-    return {}
+def _parse_tool_arguments(args: str | dict[str, Any]) -> dict[str, Any]:
+  """Parses tool call arguments into a dictionary.
+
+  The OpenAI Chat Completions spec defines `function.arguments` as a
+  JSON-encoded string, but some OpenAI-compatible clients send a JSON object
+  (dict) directly. Accepts both for compatibility.
+  See https://github.com/google-ai-edge/LiteRT-LM/issues/3800.
+
+  Args:
+    args: Tool call arguments as a JSON-encoded string or a dictionary.
+
+  Returns:
+    Parsed arguments dictionary.
+
+  Raises:
+    ValueError: If `args` is not a dict or a valid JSON object string.
+  """
+  if isinstance(args, str):
+    try:
+      args = json.loads(args)
+    except json.JSONDecodeError as e:
+      raise ValueError(f"Invalid JSON in tool call arguments: {e}") from e
+  if not isinstance(args, dict):
+    raise ValueError(
+        "Tool call arguments must be a JSON object or JSON object string, got"
+        f" {type(args).__name__}."
+    )
+  return args
 
 
 def build_name_by_tool_call_id_map(
@@ -335,7 +410,7 @@ def translate_openai_message(
 
   This function takes a message dictionary, typically from an OpenAI Chat
   Completions request, and transforms its content to a format understood
-  by LiteRT-LM's `send_message_async`. Specifically, it handles multimodal
+  by LiteRT-LM's `send_message_stream`. Specifically, it handles multimodal
   inputs like image URLs and audio data.
 
   The input `msg` is expected to be a dictionary with at least a "role" and
@@ -491,20 +566,78 @@ def translate_openai_message(
   }
 
 
+def _tool_call_positions(msg: Mapping[str, Any]) -> dict[str, int]:
+  """Maps each tool call id of an assistant message to its first index."""
+  if msg.get("role") != "assistant":
+    return {}
+  tool_calls = msg.get("tool_calls")
+  if not isinstance(tool_calls, list):
+    return {}
+  positions: dict[str, int] = {}
+  for i, tc in enumerate(tool_calls):
+    if isinstance(tc, dict):
+      tc_id = tc.get("id")
+      if isinstance(tc_id, str) and tc_id:
+        # The first call with a given id wins, as in the release encoder.
+        positions.setdefault(tc_id, i)
+  return positions
+
+
+def _merge_tool_run(
+    tool_run: list[tuple[Mapping[str, Any], dict[str, Any]]],
+    call_positions: Mapping[str, int],
+) -> dict[str, Any]:
+  """Merges a consecutive run of translated tool messages into one."""
+  if all(
+      isinstance(raw_msg.get("tool_call_id"), str)
+      and raw_msg["tool_call_id"] in call_positions
+      for raw_msg, _ in tool_run
+  ):
+    # Stable, so duplicate call ids keep their input order.
+    tool_run.sort(key=lambda item: call_positions[item[0]["tool_call_id"]])
+  merged = tool_run[0][1]
+  for _, tool_msg in tool_run[1:]:
+    merged["content"].extend(tool_msg.get("content", []))
+  return merged
+
+
 def translate_openai_messages(
     messages: Sequence[Any],
     name_by_tool_call_id: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-  """Translates OpenAI messages and merges consecutive tool response messages."""
+  """Translates OpenAI messages and merges consecutive tool response messages.
+
+  A run of consecutive `tool` messages becomes one LiteRT-LM `tool` message.
+  Its `tool_response` parts follow the order of the preceding assistant
+  message's `tool_calls`, so parallel tool results that the client returns out
+  of order still line up with their calls (the rendered prompt carries no
+  call ids, only the order). If any message in the run does not match a call
+  of the preceding assistant message, the run keeps its input order.
+
+  Args:
+    messages: OpenAI Chat Completions messages.
+    name_by_tool_call_id: Optional mapping from tool_call_id to tool name.
+
+  Returns:
+    The translated LiteRT-LM messages.
+  """
   translated: list[dict[str, Any]] = []
-  for msg in messages:
-    translated_msg = translate_openai_message(msg, name_by_tool_call_id)
-    if (
-        translated
-        and translated[-1].get("role") == "tool"
-        and translated_msg.get("role") == "tool"
-    ):
-      translated[-1]["content"].extend(translated_msg.get("content", []))
+  # Tracks tool_call_id -> index from the immediately preceding non-tool
+  # message (empty if the history starts with a tool run).
+  call_positions: dict[str, int] = {}
+  translated_pairs = (
+      (msg, translate_openai_message(msg, name_by_tool_call_id))
+      for msg in messages
+  )
+  for is_tool, group in itertools.groupby(
+      translated_pairs,
+      key=lambda item: item[1].get("role") == "tool",
+  ):
+    if not is_tool:
+      for raw_msg, translated_msg in group:
+        call_positions = _tool_call_positions(raw_msg)
+        translated.append(translated_msg)
     else:
-      translated.append(translated_msg)
+      translated.append(_merge_tool_run(list(group), call_positions))
+      call_positions = {}
   return translated

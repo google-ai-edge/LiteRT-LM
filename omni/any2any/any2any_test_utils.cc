@@ -28,6 +28,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/base/casts.h"  // from @com_google_absl
 #include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
@@ -63,6 +64,10 @@ absl::StatusOr<std::string> ReadFileBytes(const std::filesystem::path& path) {
   }
   return std::string(std::istreambuf_iterator<char>(in),
                      std::istreambuf_iterator<char>());
+}
+
+uint64_t AlignUp(uint64_t value, uint64_t alignment) {
+  return (value + alignment - 1) & ~(alignment - 1);
 }
 
 }  // namespace
@@ -103,15 +108,32 @@ std::string BuildMinimalTfliteModelBuffer(
     ABSL_CHECK_EQ(out.type, tflite::TensorType_FLOAT32);
     size_t num_elems = 1;
     for (int32_t d : out.dims) {
+      ABSL_CHECK_GE(d, 0);
       num_elems *= static_cast<size_t>(d);
     }
-    std::vector<uint8_t> zero_bytes(num_elems * sizeof(float), 0);
+    std::vector<uint8_t> const_a_bytes(num_elems * sizeof(float), 0);
+    std::vector<uint8_t> const_b_bytes(num_elems * sizeof(float), 0);
+    if (!out.float_values.empty()) {
+      ABSL_CHECK_EQ(out.float_values.size(), num_elems);
+      static_assert(sizeof(float) == sizeof(uint32_t),
+                    "TFLite FLOAT32 packing requires 32-bit float.");
+      for (size_t i = 0; i < num_elems; ++i) {
+        // TFLite FlatBuffer tensor buffers store FLOAT32 values in
+        // little-endian IEEE 754 byte order.
+        const uint32_t bits = absl::bit_cast<uint32_t>(out.float_values[i]);
+        const size_t offset = i * sizeof(float);
+        const_a_bytes[offset + 0] = static_cast<uint8_t>(bits & 0xFFu);
+        const_a_bytes[offset + 1] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
+        const_a_bytes[offset + 2] = static_cast<uint8_t>((bits >> 16) & 0xFFu);
+        const_a_bytes[offset + 3] = static_cast<uint8_t>((bits >> 24) & 0xFFu);
+      }
+    }
     uint32_t buf_a_idx = static_cast<uint32_t>(buffers.size());
     buffers.push_back(
-        tflite::CreateBuffer(builder, builder.CreateVector(zero_bytes)));
+        tflite::CreateBuffer(builder, builder.CreateVector(const_a_bytes)));
     uint32_t buf_b_idx = static_cast<uint32_t>(buffers.size());
     buffers.push_back(
-        tflite::CreateBuffer(builder, builder.CreateVector(zero_bytes)));
+        tflite::CreateBuffer(builder, builder.CreateVector(const_b_bytes)));
 
     int32_t const_a_idx = static_cast<int32_t>(tensors.size());
     tensors.push_back(tflite::CreateTensor(
@@ -205,10 +227,15 @@ absl::StatusOr<std::string> WriteAny2AnyTestBundle(
   }
 
   constexpr uint64_t kDataStartOffset = 16384;
+  constexpr uint64_t kSectionAlignment = 64;
   flatbuffers::FlatBufferBuilder builder(2048);
   std::vector<flatbuffers::Offset<lm::schema::SectionObject>> section_objects;
+  std::vector<uint64_t> section_offsets;
+  section_objects.reserve(payloads.size());
+  section_offsets.reserve(payloads.size());
   uint64_t cursor = kDataStartOffset;
   for (const BundleSectionPayload& payload : payloads) {
+    cursor = AlignUp(cursor, kSectionAlignment);
     std::vector<flatbuffers::Offset<lm::schema::KeyValuePair>> items;
     if (!payload.model_type.empty()) {
       items.push_back(lm::schema::CreateKeyValuePair(builder, "model_type",
@@ -227,6 +254,7 @@ absl::StatusOr<std::string> WriteAny2AnyTestBundle(
     const uint64_t end = begin + payload.bytes.size();
     section_objects.push_back(lm::schema::CreateSectionObject(
         builder, items_vec, begin, end, payload.data_type));
+    section_offsets.push_back(begin);
     cursor = end;
   }
   auto section_metadata = lm::schema::CreateSectionMetadata(
@@ -260,10 +288,16 @@ absl::StatusOr<std::string> WriteAny2AnyTestBundle(
   file.write(reinterpret_cast<const char*>(&header_end_offset), 8);
   file.write(reinterpret_cast<const char*>(builder.GetBufferPointer()),
              builder.GetSize());
-  std::string header_pad(kDataStartOffset - header_end_offset, '\0');
-  file.write(header_pad.data(), header_pad.size());
-  for (const BundleSectionPayload& payload : payloads) {
-    file.write(payload.bytes.data(), payload.bytes.size());
+  uint64_t written = header_end_offset;
+  for (size_t i = 0; i < payloads.size(); ++i) {
+    const uint64_t pad_len = section_offsets[i] - written;
+    if (pad_len > 0) {
+      std::string pad(pad_len, '\0');
+      file.write(pad.data(), pad.size());
+      written += pad_len;
+    }
+    file.write(payloads[i].bytes.data(), payloads[i].bytes.size());
+    written += payloads[i].bytes.size();
   }
   if (!file.good()) {
     return absl::InternalError("Failed to write test .litertlm file.");

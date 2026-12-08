@@ -67,6 +67,7 @@
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_executor_settings_utils.h"
+#include "runtime/executor/run_options_test_util.h"
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/proto/sampler_params.pb.h"
@@ -512,8 +513,9 @@ TEST(LlmLiteRtCompiledModelExecutorStaticTest,
   ExecutorInputs inputs;
   inputs.SetTextData(ExecutorTextData(std::move(input_tokens_buffer)));
 
-  EXPECT_THAT(executor->Prefill(inputs),
-              StatusIs(absl::StatusCode::kFailedPrecondition));
+  const absl::Status status = executor->Prefill(inputs);
+  EXPECT_THAT(status, StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_TRUE(IsContextLimitReachedError(status));
 }
 
 TEST(LlmLiteRtCompiledModelExecutorStaticTest,
@@ -556,8 +558,71 @@ TEST(LlmLiteRtCompiledModelExecutorStaticTest,
       CopyToTensorBuffer<int>(absl::MakeSpan(second_input_tokens), {1, 30}));
   ExecutorInputs second_inputs;
   second_inputs.SetTextData(ExecutorTextData(std::move(second_buffer)));
-  EXPECT_THAT(executor->Prefill(second_inputs),
-              StatusIs(absl::StatusCode::kFailedPrecondition));
+  const absl::Status status = executor->Prefill(second_inputs);
+  EXPECT_THAT(status, StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_TRUE(IsContextLimitReachedError(status));
+}
+
+TEST(LlmLiteRtCompiledModelExecutorStaticTest, DecodeWithRunOptionsTest) {
+  auto model_path =
+      std::filesystem::path(::testing::SrcDir()) / kTestStaticModelPath;
+  ASSERT_OK_AND_ASSIGN(
+      auto model_resources,
+      CreateExecutorModelResourcesLitertLm(model_path.string()));
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create(model_path.string()));
+  ASSERT_OK_AND_ASSIGN(
+      auto executor_settings,
+      LlmExecutorSettings::CreateDefault(model_assets, Backend::CPU));
+  executor_settings.SetCacheDir(":nocache");
+  executor_settings.SetMaxNumTokens(kMaxNumTokens);
+  ::litert::lm::CpuConfig config;
+  config.number_of_threads = kNumThreads;
+  executor_settings.SetBackendConfig(config);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, Environment::Create(std::vector<Environment::Option>()));
+  ASSERT_OK_AND_ASSIGN(auto executor,
+                       LlmLiteRtCompiledModelExecutorStatic::Create(
+                           executor_settings, env, *model_resources));
+  ASSERT_NE(executor, nullptr);
+  RuntimeConfig runtime_config;
+  runtime_config.sampler_params = proto::SamplerParameters();
+  ASSERT_OK_AND_ASSIGN(
+      auto context, executor->CreateNewContext(std::nullopt, runtime_config));
+  ASSERT_OK(executor->RestoreContext(std::move(context)));
+
+  // The CPU model ignores the run options, so the results are the same as in
+  // DecodeTest. Every model run gets new options.
+  int num_calls = 0;
+  ASSERT_OK(executor->SetRunOptions(CountingRunOptionsFactory(&num_calls)));
+
+  ExecutorInputs inputs;
+  const std::vector<int> input_tokens = {1, 2, 0};
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto input_tokens_buffer,
+      CopyToTensorBuffer<int>(absl::MakeSpan(input_tokens), {1, 3}));
+  inputs.SetTextData(ExecutorTextData(std::move(input_tokens_buffer)));
+  ASSERT_OK(executor->Prefill(inputs));
+  const int num_prefill_calls = num_calls;
+  EXPECT_GT(num_prefill_calls, 0);
+
+  ASSERT_OK_AND_ASSIGN(auto output_tokens, executor->Decode());
+  EXPECT_GT(num_calls, num_prefill_calls);
+  ASSERT_EQ(output_tokens.size(), 1);
+  ASSERT_EQ(output_tokens[0].size(), 1);
+  EXPECT_EQ(output_tokens[0][0], 126670);
+
+  // A failure to create the options fails the call.
+  ASSERT_OK(executor->SetRunOptions(
+      FailingRunOptionsFactory(absl::InvalidArgumentError("bad options"))));
+  EXPECT_THAT(executor->Decode(),
+              StatusIs(absl::StatusCode::kInvalidArgument, "bad options"));
+
+  // An empty factory reverts to the default run options.
+  ASSERT_OK(executor->SetRunOptions(nullptr));
+  const int num_calls_before_reset = num_calls;
+  EXPECT_OK(executor->Decode());
+  EXPECT_EQ(num_calls, num_calls_before_reset);
 }
 
 TEST(LlmLiteRtCompiledModelExecutorStaticTest, DecodeTest) {
@@ -866,6 +931,95 @@ TEST(LlmLiteRtCompiledModelExecutorStaticTest,
   EXPECT_EQ(fake_sampler_ptr->inference_called_count(), 3);
   ASSERT_OK_AND_ASSIGN(auto restored_step2, executor->Decode());
   EXPECT_EQ(fake_sampler_ptr->inference_called_count(), 4);
+}
+
+class SamplerInputHandlingResetTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    auto model_path =
+        std::filesystem::path(::testing::SrcDir()) / kTestStaticModelPath;
+    ASSERT_OK_AND_ASSIGN(model_resources_, CreateExecutorModelResourcesLitertLm(
+                                               model_path.string()));
+    ASSERT_OK_AND_ASSIGN(auto model_assets,
+                         ModelAssets::Create(model_path.string()));
+    ASSERT_OK_AND_ASSIGN(
+        auto executor_settings,
+        LlmExecutorSettings::CreateDefault(model_assets, Backend::CPU));
+    executor_settings.SetCacheDir(":nocache");
+    executor_settings.SetMaxNumTokens(kMaxNumTokens);
+    executor_settings.SetAdvancedSettings(AdvancedSettings{
+        .sampler_handles_input = true,
+    });
+    ::litert::lm::CpuConfig config;
+    config.number_of_threads = kNumThreads;
+    executor_settings.SetBackendConfig(config);
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        env_, Environment::Create(std::vector<Environment::Option>()));
+    ASSERT_OK_AND_ASSIGN(executor_,
+                         LlmLiteRtCompiledModelExecutorStatic::Create(
+                             executor_settings, *env_, *model_resources_));
+    ASSERT_NE(executor_, nullptr);
+
+    auto fake_sampler = std::make_unique<FakeSamplerWithInputHandling>();
+    fake_sampler_ptr_ = fake_sampler.get();
+    TestableLlmLiteRtCompiledModelExecutorStatic::
+        SetSamplerWithInputHandlingForTest(executor_.get(),
+                                           std::move(fake_sampler));
+
+    ExecutorInputs inputs;
+    const std::vector<int> prompt_tokens = {1, 2, 3};
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto input_tokens_buffer,
+        CopyToTensorBuffer<int>(absl::MakeSpan(prompt_tokens), {1, 3}));
+    inputs.SetTextData(ExecutorTextData(std::move(input_tokens_buffer)));
+    ASSERT_OK(executor_->Prefill(inputs));
+  }
+
+  std::unique_ptr<ModelResources> model_resources_;
+  std::optional<Environment> env_;
+  std::unique_ptr<LlmLiteRtCompiledModelExecutorStatic> executor_;
+  FakeSamplerWithInputHandling* fake_sampler_ptr_ = nullptr;
+};
+
+TEST_F(SamplerInputHandlingResetTest, ResetOnUpdateRuntimeState) {
+  ASSERT_OK(executor_->Decode());
+  ASSERT_OK_AND_ASSIGN(RuntimeState cloned_state, executor_->GetRuntimeState());
+  ASSERT_OK(executor_->Decode());
+  EXPECT_TRUE(fake_sampler_ptr_->HandlesInput());
+
+  // Switching to a cloned session via UpdateRuntimeState must also reset
+  // sampler input handling so pre-fetched decode logits from the previous
+  // session cannot be reused.
+  const int reset_count_before = fake_sampler_ptr_->reset_count();
+  ASSERT_OK(executor_->UpdateRuntimeState(cloned_state));
+  EXPECT_GT(fake_sampler_ptr_->reset_count(), reset_count_before);
+  EXPECT_FALSE(fake_sampler_ptr_->HandlesInput());
+}
+
+TEST_F(SamplerInputHandlingResetTest,
+       ResetOnUpdateRuntimeConfigWhenOutputHeadsChanges) {
+  ASSERT_OK(executor_->Decode());
+  EXPECT_TRUE(fake_sampler_ptr_->HandlesInput());
+
+  ASSERT_OK_AND_ASSIGN(RuntimeConfig config, executor_->GetRuntimeConfig());
+  const int reset_count_before = fake_sampler_ptr_->reset_count();
+
+  // Updating sampler_params without changing output_heads keeps input handling.
+  proto::SamplerParameters sampled_params;
+  sampled_params.set_type(proto::SamplerParameters::TOP_P);
+  sampled_params.set_k(4);
+  sampled_params.set_p(1.0f);
+  sampled_params.set_temperature(1.0f);
+  config.sampler_params = sampled_params;
+  ASSERT_OK(executor_->UpdateRuntimeConfig(config));
+  EXPECT_EQ(fake_sampler_ptr_->reset_count(), reset_count_before);
+  EXPECT_TRUE(fake_sampler_ptr_->HandlesInput());
+
+  // Changing output_heads resets sampler input handling.
+  config.output_heads = 2;
+  ASSERT_OK(executor_->UpdateRuntimeConfig(config));
+  EXPECT_GT(fake_sampler_ptr_->reset_count(), reset_count_before);
+  EXPECT_FALSE(fake_sampler_ptr_->HandlesInput());
 }
 
 TEST(LlmLiteRtCompiledModelExecutorStaticTest,
@@ -2362,6 +2516,22 @@ TEST(LlmLiteRtCompiledModelExecutorDynamicTest, ResetTest) {
     std::tie(model_resources, executor) = std::move(p);
   }
 
+  std::vector<size_t> prefill_kv_packed_sizes;
+  size_t decode_kv_packed_size = 0;
+  executor->UpdatePreGraphRunCallback(
+      [&](absl::string_view signature_name, int current_step,
+          absl::flat_hash_map<absl::string_view, TensorBuffer>& inputs) {
+        auto it = inputs.find("kv_cache_k_0");
+        if (it == inputs.end()) return;
+        auto packed_size = it->second.PackedSize();
+        if (!packed_size) return;
+        if (signature_name == "prefill") {
+          prefill_kv_packed_sizes.push_back(*packed_size);
+        } else if (signature_name == "decode") {
+          decode_kv_packed_size = *packed_size;
+        }
+      });
+
   ExecutorInputs inputs;
   const std::vector<int> input_tokens = {1, 2, 0};
   LITERT_ASSERT_OK_AND_ASSIGN(
@@ -2370,11 +2540,14 @@ TEST(LlmLiteRtCompiledModelExecutorDynamicTest, ResetTest) {
   inputs.SetTextData(ExecutorTextData(std::move(input_tokens_buffer)));
 
   EXPECT_OK(executor->Prefill(inputs));
+  ASSERT_OK_AND_ASSIGN(auto decoded_tokens, executor->Decode());
 
   {
     ASSERT_OK_AND_ASSIGN(auto current_step, executor->GetCurrentStep());
-    EXPECT_EQ(current_step, 3);
+    EXPECT_EQ(current_step, 4);
   }
+  ASSERT_EQ(prefill_kv_packed_sizes.size(), 1);
+  EXPECT_GT(decode_kv_packed_size, prefill_kv_packed_sizes[0]);
 
   EXPECT_OK(executor->Reset());
 
@@ -2397,6 +2570,8 @@ TEST(LlmLiteRtCompiledModelExecutorDynamicTest, ResetTest) {
     ASSERT_OK_AND_ASSIGN(auto current_step, executor->GetCurrentStep());
     EXPECT_EQ(current_step, 3);
   }
+  ASSERT_EQ(prefill_kv_packed_sizes.size(), 2);
+  EXPECT_EQ(prefill_kv_packed_sizes[1], prefill_kv_packed_sizes[0]);
 }
 
 TEST(LlmLiteRtCompiledModelExecutorDynamicTest, DecodeTest) {
