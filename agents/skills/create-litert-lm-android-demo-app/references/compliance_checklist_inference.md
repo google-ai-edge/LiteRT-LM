@@ -55,7 +55,7 @@ implementation details strictly:
 
 -   [ ] **Data Classes**: Verify that `EngineConfig`, `SessionConfig`, `ConversationConfig`, and `SamplerConfig` use direct constructors with named arguments, NOT `.builder()` patterns.
 -   [ ] **Explicit Initialization**: Verify that `engine.initialize()` is explicitly called before creating conversations or sessions.
--   [ ] **Conversation Routing**: Verify that `sendMessageAsync` is called on a `Conversation` instance created via `engine.createConversation()`.
+-   [ ] **Conversation Routing**: Verify that `sendMessageStream` is called on a `Conversation` instance created via `engine.createConversation()`.
 
 **Multi-modal API**
 
@@ -79,7 +79,7 @@ implementation details strictly:
 -   [ ] **Multi-modal Backend**:
     -   [ ] Verify that selected media data are wrapped in `Content` objects and
         passed to the inference call.
-    -   [ ] **Explicit Argument Check**: Verify that `sendMessageAsync` (or
+    -   [ ] **Explicit Argument Check**: Verify that `sendMessageStream` (or
         equivalent) actually includes the constructed list of `Content` objects
         (text + media), and is not just passing a single text string.
     -   [ ] **Content Order Check**: Ensure that `Content.Text` is added to the

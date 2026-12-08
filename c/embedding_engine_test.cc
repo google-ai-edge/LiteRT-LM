@@ -286,6 +286,37 @@ TEST(EmbeddingEngineCTest, CreateSettingsNullModelPath) {
   EXPECT_EQ(settings, nullptr);
 }
 
+class EmbeddingEngineCDefaultBackendTest
+    : public ::testing::TestWithParam<const char*> {};
+
+// A NULL or empty backend lets the engine choose its default (CPU here), and
+// the resulting engine computes embeddings.
+TEST_P(EmbeddingEngineCDefaultBackendTest, UnsetBackendUsesEngineDefault) {
+  LiteRtLmEmbeddingEngineSettings* raw_settings = nullptr;
+  ASSERT_EQ(litert_lm_embedding_engine_settings_create(
+                kTestEmbeddingModelPath, /*backend_str=*/GetParam(), nullptr,
+                nullptr, &raw_settings),
+            kLiteRtLmStatusOk);
+  SettingsPtr settings(raw_settings,
+                       &litert_lm_embedding_engine_settings_delete);
+  ASSERT_NE(settings, nullptr);
+  EnginePtr engine = CreateEngine(settings.get());
+  ASSERT_NE(engine, nullptr);
+
+  std::string prompt = "'s";
+  InputDataPtr input_data(
+      CreateInputData(kLiteRtLmInputDataTypeText, prompt.data(), prompt.size()),
+      &litert_lm_input_data_delete);
+  ASSERT_NE(input_data, nullptr);
+  const LiteRtLmInputData* inputs[] = {input_data.get()};
+  ResponsePtr response = ComputeEmbedding(engine.get(), inputs, 1, nullptr);
+  ASSERT_NE(response, nullptr);
+  EXPECT_GT(GetResponseSize(response.get()), 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(NullAndEmpty, EmbeddingEngineCDefaultBackendTest,
+                         ::testing::Values(nullptr, ""));
+
 TEST(EmbeddingEngineCTest, OptionsNormalize) {
   OptionsPtr options = CreateOptions();
   ASSERT_NE(options, nullptr);
@@ -629,6 +660,36 @@ TEST(EmbeddingEngineCTest, SetCacheDirNullSetsError) {
   EXPECT_THAT(litert_lm_get_last_error_message(),
               HasSubstr("cache_dir must not be NULL"));
 }
+
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+TEST(EmbeddingEngineCTest, SetAppleCoreAiComputeUnit) {
+  SettingsPtr settings = CreateSettings();
+  ASSERT_NE(settings, nullptr);
+  for (const char* compute_unit : {"auto", "cpu", "GPU", "neural_engine"}) {
+    SCOPED_TRACE(compute_unit);
+    EXPECT_EQ(litert_lm_embedding_engine_settings_set_apple_coreai_compute_unit(
+                  settings.get(), compute_unit),
+              kLiteRtLmStatusOk);
+  }
+
+  litert_lm_clear_last_error();
+  EXPECT_EQ(litert_lm_embedding_engine_settings_set_apple_coreai_compute_unit(
+                settings.get(), "npu"),
+            kLiteRtLmStatusInvalidArgument);
+  EXPECT_THAT(litert_lm_get_last_error_message(),
+              HasSubstr("Unsupported Apple CoreAI compute unit: npu"));
+
+  litert_lm_clear_last_error();
+  EXPECT_EQ(litert_lm_embedding_engine_settings_set_apple_coreai_compute_unit(
+                settings.get(), nullptr),
+            kLiteRtLmStatusInvalidArgument);
+  EXPECT_THAT(litert_lm_get_last_error_message(),
+              HasSubstr("compute_unit must not be NULL"));
+  EXPECT_EQ(litert_lm_embedding_engine_settings_set_apple_coreai_compute_unit(
+                nullptr, "cpu"),
+            kLiteRtLmStatusInvalidArgument);
+}
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 
 // Runs every setter in `setters` against `handle` (expecting OK) and against
 // NULL (expecting kLiteRtLmStatusInvalidArgument and a recorded error message).

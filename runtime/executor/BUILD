@@ -87,6 +87,12 @@ cc_library(
     name = "executor_settings_base",
     srcs = ["executor_settings_base.cc"],
     hdrs = ["executor_settings_base.h"],
+    defines = select({
+        "//build_config:enable_apple_coreai": [
+            "LITERT_LM_APPLE_COREAI_ENABLED",
+        ],
+        "//conditions:default": [],
+    }),
     deps = [
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:no_destructor",
@@ -220,6 +226,7 @@ cc_library(
         "//runtime/components:model_resources",
         "//runtime/components:model_resources_litert_lm",
         "//runtime/components:model_resources_task",
+        "//runtime/components/embedding_lookup:embedding_lookup_end_of_multi_modal",
         "//runtime/components/embedding_lookup:embedding_lookup_manager",
         "//runtime/components/embedding_lookup:embedding_lookup_text",
         "//runtime/proto:embedding_metadata_cc_proto",
@@ -239,7 +246,13 @@ cc_library(
         "@litert//tflite/delegates/xnnpack:xnnpack_delegate_hdrs_only",
         "@litert//tflite/schema:schema_fbs",
         "@litert//tflite/types:half",
-    ],
+    ] + select({
+        "//build_config:enable_apple_coreai": [
+            "@litert//litert/cc/options:litert_apple_coreai_options",
+            "@litert//litert/tools/flags/vendors:apple_coreai_flags",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 # Flags to configure the static GPU accelerator backend for Apple targets (iOS and macOS)
@@ -631,6 +644,7 @@ cc_test(
         "//runtime/components/constrained_decoding:constrained_decoder",
         "//runtime/components/constrained_decoding:constraint",
         "//runtime/components/constrained_decoding:fake_constraint",
+        "//runtime/proto:executor_metadata_cc_proto",
         "//runtime/proto:llm_metadata_cc_proto",
         "//runtime/proto:sampler_params_cc_proto",
         "//runtime/util:convert_tensor_buffer",
@@ -849,6 +863,7 @@ cc_library(
         ":llm_processed_context",
         ":run_options",
         ":speculative_decoding_mode",
+        ":state_interface",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
@@ -900,6 +915,45 @@ cc_library(
         "//runtime/util:convert_tensor_buffer",
         "//runtime/util:litert_status_util",
         "//runtime/util:tensor_buffer_util",
+    ],
+)
+
+cc_test(
+    name = "llm_litert_npu_compiled_model_executor_test",
+    srcs = ["llm_litert_npu_compiled_model_executor_test.cc"],
+    deps = [
+        ":executor_settings_base",
+        ":llm_executor_io_types",
+        ":llm_executor_processed_tokens",
+        ":llm_executor_settings",
+        ":llm_litert_npu_compiled_model_executor",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@flatbuffers//:runtime_cc",
+        "@litert//litert/cc:litert_buffer_ref",
+        "@litert//litert/cc:litert_common",
+        "@litert//litert/cc:litert_element_type",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_environment_options",
+        "@litert//litert/cc:litert_layout",
+        "@litert//litert/cc:litert_model",
+        "@litert//litert/cc:litert_ranked_tensor_type",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/cc:litert_tensor_buffer_types",
+        "//runtime/components:model_resources",
+        "//runtime/components/constrained_decoding:constrained_decoder",
+        "//runtime/components/constrained_decoding:fake_constraint",
+        "//runtime/proto:executor_metadata_cc_proto",
+        "//runtime/proto:llm_metadata_cc_proto",
+        "//runtime/util:test_utils",
+        "@litert//tflite/schema:schema_fbs",
     ],
 )
 
@@ -972,6 +1026,12 @@ cc_library(
     name = "llm_executor_settings_utils",
     srcs = ["llm_executor_settings_utils.cc"],
     hdrs = ["llm_executor_settings_utils.h"],
+    # LiteRT links YNNPACK under the same setting, so YnnpackMode::kAuto enables
+    # YNNPACK only in builds that have it.
+    local_defines = select({
+        "@litert//litert/build_common:litert_enable_ynnpack": ["LITERT_HAS_YNNPACK"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":executor_settings_base",
         ":litert_compiled_model_executor_utils",
@@ -1004,6 +1064,10 @@ cc_test(
     name = "llm_executor_settings_utils_test",
     srcs = ["llm_executor_settings_utils_test.cc"],
     data = ["//runtime/testdata"],
+    local_defines = select({
+        "@litert//litert/build_common:litert_enable_ynnpack": ["LITERT_HAS_YNNPACK"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":executor_settings_base",
         ":llm_executor_settings",
@@ -1035,7 +1099,12 @@ cc_test(
         "//runtime/util:scoped_file",
         "//runtime/util:test_utils",
         "@litert//tflite/schema:schema_fbs",
-    ],
+    ] + select({
+        "//build_config:enable_apple_coreai": [
+            "@litert//litert/cc/options:litert_apple_coreai_options",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 cc_library(
@@ -1076,6 +1145,7 @@ cc_library(
         ":llm_executor_processed_tokens",
         ":llm_executor_settings",
         ":speculative_decoding_mode",
+        ":state_interface",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
@@ -2141,6 +2211,7 @@ cc_test(
         "//runtime/components/constrained_decoding:suppress_tokens_constraint",
         "//runtime/components/embedding_lookup:embedding_lookup_manager",
         "//runtime/executor/litert:state",
+        "//runtime/proto:executor_metadata_cc_proto",
         "//runtime/proto:sampler_params_cc_proto",
         "//runtime/util:test_utils",
         "@litert//tflite/types:half",

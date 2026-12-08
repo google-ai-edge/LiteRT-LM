@@ -250,6 +250,16 @@ std::ostream& operator<<(std::ostream& os, const Backend& backend) {
 
 bool IsCpuBackend(Backend backend) { return backend == Backend::CPU; }
 
+Backend GetDefaultBackend() {
+#if defined(__EMSCRIPTEN__)
+  // WebGPU is the expected path on Web; the Wasm CPU path is much slower.
+  return Backend::GPU;
+#else
+  // CPU runs every model on every native device.
+  return Backend::CPU;
+#endif  // defined(__EMSCRIPTEN__)
+}
+
 ::litert::HwAccelerators GetHwAcceleratorForBackend(Backend backend) {
   switch (backend) {
     case Backend::GPU:
@@ -340,6 +350,41 @@ absl::StatusOr<std::optional<bool>> GetUseIrModelFromString(
                      ". Supported values are: [enabled, disabled, default]"));
   }
 }
+
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+std::ostream& operator<<(std::ostream& os,
+                         const AppleCoreAiComputeUnit& compute_unit) {
+  switch (compute_unit) {
+    case AppleCoreAiComputeUnit::AUTO:
+      return os << "AUTO";
+    case AppleCoreAiComputeUnit::CPU:
+      return os << "CPU";
+    case AppleCoreAiComputeUnit::GPU:
+      return os << "GPU";
+    case AppleCoreAiComputeUnit::NEURAL_ENGINE:
+      return os << "NEURAL_ENGINE";
+    default:
+      return os << "UNKNOWN";
+  }
+}
+
+absl::StatusOr<AppleCoreAiComputeUnit> GetAppleCoreAiComputeUnitFromString(
+    absl::string_view compute_unit) {
+  if (absl::EqualsIgnoreCase(compute_unit, "auto")) {
+    return AppleCoreAiComputeUnit::AUTO;
+  } else if (absl::EqualsIgnoreCase(compute_unit, "cpu")) {
+    return AppleCoreAiComputeUnit::CPU;
+  } else if (absl::EqualsIgnoreCase(compute_unit, "gpu")) {
+    return AppleCoreAiComputeUnit::GPU;
+  } else if (absl::EqualsIgnoreCase(compute_unit, "neural_engine")) {
+    return AppleCoreAiComputeUnit::NEURAL_ENGINE;
+  }
+  return absl::InvalidArgumentError(
+      absl::StrCat("Unsupported Apple CoreAI compute unit: ", compute_unit,
+                   ". Supported compute units are: [auto, cpu, gpu, "
+                   "neural_engine]"));
+}
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 
 std::ostream& operator<<(std::ostream& os,
                          const FakeWeightsMode& fake_weights_mode) {

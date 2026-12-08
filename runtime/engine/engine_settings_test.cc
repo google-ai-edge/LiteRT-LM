@@ -157,6 +157,20 @@ TEST(EngineSettingsTest, MainExecutorSettingsDefaultExecutorBackend) {
               Eq(Backend::CPU));
 }
 
+TEST(EngineSettingsTest, UnspecifiedBackendResolvesToDefaultBackend) {
+  auto model_assets = ModelAssets::Create("test_model_path_1");
+  ASSERT_OK(model_assets);
+  auto settings =
+      EngineSettings::CreateDefault(*model_assets, Backend::UNSPECIFIED);
+  ASSERT_OK(settings);
+  EXPECT_THAT(settings->GetMainExecutorSettings().GetBackend(),
+              Eq(GetDefaultBackend()));
+  EXPECT_THAT(settings->GetMainExecutorSettings().GetBackend(),
+              Eq(Backend::CPU));
+  EXPECT_FALSE(settings->GetVisionExecutorSettings().has_value());
+  EXPECT_FALSE(settings->GetAudioExecutorSettings().has_value());
+}
+
 std::string WriteLitertLmWithModelTypes(
     absl::string_view filename,
     absl::Span<const absl::string_view> model_types) {

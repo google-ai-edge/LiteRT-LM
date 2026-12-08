@@ -1,0 +1,263 @@
+# Copyright 2026 The ODML Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Cross-compiles LiteRT-LM for Windows ARM64 with CMake + MSVC + Ninja on the
+# x86_64 runner:
+#   1. `windows-x64` (`vcvarsall.bat amd64`) builds host tools (protoc, flatc).
+#   2. `windows-arm64` (`vcvarsall.bat amd64_arm64`) builds litert_lm_main.exe
+#      with those host tools and verifies its ARM64 PE header (0xAA64).
+
+name: "ML-CI-Win-CMake"
+on:
+  push:
+    tags:
+    - v*.*.*
+  pull_request:
+    branches:
+    - main
+  workflow_dispatch:  # Manual trigger
+
+defaults:
+  run:
+    shell: powershell
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    permissions:
+      pull-requests: read
+    uses: ./.github/workflows/check-pr-state.yml
+
+  presubmit:
+    needs: gate
+    if: needs.gate.outputs.should_skip != 'true'
+    # This check is required by name, so keep the name unique across workflows.
+    name: "Presubmit-CMake-Windows-ARM64"
+    runs-on: windows-x86-n2-16
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      # Cap parallelism below the 16-vCPU runner count so nested ExternalProject
+      # Ninja builds and Cargo do not starve the GitHub Actions runner process.
+      CMAKE_BUILD_PARALLEL_LEVEL: 10
+      CARGO_BUILD_JOBS: 8
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: 0
+      SCCACHE_GCS_BUCKET: litert-lm-bazel-cache-us-central1
+      SCCACHE_GCS_KEY_PREFIX: sccache-win-arm64
+      SCCACHE_GCS_RW_MODE: READ_WRITE
+      SCCACHE_IDLE_TIMEOUT: 0
+      SCCACHE_IGNORE_SERVER_IO_ERROR: 1
+      GIT_LFS_SKIP_SMUDGE: "1"
+      # MSVC tools have 260-character path limits; build under a short root.
+      SHORT_ROOT: C:/t
+      X64_BUILD_DIR: C:/t/x64
+      ARM64_BUILD_DIR: C:/t/a64
+      # Clear ANDROID_NDK_HOME and its fallback ANDROID_NDK_ROOT as Windows_x64 has NDK where jobs
+      # don't have permission for androidndk rules to create symlinks.
+      ANDROID_NDK_HOME:
+      ANDROID_NDK_ROOT:
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK (ANTLR code generation)
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up build tools (short paths, CMake, Ninja, Rust)
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $shortRoot = $env:SHORT_ROOT.Replace('/', '\')
+          $tempDir = "$shortRoot\_tmp"
+          $homeDir = "$shortRoot\_home"
+          $gitConfigDir = "$homeDir\.config\git"
+          New-Item -ItemType Directory -Force -Path $tempDir, $gitConfigDir | Out-Null
+          New-Item -ItemType File -Force -Path "$gitConfigDir\ignore", "$gitConfigDir\attributes" | Out-Null
+          $gitConfigText = @(
+            "[core]",
+            "`tlongpaths = true",
+            "`texcludesFile = $env:SHORT_ROOT/_home/.config/git/ignore",
+            "`tattributesFile = $env:SHORT_ROOT/_home/.config/git/attributes"
+          )
+          Set-Content -LiteralPath "$homeDir\.gitconfig" -Value $gitConfigText -Encoding ASCII
+          Set-Content -LiteralPath "$gitConfigDir\config" -Value $gitConfigText -Encoding ASCII
+          Add-Content -Path $env:GITHUB_ENV -Value @(
+            "HOME=$homeDir",
+            "XDG_CONFIG_HOME=$env:SHORT_ROOT/_home/.config",
+            "GIT_CONFIG_GLOBAL=$env:SHORT_ROOT/_home/.gitconfig",
+            "TMP=$tempDir",
+            "TEMP=$tempDir"
+          ) -Encoding ASCII
+
+          $python = (Get-Command python -ErrorAction Stop).Source
+          & $python -m pip install --break-system-packages cmake==3.28.3 ninja==1.11.1.4
+          if ($LASTEXITCODE -ne 0) { throw "pip install cmake/ninja failed" }
+          $scriptsDir = (& $python -c "import sysconfig; print(sysconfig.get_path('scripts'))").Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $scriptsDir) { throw "Failed to locate Python scripts dir" }
+          Add-Content -Path $env:GITHUB_PATH -Value $scriptsDir -Encoding ASCII
+
+          $rustupUrl = "https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-pc-windows-msvc/rustup-init.exe"
+          $expectedRustup = "88D8258DCF6AE4F7A80C7D1088E1F36FA7025A1CFD1343731B4EE6F385121FC0"
+          $rustupPath = Join-Path $tempDir "rustup-init.exe"
+          Invoke-WebRequest -Uri $rustupUrl -OutFile $rustupPath
+          $actualRustup = (Get-FileHash -LiteralPath $rustupPath -Algorithm SHA256).Hash
+          if ($actualRustup -ne $expectedRustup) {
+            Remove-Item -LiteralPath $rustupPath -Force -ErrorAction SilentlyContinue
+            throw "SHA256 mismatch for rustup-init.exe: expected $expectedRustup, got $actualRustup"
+          }
+          & $rustupPath -y --profile minimal --default-host x86_64-pc-windows-msvc
+          $rustupRc = $LASTEXITCODE
+          Remove-Item -LiteralPath $rustupPath -Force -ErrorAction SilentlyContinue
+          if ($rustupRc -ne 0) { throw "rustup-init failed with exit code $rustupRc" }
+          $cargoBin = "$env:USERPROFILE\.cargo\bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $cargoBin -Encoding ASCII
+          & "$cargoBin\rustup.exe" target add aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "rustup target add failed" }
+
+          $sccacheVersion = "0.10.0"
+          $sccacheUrl = "https://github.com/mozilla/sccache/releases/download/v$sccacheVersion/sccache-v$sccacheVersion-x86_64-pc-windows-msvc.zip"
+          $expectedSccache = "6D8823B5C13E0DBA776D88C537229256ECB2F01A1D775B507FD141CB55D30578"
+          $sccacheZip = Join-Path $tempDir "sccache.zip"
+          $toolsDir = "$shortRoot\_tools"
+          New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+          Invoke-WebRequest -Uri $sccacheUrl -OutFile $sccacheZip
+          $actualSccache = (Get-FileHash -LiteralPath $sccacheZip -Algorithm SHA256).Hash
+          if ($actualSccache -ne $expectedSccache) {
+            Remove-Item -LiteralPath $sccacheZip -Force -ErrorAction SilentlyContinue
+            throw "SHA256 mismatch for sccache.zip: expected $expectedSccache, got $actualSccache"
+          }
+          Expand-Archive -Path $sccacheZip -DestinationPath $tempDir -Force
+          Copy-Item -LiteralPath "$tempDir\sccache-v$sccacheVersion-x86_64-pc-windows-msvc\sccache.exe" -Destination "$toolsDir\sccache.exe" -Force
+          Remove-Item -LiteralPath $sccacheZip -Force -ErrorAction SilentlyContinue
+          Add-Content -Path $env:GITHUB_PATH -Value $toolsDir -Encoding ASCII
+          & "$toolsDir\sccache.exe" --version
+
+      - name: Ensure MSVC ARM64 build tools are installed
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $vsPath = if ($env:BAZEL_VS -and (Test-Path $env:BAZEL_VS)) {
+            (Get-Item $env:BAZEL_VS).FullName
+          } else {
+            (Get-ChildItem -Path "C:\Program Files*\Microsoft Visual Studio\2022\*" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          }
+          if (-not $vsPath -or -not (Test-Path (Join-Path $vsPath "VC\Auxiliary\Build\vcvarsall.bat"))) {
+            throw "Visual Studio installation with vcvarsall.bat not found."
+          }
+          if (-not (Get-ChildItem -Path "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\arm64\cl.exe" -ErrorAction SilentlyContinue)) {
+            if ($env:TEMP) { $env:TEMP = $env:TEMP.Replace('/', '\') }
+            if ($env:TMP) { $env:TMP = $env:TMP.Replace('/', '\') }
+            $installerUrl = "https://download.visualstudio.microsoft.com/download/pr/2ae938ff-cbb6-4e4d-990c-7794a7a03745/15bc8cfc727e099aaba861eb21a811776bcbddc603c0a3f203eba5e5a7710421/vs_BuildTools.exe"
+            $expectedHash = "15BC8CFC727E099AABA861EB21A811776BCBDDC603C0A3F203EBA5E5A7710421"
+            $installerPath = Join-Path $env:TEMP "vs_BuildTools.exe"
+            Invoke-WebRequest -Uri $installerUrl -OutFile $installerPath
+            $actualHash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash
+            if ($actualHash -ne $expectedHash) {
+              Remove-Item -LiteralPath $installerPath -Force -ErrorAction SilentlyContinue
+              throw "SHA256 mismatch for vs_BuildTools.exe: expected $expectedHash, got $actualHash"
+            }
+            & $installerPath modify --installPath $vsPath `
+              --add Microsoft.VisualStudio.Component.VC.Tools.ARM64 `
+              --quiet --wait --norestart --nocache | Write-Output
+            $exitCode = $LASTEXITCODE
+            while (Get-Process -Name "vs_installer", "vs_buildtools", "setup" -ErrorAction SilentlyContinue) {
+              Start-Sleep -Seconds 3
+            }
+            Remove-Item -LiteralPath $installerPath -Force -ErrorAction SilentlyContinue
+            if ($exitCode -ne 0 -and $exitCode -ne 3010) {
+              throw "vs_BuildTools.exe modify failed with exit code $exitCode"
+            }
+            if (-not (Get-ChildItem -Path "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\arm64\cl.exe" -ErrorAction SilentlyContinue)) {
+              throw "MSVC ARM64 build tools still not found under $vsPath after installation."
+            }
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "VS_INSTALL_PATH=$vsPath" -Encoding ASCII
+
+      - name: Build host tools (x64 protoc and flatc)
+        run: |
+          $vcvars = Join-Path $env:VS_INSTALL_PATH "VC\Auxiliary\Build\vcvarsall.bat"
+          $script = Join-Path $env:TEMP "build_host_tools.cmd"
+          Set-Content -LiteralPath $script -Encoding ASCII -Value @(
+            "@echo off",
+            "call `"$vcvars`" amd64 || exit /b 1",
+            "cd /d `"$env:GITHUB_WORKSPACE`" || exit /b 1",
+            "cmake --preset windows-x64 -B `"$env:X64_BUILD_DIR`" -DCMAKE_BUILD_PARALLEL_LEVEL=1 || exit /b 1",
+            "cmake --build `"$env:X64_BUILD_DIR`" --target prebuild || exit /b 1"
+          )
+          & cmd.exe /d /c $script | Write-Output
+          if ($LASTEXITCODE -ne 0) {
+            throw "Building the x64 host tools failed with exit code $LASTEXITCODE"
+          }
+          foreach ($tool in @("$env:X64_BUILD_DIR/ext/protobuf/install/bin/protoc.exe",
+                              "$env:X64_BUILD_DIR/ext/flatbuffers/install/bin/flatc.exe")) {
+            if (-not (Test-Path -LiteralPath $tool)) { throw "Host tool missing: $tool" }
+          }
+
+      - name: Cross-build LiteRT-LM for Windows ARM64
+        run: |
+          $vcvars = Join-Path $env:VS_INSTALL_PATH "VC\Auxiliary\Build\vcvarsall.bat"
+          $script = Join-Path $env:TEMP "build_win_arm64.cmd"
+          Set-Content -LiteralPath $script -Encoding ASCII -Value @(
+            "@echo off",
+            "call `"$vcvars`" amd64_arm64 || exit /b 1",
+            "cd /d `"$env:GITHUB_WORKSPACE`" || exit /b 1",
+            "echo === Configuring Windows ARM64 ===",
+            "cmake --preset windows-arm64 -B `"$env:ARM64_BUILD_DIR`" -DLITERTLM_HOST_PROTOC=`"$env:X64_BUILD_DIR/ext/protobuf/install/bin/protoc.exe`" -DLITERTLM_HOST_FLATC=`"$env:X64_BUILD_DIR/ext/flatbuffers/install/bin/flatc.exe`" || exit /b 1",
+            "echo === Building Windows ARM64 ===",
+            "cmake --build `"$env:ARM64_BUILD_DIR`" || exit /b 1"
+          )
+          & cmd.exe /d /c $script | Write-Output
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows ARM64 CMake build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Verify Windows ARM64 PE header
+        run: |
+          $exe = "$env:ARM64_BUILD_DIR/litert_lm/build/litert_lm_main.exe".Replace('/', '\')
+          if (-not (Test-Path -LiteralPath $exe)) { throw "Expected artifact missing: $exe" }
+          $fs = [System.IO.File]::OpenRead($exe)
+          try {
+            $br = New-Object System.IO.BinaryReader($fs)
+            $null = $fs.Seek(0x3C, [System.IO.SeekOrigin]::Begin)
+            $peOffset = $br.ReadInt32()
+            $null = $fs.Seek($peOffset + 4, [System.IO.SeekOrigin]::Begin)
+            $machine = $br.ReadUInt16()
+          } finally {
+            $fs.Dispose()
+          }
+          if ($machine -ne 0xAA64) {
+            throw "${exe}: expected ARM64 PE (0xAA64), got 0x$($machine.ToString('X4'))"
+          }
+          $item = Get-Item -LiteralPath $exe
+          Write-Host "Verified ARM64 PE (0xAA64): $($item.Name) ($($item.Length) bytes)"
+
+      - name: Show sccache stats
+        if: always()
+        run: |
+          if (Get-Command sccache -ErrorAction SilentlyContinue) {
+            sccache --show-stats
+          }

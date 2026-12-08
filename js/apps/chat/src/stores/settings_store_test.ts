@@ -604,4 +604,64 @@ describe('SettingsStore', () => {
        expect(getMediaUiCopy(false, false).heroCapabilitiesSentence)
            .not.toContain('Attach');
      });
+
+  it('salvages valid customModels, localDirModels, and scalar settings when another field fails validation',
+     () => {
+       spyOn(console, 'warn');
+       const uploaded = {
+         name: 'my-uploaded',
+         filename: 'my-uploaded.litertlm',
+         path: 'https://local-model/my-uploaded.litertlm',
+         size: '6.91 GB',
+       };
+       const localDir = {
+         name: 'my-local-dir',
+         filename: 'my-local-dir.litertlm',
+         path: 'local-dir://my-local-dir.litertlm',
+         size: '2.10 GB',
+       };
+       window.localStorage.setItem(
+           'litertlm-chat-settings', JSON.stringify({
+             selectedModelPath: uploaded.path,
+             temperature: 0.4,
+             useAutosizedRingbuffers: false,
+             disabledTools: ['run_javascript'],
+             topK: -5,
+             visionBackend: 'unsupported-future-mode',
+             customModels: [uploaded, {invalidEntry: true}],
+             localDirModels: [localDir, {bad: 123}],
+           }));
+
+       const store = new SettingsStore(mockUpdateCallback);
+
+       expect(store.customModels).toEqual([uploaded]);
+       expect(store.localDirModels).toEqual([localDir]);
+       expect(store.selectedModelPath).toBe(uploaded.path);
+       expect(store.temperature).toBe(0.4);
+       expect(store.useAutosizedRingbuffers).toBeFalse();
+       expect(store.disabledTools).toEqual(['run_javascript']);
+       expect(store.topK).toBe(64);
+       expect(store.visionBackend).toBe('gpu');
+     });
+
+  it('matches and deduplicates URL-encoded and unencoded local-model paths',
+     () => {
+       const store = new SettingsStore(mockUpdateCallback);
+       const rawModel = {
+         name: 'my model',
+         filename: 'my model.litertlm',
+         path: 'https://local-model/my model.litertlm',
+         size: '1.20 GB',
+       };
+       const encodedModel = {
+         ...rawModel,
+         path: 'https://local-model/my%20model.litertlm',
+       };
+
+       selectCustomModel(store, rawModel);
+       selectCustomModel(store, encodedModel);
+
+       expect(store.customModels).toEqual([rawModel]);
+       expect(findModel(store, encodedModel.path)).toEqual(rawModel);
+     });
 });

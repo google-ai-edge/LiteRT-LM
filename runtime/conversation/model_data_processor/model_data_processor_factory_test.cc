@@ -39,6 +39,7 @@
 #include "runtime/conversation/model_data_processor/model_data_processor.h"
 #include "runtime/conversation/model_data_processor/model_data_processor_factory_common.h"
 #include "runtime/conversation/model_data_processor/qwen3_data_processor_config.h"
+#include "runtime/conversation/model_data_processor/qwen4_data_processor_config.h"
 #include "runtime/engine/io_types.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/proto/llm_model_type.pb.h"
@@ -458,6 +459,63 @@ TEST_F(ModelDataProcessorFactoryTest,
   EXPECT_FALSE(
       (ModelDataProcessorRegistry::Instance()
            .Register<DummyGenericDataProcessor, GenericDataProcessorConfig>()));
+}
+
+TEST_F(ModelDataProcessorFactoryTest, CreateQwen4ModelDataProcessor) {
+  proto::LlmModelType llm_model_type;
+  auto* qwen4 = llm_model_type.mutable_qwen4();
+  qwen4->set_patch_width(16);
+  qwen4->set_patch_height(16);
+  qwen4->set_max_num_patches(256);
+  qwen4->set_pooling_kernel_size(2);
+
+  proto::ToolCallConfig tool_call_config;
+  tool_call_config.set_fence_start("<tool_call>");
+  tool_call_config.set_fence_end("</tool_call>");
+  tool_call_config.mutable_regex_syntax()->set_tool_call_regex(
+      R"((?s)<function=([^>\n]+)>(.*?)</function>)");
+  tool_call_config.mutable_regex_syntax()->set_argument_regex(
+      R"((?s)<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>)");
+
+  ASSERT_OK_AND_ASSIGN(auto config, CreateDataProcessorConfigFromLlmModelType(
+                                        llm_model_type, tool_call_config));
+  ASSERT_TRUE(std::holds_alternative<Qwen4DataProcessorConfig>(config));
+  const auto& qwen4_config = std::get<Qwen4DataProcessorConfig>(config);
+  EXPECT_TRUE(qwen4_config.tool_call_config.has_value());
+  EXPECT_EQ(qwen4_config.patch_width, 16);
+  EXPECT_EQ(qwen4_config.patch_height, 16);
+  EXPECT_EQ(qwen4_config.max_num_patches, 256);
+  EXPECT_EQ(qwen4_config.pooling_kernel_size, 2);
+  // Unset `temporal_patch_size` keeps the single folded `images` input.
+  EXPECT_EQ(qwen4_config.temporal_patch_size, 1);
+
+  ASSERT_OK_AND_ASSIGN(auto model_data_processor,
+                       CreateModelDataProcessor(config));
+  ASSERT_OK(model_data_processor->ToInputDataVector(
+      "test prompt", nlohmann::ordered_json::array(),
+      Qwen4DataProcessorArguments()));
+
+  EXPECT_OK(ValidateVisualTokenBudget(
+      Qwen4DataProcessorArguments{.visual_token_budget = 64},
+      /*max_vision_tokens_per_image=*/64));
+  EXPECT_THAT(ValidateVisualTokenBudget(
+                  Qwen4DataProcessorArguments{.visual_token_budget = 128},
+                  /*max_vision_tokens_per_image=*/64),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(ModelDataProcessorFactoryTest, Qwen4TemporalPatchSize) {
+  proto::LlmModelType llm_model_type;
+  llm_model_type.mutable_qwen4()->set_temporal_patch_size(2);
+  ASSERT_OK_AND_ASSIGN(auto config, CreateDataProcessorConfigFromLlmModelType(
+                                        llm_model_type, std::nullopt));
+  ASSERT_TRUE(std::holds_alternative<Qwen4DataProcessorConfig>(config));
+  EXPECT_EQ(std::get<Qwen4DataProcessorConfig>(config).temporal_patch_size, 2);
+
+  llm_model_type.mutable_qwen4()->set_temporal_patch_size(3);
+  EXPECT_THAT(
+      CreateDataProcessorConfigFromLlmModelType(llm_model_type, std::nullopt),
+      StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 template <std::size_t... Is>

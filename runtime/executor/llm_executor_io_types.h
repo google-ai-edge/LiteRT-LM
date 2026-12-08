@@ -29,6 +29,7 @@
 #include "runtime/executor/llm_executor_processed_tokens.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/speculative_decoding_mode.h"
+#include "runtime/executor/state_interface.h"
 
 namespace litert::lm {
 
@@ -73,8 +74,10 @@ class AudioContext {
 
 // Struct to host the internal state for the executor.
 // State will be changed by the executor while executing task.
-// Noticed: The states here are all the internal states excluded those that are
-// directly related to the KVCache.
+// Note: The states here are the per-context-handler internal states excluding
+// the position-indexed KVCache, with the exception of `local_state` for
+// overwritten local/ring-buffer KVCache state that cannot be shared across
+// context handlers.
 struct RuntimeState {
   // The current time step.
   int current_step = 0;
@@ -83,6 +86,17 @@ struct RuntimeState {
   // This is only used by the compiled model executor to determine whether
   // KVCache preparation for prefill or decode should be done.
   bool ran_decode = false;
+
+  // Executor-specific copy of the KV cache state that later steps overwrite,
+  // unlike the position-indexed KV cache entries before `current_step` (e.g.
+  // the ring buffer KV cache of the sliding window layers of the NPU executor).
+  // Null if the executor has none. Taken by `LlmExecutor::GetRuntimeState()`
+  // and restored by `UpdateRuntimeState()` / `RestoreContext(LlmContext)`, so
+  // that context handlers that share a processed context (a clone and its
+  // source) each keep their own copy: the resource manager stores the runtime
+  // state of each handler that is not loaded. Immutable once taken, so that
+  // copies of the runtime state (e.g. for clones) can share it.
+  std::shared_ptr<const StateInterface> local_state;
 };
 
 // A resource interface to hold the llm context.

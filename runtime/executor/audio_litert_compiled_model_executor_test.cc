@@ -969,6 +969,83 @@ TEST_F(AudioLiteRtCompiledModelExecutorTest,
 }
 
 TEST_F(AudioLiteRtCompiledModelExecutorTest,
+       EncodeTest_Streaming_PartialTailFlushPreservesAllValidTokens) {
+  ASSERT_OK_AND_ASSIGN(
+      auto audio_executor,
+      CreateAudioExecutor(*env_,
+                          (std::filesystem::path(::testing::SrcDir()) /
+                           std::string(kTestAudioStreamingModelPath))
+                              .string(),
+                          /*max_sequence_length=*/0, Backend::CPU));
+
+  // Input size 9, left padded with 3 masked zero frames -> 12 frames.
+  // chunk_size = 10, overlap = 3, stride = 7, shrink = (10 - 3) / 5 = 1.
+  // Chunk 0: [0, 10) -> 5 tokens (2 masked, 3 valid).
+  // Chunk 1 (flush): [7, 12) -> chunk_len = 5 (3 overlap + 2 new frames).
+  // The model's output mask marks 3 valid tokens (indices 0, 2, 4), which
+  // exceeds CeilIntDiv(5 - 3, 1) = 2. All 3 tail tokens must be copied.
+  constexpr int kInputSequenceLength = 9;
+  constexpr int kExpectedOutputTokens = 8;
+  constexpr int kExpectedMaskedTokens = 2;
+
+  std::vector<float> mel_spectrogram_data(
+      kInputSequenceLength * kSpectrogramFrequencySlots, 1.0f);
+  ASSERT_OK_AND_ASSIGN(
+      auto mel_spectrogram_tensor_buffer,
+      CreateTensorBuffer<const float>(
+          mel_spectrogram_data,
+          RankedTensorType(GetElementType<float>(),
+                           Layout(Dimensions({1, kInputSequenceLength,
+                                              kSpectrogramFrequencySlots})))));
+
+  ASSERT_OK_AND_ASSIGN(auto executor_audio_data,
+                       audio_executor->Encode(mel_spectrogram_tensor_buffer));
+  EXPECT_EQ(executor_audio_data.GetValidTokens(), kExpectedOutputTokens);
+
+  ASSERT_OK_AND_ASSIGN(auto projected_audio_embeddings_data,
+                       GetProjectedEmbeddings(executor_audio_data));
+  EXPECT_EQ(projected_audio_embeddings_data,
+            ExpectedStreamingEmbeddings(kExpectedMaskedTokens,
+                                        kExpectedOutputTokens));
+}
+
+TEST_F(AudioLiteRtCompiledModelExecutorTest,
+       FlushTest_WithBuffering_PartialTailPreservesAllValidTokens) {
+  ASSERT_OK_AND_ASSIGN(
+      auto audio_executor,
+      CreateAudioExecutor(*env_,
+                          (std::filesystem::path(::testing::SrcDir()) /
+                           std::string(kTestAudioStreamingModelPath))
+                              .string(),
+                          /*max_sequence_length=*/0, Backend::CPU,
+                          /*audio_buffering_enabled=*/true));
+
+  // 16 frames >= window_size 10, left-padded with 3 zeros -> 19 frames.
+  // Encode processes [0, 10) and [7, 17) (10 tokens) and buffers the
+  // trailing 5 frames [14, 19) (3 overlap + 2 new).
+  std::vector<float> mel_spectrogram_data(16 * kSpectrogramFrequencySlots,
+                                          1.0f);
+  ASSERT_OK_AND_ASSIGN(
+      auto mel_spectrogram_tensor_buffer,
+      CreateTensorBuffer<const float>(
+          mel_spectrogram_data,
+          RankedTensorType(
+              GetElementType<float>(),
+              Layout(Dimensions({1, 16, kSpectrogramFrequencySlots})))));
+  ASSERT_OK_AND_ASSIGN(auto audio_data_encode,
+                       audio_executor->Encode(mel_spectrogram_tensor_buffer));
+  EXPECT_EQ(audio_data_encode.GetValidTokens(), 10);
+
+  // Flush encodes the 5 buffered frames -> model output mask yields 3 valid
+  // tokens even though CeilIntDiv(5 - 3, 1) = 2.
+  ASSERT_OK_AND_ASSIGN(auto audio_data_flush, audio_executor->Flush());
+  EXPECT_EQ(audio_data_flush.GetValidTokens(), 3);
+  ASSERT_OK_AND_ASSIGN(auto flush_embeddings,
+                       GetProjectedEmbeddings(audio_data_flush));
+  EXPECT_EQ(flush_embeddings, ExpectedStreamingEmbeddings(0, 3));
+}
+
+TEST_F(AudioLiteRtCompiledModelExecutorTest,
        ContextManagement_StaticEncoder_NotSupported) {
   ASSERT_OK_AND_ASSIGN(
       auto audio_executor,

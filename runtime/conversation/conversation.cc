@@ -93,7 +93,7 @@ absl::Status IgnoreEmptyInputError(const absl::Status& status) {
 // `kMaxNumTokensReached` end state of the decode that filled it.
 bool IsContextWindowFull(const absl::StatusOr<Responses>& responses) {
   if (!responses.ok()) {
-    return absl::IsResourceExhausted(responses.status());
+    return IsContextLimitReachedError(responses.status());
   }
   return responses->GetTaskState() == TaskState::kMaxNumTokensReached;
 }
@@ -105,7 +105,7 @@ absl::Status ContextWindowFullError(
   if (!responses.ok()) {
     return responses.status();
   }
-  return absl::ResourceExhaustedError(
+  return ContextLimitReachedError(
       "Max number of tokens reached, the context window is full.");
 }
 
@@ -997,6 +997,12 @@ absl::Status Conversation::SendMessageAsync(
                              TaskState::kDependentTaskCancelled) {
                 remove_turn_from_history();
                 callback(absl::CancelledError("Task cancelled"));
+              } else if (responses->GetTaskState() ==
+                         TaskState::kDependentTaskFailed) {
+                remove_turn_from_history();
+                callback(DependentTaskFailedError(absl::StrCat(
+                    "Prefill failed with task state: ",
+                    TaskStateToString(responses->GetTaskState()))));
               } else if (IsTaskEndState(responses->GetTaskState())) {
                 callback(absl::InternalError(absl::StrCat(
                     "Prefill failed with task state: ",
@@ -1138,6 +1144,10 @@ absl::Status Conversation::SendMessageAsync(
             } else if (responses.ok() &&
                        IsTaskEndState(responses->GetTaskState()) &&
                        responses->GetTaskState() != TaskState::kDone) {
+              if (responses->GetTaskState() ==
+                  TaskState::kDependentTaskFailed) {
+                remove_turn_from_history();
+              }
               (*callback)(responses);
             } else if (IsEmptyInputError(responses.status()) ||
                        (responses.ok() &&

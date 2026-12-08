@@ -23,7 +23,7 @@ import {getOrLoadGlobalLiteRtLm} from './load_litertlm.js';
 import {EngineModelInput, resolveModelInput} from './model_input.js';
 import {Mutex} from './mutex.js';
 import {createStreamingModelAssets} from './stream_utils.js';
-import {Backend, Deletable, EmbeddingEngine as WasmEmbeddingEngine, InputOverflowStrategy, unwrapWasmResult, WasmEmbeddingOptions} from './wasm_binding_types.js';
+import {Backend, EmbeddingEngine as WasmEmbeddingEngine, InputOverflowStrategy, unwrapWasmResult, WasmEmbeddingOptions} from './wasm_binding_types.js';
 import {consumeEmscriptenVectorToArray} from './wasm_utils.js';
 
 export {
@@ -124,11 +124,14 @@ async function normalizeInput(input: EmbeddingInput):
   return normalizeInputPart(input);
 }
 
+const CLOSED_MESSAGE = 'EmbeddingEngine is closed.';
+
 /**
  * LiteRT-LM Embedding Engine
  */
-export class EmbeddingEngine implements Deletable {
+export class EmbeddingEngine {
   readonly settings: EmbeddingEngineSettings;
+  private isClosed = false;
   private readonly mutex = new Mutex();
 
   private constructor(
@@ -221,8 +224,14 @@ export class EmbeddingEngine implements Deletable {
       input: EmbeddingInput,
       options: EmbeddingOptions = {},
   ): Promise<EmbeddingResponse> {
+    if (this.isClosed) {
+      throw new Error(CLOSED_MESSAGE);
+    }
     const normalized = await normalizeInput(input);
     return this.mutex.acquireAndRun(async () => {
+      if (this.isClosed) {
+        throw new Error(CLOSED_MESSAGE);
+      }
       const wasmResponse = unwrapWasmResult(await this.engine.computeEmbedding(
           normalized, toWasmEmbeddingOptions(options)));
       const embedding = consumeEmscriptenVectorToArray(wasmResponse.embedding);
@@ -239,8 +248,14 @@ export class EmbeddingEngine implements Deletable {
       inputs: EmbeddingInput[],
       options: EmbeddingOptions = {},
   ): Promise<EmbeddingResponse[]> {
+    if (this.isClosed) {
+      throw new Error(CLOSED_MESSAGE);
+    }
     const normalizedBatch = await Promise.all(inputs.map(normalizeInput));
     return this.mutex.acquireAndRun(async () => {
+      if (this.isClosed) {
+        throw new Error(CLOSED_MESSAGE);
+      }
       const wasmResponses =
           unwrapWasmResult(await this.engine.computeEmbeddingBatch(
               normalizedBatch, toWasmEmbeddingOptions(options)));
@@ -265,8 +280,13 @@ export class EmbeddingEngine implements Deletable {
     });
   }
 
-  async delete(): Promise<void> {
+  /**
+   * Closes the embedding engine and releases its native resources. Idempotent.
+   */
+  async close(): Promise<void> {
     await this.mutex.acquireAndRun(() => {
+      if (this.isClosed) return;
+      this.isClosed = true;
       this.deleteCallback();
     });
   }

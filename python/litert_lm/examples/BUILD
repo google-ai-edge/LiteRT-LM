@@ -12,28 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@org_tensorflow//tensorflow:pytype.default.bzl", "pytype_strict_binary")
+load("@rules_python//python:defs.bzl", "py_binary")
 
-pytype_strict_binary(
+py_binary(
     name = "multimodal_main",
     srcs = ["multimodal_main.py"],
+    imports = ["../.."],
     tags = ["notap"],
     deps = [
         "//python/litert_lm",
         "@absl_py//absl:app",
         "@absl_py//absl/flags",
     ],
-    imports = ["../.."],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "tool_main",
     srcs = ["tool_main.py"],
+    imports = ["../.."],
     tags = ["notap"],
     deps = [
         "//python/litert_lm",
         "@absl_py//absl:app",
         "@absl_py//absl/flags",
     ],
-    imports = ["../.."],
 )

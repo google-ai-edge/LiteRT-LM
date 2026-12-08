@@ -179,6 +179,7 @@ EmbeddingLiteRtCompiledModelExecutor::CompileTextEncoder(
         qualcomm_options.SetHtpFileReadMemoryBudgetMB(16);
         ABSL_RETURN_IF_ERROR(
             SetNpuOptions(executor_settings.GetNpuOptions(), options));
+        ABSL_RETURN_IF_ERROR(SetAppleCoreAiOptions(executor_settings, options));
         options.SetHardwareAccelerators(litert::HwAccelerators::kNpu |
                                         litert::HwAccelerators::kCpu);
         break;

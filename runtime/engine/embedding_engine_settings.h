@@ -39,8 +39,13 @@ class EmbeddingEngineSettings {
  public:
   // Creates a default EmbeddingEngineSettings with the given model assets and
   // specified backends.
+  //
+  // If `backend` is `Backend::UNSPECIFIED` (the default), the engine picks the
+  // platform default from `GetDefaultBackend()`: CPU, or GPU on Web. Leaving
+  // `vision_backend` or `audio_backend` unset turns that modality off. See
+  // g3doc/backend_selection.md.
   static absl::StatusOr<EmbeddingEngineSettings> CreateDefault(
-      ModelAssets model_assets, Backend backend = Backend::CPU,
+      ModelAssets model_assets, Backend backend = Backend::UNSPECIFIED,
       std::optional<Backend> vision_backend = std::nullopt,
       std::optional<Backend> audio_backend = std::nullopt);
 

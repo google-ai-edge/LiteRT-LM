@@ -168,6 +168,46 @@ target_link_libraries(runtime_components_tool_use_antlr_parser_utils_noop
 )
 
 # ==============================================================================
+# Regex Parser Utils
+# ==============================================================================
+add_litertlm_library(runtime_components_tool_use_regex_parser_utils STATIC
+  regex_parser_utils.cc
+)
+add_library(LiteRTLM::Runtime::Components::ToolUse::RegexParserUtils
+  ALIAS runtime_components_tool_use_regex_parser_utils)
+
+target_include_directories(runtime_components_tool_use_regex_parser_utils
+  PRIVATE
+    ${LITERTLM_GENERATED_SRC_DIR}
+    ${LITERTLM_INCLUDE_PATHS}
+)
+
+target_link_libraries(runtime_components_tool_use_regex_parser_utils
+  PUBLIC
+    LITERTLM_DEPS
+)
+
+# ==============================================================================
+# Regex Parser Utils Noop
+# ==============================================================================
+add_litertlm_library(runtime_components_tool_use_regex_parser_utils_noop STATIC
+  regex_parser_utils_noop.cc
+)
+add_library(LiteRTLM::Runtime::Components::ToolUse::RegexParserUtilsNoop
+  ALIAS runtime_components_tool_use_regex_parser_utils_noop)
+
+target_include_directories(runtime_components_tool_use_regex_parser_utils_noop
+  PRIVATE
+    ${LITERTLM_GENERATED_SRC_DIR}
+    ${LITERTLM_INCLUDE_PATHS}
+)
+
+target_link_libraries(runtime_components_tool_use_regex_parser_utils_noop
+  PUBLIC
+    LITERTLM_DEPS
+)
+
+# ==============================================================================
 # Parser Utils
 # ==============================================================================
 add_litertlm_library(runtime_components_tool_use_parser_utils STATIC
@@ -193,6 +233,7 @@ if(LITERT_LM_ENABLE_TOOL_USE_PARSER)
       LiteRTLM::Runtime::Components::ToolUse::PythonParserUtils
       LiteRTLM::Runtime::Components::ToolUse::FcParserUtils
       LiteRTLM::Runtime::Components::ToolUse::FcToolFormatUtils
+      LiteRTLM::Runtime::Components::ToolUse::RegexParserUtils
 
       LITERTLM_DEPS
   )
@@ -200,6 +241,7 @@ else()
   target_link_libraries(runtime_components_tool_use_parser_utils
     PUBLIC
       LiteRTLM::Runtime::Components::ToolUse::AntlrParserUtilsNoop
+      LiteRTLM::Runtime::Components::ToolUse::RegexParserUtils
       LITERTLM_DEPS
   )
 endif()
@@ -223,9 +265,11 @@ if(LITERT_LM_ENABLE_TOOL_USE_PARSER)
     LiteRTLM::Runtime::Components::ToolUse::ParserUtils
     LiteRTLM::Runtime::Components::ToolUse::PythonParserUtils
     LiteRTLM::Runtime::Components::ToolUse::PythonFormatUtils
+    LiteRTLM::Runtime::Components::ToolUse::RegexParserUtils
   )
 else()
   target_link_libraries(runtime_components_tool_use_libs INTERFACE
     LiteRTLM::Runtime::Components::ToolUse::ParserUtils
+    LiteRTLM::Runtime::Components::ToolUse::RegexParserUtils
   )
 endif()

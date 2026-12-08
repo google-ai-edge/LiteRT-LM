@@ -55,6 +55,7 @@
 #include "runtime/util/convert_tensor_buffer.h"
 #include "runtime/util/model_asset_bundle_resources.h"
 #include "runtime/util/scoped_file.h"
+#include "runtime/util/test_utils.h"  // IWYU pragma: keep
 #include "util/task/contrib/status_macros/ret_check.h"
 #include "util/task/status_macros.h"
 
@@ -229,6 +230,15 @@ absl::StatusOr<std::vector<int>> Sample(
   LITERT_RETURN_IF_ERROR(ids_tensor.Read(absl::MakeSpan(ids)));
 
   return ids;
+}
+
+// Creates a 2-byte host ids tensor, too small to hold a single int32 token id.
+Expected<TensorBuffer> CreateTooSmallIdsTensor(const Environment& litert_env) {
+  return litert::TensorBuffer::CreateManaged(
+      litert_env, litert::TensorBufferType::kHostMemory,
+      litert::RankedTensorType(litert::ElementType::Int16,
+                               litert::Layout(litert::Dimensions({1}))),
+      /*buffer_size=*/sizeof(int16_t));
 }
 
 TEST(TopKOpenClSamplerTest, SamplingWorksAsExpected) {
@@ -704,9 +714,9 @@ TEST(TopKOpenClSamplerTest, HandlesInputAfterSampling) {
   bool inference_called = false;
   ASSERT_OK_AND_ASSIGN(
       auto sampler,
-      TopKOpenClSampler::Create(
-          litert_env, /*batch_size=*/1, /*sequence_size=*/1, vocab_size,
-          /*activation_data_type=*/std::nullopt, sampler_params));
+      TopKOpenClSampler::Create(litert_env, /*batch_size=*/1,
+                                /*sequence_size=*/1, vocab_size,
+                                ActivationDataType::FLOAT32, sampler_params));
 
   ASSERT_OK(sampler->SetInferenceFuncAndInputTensors(
       MarkBooleanTrue, &inference_called, &tokens_tensor,
@@ -750,6 +760,17 @@ TEST(TopKOpenClSamplerTest, HandlesInputAfterSampling) {
 
   // Inference should be called before Sample() returns.
   EXPECT_TRUE(inference_called);
+
+  // An undersized ids_tensor must fail before GPU work or invoking inference.
+  inference_called = false;
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer too_small_ids_tensor,
+                              CreateTooSmallIdsTensor(litert_env));
+  EXPECT_THAT(sampler->SampleToIdAndScoreBuffer(
+                  logits_tensor, too_small_ids_tensor,
+                  /*scores_tensor=*/nullptr, /*uniforms=*/{0.0f}),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     testing::HasSubstr("has 2 bytes")));
+  EXPECT_FALSE(inference_called);
 
   {
     LITERT_ASSERT_OK_AND_ASSIGN(
@@ -816,9 +837,9 @@ TEST(TopKOpenClSamplerTest, HandlesInputMultiTurn) {
 
   ASSERT_OK_AND_ASSIGN(
       auto sampler,
-      TopKOpenClSampler::Create(
-          litert_env, /*batch_size=*/1, /*sequence_size=*/1, vocab_size,
-          /*activation_data_type=*/std::nullopt, sampler_params));
+      TopKOpenClSampler::Create(litert_env, /*batch_size=*/1,
+                                /*sequence_size=*/1, vocab_size,
+                                ActivationDataType::FLOAT32, sampler_params));
 
   EXPECT_TRUE(sampler->CanHandleInput());
   EXPECT_FALSE(sampler->HandlesInput());
@@ -922,6 +943,111 @@ TEST(TopKOpenClSamplerTest, HandlesInputMultiTurn) {
     EXPECT_EQ(static_cast<int*>(input_pos_lock_and_addr.second)[0],
               kTurn2StartPos + 1);
   }
+}
+
+TEST(TopKOpenClSamplerTest, RejectsTooSmallIdsTensor) {
+  ASSERT_OK_AND_ASSIGN(auto ret, CreateLiteRTResources(kTestLmTaskPath));
+  auto [litert_model, litert_env, compiled_model] = std::move(ret);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer logits_tensor,
+      compiled_model.CreateOutputBuffer("decode", "logits"));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto tensor_type, logits_tensor.TensorType());
+  const int vocab_size = tensor_type.Layout().Dimensions()[2];
+  proto::SamplerParameters sampler_params;
+  sampler_params.set_k(1);
+  sampler_params.set_p(0.5);
+  sampler_params.set_temperature(1.0);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TopKOpenClSampler> sampler,
+      TopKOpenClSampler::Create(litert_env, /*batch_size=*/1,
+                                /*sequence_size=*/1, vocab_size,
+                                ActivationDataType::FLOAT32, sampler_params));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer too_small_ids_tensor,
+                              CreateTooSmallIdsTensor(litert_env));
+  EXPECT_THAT(sampler->SampleToIdAndScoreBuffer(
+                  logits_tensor, too_small_ids_tensor,
+                  /*scores_tensor=*/nullptr, /*uniforms=*/{0.0f}),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     testing::HasSubstr("has 2 bytes")));
+
+  // A subsequent call with a properly sized ids_tensor still succeeds.
+  constexpr int kCorrectIndex = 1;
+  constexpr int kIncorrectIndex = 0;
+  ASSERT_OK_AND_ASSIGN(auto ids, Sample(&litert_env, logits_tensor, *sampler,
+                                        {kCorrectIndex}, {kIncorrectIndex}));
+  ASSERT_EQ(ids.size(), 1);
+  EXPECT_EQ(ids[0], kCorrectIndex);
+}
+
+TEST(TopKOpenClSamplerTest,
+     HandlesInputReturnsErrorWhenInferenceCallbackFails) {
+  ASSERT_OK_AND_ASSIGN(auto ret, CreateLiteRTResources(kTestLmTaskPath));
+  auto [litert_model, litert_env, compiled_model] = std::move(ret);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer logits_tensor,
+      compiled_model.CreateOutputBuffer("decode", "logits"));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer tokens_tensor,
+      compiled_model.CreateInputBuffer("decode", "tokens"));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer prev_input_pos_tensor,
+      compiled_model.CreateInputBuffer("decode", "input_pos"));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer input_pos_tensor,
+      compiled_model.CreateInputBuffer("decode", "input_pos"));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer prev_mask_tensor,
+      compiled_model.CreateInputBuffer("decode", "mask"));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer mask_tensor,
+      compiled_model.CreateInputBuffer("decode", "mask"));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto tensor_type, logits_tensor.TensorType());
+  const int vocab_size = tensor_type.Layout().Dimensions()[2];
+  proto::SamplerParameters sampler_params;
+  sampler_params.set_k(1);
+  sampler_params.set_p(0.5);
+  sampler_params.set_temperature(1.0);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TopKOpenClSampler> sampler,
+      TopKOpenClSampler::Create(litert_env, /*batch_size=*/1,
+                                /*sequence_size=*/1, vocab_size,
+                                ActivationDataType::FLOAT32, sampler_params));
+
+  bool should_fail = true;
+  auto maybe_fail_inference = [](void* arg) -> int {
+    return *static_cast<bool*>(arg)
+               ? static_cast<int>(absl::StatusCode::kInternal)
+               : 0;
+  };
+  ASSERT_OK(sampler->SetInferenceFuncAndInputTensors(
+      maybe_fail_inference, &should_fail, &tokens_tensor,
+      &prev_input_pos_tensor, &input_pos_tensor, &prev_mask_tensor,
+      &mask_tensor, nullptr, nullptr));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer ids_tensor,
+      litert::TensorBuffer::CreateManaged(
+          litert_env, litert::TensorBufferType::kOpenClBuffer,
+          litert::RankedTensorType(litert::ElementType::Int32,
+                                   litert::Layout(litert::Dimensions({1}))),
+          /*buffer_size=*/sizeof(int32_t)));
+  EXPECT_THAT(sampler->SampleToIdAndScoreBuffer(logits_tensor, ids_tensor,
+                                                /*scores_tensor=*/nullptr,
+                                                /*uniforms=*/{0.0f}),
+              absl_testing::StatusIs(absl::StatusCode::kInternal));
+
+  // Subsequent sampling still works after an inference callback error.
+  should_fail = false;
+  constexpr int kCorrectIndex = 2;
+  constexpr int kIncorrectIndex = 0;
+  ASSERT_OK_AND_ASSIGN(auto ids, Sample(&litert_env, logits_tensor, *sampler,
+                                        {kCorrectIndex}, {kIncorrectIndex}));
+  ASSERT_EQ(ids.size(), 1);
+  EXPECT_EQ(ids[0], kCorrectIndex);
 }
 
 }  // namespace

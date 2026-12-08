@@ -41,6 +41,10 @@ To convert and package a Qwen 3 Hugging Face model into `.litertlm` format using
 python -m litert_torch.generative.export_hf \
   --model=/path/to/qwen3_checkpoint \
   --litert_lm_llm_metadata_override=models/qwen3/LlmMetadataProto.pbtext \
-  --quantization_recipe=dynamic_wi4_afp32 \
+  --quantization_recipe=dynamic_wi4b32_afp32 \
   --output_dir=/path/to/output_dir
 ```
+
+Use the blockwise `dynamic_wi4b32_afp32` for int4 weights. The channelwise
+`dynamic_wi4_afp32` severely degrades small models such as Qwen3-0.6B: the model
+no longer starts its response with `<think>` and generates unrelated text.

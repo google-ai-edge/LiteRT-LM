@@ -57,9 +57,9 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
-        "@flatbuffers",
+        "//schema/core:litertlm_header",
         "//schema/core:litertlm_header_schema",
-        "//schema/core:litertlm_read",
+        "//schema/core:litertlm_section_info",
     ],
 )
 
@@ -86,8 +86,6 @@ cc_test(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings",
-        "@flatbuffers",
-        "//schema/core:litertlm_header",
         "//schema/core:litertlm_header_schema",
         "//schema/core:litertlm_read",
         "//support/util:test_utils",

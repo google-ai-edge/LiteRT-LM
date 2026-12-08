@@ -92,7 +92,7 @@ export function unloadLiteRtLm(): void {
   }
 
   if (hasGlobalLiteRtLm()) {
-    getGlobalLiteRtLm().delete();
+    getGlobalLiteRtLm().close();
     setGlobalLiteRtLm(undefined);
     globalLiteRtLmPath = undefined;
   }

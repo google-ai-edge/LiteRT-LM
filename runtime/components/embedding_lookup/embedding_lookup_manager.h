@@ -71,7 +71,9 @@ class EmbeddingLookupManager {
       std::optional<ScopedFile> external_weight_file = std::nullopt,
       litert::Options::ScopedWeightSectionMap external_weight_sections = {},
       const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
-          weight_in_memory_map = nullptr);
+          weight_in_memory_map = nullptr,
+      absl::flat_hash_map<int, EndOfMultiModalEmbedding::ExternalWeightConfig>
+          end_of_multi_modal_external_weights = {});
 
   static absl::StatusOr<std::unique_ptr<EmbeddingLookupManager>> Create(
       litert::Environment& env,
@@ -165,7 +167,9 @@ class EmbeddingLookupManager {
       std::optional<ScopedFile> external_weight_file,
       litert::Options::ScopedWeightSectionMap external_weight_sections,
       const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
-          weight_in_memory_map = nullptr);
+          weight_in_memory_map = nullptr,
+      absl::flat_hash_map<int, EndOfMultiModalEmbedding::ExternalWeightConfig>
+          end_of_multi_modal_external_weights = {});
 
   absl::Status Initialize(
       litert::Environment& env,

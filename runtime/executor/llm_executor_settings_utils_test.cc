@@ -34,6 +34,9 @@
 #include "litert/cc/litert_common.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+#include "litert/cc/options/litert_apple_coreai_options.h"  // from @litert
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include "litert/cc/options/litert_cpu_options.h"  // from @litert
 #include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "litert/test/matchers.h"  // from @litert
@@ -55,6 +58,13 @@ using ::testing::ElementsAre;
 using ::testing::StrEq;
 using ::testing::status::IsOkAndHolds;
 using ::testing::status::StatusIs;
+
+// YnnpackMode::kAuto enables YNNPACK only in builds that have it.
+#if defined(LITERT_HAS_YNNPACK)
+constexpr bool kHasYnnpack = true;
+#else
+constexpr bool kHasYnnpack = false;
+#endif
 
 }  // namespace
 }  // namespace litert::lm

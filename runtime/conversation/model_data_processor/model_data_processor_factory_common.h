@@ -45,6 +45,11 @@ absl::StatusOr<DataProcessorConfig> CreateGemma4DataProcessorConfig(
     const proto::LlmModelType& model_type,
     const std::vector<Channel>& channels);
 
+absl::StatusOr<DataProcessorConfig> CreateQwen4DataProcessorConfig(
+    const proto::LlmModelType& model_type,
+    const std::optional<proto::ToolCallConfig>& tool_call_config =
+        std::nullopt);
+
 absl::StatusOr<DataProcessorConfig> CreateGenericDataProcessorConfig(
     const proto::LlmModelType& model_type,
     const std::optional<proto::ToolCallConfig>& tool_call_config =

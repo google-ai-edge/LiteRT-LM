@@ -17,12 +17,12 @@ import json
 import pathlib
 from unittest import mock
 import urllib.error
-import urllib.request
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import click
 
+from litert_lm_cli import common
 from litert_lm_cli import huggingface_download
 from litert_lm_cli import model
 
@@ -54,9 +54,7 @@ class HuggingFaceDownloadTest(parameterized.TestCase):
     cached_path.parent.mkdir(parents=True, exist_ok=True)
     cached_path.write_text("cached content")
 
-    with mock.patch.object(
-        urllib.request, "urlopen", autospec=True
-    ) as mock_urlopen:
+    with mock.patch.object(common, "open_url", autospec=True) as mock_urlopen:
       result = huggingface_download.download_from_huggingface(
           repo_id=repo_id, filename=filename, token=None
       )
@@ -87,7 +85,7 @@ class HuggingFaceDownloadTest(parameterized.TestCase):
     with self.assertRaisesRegex(click.ClickException, expected_message):
       huggingface_download.cached_file_path(repo_id, filename)
 
-  @mock.patch.object(urllib.request, "urlopen", autospec=True)
+  @mock.patch.object(common, "open_url", autospec=True)
   def test_download_from_huggingface_rejects_local_file(self, mock_urlopen):
     local_file = pathlib.Path(self.temp_dir.full_path) / "model.litertlm"
     local_file.write_text("local content")
@@ -100,7 +98,7 @@ class HuggingFaceDownloadTest(parameterized.TestCase):
     mock_urlopen.assert_not_called()
     self.assertEqual(local_file.read_text(), "local content")
 
-  @mock.patch.object(urllib.request, "urlopen", autospec=True)
+  @mock.patch.object(common, "open_url", autospec=True)
   def test_download_from_huggingface_success(self, mock_urlopen):
     repo_id = "test-owner/test-model"
     filename = "model.litertlm"
@@ -138,7 +136,7 @@ class HuggingFaceDownloadTest(parameterized.TestCase):
     )
 
   @mock.patch.object(click, "echo", autospec=True)
-  @mock.patch.object(urllib.request, "urlopen", autospec=True)
+  @mock.patch.object(common, "open_url", autospec=True)
   def test_download_from_huggingface_http_error_gated(
       self, mock_urlopen, mock_echo
   ):
@@ -162,7 +160,7 @@ class HuggingFaceDownloadTest(parameterized.TestCase):
     mock_echo.assert_called_once()
     self.assertIn("token not found", mock_echo.call_args[0][0])
 
-  @mock.patch.object(urllib.request, "urlopen", autospec=True)
+  @mock.patch.object(common, "open_url", autospec=True)
   def test_download_from_huggingface_http_error_generic(self, mock_urlopen):
     repo_id = "test-owner/test-model"
     filename = "model.litertlm"
@@ -182,7 +180,7 @@ class HuggingFaceDownloadTest(parameterized.TestCase):
 
     self.assertIn("404", str(ctx.exception))
 
-  @mock.patch.object(urllib.request, "urlopen", autospec=True)
+  @mock.patch.object(common, "open_url", autospec=True)
   def test_download_from_huggingface_url_error(self, mock_urlopen):
     repo_id = "test-owner/test-model"
     filename = "model.litertlm"
@@ -196,7 +194,7 @@ class HuggingFaceDownloadTest(parameterized.TestCase):
 
     self.assertIn("connection refused", str(ctx.exception))
 
-  @mock.patch.object(urllib.request, "urlopen", autospec=True)
+  @mock.patch.object(common, "open_url", autospec=True)
   def test_list_litertlm_files_success(self, mock_urlopen):
     repo_id = "test-owner/test-model"
     mock_response = mock.create_autospec(
@@ -226,7 +224,7 @@ class HuggingFaceDownloadTest(parameterized.TestCase):
         f"https://huggingface.co/api/models/{repo_id}",
     )
 
-  @mock.patch.object(urllib.request, "urlopen", autospec=True)
+  @mock.patch.object(common, "open_url", autospec=True)
   def test_list_litertlm_files_http_error(self, mock_urlopen):
     repo_id = "test-owner/test-model"
     mock_urlopen.side_effect = urllib.error.HTTPError(

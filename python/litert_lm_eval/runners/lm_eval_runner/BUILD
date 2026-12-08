@@ -12,16 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load(
-    "@org_tensorflow//tensorflow:pytype.default.bzl",
-    "pytype_strict_library",
-)
 load("@custom_pip_deps//:requirements.bzl", "requirement")
+load("@rules_python//python:defs.bzl", "py_library")
 load("@rules_python//python:defs.bzl", "py_test")
 
 package(default_visibility = ["//visibility:public"])
 
-pytype_strict_library(
+py_library(
     name = "litert_lm_model",
     srcs = ["litert_lm_model.py"],
     imports = ["../../.."],

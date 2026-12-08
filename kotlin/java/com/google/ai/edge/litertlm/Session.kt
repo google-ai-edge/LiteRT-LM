@@ -17,6 +17,11 @@ package com.google.ai.edge.litertlm
 
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.callbackFlow
 
 /**
  * Manages the lifecycle of a LiteRT-LM session, providing an interface for interacting with the
@@ -75,6 +80,62 @@ class Session(private val handle: Long) : AutoCloseable {
   }
 
   /**
+   * Runs the decode step for the model to predict the response based on the input data added by
+   * [runPrefill], and streams the response.
+   *
+   * It returns right away, and the responses are streamed to [responseCallback] on a background
+   * thread.
+   *
+   * @param responseCallback The callback to receive the streaming responses.
+   * @throws IllegalStateException if the session is not alive.
+   * @throws LiteRtLmJniException if the stream can't be started, e.g. if no input data was added by
+   *   [runPrefill] since the last decode step.
+   */
+  fun runDecodeStream(responseCallback: ResponseCallback) {
+    checkIsAlive()
+    LiteRtLmJni.nativeRunDecodeAsync(handle, JniInferenceCallbackImpl(responseCallback))
+  }
+
+  /**
+   * Runs the decode step for the model to predict the response based on the input data added by
+   * [runPrefill], and returns the response as a [Flow] of text chunks.
+   *
+   * The decode step starts when the flow is collected. The flow completes after the last chunk. It
+   * throws an [IllegalStateException] if the session is not alive, a
+   * [java.util.concurrent.CancellationException] if the decode step is cancelled with
+   * [cancelProcess], and a [LiteRtLmJniException] if the stream can't be started or fails.
+   *
+   * @return A [Flow] of the generated text chunks.
+   */
+  fun runDecodeStream(): Flow<String> = responseFlow { runDecodeStream(it) }
+
+  /**
+   * Runs the decode step for the model to predict the response based on the input data added by
+   * [runPrefill], and streams the response to [responseCallback].
+   *
+   * Deprecated: use [runDecodeStream] instead, which has the same parameters and behavior.
+   */
+  @Deprecated(
+    message = "Use runDecodeStream instead.",
+    replaceWith = ReplaceWith("runDecodeStream(responseCallback)"),
+  )
+  fun runDecodeAsync(responseCallback: ResponseCallback) {
+    runDecodeStream(responseCallback)
+  }
+
+  /**
+   * Runs the decode step for the model to predict the response based on the input data added by
+   * [runPrefill], and returns the response as a [Flow] of text chunks.
+   *
+   * Deprecated: use [runDecodeStream] instead, which has the same behavior.
+   */
+  @Deprecated(
+    message = "Use runDecodeStream instead.",
+    replaceWith = ReplaceWith("runDecodeStream()"),
+  )
+  fun runDecodeAsync(): Flow<String> = runDecodeStream()
+
+  /**
    * Generates content from the provided [InputData] and any previous input data added by
    * [runPrefill].
    *
@@ -113,6 +174,26 @@ class Session(private val handle: Long) : AutoCloseable {
     LiteRtLmJni.nativeGenerateContentStream(handle, inputData.toTypedArray(), jniCallback)
   }
 
+  /**
+   * Generates content from the provided [InputData] and previous input data added by [runPrefill],
+   * and returns the response as a [Flow] of text chunks.
+   *
+   * This handles both the prefilling and decoding steps, which start when the flow is collected.
+   * The flow completes after the last chunk. It throws an [IllegalStateException] if the session is
+   * not alive, a [java.util.concurrent.CancellationException] if the generation is cancelled with
+   * [cancelProcess], and a [LiteRtLmJniException] if [inputData] is empty or the stream can't be
+   * started or fails.
+   *
+   * @param inputData An array of [InputData] to be processed by the model. It is added after the
+   *   input data added by [runPrefill], if any. Must not be empty: the native session rejects empty
+   *   input. To only run the decode step on the input data added by [runPrefill], call
+   *   [runDecodeStream] instead.
+   * @return A [Flow] of the generated text chunks.
+   */
+  fun generateContentStream(inputData: List<InputData>): Flow<String> = responseFlow {
+    generateContentStream(inputData, it)
+  }
+
   private inner class JniInferenceCallbackImpl(private val callback: ResponseCallback) :
     LiteRtLmJni.JniInferenceCallback {
     override fun onNext(response: String) {
@@ -130,6 +211,23 @@ class Session(private val handle: Long) : AutoCloseable {
         callback.onError(LiteRtLmJniException("Status Code: $statusCode. Message: $message"))
       }
     }
+  }
+
+  /**
+   * Gets the benchmark info of the session, e.g. the token counts and speeds of its last prefill
+   * and decode steps.
+   *
+   * It requires setting [ExperimentalFlags.enableBenchmark] to `true` before initializing the
+   * engine.
+   *
+   * @return The benchmark info.
+   * @throws IllegalStateException if the session is not alive.
+   * @throws LiteRtLmJniException if the benchmark is not enabled.
+   */
+  @ExperimentalApi
+  fun getBenchmarkInfo(): BenchmarkInfo {
+    checkIsAlive()
+    return LiteRtLmJni.nativeSessionGetBenchmarkInfo(handle)
   }
 
   /**
@@ -168,6 +266,32 @@ class Session(private val handle: Long) : AutoCloseable {
   private fun checkIsAlive() {
     check(isAlive) { "Session is not alive." }
   }
+
+  /**
+   * Returns a [Flow] that starts a stream with [start] when it is collected, and emits the stream's
+   * responses.
+   */
+  private fun responseFlow(start: (ResponseCallback) -> Unit): Flow<String> =
+    callbackFlow {
+        start(
+          object : ResponseCallback {
+            override fun onNext(response: String) {
+              // The channel is unlimited, so this doesn't fail unless the flow is closed.
+              val unused = trySend(response)
+            }
+
+            override fun onDone() {
+              close()
+            }
+
+            override fun onError(throwable: Throwable) {
+              close(throwable)
+            }
+          }
+        )
+        awaitClose {}
+      }
+      .buffer(Channel.UNLIMITED)
 }
 
 /**

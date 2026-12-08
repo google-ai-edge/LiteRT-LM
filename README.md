@@ -4,7 +4,7 @@ LiteRT-LM is Google's **production-ready** orchestration layer to run LLMs with
 LiteRT, engineered for **high-performance**, **cross-platform** execution.
 
 🔗 [Product Website](https://ai.google.dev/edge/litert-lm) | 💬✨
-[Chat Demo](https://google-ai-edge.github.io/LiteRT-LM/web_demos/chat/index.html) | 🔎✨ [Embedding Demo](https://google-ai-edge.github.io/LiteRT-LM/web_demos/embedding_search/index.html)
+[Chat Demo](https://google-ai-edge.github.io/LiteRT-LM/web_demos/chat/index.html) | 🔎✨ [Embedding Demo](https://google-ai-edge.github.io/LiteRT-LM/web_demos/embedding_search/index.html) | 🚀✨ [Qwen 4 Demo](https://huggingface.co/blog/litert-community/qwen4-in-litertlm)
 
 ## 🔥 What's New: v0.20.0
 
@@ -43,6 +43,11 @@ litert-lm run  \
    --prompt="What is the capital of France?"
 ```
 
+👉 **New:** Run **Qwen4-35B-A3B** (multimodal MoE, tool calling, up to 1M
+context) locally from a single `.litertlm` file — see the
+[Blog Walkthrough](https://huggingface.co/blog/litert-community/qwen4-in-litertlm)
+and [Model Card](https://huggingface.co/litert-community/Qwen4-35B-A3B).
+
 ## 🌟 Key Features
 
 -   📱 **Cross-Platform Support**: Android, iOS, Web, Desktop, and IoT (e.g.
@@ -73,6 +78,7 @@ models immediately on your device.
 
 Link                                                                                                                                                                                                                        | Description
 :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------
+[Bringing Qwen 4 to Your Laptop: 1M Context Local Agentic Workflows with LiteRT-LM](https://huggingface.co/blog/litert-community/qwen4-in-litertlm)                                                                          | Run Qwen4-35B-A3B locally across Metal, NVIDIA TensorRT-RTX, and WebGPU from a single `.litertlm` package ([Model Card](https://huggingface.co/litert-community/Qwen4-35B-A3B)).
 [Bringing Gemma 4 12B to your Laptop: Unlocking Local, Agentic Workflows with Google AI Edge](https://developers.googleblog.com/bringing-gemma-4-12b-to-your-laptop-unlocking-local-agentic-workflows-with-google-ai-edge/) | Bring agentic, multimodal AI capabilities to everyday laptops, enabling local data processing and visual insight generation.
 [Blazing-fast on-device GenAI with LiteRT-LM](https://developers.googleblog.com/blazing-fast-on-device-genai-with-litert-lm/)                                                                                               | Unlock Gemma 4's full potential with blazing speed and incredible efficiency using newly added Swift, JavaScript, and Flutter APIs.
 [Accelerating Gemma 4: faster inference with multi-token prediction drafters](https://blog.google/innovation-and-ai/technology/developers-tools/multi-token-prediction-gemma-4/)                                            | An overview of how Multi-Token Prediction (MTP) drafters are making Gemma 4 models up to 3x faster at inference.

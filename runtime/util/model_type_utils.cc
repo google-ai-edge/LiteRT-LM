@@ -360,6 +360,7 @@ absl::StatusOr<std::string> GetDefaultJinjaPromptTemplate(
     case proto::LlmModelType::kQwen2P5:
     case proto::LlmModelType::kGenericModel:
     case proto::LlmModelType::kGemma4:
+    case proto::LlmModelType::kQwen4:
     return absl::Substitute(
         "{%- for message in messages -%}"
         "{%- if message.role == 'user' %}$0"
@@ -407,6 +408,8 @@ absl::string_view GetModelTypeName(const proto::LlmModelType& model_type) {
       return "gemma4";
     case proto::LlmModelType::kFastVlm:
       return "fast_vlm";
+    case proto::LlmModelType::kQwen4:
+      return "qwen4";
     case proto::LlmModelType::kLfm2:
       return "lfm2";
     case proto::LlmModelType::kMinicpm5:
@@ -433,6 +436,7 @@ bool IsGemmaModel(const proto::LlmModelType& model_type) {
     case proto::LlmModelType::kLfm2:
     case proto::LlmModelType::kMinicpm5:
     case proto::LlmModelType::kMinicpmv4:
+    case proto::LlmModelType::kQwen4:
     case proto::LlmModelType::MODEL_TYPE_NOT_SET:
       return false;
   }

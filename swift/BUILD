@@ -76,7 +76,11 @@ swift_library(
     name = "LiteRT_LM_EngineTestsLib",
     testonly = True,
     srcs = ["EngineTests.swift"],
-    copts = ["-enable-testing"],
+    # The tests that enable YNNPACK expect it to work only in builds that have it.
+    copts = ["-enable-testing"] + select({
+        "@litert//litert/build_common:litert_enable_ynnpack": ["-DLITERT_HAS_YNNPACK"],
+        "//conditions:default": [],
+    }),
     data = ["//runtime/testdata"],
     features = ["-swift.enable_v6"],
     deps = [

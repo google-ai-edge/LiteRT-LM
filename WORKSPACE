@@ -2,23 +2,66 @@
 
 workspace(name = "litert_lm")
 
-# UPDATED = 2026-11-24
-LITERT_REF = "5fdd49470f53af49149ec03d76a7c5e782400a41"
+# UPDATED = 2026-12-02
+LITERT_REF = "a5d835ce429311af17cb3fff831b8506841bc2da"
 
-LITERT_SHA256 = "5d8752476d7de2d37d9074ebc01eacdcbbb5789134b8baec52a6ea3831a956be"
+LITERT_SHA256 = "47f01aae7ef1d775437b2dfe7b12e302ca195a0f415996844ed9511f4ab09bd1"
 
-TENSORFLOW_REF = "245a1a7f8e7dda022e776e5aea0ce3d408b32927"
+TENSORFLOW_REF = "58d09c9b00caf90ddfc1ad7cfd712550eb9788b9"
 
 
-TENSORFLOW_SHA256 = "371f15dfafe002e18aff0ada778953c1d7fd085b9aa9c51ae7dd50cac26fde54"
+TENSORFLOW_SHA256 = "98b3d49beb0b25d0cf9400cd0751c7a8b03bb572f9639939a41f191d7d886062"
 
-ML_DRIFT_COMMIT = "5fd9e8b66fd2986a98b7e302c872d3a628d74fcf"
+ML_DRIFT_COMMIT = "e818dd26a1a5e41b22f5cb40b38b48950f3e0628"
 
-ML_DRIFT_SHA256 = "f928e5f7f8aa06349821408d0d200b948cd43912cd309d7ad15dca3049f10a6c"
+ML_DRIFT_SHA256 = "cb0e5abc9d75207846c86a1e77b3ba12a38dd2aac67d8346a9f2dc3ef052f8ff"
 
 load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 load("@bazel_tools//tools/build_defs/repo:utils.bzl", "maybe")
 load("//:android_ndk_env.bzl", "check_android_ndk_env", "stub_local_config_android")
+
+# TODO(b/579585878): Remove these pinned overrides once TENSORFLOW_REF includes
+# the Windows ARM64 MSVC fixes. Keep versions in sync with `@org_tensorflow`.
+
+# TODO(b/579585878): Upstream the neoni8mmbf16 fix to google/XNNPACK and remove
+# this override + third_party/xnnpack/ once TENSORFLOW_REF picks it up.
+# Gate neoni8mmbf16 on arm_bf16 so MSVC keeps ARM I8MM enabled.
+http_archive(
+    name = "XNNPACK",
+    patch_args = ["-p1"],
+    patches = ["@//third_party/xnnpack:windows_arm64.patch"],
+    sha256 = "3dd175888ce02e283673d483e7458790ca258148f0c2558b1a7f1fc6cb8da83c",
+    strip_prefix = "XNNPACK-edecd8af5e45bde84a36fa8220c80d6878824de2",
+    urls = [
+        "https://storage.googleapis.com/mirror.tensorflow.org/github.com/google/XNNPACK/archive/edecd8af5e45bde84a36fa8220c80d6878824de2.zip",
+        "https://github.com/google/XNNPACK/archive/edecd8af5e45bde84a36fa8220c80d6878824de2.zip",
+    ],
+)
+
+# Reuse LiteRT's MSVC ARM64 patch (RESTRICT_STATIC, Advapi32.lib, windows-arm-init.h).
+http_archive(
+    name = "cpuinfo",
+    patch_args = ["-p1"],
+    patches = ["@litert//third_party/cpuinfo:cpuinfo_windows_arm64_msvc.patch"],
+    sha256 = "1cffb88e4b6cbb59eb67253cc0b1365e8d907afabd90b012299df780961d3b11",
+    strip_prefix = "cpuinfo-731932997e55e84900e6f95aefb6edd167b0edcc",
+    urls = [
+        "https://storage.googleapis.com/mirror.tensorflow.org/github.com/pytorch/cpuinfo/archive/731932997e55e84900e6f95aefb6edd167b0edcc.zip",
+        "https://github.com/pytorch/cpuinfo/archive/731932997e55e84900e6f95aefb6edd167b0edcc.zip",
+    ],
+)
+
+# Reuse LiteRT's farmhash.BUILD (TensorFlow's BUILD only sets the MSVC define on x64).
+http_archive(
+    name = "farmhash_archive",
+    build_file = "@litert//third_party/farmhash:farmhash.BUILD",
+    sha256 = "18392cf0736e1d62ecbb8d695c31496b6507859e8c75541d7ad0ba092dc52115",
+    strip_prefix = "farmhash-0d859a811870d10f53a594927d0d0b97573ad06d",
+    urls = [
+        "https://storage.googleapis.com/mirror.tensorflow.org/github.com/google/farmhash/archive/0d859a811870d10f53a594927d0d0b97573ad06d.tar.gz",
+        "https://github.com/google/farmhash/archive/0d859a811870d10f53a594927d0d0b97573ad06d.tar.gz",
+    ],
+)
 
 # Declared before `rules_shell_dependencies()` and `apple_rules_dependencies()`
 # because those macros also declare `bazel_skylib`, and the first declaration of
@@ -164,9 +207,9 @@ http_archive(
 # Details: https://github.com/google-ml-infra/rules_ml_toolchain
 http_archive(
     name = "rules_ml_toolchain",
-    sha256 = "3b05687842427041c65d1bc2f4aeda3a3079557120f5be8c34690087a88c5de5",
-    strip_prefix = "rules_ml_toolchain-2eddbc595cc0bbe650c2640204f66b14f015f1a8",
-    url = "https://github.com/google-ml-infra/rules_ml_toolchain/archive/2eddbc595cc0bbe650c2640204f66b14f015f1a8.tar.gz",
+    sha256 = "0f23e98af57de28febbc2ced8685462cf69c1050270b7578af2aaa13fe90764b",
+    strip_prefix = "rules_ml_toolchain-c3a7158891712f5dba4a431b435f29f18df3fc67",
+    url = "https://github.com/google-ml-infra/rules_ml_toolchain/archive/c3a7158891712f5dba4a431b435f29f18df3fc67.tar.gz",
 )
 
 # Kotlin rules (must be declared before tf_workspace to override)
@@ -409,6 +452,7 @@ rust_register_toolchains(
         "aarch64-apple-ios-sim",
         "x86_64-linux-android",
         "x86_64-apple-darwin",
+        "aarch64-pc-windows-msvc",
     ],
 )
 
@@ -474,6 +518,7 @@ crates_repository(
     name = "cxxbridge_cmd_deps",
     cargo_lockfile = "//cxxbridge_cmd:Cargo.lock",
     manifests = ["@cxxbridge_cmd//:Cargo.toml"],
+    supported_platform_triples = SUPPORTED_PLATFORM_TRIPLES,
 )
 
 load("@cxxbridge_cmd_deps//:defs.bzl", cxxbridge_cmd_deps = "crate_repositories")
@@ -628,8 +673,12 @@ http_archive(
 
 # Portable SIMD with runtime dispatch, used by the image preprocessor.
 # Dual-licensed Apache-2.0 / BSD-3-Clause.
+# Patch out HWY_SHARED_DEFINE on MSVC/clang-cl since LiteRT-LM links Highway
+# statically under Windows monolithic builds (avoids LNK2019 on __imp_hwy::*).
 http_archive(
     name = "highway",
+    patch_args = ["-p1"],
+    patches = ["@//third_party/highway:highway.patch"],
     sha256 = "e72241ac9524bb653ae52ced768b508045d4438726a303f10181a38f764a453c",
     strip_prefix = "highway-1.4.0",
     url = "https://github.com/google/highway/archive/refs/tags/1.4.0.tar.gz",

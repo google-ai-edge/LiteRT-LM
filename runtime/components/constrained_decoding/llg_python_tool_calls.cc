@@ -15,16 +15,17 @@
 #include "runtime/components/constrained_decoding/llg_python_tool_calls.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
-
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/ascii.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/str_join.h"  // from @com_google_absl
-#include "absl/strings/str_replace.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "runtime/components/constrained_decoding/llg_tool_call_utils.h"
@@ -34,42 +35,116 @@
 namespace litert::lm {
 namespace {
 
-std::string GeneratePythonValueRule(const nlohmann::ordered_json& prop_schema,
-                                    bool is_req, absl::string_view rule_prefix,
-                                    std::vector<std::string>& tool_blocks);
+// Matches `NAME` in `runtime/components/tool_use/antlr/AntlrPythonLexer.g4`
+// (`[a-zA-Z_][a-zA-Z0-9_]*`) so unquoted tool and argument names cannot break
+// out of the downstream Python parser.
+bool IsValidPythonIdentifier(absl::string_view name) {
+  if (name.empty() || (!absl::ascii_isalpha(name[0]) && name[0] != '_')) {
+    return false;
+  }
+  for (const char c : name.substr(1)) {
+    if (!absl::ascii_isalnum(c) && c != '_') {
+      return false;
+    }
+  }
+  return true;
+}
 
-ToolFormatConfig GetPythonDictConfig() {
+absl::StatusOr<std::string> FormatPythonIdentifierKey(absl::string_view key) {
+  if (!IsValidPythonIdentifier(key)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid property name: ", LarkStringLiteral(key)));
+  }
+  return LarkStringLiteral(key);
+}
+
+// Formats `text` as a Lark expression matching a safe Python string literal
+// (`"..."` and/or `'...'`). Because `python_parser.rs` strips outer quotes
+// without unescaping, backslashes are rejected and each quote form is only
+// emitted when `text` does not contain that quote character. Code fence
+// delimiters are also rejected so values cannot break out of a tool-call block.
+absl::StatusOr<std::string> FormatPythonStringLiteral(
+    absl::string_view text, const LlgConstraintsOptions& options) {
+  if (absl::StrContains(text, '\\')) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Python string literal cannot contain backslashes: ",
+                     LarkStringLiteral(text)));
+  }
+  const absl::string_view fences[] = {
+      options.code_fence_start,
+      options.code_fence_end,
+      "```tool_code\n",
+      "\n```",
+  };
+  for (const absl::string_view fence : fences) {
+    if (!fence.empty() && absl::StrContains(text, fence)) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Python string literal cannot contain code fence delimiter: ",
+          LarkStringLiteral(text)));
+    }
+  }
+  const bool allow_double = !absl::StrContains(text, '"');
+  const bool allow_single = !absl::StrContains(text, '\'');
+  if (allow_double && allow_single) {
+    return absl::StrFormat("(%s | %s)",
+                           LarkStringLiteral(absl::StrCat("\"", text, "\"")),
+                           LarkStringLiteral(absl::StrCat("'", text, "'")));
+  }
+  if (allow_double) {
+    return LarkStringLiteral(absl::StrCat("\"", text, "\""));
+  }
+  if (allow_single) {
+    return LarkStringLiteral(absl::StrCat("'", text, "'"));
+  }
+  return absl::InvalidArgumentError(absl::StrCat(
+      "Python string literal cannot contain both single and double quotes: ",
+      LarkStringLiteral(text)));
+}
+
+absl::StatusOr<std::string> GeneratePythonValueRule(
+    const nlohmann::ordered_json& prop_schema, bool is_req,
+    absl::string_view rule_prefix, const LlgConstraintsOptions& options,
+    std::vector<std::string>& tool_blocks);
+
+ToolFormatConfig GetPythonDictConfig(const LlgConstraintsOptions& options) {
   return ToolFormatConfig{
       .pair_separator = ":",
       .rule_suffix = "-object",
       .start_wrap = "{",
       .end_wrap = "}",
       .generate_value_rule =
-          [](const nlohmann::ordered_json& prop_schema, bool /*is_req*/,
-             absl::string_view rule_prefix,
-             std::vector<std::string>& tool_blocks) {
+          [&options](const nlohmann::ordered_json& prop_schema, bool /*is_req*/,
+                     absl::string_view rule_prefix,
+                     std::vector<std::string>& tool_blocks) {
             return GeneratePythonValueRule(prop_schema, /*is_req=*/true,
-                                           rule_prefix, tool_blocks);
+                                           rule_prefix, options, tool_blocks);
           },
-      .quote_keys = true,
+      .format_key =
+          [&options](absl::string_view key) {
+            return FormatPythonStringLiteral(key, options);
+          },
   };
 }
 
-std::string GeneratePythonValueRule(const nlohmann::ordered_json& prop_schema,
-                                    bool is_req, absl::string_view rule_prefix,
-                                    std::vector<std::string>& tool_blocks) {
+absl::StatusOr<std::string> GeneratePythonValueRule(
+    const nlohmann::ordered_json& prop_schema, bool is_req,
+    absl::string_view rule_prefix, const LlgConstraintsOptions& options,
+    std::vector<std::string>& tool_blocks) {
   std::string rule;
   if (prop_schema.contains("enum") && prop_schema["enum"].is_array()) {
     std::vector<std::string> enum_vals;
     for (const auto& val : prop_schema["enum"]) {
       if (val.is_string()) {
-        enum_vals.push_back(absl::StrFormat(R"("\"%s\"" | "'%s'")",
-                                            val.get<std::string>(),
-                                            val.get<std::string>()));
+        absl::StatusOr<std::string> literal =
+            FormatPythonStringLiteral(val.get<std::string>(), options);
+        if (!literal.ok()) {
+          return literal.status();
+        }
+        enum_vals.push_back(*std::move(literal));
       } else if (val.is_boolean()) {
         enum_vals.push_back(val.get<bool>() ? "\"True\"" : "\"False\"");
       } else if (val.is_number()) {
-        enum_vals.push_back(absl::StrFormat(R"("%s")", val.dump()));
+        enum_vals.push_back(LarkStringLiteral(val.dump()));
       }
     }
     if (!enum_vals.empty()) {
@@ -78,10 +153,14 @@ std::string GeneratePythonValueRule(const nlohmann::ordered_json& prop_schema,
   }
 
   if (rule.empty()) {
-    rule =
-        AppendTypeOrUnionRules(prop_schema, rule_prefix, GetPythonDictConfig(),
-                               /*map_key=*/"string",
-                               /*fallback_rule=*/"python_value", tool_blocks);
+    absl::StatusOr<std::string> type_rule = AppendTypeOrUnionRules(
+        prop_schema, rule_prefix, GetPythonDictConfig(options),
+        /*map_key=*/"string",
+        /*fallback_rule=*/"python_value", tool_blocks);
+    if (!type_rule.ok()) {
+      return type_rule.status();
+    }
+    rule = *std::move(type_rule);
   }
 
   if (rule.empty()) {
@@ -150,17 +229,15 @@ std::string GetTextAndFunctionBlockRules(
   // Unlike the string literal, the regex has to escape the regex characters in
   // the fence too, so that it matches the fence literally.
   const std::string fence_regex = EscapeForLarkRegex(code_fence_start);
-  const std::string fence_literal =
-      absl::StrReplaceAll(code_fence_start, {{"\n", "\\n"}});
   return absl::StrFormat(
       R"(
 FORBIDDEN_CALL: /(.|\n)*%s(.|\n)*/
 SAFE_TEXT: /(.|\n)*/ & ~FORBIDDEN_CALL
-TEXT_AND_FENCE: SAFE_TEXT "%s"
+TEXT_AND_FENCE: SAFE_TEXT %s
 TEXT_CONTENT: /(.|\n)+/ & ~FORBIDDEN_CALL
 function_block: %s
 )",
-      fence_regex, fence_literal,
+      fence_regex, LarkStringLiteral(code_fence_start),
       GetPythonFunctionBlock(tool_call_cases, "TEXT_AND_FENCE",
                              /*require_call=*/false));
 }
@@ -181,6 +258,10 @@ absl::StatusOr<std::string> CreateLarkGrammarForPythonToolCalls(
       continue;
     }
     std::string tool_name = tool["name"].get<std::string>();
+    if (!IsValidPythonIdentifier(tool_name)) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Invalid tool name: ", LarkStringLiteral(tool_name)));
+    }
     tool_names.push_back(tool_name);
     // See `SanitizeLarkRuleName` for why `-args` uses a hyphen separator.
     const ToolFormatConfig python_config = {
@@ -188,9 +269,20 @@ absl::StatusOr<std::string> CreateLarkGrammarForPythonToolCalls(
         .rule_suffix = "-args",
         .start_wrap = "",
         .end_wrap = "",
-        .generate_value_rule = GeneratePythonValueRule,
+        .generate_value_rule =
+            [&options](const nlohmann::ordered_json& prop_schema, bool is_req,
+                       absl::string_view rule_prefix,
+                       std::vector<std::string>& tool_blocks) {
+              return GeneratePythonValueRule(prop_schema, is_req, rule_prefix,
+                                             options, tool_blocks);
+            },
+        .format_key = FormatPythonIdentifierKey,
     };
-    AppendToolRules(tool, tool_name, python_config, tool_blocks);
+    absl::Status status =
+        AppendToolRules(tool, tool_name, python_config, tool_blocks);
+    if (!status.ok()) {
+      return status;
+    }
   }
 
   const std::vector<std::string>& allowed_names =
@@ -204,16 +296,16 @@ absl::StatusOr<std::string> CreateLarkGrammarForPythonToolCalls(
             "Allowed function '%s' not found in provided tools.",
             allowed_name));
       }
-      tool_call_cases.push_back(
-          absl::StrFormat(R"raw("%s" "(" %s-args ")")raw", allowed_name,
-                          SanitizeLarkRuleName(allowed_name)));
+      tool_call_cases.push_back(absl::StrFormat(
+          R"raw(%s "(" %s-args ")")raw", LarkStringLiteral(allowed_name),
+          SanitizeLarkRuleName(allowed_name)));
     }
   } else {
     tool_call_cases.reserve(tool_names.size());
     for (const auto& tool_name : tool_names) {
-      tool_call_cases.push_back(
-          absl::StrFormat(R"raw("%s" "(" %s-args ")")raw", tool_name,
-                          SanitizeLarkRuleName(tool_name)));
+      tool_call_cases.push_back(absl::StrFormat(
+          R"raw(%s "(" %s-args ")")raw", LarkStringLiteral(tool_name),
+          SanitizeLarkRuleName(tool_name)));
     }
   }
 

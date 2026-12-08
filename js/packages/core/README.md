@@ -77,7 +77,7 @@ import * as litertlm from 'https://cdn.jsdelivr.net/npm/@litert-lm/core/+esm';
 ### Initialize the Engine
 
 The `Engine` is the entry point to the API. It handles model loading, session
-creation, and resource management. Remember to `delete` the engine to release
+creation, and resource management. Remember to `close` the engine to release
 resources when the model is no longer needed.
 
 **Note:** Initializing the engine can take several seconds to load the model.
@@ -90,17 +90,15 @@ const engineSettings = {
   model: 'url/path/to/model.litertlm',
 
   // You can configure context length and other settings here
-  mainExecutorSettings: {
-    maxNumTokens: 8192,
-  },
+  maxNumTokens: 8192,
 } satisfies EngineSettings;
 
 const engine = await Engine.create(engineSettings);
 
 // ... Use the engine to create a conversation ...
 
-// Delete the engine when done.
-await engine.delete();
+// Close the engine when done.
+await engine.close();
 ```
 
 ### Load Models from Hugging Face
@@ -147,14 +145,10 @@ provide a `ConversationConfig` to customize its behavior.
 
 ```ts
 const conversation = await engine.createConversation({
-  preface: {
-    messages: [
-      {role: 'system', content: 'You are a helpful assistant'}
-    ]
-  }
+  systemMessage: 'You are a helpful assistant',
 });
 
-conversation.sendMessage({
+await conversation.sendMessage({
   role: 'user',
   content: 'Write a poem',
 });
@@ -201,7 +195,7 @@ the stream, which has no content. `finish_reason` is one of:
 *   `'stop'`: the model finished its response, or the response reached
     `SessionConfig.maxOutputTokens`.
 *   `'max_tokens'`: the conversation filled the engine's context window
-    (`mainExecutorSettings.maxNumTokens`), which cut the response off.
+    (`EngineSettings.maxNumTokens`), which cut the response off.
 *   `'appended'`: the message was appended without a response.
 
 The final message also has an `executor_stats` property with statistics about
@@ -239,7 +233,7 @@ for await (const chunk of stream) {
 **Note:** Reusing a `Conversation` after cancelling an ongoing generation is not
 supported. The underlying session is left in a cancelled state, and subsequent
 `sendMessage()` or `sendMessageStreaming()` calls on that `Conversation` will
-fail with `Task cancelled`. Call `await conversation.delete()` and create a new
+fail with `Task cancelled`. Call `await conversation.close()` and create a new
 `Conversation` instead.
 
 To continue from previous turns without re-prefilling if a turn is cancelled,
@@ -262,13 +256,13 @@ try {
   throw e; // or handle the cancellation/error
 } finally {
   if (stopped) {
-    await conversation.delete();
+    await conversation.close();
     conversation = checkpoint; // Continue from before the cancelled turn
   } else {
-    await checkpoint.delete();
+    await checkpoint.close();
   }
 }
 ```
 
 Alternatively, create a new conversation with the prior turns in
-`preface.messages` (this re-prefills them).
+`initialMessages` (this re-prefills them).

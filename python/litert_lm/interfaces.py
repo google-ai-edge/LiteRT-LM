@@ -20,17 +20,13 @@ import abc
 import collections.abc
 import ctypes
 import dataclasses
-from importlib import metadata
-from importlib import resources
 import json
 import logging
-import os
 import pathlib
-import re
-import sys
 from typing import Any
 import warnings
 
+from . import _npu
 from ._ffi import ActivationDataType
 from ._ffi import create_optional_checked
 from ._ffi import get_checked
@@ -39,100 +35,6 @@ from ._ffi import LiteRtLmConstraintProviderType
 from ._ffi import SpeculativeDecodingMode
 from ._messages import Contents
 from ._messages import Message
-
-# The file names of the LiteRT dispatch library for NVIDIA TensorRT-RTX on Linux
-# and on Windows.
-_NVIDIA_DISPATCH_LIB_NAMES = (
-    "libLiteRtDispatch_Nvidia.so",
-    "libLiteRtDispatch_Nvidia.dll",
-)
-
-# NVIDIA's PyPI packages that hold the CUDA runtime and TensorRT-RTX, which the
-# dispatch library and the compiler plugin link against, and the file names of
-# those two libraries on Linux and on Windows. The CUDA runtime packages come
-# first because TensorRT-RTX links against the CUDA runtime.
-_NVIDIA_RUNTIME_PACKAGES = (
-    "nvidia-cuda-runtime-cu12",
-    "nvidia-cuda-runtime",
-    "tensorrt-rtx-cu12-libs",
-    "tensorrt-rtx-cu13-libs",
-)
-_NVIDIA_RUNTIME_LIB_NAME = re.compile(
-    r"libcudart\.so\.\d+|cudart64_\d+\.dll"
-    r"|libtensorrt_rtx\.so\.\d+|tensorrt_rtx_\d+_\d+\.dll"
-)
-
-_NPU_NOT_FOUND = (
-    "NPU is supported only for NVIDIA TensorRT-RTX and for Intel OpenVINO on"
-    " Windows. NVIDIA's dispatch library or driver was not found."
-)
-
-
-def _has_nvidia_dispatch_lib(lib_dir: str) -> bool:
-  """Returns whether `lib_dir` holds NVIDIA's dispatch library."""
-  return any(
-      os.path.isfile(os.path.join(lib_dir, name))
-      for name in _NVIDIA_DISPATCH_LIB_NAMES
-  )
-
-
-def _load_nvidia_runtime_libs() -> None:
-  """Loads the CUDA runtime and TensorRT-RTX from NVIDIA's PyPI packages.
-
-  pip installs these libraries where the system does not look for libraries, so
-  they are loaded here by path. NVIDIA's dispatch library and compiler plugin
-  then use the loaded copies. A package that is not installed is skipped, and
-  the copy of its library that the system finds is used instead.
-  """
-  for package in _NVIDIA_RUNTIME_PACKAGES:
-    try:
-      files = metadata.files(package) or ()
-    except metadata.PackageNotFoundError:
-      continue
-    for file in files:
-      if not _NVIDIA_RUNTIME_LIB_NAME.fullmatch(file.name):
-        continue
-      path = str(file.locate())
-      try:
-        ctypes.CDLL(path)
-      except OSError as e:
-        logging.warning(
-            "Could not load %s of the %s package: %s", path, package, e
-        )
-
-
-def _find_nvidia_dispatch_lib_dir() -> str | None:
-  """Finds the LiteRT dispatch library for NVIDIA TensorRT-RTX.
-
-  Returns:
-    The directory that holds the dispatch library, if the
-    ai-edge-litert-sdk-nvidia package is installed and the NVIDIA driver is
-    present. None otherwise.
-  """
-  try:
-    import ai_edge_litert_sdk_nvidia  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
-  except ImportError:
-    return None
-  lib_dir = ai_edge_litert_sdk_nvidia.get_dispatch_lib_dir()
-  if lib_dir is None:
-    return None
-  lib_dir = str(lib_dir)
-
-  # TensorRT-RTX needs the CUDA library of the NVIDIA driver. Loading it does
-  # not initialize CUDA.
-  driver_lib = "nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1"
-  try:
-    ctypes.CDLL(driver_lib)
-  except OSError as e:
-    logging.warning(
-        "Found NVIDIA's dispatch library in %s, but could not load the NVIDIA"
-        " driver library %s: %s. NVIDIA TensorRT-RTX is not used.",
-        lib_dir,
-        driver_lib,
-        e,
-    )
-    return None
-  return lib_dir
 
 
 class Backend(abc.ABC):
@@ -190,16 +92,23 @@ class NPU(Backend):
   """NPU hardware backend for LiteRT-LM.
 
   The model runs through a LiteRT dispatch library. When
-  `litert_dispatch_lib_dir` is None, the library is NVIDIA TensorRT-RTX's if
-  the ai-edge-litert-sdk-nvidia package is installed and the NVIDIA driver is
-  present, and otherwise Intel OpenVINO's on Windows.
+  `litert_dispatch_lib_dir` is None, the library is Apple CoreAI's on macOS
+  (from the ai-edge-litert-sdk-apple-coreai package or Bazel runfiles),
+  NVIDIA TensorRT-RTX's if the ai-edge-litert-sdk-nvidia package is installed
+  and the NVIDIA driver is present, and otherwise the dispatch library bundled
+  in the Windows wheels (Intel OpenVINO on x64 or Qualcomm on ARM64).
 
   NVIDIA's library needs the CUDA runtime and TensorRT-RTX. They are loaded from
   NVIDIA's PyPI packages (nvidia-cuda-runtime-cu12 and tensorrt-rtx-cu12-libs,
   or their CUDA 13 counterparts) when those are installed.
 
   Attributes:
-    litert_dispatch_lib_dir: The directory containing LiteRT dispatch libs.
+    litert_dispatch_lib_dir: The directory containing LiteRT dispatch libs. If
+      None, Apple CoreAI is used on macOS. Elsewhere NVIDIA TensorRT-RTX is
+      tried first, followed by the dispatch library bundled in the Windows
+      wheels: Intel OpenVINO on x64 (requires the 'openvino' package) and
+      Qualcomm on ARM64 (requires the Qualcomm AI Runtime libraries, e.g. from
+      the 'ai-edge-litert-sdk-qualcomm' package).
   """
 
   litert_dispatch_lib_dir: str | None = None
@@ -210,7 +119,9 @@ class NPU(Backend):
     Raises:
       RuntimeError: If no dispatch library can be used: NVIDIA's dispatch
         library or driver is not found and the platform is not Windows, the
-        'openvino' package fails to import, or OpenVINO detects no NPU device.
+        'openvino' package fails to import or detects no NPU device (Windows
+        x64), or the Qualcomm dispatch or QNN runtime libraries are not found
+        (Windows ARM64).
     """
     if self.litert_dispatch_lib_dir == "":  # pylint: disable=g-explicit-bool-comparison
       logging.warning(
@@ -221,53 +132,12 @@ class NPU(Backend):
       object.__setattr__(self, "litert_dispatch_lib_dir", "")
       return
     elif self.litert_dispatch_lib_dir is None:
-      nvidia_dispatch_lib_dir = _find_nvidia_dispatch_lib_dir()
-      if nvidia_dispatch_lib_dir is not None:
-        object.__setattr__(
-            self, "litert_dispatch_lib_dir", nvidia_dispatch_lib_dir
-        )
-        _load_nvidia_runtime_libs()
-        return
-
-      if sys.platform != "win32":
-        raise RuntimeError(
-            f"{_NPU_NOT_FOUND} Current platform is '{sys.platform}'."
-        )
-
-      try:
-        import openvino as ov  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
-      except ImportError as e:
-        raise RuntimeError(
-            f"{_NPU_NOT_FOUND} Failed to import the 'openvino' package. Please"
-            " ensure 'openvino' is installed."
-        ) from e
-
-      available_devices = ov.Core().available_devices  # pyrefly: ignore[unbound-name]
-      if "NPU" not in available_devices:
-        raise RuntimeError(
-            f"{_NPU_NOT_FOUND} No NPU device detected by OpenVINO (available"
-            f" devices: {available_devices})."
-        )
-
-      litert_dispatch_lib_dir = str(
-          resources.files(__package__) / "vendors/intel_openvino/dispatch/"
-      )
       object.__setattr__(
-          self, "litert_dispatch_lib_dir", litert_dispatch_lib_dir
+          self, "litert_dispatch_lib_dir", _npu.resolve_dispatch_lib_dir()
       )
-
-      # openvino package place the NPU libs in "libs".
-      # Includes to PATH so Windows can load it.
-      libs_dir = os.path.join(os.path.dirname(ov.__file__), "libs")
-      current_path = os.environ.get("PATH", "")
-      if libs_dir not in current_path.split(os.pathsep):
-        os.environ["PATH"] = (
-            f"{current_path}{os.pathsep}{libs_dir}"
-            if current_path
-            else libs_dir
-        )
-    elif _has_nvidia_dispatch_lib(self.litert_dispatch_lib_dir):
-      _load_nvidia_runtime_libs()
+      return
+    elif _npu.has_nvidia_dispatch_lib(self.litert_dispatch_lib_dir):
+      _npu.load_nvidia_runtime_libs()
 
     if not self.litert_dispatch_lib_dir:
       raise RuntimeError(
@@ -928,7 +798,7 @@ class AbstractConversation(abc.ABC):
     """
 
   @abc.abstractmethod
-  def send_message_async(
+  def send_message_stream(
       self,
       message: str | Contents | Message | collections.abc.Mapping[str, Any],
       *,
@@ -975,6 +845,52 @@ class AbstractConversation(abc.ABC):
         cancelled or failed turn has no such element. Conversations that can't
         tell how a turn ended (e.g. ADB conversations) don't yield it either.
     """
+
+  def send_message_async(
+      self,
+      message: str | Contents | Message | collections.abc.Mapping[str, Any],
+      *,
+      repetition_penalty_config: RepetitionPenaltyConfig | None = None,
+      no_repeat_ngram_config: NoRepeatNgramConfig | None = None,
+      suppress_tokens_config: SuppressTokensConfig | None = None,
+      max_output_tokens: int | None = None,
+      thinking_config: ThinkingConfig | None = None,
+      response_format: ResponseFormat | None = None,
+      tool_choice: str | collections.abc.Mapping[str, Any] | None = None,
+  ) -> collections.abc.Iterator[Message]:
+    """Deprecated: use `send_message_stream` instead.
+
+    It has the same arguments and behavior as `send_message_stream`, and will be
+    removed in a later release.
+
+    Args:
+        message: See `send_message_stream`.
+        repetition_penalty_config: See `send_message_stream`.
+        no_repeat_ngram_config: See `send_message_stream`.
+        suppress_tokens_config: See `send_message_stream`.
+        max_output_tokens: See `send_message_stream`.
+        thinking_config: See `send_message_stream`.
+        response_format: See `send_message_stream`.
+        tool_choice: See `send_message_stream`.
+
+    Returns:
+        The iterator returned by `send_message_stream`.
+    """
+    warnings.warn(
+        "send_message_async is deprecated, use send_message_stream instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return self.send_message_stream(
+        message,
+        repetition_penalty_config=repetition_penalty_config,
+        no_repeat_ngram_config=no_repeat_ngram_config,
+        suppress_tokens_config=suppress_tokens_config,
+        max_output_tokens=max_output_tokens,
+        thinking_config=thinking_config,
+        response_format=response_format,
+        tool_choice=tool_choice,
+    )
 
   @abc.abstractmethod
   def render_message_to_string(
@@ -1288,12 +1204,28 @@ class AbstractSession(abc.ABC):
     """
 
   @abc.abstractmethod
-  def run_decode_async(self) -> collections.abc.Iterator[Responses]:
-    """Runs the decode stage of the session asynchronously.
+  def run_decode_stream(self) -> collections.abc.Iterator[Responses]:
+    """Runs the decode stage of the session and streams the response.
 
     Returns:
         An iterator yielding chunks of the generated response (Responses).
     """
+
+  def run_decode_async(self) -> collections.abc.Iterator[Responses]:
+    """Deprecated: use `run_decode_stream` instead.
+
+    It has the same behavior as `run_decode_stream`, and will be removed in a
+    later release.
+
+    Returns:
+        The iterator returned by `run_decode_stream`.
+    """
+    warnings.warn(
+        "run_decode_async is deprecated, use run_decode_stream instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return self.run_decode_stream()
 
   @abc.abstractmethod
   def run_text_scoring(

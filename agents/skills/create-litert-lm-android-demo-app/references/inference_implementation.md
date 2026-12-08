@@ -20,7 +20,7 @@ outermost scope to innermost call:
 ### A. Background Threading (The Outermost Block)
 
 *   **Background Execution Required**: You MUST execute all native engine creation/initialization and file copying operations on a background thread (e.g., `withContext(Dispatchers.IO)`).
-*   *(Note: High-level JNI messaging like `sendMessageAsync` handles threading internally and does NOT need to be wrapped in a background Dispatchers block).*
+*   *(Note: High-level JNI messaging like `sendMessageStream` handles threading internally and does NOT need to be wrapped in a background Dispatchers block).*
 
 ### B. Configuration Syntax (Parameters)
 
@@ -65,10 +65,10 @@ cascading fallback pattern wrapped in try-catch blocks:
 
 ## 3. Conversation vs Session Usage
 
-*   **API Routing**: The high-level `sendMessageAsync` method is located in the
-    `Conversation` class, not `Session`. You MUST create a conversation using
-    `engine.createConversation()` and call `sendMessageAsync` on the resulting
-    object.
+*   **API Routing**: The high-level `sendMessageStream` method is located in
+    the `Conversation` class, not `Session`. You MUST create a conversation
+    using `engine.createConversation()` and call `sendMessageStream` on the
+    resulting object.
     *   *Example*: `val conversation = engine.createConversation()`
 
 ## 4. Multi-modal Support
@@ -88,7 +88,7 @@ cascading fallback pattern wrapped in try-catch blocks:
 
 *   **Explicit Content Passing**: For multi-modal input, you MUST ensure you
     pass a constructed list of `Content` objects (text + media) to
-    `sendMessageAsync`, and not just a single text string.
+    `sendMessageStream`, and not just a single text string.
     *   **Content Order Check**: You MUST add `Content.Text` to the contents
         list BEFORE any media content (like `Content.Image` or `Content.Audio`)
         to match model expectations.

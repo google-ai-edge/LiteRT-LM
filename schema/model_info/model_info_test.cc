@@ -586,6 +586,81 @@ TEST(ModelInfoFileTest,
   EXPECT_EQ(llm.max_vision_token_budget, 280);  // Defaults to 3
 }
 
+TEST(ModelInfoFileTest,
+     GetModelInfo_ExtractsMaxVisionTokenBudget_Qwen4_Defaults) {
+  proto::LlmMetadata proto_meta;
+  proto_meta.mutable_llm_model_type()->mutable_qwen4();
+
+  std::string file_data = CreateTestLiteRTLM(
+      "IT", "Qwen/Qwen4-35B-A3B", {"tf_lite_vision_encoder"}, &proto_meta);
+
+  std::istringstream stream(file_data, std::ios::binary);
+  auto result_or = GetModelInfo(stream);
+  ASSERT_OK(result_or);
+  ModelInfo result = std::move(*result_or);
+  ASSERT_TRUE(result.llm_capability.has_value());
+  const auto& llm = *result.llm_capability;
+  EXPECT_EQ(llm.max_vision_token_budget, 576);  // 2304 / (2 * 2)
+  EXPECT_FALSE(llm.input_modalities.video);
+}
+
+// Tests that a text-only Qwen4 bundle (empty `qwen4 {}`, no vision encoder)
+// does not report the default Qwen4 vision token budget.
+TEST(ModelInfoFileTest, GetModelInfo_TextOnlyQwen4_NoVisionTokenBudget) {
+  proto::LlmMetadata proto_meta;
+  proto_meta.mutable_llm_model_type()->mutable_qwen4();
+
+  std::string file_data = CreateTestLiteRTLM(
+      "IT", "Qwen/qwen4_moe_35b_a3b", {"tf_lite_prefill_decode"}, &proto_meta);
+
+  std::istringstream stream(file_data, std::ios::binary);
+  auto result_or = GetModelInfo(stream);
+  ASSERT_OK(result_or);
+  ASSERT_TRUE(result_or->llm_capability.has_value());
+  const auto& llm = *result_or->llm_capability;
+  EXPECT_FALSE(llm.input_modalities.vision);
+  EXPECT_EQ(llm.max_vision_token_budget, -1);
+}
+
+TEST(ModelInfoFileTest, GetModelInfo_Qwen4TemporalPatchSize_ReportsVideo) {
+  proto::LlmMetadata proto_meta;
+  proto_meta.mutable_llm_model_type()->mutable_qwen4()->set_temporal_patch_size(
+      2);
+
+  std::string file_data = CreateTestLiteRTLM(
+      "IT", "Qwen/Qwen4-35B-A3B", {"tf_lite_vision_encoder"}, &proto_meta);
+
+  std::istringstream stream(file_data, std::ios::binary);
+  auto result_or = GetModelInfo(stream);
+  ASSERT_OK(result_or);
+  ModelInfo result = std::move(*result_or);
+  ASSERT_TRUE(result.llm_capability.has_value());
+  const auto& llm = *result.llm_capability;
+  EXPECT_TRUE(llm.input_modalities.vision);
+  EXPECT_TRUE(llm.input_modalities.video);
+  EXPECT_EQ(llm.video_supported_backends.cpu,
+            llm.vision_supported_backends.cpu);
+  EXPECT_EQ(llm.video_supported_backends.gpu,
+            llm.vision_supported_backends.gpu);
+}
+
+TEST(ModelInfoFileTest,
+     GetModelInfo_Qwen4TemporalPatchSizeWithoutVision_NoVideo) {
+  proto::LlmMetadata proto_meta;
+  proto_meta.mutable_llm_model_type()->mutable_qwen4()->set_temporal_patch_size(
+      2);
+
+  std::string file_data =
+      CreateTestLiteRTLM("IT", "Qwen/Qwen4-35B-A3B", {}, &proto_meta);
+
+  std::istringstream stream(file_data, std::ios::binary);
+  auto result_or = GetModelInfo(stream);
+  ASSERT_OK(result_or);
+  ModelInfo result = std::move(*result_or);
+  ASSERT_TRUE(result.llm_capability.has_value());
+  EXPECT_FALSE(result.llm_capability->input_modalities.video);
+}
+
 // Tests that unconfigured capability flags return std::nullopt for
 // older models.
 TEST(ModelInfoFileTest, GetModelInfo_NoExplicitCapabilities_ReturnsFalse) {

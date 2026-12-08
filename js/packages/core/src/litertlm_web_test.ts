@@ -14,8 +14,7 @@
  * limitations under the License.
  */
 
-import {WasmModule} from '@litertjs/wasm-utils';
-import {resetWebGlRendererCacheForTesting} from '@litertjs/webgpu-utils';
+import {resetWebGlRendererCacheForTesting, WasmModule} from '@litertjs/utils';
 
 import {getGlobalLiteRtLm, getGlobalLiteRtLmPromise, hasGlobalLiteRtLm, hasGlobalLiteRtLmPromise, setGlobalLiteRtLm, setGlobalLiteRtLmPromise} from './global_litertlm.js';
 import {LiteRtLm, setupDefaultWebGpuDevice} from './litertlm_web.js';

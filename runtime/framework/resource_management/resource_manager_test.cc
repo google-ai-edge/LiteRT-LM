@@ -35,6 +35,7 @@
 #include "runtime/executor/llm_executor_processed_tokens.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/run_options.h"
+#include "runtime/executor/state_interface.h"
 #include "runtime/framework/resource_management/context_handler/context_handler.h"
 #include "runtime/util/convert_tensor_buffer.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
@@ -312,6 +313,97 @@ TEST(ResourceManagerTest, SwitchesToClonesByUpdatingRuntimeState) {
   ASSERT_OK(resource_manager->AcquireExecutorWithContextHandler(clone_2));
   EXPECT_EQ(counts.restored_contexts, 1);
   EXPECT_EQ(counts.updated_runtime_states, 2);
+}
+
+// A `RuntimeState::local_state` that only identifies the
+// `GetRuntimeState()` call that created it.
+class MarkerState : public StateInterface {
+ public:
+  explicit MarkerState(int id) : id_(id) {}
+  int id() const { return id_; }
+
+  int GetNumEntries() const override { return 0; }
+  int GetBatchSize() const override { return 1; }
+  absl::StatusOr<std::string> Serialize() const override {
+    return absl::UnimplementedError("");
+  }
+  absl::Status Load(absl::string_view serialized_state) override {
+    return absl::UnimplementedError("");
+  }
+  absl::Status SelectAndCopyFrom(StateInterface& other,
+                                 int batch_index) override {
+    return absl::UnimplementedError("");
+  }
+  absl::Status BroadcastAndCopyFrom(StateInterface& other) override {
+    return absl::UnimplementedError("");
+  }
+  absl::StatusOr<std::unique_ptr<StateInterface>> DeepCopy() const override {
+    return std::make_unique<MarkerState>(id_);
+  }
+  // The marker holds no state to rewind.
+  bool IsRewindable() const override { return false; }
+  bool Contains(absl::string_view tensor_name) const override { return false; }
+  absl::Status Clear() override { return absl::OkStatus(); }
+
+ private:
+  int id_;
+};
+
+// An executor whose runtime state has a `local_state` (like the NPU executor's
+// copy of its ring buffer KV cache), numbered by `GetRuntimeState()` call.
+class LocalStateFakeLlmExecutor : public ContextSwitchFakeLlmExecutor {
+ public:
+  explicit LocalStateFakeLlmExecutor(ContextSwitchCounts* counts)
+      : ContextSwitchFakeLlmExecutor(counts) {}
+
+  absl::StatusOr<RuntimeState> GetRuntimeState() const override {
+    RuntimeState runtime_state;
+    runtime_state.current_step = GetCurrentStep().value_or(0);
+    runtime_state.local_state = std::make_shared<MarkerState>(++num_markers_);
+    return runtime_state;
+  }
+  absl::Status UpdateRuntimeState(const RuntimeState& runtime_state) override {
+    const auto* marker =
+        dynamic_cast<const MarkerState*>(runtime_state.local_state.get());
+    restored_markers_.push_back(marker == nullptr ? 0 : marker->id());
+    return ContextSwitchFakeLlmExecutor::UpdateRuntimeState(runtime_state);
+  }
+
+  const std::vector<int>& restored_markers() const { return restored_markers_; }
+
+ private:
+  mutable int num_markers_ = 0;
+  std::vector<int> restored_markers_;
+};
+
+// The resource manager keeps the runtime state of each context handler that
+// shares the processed context of the loaded one, including its
+// `local_state`, and gives it back to the executor when it switches back.
+TEST(ResourceManagerTest, SwitchesBackToClonesWithTheirOwnLocalState) {
+  ContextSwitchCounts counts;
+  auto executor = std::make_unique<LocalStateFakeLlmExecutor>(&counts);
+  LocalStateFakeLlmExecutor* executor_ptr = executor.get();
+  ASSERT_OK_AND_ASSIGN(
+      auto resource_manager,
+      ResourceManager::Create(
+          /*model_resources=*/nullptr, std::move(executor),
+          /*vision_executor_settings=*/nullptr,
+          /*audio_executor_settings=*/nullptr, /*litert_env=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<ContextHandler> source,
+      resource_manager->CreateContextHandler(SessionConfig::CreateDefault()));
+  ASSERT_OK(resource_manager->AcquireExecutorWithContextHandler(source));
+  // Marker 1: the clone's copy of the loaded source's runtime state.
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<ContextHandler> clone,
+                       resource_manager->CloneContextHandler(source));
+  // Marker 2: the source's, when the resource manager switches to the clone.
+  ASSERT_OK(resource_manager->AcquireExecutorWithContextHandler(clone));
+  // Marker 3: the clone's, when it switches back to the source.
+  ASSERT_OK(resource_manager->AcquireExecutorWithContextHandler(source));
+  ASSERT_OK(resource_manager->AcquireExecutorWithContextHandler(clone));
+  EXPECT_THAT(executor_ptr->restored_markers(), ElementsAre(1, 2, 3));
+  EXPECT_EQ(counts.restored_contexts, 1);
+  EXPECT_EQ(counts.cloned_contexts, 0);
 }
 
 absl::StatusOr<ExecutorInputs> MakeTextInputs(absl::Span<const int> tokens) {

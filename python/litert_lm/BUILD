@@ -12,25 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load(
-    "@org_tensorflow//tensorflow:pytype.default.bzl",
-    "pytype_strict_library",
-)
-
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
+load("@rules_python//python:packaging.bzl", "py_package", "py_wheel")
+load("//:version.bzl", "VERSION")
+load("@rules_python//python:defs.bzl", "py_library")
 load("@rules_python//python:defs.bzl", "py_test")
 
 package(default_visibility = ["//visibility:public"])
 
-pytype_strict_library(
+py_library(
+    name = "_npu",
+    srcs = ["_npu.py"],
+    visibility = ["//visibility:private"],
+)
+
+py_library(
     name = "interfaces",
     srcs = ["interfaces.py"],
     deps = [
         ":_ffi",
         ":_messages",
+        ":_npu",
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "model_info",
     srcs = ["model_info.py"],
     deps = [
@@ -39,18 +46,18 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "_messages",
     srcs = ["_messages.py"],
 )
 
-pytype_strict_library(
+py_library(
     name = "tools",
     srcs = ["tools.py"],
     deps = [":interfaces"],
 )
 
-pytype_strict_library(
+py_library(
     name = "_ffi",
     srcs = ["_ffi.py"],
     data = select({
@@ -59,7 +66,7 @@ pytype_strict_library(
     }),
 )
 
-pytype_strict_library(
+py_library(
     name = "utils",
     srcs = ["utils.py"],
     deps = [
@@ -68,7 +75,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "session",
     srcs = ["session.py"],
     deps = [
@@ -77,7 +84,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "conversation",
     srcs = ["conversation.py"],
     deps = [
@@ -88,13 +95,13 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "_experimental_flags",
     srcs = ["_experimental_flags.py"],
     visibility = ["//visibility:private"],
 )
 
-pytype_strict_library(
+py_library(
     name = "engine",
     srcs = ["engine.py"],
     deps = [
@@ -109,7 +116,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "embedding_engine",
     srcs = ["embedding_engine.py"],
     deps = [
@@ -119,7 +126,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "benchmark",
     srcs = ["benchmark.py"],
     deps = [
@@ -136,13 +143,14 @@ config_setting(
     },
 )
 
-pytype_strict_library(
+py_library(
     name = "litert_lm",
     srcs = ["__init__.py"],
     deps = [
         ":_experimental_flags",
         ":_ffi",
         ":_messages",
+        ":_npu",
         ":benchmark",
         ":conversation",
         ":embedding_engine",
@@ -162,6 +170,7 @@ py_test(
         "//runtime/components/testdata",
         "//runtime/testdata",
     ],
+    imports = [".."],
     tags = ["nowindows"],
     deps = [
         ":litert_lm",
@@ -169,25 +178,25 @@ py_test(
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
     ],
-    imports = [".."],
 )
 
 py_test(
     name = "model_info_test",
     srcs = ["model_info_test.py"],
     data = ["//runtime/testdata"],
+    imports = [".."],
     tags = ["nowindows"],
     deps = [
         ":litert_lm",
         "@absl_py//absl/flags",
         "@absl_py//absl/testing:absltest",
     ],
-    imports = [".."],
 )
 
 py_test(
     name = "debug_artifacts_test",
     srcs = ["debug_artifacts_test.py"],
+    imports = [".."],
     tags = ["nowindows"],
     deps = [
         ":interfaces",
@@ -195,13 +204,13 @@ py_test(
         ":session",
         "@absl_py//absl/testing:absltest",
     ],
-    imports = [".."],
 )
 
 py_test(
     name = "embedding_engine_test",
     srcs = ["embedding_engine_test.py"],
     data = ["//runtime/testdata"],
+    imports = [".."],
     tags = ["nowindows"],
     deps = [
         ":litert_lm",
@@ -209,50 +218,45 @@ py_test(
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
     ],
-    imports = [".."],
 )
 
 py_test(
     name = "tool_test",
     srcs = ["tool_test.py"],
     data = ["//runtime/testdata"],
+    imports = [".."],
     tags = ["nowindows"],
     deps = [
         ":litert_lm",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
     ],
-    imports = [".."],
 )
 
 py_test(
     name = "end_of_turn_test",
     srcs = ["end_of_turn_test.py"],
     data = ["//runtime/testdata:end_of_turn_json"],
+    imports = [".."],
     tags = ["nowindows"],
     deps = [
         ":litert_lm",
         "@absl_py//absl/flags",
         "@absl_py//absl/testing:absltest",
     ],
-    imports = [".."],
 )
 
 py_test(
     name = "messages_test",
     srcs = ["messages_test.py"],
+    imports = [".."],
     tags = ["nowindows"],
     deps = [
         ":litert_lm",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
     ],
-    imports = [".."],
 )
-
-load("@rules_python//python:packaging.bzl", "py_package", "py_wheel")
-load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
-load("//:version.bzl", "VERSION")
 
 # Prebuilt shared libraries staged alongside liblitert-lm.{so,dylib,dll} so
 # they can be resolved via $ORIGIN / @loader_path / same-directory lookup at
@@ -320,6 +324,7 @@ genrule(
 genrule(
     name = "copy_windows_prebuilt_libs_dll",
     srcs = select({
+        "//build_config:windows_arm64": ["//prebuilt/windows_arm64:" + lib + ".dll" for lib in _WINDOWS_PREBUILT_LIBS],
         "@platforms//os:windows": ["//prebuilt/windows_x86_64:" + lib + ".dll" for lib in _WINDOWS_PREBUILT_LIBS],
         "//conditions:default": [],
     }),
@@ -340,15 +345,32 @@ genrule(
     tags = ["manual"],
 )
 
+# Windows ARM64 libraries are bundled either when packaging the win_arm64 wheel
+# (on any host, see "wheel_platform_*" below) or when building on Windows
+# ARM64.
+selects.config_setting_group(
+    name = "windows_arm64_libs",
+    match_any = [
+        ":wheel_platform_windows_arm64",
+        "//build_config:windows_arm64",
+    ],
+)
+
 copy_file(
     name = "copy_dxcompiler_dll",
-    src = "@directx_shader_compiler//:dxcompiler",
+    src = select({
+        ":windows_arm64_libs": "@directx_shader_compiler//:dxcompiler_arm64",
+        "//conditions:default": "@directx_shader_compiler//:dxcompiler",
+    }),
     out = "dxcompiler.dll",
 )
 
 copy_file(
     name = "copy_dxil_dll",
-    src = "@directx_shader_compiler//:dxil",
+    src = select({
+        ":windows_arm64_libs": "@directx_shader_compiler//:dxil_arm64",
+        "//conditions:default": "@directx_shader_compiler//:dxil",
+    }),
     out = "dxil.dll",
 )
 
@@ -358,14 +380,24 @@ copy_file(
     out = "vendors/intel_openvino/dispatch/LiteRtDispatch.dll",
 )
 
+copy_file(
+    name = "copy_qualcomm_dispatch_dll",
+    src = "@litert//litert/vendors/qualcomm/dispatch:LiteRtDispatch_Qualcomm",
+    out = "vendors/qualcomm/dispatch/LiteRtDispatch_Qualcomm.dll",
+    tags = ["manual"],
+)
+
 filegroup(
     name = "copy_prebuilt_libs_dll",
     srcs = [
         ":copy_dxcompiler_dll",
         ":copy_dxil_dll",
-        ":copy_openvino_dispatch_dll",
         ":copy_windows_prebuilt_libs_dll",
-    ],
+    ] + select({
+        # OpenVINO does not support Windows ARM64; bundle Qualcomm dispatch instead.
+        "//build_config:windows_arm64": [":copy_qualcomm_dispatch_dll"],
+        "//conditions:default": [":copy_openvino_dispatch_dll"],
+    }),
     tags = ["manual"],
 )
 
@@ -392,6 +424,7 @@ filegroup(
     name = "prebuilt_litert_lm_dll_sources",
     srcs = select({
         ":wheel_platform_windows_x86_64": ["//prebuilt/windows_x86_64:litert-lm.dll"],
+        ":wheel_platform_windows_arm64": ["//prebuilt/windows_arm64:litert-lm.dll"],
         "//conditions:default": [],
     }),
 )
@@ -450,6 +483,14 @@ genrule(
     """,
 )
 
+selects.config_setting_group(
+    name = "windows_arm64_qualcomm_dispatch",
+    match_all = [
+        ":wheel_platform_windows_arm64",
+        "//build_config:windows_arm64",
+    ],
+)
+
 filegroup(
     name = "prebuilt_litert_lm_lib",
     srcs = select({
@@ -457,16 +498,27 @@ filegroup(
         # no native binaries is built.
         ":wheel_platform_macos_arm64": [":copy_litert_lm_dylib"],
         ":wheel_platform_windows_x86_64": [
-            ":copy_litert_lm_dll",
             ":copy_dxcompiler_dll",
             ":copy_dxil_dll",
+            ":copy_litert_lm_dll",
             ":copy_openvino_dispatch_dll",
+        ],
+        ":wheel_platform_windows_arm64": [
+            ":copy_dxcompiler_dll",
+            ":copy_dxil_dll",
+            ":copy_litert_lm_dll",
         ],
         ":wheel_platform_linux_x86_64": [":copy_litert_lm_so"],
         ":wheel_platform_linux_arm64": [":copy_litert_lm_so"],
         ":wheel_platform_android_arm64": [":copy_litert_lm_so"],
         ":wheel_platform_android_x86_64": [":copy_litert_lm_so"],
         # default is empty since the prebuilt_litert_lm_lib might not exist.
+        "//conditions:default": [],
+    }) + select({
+        # LiteRtDispatch_Qualcomm is built from source for Windows ARM64, so
+        # include it only when targeting Windows ARM64 (omitted when
+        # cross-packaging dev wheels from Linux).
+        ":windows_arm64_qualcomm_dispatch": [":copy_qualcomm_dispatch_dll"],
         "//conditions:default": [],
     }),
 )
@@ -481,7 +533,7 @@ filegroup(
         "@platforms//os:macos": [":copy_prebuilt_libs_dylib"],
         "@platforms//os:windows": [":copy_prebuilt_libs_dll"],
         "@platforms//os:linux": [":copy_prebuilt_libs_so"],
-        "//conditions:default":  [],
+        "//conditions:default": [],
     }),
 )
 
@@ -499,6 +551,11 @@ config_setting(
 config_setting(
     name = "wheel_platform_windows_x86_64",
     define_values = {"wheel_platform": "windows_x86_64"},
+)
+
+config_setting(
+    name = "wheel_platform_windows_arm64",
+    define_values = {"wheel_platform": "windows_arm64"},
 )
 
 config_setting(
@@ -539,25 +596,6 @@ py_package(
 py_wheel(
     name = "wheel",
     abi = "none",
-    distribution = select({
-        "//python:dev_build": "litert-lm-api-nightly",
-        "//conditions:default": "litert-lm-api",
-    }),
-    platform = select({
-        ":wheel_platform_linux_x86_64": "manylinux_2_27_x86_64",
-        ":wheel_platform_linux_arm64": "manylinux_2_27_aarch64",
-        ":wheel_platform_macos_arm64": "macosx_12_0_arm64",
-        ":wheel_platform_windows_x86_64": "win_amd64",
-        ":wheel_platform_android_arm64": "android_23_arm64_v8a",
-        ":wheel_platform_android_x86_64": "android_23_x86_64",
-        "//conditions:default": "any",
-    }),
-    python_tag = "py3",
-    python_requires = ">=3.10",
-    summary = "LiteRT-LM inference library",
-    license = "Apache-2.0",
-    description_file = "README.md",
-    homepage = "https://github.com/google-ai-edge/LiteRT-LM",
     classifiers = [
         "Programming Language :: Python :: 3",
         "License :: OSI Approved :: Apache Software License",
@@ -565,7 +603,27 @@ py_wheel(
         "Operating System :: Microsoft :: Windows",
         "Operating System :: MacOS :: MacOS X",
     ],
+    description_file = "README.md",
+    distribution = select({
+        "//python:dev_build": "litert-lm-api-nightly",
+        "//conditions:default": "litert-lm-api",
+    }),
+    homepage = "https://github.com/google-ai-edge/LiteRT-LM",
+    license = "Apache-2.0",
+    platform = select({
+        ":wheel_platform_linux_x86_64": "manylinux_2_27_x86_64",
+        ":wheel_platform_linux_arm64": "manylinux_2_27_aarch64",
+        ":wheel_platform_macos_arm64": "macosx_12_0_arm64",
+        ":wheel_platform_windows_x86_64": "win_amd64",
+        ":wheel_platform_windows_arm64": "win_arm64",
+        ":wheel_platform_android_arm64": "android_23_arm64_v8a",
+        ":wheel_platform_android_x86_64": "android_23_x86_64",
+        "//conditions:default": "any",
+    }),
+    python_requires = ">=3.11",
+    python_tag = "py3",
     strip_path_prefixes = ["python"],
+    summary = "LiteRT-LM inference library",
     version = select({
         "//python:dev_build": VERSION + ".dev$(DEV_VERSION)",
         "//conditions:default": VERSION,

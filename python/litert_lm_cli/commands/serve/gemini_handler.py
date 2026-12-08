@@ -419,7 +419,7 @@ class GeminiHandler(util.CORSRequestHandler):
 
         try:
           litert_finish_reason = None
-          for chunk in conv.send_message_async(inputs.last_msg):
+          for chunk in conv.send_message_stream(inputs.last_msg):
             if chunk.finish_reason is not None:
               # The content-less message that ends the turn; the final chunk
               # below reports it.

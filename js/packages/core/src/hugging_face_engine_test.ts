@@ -136,7 +136,7 @@ describe('Engine with a hf:// model', () => {
       backend: Backend.CPU,
       mainExecutorSettings: {maxNumTokens: 128},
     });
-    await engine.delete();
+    await engine.close();
 
     expect(downloads).toEqual(['model.litertlm']);
     expect(engine.settings.model).toBe('hf://org/repo');
@@ -154,7 +154,7 @@ describe('Engine with a hf:// model', () => {
       model: 'hf://org/repo',
       mainExecutorSettings: {maxNumTokens: 128},
     });
-    await engine.delete();
+    await engine.close();
 
     expect(downloads).toEqual(['model-gpu.litertlm']);
     // The engine switches to GPU_ARTISAN when it reads the model's header.

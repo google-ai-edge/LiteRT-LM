@@ -13,16 +13,12 @@
 # limitations under the License.
 
 load("@custom_pip_deps//:requirements.bzl", "requirement")
+load("@rules_python//python:defs.bzl", "py_library")
 load("@rules_python//python:defs.bzl", "py_test")
-load(
-    "@org_tensorflow//tensorflow:pytype.default.bzl",
-    "pytype_strict_library",
-    py_test = "pytype_strict_contrib_test",
-)
 
 package(default_visibility = ["//visibility:public"])
 
-pytype_strict_library(
+py_library(
     name = "serve",
     srcs = [
         "__init__.py",

@@ -124,6 +124,7 @@ cc_test(
         "//runtime/executor:executor_settings_base",
         "//runtime/executor:litert_compiled_model_executor_utils",
         "//runtime/executor:llm_executor_io_types",
+        "//runtime/executor:llm_executor_processed_tokens",
         "//runtime/executor:llm_executor_settings",
         "//runtime/executor:llm_litert_npu_compiled_model_executor",
         "//runtime/proto:executor_metadata_cc_proto",
@@ -131,7 +132,12 @@ cc_test(
         "//runtime/proto:sampler_params_cc_proto",
         "//runtime/util:test_utils",
         "@litert//tflite/schema:schema_fbs",
-    ],
+    ] + select({
+        "//build_config:enable_apple_coreai": [
+            "@litert//litert/cc/options:litert_apple_coreai_options",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 cc_test(

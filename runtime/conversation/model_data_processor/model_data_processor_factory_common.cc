@@ -30,6 +30,7 @@
 #include "runtime/conversation/model_data_processor/gemma4_data_processor_config.h"
 #include "runtime/conversation/model_data_processor/generic_data_processor.h"
 #include "runtime/conversation/model_data_processor/generic_data_processor_config.h"
+#include "runtime/conversation/model_data_processor/qwen4_data_processor_config.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/proto/llm_model_type.pb.h"
 #include "runtime/proto/token.pb.h"
@@ -190,6 +191,51 @@ absl::StatusOr<DataProcessorConfig> CreateGemma4DataProcessorConfig(
   if (!channels.empty()) {
     config.channel_start = channels.front().start;
     config.channel_end = channels.front().end;
+  }
+  return config;
+}
+
+absl::StatusOr<DataProcessorConfig> CreateQwen4DataProcessorConfig(
+    const proto::LlmModelType& model_type,
+    const std::optional<proto::ToolCallConfig>& tool_call_config) {
+  if (!model_type.has_qwen4()) {
+    return absl::InvalidArgumentError(
+        "Qwen4 LlmModelType is required to create Qwen4DataProcessorConfig.");
+  }
+  Qwen4DataProcessorConfig config;
+  if (tool_call_config.has_value()) {
+    ABSL_RETURN_IF_ERROR(
+        GenericDataProcessor::ValidateToolCallConfig(*tool_call_config));
+    config.tool_call_config = tool_call_config;
+  }
+  const proto::Qwen4& qwen4 = model_type.qwen4();
+  if (qwen4.has_start_of_image_token()) {
+    ABSL_ASSIGN_OR_RETURN(config.boi_token,
+                          GetTokenString(qwen4.start_of_image_token()));
+  }
+  if (qwen4.has_end_of_image_token()) {
+    ABSL_ASSIGN_OR_RETURN(config.eoi_token,
+                          GetTokenString(qwen4.end_of_image_token()));
+  }
+  if (qwen4.has_patch_width()) {
+    config.patch_width = qwen4.patch_width();
+  }
+  if (qwen4.has_patch_height()) {
+    config.patch_height = qwen4.patch_height();
+  }
+  if (qwen4.has_max_num_patches()) {
+    config.max_num_patches = qwen4.max_num_patches();
+  }
+  if (qwen4.has_pooling_kernel_size()) {
+    config.pooling_kernel_size = qwen4.pooling_kernel_size();
+  }
+  if (qwen4.has_temporal_patch_size()) {
+    if (qwen4.temporal_patch_size() != 1 && qwen4.temporal_patch_size() != 2) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Unsupported Qwen4 temporal_patch_size: ",
+                       qwen4.temporal_patch_size(), " (expected 1 or 2)."));
+    }
+    config.temporal_patch_size = qwen4.temporal_patch_size();
   }
   return config;
 }
@@ -388,6 +434,9 @@ absl::Status ValidateVisualTokenBudget(const DataProcessorArguments& args,
   } else if (const auto* generic_args =
                  std::get_if<GenericDataProcessorArguments>(&args)) {
     visual_token_budget = generic_args->visual_token_budget;
+  } else if (const auto* qwen4_args =
+                 std::get_if<Qwen4DataProcessorArguments>(&args)) {
+    visual_token_budget = qwen4_args->visual_token_budget;
   }
   if (visual_token_budget.has_value()) {
     if (*visual_token_budget <= 0) {

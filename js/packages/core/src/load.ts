@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {createWasmLib} from '@litertjs/wasm-utils';
+import {createWasmLib} from '@litertjs/utils';
 
 import {LiteRtLm} from './litertlm_web.js';
 import {appendPathSegment, pathToString, UrlPath} from './url_path_utils.js';

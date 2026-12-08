@@ -20,6 +20,7 @@ import ctypes
 import enum
 from importlib import resources
 import os
+import sys
 from typing import Any
 
 
@@ -275,7 +276,6 @@ def _get_lib() -> ctypes.CDLL:
   if _LIB is not None:
     return _LIB
 
-  import sys
   if sys.platform == "win32":
     lib_name = "litert-lm.dll"
   else:
@@ -1471,26 +1471,6 @@ def _setup_lib_signatures(lib):
   lib.litert_lm_model_sync_options_set_full_download_threshold.argtypes = [
       ctypes.c_void_p,
       ctypes.c_double,
-  ]
-
-  lib.litert_lm_model_sync_options_set_clean.restype = ctypes.c_int
-  lib.litert_lm_model_sync_options_set_clean.argtypes = [
-      ctypes.c_void_p,
-      ctypes.c_bool,
-  ]
-
-  lib.litert_lm_model_sync_options_set_check_disk_space.restype = ctypes.c_int
-  lib.litert_lm_model_sync_options_set_check_disk_space.argtypes = [
-      ctypes.c_void_p,
-      ctypes.c_bool,
-  ]
-
-  lib.litert_lm_model_sync_options_set_allow_offline_fallback.restype = (
-      ctypes.c_int
-  )
-  lib.litert_lm_model_sync_options_set_allow_offline_fallback.argtypes = [
-      ctypes.c_void_p,
-      ctypes.c_bool,
   ]
 
   lib.litert_lm_model_sync_plan_create_from_file.restype = ctypes.c_int

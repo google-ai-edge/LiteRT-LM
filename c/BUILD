@@ -95,6 +95,7 @@ CONVERSATION_DEPS = [
     "//runtime/conversation:thinking_config",
     "//runtime/conversation/model_data_processor:config_registry",
     "//runtime/conversation/model_data_processor:gemma4_data_processor_config",
+    "//runtime/conversation/model_data_processor:qwen4_data_processor_config",
 ]
 
 EMBEDDING_ENGINE_DEPS = [
@@ -222,6 +223,12 @@ cc_library(
 cc_library(
     name = "embedding_engine_headers",
     hdrs = ["embedding_engine.h"],
+    defines = select({
+        "//build_config:enable_apple_coreai": [
+            "LITERT_LM_APPLE_COREAI_ENABLED",
+        ],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"],
     deps = [
         ":api_export_headers",
@@ -733,12 +740,18 @@ cc_binary(
             "-Wl,-exported_symbol,_litert_lm_*",
             # Remove unreachable code and data to reduce library size.
             "-Wl,-dead_strip",
+            # Leave room in the Mach-O header so consumers can rewrite the
+            # install name and rpaths with install_name_tool.
+            "-Wl,-headerpad_max_install_names",
         ],
         "@platforms//os:ios": [
             # Export only the public C API symbols to hide internal C++ symbols.
             "-Wl,-exported_symbol,_litert_lm_*",
             # Remove unreachable code and data to reduce library size.
             "-Wl,-dead_strip",
+            # Leave room in the Mach-O header so consumers can rewrite the
+            # install name and rpaths with install_name_tool.
+            "-Wl,-headerpad_max_install_names",
         ],
         "@platforms//os:windows": [],
         "//conditions:default": [

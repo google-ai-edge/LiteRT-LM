@@ -12,16 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load(
-    "@org_tensorflow//tensorflow:pytype.default.bzl",
-    "pytype_strict_binary",
-    "pytype_strict_library",
-)
-load("//:version.bzl", "VERSION")
-
 load("@custom_pip_deps//:requirements.bzl", "requirement")
-load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_python//python:packaging.bzl", "py_package", "py_wheel")
+load("@rules_python//python:defs.bzl", "py_binary")
+load("@rules_python//python:defs.bzl", "py_library")
+load("@rules_python//python:defs.bzl", "py_test")
 load("//:version.bzl", "VERSION")
 
 package(
@@ -39,19 +34,20 @@ genrule(
     cmd = "echo 'VERSION = \"'" + version + "'\"' > $@",
 )
 
-pytype_strict_library(
+py_library(
     name = "config",
     srcs = ["config.py"],
     data = ["config_schema.json"],
+    imports = [".."],
     deps = [
         requirement("click"),
     ],
-    imports = [".."],
 )
 
-pytype_strict_library(
+py_library(
     name = "model",
     srcs = ["model.py"],
+    imports = [".."],
     deps = [
         ":config",
         "//python/litert_lm",
@@ -59,70 +55,70 @@ pytype_strict_library(
         "//runtime/proto:llm_metadata_py_pb2",
         requirement("click"),
     ],
-    imports = [".."],
 )
 
-pytype_strict_library(
+py_library(
     name = "help_formatter",
     srcs = ["help_formatter.py"],
-    deps = [requirement("click")],
     imports = [".."],
+    deps = [requirement("click")],
 )
 
 py_test(
     name = "help_formatter_test",
     srcs = ["help_formatter_test.py"],
+    imports = [".."],
     tags = ["nowindows"],
     deps = [
         ":help_formatter",
         "@absl_py//absl/testing:absltest",
         requirement("click"),
     ],
-    imports = [".."],
 )
 
-pytype_strict_library(
+py_library(
     name = "venv_manager",
     srcs = ["venv_manager.py"],
-    deps = [requirement("click")],
     imports = [".."],
+    deps = [requirement("click")],
 )
 
-pytype_strict_library(
+py_library(
     name = "common",
     srcs = ["common.py"],
+    imports = [".."],
     deps = [
         ":config",
         requirement("click"),
     ],
-    imports = [".."],
 )
 
-pytype_strict_library(
+py_library(
     name = "huggingface_download",
     srcs = ["huggingface_download.py"],
+    imports = [".."],
     deps = [
         ":common",
         ":model",
         requirement("click"),
     ],
-    imports = [".."],
 )
 
 py_test(
     name = "venv_manager_test",
     srcs = ["venv_manager_test.py"],
+    imports = [".."],
     tags = ["nowindows"],
     deps = [
         ":venv_manager",
         "@absl_py//absl/testing:absltest",
     ],
-    imports = [".."],
 )
 
 py_test(
     name = "common_test",
     srcs = ["common_test.py"],
+    imports = [".."],
     tags = ["nowindows"],
     deps = [
         ":common",
@@ -130,7 +126,6 @@ py_test(
         "@absl_py//absl/testing:parameterized",
         requirement("click"),
     ],
-    imports = [".."],
 )
 
 py_test(
@@ -150,6 +145,7 @@ py_test(
 py_test(
     name = "config_test",
     srcs = ["config_test.py"],
+    imports = [".."],
     tags = ["nowindows"],
     deps = [
         ":common",
@@ -159,26 +155,27 @@ py_test(
         requirement("click"),
         requirement("jsonschema"),
     ],
-    imports = [".."],
 )
 
 py_test(
     name = "huggingface_download_test",
     srcs = ["huggingface_download_test.py"],
+    imports = [".."],
     tags = ["nowindows"],
     deps = [
+        ":common",
         ":huggingface_download",
         ":model",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
         requirement("click"),
     ],
-    imports = [".."],
 )
 
-pytype_strict_library(
+py_library(
     name = "cli_helpers",
     srcs = ["cli_helpers.py"],
+    imports = [".."],
     deps = [
         ":huggingface_download",
         ":model",
@@ -186,12 +183,12 @@ pytype_strict_library(
         requirement("prompt_toolkit"),
         requirement("questionary"),
     ],
-    imports = [".."],
 )
 
 py_test(
     name = "cli_helpers_test",
     srcs = ["cli_helpers_test.py"],
+    imports = [".."],
     tags = ["nowindows"],
     deps = [
         ":cli_helpers",
@@ -202,17 +199,17 @@ py_test(
         requirement("prompt_toolkit"),
         requirement("questionary"),
     ],
-    imports = [".."],
 )
 
-pytype_strict_library(
+py_library(
     name = "version",
     srcs = [":version_py"],
 )
 
-pytype_strict_library(
+py_library(
     name = "main_lib",
     srcs = ["main.py"],
+    imports = [".."],
     deps = [
         ":common",
         ":help_formatter",
@@ -231,12 +228,12 @@ pytype_strict_library(
         "//python/litert_lm_cli/commands/serve",
         requirement("click"),
     ],
-    imports = [".."],
 )
 
 py_test(
     name = "main_test",
     srcs = ["main_test.py"],
+    imports = [".."],
     tags = [
         "nowindows",
     ],
@@ -249,14 +246,14 @@ py_test(
         requirement("click"),
         requirement("prompt_toolkit"),
     ],
-    imports = [".."],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "litert-lm",
     srcs = [
         "main.py",
     ],
+    imports = [".."],
     main = "main.py",
     tags = [
         "noios",
@@ -269,7 +266,6 @@ pytype_strict_binary(
     deps = [
         ":main_lib",
     ],
-    imports = [".."],
 )
 
 py_package(
@@ -281,30 +277,30 @@ py_package(
 py_wheel(
     name = "wheel",
     abi = "none",
-    distribution = select({
-        "//python:dev_build": "litert-lm-nightly",
-        "//conditions:default": "litert-lm",
-    }),
-    platform = "any",
-    python_tag = "py3",
-    python_requires = ">=3.10",
-    summary = "LiteRT-LM command line tool",
-    description_file = "README.md",
-    license = "Apache-2.0",
-    homepage = "https://github.com/google-ai-edge/LiteRT-LM",
     classifiers = [
         "Programming Language :: Python :: 3",
         "License :: OSI Approved :: Apache Software License",
         "Operating System :: OS Independent",
     ],
-    strip_path_prefixes = ["python"],
-    version = version,
+    description_file = "README.md",
+    distribution = select({
+        "//python:dev_build": "litert-lm-nightly",
+        "//conditions:default": "litert-lm",
+    }),
     entry_points = {
         "console_scripts": [
             "litert-lm = litert_lm_cli.main:main",
         ],
     },
+    homepage = "https://github.com/google-ai-edge/LiteRT-LM",
+    license = "Apache-2.0",
+    platform = "any",
+    python_requires = ">=3.11",
+    python_tag = "py3",
     requires_file = ":gen_requires",
+    strip_path_prefixes = ["python"],
+    summary = "LiteRT-LM command line tool",
+    version = version,
     deps = [":package"],
 )
 

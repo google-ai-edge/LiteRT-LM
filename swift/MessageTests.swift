@@ -425,4 +425,45 @@ class MessageTests: XCTestCase {
     XCTAssertNil(VideoFrame.expectedRgbByteCount(width: 4, height: -1))
     XCTAssertNil(VideoFrame.expectedRgbByteCount(width: Int.max, height: 2))
   }
+
+  /// The runtime's `tool_calls` entries become `ToolCall`s; an entry without a
+  /// function name or arguments is skipped rather than failing the message.
+  func testToolCallsFromRuntimeEntries() throws {
+    let entries: [[String: Any]] = [
+      ["id": "call-1", "function": ["name": "get_temperature", "arguments": ["city": "Tokyo"]]],
+      ["function": ["name": "no_arguments_key"]],
+      ["function": ["name": "set_torch", "arguments": ["on": true]]],
+    ]
+    let calls = Conversation.toolCalls(from: entries)
+    XCTAssertEqual(calls.map(\.name), ["get_temperature", "set_torch"])
+    XCTAssertEqual(calls[0].id, "call-1")
+    XCTAssertEqual(calls[0].arguments["city"] as? String, "Tokyo")
+    XCTAssertEqual(calls[1].id, "")
+    XCTAssertEqual(calls[1].arguments["on"] as? Bool, true)
+    XCTAssertTrue(Conversation.toolCalls(from: []).isEmpty)
+  }
+
+  func testJsonToMessageReadsToolCalls() throws {
+    let json = """
+      {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "id": "call-1",
+            "function": {"name": "get_temperature", "arguments": {"city": "Tokyo"}}
+          }
+        ]
+      }
+      """
+
+    let message = try Conversation.jsonToMessage(json)
+
+    XCTAssertEqual(message.toolCalls.count, 1)
+    let toolCall = try XCTUnwrap(message.toolCalls.first)
+    XCTAssertEqual(toolCall.name, "get_temperature")
+    XCTAssertEqual(toolCall.id, "call-1")
+    XCTAssertEqual(toolCall.arguments["city"] as? String, "Tokyo")
+    XCTAssertTrue(message.contents.isEmpty)
+    XCTAssertEqual(message.role, .model)
+  }
 }

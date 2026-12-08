@@ -25,6 +25,7 @@
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
+#include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/executor/ynnpack_mode.h"
 
@@ -99,9 +100,12 @@ ABSL_FLAG(int, num_cpu_threads, 0,
           "If greater than 0, the number of CPU threads to use for the LLM "
           "execution with CPU backend.");
 ABSL_FLAG(litert::lm::YnnpackMode, enable_ynnpack,
-          litert::lm::YnnpackMode::kOff,
+          litert::lm::YnnpackMode::kAuto,
           "Delegate supported CPU operations to YNNPACK before XNNPACK. "
-          "Supported values: true, false, auto (disabled for Gemma models).");
+          "Supported values: true, false, auto. Auto enables YNNPACK for "
+          "non-Gemma models that have SDPA ops and no "
+          "odml.fused_sdpa_cache_update op, and only in builds that have "
+          "YNNPACK (--define=litert_enable_ynnpack=true).");
 ABSL_FLAG(bool, gpu_external_tensor_mode, false,
           "If false (by default), the GPU backend will use no external tensor "
           "mode which runs slightly faster during decode. It should be set "
@@ -151,9 +155,9 @@ ABSL_FLAG(bool, disable_weight_cache, false,
           "Disable only the weight cache. Applies to both CPU and GPU.");
 ABSL_FLAG(bool, disable_gpu_program_cache, false,
           "Disable only the program cache. GPU path only.");
-ABSL_FLAG(
-    std::string, cache_dir, "",
-    "Directory for cache. Use ':memory' for in-memory cache. CPU path only");
+ABSL_FLAG(std::string, cache_dir, "",
+          "Directory for cache files, including the NPU compiler cache. Use "
+          "':memory' for in-memory cache.");
 ABSL_FLAG(std::string, preferred_device_substr, "",
           "Preferred WebGPU device name substring, case-insensitive. "
           "If not empty, the adapter which the device name contains the "
@@ -331,6 +335,19 @@ ParseSpeculativeDecodingFlag(absl::string_view value) {
   return absl::InvalidArgumentError(
       absl::StrCat("Invalid --speculative_decoding: \"", value,
                    "\". Expected on, off or adaptive."));
+}
+
+void ApplyLiteRtLibDirFlags(ExecutorSettingsBase& executor_settings) {
+  const std::string litert_dispatch_lib_dir =
+      absl::GetFlag(FLAGS_litert_dispatch_lib_dir);
+  if (!litert_dispatch_lib_dir.empty()) {
+    executor_settings.SetLitertDispatchLibDir(litert_dispatch_lib_dir);
+  }
+  const std::string litert_compiler_lib_dir =
+      absl::GetFlag(FLAGS_litert_compiler_lib_dir);
+  if (!litert_compiler_lib_dir.empty()) {
+    executor_settings.SetLitertCompilerLibDir(litert_compiler_lib_dir);
+  }
 }
 
 }  // namespace litert::lm

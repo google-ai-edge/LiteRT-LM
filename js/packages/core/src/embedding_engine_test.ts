@@ -17,6 +17,8 @@
 import {Backend, EmbeddingEngine, InputOverflowStrategy, loadLiteRtLm, unloadLiteRtLm} from '@litert-lm/core';
 // Placeholder for internal dependency on trusted resource url
 
+import {Mutex} from './mutex.js';
+
 const TEST_EMBEDDING_MODEL_PATH = '/testdata/test_embedding.litertlm';
 const MAX_INPUT_LENGTH = 128;
 
@@ -36,7 +38,7 @@ describe('EmbeddingEngine', () => {
   }, 300_000);
 
   afterAll(async () => {
-    await engine?.delete();
+    await engine?.close();
   });
 
   describe('inputOverflowStrategy', () => {
@@ -107,5 +109,82 @@ describe('EmbeddingEngine', () => {
         inputOverflowStrategy: 99 as InputOverflowStrategy,
       })).toBeRejectedWithError(/Unknown InputOverflowStrategy/i);
     });
+  });
+
+  describe('close()', () => {
+    function createMockEmbeddingEngine() {
+      const mockWasmEngine = jasmine.createSpyObj(
+          'WasmEmbeddingEngine', ['computeEmbedding', 'computeEmbeddingBatch']);
+      const deleteCallback = jasmine.createSpy('deleteCallback');
+      const mockEngine = Object.assign(
+          Object.create(EmbeddingEngine.prototype), {
+            engine: mockWasmEngine,
+            settings: {model: TEST_EMBEDDING_MODEL_PATH, backend: Backend.CPU},
+            isClosed: false,
+            mutex: new Mutex(),
+            deleteCallback,
+          }) as EmbeddingEngine;
+      return {mockEngine, mockWasmEngine, deleteCallback};
+    }
+
+    it('closes idempotently and rejects compute calls without reading Blobs',
+       async () => {
+         const {mockEngine, mockWasmEngine, deleteCallback} =
+             createMockEmbeddingEngine();
+
+         await mockEngine.close();
+         await mockEngine.close();
+         expect(deleteCallback).toHaveBeenCalledTimes(1);
+
+         const blob = new Blob([new Uint8Array([1, 2, 3])], {type: 'image/png'});
+         const arrayBufferSpy = spyOn(blob, 'arrayBuffer').and.callThrough();
+
+         await expectAsync(mockEngine.computeEmbedding(blob))
+             .toBeRejectedWithError('EmbeddingEngine is closed.');
+         await expectAsync(mockEngine.computeEmbeddingBatch([blob]))
+             .toBeRejectedWithError('EmbeddingEngine is closed.');
+         expect(arrayBufferSpy).not.toHaveBeenCalled();
+         expect(mockWasmEngine.computeEmbedding).not.toHaveBeenCalled();
+         expect(mockWasmEngine.computeEmbeddingBatch).not.toHaveBeenCalled();
+       });
+
+    it('rejects computeEmbedding if closed while reading a Blob', async () => {
+      const {mockEngine, mockWasmEngine} = createMockEmbeddingEngine();
+      let resolveArrayBuffer!: (buffer: ArrayBuffer) => void;
+      const slowBlob =
+          new Blob([new Uint8Array([1, 2, 3])], {type: 'image/png'});
+      spyOn(slowBlob, 'arrayBuffer')
+          .and.returnValue(new Promise<ArrayBuffer>(resolve => {
+            resolveArrayBuffer = resolve;
+          }));
+
+      const promise = mockEngine.computeEmbedding(slowBlob);
+      await mockEngine.close();
+      resolveArrayBuffer(new Uint8Array([1, 2, 3]).buffer);
+
+      await expectAsync(promise)
+          .toBeRejectedWithError('EmbeddingEngine is closed.');
+      expect(mockWasmEngine.computeEmbedding).not.toHaveBeenCalled();
+    });
+
+    it('rejects computeEmbeddingBatch if closed while reading a Blob',
+       async () => {
+         const {mockEngine, mockWasmEngine} = createMockEmbeddingEngine();
+         let resolveArrayBuffer!: (buffer: ArrayBuffer) => void;
+         const slowBlob =
+             new Blob([new Uint8Array([1, 2, 3])], {type: 'image/png'});
+         spyOn(slowBlob, 'arrayBuffer')
+             .and.returnValue(new Promise<ArrayBuffer>(resolve => {
+               resolveArrayBuffer = resolve;
+             }));
+
+         const promise = mockEngine.computeEmbeddingBatch([slowBlob]);
+         await mockEngine.close();
+         resolveArrayBuffer(new Uint8Array([1, 2, 3]).buffer);
+
+         await expectAsync(promise)
+             .toBeRejectedWithError('EmbeddingEngine is closed.');
+         expect(mockWasmEngine.computeEmbeddingBatch).not.toHaveBeenCalled();
+       });
   });
 });

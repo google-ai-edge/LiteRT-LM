@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-antlr4rust = "0.5"
+antlr4rust = "0.6"
 
 [lib]
 path = "../../../runtime/components/tool_use/antlr/generated/mod.rs"

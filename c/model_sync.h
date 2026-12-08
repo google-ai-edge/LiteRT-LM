@@ -148,46 +148,6 @@ LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_model_sync_options_set_full_download_threshold(
     LiteRtLmModelSyncOptions* options, double threshold);
 
-// Sets whether to delete the local model upfront before downloading when disk
-// space is constrained (default: false).
-//
-// @param options The options handle to modify.
-// @param clean True to enable in-place cleanup on constrained storage.
-// @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
-//   `options` is NULL.
-//
-// Added in version 1.1.0.
-LITERT_LM_C_API_EXPORT
-LiteRtLmStatusCode litert_lm_model_sync_options_set_clean(
-    LiteRtLmModelSyncOptions* options, bool clean);
-
-// Sets whether to verify available disk space before staging downloads
-// (default: true).
-//
-// @param options The options handle to modify.
-// @param check_disk_space True to perform pre-flight disk space checks.
-// @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
-//   `options` is NULL.
-//
-// Added in version 1.1.0.
-LITERT_LM_C_API_EXPORT
-LiteRtLmStatusCode litert_lm_model_sync_options_set_check_disk_space(
-    LiteRtLmModelSyncOptions* options, bool check_disk_space);
-
-// Sets whether `litert_lm_model_sync_cache_sync` falls back to an existing
-// cached model when remote fetches fail with `kLiteRtLmStatusUnavailable` or
-// `kLiteRtLmStatusDeadlineExceeded` (default: true).
-//
-// @param options The options handle to modify.
-// @param allow_offline_fallback True to allow offline cached fallback.
-// @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
-//   `options` is NULL.
-//
-// Added in version 1.1.0.
-LITERT_LM_C_API_EXPORT
-LiteRtLmStatusCode litert_lm_model_sync_options_set_allow_offline_fallback(
-    LiteRtLmModelSyncOptions* options, bool allow_offline_fallback);
-
 // =============================================================================
 // Sync Plan
 // =============================================================================
@@ -324,11 +284,10 @@ LiteRtLmStatusCode litert_lm_model_sync_update(
 // updates it, and returns an opaque `LiteRtLmModelSyncResult` containing the
 // cached model path.
 //
-// If `allow_offline_fallback` is enabled (the default) and `remote_fetcher`
-// fails with `kLiteRtLmStatusUnavailable` or `kLiteRtLmStatusDeadlineExceeded`,
-// returns `kLiteRtLmStatusOk` with a result pointing to the existing cached
-// model path if a cached file with a valid LiteRT-LM header already exists on
-// disk.
+// If `remote_fetcher` fails with `kLiteRtLmStatusUnavailable` or
+// `kLiteRtLmStatusDeadlineExceeded`, returns `kLiteRtLmStatusOk` with a result
+// pointing to the existing cached model path if a cached file with a valid
+// LiteRT-LM header already exists on disk.
 //
 // @param cache_dir Directory that holds the cached models; created if it does
 //   not exist. Must not be NULL or empty.
@@ -344,8 +303,8 @@ LiteRtLmStatusCode litert_lm_model_sync_update(
 //   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if
 //   `cache_dir`, `model_id`, `remote_fetcher`, or `out_result` is NULL, or if
 //   `cache_dir` or `model_id` is empty; kLiteRtLmStatusResourceExhausted if
-//   disk space is insufficient (when `check_disk_space` is enabled); otherwise
-//   the code of the error that stopped the sync.
+//   disk space is insufficient; otherwise the code of the error that stopped
+//   the sync.
 //
 // Added in version 1.1.0.
 LITERT_LM_C_API_EXPORT

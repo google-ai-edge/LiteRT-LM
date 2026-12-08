@@ -125,8 +125,8 @@ struct GpuArtisanConfig {
   // when static range quantization is not used.
   KvCacheType kv_cache_type = KvCacheType::DEFAULT;
 
-  // Number of draft tokens for speculative decoding.
-  // 0 selects automatic default gamma (2).
+  // Number of draft tokens for speculative decoding, in [1, 16].
+  // 0 uses the model's configured draft count when present, otherwise 3.
   uint32_t num_draft_tokens = 0;
 };
 
@@ -164,8 +164,10 @@ struct CpuConfig {
 
   // Whether YNNPACK should delegate supported operations before XNNPACK.
   // Can be true (on), false (off), or auto (enabled only for non-Gemma models
-  // if SDPA ops are present and odml.fused_sdpa_cache_update is absent).
-  YnnpackMode enable_ynnpack = YnnpackMode::kOff;
+  // if SDPA ops are present and odml.fused_sdpa_cache_update is absent). Auto
+  // enables YNNPACK only in builds that have it, i.e. built with
+  // --define=litert_enable_ynnpack=true. Other builds keep using XNNPACK.
+  YnnpackMode enable_ynnpack = YnnpackMode::kAuto;
 };
 std::ostream& operator<<(std::ostream& os, const CpuConfig& config);
 

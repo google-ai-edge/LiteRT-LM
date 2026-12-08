@@ -78,6 +78,12 @@ class StateInterface {
         "RestoreLocalOrRecurrentState not implemented");
   }
 
+  // Returns true if this state returns to an earlier step when the step alone
+  // moves back, because every buffer has an entry per position. Returns false
+  // if a step overwrites state in place, as a local sliding-window KV cache or
+  // linear attention does, or if this state cannot tell.
+  virtual bool IsRewindable() const = 0;
+
   // Returns true if this state container holds the tensor with the specified
   // `tensor_name`. The lookup maps to the signature input/output names of the
   // model.

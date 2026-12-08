@@ -80,6 +80,7 @@
 #include "runtime/executor/npu/llm_litert_npu_rope.h"
 #include "runtime/executor/run_options.h"
 #include "runtime/executor/speculative_decoding_mode.h"
+#include "runtime/executor/state_interface.h"
 #include "runtime/proto/executor_metadata.pb.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/proto/llm_model_type.pb.h"
@@ -1143,6 +1144,10 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::Prefill(
   }
   ran_decode_ = false;
   ABSL_RETURN_IF_ERROR(CheckRingBufferRestored());
+  // Roll back the processed tokens before the prefill work groups below read
+  // the pending input token.
+  ABSL_RETURN_IF_ERROR(
+      RollBackProcessedTokens(/*need_pending_input_token=*/false));
   // The prefilled tokens follow the last returned token, so tokens an MTP cycle
   // accepted beyond it (e.g. after the end-of-turn token) are not part of the
   // sequence anymore, and the next MTP cycle has to start cold from the
@@ -1212,13 +1217,10 @@ LlmLiteRtNpuCompiledModelExecutor::DecodeLogits(
 
   ABSL_RETURN_IF_ERROR(CheckRingBufferRestored());
   if (current_step_ >= executor_settings_.GetMaxNumTokens()) {
-    return absl::ResourceExhaustedError("Reached maximum number of tokens.");
+    return ContextLimitReachedError("Reached maximum number of tokens.");
   }
 
-  if (processed_tokens_.TokenCount() != current_step_) {
-    LITERT_RETURN_IF_ERROR(processed_tokens_.RollBackToStep(current_step_));
-  }
-
+  std::optional<int> input_token_id;
   if (inputs.GetTextDataPtr().ok()) {
     auto token_ids_buffer = inputs.GetTextTokenIdsPtr();
     if (token_ids_buffer.ok()) {
@@ -1228,14 +1230,26 @@ LlmLiteRtNpuCompiledModelExecutor::DecodeLogits(
         LITERT_ASSIGN_OR_RETURN(
             auto ids, ReferTensorBufferAsSpan<int32_t>(**token_ids_buffer));
         if (ids[0] >= 0) {
-          processed_tokens_.InvalidatePendingInputToken();
-          std::shared_ptr<TokenData> token =
-              std::make_shared<TokenData>(ids[0]);
-          LITERT_RETURN_IF_ERROR(
-              processed_tokens_.AddPendingInputToken({token}));
+          input_token_id = ids[0];
         }
       }
     }
+  }
+  if (input_token_id.has_value() && ring_buffer_restored_step_.has_value()) {
+    // The input token would replace the token before the step, which has to be
+    // processed again after the ring buffers were restored.
+    return absl::FailedPreconditionError(
+        "DecodeLogits with an input token is not supported right after "
+        "switching to a context handler with a ring buffer KV cache; prefill "
+        "or decode without an input token first.");
+  }
+  ABSL_RETURN_IF_ERROR(RollBackProcessedTokens(
+      /*need_pending_input_token=*/!input_token_id.has_value()));
+  if (input_token_id.has_value()) {
+    processed_tokens_.InvalidatePendingInputToken();
+    std::shared_ptr<TokenData> token =
+        std::make_shared<TokenData>(*input_token_id);
+    LITERT_RETURN_IF_ERROR(processed_tokens_.AddPendingInputToken({token}));
   }
 
   auto [internal_start_step, pending_input_token] =
@@ -1484,12 +1498,13 @@ LlmLiteRtNpuCompiledModelExecutor::Decode(
   ABSL_RETURN_IF_ERROR(CheckRingBufferRestored());
 
   if (current_step_ >= executor_settings_.GetMaxNumTokens()) {
-    return absl::ResourceExhaustedError("Reached maximum number of tokens.");
+    return ContextLimitReachedError("Reached maximum number of tokens.");
   }
 
-  if (processed_tokens_.TokenCount() != current_step_) {
+  {
     auto start_queue = absl::Now();
-    LITERT_RETURN_IF_ERROR(processed_tokens_.RollBackToStep(current_step_));
+    ABSL_RETURN_IF_ERROR(
+        RollBackProcessedTokens(/*need_pending_input_token=*/true));
     latency_stats_.decode_token_queue_latency_us +=
         absl::ToInt64Microseconds(absl::Now() - start_queue);
   }
@@ -1726,7 +1741,7 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::SwitchContextSizeIfRequired(
   }
 
   if (new_index == -1) {
-    return absl::InvalidArgumentError(
+    return ContextLimitReachedError(
         absl::StrCat("Required tokens (", required_tokens,
                      ") exceeds maximum supported NPU context size (",
                      sorted_supported_context_sizes_.back(), ")."));
@@ -1767,7 +1782,7 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::GrowDynamicKVCache(
   }
   const int max_num_tokens = executor_settings_.GetMaxNumTokens();
   if (required_tokens > max_num_tokens) {
-    return absl::InvalidArgumentError(
+    return ContextLimitReachedError(
         absl::StrCat("Required tokens (", required_tokens,
                      ") exceeds max_num_tokens (", max_num_tokens, ")."));
   }
@@ -1849,10 +1864,31 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::PrefillInternal(
     absl::string_view prefill_signature, absl::Span<const int> ids) {
   // 1. Validate actual token count against user-configured maximum tokens.
   if (current_step_ + ids.size() > executor_settings_.GetMaxNumTokens()) {
-    return absl::InvalidArgumentError(
+    return ContextLimitReachedError(
         absl::StrCat("Prefill length (", ids.size(), ") plus current step (",
                      current_step_, ") exceeds max sequence length (",
                      executor_settings_.GetMaxNumTokens(), ")."));
+  }
+
+  // `processed_tokens_` is rolled back lazily: see `RollBackProcessedTokens`.
+  // This has to happen before reading the pending input token and its step:
+  // rolling back drops the pending input token (it belongs to a rolled back
+  // step), and moves the step of the next unprocessed token back to
+  // `current_step_`. Applying it before the padded context-window checks also
+  // allows holding back a single token when no pending token exists without
+  // running an empty padded prefill.
+  ABSL_RETURN_IF_ERROR(
+      RollBackProcessedTokens(/*need_pending_input_token=*/false));
+  auto [internal_start_step, pending_input_token] =
+      processed_tokens_.GetNextUnprocessedToken();
+  if (pending_input_token.empty() && ids.size() == 1) {
+    auto last_input_token = std::make_shared<TokenData>(ids.back());
+    LITERT_RETURN_IF_ERROR(
+        main_embedder_.LookupPrefill(last_input_token.get()));
+    LITERT_RETURN_IF_ERROR(
+        processed_tokens_.AddPendingInputToken({std::move(last_input_token)}));
+    ++current_step_;
+    return absl::OkStatus();
   }
 
   // 2. Extract runner size from signature (or fallback to ids.size()).
@@ -1876,7 +1912,7 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::PrefillInternal(
   // 4. Verify that the padded chunk fits in the active hardware context size.
   if (ActiveContextGroup().context_size > 0 &&
       current_step_ + runner_size > ActiveContextGroup().context_size) {
-    return absl::InvalidArgumentError(absl::StrCat(
+    return ContextLimitReachedError(absl::StrCat(
         "Padded prefill length (", runner_size, ") plus current step (",
         current_step_, ") exceeds NPU context size (",
         ActiveContextGroup().context_size, ")."));
@@ -1885,21 +1921,6 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::PrefillInternal(
   const ResolvedPrefillSignatures active_sigs = BuildResolvedPrefillSignatures(
       runner_size, ActiveContextGroup().context_size);
 
-  // `SetCurrentStep` only moves `current_step_`; the processed tokens after it
-  // are dropped here, before the next prefill (like `RollBackProcessedTokens`
-  // at the start of `LlmLiteRtCompiledModelExecutorBase::PrefillInternal`).
-  // This has to happen before reading the pending input token and its step:
-  // rolling back drops the pending input token (it belongs to a rolled back
-  // step), and moves the step of the next unprocessed token back to
-  // `current_step_`. Read before, the rolled back pending input token would be
-  // prefilled (`MarkPendingInputTokenAsProcessed` then fails, as it was
-  // dropped), and the mask would start at a rolled back step instead of at
-  // `current_step_`.
-  if (processed_tokens_.TokenCount() != current_step_) {
-    LITERT_RETURN_IF_ERROR(processed_tokens_.RollBackToStep(current_step_));
-  }
-  auto [internal_start_step, pending_input_token] =
-      processed_tokens_.GetNextUnprocessedToken();
   auto start_prepare_inputs = absl::Now();
   std::vector<int> tokens_to_embed;
   tokens_to_embed.reserve(ids.size());
@@ -1979,7 +2000,7 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::PrefillInternalFromEmbeddings(
   // 1. Validate actual token count against user-configured maximum tokens.
   if (current_step_ + seq_positions.size() >
       executor_settings_.GetMaxNumTokens()) {
-    return absl::InvalidArgumentError(absl::StrCat(
+    return ContextLimitReachedError(absl::StrCat(
         "Prefill length (", seq_positions.size(), ") plus current step (",
         current_step_, ") exceeds max sequence length (",
         executor_settings_.GetMaxNumTokens(), ")."));
@@ -2007,7 +2028,7 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::PrefillInternalFromEmbeddings(
   // 4. Verify that the padded chunk fits in the active hardware context size.
   if (ActiveContextGroup().context_size > 0 &&
       current_step_ + runner_size > ActiveContextGroup().context_size) {
-    return absl::InvalidArgumentError(absl::StrCat(
+    return ContextLimitReachedError(absl::StrCat(
         "Padded prefill length (", runner_size, ") plus current step (",
         current_step_, ") exceeds NPU context size (",
         ActiveContextGroup().context_size, ")."));
@@ -2171,7 +2192,7 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::PrefillCommonPipeline(
 absl::Status LlmLiteRtNpuCompiledModelExecutor::DecodeInternal(
     int step, std::shared_ptr<TokenData> token) {
   if (step >= executor_settings_.GetMaxNumTokens()) {
-    return absl::ResourceExhaustedError("Reached maximum number of tokens.");
+    return ContextLimitReachedError("Reached maximum number of tokens.");
   }
   LITERT_RETURN_IF_ERROR(SwitchContextSizeIfRequired(step + 1));
   int id = token->id();
@@ -2778,10 +2799,20 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::CommitVerifiedKVCache(
 }
 
 absl::Status LlmLiteRtNpuCompiledModelExecutor::SetCurrentStep(int new_step) {
+  std::optional<absl::MutexLock> lock;
+  if (IsNpuSyncWorkaroundEnabled()) {
+    lock.emplace(&execution_mutex_);
+  }
+  if (new_step == current_step_) {
+    // Nothing is rolled back, e.g. when `SessionAdvanced::RestoreContext` or
+    // the resource manager sets the step the executor is already at.
+    return absl::OkStatus();
+  }
   const int max_step = processed_tokens_.TokenCount();
-  if (new_step < 0 || new_step >= max_step) {
+  if (new_step < 0 || new_step > max_step) {
     return absl::InvalidArgumentError(absl::StrCat(
-        "NPU executor's SetCurrentStep only supports rolling back, got step ",
+        "NPU executor's SetCurrentStep only supports steps up to the processed "
+        "tokens, got step ",
         new_step, " with ", max_step, " processed tokens."));
   }
   // Like in the other executors (`LlmLiteRtCompiledModelExecutorBase`,
@@ -2794,20 +2825,23 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::SetCurrentStep(int new_step) {
   //
   // While the ring buffer has to be restored (`ring_buffer_restore_required_`,
   // see below), the ring buffer holds the entries of the rolled back steps, so
-  // the step can't be moved anywhere but to itself. That call is accepted (and
-  // changes nothing), so that `SessionAdvanced::RestoreContext`, which calls
-  // `SetCurrentStep(saved step)` right before `RestoreContext`, can still
-  // restore a context saved at the current step.
-  if (ring_buffer_restore_required_ && new_step != current_step_) {
+  // the step can't be moved anywhere but to itself (see above), so that
+  // `SessionAdvanced::RestoreContext`, which calls `SetCurrentStep(saved step)`
+  // right before `RestoreContext`, can still restore a context saved at the
+  // current step.
+  if (ring_buffer_restore_required_) {
     return CheckRingBufferRestored();
   }
-
-  for (int i = new_step; i < current_step_; ++i) {
-    if (processed_tokens_.GetTokenAtStep(i).empty()) {
-      return absl::InvalidArgumentError(
-          "SetCurrentStep does not currently support rolling back vision or "
-          "audio tokens.");
-    }
+  // After the ring buffers were restored from a copy taken at the current step
+  // (`UpdateRuntimeState`), their entries after it are the copy's, not those
+  // of the processed tokens after it.
+  if (ring_buffer_restored_step_.has_value() &&
+      new_step > *ring_buffer_restored_step_) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "The NPU executor can't move forward to step ", new_step, " past step ",
+        *ring_buffer_restored_step_,
+        " where it restored the ring buffer KV cache, since the ring buffer "
+        "does not hold the entries of the processed tokens after it."));
   }
 
   // Rolling back more than one token, e.g. when Conversation rewinds a model
@@ -2818,19 +2852,150 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::SetCurrentStep(int new_step) {
   // the steps one ring buffer earlier, so the ring buffer has to be restored
   // from a context saved with `SaveContext()` at the new step (as
   // `SessionAdvanced::RestoreContext` does right after this call) before the
-  // next prefill or decode. The entries written so far reach up to the
+  // next prefill or decode. At step 0 no prior KV cache entries are needed, so
+  // a restore is unnecessary. The entries written so far reach up to the
   // processed tokens (including the lazily rolled back ones), and up to a
   // prefill chunk further, e.g. when a prefill writes the KV cache of its whole
   // padded chunk.
   const NpuGraphLayout& layout = ActiveContextGroup().layout;
   ring_buffer_restore_required_ =
-      new_step < max_step - 1 && layout.uses_ringbuffer &&
+      new_step > 0 && new_step < max_step - 1 && layout.uses_ringbuffer &&
       layout.local_cache_length.has_value() &&
       max_step + layout.prefill_chunk_size > *layout.local_cache_length;
+  if (new_step < current_step_) {
+    // The entry of the token before the new step is older than the restored
+    // copy (if any), so it does not have to be processed again.
+    repend_token_before_current_step_ = false;
+  }
   current_step_ = new_step;
+  ran_decode_ = false;
   DiscardSpeculativeState();
   return absl::OkStatus();
-};
+}
+
+absl::StatusOr<RuntimeState>
+LlmLiteRtNpuCompiledModelExecutor::GetRuntimeState() const {
+  RuntimeState runtime_state;
+  runtime_state.current_step = current_step_;
+  runtime_state.ran_decode = ran_decode_;
+  const NpuContextGroup& group = ActiveContextGroup();
+  if (group.layout.uses_ringbuffer) {
+    // A copy of the ring buffers that the steps after `current_step_` have
+    // overwritten would not be the handler's.
+    ABSL_RETURN_IF_ERROR(CheckRingBufferRestored());
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<LegacyMapState> ring_buffers,
+                          RingBufferState::Save(env_, group.layout,
+                                                group.input_kv_cache_buffers));
+    runtime_state.local_state = std::move(ring_buffers);
+  }
+  return runtime_state;
+}
+
+absl::Status LlmLiteRtNpuCompiledModelExecutor::UpdateRuntimeState(
+    const RuntimeState& runtime_state) {
+  const int new_step = runtime_state.current_step;
+  const int max_step = processed_tokens_.TokenCount();
+  if (new_step < 0 || new_step > max_step) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "NPU executor's UpdateRuntimeState only supports steps up to the "
+        "processed tokens of the shared processed context, got step ",
+        new_step, " with ", max_step, " processed tokens."));
+  }
+  if (runtime_state.local_state != nullptr) {
+    // The handler's own ring buffers at its step: this also undoes a pending
+    // `ring_buffer_restore_required_`.
+    ABSL_RETURN_IF_ERROR(
+        RestoreRingBuffersAtStep(*runtime_state.local_state, new_step));
+    ring_buffer_restore_required_ = false;
+    current_step_ = new_step;
+  } else {
+    // No copy of the ring buffers (none for models without a ring buffer):
+    // like `SetCurrentStep`, which also checks whether the ring buffer may
+    // have wrapped around since (forward moves included).
+    if (new_step != current_step_) {
+      ring_buffer_restored_step_.reset();
+      ABSL_RETURN_IF_ERROR(SetCurrentStep(new_step));
+      const NpuGraphLayout& layout = ActiveContextGroup().layout;
+      if (layout.uses_ringbuffer && layout.local_cache_length.has_value() &&
+          max_step + layout.prefill_chunk_size > *layout.local_cache_length) {
+        ring_buffer_restore_required_ = true;
+      }
+      // The token before the step was the handler's pending input token when
+      // the resource manager parked it (after its last prefill or decode):
+      // process it again, as the handler would have, so that the next
+      // prefill is split into the same chunks (with the same numerics) as
+      // without the switch.
+      repend_token_before_current_step_ = true;
+    }
+  }
+  ran_decode_ = runtime_state.ran_decode;
+  DiscardSpeculativeState();
+  return absl::OkStatus();
+}
+
+absl::Status LlmLiteRtNpuCompiledModelExecutor::RestoreRingBuffersAtStep(
+    const StateInterface& saved, int step) {
+  const auto* ring_buffers = dynamic_cast<const LegacyMapState*>(&saved);
+  RET_CHECK(ring_buffers != nullptr).SetCode(absl::StatusCode::kInvalidArgument)
+      << "Expected a RuntimeState::local_state taken by GetRuntimeState().";
+  // All context groups alias the KV cache buffers of the largest one, and the
+  // ring buffers have the same shape (and so memory layout) in every context
+  // group, so a copy taken in a smaller context group is restored into the
+  // active one (see `RestoreContext(ProcessedContext)`).
+  NpuContextGroup& group = ActiveContextGroup();
+  ABSL_RETURN_IF_ERROR(RingBufferState::Restore(*ring_buffers, group.layout,
+                                                group.input_kv_cache_buffers));
+  repend_token_before_current_step_ = true;
+  ring_buffer_restored_step_ = step;
+  return absl::OkStatus();
+}
+
+absl::Status LlmLiteRtNpuCompiledModelExecutor::RollBackProcessedTokens(
+    bool need_pending_input_token) {
+  const bool repend = repend_token_before_current_step_;
+  const bool ring_buffer_restored = ring_buffer_restored_step_.has_value();
+  if (processed_tokens_.TokenCount() != current_step_) {
+    LITERT_RETURN_IF_ERROR(processed_tokens_.RollBackToStep(current_step_));
+  }
+  auto pending_input_token = processed_tokens_.GetNextUnprocessedToken().token;
+  if (pending_input_token.empty() && (need_pending_input_token || repend) &&
+      current_step_ > 0) {
+    // Rolling back marks the tokens up to the step as processed: their KV
+    // cache entries were written when the steps after them were processed.
+    // Make the token before the step the pending input token again, which the
+    // next prefill or decode processes again (rewriting its KV cache entries
+    // with the same values).
+    const std::vector<int> token =
+        processed_tokens_.GetTokenAtStep(current_step_ - 1);
+    RET_CHECK_EQ(token.size(), 1);
+    if (token[0] < 0) {
+      // A vision or audio token can't be embedded again from its id.
+      if (ring_buffer_restored) {
+        return absl::FailedPreconditionError(
+            "The NPU executor restored the ring buffer KV cache at a step "
+            "right after a vision or audio token, whose KV cache entry it "
+            "can't compute again.");
+      }
+      repend_token_before_current_step_ = false;
+      ring_buffer_restored_step_.reset();
+      return absl::OkStatus();
+    }
+    LITERT_RETURN_IF_ERROR(processed_tokens_.RollBackToStep(current_step_ - 1));
+    pending_input_token = {std::make_shared<TokenData>(token[0])};
+    LITERT_RETURN_IF_ERROR(
+        processed_tokens_.AddPendingInputToken(pending_input_token));
+  }
+  if (!pending_input_token.empty() && pending_input_token[0]->id() >= 0) {
+    // `NpuEmbedder::RunPrefill` / `RunDecode` use the cached embedding of the
+    // pending input token (looked up when it was held back by a prefill or
+    // returned by a decode); a no-op if it is already cached.
+    LITERT_RETURN_IF_ERROR(
+        main_embedder_.LookupDecode(pending_input_token[0].get()));
+  }
+  repend_token_before_current_step_ = false;
+  ring_buffer_restored_step_.reset();
+  return absl::OkStatus();
+}
 
 absl::StatusOr<const ProcessedTokens*>
 LlmLiteRtNpuCompiledModelExecutor::GetProcessedTokens() const {
@@ -2849,6 +3014,21 @@ LlmLiteRtNpuCompiledModelExecutor::SaveContext() const {
   ProcessedTokens processed_tokens = processed_tokens_;
   if (processed_tokens.TokenCount() != current_step_) {
     ABSL_RETURN_IF_ERROR(processed_tokens.RollBackToStep(current_step_));
+  }
+  if (repend_token_before_current_step_ && current_step_ > 0 &&
+      processed_tokens.GetNextUnprocessedToken().token.empty()) {
+    // The token before the step has to be processed again (see
+    // `repend_token_before_current_step_`, e.g. the ring buffers were restored
+    // at the current step and may not hold its entry), so the saved copy has
+    // it as the pending input token, to be processed again after restoring.
+    const std::vector<int> token =
+        processed_tokens.GetTokenAtStep(current_step_ - 1);
+    RET_CHECK_EQ(token.size(), 1);
+    if (token[0] >= 0) {
+      ABSL_RETURN_IF_ERROR(processed_tokens.RollBackToStep(current_step_ - 1));
+      ABSL_RETURN_IF_ERROR(processed_tokens.AddPendingInputToken(
+          {std::make_shared<TokenData>(token[0])}));
+    }
   }
   const NpuContextGroup& group = ActiveContextGroup();
   ABSL_ASSIGN_OR_RETURN(
@@ -2886,6 +3066,8 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::RestoreContext(
   processed_tokens_ = std::move(llm_processed_context->processed_tokens());
   current_step_ = processed_tokens_.TokenCount();
   ring_buffer_restore_required_ = false;
+  repend_token_before_current_step_ = false;
+  ring_buffer_restored_step_.reset();
   DiscardSpeculativeState();
   return absl::OkStatus();
 }
@@ -2947,6 +3129,8 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::Reset() {
                          << latency_stats_;
   current_step_ = 0;
   ring_buffer_restore_required_ = false;
+  repend_token_before_current_step_ = false;
+  ring_buffer_restored_step_.reset();
   ran_decode_ = false;
   active_context_group_index_ = 0;
   if (!context_groups_.empty()) {
@@ -3008,8 +3192,11 @@ LlmLiteRtNpuCompiledModelExecutor::CloneContext() const {
   RuntimeConfig runtime_config;
   runtime_config.sampler_params = sampler_params_;
 
-  RuntimeState runtime_state;
-  runtime_state.current_step = current_step_;
+  // Also with the copy of the ring buffers (`GetRuntimeState`): a clone of a
+  // context handler parked with this context shares the processed context and
+  // gets the runtime state, so that switching between them later
+  // (`UpdateRuntimeState`) restores the ring buffers of each.
+  ABSL_ASSIGN_OR_RETURN(RuntimeState runtime_state, GetRuntimeState());
 
   return std::make_unique<LlmContext>(
       std::move(processed_context),
@@ -3022,13 +3209,22 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::RestoreContext(
   DiscardSpeculativeState();
   // The whole KV cache, including the ring buffers, is restored below.
   ring_buffer_restore_required_ = false;
+  repend_token_before_current_step_ = false;
+  ring_buffer_restored_step_.reset();
   current_step_ = context_data->runtime_state().current_step;
+  ran_decode_ = context_data->runtime_state().ran_decode;
   processed_tokens_ = context_data->processed_context().processed_tokens();
   if (context_data->runtime_config().sampler_params.has_value()) {
     sampler_params_ = *context_data->runtime_config().sampler_params;
   }
 
-  if (current_step_ > 0) {
+  // The processed context may hold more processed tokens than the handler's
+  // step: those of another handler that shares it (a clone that went ahead),
+  // which can switch to them later (`UpdateRuntimeState`). So the KV cache is
+  // restored up to the processed tokens, not only up to the step.
+  const int kv_cache_length =
+      std::max(current_step_, processed_tokens_.TokenCount());
+  if (kv_cache_length > 0) {
     auto& processed_ctx =
         static_cast<LlmProcessedContext&>(context_data->processed_context());
     auto* map_state =
@@ -3040,7 +3236,7 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::RestoreContext(
     // 1. Determine the target active context group index.
     int target_group_idx = 0;
     for (size_t i = 0; i < sorted_supported_context_sizes_.size(); ++i) {
-      if (sorted_supported_context_sizes_[i] >= current_step_) {
+      if (sorted_supported_context_sizes_[i] >= kv_cache_length) {
         target_group_idx = i;
         break;
       }
@@ -3049,7 +3245,7 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::RestoreContext(
     // Dynamic models: make sure the (single) group can hold the restored
     // context.
     if (is_dynamic_model_) {
-      LITERT_RETURN_IF_ERROR(GrowDynamicKVCache(current_step_));
+      LITERT_RETURN_IF_ERROR(GrowDynamicKVCache(kv_cache_length));
     }
     auto& active_group = context_groups_[target_group_idx];
 
@@ -3068,7 +3264,7 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::RestoreContext(
           sequence_axis = it->second.sequence_axis;
         }
         LITERT_RETURN_IF_ERROR(NpuKVCache::CopySingleKVCacheBuffer(
-            saved_buffer, target_buffer, current_step_, kv_cache_init_value_,
+            saved_buffer, target_buffer, kv_cache_length, kv_cache_init_value_,
             sequence_axis));
       }
     }
@@ -3083,7 +3279,18 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::RestoreContext(
   }
 
   // 3. Re-bind all modular sub-components to the restored active context group.
-  return RebindActiveContextGroup();
+  LITERT_RETURN_IF_ERROR(RebindActiveContextGroup());
+
+  // 4. The handler's own ring buffers at its step (`GetRuntimeState`): the
+  // processed context may be shared with another handler (a clone), whose
+  // ring buffers it then holds, e.g. after the resource manager separated the
+  // handlers when one of them diverged.
+  if (current_step_ > 0 &&
+      context_data->runtime_state().local_state != nullptr) {
+    ABSL_RETURN_IF_ERROR(RestoreRingBuffersAtStep(
+        *context_data->runtime_state().local_state, current_step_));
+  }
+  return absl::OkStatus();
 }
 
 absl::Status LlmLiteRtNpuCompiledModelExecutor::RebindActiveContextGroup() {

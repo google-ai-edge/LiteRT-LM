@@ -14,8 +14,7 @@
  * limitations under the License.
  */
 
-import {WasmModule} from '@litertjs/wasm-utils';
-import {createDefaultWebGpuDevice} from '@litertjs/webgpu-utils';
+import {createDefaultWebGpuDevice, WasmModule} from '@litertjs/utils';
 // Placeholder for internal dependency on trusted resource url
 
 import {getGlobalLiteRtLm, hasGlobalLiteRtLm} from './global_litertlm.js';
@@ -109,7 +108,8 @@ export class LiteRtLm {
         await createDefaultWebGpuDevice(resolvedOptions);
   }
 
-  delete() {
+  /** Closes the LiteRT-LM runtime instance. */
+  close(): void {
     // no op for now.
   }
 }

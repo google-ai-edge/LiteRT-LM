@@ -479,6 +479,15 @@ absl::Status LitertState::Clear() {
   return absl::OkStatus();
 }
 
+bool LitertState::IsRewindable() const {
+  for (const auto& [name, state_buffer] : bank_1_state_buffers_) {
+    if (IsLocalOrRecurrentStateBuffer(state_buffer.type)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 absl::Status LitertState::Resize(CompiledModel& compiled_model,
                                  absl::string_view signature_name,
                                  int num_entries) {

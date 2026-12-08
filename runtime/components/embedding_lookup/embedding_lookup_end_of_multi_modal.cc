@@ -16,17 +16,24 @@
 
 #include <sys/types.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/cc/internal/scoped_file.h"  // from @litert
 #include "litert/cc/litert_common.h"  // from @litert
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_element_type.h"  // from @litert
@@ -153,16 +160,25 @@ absl::Status EndOfMultiModalEmbedding::LookupPrefill(
 }
 
 absl::StatusOr<std::unique_ptr<EndOfMultiModalEmbedding>>
-EndOfMultiModalEmbedding::Create(litert::Environment& env,
-                                 const litert::Model* absl_nonnull model,
-                                 int special_token) {
+EndOfMultiModalEmbedding::Create(
+    litert::Environment& env, const litert::Model* absl_nonnull model,
+    int special_token, std::optional<ScopedFile> external_weight_file,
+    litert::Options::ScopedWeightSectionMap external_weight_sections,
+    const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
+        weight_in_memory_map) {
   auto handler = std::unique_ptr<EndOfMultiModalEmbedding>(
       new EndOfMultiModalEmbedding(env, model, special_token));
-  ABSL_RETURN_IF_ERROR(handler->Initialize());
+  ABSL_RETURN_IF_ERROR(handler->Initialize(
+      std::move(external_weight_file), std::move(external_weight_sections),
+      weight_in_memory_map));
   return handler;
 }
 
-absl::Status EndOfMultiModalEmbedding::Initialize() {
+absl::Status EndOfMultiModalEmbedding::Initialize(
+    std::optional<ScopedFile> external_weight_file,
+    litert::Options::ScopedWeightSectionMap external_weight_sections,
+    const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
+        weight_in_memory_map) {
   LITERT_ASSIGN_OR_RETURN(auto options, Options::Create());
 #if defined(__ANDROID__)
   options.SetHardwareAccelerators(litert::HwAccelerators::kNpu |
@@ -170,6 +186,23 @@ absl::Status EndOfMultiModalEmbedding::Initialize() {
 #else
   options.SetHardwareAccelerators(litert::HwAccelerators::kCpu);
 #endif
+  if (external_weight_file.has_value() && !external_weight_sections.empty()) {
+    auto res = options.SetExternalWeightScopedFile(
+        *external_weight_file, std::move(external_weight_sections));
+    if (!res.HasValue()) {
+      ABSL_LOG(ERROR) << "  SetExternalWeightScopedFile failed: "
+                      << res.Error().Message();
+      return absl::InternalError(res.Error().Message());
+    }
+  }
+  if (weight_in_memory_map != nullptr) {
+    auto res = options.SetWeightInMemoryMap(weight_in_memory_map);
+    if (!res.HasValue()) {
+      ABSL_LOG(ERROR) << "  SetWeightInMemoryMap failed: "
+                      << res.Error().Message();
+      return absl::InternalError(res.Error().Message());
+    }
+  }
 #if defined(__ANDROID__)
   LITERT_ASSIGN_OR_RETURN(
       ::litert::qualcomm::QualcommOptions & qnn_opts,

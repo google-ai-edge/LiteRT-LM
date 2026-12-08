@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {SessionConfig} from './session_config.js';
+import {SamplerParameters, SessionConfig} from './session_config.js';
 import {JsonValue} from './types.js';
 
 /**
@@ -172,7 +172,7 @@ export declare interface Message {
    * - 'stop': the model finished its response, or the response reached
    *   `SessionConfig.maxOutputTokens`.
    * - 'max_tokens': the conversation filled the engine's context window
-   *   (`mainExecutorSettings.maxNumTokens`), which cut the response off.
+   *   (`EngineSettings.maxNumTokens`), which cut the response off.
    * - 'appended': the message was appended without a response.
    */
   finish_reason?: 'stop'|'max_tokens'|'appended';
@@ -223,6 +223,27 @@ export declare interface Preface {
  * Configuration for the Conversation instance.
  */
 export declare interface ConversationConfig {
+  /**
+   * System prompt for the conversation, prepended before `initialMessages` (or
+   * `preface.messages`). Strings (including `''`) are wrapped as
+   * `{role: 'system', content}`; message objects have their `role` normalized
+   * to `'system'`. Omit to avoid prepending a system message (or include one
+   * directly in `initialMessages`). Cannot be combined with `initialMessages`
+   * or `preface.messages` that already start with a `'system'` message.
+   */
+  systemMessage?: MessageLike;
+  /**
+   * Initial messages to populate the conversation history before the first
+   * turn. May be passed without `systemMessage` (either with no system message
+   * at all or with one included in the array). Cannot be combined with
+   * `preface.messages`.
+   */
+  initialMessages?: Message[];
+  /**
+   * Sampler configuration for the conversation. Cannot be combined with
+   * `sessionConfig.samplerParams`. If unset, uses the model's default sampler.
+   */
+  samplerConfig?: SamplerParameters;
   sessionConfig?: SessionConfig;
   preface?: Preface;
   /** Whether constrained decoding is enabled. Defaults to `false`. */

@@ -105,7 +105,7 @@ class Session(interfaces.AbstractSession):
     )
     return self._wrap_responses(resp_ptr)
 
-  def run_decode_async(self) -> collections.abc.Iterator[interfaces.Responses]:
+  def run_decode_stream(self) -> collections.abc.Iterator[interfaces.Responses]:
     q = queue.Queue()
 
     def callback(unused_data, chunk_ptr):

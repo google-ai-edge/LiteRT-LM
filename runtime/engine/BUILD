@@ -193,7 +193,6 @@ cc_library(
         "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/functional:any_invocable",
-        "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/log:log_entry",
         "@com_google_absl//absl/log:log_sink",
@@ -219,6 +218,8 @@ cc_library(
         "//runtime/conversation:io_types",
         "//runtime/conversation:thinking_config",
         "//runtime/conversation/model_data_processor:gemma4_data_processor_config",
+        "//runtime/conversation/model_data_processor:qwen4_data_processor_config",
+        "//runtime/executor:executor_backend_registry",
         "//runtime/executor:executor_settings_base",
         "//runtime/executor:llm_executor_settings",
         "//runtime/executor:mtp_gating_policy",
@@ -228,14 +229,16 @@ cc_library(
         "//runtime/util:litert_status_util",
         "//runtime/util:scoped_file",
         "//runtime/util/memory_profiling:accelerator_memory_monitor",
-        "//support/tokenizer",
         "@com_googlesource_code_re2//:re2",
-        "@stb//:stb_image",
         "@litert//tflite/profiling:memory_info",
         "@litert//tflite/profiling:memory_usage_monitor",
     ] + select({
         "@platforms//os:linux": [
         ],
+        "//conditions:default": [],
+    }) + select({
+        "//conditions:default": [],
+    }) + select({
         "//conditions:default": [],
     }) + select({
         "//conditions:default": [],
@@ -256,6 +259,7 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/time",
+        "//runtime/executor:executor_settings_base",
         "//runtime/executor:speculative_decoding_mode",
         "//runtime/executor:ynnpack_mode",
     ],
@@ -271,6 +275,8 @@ cc_test(
         "@com_google_absl//absl/flags:flag",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/time",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/executor:llm_executor_settings",
         "//runtime/executor:speculative_decoding_mode",
         "//runtime/util:test_utils",
     ],
@@ -337,6 +343,10 @@ cc_binary(
     deps = [
         ":litert_lm_main_lib",
     ] + select({
+        "//conditions:default": [],
+    }) + select({
+        "//conditions:default": [],
+    }) + select({
         "//conditions:default": [],
     }) + select({
         "//conditions:default": [],

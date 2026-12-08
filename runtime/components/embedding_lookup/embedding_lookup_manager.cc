@@ -55,13 +55,15 @@ EmbeddingLookupManager::Create(
     std::optional<ScopedFile> external_weight_file,
     litert::Options::ScopedWeightSectionMap external_weight_sections,
     const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
-        weight_in_memory_map) {
+        weight_in_memory_map,
+    absl::flat_hash_map<int, EndOfMultiModalEmbedding::ExternalWeightConfig>
+        end_of_multi_modal_external_weights) {
   auto embedding_lookup_manager = std::make_unique<EmbeddingLookupManager>();
   ABSL_RETURN_IF_ERROR(embedding_lookup_manager->Initialize(
       env, text_embedding_model, end_of_multi_modal_embedding_models,
       fully_supports_multi_modal, std::move(signature_key),
       std::move(external_weight_file), std::move(external_weight_sections),
-      weight_in_memory_map));
+      weight_in_memory_map, std::move(end_of_multi_modal_external_weights)));
   return std::move(embedding_lookup_manager);
 }
 
@@ -320,7 +322,9 @@ absl::Status EmbeddingLookupManager::Initialize(
     std::optional<ScopedFile> external_weight_file,
     litert::Options::ScopedWeightSectionMap external_weight_sections,
     const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
-        weight_in_memory_map) {
+        weight_in_memory_map,
+    absl::flat_hash_map<int, EndOfMultiModalEmbedding::ExternalWeightConfig>
+        end_of_multi_modal_external_weights) {
   if (!fully_supports_multi_modal &&
       !end_of_multi_modal_embedding_models.empty()) {
     return absl::InvalidArgumentError(
@@ -336,9 +340,18 @@ absl::Status EmbeddingLookupManager::Initialize(
           weight_in_memory_map));
   for (const auto& [special_token, embedding_model] :
        end_of_multi_modal_embedding_models) {
-    ABSL_ASSIGN_OR_RETURN(auto end_of_multi_modal_embedding_lookup,
-                          EndOfMultiModalEmbedding::Create(
-                              env, std::move(embedding_model), special_token));
+    EndOfMultiModalEmbedding::ExternalWeightConfig external_weights;
+    if (auto it = end_of_multi_modal_external_weights.find(special_token);
+        it != end_of_multi_modal_external_weights.end()) {
+      external_weights = std::move(it->second);
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        auto end_of_multi_modal_embedding_lookup,
+        EndOfMultiModalEmbedding::Create(
+            env, std::move(embedding_model), special_token,
+            std::move(external_weights.external_weight_file),
+            std::move(external_weights.external_weight_sections),
+            external_weights.weight_in_memory_map));
     end_of_multi_modal_embedding_lookups_.push_back(
         std::move(end_of_multi_modal_embedding_lookup));
   }

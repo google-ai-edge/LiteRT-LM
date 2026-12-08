@@ -12,15 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load(
-    "@org_tensorflow//tensorflow:pytype.default.bzl",
-    "pytype_strict_binary",
-    "pytype_strict_library",
-)
 load("@custom_pip_deps//:requirements.bzl", "requirement")
+load("@rules_python//python:defs.bzl", "py_binary")
+load("@rules_python//python:defs.bzl", "py_library")
 load("@rules_python//python:defs.bzl", "py_test")
 
-pytype_strict_library(
+py_library(
     name = "litert_lm_eval_lib",
     srcs = ["litert_lm_eval.py"],
     imports = [".."],
@@ -31,7 +28,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "litert_lm_eval",
     srcs = ["litert_lm_eval.py"],
     deps = [
@@ -39,7 +36,7 @@ pytype_strict_binary(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "utils",
     srcs = ["utils.py"],
     imports = [".."],

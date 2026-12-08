@@ -839,8 +839,12 @@ class ImportTest(parameterized.TestCase):
       (
           "hf_403_with_token",
           [
-              "--from-huggingface-repo", "org/repo", "--huggingface-token",
-              "hf_secret", "m.litertlm", "--dry-run",
+              "--from-huggingface-repo",
+              "org/repo",
+              "--huggingface-token",
+              "hf_secret",
+              "m.litertlm",
+              "--dry-run",
           ],
           RuntimeError(
               "sync failed with status PERMISSION_DENIED (7): HTTP Error 403."
@@ -873,6 +877,33 @@ class ImportTest(parameterized.TestCase):
           "Error: Connection reset by peer",
           None,
       ),
+      (
+          "hf_link_401_no_token",
+          [
+              "https://huggingface.co/org/repo/resolve/main/model.litertlm",
+              "my-model",
+              "--dry-run",
+          ],
+          RuntimeError(
+              "sync failed with status UNAUTHENTICATED (16): HTTP 401"
+          ),
+          "pass --huggingface-token or set the HF_TOKEN",
+          None,
+      ),
+      (
+          "hf_link_404",
+          [
+              "https://huggingface.co/org/repo/resolve/main/missing.litertlm",
+              "my-model",
+              "--dry-run",
+          ],
+          RuntimeError("sync failed with status NOT_FOUND (5): HTTP Error 404"),
+          (
+              "No model found at"
+              " https://huggingface.co/org/repo/resolve/main/missing.litertlm"
+          ),
+          None,
+      ),
   )
   def test_import_sync_error_messages(
       self,
@@ -897,6 +928,82 @@ class ImportTest(parameterized.TestCase):
     self.assertIn(expected_msg, result.output)
     if forbidden_msg:
       self.assertNotIn(forbidden_msg, result.output)
+
+  @parameterized.named_parameters(
+      (
+          "blob_link_with_query",
+          "https://huggingface.co/org/repo/blob/main/dir/model.litertlm?download=true",
+          "https://huggingface.co/org/repo/resolve/main/dir/model.litertlm?download=true",
+          True,
+      ),
+      (
+          "www_blob_link",
+          "https://www.huggingface.co/org/repo/blob/main/model.litertlm",
+          "https://huggingface.co/org/repo/resolve/main/model.litertlm",
+          True,
+      ),
+      (
+          "dataset_blob_link",
+          "https://huggingface.co/datasets/org/repo/blob/main/model.litertlm",
+          "https://huggingface.co/datasets/org/repo/resolve/main/model.litertlm",
+          True,
+      ),
+      (
+          "other_host_passthrough",
+          "https://example.com/org/repo/blob/main/model.litertlm",
+          "https://example.com/org/repo/blob/main/model.litertlm",
+          False,
+      ),
+      (
+          "spoofed_host_passthrough",
+          "https://huggingface.co.example.com/org/repo/blob/main/model.litertlm",
+          "https://huggingface.co.example.com/org/repo/blob/main/model.litertlm",
+          False,
+      ),
+      (
+          "plain_http_passthrough",
+          "http://huggingface.co/org/repo/resolve/main/model.litertlm",
+          "http://huggingface.co/org/repo/resolve/main/model.litertlm",
+          False,
+      ),
+  )
+  def test_import_huggingface_file_link(
+      self,
+      link: str,
+      download_url: str,
+      expects_token: bool,
+  ):
+    _, v2_path = self._create_model_versions()
+    result, mock_create_fetcher = self._import_with_file_fetcher(
+        v2_path,
+        [link, "my-model", "--huggingface-token", "hf_secret"],
+        free_bytes=[1 << 40],
+    )
+    self.assertEqual(result.exit_code, 0, msg=result.output)
+    self.assertEqual(mock_create_fetcher.call_args.args[0], download_url)
+    self.assertEqual(
+        mock_create_fetcher.call_args.kwargs["headers"],
+        {"Authorization": "Bearer hf_secret"} if expects_token else None,
+    )
+
+  @parameterized.named_parameters(
+      ("repo_page", "https://huggingface.co/org/repo"),
+      ("tree_directory", "https://huggingface.co/org/repo/tree/main/dir"),
+      (
+          "nested_trailing_slash",
+          "https://huggingface.co/org/repo/blob/main/dir/",
+      ),
+      (
+          "empty_path_segment",
+          "https://huggingface.co/org/repo/blob/main//model.litertlm",
+      ),
+  )
+  def test_import_rejects_huggingface_non_file_page(self, url: str):
+    result = click_testing.CliRunner().invoke(
+        import_cmd.import_model, [url, "my-model"]
+    )
+    self.assertEqual(result.exit_code, 2, msg=result.output)
+    self.assertIn("is a Hugging Face page, not a file", result.output)
 
 
 if __name__ == "__main__":

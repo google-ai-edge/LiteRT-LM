@@ -58,6 +58,11 @@ struct EmbeddingLiteRtLmSettings {
   bool lazy_load_multimodal_encoders = true;
   // std::nullopt means "default", which is currently disabled.
   std::optional<bool> gpu_use_ir_model = std::nullopt;
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+  // Apple CoreAI compute unit for the NPU backend: "auto", "cpu", "gpu" or
+  // "neural_engine". Empty uses the executor default.
+  std::string apple_coreai_compute_unit;
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 };
 
 // Runs the embedding pipeline with the given `settings` and reports the result.

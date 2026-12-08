@@ -278,6 +278,11 @@ absl::StatusOr<EngineSettings> EngineSettings::CreateDefault(
     ModelAssets model_assets, Backend backend,
     std::optional<Backend> vision_backend, std::optional<Backend> audio_backend,
     std::optional<Backend> sampler_backend) {
+  // Resolve the default first, so the GPU -> GPU_ARTISAN switch below also
+  // applies when GPU is the platform default (Web).
+  if (backend == Backend::UNSPECIFIED) {
+    backend = GetDefaultBackend();
+  }
   if (backend == Backend::GPU) {
     bool is_text_artisan = false;
     bool has_tflite_audio_encoder = false;

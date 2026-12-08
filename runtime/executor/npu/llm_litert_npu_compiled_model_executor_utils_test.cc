@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>  // IWYU pragma: keep  // NOLINT: Required for path manipulation.
 #include <limits>
 #include <memory>
 #include <optional>
@@ -48,12 +49,16 @@
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+#include "litert/cc/options/litert_apple_coreai_options.h"  // from @litert  // IWYU pragma: keep
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include "litert/test/matchers.h"  // from @litert
 #include "runtime/components/model_resources.h"
 #include "runtime/components/random_state.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
 #include "runtime/executor/llm_executor_io_types.h"
+#include "runtime/executor/llm_executor_processed_tokens.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_litert_npu_compiled_model_executor.h"
 #include "runtime/executor/npu/llm_litert_npu_embedder.h"
@@ -697,6 +702,33 @@ TEST_F(ExecutorUtilsTest, ResolveGraphLayout_UniformNoRingbuffer) {
   EXPECT_FALSE(layout.local_cache_length.has_value());
   EXPECT_EQ(layout.sliding_window_size, 512);
 }
+
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+TEST_F(ExecutorUtilsTest, CreateLiteRtNpuOptions_SetsAppleCoreAiOptions) {
+  ASSERT_OK_AND_ASSIGN(auto model_assets, ModelAssets::Create("dummy_model"));
+  ASSERT_OK_AND_ASSIGN(
+      auto settings, LlmExecutorSettings::CreateDefault(std::move(model_assets),
+                                                        Backend::NPU));
+  const std::string cache_dir =
+      (std::filesystem::path(::testing::TempDir()) / "aot_npu_cache").string();
+  settings.SetCacheDir(cache_dir);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto options,
+      CreateLiteRtNpuOptions(settings, /*is_dynamic_model=*/false));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto& coreai_options,
+      options.GetOptions<::litert::apple_coreai::AppleCoreAiOptions>());
+  EXPECT_THAT(coreai_options.GetComputeUnit(),
+              ::testing::litert::IsOkAndHolds(
+                  ::litert::apple_coreai::AppleCoreAiOptions::ComputeUnit::
+                      kNeuralEngine));
+  EXPECT_THAT(coreai_options.GetModelCacheDirectory(),
+              ::testing::litert::IsOkAndHolds(cache_dir));
+  EXPECT_THAT(coreai_options.GetKeepModelCache(),
+              ::testing::litert::IsOkAndHolds(true));
+}
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 
 // Builds a drafter-like model with one signature per entry of `signatures`
 // (signature key -> context size). Every signature has the inputs
@@ -2018,6 +2050,77 @@ class LlmLiteRtNpuCloneContextTest : public DrafterContextTest {
       const ::litert::TensorBuffer& float_logits, RandomState* random_state) {
     return executor.SampleFromFloatLogits(float_logits, random_state);
   }
+
+  static ProcessedTokens& MutableProcessedTokens(
+      LlmLiteRtNpuCompiledModelExecutor& executor) {
+    return executor.processed_tokens_;
+  }
+
+  static int& MutableActiveContextGroupIndex(
+      LlmLiteRtNpuCompiledModelExecutor& executor) {
+    return executor.active_context_group_index_;
+  }
+
+  // A context group with a `kv_cache_k_0` / `kv_cache_v_0` KV cache of
+  // `seq_len` entries, filled with `value`.
+  NpuContextGroup MakeKVCacheGroup(int seq_len, int16_t value) {
+    constexpr int kHeadDim = 2;
+    NpuContextGroup group;
+    group.context_size = seq_len;
+    group.input_kv_cache_buffers.emplace(
+        "kv_cache_k_0", CreateTensorBufferWithDims(
+                            std::vector<int16_t>(seq_len * kHeadDim, value),
+                            ElementType::Int16, {1, 1, seq_len, kHeadDim}));
+    group.input_kv_cache_buffers.emplace(
+        "kv_cache_v_0", CreateTensorBufferWithDims(
+                            std::vector<int16_t>(seq_len * kHeadDim, value),
+                            ElementType::Int16, {1, 1, kHeadDim, seq_len}));
+    group.layout =
+        NpuGraphLayout::Resolve(/*prefill_chunk_size=*/2, seq_len,
+                                group.input_kv_cache_buffers, nullptr);
+    InferenceContext& ctx = group.text_decoder_inference_context;
+    for (absl::string_view name : {"kv_cache_k_0", "kv_cache_v_0"}) {
+      auto prefill_dup = group.input_kv_cache_buffers.at(name).Duplicate();
+      ABSL_CHECK(prefill_dup.HasValue());
+      ctx.prefill_input_buffers.insert_or_assign(name, std::move(*prefill_dup));
+      auto decode_dup = group.input_kv_cache_buffers.at(name).Duplicate();
+      ABSL_CHECK(decode_dup.HasValue());
+      ctx.decode_input_buffers.insert_or_assign(name, std::move(*decode_dup));
+    }
+    return group;
+  }
+
+  // Returns whether all the entries of the KV cache buffer `name` of context
+  // group `index` are `value`.
+  static bool KVCacheIs(LlmLiteRtNpuCompiledModelExecutor& executor, int index,
+                        absl::string_view name, int16_t value) {
+    auto& buffer =
+        MutableContextGroup(executor, index).input_kv_cache_buffers.at(name);
+    auto size = buffer.PackedSize();
+    ABSL_CHECK(size.HasValue());
+    auto lock = TensorBufferScopedLock::Create<int16_t>(
+        buffer, TensorBuffer::LockMode::kRead);
+    ABSL_CHECK(lock.HasValue());
+    for (size_t i = 0; i < *size / sizeof(int16_t); ++i) {
+      if (lock->second[i] != value) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static void FillKVCache(LlmLiteRtNpuCompiledModelExecutor& executor,
+                          int index, int16_t value) {
+    for (auto& [name, buffer] :
+         MutableContextGroup(executor, index).input_kv_cache_buffers) {
+      auto size = buffer.PackedSize();
+      ABSL_CHECK(size.HasValue());
+      auto lock = TensorBufferScopedLock::Create<int16_t>(
+          buffer, TensorBuffer::LockMode::kWrite);
+      ABSL_CHECK(lock.HasValue());
+      std::fill_n(lock->second, *size / sizeof(int16_t), value);
+    }
+  }
 };
 
 namespace {
@@ -2269,6 +2372,57 @@ TEST_F(LlmLiteRtNpuCloneContextTest,
       int greedy_token,
       SampleFromFloatLogits(*executor, logits, /*random_state=*/nullptr));
   EXPECT_EQ(greedy_token, 5);
+}
+
+// A context restored at a step before its processed tokens (those of a clone
+// that shares it and went ahead) keeps the KV cache entries of all the
+// processed tokens, which the clone switches to later (`UpdateRuntimeState`):
+// here at step 0, which must not clear the KV cache.
+TEST_F(LlmLiteRtNpuCloneContextTest,
+       RestoreBeforeProcessedTokensAtStepZeroKeepsKVCache) {
+  std::vector<NpuContextGroup> groups;
+  groups.push_back(MakeKVCacheGroup(/*seq_len=*/4, /*value=*/10));
+  std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor> executor =
+      MakeExecutor(std::move(groups), {4}, /*current_step=*/3);
+  MutableProcessedTokens(*executor).AddProcessedTokens({1, 2, 3});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmContext> context,
+                       executor->CloneContext());
+  // The source of the clone was at step 0.
+  context->runtime_state().current_step = 0;
+  FillKVCache(*executor, /*index=*/0, /*value=*/99);
+
+  ASSERT_OK(executor->RestoreContext(std::move(context)));
+  EXPECT_THAT(executor->GetCurrentStep(), IsOkAndHolds(0));
+  EXPECT_TRUE(KVCacheIs(*executor, 0, "kv_cache_k_0", 10));
+  EXPECT_TRUE(KVCacheIs(*executor, 0, "kv_cache_v_0", 10));
+  ASSERT_OK_AND_ASSIGN(const ProcessedTokens* processed_tokens,
+                       executor->GetProcessedTokens());
+  EXPECT_EQ(processed_tokens->TokenCount(), 3);
+}
+
+// Same, with context sizes: the context group is chosen for the processed
+// tokens, not for the step, so that the entries after the smaller context size
+// are not dropped.
+TEST_F(LlmLiteRtNpuCloneContextTest,
+       RestoreBeforeProcessedTokensSelectsContextGroupForProcessedTokens) {
+  std::vector<NpuContextGroup> groups;
+  groups.push_back(MakeKVCacheGroup(/*seq_len=*/2, /*value=*/20));
+  groups.push_back(MakeKVCacheGroup(/*seq_len=*/4, /*value=*/10));
+  std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor> executor =
+      MakeExecutor(std::move(groups), {2, 4}, /*current_step=*/3);
+  MutableActiveContextGroupIndex(*executor) = 1;
+  MutableProcessedTokens(*executor).AddProcessedTokens({1, 2, 3});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmContext> context,
+                       executor->CloneContext());
+  // The source of the clone was at a step that fits the smaller context size.
+  context->runtime_state().current_step = 1;
+  FillKVCache(*executor, /*index=*/1, /*value=*/99);
+
+  ASSERT_OK(executor->RestoreContext(std::move(context)));
+  EXPECT_THAT(executor->GetCurrentStep(), IsOkAndHolds(1));
+  EXPECT_EQ(MutableActiveContextGroupIndex(*executor), 1);
+  EXPECT_TRUE(KVCacheIs(*executor, 1, "kv_cache_k_0", 10));
+  EXPECT_TRUE(KVCacheIs(*executor, 1, "kv_cache_v_0", 10));
 }
 
 // Builds a synthetic MTP drafter model with a separate `rope_cos` [1, 1, 8]

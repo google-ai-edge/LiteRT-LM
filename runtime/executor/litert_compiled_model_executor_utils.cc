@@ -25,6 +25,9 @@
 #include <memory>
 #include <optional>
 #include <string>
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+#include <system_error>  // NOLINT
+#endif                   // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include <utility>
 #include <variant>
 #include <vector>
@@ -65,12 +68,17 @@
 #include "litert/cc/options/litert_mediatek_options.h"  // from @litert
 #include "litert/cc/options/litert_qualcomm_options.h"  // from @litert
 #endif  // !defined(LITERT_DISABLE_NPU)
+#include "runtime/components/embedding_lookup/embedding_lookup_end_of_multi_modal.h"
 #include "runtime/components/embedding_lookup/embedding_lookup_manager.h"
 #include "runtime/components/embedding_lookup/embedding_lookup_text.h"
 #include "runtime/components/model_resources.h"
 #include "runtime/executor/executor_stats.h"
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/util/status_macros.h"  // IWYU pragma: keep NOLINT
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+#include "litert/cc/options/litert_apple_coreai_options.h"  // from @litert
+#include "litert/tools/flags/vendors/apple_coreai_flags.h"  // from @litert
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include "runtime/components/model_resources_litert_lm.h"  // IWYU pragma: keep
 #include "runtime/components/model_resources_task.h"
 #include "runtime/executor/executor_settings_base.h"
@@ -572,7 +580,7 @@ GetOptimizedPrefillWorkGroups(
       return pair.first > max_prefill_sequence_length.value();
     });
     if (available_runner_set.empty()) {
-      return absl::FailedPreconditionError(absl::StrCat(
+      return ContextLimitReachedError(absl::StrCat(
           "Chosen prefill work group size exceeds available state entries (",
           max_prefill_sequence_length.value(), ")."));
     }
@@ -685,7 +693,7 @@ GetOptimizedPrefillWorkGroups(
   }
 
   if (input_length > 0) {
-    return absl::FailedPreconditionError(
+    return ContextLimitReachedError(
         absl::StrCat("Prefill input length exceeds available state entries "
                      "(remaining capacity: ",
                      max_prefill_sequence_length.value_or(0), ")."));
@@ -1290,6 +1298,64 @@ absl::Status SetNpuOptions(const NpuOptions& npu_options,
 }
 #endif  // !defined(LITERT_DISABLE_NPU)
 
+#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+namespace {
+
+litert::apple_coreai::AppleCoreAiOptions::ComputeUnit ToLiteRtComputeUnit(
+    AppleCoreAiComputeUnit compute_unit) {
+  using ComputeUnit = litert::apple_coreai::AppleCoreAiOptions::ComputeUnit;
+  switch (compute_unit) {
+    case AppleCoreAiComputeUnit::AUTO:
+      return ComputeUnit::kAuto;
+    case AppleCoreAiComputeUnit::CPU:
+      return ComputeUnit::kCpu;
+    case AppleCoreAiComputeUnit::GPU:
+      return ComputeUnit::kGpu;
+    case AppleCoreAiComputeUnit::NEURAL_ENGINE:
+      return ComputeUnit::kNeuralEngine;
+  }
+  return ComputeUnit::kNeuralEngine;
+}
+
+}  // namespace
+
+absl::Status SetAppleCoreAiOptions(
+    const ExecutorSettingsBase& executor_settings, litert::Options& options) {
+  LITERT_ASSIGN_OR_RETURN(
+      auto& apple_options,
+      options.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+  LITERT_RETURN_IF_ERROR(apple_options.SetComputeUnit(ToLiteRtComputeUnit(
+      executor_settings.GetAppleCoreAiComputeUnit().value_or(
+          AppleCoreAiComputeUnit::NEURAL_ENGINE))));
+  if (const std::string& cache_dir = executor_settings.GetCacheDir();
+      !cache_dir.empty() && cache_dir != ":nocache") {
+    LITERT_RETURN_IF_ERROR(apple_options.SetModelCacheDirectory(cache_dir));
+    LITERT_RETURN_IF_ERROR(apple_options.SetKeepModelCache(true));
+  } else {
+    LITERT_RETURN_IF_ERROR(apple_options.SetKeepModelCache(false));
+  }
+  LITERT_RETURN_IF_ERROR(
+      litert::apple_coreai::UpdateAppleCoreAiOptionsFromFlags(apple_options));
+  LITERT_ASSIGN_OR_RETURN(const absl::string_view model_cache_dir,
+                          apple_options.GetModelCacheDirectory());
+  if (!model_cache_dir.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(std::string(model_cache_dir), ec);
+    if (ec) {
+      return absl::InternalError(
+          absl::StrCat("Failed to create Apple CoreAI model cache directory '",
+                       model_cache_dir, "': ", ec.message()));
+    }
+  }
+  return absl::OkStatus();
+}
+#else
+absl::Status SetAppleCoreAiOptions(
+    const ExecutorSettingsBase& executor_settings, litert::Options& options) {
+  return absl::OkStatus();
+}
+#endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
+
 absl::Status SetCpuCacheOptions(
     const absl::StatusOr<
         std::variant<std::string, std::shared_ptr<litert::lm::ScopedFile>>>&
@@ -1589,19 +1655,32 @@ absl::Status InitializeEmbeddingLookups(
     std::unique_ptr<EmbeddingLookupManager>& embedding_lookup,
     std::unique_ptr<EmbeddingLookupManager>& per_layer_embedding_lookup) {
   absl::flat_hash_map<int, const Model*> end_of_multi_modal_embedding_models;
-  if (resources.HasTFLiteModel(proto::LlmMetadata::TF_LITE_END_OF_AUDIO)) {
-    ABSL_ASSIGN_OR_RETURN(
-        const Model* end_of_audio_model,
-        resources.GetTFLiteModel(proto::LlmMetadata::TF_LITE_END_OF_AUDIO));
+  absl::flat_hash_map<int, EndOfMultiModalEmbedding::ExternalWeightConfig>
+      end_of_multi_modal_external_weights;
+  struct EndOfMultiModalModel {
+    proto::LlmMetadata::TfLiteModelType model_type;
+    int end_token;
+  };
+  constexpr std::array<EndOfMultiModalModel, 2> kEndOfMultiModalModels = {{
+      {proto::LlmMetadata::TF_LITE_END_OF_AUDIO, ExecutorAudioData::kEndToken},
+      {proto::LlmMetadata::TF_LITE_END_OF_VISION,
+       ExecutorVisionData::kEndToken},
+  }};
+  for (const auto& [model_type, end_token] : kEndOfMultiModalModels) {
+    if (!resources.HasTFLiteModel(model_type)) {
+      continue;
+    }
+    ABSL_ASSIGN_OR_RETURN(const Model* end_of_multi_modal_model,
+                          resources.GetTFLiteModel(model_type));
     end_of_multi_modal_embedding_models.insert(
-        {ExecutorAudioData::kEndToken, end_of_audio_model});
-  }
-  if (resources.HasTFLiteModel(proto::LlmMetadata::TF_LITE_END_OF_VISION)) {
-    ABSL_ASSIGN_OR_RETURN(
-        const Model* end_of_vision_model,
-        resources.GetTFLiteModel(proto::LlmMetadata::TF_LITE_END_OF_VISION));
-    end_of_multi_modal_embedding_models.insert(
-        {ExecutorVisionData::kEndToken, end_of_vision_model});
+        {end_token, end_of_multi_modal_model});
+    ABSL_ASSIGN_OR_RETURN(auto external_weights,
+                          GetExternalWeightResources(resources, model_type));
+    end_of_multi_modal_external_weights.emplace(
+        end_token, EndOfMultiModalEmbedding::ExternalWeightConfig{
+                       std::move(external_weights.scoped_file),
+                       std::move(external_weights.sections),
+                       resources.GetWeightInMemoryMap(model_type)});
   }
 
   if (resources.HasTFLiteModel(proto::LlmMetadata::TF_LITE_EMBEDDER)) {
@@ -1620,7 +1699,8 @@ absl::Status InitializeEmbeddingLookups(
             std::move(external_weights.scoped_file),
             std::move(external_weights.sections),
             resources.GetWeightInMemoryMap(
-                proto::LlmMetadata::TF_LITE_EMBEDDER)));
+                proto::LlmMetadata::TF_LITE_EMBEDDER),
+            std::move(end_of_multi_modal_external_weights)));
   }
 
   // Create per layer embedding lookups from the resources.

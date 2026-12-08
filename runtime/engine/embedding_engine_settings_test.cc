@@ -43,6 +43,31 @@ TEST(EmbeddingEngineSettingsTest, CreateDefaultBasic) {
   EXPECT_FALSE(settings.GetAudioExecutorSettings().has_value());
 }
 
+TEST(EmbeddingEngineSettingsTest, CreateDefaultWithoutBackendUsesCpu) {
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create("test_embedding_model.tflite"));
+  ASSERT_OK_AND_ASSIGN(auto settings,
+                       EmbeddingEngineSettings::CreateDefault(model_assets));
+
+  EXPECT_THAT(settings.GetMainExecutorSettings().GetBackend(),
+              Eq(Backend::CPU));
+  EXPECT_FALSE(settings.GetVisionExecutorSettings().has_value());
+  EXPECT_FALSE(settings.GetAudioExecutorSettings().has_value());
+}
+
+TEST(EmbeddingEngineSettingsTest,
+     CreateDefaultUnspecifiedBackendResolvesToDefaultBackend) {
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create("test_embedding_model.tflite"));
+  ASSERT_OK_AND_ASSIGN(auto settings, EmbeddingEngineSettings::CreateDefault(
+                                          model_assets, Backend::UNSPECIFIED));
+
+  EXPECT_THAT(settings.GetMainExecutorSettings().GetBackend(),
+              Eq(GetDefaultBackend()));
+  EXPECT_THAT(settings.GetMainExecutorSettings().GetBackend(),
+              Eq(Backend::CPU));
+}
+
 TEST(EmbeddingEngineSettingsTest, CreateDefaultMultimodal) {
   ASSERT_OK_AND_ASSIGN(
       auto model_assets,

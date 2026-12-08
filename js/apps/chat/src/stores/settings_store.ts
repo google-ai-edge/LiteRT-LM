@@ -210,6 +210,32 @@ export const LEGACY_MODEL_PATHS = new Map(
       ];
     }));
 
+/**
+ * Returns a model's key in `ModelLoaderService.cachedModels`,
+ * `downloadProgresses` and `downloadSpeeds`: its normalized URL, which is also
+ * its key in the cache. File names aren't unique: many Hugging Face repos name
+ * their model `model.litertlm`.
+ */
+export function getModelKey(path: string): string {
+  try {
+    return new URL(path).href;
+  } catch {
+    return path;
+  }
+}
+
+/**
+ * Formats cached or model weight byte counts consistently across per-row size
+ * badges, model metadata, and the dropdown footer total.
+ */
+export function formatCachedBytes(bytes: number): string {
+  if (bytes <= 0) return '0.00 GB';
+  if (bytes >= 1e7) return `${(bytes / 1e9).toFixed(2)} GB`;
+  if (bytes >= 1e4) return `${(bytes / 1e6).toFixed(2)} MB`;
+  if (bytes >= 1e3) return `${(bytes / 1e3).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
 /** Returns the path that replaced a default model's old path, if it is one. */
 export function migrateModelPath(path: string): string {
   return LEGACY_MODEL_PATHS.get(path) ?? path;
@@ -218,11 +244,12 @@ export function migrateModelPath(path: string): string {
 /** Finds a built-in, custom, or local-directory model by path. */
 export function findModel(
     models: ModelLists, path: string): CustomModel|undefined {
+  const targetKey = getModelKey(path);
   return [
     ...MODELS,
     ...(models.customModels ?? []),
     ...(models.localDirModels ?? []),
-  ].find(m => m.path === path);
+  ].find(m => getModelKey(m.path) === targetKey);
 }
 
 /**
@@ -577,6 +604,44 @@ export function getMediaUiCopy(
   return MEDIA_UI_COPY[key];
 }
 
+function parseCustomModelList(raw: unknown): CustomModel[]|undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const valid: CustomModel[] = [];
+  for (const item of raw) {
+    const parsed = CustomModelSchema.safeParse(item);
+    if (parsed.success) {
+      valid.push(parsed.data);
+    }
+  }
+  return valid;
+}
+
+function isRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+function salvagePartialSettings(raw: unknown): Partial<Settings>|null {
+  if (!isRecord(raw)) return null;
+  const {shape} = SettingsSchema;
+  const salvaged: Record<string, unknown> = {};
+  for (const key of Object.keys(shape) as Array<keyof Settings>) {
+    if (key === 'customModels' || key === 'localDirModels') {
+      const models = parseCustomModelList(raw[key]);
+      if (models !== undefined) {
+        salvaged[key] = models;
+      }
+      continue;
+    }
+    const val = raw[key];
+    if (val === undefined) continue;
+    const parsed = shape[key].safeParse(val);
+    if (parsed.success) {
+      salvaged[key] = parsed.data;
+    }
+  }
+  return salvaged as Partial<Settings>;
+}
+
 /** Store for managing inference configuration and persistence. */
 export class SettingsStore implements Settings {
   // Active model configuration parameters
@@ -644,8 +709,16 @@ export class SettingsStore implements Settings {
       if (data) {
         const parsed = JSON.parse(data);
         const result = PartialSettingsSchema.safeParse(parsed);
+        let validated: Partial<Settings>|null = null;
         if (result.success) {
-          const validated = result.data;
+          validated = result.data;
+        } else {
+          console.warn(
+              '[LiteRT-LM] Invalid fields in LocalStorage settings; salvaging valid entries:',
+              result.error);
+          validated = salvagePartialSettings(parsed);
+        }
+        if (validated) {
           this.selectedModelPath = migrateModelPath(
               validated.selectedModelPath ?? this.selectedModelPath);
           this.contextLength = validated.contextLength ?? this.contextLength;
@@ -672,10 +745,6 @@ export class SettingsStore implements Settings {
           this.customModels = validated.customModels ?? [];
           this.localDirModels = validated.localDirModels ?? [];
           coerceGpuOnlyTextBackend(this);
-        } else {
-          console.warn(
-              '[LiteRT-LM] Invalid settings in LocalStorage, using defaults:',
-              result.error);
         }
       }
     } catch (e) {
@@ -750,8 +819,9 @@ export function selectCustomModel(
         'customModels'|'selectedModelPath'|'saveSettings'|'textBackend'>&
     Partial<Pick<SettingsStore, 'localDirModels'>>,
     model: CustomModel) {
-  if (!MODELS.some(m => m.path === model.path) &&
-      !settings.customModels.some(m => m.path === model.path)) {
+  const modelKey = getModelKey(model.path);
+  if (!MODELS.some(m => getModelKey(m.path) === modelKey) &&
+      !settings.customModels.some(m => getModelKey(m.path) === modelKey)) {
     settings.customModels = [...settings.customModels, model];
   }
   settings.selectedModelPath = model.path;

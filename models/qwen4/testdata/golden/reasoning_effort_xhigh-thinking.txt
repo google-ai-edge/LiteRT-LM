@@ -1,0 +1,6 @@
+<|im_start|>system
+Reasoning effort is set to xhigh.<|im_end|>
+<|im_start|>user
+Summarize gravity in one sentence.<|im_end|>
+<|im_start|>assistant
+<think>

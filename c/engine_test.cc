@@ -452,6 +452,42 @@ TEST(EngineCTest, CreateSettingsWithInvalidVisionBackend) {
   ASSERT_EQ(settings, nullptr);
 }
 
+TEST(EngineCTest, CreateSettingsWithNullBackendUsesEngineDefault) {
+  const std::string task_path = "test_model_path_1";
+  EngineSettingsPtr settings(
+      CreateEngineSettings(task_path.c_str(), /* backend_str */ nullptr,
+                           /* vision_backend_str */ nullptr,
+                           /* audio_backend_str */ nullptr),
+      &litert_lm_engine_settings_delete);
+  ASSERT_NE(settings, nullptr);
+  EXPECT_EQ(settings->settings->GetMainExecutorSettings().GetBackend(),
+            litert::lm::Backend::CPU);
+  EXPECT_FALSE(settings->settings->GetVisionExecutorSettings().has_value());
+  EXPECT_FALSE(settings->settings->GetAudioExecutorSettings().has_value());
+}
+
+TEST(EngineCTest, CreateSettingsWithEmptyBackendUsesEngineDefault) {
+  const std::string task_path = "test_model_path_1";
+  EngineSettingsPtr settings(
+      CreateEngineSettings(task_path.c_str(), /* backend_str */ "",
+                           /* vision_backend_str */ nullptr,
+                           /* audio_backend_str */ nullptr),
+      &litert_lm_engine_settings_delete);
+  ASSERT_NE(settings, nullptr);
+  EXPECT_EQ(settings->settings->GetMainExecutorSettings().GetBackend(),
+            litert::lm::Backend::CPU);
+}
+
+TEST(EngineCTest, CreateSettingsWithInvalidBackendFails) {
+  const std::string task_path = "test_model_path_1";
+  EngineSettingsPtr settings(
+      CreateEngineSettings(task_path.c_str(), "dummy_backend",
+                           /* vision_backend_str */ nullptr,
+                           /* audio_backend_str */ nullptr),
+      &litert_lm_engine_settings_delete);
+  EXPECT_EQ(settings, nullptr);
+}
+
 TEST(EngineCTest, SetCacheDir) {
   const std::string task_path = "test_model_path_1";
   EngineSettingsPtr settings(
@@ -956,6 +992,21 @@ TEST(EngineCTest, CreateSettingsFromRawFileDescriptor) {
                    .GetModelAssets()
                    .GetPath()
                    .ok());
+}
+
+TEST(EngineCTest, CreateSettingsFromRawFileDescriptorWithNullBackend) {
+  const std::string task_path = GetTestdataPath(
+      "litert_lm/runtime/testdata/test_lm_new_metadata.task");
+  int fd = open(task_path.c_str(), O_RDONLY);
+  ASSERT_GE(fd, 0);
+  EngineSettingsPtr settings(
+      CreateEngineSettingsFromFd(fd, /* backend_str */ nullptr,
+                                 /* vision_backend_str */ nullptr,
+                                 /* audio_backend_str */ nullptr),
+      &litert_lm_engine_settings_delete);
+  ASSERT_NE(settings, nullptr);
+  EXPECT_EQ(settings->settings->GetMainExecutorSettings().GetBackend(),
+            litert::lm::Backend::CPU);
 }
 
 TEST(EngineCTest, CreateSessionConfigWithSamplerParams) {

@@ -35,6 +35,7 @@
 #include "runtime/conversation/model_data_processor/gemma3_data_processor_config.h"
 #include "runtime/engine/io_types.h"
 #include "runtime/executor/executor_stats.h"
+#include "runtime/util/status_macros.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 
 namespace litert::lm {
@@ -629,6 +630,25 @@ TEST_F(InternalCallbackTest, InvalidFunctionCall) {
   EXPECT_THAT(status_, StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST_F(InternalCallbackTest, NothingIsSentAfterAnError) {
+  int num_calls = 0;
+  auto callback =
+      CreateInternalCallback(*model_data_processor_, processor_args_, channels_,
+                             [&](absl::StatusOr<Message> message) {
+                               ++num_calls;
+                               status_ = message.status();
+                             });
+
+  callback(Responses(TaskState::kProcessing, {"```tool_code\n"}));
+  callback(Responses(TaskState::kProcessing, {"not a function call"}));
+  callback(Responses(TaskState::kProcessing, {"\n```"}));
+  callback(Responses(TaskState::kProcessing, {"more text"}));
+  callback(Responses(TaskState::kDone));
+
+  EXPECT_EQ(num_calls, 1);
+  EXPECT_THAT(status_, StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 // Verifies that when the system flushes the `complete_message` (e.g. used for
 // capturing history during `async=true` queries), tool call blocks aren't
 // accidentally stripped out as raw channels before the message formatter can
@@ -904,6 +924,38 @@ TEST_F(InternalCallbackTest, MaxNumTokensReachedReturnsError) {
   EXPECT_FALSE(complete_called);
   EXPECT_TRUE(done_);
   EXPECT_THAT(status_, StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_TRUE(IsContextLimitReachedError(status_));
+}
+
+TEST_F(InternalCallbackTest, DependentTaskFailedCarriesPayloadUnlikeFailed) {
+  {
+    auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+    auto callback = CreateInternalCallback(
+        *model_data_processor_, processor_args_, channels_,
+        std::move(user_callback), /*cancel_callback=*/nullptr,
+        /*complete_message_callback=*/[](const Message&) {},
+        /*open_channel_name=*/std::nullopt);
+    callback(Responses(TaskState::kDependentTaskFailed));
+    EXPECT_TRUE(done_);
+    EXPECT_THAT(status_, StatusIs(absl::StatusCode::kInternal));
+    EXPECT_TRUE(IsDependentTaskFailedError(status_));
+    EXPECT_FALSE(IsContextLimitReachedError(status_));
+  }
+
+  done_ = false;
+  status_ = absl::OkStatus();
+  {
+    auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+    auto callback = CreateInternalCallback(
+        *model_data_processor_, processor_args_, channels_,
+        std::move(user_callback), /*cancel_callback=*/nullptr,
+        /*complete_message_callback=*/[](const Message&) {},
+        /*open_channel_name=*/std::nullopt);
+    callback(Responses(TaskState::kFailed));
+    EXPECT_TRUE(done_);
+    EXPECT_THAT(status_, StatusIs(absl::StatusCode::kInternal));
+    EXPECT_FALSE(IsDependentTaskFailedError(status_));
+  }
 }
 
 TEST_F(InternalCallbackTest, MaxNumTokensReachedTreatedAsDoneWhenFlagIsFalse) {

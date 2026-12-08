@@ -26,6 +26,7 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
+#include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/executor/ynnpack_mode.h"
 
@@ -127,6 +128,10 @@ namespace litert::lm {
 // Returns an InvalidArgument error for any other value.
 absl::StatusOr<std::optional<SpeculativeDecodingMode>>
 ParseSpeculativeDecodingFlag(absl::string_view value);
+
+// Applies non-empty `--litert_dispatch_lib_dir` and `--litert_compiler_lib_dir`
+// flag values to `executor_settings`.
+void ApplyLiteRtLibDirFlags(ExecutorSettingsBase& executor_settings);
 
 }  // namespace litert::lm
 
