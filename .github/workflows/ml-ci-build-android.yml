@@ -154,3 +154,45 @@ jobs:
         run: |
           cp bazel-bin/runtime/engine/litert_lm_main litert_lm_main.android_x86_64
           gh release upload "$GH_REF_NAME" litert_lm_main.android_x86_64 --clobber
+
+      # Runs after the x86_64 upload, which reads bazel-bin before this build repoints it.
+      - name: Run bazel build of the CLIs for Android arm64.
+        run: |
+          bazelisk build --config=github_actions_bazel_cache --config=android_arm64 -c opt \
+            //runtime/engine:litert_lm_main \
+            //runtime/engine:litert_lm_advanced_main
+
+      - name: Package the Android arm64 CLIs.
+        run: |
+          rm -rf litert_lm_android_arm64
+          mkdir litert_lm_android_arm64
+          cp bazel-bin/runtime/engine/litert_lm_main \
+            bazel-bin/runtime/engine/litert_lm_advanced_main \
+            litert_lm_android_arm64/
+          tar -czvf litert_lm_android_arm64.tar.gz -C litert_lm_android_arm64 .
+
+      - name: Check the ELF headers of the packaged Android arm64 files.
+        # The x86_64 runner cannot run arm64 binaries.
+        run: |
+          mkdir -p "${RUNNER_TEMP}/litert_lm_android_arm64"
+          tar -xzf litert_lm_android_arm64.tar.gz -C "${RUNNER_TEMP}/litert_lm_android_arm64"
+          cd "${RUNNER_TEMP}/litert_lm_android_arm64"
+          sysroot="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android"
+          for f in *; do
+            readelf -h "$f" | grep 'Machine:.*AArch64'
+            for lib in $(readelf -d "$f" | awk '/\(NEEDED\)/ { gsub(/[][]/, "", $5); print $5 }'); do
+              echo "${f} needs ${lib}"
+              # Only the API-level folders: the top level also holds libc++_shared.so, which phones lack.
+              if [ -z "$(find "$sysroot"/[0-9]* -name "$lib" -print -quit)" ]; then
+                echo "${lib} is not a system library in the NDK sysroot"
+                exit 1
+              fi
+            done
+          done
+
+      - name: Upload the Android arm64 CLIs if new version tag is pushed.
+        if: github.ref_type == 'tag'
+        env:
+          GH_REF_NAME: ${{ github.ref_name }}
+        run: |
+          gh release upload "$GH_REF_NAME" litert_lm_android_arm64.tar.gz --clobber
