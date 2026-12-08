@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/functional/any_invocable.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
@@ -98,20 +99,26 @@ int TryGetMaxNumTokens(const LlmExecutor& executor) {
 
 // Returns the logits of one decode step, which have shape
 // [batch_size, 1, vocab_size], as floats. `float_logits` stores the values when
-// the logits are not float32 or cannot be referenced in place.
+// the logits are not float32 or cannot be referenced in place. When
+// `expected_logits_vocab_size > 0`, validates `vocab_size` against it.
 absl::StatusOr<absl::Span<const float>> GetLogitsAsFloats(
     litert::TensorBuffer& output_logits, int batch_size,
-    std::vector<float>& float_logits) {
+    int expected_logits_vocab_size, std::vector<float>& float_logits) {
   LITERT_ASSIGN_OR_RETURN(auto logits_tensor_type, output_logits.TensorType());
   auto logits_dims = logits_tensor_type.Layout().Dimensions();
-  // Logits dims are {batch, seq, vocab}. For scoring, we expect batch size to
-  // be the same as the input batch size, sequence length to be 1, and vocab
-  // size to be the same as the tokenizer size.
+  // Logits dims are {batch, seq, vocab}, where `vocab` is the full tokenizer
+  // vocabulary size or `output_vocab_token_ids.size()` for a trimmed head.
   RET_CHECK_EQ(logits_dims.size(), 3)
       << "Output logits must have shape [batch, seq, vocab].";
   RET_CHECK_EQ(logits_dims[0], batch_size)
       << "Logits batch size does not match the input batch size.";
   RET_CHECK_EQ(logits_dims[1], 1) << "Scoring expects a single decode step.";
+  if (expected_logits_vocab_size > 0 &&
+      logits_dims[2] != expected_logits_vocab_size) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "output_vocab_token_ids size (", expected_logits_vocab_size,
+        ") does not match model logits dimension (", logits_dims[2], ")."));
+  }
 
   absl::Span<const float> logits_data;
   if (logits_tensor_type.ElementType() == litert::ElementType::Float32) {
@@ -474,14 +481,23 @@ class DecodeOneStep {
   // This function is only supported for external sampling.
   // It computes the log likelihoods for the sampled ids corresponding to the
   // ids of a batch and returns it as a vector of floats.
-  // step_input_ids: The ids corresponding to the input text for the batch.
-  // decoded_ids: The decoded id tensor buffer in which the sampled ids are
-  //              written so that the model uses reference text future step.
-  // Returns: A vector of log likelihoods for the sampled ids.
+  // step_input_ids: Original tokenizer IDs for the batch, written to
+  //                 `decoded_ids` so subsequent decode steps consume reference
+  //                 tokenizer IDs.
+  // step_score_ids: Output logit row indices corresponding to `step_input_ids`
+  //                 (identical to `step_input_ids` unless a trimmed output head
+  //                 is configured).
+  // decoded_ids: The decoded id tensor buffer in which `step_input_ids` are
+  //              written so that the model uses reference text in future steps.
+  // expected_logits_vocab_size: Expected per-batch output logit dimension when
+  //                             scoring against a trimmed output head, or 0 for
+  //                             standard full-vocabulary models.
+  // Returns: A vector of log likelihoods for `step_score_ids`.
   // TODO: b/499304966 - Add tests for the float16 path.
   absl::StatusOr<std::vector<float>> RunScoreStep(
       const float temperature, const std::vector<int>& step_input_ids,
-      litert::TensorBuffer decoded_ids) {
+      absl::Span<const int> step_score_ids, litert::TensorBuffer decoded_ids,
+      int expected_logits_vocab_size) {
     LITERT_ASSIGN_OR_RETURN(auto duplicate_decoded_ids,
                             decoded_ids.Duplicate());
     const ExecutorInputs inputs(
@@ -501,8 +517,9 @@ class DecodeOneStep {
     std::vector<float> float_logits;
     ABSL_ASSIGN_OR_RETURN(
         absl::Span<const float> logits_data,
-        GetLogitsAsFloats(output_logits, batch_size, float_logits));
-    return ComputeLogLikelihood(logits_data, step_input_ids, temperature);
+        GetLogitsAsFloats(output_logits, batch_size, expected_logits_vocab_size,
+                          float_logits));
+    return ComputeLogLikelihood(logits_data, step_score_ids, temperature);
   }
 
  private:
@@ -649,13 +666,50 @@ absl::Status PrefillLastSampledTokens(LlmExecutor& executor,
   return executor.Prefill(inputs, params);
 }
 
+// Maps target tokenizer token IDs to compact output logit row indices.
+absl::StatusOr<std::vector<std::vector<int>>> MapTargetIdsToOutputVocab(
+    absl::Span<const std::vector<int>> target_ids_batch,
+    absl::Span<const int> output_vocab_token_ids) {
+  absl::flat_hash_map<int, int> token_to_row;
+  token_to_row.reserve(output_vocab_token_ids.size());
+  for (int row = 0; row < static_cast<int>(output_vocab_token_ids.size());
+       ++row) {
+    const int token_id = output_vocab_token_ids[row];
+    if (token_id < 0 || !token_to_row.emplace(token_id, row).second) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "output_vocab_token_ids must contain unique non-negative token IDs, "
+          "got: ",
+          token_id));
+    }
+  }
+  std::vector<std::vector<int>> mapped_batch;
+  mapped_batch.reserve(target_ids_batch.size());
+  for (const std::vector<int>& ids : target_ids_batch) {
+    std::vector<int> mapped_ids;
+    mapped_ids.reserve(ids.size());
+    for (int token_id : ids) {
+      auto it = token_to_row.find(token_id);
+      if (it == token_to_row.end()) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Target token id ", token_id,
+            " is not present in output_vocab_token_ids."));
+      }
+      mapped_ids.push_back(it->second);
+    }
+    mapped_batch.push_back(std::move(mapped_ids));
+  }
+  return mapped_batch;
+}
+
 // Scores targets that are each a single token with one decode step: they are
 // all next-token candidates at the same step, so they share its logits.
 // `decoded_ids` holds a single candidate.
 absl::StatusOr<Responses> ScoreSingleTokenTargets(
     LlmExecutor& executor, std::vector<std::vector<int>> target_ids,
     const float temperature, litert::TensorBuffer decoded_ids,
-    bool store_token_lengths) {
+    bool store_token_lengths,
+    absl::Span<const std::vector<int>> mapped_target_ids,
+    int expected_logits_vocab_size) {
   const ExecutorInputs inputs(ExecutorTextData(std::move(decoded_ids)),
                               /*vision_data=*/std::nullopt,
                               /*audio_data=*/std::nullopt);
@@ -663,16 +717,20 @@ absl::StatusOr<Responses> ScoreSingleTokenTargets(
   std::vector<float> float_logits;
   ABSL_ASSIGN_OR_RETURN(
       absl::Span<const float> logits_data,
-      GetLogitsAsFloats(output_logits, /*batch_size=*/1, float_logits));
+      GetLogitsAsFloats(output_logits, /*batch_size=*/1,
+                        expected_logits_vocab_size, float_logits));
 
   std::vector<float> scores;
   std::vector<std::vector<float>> token_scores;
   scores.reserve(target_ids.size());
   token_scores.reserve(target_ids.size());
-  for (const std::vector<int>& ids : target_ids) {
+  for (size_t i = 0; i < target_ids.size(); ++i) {
     // Same computation as scoring each target on its own.
-    ABSL_ASSIGN_OR_RETURN(std::vector<float> log_likelihood,
-                          ComputeLogLikelihood(logits_data, ids, temperature));
+    const int score_id = mapped_target_ids.empty() ? target_ids[i][0]
+                                                   : mapped_target_ids[i][0];
+    ABSL_ASSIGN_OR_RETURN(
+        std::vector<float> log_likelihood,
+        ComputeLogLikelihood(logits_data, {score_id}, temperature));
     scores.push_back(log_likelihood[0]);
     token_scores.push_back({log_likelihood[0]});
   }
@@ -1058,7 +1116,8 @@ absl::StatusOr<Responses> Decode(
 absl::StatusOr<Responses> Score(
     LlmExecutor& executor, Tokenizer& tokenizer,
     const std::vector<absl::string_view>& target_texts, const float temperature,
-    litert::TensorBuffer decoded_ids, bool store_token_lengths) {
+    litert::TensorBuffer decoded_ids, bool store_token_lengths,
+    absl::Span<const int> output_vocab_token_ids) {
   const int num_output_candidates = target_texts.size();
   const int max_num_tokens = TryGetMaxNumTokens(executor);
   std::vector<std::vector<int>> ids_for_each_target_in_batch;
@@ -1087,6 +1146,22 @@ absl::StatusOr<Responses> Score(
         " max number of tokens."));
   }
 
+  const int expected_logits_vocab_size =
+      static_cast<int>(output_vocab_token_ids.size());
+  std::vector<std::vector<int>> mapped_ids_for_each_target_in_batch;
+  if (!output_vocab_token_ids.empty()) {
+    if (absl::StatusOr<int> vocab_size = executor.GetVocabSize();
+        vocab_size.ok() && *vocab_size != expected_logits_vocab_size) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "output_vocab_token_ids size (", expected_logits_vocab_size,
+          ") does not match model logits dimension (", *vocab_size, ")."));
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        mapped_ids_for_each_target_in_batch,
+        MapTargetIdsToOutputVocab(ids_for_each_target_in_batch,
+                                  output_vocab_token_ids));
+  }
+
   // Several single-token targets are all scored from one decode step.
   const bool all_targets_single_token = std::all_of(
       ids_for_each_target_in_batch.begin(), ids_for_each_target_in_batch.end(),
@@ -1097,7 +1172,8 @@ absl::StatusOr<Responses> Score(
     if (!decoded_ids_dims.empty() && decoded_ids_dims[0] == 1) {
       return ScoreSingleTokenTargets(
           executor, std::move(ids_for_each_target_in_batch), temperature,
-          std::move(decoded_ids), store_token_lengths);
+          std::move(decoded_ids), store_token_lengths,
+          mapped_ids_for_each_target_in_batch, expected_logits_vocab_size);
     }
   }
 
@@ -1124,22 +1200,30 @@ absl::StatusOr<Responses> Score(
   // perplexity.
   std::vector<int> decoded_ids_for_each_target_in_batch(num_output_candidates,
                                                         0);
+  std::vector<int> score_ids_for_each_target_in_batch(num_output_candidates, 0);
   for (int i = 0; i < max_num_tokens_of_target_texts; ++i) {
     for (int j = 0; j < num_output_candidates; ++j) {
       const int size_of_jth_target = ids_for_each_target_in_batch[j].size();
       if (i < size_of_jth_target) {
         decoded_ids_for_each_target_in_batch[j] =
             ids_for_each_target_in_batch[j][i];
+        score_ids_for_each_target_in_batch[j] =
+            mapped_ids_for_each_target_in_batch.empty()
+                ? ids_for_each_target_in_batch[j][i]
+                : mapped_ids_for_each_target_in_batch[j][i];
       } else {
         // Pad the target with a null token. Ignore the result at this step.
         decoded_ids_for_each_target_in_batch[j] = 0;
+        score_ids_for_each_target_in_batch[j] = 0;
       }
     }
     LITERT_ASSIGN_OR_RETURN(auto decoded_ids_copy, decoded_ids.Duplicate());
     ABSL_ASSIGN_OR_RETURN(std::vector<float> step_log_likelihoods,
                           run_one_step->RunScoreStep(
                               temperature, decoded_ids_for_each_target_in_batch,
-                              std::move(decoded_ids_copy)));
+                              score_ids_for_each_target_in_batch,
+                              std::move(decoded_ids_copy),
+                              expected_logits_vocab_size));
     for (int j = 0; j < num_output_candidates; ++j) {
       const int size_of_jth_target = ids_for_each_target_in_batch[j].size();
       // Only add the log likelihood of the non-padded tokens to the score.

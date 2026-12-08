@@ -1229,6 +1229,16 @@ absl::Status ThreadedExecutionManager::AddDecodeTask(
       return;
     }
 
+    if (!session_info->session_config.GetOutputVocabTokenIds().empty()) {
+      FinishTaskAndLogErrors(
+          task_id,
+          absl::FailedPreconditionError(
+              "Generative decoding is not supported when "
+              "output_vocab_token_ids is set; use RunTextScoring instead."),
+          std::move(callback));
+      return;
+    }
+
     auto llm_executor = resource_manager_->AcquireExecutorWithContextHandler(
         session_info->context_handler);
     if (!llm_executor.ok()) {
@@ -1510,7 +1520,8 @@ absl::Status ThreadedExecutionManager::AddTextScoringTask(
     auto temperature = 1.0f;
     auto responses = Tasks::Score(
         *llm_executor.value(), *tokenizer_, target_text, temperature,
-        std::move(decoded_ids_buffer.Value()), store_token_lengths);
+        std::move(decoded_ids_buffer.Value()), store_token_lengths,
+        session_info->session_config.GetOutputVocabTokenIds());
 
     if (cancelled != nullptr && cancelled->load()) {
       responses = Responses(TaskState::kCancelled);

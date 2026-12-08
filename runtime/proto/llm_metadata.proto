@@ -315,4 +315,12 @@ message LlmMetadata {
   // Configuration for parsing tool/function calls from model outputs.
   // Currently only supported when `llm_model_type` is `generic_model`.
   optional ToolCallConfig tool_call_config = 15;
+
+  // Optional ordered list of unique, non-negative tokenizer token IDs
+  // corresponding to the output logit rows of a trimmed output head. When
+  // non-empty, `ids_size()` must match the model's output logits dimension,
+  // row `i` corresponds to tokenizer token ID `ids(i)`, text scoring
+  // normalizes log-probabilities conditionally over `ids` only, and generative
+  // decoding fails with `FAILED_PRECONDITION`.
+  TokenIds output_vocab_token_ids = 16;
 }

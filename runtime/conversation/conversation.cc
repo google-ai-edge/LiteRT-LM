@@ -913,6 +913,12 @@ absl::Status Conversation::SendMessageAsync(
   if (!message.is_object()) {
     return absl::InvalidArgumentError("Message must be a JSON object.");
   }
+  if (!optional_args.has_pending_message &&
+      !session_->GetSessionConfig().GetOutputVocabTokenIds().empty()) {
+    return absl::FailedPreconditionError(
+        "Generative decoding is not supported when output_vocab_token_ids is "
+        "set; use RunTextScoring instead.");
+  }
   ABSL_RETURN_IF_ERROR(
       ValidateVisualTokenBudgetForEngine(optional_args, engine_));
 

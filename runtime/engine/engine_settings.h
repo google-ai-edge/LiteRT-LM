@@ -311,6 +311,11 @@ class SessionConfig {
   void SetSuppressTokensConfig(
       const SuppressTokensConfig& suppress_tokens_config);
 
+  // Ordered tokenizer token IDs corresponding to each row of a trimmed output
+  // logits head (empty for standard full-vocabulary models).
+  const std::vector<int>& GetOutputVocabTokenIds() const;
+  void SetOutputVocabTokenIds(std::vector<int> output_vocab_token_ids);
+
   // Whether to apply the basic prompt templates in the session.
   bool GetApplyPromptTemplateInSession() const {
     return apply_prompt_template_in_session_;
@@ -422,6 +427,10 @@ class SessionConfig {
   // assets (if present).
   SuppressTokensConfig suppress_tokens_config_ =
       SuppressTokensConfig::Default();
+
+  // Optional mapping from compact output logit row index to tokenizer token ID
+  // for models with a trimmed output head.
+  std::vector<int> output_vocab_token_ids_;
 
   // The number of output candidates to generate. Default value is 1 and setting
   // it to a value greater than 1 will require the model to support batching.
