@@ -651,6 +651,7 @@ cc_library(
     srcs = ["litert_util.cc"],
     hdrs = ["litert_util.h"],
     deps = [
+        ":file_util",
         ":litert_lm_loader",
         ":logging",
         ":nvidia_dispatch_library",
