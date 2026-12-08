@@ -17,7 +17,7 @@ diff --git ml_drift/common/gpu_info.cc ml_drift/common/gpu_info.cc
 +    }
 +    return 128;
 +  }
-+  if (gpu_info.IsDesktopGpu()) {
++  if (gpu_info.IsIntel() || gpu_info.IsAMD() || gpu_info.IsNvidia()) {
 +    return 128;
 +  }
 +  return 31;
