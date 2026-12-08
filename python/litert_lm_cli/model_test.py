@@ -396,6 +396,32 @@ class ModelTest(parameterized.TestCase):
     else:
       mock_echo.assert_not_called()
 
+  @parameterized.parameters(True, False)
+  def test_gpu_enable_metal_residency_set_override_sets_and_restores(
+      self, value
+  ):
+    flags = litert_lm.ExperimentalFlags
+    self.assertIsNone(flags.gpu_enable_metal_residency_set)
+    with model.gpu_enable_metal_residency_set_override(value):
+      self.assertIs(flags.gpu_enable_metal_residency_set, value)
+    self.assertIsNone(flags.gpu_enable_metal_residency_set)
+
+  def test_gpu_enable_metal_residency_set_override_none_keeps_value(self):
+    flags = litert_lm.ExperimentalFlags
+    with mock.patch.object(flags, "gpu_enable_metal_residency_set", True):
+      with model.gpu_enable_metal_residency_set_override(None):
+        self.assertIs(flags.gpu_enable_metal_residency_set, True)
+        # Exiting a no-op override must not clobber changes made inside.
+        flags.gpu_enable_metal_residency_set = False
+      self.assertIs(flags.gpu_enable_metal_residency_set, False)
+
+  def test_gpu_enable_metal_residency_set_override_restores_on_error(self):
+    flags = litert_lm.ExperimentalFlags
+    with self.assertRaises(ValueError):
+      with model.gpu_enable_metal_residency_set_override(True):
+        raise ValueError("engine creation failed")
+    self.assertIsNone(flags.gpu_enable_metal_residency_set)
+
 
 class ParseBackendWithConfigTest(parameterized.TestCase):
 

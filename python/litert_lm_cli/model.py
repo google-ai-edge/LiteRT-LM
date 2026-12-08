@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import glob
 import importlib.util
@@ -450,6 +451,36 @@ def resolve_ringbuffers_local_attention(
     )
     return True
   return None
+
+
+@contextlib.contextmanager
+def gpu_enable_metal_residency_set_override(
+    value: bool | None,
+) -> collections.abc.Iterator[None]:
+  """Sets `ExperimentalFlags.gpu_enable_metal_residency_set` within the block.
+
+  The flag is read when a `litert_lm.Engine` or `litert_lm.Benchmark` is
+  created, so create it inside the block. The previous value is restored on
+  exit, so a value resolved for one model doesn't leak into engines created
+  later for other models (e.g. by `serve`). Note: this mutates a process-global
+  class attribute without a lock and is not thread-safe.
+
+  Args:
+    value: The resolved CLI/config value. If None, the flag is left unchanged.
+
+  Yields:
+    None.
+  """
+  if value is None:
+    yield
+    return
+  flags = litert_lm.ExperimentalFlags
+  previous = flags.gpu_enable_metal_residency_set
+  flags.gpu_enable_metal_residency_set = value
+  try:
+    yield
+  finally:
+    flags.gpu_enable_metal_residency_set = previous
 
 
 def resolve_kv_cache_type(

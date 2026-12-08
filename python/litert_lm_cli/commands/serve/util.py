@@ -290,26 +290,32 @@ def get_or_initialize_server_engine(
       None, m, "head_chunked_attention_mib"
   )
   kv_cache_type = model.resolve_kv_cache_type(None, m, resolved_backend)
+  gpu_enable_metal_residency_set = model.resolve_config_option(
+      None, m, "gpu_enable_metal_residency_set"
+  )
 
   click.echo(
       click.style(f"Initializing engine for model: {m.model_path}", fg="cyan")
   )
-  engine = litert_lm.Engine(
-      m.model_path,
-      backend=resolved_backend,  # pyrefly: ignore[bad-argument-type]
-      max_num_tokens=resolved_max_num_tokens,
-      vision_backend=vision_backend,
-      audio_backend=audio_backend,
-      cache_dir=cache_dir_val,
-      speculative_decoding_config=model.speculative_decoding_config_from_mode(
-          speculative_decoding
-      ),
-      activation_data_type=activation_data_type,
-      enable_benchmark=True,
-      use_ringbuffers_local_attention=True,
-      head_chunked_attention_mib=head_chunked_attention_mib,
-      kv_cache_type=kv_cache_type,
-  )
+  with model.gpu_enable_metal_residency_set_override(
+      gpu_enable_metal_residency_set
+  ):
+    engine = litert_lm.Engine(
+        m.model_path,
+        backend=resolved_backend,  # pyrefly: ignore[bad-argument-type]
+        max_num_tokens=resolved_max_num_tokens,
+        vision_backend=vision_backend,
+        audio_backend=audio_backend,
+        cache_dir=cache_dir_val,
+        speculative_decoding_config=model.speculative_decoding_config_from_mode(
+            speculative_decoding
+        ),
+        activation_data_type=activation_data_type,
+        enable_benchmark=True,
+        use_ringbuffers_local_attention=True,
+        head_chunked_attention_mib=head_chunked_attention_mib,
+        kv_cache_type=kv_cache_type,
+    )
   engine.__enter__()
   server.litert_lm_engine = engine
   server.model_id = model_id

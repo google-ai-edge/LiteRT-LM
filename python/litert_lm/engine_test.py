@@ -324,6 +324,47 @@ class EngineTest(LiteRtLmTestBase):
 
     mock_set_ringbuffers.assert_called_once_with(mock.ANY, True)
 
+  def test_engine_init_with_gpu_enable_metal_residency_set(self):
+    self.assertIsNone(
+        litert_lm.ExperimentalFlags.gpu_enable_metal_residency_set
+    )
+    lib = litert_lm._ffi._get_lib()
+    orig_fn = lib.litert_lm_engine_settings_set_gpu_enable_metal_residency_set
+
+    mock_set_residency = self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_engine_settings_set_gpu_enable_metal_residency_set",
+            autospec=True,
+            side_effect=orig_fn,
+        )
+    )
+
+    # Default (None) does not call the C setter.
+    engine = litert_lm.Engine(
+        self.model_path,
+        backend=litert_lm.Backend.CPU(),
+        cache_dir=":nocache",
+    )
+    self.assertIsNone(engine._gpu_enable_metal_residency_set)
+    mock_set_residency.assert_not_called()
+
+    for value in (True, False):
+      with self.subTest(gpu_enable_metal_residency_set=value):
+        mock_set_residency.reset_mock()
+        with mock.patch.object(
+            litert_lm.ExperimentalFlags,
+            "gpu_enable_metal_residency_set",
+            value,
+        ):
+          engine = litert_lm.Engine(
+              self.model_path,
+              backend=litert_lm.Backend.CPU(),
+              cache_dir=":nocache",
+          )
+        self.assertEqual(engine._gpu_enable_metal_residency_set, value)
+        mock_set_residency.assert_called_once_with(mock.ANY, value)
+
   def test_engine_init_with_head_chunked_attention_mib(self):
     lib = litert_lm._ffi._get_lib()
     orig_fn = (
@@ -1633,6 +1674,47 @@ class EngineTest(LiteRtLmTestBase):
       )
       benchmark.run()
       mock_set_kv_cache_type.assert_called_once_with(mock.ANY, value.value)
+
+  def test_benchmark_class_with_gpu_enable_metal_residency_set(self):
+    lib = litert_lm._ffi._get_lib()
+    orig_fn = lib.litert_lm_engine_settings_set_gpu_enable_metal_residency_set
+    mock_set_residency = self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_engine_settings_set_gpu_enable_metal_residency_set",
+            autospec=True,
+            side_effect=orig_fn,
+        )
+    )
+
+    benchmark_default = litert_lm.Benchmark(
+        self.model_path,
+        litert_lm.Backend.CPU(),
+        prefill_tokens=10,
+        decode_tokens=10,
+        cache_dir=":nocache",
+    )
+    benchmark_default.run()
+    mock_set_residency.assert_not_called()
+
+    for value in (True, False):
+      with self.subTest(gpu_enable_metal_residency_set=value):
+        mock_set_residency.reset_mock()
+        with mock.patch.object(
+            litert_lm.ExperimentalFlags,
+            "gpu_enable_metal_residency_set",
+            value,
+        ):
+          benchmark = litert_lm.Benchmark(
+              self.model_path,
+              litert_lm.Backend.CPU(),
+              prefill_tokens=10,
+              decode_tokens=10,
+              cache_dir=":nocache",
+          )
+        # The flag is read when the Benchmark is created, not when it runs.
+        benchmark.run()
+        mock_set_residency.assert_called_once_with(mock.ANY, value)
 
   def test_benchmark_class_with_enable_speculative_decoding(self):
     lib = litert_lm._ffi._get_lib()

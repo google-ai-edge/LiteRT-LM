@@ -311,6 +311,22 @@ def common_inference_options(f):
       hidden=True,
       help="Delegate supported CPU operations to YNNPACK before XNNPACK.",
   )(f)
+  f = click.option(
+      "--gpu-enable-metal-residency-set",
+      is_flag=False,
+      flag_value="true",
+      type=click.Choice(["true", "false"], case_sensitive=False),
+      default=None,
+      callback=parse_bool_opt,
+      hidden=True,
+      help=(
+          "Whether to use a Metal residency set for the GPU backend on macOS,"
+          " keeping model weights and the KV cache resident in GPU memory. Can"
+          " speed up GPU inference but increases memory pressure on other"
+          " apps. Ignored on other platforms and backends. Note: This option"
+          " is experimental and may change or be removed."
+      ),
+  )(f)
   return f
 
 

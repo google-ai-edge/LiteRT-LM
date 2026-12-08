@@ -120,6 +120,9 @@ class Engine(interfaces.AbstractEngine):
     )
 
     self._enable_debugger = ExperimentalFlags.enable_debugger
+    self._gpu_enable_metal_residency_set = (
+        ExperimentalFlags.gpu_enable_metal_residency_set
+    )
     self._lib = _get_lib()
     self._engine_ptr = None
 
@@ -290,6 +293,13 @@ class Engine(interfaces.AbstractEngine):
           "litert_lm_engine_settings_set_enable_ynnpack",
           settings,
           self.enable_ynnpack,
+      )
+    if self._gpu_enable_metal_residency_set is not None:
+      call_checked(
+          lib,
+          "litert_lm_engine_settings_set_gpu_enable_metal_residency_set",
+          settings,
+          self._gpu_enable_metal_residency_set,
       )
     if self._enable_debugger is not None:
       call_checked(

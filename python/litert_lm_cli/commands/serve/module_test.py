@@ -14,6 +14,7 @@
 
 """Unit tests for the LiteRT-LM serve command."""
 
+import contextlib
 import http.server
 import io
 import json
@@ -97,6 +98,7 @@ mock_model_mod = mock.Mock(
         "Model",
         "parse_backend",
         "resolve_config_option",
+        "gpu_enable_metal_residency_set_override",
         "resolve_kv_cache_type",
         "speculative_decoding_config_from_mode",
     ]
@@ -126,6 +128,9 @@ mock_model_mod.resolve_config_option = mock.Mock(
     side_effect=lambda value, model_obj, config_key, label=None: value
 )
 mock_model_mod.resolve_kv_cache_type = mock.Mock(return_value=None)
+mock_model_mod.gpu_enable_metal_residency_set_override = mock.Mock(
+    side_effect=lambda value: contextlib.nullcontext()
+)
 mock_model_mod.speculative_decoding_config_from_mode = mock.Mock(
     return_value=None
 )
@@ -174,6 +179,10 @@ class ServeTest(parameterized.TestCase):
     mock_model_mod.resolve_kv_cache_type.reset_mock()
     mock_model_mod.resolve_kv_cache_type.return_value = None
     mock_model_mod.resolve_kv_cache_type.side_effect = None
+    mock_model_mod.gpu_enable_metal_residency_set_override.reset_mock()
+    mock_model_mod.gpu_enable_metal_residency_set_override.side_effect = (
+        lambda value: contextlib.nullcontext()
+    )
 
   @parameterized.named_parameters(
       dict(
@@ -1342,6 +1351,63 @@ class ServeTest(parameterized.TestCase):
     mock_litert_lm.Engine.assert_called_once()  # pyrefly: ignore[missing-attribute]
     _, kwargs = mock_litert_lm.Engine.call_args  # pyrefly: ignore[missing-attribute]
     self.assertEqual(kwargs.get("head_chunked_attention_mib"), 512)
+
+  def test_get_engine_gpu_enable_metal_residency_set_from_config(self):
+    mock_m = mock.Mock(spec_set=["exists", "model_path", "model_id"])
+    mock_m.exists.return_value = True
+    mock_m.model_path = "/path/to/gemma3-1b"
+    mock_m.model_id = "gemma3-1b"
+
+    mock_model_mod.Model.from_model_id.return_value = mock_m
+    mock_model_mod.resolve_config_option.side_effect = (
+        lambda value, model_obj, config_key, label=None: (
+            True if config_key == "gpu_enable_metal_residency_set" else value
+        )
+    )
+
+    mock_engine_instance = mock.MagicMock(spec=interfaces.AbstractEngine)
+    mock_engine_instance.__enter__.return_value = mock_engine_instance
+
+    active_override: list[bool | None] = []
+    override_at_engine_creation: list[list[bool | None]] = []
+
+    @contextlib.contextmanager
+    def _track_override(value):
+      active_override.append(value)
+      try:
+        yield
+      finally:
+        active_override.pop()
+
+    mock_model_mod.gpu_enable_metal_residency_set_override.side_effect = (
+        _track_override
+    )
+
+    def _create_engine(*args, **kwargs):
+      del args, kwargs
+      override_at_engine_creation.append(list(active_override))
+      return mock_engine_instance
+
+    mock_litert_lm.Engine.side_effect = _create_engine
+
+    server = mock.MagicMock(spec=util.LiteRTLMServer)
+    server.litert_lm_engine = None
+    server.model_id = None
+    server.backend = None
+    server.max_num_tokens = None
+    server.vision_backend = None
+    server.audio_backend = None
+    server.activation_data_type = None
+
+    engine = util.get_or_initialize_server_engine(server, model_id="gemma3-1b")
+    self.assertEqual(engine, mock_engine_instance)
+    mock_litert_lm.Engine.assert_called_once()  # pyrefly: ignore[missing-attribute]
+    _, kwargs = mock_litert_lm.Engine.call_args  # pyrefly: ignore[missing-attribute]
+    self.assertNotIn("gpu_enable_metal_residency_set", kwargs)
+    override = mock_model_mod.gpu_enable_metal_residency_set_override
+    override.assert_called_once_with(True)
+    self.assertEqual(override_at_engine_creation, [[True]])
+    self.assertEqual(active_override, [])
 
   def test_get_engine_kv_cache_type_from_config(self):
     mock_m = mock.Mock(spec_set=["exists", "model_path", "model_id"])

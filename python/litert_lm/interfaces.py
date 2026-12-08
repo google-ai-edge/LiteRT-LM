@@ -514,6 +514,9 @@ class AbstractEngine(abc.ABC):
   _enable_debugger: bool | None = dataclasses.field(
       default=None, init=False, repr=False, compare=False
   )
+  _gpu_enable_metal_residency_set: bool | None = dataclasses.field(
+      default=None, init=False, repr=False, compare=False
+  )
 
   def __enter__(self) -> AbstractEngine:
     """Initializes the engine resources."""
@@ -1110,6 +1113,9 @@ class AbstractBenchmark(abc.ABC):
   head_chunked_attention_mib: int | None = None
   kv_cache_type: KvCacheType | None = None
   enable_ynnpack: bool | None = None
+  _gpu_enable_metal_residency_set: bool | None = dataclasses.field(
+      default=None, init=False, repr=False, compare=False
+  )
 
   def __enter__(self) -> AbstractBenchmark:
     """Initializes the benchmark resources."""

@@ -316,6 +316,46 @@ class CommonInferenceOptionsTest(parameterized.TestCase):
     self.assertEqual(result.exit_code, 0)
     self.assertNotIn('--enable-ynnpack', result.output)
 
+  def test_gpu_enable_metal_residency_set_options(self):
+    @click.command()
+    @common.common_inference_options
+    def dummy_cmd(**kwargs):
+      click.echo(
+          'gpu_enable_metal_residency_set:'
+          f" {kwargs.get('gpu_enable_metal_residency_set')}"
+      )
+
+    runner = CliRunner()
+
+    # Flag mode (no value)
+    result = runner.invoke(dummy_cmd, ['--gpu-enable-metal-residency-set'])
+    self.assertEqual(result.exit_code, 0)
+    self.assertIn('gpu_enable_metal_residency_set: True', result.output)
+
+    # Explicit value: true
+    result = runner.invoke(
+        dummy_cmd, ['--gpu-enable-metal-residency-set', 'true']
+    )
+    self.assertEqual(result.exit_code, 0)
+    self.assertIn('gpu_enable_metal_residency_set: True', result.output)
+
+    # Explicit value: false
+    result = runner.invoke(
+        dummy_cmd, ['--gpu-enable-metal-residency-set', 'false']
+    )
+    self.assertEqual(result.exit_code, 0)
+    self.assertIn('gpu_enable_metal_residency_set: False', result.output)
+
+    # Not set mode (default is None)
+    result = runner.invoke(dummy_cmd, [])
+    self.assertEqual(result.exit_code, 0)
+    self.assertIn('gpu_enable_metal_residency_set: None', result.output)
+
+    # Hidden from help because the option is experimental.
+    result = runner.invoke(dummy_cmd, ['--help'])
+    self.assertEqual(result.exit_code, 0)
+    self.assertNotIn('--gpu-enable-metal-residency-set', result.output)
+
 
 class OpenUrlTest(parameterized.TestCase):
 

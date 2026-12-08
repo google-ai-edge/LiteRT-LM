@@ -130,6 +130,7 @@ py_library(
     name = "benchmark",
     srcs = ["benchmark.py"],
     deps = [
+        ":_experimental_flags",
         ":_ffi",
         ":interfaces",
         ":utils",
