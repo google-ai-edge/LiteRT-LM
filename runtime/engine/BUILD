@@ -240,6 +240,10 @@ cc_library(
         "//conditions:default": [],
     }) + select({
         "//conditions:default": [],
+    }) + select({
+        "//conditions:default": [],
+    }) + select({
+        "//conditions:default": [],
     }),
 )
 
@@ -336,6 +340,10 @@ cc_binary(
     deps = [
         ":litert_lm_main_lib",
     ] + select({
+        "//conditions:default": [],
+    }) + select({
+        "//conditions:default": [],
+    }) + select({
         "//conditions:default": [],
     }) + select({
         "//conditions:default": [],
