@@ -910,10 +910,9 @@ absl::Status Conversation::SendMessageAsync(
     checkpoint_after_user_prefill_ = false;
   };
 
-  // Drops a refused prefill, which would otherwise stay the session's last
-  // task and fail every later task. Rewinding to the current step keeps the KV
-  // cache. Captures the session because `session_` may already be reset when
-  // this runs while the Conversation is being destroyed.
+  // A refused prefill stays the last task and fails every later one; rewinding
+  // to the current step drops it and keeps the KV cache.
+  // Captures the raw session because `session_` may already be null here.
   auto drop_refused_prefill = [session = session_.get()]() {
     absl::StatusOr<int> step = session->GetCurrentStep();
     absl::Status status =
@@ -986,6 +985,8 @@ absl::Status Conversation::SendMessageAsync(
                 // The input was not prefilled, so it is not part of the
                 // conversation.
                 remove_turn_from_history();
+                // An OK refusal leaves no failed task and may run under the
+                // session lock, where a rewind would deadlock.
                 if (!responses.ok()) {
                   drop_refused_prefill();
                 }
@@ -1153,6 +1154,8 @@ absl::Status Conversation::SendMessageAsync(
               // The input was not prefilled, so it is not part of the
               // conversation.
               remove_turn_from_history();
+              // An OK refusal leaves no failed task and may run under the
+              // session lock, where a rewind would deadlock.
               if (!responses.ok()) {
                 drop_refused_prefill();
               }
