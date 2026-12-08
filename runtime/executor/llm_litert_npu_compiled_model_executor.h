@@ -217,7 +217,8 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
 
   // Gets the runtime state: the current step, whether the last step was a
   // decode, and, for models with a ring buffer KV cache (sliding window
-  // layers), a host memory copy of the ring buffers as `local_state`.
+  // layers) or a recurrent state (`kv_cache_c_*`), a host memory copy of the
+  // ring buffers and the recurrent state as `local_state`.
   //
   // The resource manager stores the runtime state of a context handler when it
   // switches to another handler that shares the processed context (a clone and
@@ -235,9 +236,10 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
   // step, backward or forward up to the processed tokens (which are rolled
   // back lazily by the next prefill or decode, so that the resource manager
   // can still tell which handler is the longest), and restores the ring
-  // buffers from `local_state`. Without `local_state` (e.g. a runtime state
-  // that another executor created), the next prefill or decode fails if the
-  // ring buffer may have wrapped around, like after `SetCurrentStep`.
+  // buffers and the recurrent state from `local_state`. Without `local_state`
+  // (e.g. a runtime state that another executor created), the next prefill or
+  // decode fails if the ring buffer may have wrapped around, like after
+  // `SetCurrentStep`.
   absl::Status UpdateRuntimeState(const RuntimeState& runtime_state) override;
 
   // Gets the current step of the executor.

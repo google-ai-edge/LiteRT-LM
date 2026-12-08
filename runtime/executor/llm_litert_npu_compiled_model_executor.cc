@@ -1240,8 +1240,8 @@ LlmLiteRtNpuCompiledModelExecutor::DecodeLogits(
     // processed again after the ring buffers were restored.
     return absl::FailedPreconditionError(
         "DecodeLogits with an input token is not supported right after "
-        "switching to a context handler with a ring buffer KV cache; prefill "
-        "or decode without an input token first.");
+        "switching to a context handler with a ring buffer KV cache or a "
+        "recurrent state; prefill or decode without an input token first.");
   }
   ABSL_RETURN_IF_ERROR(RollBackProcessedTokens(
       /*need_pending_input_token=*/!input_token_id.has_value()));
@@ -2840,8 +2840,9 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::SetCurrentStep(int new_step) {
     return absl::FailedPreconditionError(absl::StrCat(
         "The NPU executor can't move forward to step ", new_step, " past step ",
         *ring_buffer_restored_step_,
-        " where it restored the ring buffer KV cache, since the ring buffer "
-        "does not hold the entries of the processed tokens after it."));
+        " where it restored the ring buffer KV cache or the recurrent state, "
+        "since they do not hold the entries of the processed tokens after "
+        "it."));
   }
 
   // Rolling back more than one token, e.g. when Conversation rewinds a model
@@ -2885,8 +2886,9 @@ LlmLiteRtNpuCompiledModelExecutor::GetRuntimeState() const {
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<LegacyMapState> saved,
       RingBufferState::Save(env_, group.layout, group.input_kv_cache_buffers));
-  // Without a ring buffer or a recurrent state, a switch only moves the step.
-  if (!saved->buffers().empty()) {
+  // A ring buffer layout always gets a copy, even an empty one, so that the
+  // switch clears a pending restore; others get one only for a recurrent state.
+  if (group.layout.uses_ringbuffer || !saved->buffers().empty()) {
     runtime_state.local_state = std::move(saved);
   }
   return runtime_state;
@@ -2911,9 +2913,8 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::UpdateRuntimeState(
     current_step_ = new_step;
   } else {
     // No copy of the ring buffers (none for models without a ring buffer or a
-    // recurrent state):
-    // like `SetCurrentStep`, which also checks whether the ring buffer may
-    // have wrapped around since (forward moves included).
+    // recurrent state): like `SetCurrentStep`, which also checks whether the
+    // ring buffer may have wrapped around since (forward moves included).
     if (new_step != current_step_) {
       ring_buffer_restored_step_.reset();
       ABSL_RETURN_IF_ERROR(SetCurrentStep(new_step));
@@ -3283,10 +3284,11 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::RestoreContext(
   // 3. Re-bind all modular sub-components to the restored active context group.
   LITERT_RETURN_IF_ERROR(RebindActiveContextGroup());
 
-  // 4. The handler's own ring buffers at its step (`GetRuntimeState`): the
-  // processed context may be shared with another handler (a clone), whose
-  // ring buffers it then holds, e.g. after the resource manager separated the
-  // handlers when one of them diverged.
+  // 4. The handler's own ring buffers and recurrent state at its step
+  // (`GetRuntimeState`): the processed context may be shared with another
+  // handler (a clone), whose ring buffers and recurrent state it then holds,
+  // e.g. after the resource manager separated the handlers when one of them
+  // diverged.
   if (current_step_ > 0 &&
       context_data->runtime_state().local_state != nullptr) {
     ABSL_RETURN_IF_ERROR(RestoreRingBuffersAtStep(

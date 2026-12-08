@@ -590,9 +590,10 @@ class LlmLiteRtNpuSaveContextTest : public LlmLiteRtNpuDefaultEnvironmentTest {
   // update.
   absl::StatusOr<std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor>>
   CreateRingBufferExecutor(int ring_len = kRingLen) {
-    if (ring_resources_ == nullptr) {
-      ring_resources_ = MakeSyntheticRingBufferNpuModel(*env_, ring_len);
+    if (ring_resources_ != nullptr) {
+      return absl::FailedPreconditionError("One ring buffer model per test.");
     }
+    ring_resources_ = MakeSyntheticRingBufferNpuModel(*env_, ring_len);
     LlmExecutorSettings settings = *settings_;
     settings.SetMaxNumTokens(kRingModelContextLen);
     absl::StatusOr<NpuConfig> npu_config =
@@ -714,9 +715,10 @@ TEST_F(LlmLiteRtNpuSaveContextTest, RestoreFailsForOtherRingBuffers) {
   ASSERT_OK(PrefillIds(*executor, *env_, {4}));
 }
 
-// Without a ring buffer, `SaveContext` copies no buffers, and rolling back more
-// than one token needs no restore. A context saved after a rollback holds the
-// processed tokens up to the current step (they are rolled back lazily).
+// Without a ring buffer or a conv state, `SaveContext` copies no buffers, and
+// rolling back more than one token needs no restore. A context saved after a
+// rollback holds the processed tokens up to the current step (they are rolled
+// back lazily).
 TEST_F(LlmLiteRtNpuSaveContextTest, WithoutRingBufferSavesNoBuffers) {
   std::unique_ptr<SyntheticNpuModelResources> resources =
       MakeSyntheticNpuModel(*env_);
@@ -998,6 +1000,26 @@ TEST_F(LlmLiteRtNpuSaveContextTest, RestoreContextAppliesRingBufferCopy) {
   ASSERT_OK_AND_ASSIGN(RuntimeState restored, executor->GetRuntimeState());
   EXPECT_EQ(restored.current_step, source_state.current_step);
   EXPECT_TRUE(LocalStateIsMarked(restored, 0x33));
+  ASSERT_OK(PrefillIds(*executor, *env_, {4}));
+}
+
+// Without a ring buffer, `RestoreContext` applies the copy of the conv state.
+TEST_F(LlmLiteRtNpuSaveContextTest,
+       RestoreContextAppliesConvStateCopyWithoutRingBuffer) {
+  ASSERT_OK_AND_ASSIGN(auto executor,
+                       CreateRingBufferExecutor(kRingModelContextLen));
+  ASSERT_OK(PrefillIds(*executor, *env_, {1, 2, 3}));
+  ASSERT_OK_AND_ASSIGN(RuntimeState source_state, executor->GetRuntimeState());
+  ASSERT_OK_AND_ASSIGN(RuntimeState marked_source_state,
+                       WithMarkedLocalState(source_state, 0x55));
+  ASSERT_OK(executor->Decode());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmContext> context,
+                       executor->CloneContext());
+  context->runtime_state() = marked_source_state;
+  ASSERT_OK(executor->RestoreContext(std::move(context)));
+  ASSERT_OK_AND_ASSIGN(RuntimeState restored, executor->GetRuntimeState());
+  EXPECT_EQ(restored.current_step, source_state.current_step);
+  EXPECT_TRUE(LocalStateIsMarked(restored, 0x55));
   ASSERT_OK(PrefillIds(*executor, *env_, {4}));
 }
 
