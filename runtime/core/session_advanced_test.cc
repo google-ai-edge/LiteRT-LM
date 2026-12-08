@@ -225,10 +225,13 @@ class SessionAdvancedTest : public testing::Test {
 
   // Creates a session that prefills "Hello World!" and decodes "How's it
   // going?". If set, `draft_verification_support` is what the executor
-  // reports about draft verification.
+  // reports about draft verification. `prefill_tokens` are the token ids the
+  // executor expects in each prefill call.
   absl::StatusOr<std::unique_ptr<SessionAdvanced>> CreateTestSession(
       const Engine* engine = nullptr,
-      std::optional<absl::Status> draft_verification_support = std::nullopt) {
+      std::optional<absl::Status> draft_verification_support = std::nullopt,
+      std::vector<std::vector<int>> prefill_tokens = {
+          {2, 90, 547, 58, 735, 210, 466, 2294}}) {
     const std::vector<std::vector<int>> stop_token_ids = {{2294}};
     SessionConfig session_config = SessionConfig::CreateDefault();
     session_config.GetMutableSamplerParams() = sampler_params_;
@@ -237,8 +240,7 @@ class SessionAdvancedTest : public testing::Test {
     session_config.SetSamplerBackend(Backend::CPU);
 
     auto executor = CreateFakeLlmExecutor(
-        // "Hello World!"
-        /*prefill_tokens=*/{{2, 90, 547, 58, 735, 210, 466, 2294}},
+        std::move(prefill_tokens),
         // "How's it going?"
         /*decode_tokens=*/{
             {224}, {24}, {8}, {66}, {246}, {18}, {2295}, {2294}});
@@ -1478,6 +1480,92 @@ TEST_F(SessionAdvancedTest, RewindToCheckpointRecoversFromFailure) {
   ASSERT_OK_AND_ASSIGN(auto responses, session->RunDecode(decode_config));
   EXPECT_EQ(responses.GetTexts().size(), 1);
   EXPECT_EQ(responses.GetTexts()[0], "How'");
+}
+
+TEST_F(SessionAdvancedTest, FailedRewindToCheckpointKeepsSessionState) {
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      CreateTestSession(/*engine=*/nullptr,
+                        /*draft_verification_support=*/std::nullopt,
+                        // "Hello World!" with the start token, then without it.
+                        /*prefill_tokens=*/
+                        {{2, 90, 547, 58, 735, 210, 466, 2294},
+                         {90, 547, 58, 735, 210, 466, 2294}}));
+
+  // Conversation saves a checkpoint of the fresh session before the first
+  // prefill when the prompt opens a channel such as thinking.
+  EXPECT_OK(session->SaveCheckpoint("fresh"));
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello World!"));
+  EXPECT_OK(session->RunPrefill(inputs));
+  auto decode_config = DecodeConfig::CreateDefault();
+  decode_config.SetMaxOutputTokens(2);
+  ASSERT_OK_AND_ASSIGN(auto responses, session->RunDecode(decode_config));
+  EXPECT_EQ(responses.GetTexts()[0], "How'");
+
+  fake_executor_->SetSetCurrentStepStatus(
+      absl::InvalidArgumentError("Simulated rewind failure"));
+  EXPECT_THAT(session->RewindToCheckpoint("fresh"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  fake_executor_->SetSetCurrentStepStatus(absl::OkStatus());
+
+  // The session is not fresh after the failed rewind, so the next prefill does
+  // not start with the start token again.
+  EXPECT_OK(session->RunPrefill(inputs));
+}
+
+TEST_F(SessionAdvancedTest, FailedRestoreContextKeepsSessionState) {
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      CreateTestSession(/*engine=*/nullptr,
+                        /*draft_verification_support=*/std::nullopt,
+                        // Without the start token after the failed restore,
+                        // with it after the successful one.
+                        /*prefill_tokens=*/
+                        {{2, 90, 547, 58, 735, 210, 466, 2294},
+                         {90, 547, 58, 735, 210, 466, 2294},
+                         {2, 90, 547, 58, 735, 210, 466, 2294}}));
+
+  EXPECT_OK(session->SaveContext("fresh"));
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello World!"));
+  EXPECT_OK(session->RunPrefill(inputs));
+  auto decode_config = DecodeConfig::CreateDefault();
+  decode_config.SetMaxOutputTokens(2);
+  ASSERT_OK_AND_ASSIGN(auto responses, session->RunDecode(decode_config));
+  EXPECT_EQ(responses.GetTexts()[0], "How'");
+
+  fake_executor_->SetSetCurrentStepStatus(
+      absl::InvalidArgumentError("Simulated rewind failure"));
+  EXPECT_THAT(session->RestoreContext("fresh"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  fake_executor_->SetSetCurrentStepStatus(absl::OkStatus());
+  EXPECT_OK(session->RunPrefill(inputs));
+
+  // The checkpoint keeps its context after the failed restore.
+  EXPECT_OK(session->RestoreContext("fresh"));
+  EXPECT_OK(session->RunPrefill(inputs));
+}
+
+TEST_F(SessionAdvancedTest, FailedRewindToStepKeepsSessionState) {
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      CreateTestSession(/*engine=*/nullptr,
+                        /*draft_verification_support=*/std::nullopt,
+                        /*prefill_tokens=*/
+                        {{2, 90, 547, 58, 735, 210, 466, 2294},
+                         {90, 547, 58, 735, 210, 466, 2294}}));
+
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello World!"));
+  EXPECT_OK(session->RunPrefill(inputs));
+
+  fake_executor_->SetSetCurrentStepStatus(
+      absl::InvalidArgumentError("Simulated rewind failure"));
+  EXPECT_THAT(session->RewindToStep(0),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  fake_executor_->SetSetCurrentStepStatus(absl::OkStatus());
+  EXPECT_OK(session->RunPrefill(inputs));
 }
 
 TEST_F(SessionAdvancedTest, RewindToStepRecoversFromFailure) {
