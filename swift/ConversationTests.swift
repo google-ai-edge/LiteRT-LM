@@ -836,6 +836,468 @@ class ConversationTests: XCTestCase {
     localConversation = nil
   }
 
+  private struct TestFailure: Error, CustomStringConvertible {
+    let description: String
+    init(_ message: String) { description = message }
+  }
+
+  private func require(_ condition: Bool, _ message: String) throws {
+    if !condition { throw TestFailure(message) }
+  }
+
+  /// A one-shot checkpoint. A nil result means the producer ended before arriving.
+  private final class Event: @unchecked Sendable {
+    fileprivate let ready = DispatchGroup()
+    private let lock = NSLock()
+    private var result: Int?
+    init() { ready.enter() }
+
+    func reached(by deadline: DispatchTime = .now()) -> Bool {
+      ready.wait(timeout: deadline) == .success
+    }
+
+    func resolve(_ value: Int? = 1) {
+      lock.withLock {
+        guard !reached() else { return }
+        result = value
+        ready.leave()
+      }
+    }
+
+    @discardableResult
+    func wait(_ name: String, until deadline: DispatchTime) throws -> Int {
+      guard ready.wait(timeout: deadline) == .success else {
+        throw TestFailure("Missing checkpoint '\(name)': timed out")
+      }
+      guard let value = lock.withLock({ result }) else {
+        throw TestFailure("Missing checkpoint '\(name)': producer finished early")
+      }
+      return value
+    }
+  }
+
+  private final class Scenario: @unchecked Sendable {
+    let deadline = DispatchTime.now() + 60
+    let arrival = Event(), release = Event()
+    let workers = DispatchGroup()
+    private let lock = NSLock()
+    private var stopped = false
+    private var failure: String?
+
+    func admit() throws {
+      guard lock.withLock({ !stopped }), DispatchTime.now() < deadline else {
+        throw CancellationError()
+      }
+    }
+
+    // Check on the engine's executor so queued fixture work also sees a timeout.
+    func conversation(
+      on engine: isolated Engine, config: ConversationConfig? = nil, initialize: Bool = false
+    ) throws -> Conversation {
+      if initialize {
+        try admit()
+        try engine.initialize()
+      }
+      try admit()
+      return try engine.createConversation(with: config)
+    }
+
+    func stop(_ error: Error? = nil) {
+      lock.withLock {
+        if !stopped { failure = error.map { String(describing: $0) } }
+        stopped = true
+      }
+      release.resolve(0)
+      arrival.resolve(nil)
+    }
+
+    var issue: String? { lock.withLock { failure } }
+
+    func wait(_ event: Event, _ name: String) throws -> Int {
+      let value = try event.wait(name, until: min(deadline, .now() + 8))
+      try admit()
+      return value
+    }
+
+    func hold(_ name: String, snapshot: Int = 0) -> Bool {
+      arrival.resolve(snapshot)
+      do {
+        guard try release.wait("release \(name)", until: min(deadline, .now() + 24)) == 1 else {
+          return false
+        }
+        try admit()
+        return true
+      } catch { stop(error); return false }
+    }
+
+    @discardableResult
+    func start(
+      until checkpoint: Event, on queue: DispatchQueue = .global(),
+      _ body: @escaping @Sendable () throws -> Void
+    ) throws -> Event {
+      let done = Event()
+      try lock.withLock {
+        guard !stopped, DispatchTime.now() < deadline else { throw CancellationError() }
+        workers.enter()
+      }
+      queue.async {
+        defer { checkpoint.resolve(nil); done.resolve(); self.workers.leave() }
+        do { try self.admit(); try body() } catch { self.stop(error) }
+      }
+      return done
+    }
+
+    func join() throws {
+      if workers.wait(timeout: deadline) == .timedOut {
+        throw TestFailure("Timed out joining close workers")
+      }
+    }
+  }
+
+  private func runCloseCase(
+    _ name: String = #function, _ body: @escaping (Scenario) async throws -> Void
+  ) async {
+    let s = Scenario()
+    let finished = XCTestExpectation(description: name)
+    let task = Task {
+      defer { finished.fulfill() }
+      do { try s.admit(); try await body(s) } catch { s.stop(error) }
+    }
+    let now = DispatchTime.now().uptimeNanoseconds
+    let remaining = Double(max(now, s.deadline.uptimeNanoseconds) - now) / 1e9
+    let result = await XCTWaiter.fulfillment(of: [finished], timeout: remaining)
+    let timedOut = result != .completed || DispatchTime.now() >= s.deadline
+    s.stop()
+    if timedOut {
+      task.cancel()
+      XCTFail("Timed out waiting for native work in \(name)")
+      // A native call can ignore cancellation. Leave only the expired budget for cleanup.
+    }
+    do {
+      try s.join()
+    } catch {
+      if !timedOut { XCTFail("\(name): \(error)") }
+    }
+    if !timedOut, let issue = s.issue { XCTFail("\(name): \(issue)") }
+  }
+
+  private func expectError(
+    _ expected: LiteRTLMError, _ body: () async throws -> Void
+  ) async throws {
+    do { try await body(); throw TestFailure("Expected \(expected), operation succeeded") }
+    catch let actual as LiteRTLMError {
+      try require(actual == expected, "Expected \(expected), got \(actual)")
+    }
+  }
+
+  private func closeAndCheckDelete(_ conversation: Conversation, _ s: Scenario) throws {
+    try s.admit()
+    var deletes = 0
+    conversation.nativeHandle.close(delete: { handle in
+      litert_lm_conversation_delete(handle)
+      deletes += 1
+    })
+    try require(deletes == 1 && !conversation.isAlive, "Expected one completed native delete")
+  }
+
+  func testCloseWaitsForTerminalCallback() async {
+    await runCloseCase { [self] s in
+      let conversation = try await s.conversation(on: engine)
+      let owner = conversation.nativeHandle
+      let left = Event(), draining = Event(), deleted = Event()
+      try s.admit()
+      try owner.startStream { _ in }
+      s.workers.enter()
+      s.release.ready.notify(queue: .global()) {
+        left.resolve()
+        owner.endStream()
+        s.workers.leave()
+      }
+      try s.start(until: draining) {
+        defer { withExtendedLifetime(conversation) {} }
+        owner.close(willWait: { if $0 == .terminal { draining.resolve() } }, delete: { handle in
+          if !left.reached() {
+            s.stop(TestFailure("Delete entered before registration completion"))
+          }
+          litert_lm_conversation_delete(handle)
+          deleted.resolve()
+        })
+      }
+      _ = try s.wait(draining, "terminal drain")
+      s.release.resolve()
+      try s.join()
+      try require(deleted.reached(), "Native delete did not complete")
+    }
+  }
+
+  func testConcurrentClosesRacingSendDeleteOnce() async {
+    await runCloseCase { [self] s in
+      let conversation = try await s.conversation(on: engine)
+      let deleted = Event(), waiting = Event()
+      try s.start(until: s.arrival) {
+        conversation.nativeHandle.close(delete: { handle in
+          _ = s.hold("native delete")
+          litert_lm_conversation_delete(handle)
+          deleted.resolve()
+        })
+      }
+      _ = try s.wait(s.arrival, "native delete entered")
+      let second = try s.start(until: waiting) {
+        conversation.nativeHandle.close(willWait: { if $0 == .deletion { waiting.resolve() } })
+        try self.require(deleted.reached(), "Second close returned before deletion")
+      }
+      _ = try s.wait(waiting, "second closer waiting for deletion")
+      try await expectError(.conversation(.notAlive)) {
+        try s.admit()
+        _ = try await conversation.sendMessage(Message("Hello"))
+      }
+      try require(!second.reached(by: min(s.deadline, .now() + .milliseconds(100))),
+        "Second close returned before deletion")
+      s.release.resolve()
+      try s.join()
+      try require(deleted.reached(), "Winning delete did not complete")
+    }
+  }
+
+  func testCloseWaitsForBlockingSend() async {
+    await runCloseCase { [self] s in
+      let conversation = try await s.conversation(on: engine)
+      let owner = conversation.nativeHandle
+      let sendQueue = DispatchQueue(label: "ConversationTests.blockingSend")
+      let returned = Event(), waiting = Event(), deleted = Event()
+      try s.start(until: s.arrival, on: sendQueue) {
+        try owner.withHandle { handle in
+          guard s.hold("admitted send") else { return }
+          var response: OpaquePointer?
+          try s.admit()
+          let status = litert_lm_conversation_send_message(
+            handle, #"{"role":"user","content":[{"type":"text","text":"Hello"}]}"#,
+            nil, nil, &response)
+          guard status == kLiteRtLmStatusOk, let response else {
+            throw TestFailure("Native send failed")
+          }
+          defer { litert_lm_json_response_delete(response) }
+          try s.admit()
+          var json: UnsafePointer<CChar>?
+          guard litert_lm_json_response_get_string(response, &json) == kLiteRtLmStatusOk,
+            let json
+          else {
+            throw TestFailure("Missing native response")
+          }
+          let reply = try Conversation.jsonToMessage(String(cString: json))
+          try self.require(
+            !reply.contents.isEmpty && reply.finishReason != nil, "Incomplete blocking reply")
+          returned.resolve()
+        }
+      }
+      _ = try s.wait(s.arrival, "blocking send admitted")
+      try require(conversation.isAlive, "Sender lost its live conversation")
+      try s.admit()
+      try conversation.cancel()
+      try require(conversation.isAlive, "Idle stream cancel closed an admitted blocking send")
+      try s.start(until: waiting) {
+        owner.close(willWait: { if $0 == .nativeCall { waiting.resolve() } }, delete: { handle in
+          if !returned.reached() {
+            s.stop(TestFailure("Delete entered during an admitted blocking send"))
+          }
+          // Transfer the pointer and its engine lifetime to the sender's serial queue,
+          // even on abort.
+          sendQueue.async(group: s.workers, execute: DispatchWorkItem {
+            withExtendedLifetime(conversation) { litert_lm_conversation_delete(handle) }
+            deleted.resolve()
+          })
+        })
+      }
+      _ = try s.wait(waiting, "close waiting for blocking send")
+      s.release.resolve()
+      try s.join()
+      try require(deleted.reached(), "Sender's queue did not delete the handle")
+    }
+  }
+
+  /// Park at the second native chunk or at the first pending-tool handoff.
+  private final class GatedTurn: Conversation.StreamContext {
+    let scenario: Scenario
+    let followup = Event()
+    private var chunks = 0
+    private var atHandoff = false
+
+    init(_ scenario: Scenario, _ conversation: Conversation, _ format: ResponseFormat?,
+      _ continuation: AsyncThrowingStream<Message, Error>.Continuation) {
+      self.scenario = scenario
+      super.init(continuation: continuation, conversation: conversation, responseFormat: format)
+    }
+
+    override var chunkError: Error? {
+      get {
+        chunks += 1
+        if atHandoff { followup.resolve() }
+        if responseFormat == nil && chunks == 2 && !scenario.hold("stream callback") {
+          super.chunkError = TestFailure("Stream callback gate closed")
+          continuation.finish(throwing: super.chunkError)
+        }
+        return super.chunkError
+      }
+      set { super.chunkError = newValue }
+    }
+
+    override var toolCallCount: Int {
+      get {
+        if !atHandoff && responseFormat != nil {
+          atHandoff = true
+          guard scenario.hold("tool handoff", snapshot: pendingToolCalls.count) else {
+            return recurringToolCallLimit
+          }
+        }
+        return super.toolCallCount
+      }
+      set { super.toolCallCount = newValue }
+    }
+  }
+
+  private func gatedTurn(
+    _ s: Scenario, _ conversation: Conversation, _ message: Message,
+    format: ResponseFormat? = nil, seed: Int = 0
+  ) throws -> (GatedTurn, AsyncThrowingStream<Message, Error>) {
+    let (stream, continuation) = AsyncThrowingStream<Message, Error>.makeStream()
+    let context = GatedTurn(s, conversation, format, continuation)
+    context.toolCallCount = seed
+    continuation.onTermination = { _ in s.arrival.resolve(nil); s.release.resolve(0) }
+    try s.admit()
+    try conversation.sendToStream(
+      messageJson: message.toJson, responseFormat: format, context: context)
+    return (context, stream)
+  }
+
+  func testCloseReleasesSessionWhenIdleOrStreaming() async {
+    await runCloseCase { [self] s in
+      let closed = try await s.conversation(on: engine)
+      defer { withExtendedLifetime(closed) {} }
+      try require(closed.isAlive, "Fresh wrapper was already closed")
+      try s.admit()
+      closed.close()
+      try require(!closed.isAlive, "First public close left wrapper alive")
+      try s.admit()
+      closed.close()
+      try require(!closed.isAlive, "Repeated public close left wrapper alive")
+      let invalid = ResponseFormat.regex(pattern: "hello")
+      try await expectError(.conversation(.notAlive)) {
+        try s.admit()
+        _ = try await closed.sendMessage(Message("Hello"), responseFormat: invalid)
+      }
+      for format in [nil, invalid] {
+        try await expectError(.conversation(.notAlive)) {
+          try s.admit()
+          var it = closed.sendMessageStream(Message("Hello"), responseFormat: format)
+            .makeAsyncIterator()
+          _ = try await it.next()
+        }
+      }
+      let idle = try await s.conversation(on: engine)
+      defer { withExtendedLifetime(idle) {} }
+      try closeAndCheckDelete(idle, s)
+      let nextIdle = try await s.conversation(on: engine)
+      try s.admit()
+      let idleReply = try await nextIdle.sendMessage(Message("Hello"))
+      try require(!idleReply.contents.isEmpty, "Next wrapper did not answer after idle delete")
+
+      try s.admit()
+      nextIdle.close()
+      let conversation = try await s.conversation(on: engine)
+      defer { s.release.resolve(0); conversation.close() }
+      let (_, stream) = try gatedTurn(s, conversation, Message("How are you"))
+      _ = try s.wait(s.arrival, "second stream chunk")
+      let draining = Event()
+      try s.start(until: draining) {
+        conversation.nativeHandle.close(willWait: { if $0 == .terminal { draining.resolve() } })
+      }
+      _ = try s.wait(draining, "active stream drain")
+      s.release.resolve()
+      try s.join()
+      var it = stream.makeAsyncIterator()
+      let first = try await it.next()
+      try require(first?.contents.isEmpty == false, "Expected buffered content")
+      try require(conversation.nativeHandle.wasCancelled, "Close did not cancel the active stream")
+      try await expectCancelledDecode { while try await it.next() != nil {} }
+      let next = try await s.conversation(on: engine)
+      try s.admit()
+      let reply = try await next.sendMessage(Message("Hello"))
+      try require(!reply.contents.isEmpty, "Next wrapper did not answer after active close")
+    }
+  }
+
+  private func expectCancelledDecode(_ read: () async throws -> Void) async throws {
+    do { try await read(); throw TestFailure("Expected cancellation of the active decode") }
+    catch LiteRTLMError.conversation(.invalidResponse(let message)) {
+      try require(message.contains("CANCELLED"), message)
+    }
+  }
+
+  func testUserSendAfterSuccessfulStreamCancel() async {
+    await runCloseCase { [self] s in
+      let conversation = try await s.conversation(on: engine)
+      defer { s.release.resolve(0); conversation.close() }
+      let (_, stream) = try gatedTurn(s, conversation, Message("Hello"))
+      _ = try s.wait(s.arrival, "second stream chunk")
+      try s.admit()
+      try conversation.cancel()
+      s.release.resolve()
+      try require(!conversation.isAlive, "Cancelled conversation still admits work")
+      try await expectError(.conversation(.notAlive)) {
+        try s.admit()
+        _ = try await conversation.sendMessage(Message("Hello"))
+      }
+      try await expectError(.conversation(.notAlive)) {
+        try s.admit()
+        try conversation.nativeHandle.withHandle { _ in
+          throw TestFailure("Native admission after cancel")
+        }
+      }
+      try await expectCancelledDecode { for try await _ in stream {} }
+      try closeAndCheckDelete(conversation, s)
+    }
+  }
+
+  func testUserCancelAtToolHandoff() async {
+    await runCloseCase { try await self.checkCancelledToolHandoff($0, seed: 0) }
+  }
+
+  func testCancelAtRecurringToolLimit() async {
+    await runCloseCase {
+      try await self.checkCancelledToolHandoff($0, seed: recurringToolCallLimit)
+    }
+  }
+
+  private func checkCancelledToolHandoff(_ s: Scenario, seed: Int) async throws {
+    let receipt = try ToolReceipt()
+    // swift-format-ignore
+    let modelResource =
+      "runtime/testdata/fake_gemma4.litertlm"
+    let fixture = testDataPath(forResource: modelResource)
+    let local = Engine(engineConfig: try EngineConfig(
+      modelPath: fixture, maxNumTokens: 160, cacheDir: NSTemporaryDirectory()))
+    let call = ToolCall(name: CountingTool.name, id: "", arguments: [:])
+    let conversation = try await s.conversation(on: local, config: ConversationConfig(
+      initialMessages: [Message("Hello"), Message(contents: [], role: .model, toolCalls: [call])],
+      tools: [CountingTool()], enableResponseFormat: true), initialize: true)
+    defer { s.release.resolve(0); conversation.close() }
+    let (gate, stream) = try gatedTurn(s, conversation,
+      Message(contents: [.toolResponse(name: CountingTool.name, response: "done")], role: .tool),
+      format: receipt.format, seed: seed)
+    let pending = try s.wait(s.arrival, "pending tool handoff")
+    try require(pending == 1, "Expected exactly one pending tool")
+    try s.admit()
+    try conversation.cancel()
+    s.release.resolve()
+    var end: LiteRTLMError?
+    do { for try await _ in stream {} } catch let error as LiteRTLMError { end = error }
+    try require(try receipt.runs == 0, "A pending tool ran after cancellation")
+    try require(!gate.followup.reached(), "Callback from a subsequent native registration")
+    try require(end == .conversation(.invalidResponse("CANCELLED: Task cancelled")),
+      "Expected cancellation at handoff, got \(String(describing: end))")
+    try closeAndCheckDelete(conversation, s)
+  }
+
   func testStreamHoldingLastConversationReferenceDoesNotBlockNextStream() async throws {
     // Only the stream holds this conversation, so its last reference falls when the stream ends.
     let stream = try await self.engine.createConversation().sendMessageStream(Message("Hello"))
@@ -892,13 +1354,32 @@ class ConversationTests: XCTestCase {
     await fulfillment(of: [answered], timeout: 60)
   }
 
-  /// A tool that counts its runs.
+  // ToolManager decodes fresh tool instances. The constrained call carries this test's receipt ID.
+  private final class ToolReceipt {
+    let id = UUID()
+    static func url(_ id: UUID) -> URL {
+      FileManager.default.temporaryDirectory.appendingPathComponent("counting-\(id.uuidString)")
+    }
+    init() throws { try Data().write(to: Self.url(id), options: .withoutOverwriting) }
+    deinit { try? FileManager.default.removeItem(at: Self.url(id)) }
+    var runs: Int { get throws { try Data(contentsOf: Self.url(id)).count } }
+    var format: ResponseFormat {
+      .regex(
+        pattern:
+          #"<\|tool_call>call:counting\{receipt:<\|"\|>\#(id.uuidString)<\|"\|>\}<tool_call\|>"#)
+    }
+  }
+
   private struct CountingTool: Tool {
     static let name = "counting"
     static let description = "A tool that counts its runs."
-    static var runs = 0
+    @ToolParam(description: "Receipt ID") var receipt: String
     func run() async throws -> Any {
-      CountingTool.runs += 1
+      guard let id = UUID(uuidString: receipt) else { throw TestFailure("Invalid tool receipt") }
+      let file = try FileHandle(forWritingTo: ToolReceipt.url(id))
+      defer { try? file.close() }
+      try file.seekToEnd()
+      try file.write(contentsOf: Data([1]))
       return "done"
     }
   }
@@ -923,19 +1404,18 @@ class ConversationTests: XCTestCase {
           Message(contents: [], role: .model, toolCalls: [toolCall]),
         ],
         tools: [CountingTool()], enableResponseFormat: true))
-    CountingTool.runs = 0
+    let receipt = try ToolReceipt()
 
     // With tools, a response format applies only to a tool response. This one makes the model call
     // the tool, so the stream needs its conversation after the caller has released it.
     let stream = conversation!.sendMessageStream(
       Message(contents: [.toolResponse(name: CountingTool.name, response: "done")], role: .tool),
-      responseFormat: ResponseFormat.regex(
-        pattern: "<\\|tool_call>call:counting\\{\\}<tool_call\\|>"))
+      responseFormat: receipt.format)
     conversation = nil
     // This test checks that the tool ran, not how the stream ended.
     _ = await Task { for try await _ in stream {} }.result
 
-    XCTAssertGreaterThan(CountingTool.runs, 0)
+    XCTAssertGreaterThan(try receipt.runs, 0)
     try await assertNextConversationAnswers(on: localEngine)
   }
 
@@ -962,14 +1442,13 @@ class ConversationTests: XCTestCase {
         automaticToolCalling: false,
         enableResponseFormat: true))
     defer { withExtendedLifetime(conversation) {} }
-    CountingTool.runs = 0
+    let receipt = try ToolReceipt()
 
     // With automatic tool calling off, the stream hands the model's tool call to the caller
     // as its last message and ends.
     let stream = conversation.sendMessageStream(
       Message(contents: [.toolResponse(name: CountingTool.name, response: "done")], role: .tool),
-      responseFormat: ResponseFormat.regex(
-        pattern: "<\\|tool_call>call:counting\\{\\}<tool_call\\|>"))
+      responseFormat: receipt.format)
     var messages: [Message] = []
     for try await message in stream {
       messages.append(message)
@@ -977,7 +1456,7 @@ class ConversationTests: XCTestCase {
 
     let toolCalls = messages.flatMap(\.toolCalls)
     XCTAssertEqual(toolCalls.map(\.name), [CountingTool.name])
-    XCTAssertEqual(CountingTool.runs, 0)
+    XCTAssertEqual(try receipt.runs, 0)
     try await assertNextConversationAnswers(on: localEngine)
   }
 
