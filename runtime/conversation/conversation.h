@@ -843,6 +843,10 @@ class Conversation {
       const OptionalArgs& optional_args = OptionalArgs())
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(history_mutex_);
 
+  // Returns FailedPreconditionError if the refill after channel filtering
+  // failed, so the KV cache no longer holds the history.
+  absl::Status CheckRefillStatus() const;
+
   // Applies the prompt template to the given input. This function will strip
   // heavy blobs from the input before applying the template.
   absl::StatusOr<std::string> ApplyTemplate(PromptTemplateInput& input);
@@ -867,6 +871,10 @@ class Conversation {
 
   // Whether the current conversation is in message appending state.
   bool is_appending_message_ ABSL_GUARDED_BY(history_mutex_) = false;
+
+  // Error of a failed refill after channel filtering; the KV cache then misses
+  // the history. Declared before session_, whose tasks set it.
+  absl::Status refill_status_ ABSL_GUARDED_BY(history_mutex_);
 
   // Mutex for task_controllers_.
   mutable absl::Mutex task_controllers_mutex_;
