@@ -84,6 +84,7 @@ class Engine(interfaces.AbstractEngine):
       head_chunked_attention_mib: int | None = None,
       kv_cache_type: KvCacheType | None = None,
       enable_ynnpack: bool | None = None,
+      gpu_enable_metal_residency_set: bool | None = None,
       max_vision_tokens_per_image: int | None = None,
       selected_signatures: collections.abc.Sequence[str] | None = None,
       **kwargs,
@@ -114,6 +115,7 @@ class Engine(interfaces.AbstractEngine):
         head_chunked_attention_mib=head_chunked_attention_mib,
         kv_cache_type=kv_cache_type,
         enable_ynnpack=enable_ynnpack,
+        gpu_enable_metal_residency_set=gpu_enable_metal_residency_set,
         max_vision_tokens_per_image=max_vision_tokens_per_image,
         selected_signatures=selected_signatures,
         **kwargs,
@@ -290,6 +292,13 @@ class Engine(interfaces.AbstractEngine):
           "litert_lm_engine_settings_set_enable_ynnpack",
           settings,
           self.enable_ynnpack,
+      )
+    if self.gpu_enable_metal_residency_set is not None:
+      call_checked(
+          lib,
+          "litert_lm_engine_settings_set_gpu_enable_metal_residency_set",
+          settings,
+          self.gpu_enable_metal_residency_set,
       )
     if self._enable_debugger is not None:
       call_checked(

@@ -311,6 +311,19 @@ def common_inference_options(f):
       hidden=True,
       help="Delegate supported CPU operations to YNNPACK before XNNPACK.",
   )(f)
+  f = click.option(
+      "--gpu-enable-metal-residency-set",
+      is_flag=False,
+      flag_value="true",
+      type=click.Choice(["true", "false"], case_sensitive=False),
+      default=None,
+      callback=parse_bool_opt,
+      help=(
+          "Whether to enable Metal residency set for the GPU backend on"
+          " macOS/iOS, keeping model weights resident in GPU memory instead of"
+          " allowing them to be evicted between steps."
+      ),
+  )(f)
   return f
 
 

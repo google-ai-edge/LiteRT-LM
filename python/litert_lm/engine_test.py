@@ -324,6 +324,46 @@ class EngineTest(LiteRtLmTestBase):
 
     mock_set_ringbuffers.assert_called_once_with(mock.ANY, True)
 
+  def test_engine_init_with_gpu_enable_metal_residency_set(self):
+    lib = litert_lm._ffi._get_lib()
+    orig_fn = lib.litert_lm_engine_settings_set_gpu_enable_metal_residency_set
+
+    mock_set_residency = self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_engine_settings_set_gpu_enable_metal_residency_set",
+            autospec=True,
+            side_effect=orig_fn,
+        )
+    )
+
+    # Default (None) does not call the C setter.
+    litert_lm.Engine(
+        self.model_path,
+        backend=litert_lm.Backend.CPU(),
+        cache_dir=":nocache",
+    )
+    mock_set_residency.assert_not_called()
+
+    # gpu_enable_metal_residency_set=True
+    litert_lm.Engine(
+        self.model_path,
+        backend=litert_lm.Backend.CPU(),
+        gpu_enable_metal_residency_set=True,
+        cache_dir=":nocache",
+    )
+    mock_set_residency.assert_called_once_with(mock.ANY, True)
+    mock_set_residency.reset_mock()
+
+    # gpu_enable_metal_residency_set=False
+    litert_lm.Engine(
+        self.model_path,
+        backend=litert_lm.Backend.CPU(),
+        gpu_enable_metal_residency_set=False,
+        cache_dir=":nocache",
+    )
+    mock_set_residency.assert_called_once_with(mock.ANY, False)
+
   def test_engine_init_with_head_chunked_attention_mib(self):
     lib = litert_lm._ffi._get_lib()
     orig_fn = (

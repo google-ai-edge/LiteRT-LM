@@ -476,6 +476,11 @@ class AbstractEngine(abc.ABC):
         None, use the native engine's default.
       enable_ynnpack: Whether YNNPACK should delegate supported operations
         before XNNPACK. If None, use the native engine's default.
+      gpu_enable_metal_residency_set: Whether to enable Metal residency set
+        for the GPU backend on macOS/iOS, which keeps model weights resident
+        in GPU memory instead of allowing them to be evicted/re-read between
+        steps. Note that this increases memory pressure on other applications.
+        If None, use the native engine's default (disabled).
       max_vision_tokens_per_image: Maximum number of vision tokens per image.
         When set, the engine only loads the vision encoder/adapter signatures
         that fit this limit. This does not downscale input images: pass a
@@ -509,6 +514,7 @@ class AbstractEngine(abc.ABC):
   head_chunked_attention_mib: int | None = None
   kv_cache_type: KvCacheType | None = None
   enable_ynnpack: bool | None = None
+  gpu_enable_metal_residency_set: bool | None = None
   max_vision_tokens_per_image: int | None = None
   selected_signatures: collections.abc.Sequence[str] | None = None
   _enable_debugger: bool | None = dataclasses.field(
@@ -1094,6 +1100,11 @@ class AbstractBenchmark(abc.ABC):
         None, use the native engine's default.
       enable_ynnpack: Whether YNNPACK should delegate supported operations
         before XNNPACK. If None, use the native engine's default.
+      gpu_enable_metal_residency_set: Whether to enable Metal residency set
+        for the GPU backend on macOS/iOS, which keeps model weights resident
+        in GPU memory instead of allowing them to be evicted/re-read between
+        steps. Note that this increases memory pressure on other applications.
+        If None, use the native engine's default (disabled).
   """
 
   model_path: str
@@ -1110,6 +1121,7 @@ class AbstractBenchmark(abc.ABC):
   head_chunked_attention_mib: int | None = None
   kv_cache_type: KvCacheType | None = None
   enable_ynnpack: bool | None = None
+  gpu_enable_metal_residency_set: bool | None = None
 
   def __enter__(self) -> AbstractBenchmark:
     """Initializes the benchmark resources."""

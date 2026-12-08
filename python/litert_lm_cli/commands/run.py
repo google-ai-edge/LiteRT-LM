@@ -204,6 +204,7 @@ def run_interactive(
     kv_cache_type: litert_lm.KvCacheType | str | None = None,
     gpu_decode_steps_per_sync: int | None = None,
     enable_ynnpack: bool | None = None,
+    gpu_enable_metal_residency_set: bool | None = None,
 ) -> None:
   """Runs the model interactively or with a single prompt."""
   if not model_obj.exists():
@@ -252,6 +253,11 @@ def run_interactive(
       activation_data_type_val = activation_data_type_opt
     enable_ynnpack = model.resolve_config_option(
         enable_ynnpack, model_obj, "enable_ynnpack"
+    )
+    gpu_enable_metal_residency_set = model.resolve_config_option(
+        gpu_enable_metal_residency_set,
+        model_obj,
+        "gpu_enable_metal_residency_set",
     )
     head_chunked_attention_mib = model.resolve_config_option(
         head_chunked_attention_mib, model_obj, "head_chunked_attention_mib"
@@ -331,6 +337,7 @@ def run_interactive(
           head_chunked_attention_mib=head_chunked_attention_mib,
           kv_cache_type=kv_cache_type_val,
           enable_ynnpack=enable_ynnpack,
+          gpu_enable_metal_residency_set=gpu_enable_metal_residency_set,
       )
 
     with engine_cm as engine:
@@ -622,6 +629,7 @@ def run(
     kv_cache_type: litert_lm.KvCacheType | str | None = None,
     gpu_decode_steps_per_sync: int | None = None,
     enable_ynnpack: bool | None = None,
+    gpu_enable_metal_residency_set: bool | None = None,
 ) -> None:
   r"""Runs a LiteRT-LM model interactively or with a single prompt.
 
@@ -669,6 +677,8 @@ def run(
       backend. Only applied to supported GPU models. Otherwise, ignored.
     enable_ynnpack: Whether to delegate supported CPU operations to YNNPACK
       before XNNPACK.
+    gpu_enable_metal_residency_set: Whether to enable Metal residency set for
+      the GPU backend on macOS/iOS.
   """
   if attachment and no_template:
     click.echo(
@@ -777,6 +787,7 @@ def run(
       kv_cache_type=kv_cache_type,
       gpu_decode_steps_per_sync=gpu_decode_steps_per_sync,
       enable_ynnpack=enable_ynnpack,
+      gpu_enable_metal_residency_set=gpu_enable_metal_residency_set,
   )
 
 
