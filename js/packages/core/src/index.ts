@@ -24,7 +24,7 @@ export * from './orchestration/webmcp_tool.js';
 export {ActivationDataType, Backend, type BenchmarkInfo, KvCacheType} from './wasm_binding_types.js';
 export * from './speculative_decoding_config.js';
 export {type ModelInput, type ResolvedModel, type ResolvedModelInput, resolveModel, type ResolveModelOptions} from './model_input.js';
-export {type HuggingFaceModelRef, type HuggingFaceUri, type ModelSource, parseHuggingFaceUri, type ResolvedHuggingFaceModel, toHuggingFaceUri} from './model-cache/index.js';
+export {type HuggingFaceModelRef, type HuggingFaceUri, type ModelSource, parseHuggingFaceUri, type ResolvedHuggingFaceModel, toHuggingFaceUri} from './model_cache/index.js';
 export * from './engine_settings.js';
 export * from './engine.js';
 export * from './session.js';
