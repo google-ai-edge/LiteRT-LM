@@ -23,6 +23,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -34,11 +35,12 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "flatbuffers/base.h"  // from @flatbuffers
 #include "flatbuffers/buffer.h"  // from @flatbuffers
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/util/memory_mapped_file.h"
-#include "runtime/util/test_utils.h"  // NOLINT
+#include "runtime/util/test_utils.h"  // IWYU pragma: keep
 #include "schema/core/litertlm_header.h"
 #include "schema/core/litertlm_header_schema_generated.h"
 #include "sentencepiece_processor.h"  // from @sentencepiece
@@ -55,7 +57,8 @@ absl::StatusOr<std::string> ReadFileToString(const std::string& filename) {
       "litert_lm/schema/testdata" /
       filename;
 
-  std::ifstream input_stream(input_filename);
+  // Binary mode: text mode changes the bytes of a binary file on Windows.
+  std::ifstream input_stream(input_filename, std::ios::binary);
   if (!input_stream.is_open()) {
     return absl::InternalError(
         absl::StrCat("Could not open file: ", input_filename.string()));
@@ -405,6 +408,427 @@ TEST(LiteRTLMReadTest, HeaderBufferConstructorAndMove) {
   EXPECT_EQ(assigned.major_version, 1);
   EXPECT_EQ(assigned.minor_version, 2);
   EXPECT_EQ(assigned.patch_version, 3);
+}
+
+// The location of a section in a file made by `MakeHeaderFlatbuffer()`.
+struct SectionRange {
+  uint64_t begin_offset;
+  uint64_t end_offset;
+};
+
+// Returns a header flatbuffer that declares `sections`. With
+// `has_section_metadata` false, the flatbuffer has no section metadata at all.
+std::string MakeHeaderFlatbuffer(const std::vector<SectionRange>& sections,
+                                 bool has_section_metadata = true) {
+  flatbuffers::FlatBufferBuilder builder;
+  std::vector<flatbuffers::Offset<SectionObject>> section_offsets;
+  for (const SectionRange& section : sections) {
+    section_offsets.push_back(CreateSectionObject(
+        builder, /*items=*/{}, section.begin_offset, section.end_offset,
+        AnySectionDataType_GenericBinaryData));
+  }
+  flatbuffers::Offset<SectionMetadata> section_metadata_offset;
+  if (has_section_metadata) {
+    section_metadata_offset =
+        CreateSectionMetadata(builder, builder.CreateVector(section_offsets));
+  }
+  builder.Finish(CreateLiteRTLMMetaData(builder, /*system_metadata=*/{},
+                                        section_metadata_offset));
+  return FinishedBytes(builder);
+}
+
+// Returns `value` as `num_bytes` little-endian bytes.
+std::string LittleEndian(uint64_t value, int num_bytes) {
+  std::string bytes;
+  for (int i = 0; i < num_bytes; ++i) {
+    bytes.push_back(static_cast<char>((value >> (8 * i)) & 0xFF));
+  }
+  return bytes;
+}
+
+// Returns the first bytes of a LiteRT-LM file: the preamble followed by
+// `header_flatbuffer`. `header_end_offset` defaults to the offset just past
+// the flatbuffer.
+std::string MakeFilePrefix(
+    absl::string_view header_flatbuffer,
+    uint32_t major_version = LITERTLM_MAJOR_VERSION,
+    std::optional<uint64_t> header_end_offset = std::nullopt) {
+  return absl::StrCat(
+      "LITERTLM", LittleEndian(major_version, 4),
+      LittleEndian(LITERTLM_MINOR_VERSION, 4),
+      LittleEndian(LITERTLM_PATCH_VERSION, 4), LittleEndian(0, 4),
+      LittleEndian(header_end_offset.value_or(kLitertlmHeaderBeginByteOffset +
+                                              header_flatbuffer.size()),
+                   8),
+      header_flatbuffer);
+}
+
+// Matches an InvalidArgumentError whose message contains `message`.
+auto IsInvalidArgument(absl::string_view message) {
+  return ::testing::status::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     ::testing::HasSubstr(message));
+}
+
+// Reads and verifies the header of a file whose first bytes are `prefix` and
+// whose size is `file_size`, if that is known.
+absl::Status ReadVerifiedHeader(absl::string_view prefix,
+                                std::optional<uint64_t> file_size,
+                                LitertlmHeader* header) {
+  return ReadHeaderFromLiteRTLM(prefix.data(), prefix.size(), header,
+                                {.verify = true, .file_size = file_size});
+}
+
+// Writes `content` to a file named `name` in the test's temporary directory
+// and returns its path.
+std::string WriteTempFile(absl::string_view name, absl::string_view content) {
+  const std::string path =
+      (std::filesystem::path(::testing::TempDir()) / std::string(name))
+          .string();
+  std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+  stream.write(content.data(), content.size());
+  return path;
+}
+
+TEST(LiteRTLMReadTest, HeaderIsNotVerifiedByDefault) {
+  // A section that ends before it begins.
+  const std::string prefix =
+      MakeFilePrefix(MakeHeaderFlatbuffer({{1500, 1000}}));
+
+  LitertlmHeader header;
+  EXPECT_OK(ReadHeaderFromLiteRTLM(prefix.data(), prefix.size(), &header));
+  EXPECT_EQ(header.header_end_offset, prefix.size());
+}
+
+TEST(LiteRTLMReadTest, TruncatedHeaderIsInvalidInputOnlyWhenVerified) {
+  const std::string prefix = MakeFilePrefix(MakeHeaderFlatbuffer({}));
+  const absl::string_view truncated =
+      absl::string_view(prefix).substr(0, prefix.size() - 1);
+
+  LitertlmHeader header;
+  EXPECT_THAT(
+      ReadHeaderFromLiteRTLM(truncated.data(), truncated.size(), &header),
+      ::testing::status::StatusIs(absl::StatusCode::kInternal));
+  EXPECT_THAT(
+      ReadVerifiedHeader(truncated, /*file_size=*/std::nullopt, &header),
+      IsInvalidArgument("Failed to read header data"));
+}
+
+TEST(LiteRTLMReadTest, ReadVerifiedHeaderFromAStream) {
+  const std::string prefix =
+      MakeFilePrefix(MakeHeaderFlatbuffer({{1000, 1500}}));
+  LitertlmHeader header;
+
+  std::istringstream stream(prefix);
+  ASSERT_OK(ReadHeaderFromLiteRTLM(stream, &header,
+                                   {.verify = true, .file_size = 1500}));
+  EXPECT_EQ(header.metadata->section_metadata()->objects()->size(), 1);
+
+  std::istringstream stream_of_a_shorter_file(prefix);
+  EXPECT_THAT(ReadHeaderFromLiteRTLM(stream_of_a_shorter_file, &header,
+                                     {.verify = true, .file_size = 1499}),
+              IsInvalidArgument("section 0 covers [1000, 1500)"));
+}
+
+TEST(LiteRTLMReadTest, ReadVerifiedHeaderFromAPathUsesTheSizeOfTheFile) {
+  // The header declares one section, which ends at offset 1500.
+  std::string content = MakeFilePrefix(MakeHeaderFlatbuffer({{1000, 1500}}));
+  LitertlmHeader header;
+
+  content.resize(1500, '\0');
+  const std::string path = WriteTempFile("whole.litertlm", content);
+  EXPECT_OK(ReadHeaderFromLiteRTLM(path, &header, {.verify = true}));
+
+  content.resize(1499);
+  const std::string short_path = WriteTempFile("cut_short.litertlm", content);
+  EXPECT_THAT(ReadHeaderFromLiteRTLM(short_path, &header, {.verify = true}),
+              IsInvalidArgument("section 0 covers [1000, 1500)"));
+  EXPECT_OK(ReadHeaderFromLiteRTLM(short_path, &header));
+}
+
+TEST(LiteRTLMReadTest, ReadVerifiedHeaderWithoutAFileSizeAcceptsAnySectionEnd) {
+  LitertlmHeader header;
+
+  const std::string prefix =
+      MakeFilePrefix(MakeHeaderFlatbuffer({{1000, uint64_t{1} << 40}}));
+  EXPECT_OK(ReadVerifiedHeader(prefix, /*file_size=*/std::nullopt, &header));
+
+  // A section must still lie after the header.
+  const std::string overlapping =
+      MakeFilePrefix(MakeHeaderFlatbuffer({{16, 1000}}));
+  EXPECT_THAT(
+      ReadVerifiedHeader(overlapping, /*file_size=*/std::nullopt, &header),
+      IsInvalidArgument("section 0 covers [16, 1000)"));
+}
+
+TEST(LiteRTLMReadTest, ReadVerifiedHeaderAcceptsFilesOfTheModelBuilder) {
+  for (const char* filename :
+       {"test_tok_tfl_llm.litertlm", "test_tokenizer_tflite.litertlm",
+        "test_hf_tokenizer.litertlm"}) {
+    SCOPED_TRACE(filename);
+    ASSERT_OK_AND_ASSIGN(std::string content, ReadFileToString(filename));
+    LitertlmHeader expected_header;
+    ASSERT_OK(ReadHeaderFromLiteRTLM(content.data(), content.size(),
+                                     &expected_header));
+
+    LitertlmHeader header;
+    ASSERT_OK(
+        ReadVerifiedHeader(absl::string_view(content).substr(0, 16 * 1024),
+                           content.size(), &header));
+
+    EXPECT_EQ(header.major_version, expected_header.major_version);
+    EXPECT_EQ(header.minor_version, expected_header.minor_version);
+    EXPECT_EQ(header.patch_version, expected_header.patch_version);
+    EXPECT_EQ(header.header_end_offset, expected_header.header_end_offset);
+    EXPECT_GT(header.header_end_offset, kLitertlmHeaderBeginByteOffset);
+    EXPECT_LE(header.header_end_offset, kLitertlmBlockSizeBytes);
+    const auto& expected_sections =
+        *expected_header.metadata->section_metadata()->objects();
+    const auto& sections = *header.metadata->section_metadata()->objects();
+    ASSERT_EQ(sections.size(), expected_sections.size());
+    for (flatbuffers::uoffset_t i = 0; i < sections.size(); ++i) {
+      EXPECT_EQ(sections.Get(i)->data_type(),
+                expected_sections.Get(i)->data_type());
+      EXPECT_EQ(sections.Get(i)->begin_offset(),
+                expected_sections.Get(i)->begin_offset());
+      EXPECT_EQ(sections.Get(i)->end_offset(),
+                expected_sections.Get(i)->end_offset());
+    }
+  }
+}
+
+TEST(LiteRTLMReadTest, ReadVerifiedHeaderReturnsTheDeclaredSections) {
+  const std::string prefix =
+      MakeFilePrefix(MakeHeaderFlatbuffer({{1000, 1500}, {2000, 2000}}));
+
+  LitertlmHeader header;
+  ASSERT_OK(ReadVerifiedHeader(prefix, /*file_size=*/2000, &header));
+
+  EXPECT_EQ(header.major_version, LITERTLM_MAJOR_VERSION);
+  EXPECT_EQ(header.minor_version, LITERTLM_MINOR_VERSION);
+  EXPECT_EQ(header.patch_version, LITERTLM_PATCH_VERSION);
+  const auto& sections = *header.metadata->section_metadata()->objects();
+  ASSERT_EQ(sections.size(), 2);
+  EXPECT_EQ(sections.Get(0)->begin_offset(), 1000);
+  EXPECT_EQ(sections.Get(0)->end_offset(), 1500);
+  EXPECT_EQ(sections.Get(1)->begin_offset(), 2000);
+  EXPECT_EQ(sections.Get(1)->end_offset(), 2000);
+}
+
+TEST(LiteRTLMReadTest, ReadVerifiedHeaderRejectsAFileThatEndsInThePreamble) {
+  const std::string prefix = MakeFilePrefix(MakeHeaderFlatbuffer({}));
+
+  LitertlmHeader header;
+  EXPECT_THAT(ReadVerifiedHeader(absl::string_view(prefix).substr(0, 31),
+                                 /*file_size=*/31, &header),
+              IsInvalidArgument("Failed to read header end offset"));
+  EXPECT_THAT(ReadVerifiedHeader(absl::string_view(prefix).substr(0, 19),
+                                 /*file_size=*/19, &header),
+              IsInvalidArgument("Failed to read version bytes"));
+  EXPECT_THAT(ReadVerifiedHeader("", /*file_size=*/0, &header),
+              IsInvalidArgument("Invalid magic number"));
+}
+
+TEST(LiteRTLMReadTest, ReadVerifiedHeaderRejectsWrongMagicBytes) {
+  std::string prefix = MakeFilePrefix(MakeHeaderFlatbuffer({}));
+  prefix[0] = 'X';
+
+  LitertlmHeader header;
+  EXPECT_THAT(ReadVerifiedHeader(prefix, prefix.size(), &header),
+              IsInvalidArgument("Invalid magic number"));
+}
+
+TEST(LiteRTLMReadTest, ReadVerifiedHeaderRejectsAnotherMajorVersion) {
+  const std::string prefix =
+      MakeFilePrefix(MakeHeaderFlatbuffer({}), LITERTLM_MAJOR_VERSION + 1);
+
+  LitertlmHeader header;
+  EXPECT_THAT(ReadVerifiedHeader(prefix, prefix.size(), &header),
+              ::testing::status::StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST(LiteRTLMReadTest, ReadVerifiedHeaderRejectsAHeaderEndOutsideThePrefix) {
+  const std::string flatbuffer = MakeHeaderFlatbuffer({});
+  LitertlmHeader header;
+
+  // The header would end inside the preamble.
+  std::string prefix = MakeFilePrefix(flatbuffer, LITERTLM_MAJOR_VERSION,
+                                      /*header_end_offset=*/31);
+  EXPECT_THAT(ReadVerifiedHeader(prefix, prefix.size(), &header),
+              IsInvalidArgument("smaller than current position"));
+
+  // The header would end past the bytes that were passed in.
+  prefix = MakeFilePrefix(flatbuffer, LITERTLM_MAJOR_VERSION,
+                          /*header_end_offset=*/32 + flatbuffer.size() + 1);
+  EXPECT_THAT(ReadVerifiedHeader(prefix, /*file_size=*/1 << 20, &header),
+              IsInvalidArgument("Failed to read header data"));
+
+  // The header would end past the end of the file.
+  prefix = MakeFilePrefix(flatbuffer);
+  EXPECT_THAT(
+      ReadVerifiedHeader(prefix, /*file_size=*/prefix.size() - 1, &header),
+      IsInvalidArgument("past the end of the file"));
+
+  // A huge offset must not lead to a huge allocation.
+  prefix = MakeFilePrefix(flatbuffer, LITERTLM_MAJOR_VERSION,
+                          /*header_end_offset=*/uint64_t{1} << 62);
+  EXPECT_THAT(
+      ReadVerifiedHeader(prefix, /*file_size=*/uint64_t{1} << 63, &header),
+      IsInvalidArgument("must end within the first 16384 bytes"));
+}
+
+TEST(LiteRTLMReadTest, ReadVerifiedHeaderReturnsWhereTheHeaderEnds) {
+  const std::string flatbuffer = MakeHeaderFlatbuffer({});
+  const std::string prefix = MakeFilePrefix(flatbuffer);
+
+  LitertlmHeader header;
+  ASSERT_OK(ReadVerifiedHeader(prefix, prefix.size(), &header));
+
+  EXPECT_EQ(header.header_end_offset,
+            kLitertlmHeaderBeginByteOffset + flatbuffer.size());
+  // The header keeps what was read when it is moved.
+  LitertlmHeader moved_header(std::move(header));
+  EXPECT_EQ(moved_header.header_end_offset, prefix.size());
+  EXPECT_EQ(moved_header.major_version, LITERTLM_MAJOR_VERSION);
+  LitertlmHeader assigned_header;
+  assigned_header = std::move(moved_header);
+  EXPECT_EQ(assigned_header.header_end_offset, prefix.size());
+  EXPECT_EQ(assigned_header.major_version, LITERTLM_MAJOR_VERSION);
+}
+
+TEST(LiteRTLMReadTest, ReadVerifiedHeaderRejectsAHeaderPastTheFirstBlock) {
+  // A valid flatbuffer followed by padding, so that only the place where the
+  // header ends decides.
+  const std::string flatbuffer = MakeHeaderFlatbuffer({});
+  const auto prefix_with_header_end = [&flatbuffer](uint64_t header_end) {
+    std::string prefix =
+        MakeFilePrefix(flatbuffer, LITERTLM_MAJOR_VERSION, header_end);
+    prefix.resize(header_end, '\0');
+    return prefix;
+  };
+  LitertlmHeader header;
+
+  std::string prefix = prefix_with_header_end(kLitertlmBlockSizeBytes + 1);
+  EXPECT_THAT(ReadVerifiedHeader(prefix, prefix.size(), &header),
+              IsInvalidArgument("must end within the first 16384 bytes"));
+
+  // A header that ends exactly at the end of the first block is not rejected
+  // for where it ends.
+  prefix = prefix_with_header_end(kLitertlmBlockSizeBytes);
+  EXPECT_THAT(ReadVerifiedHeader(prefix, prefix.size(), &header),
+              ::testing::Not(IsInvalidArgument("must end within")));
+}
+
+TEST(LiteRTLMReadTest, ReadVerifiedHeaderRejectsAMalformedFlatbuffer) {
+  const std::string flatbuffer = MakeHeaderFlatbuffer({{1000, 1500}});
+  LitertlmHeader header;
+
+  // A root offset that points outside the buffer.
+  std::string damaged = flatbuffer;
+  damaged.replace(0, 4, std::string(4, '\xFF'));
+  std::string prefix = MakeFilePrefix(damaged);
+  EXPECT_THAT(ReadVerifiedHeader(prefix, /*file_size=*/2000, &header),
+              IsInvalidArgument("FlatBuffer is corrupt"));
+
+  // A flatbuffer cut short.
+  prefix = MakeFilePrefix(flatbuffer.substr(0, flatbuffer.size() / 2));
+  EXPECT_THAT(ReadVerifiedHeader(prefix, /*file_size=*/2000, &header),
+              IsInvalidArgument("FlatBuffer is corrupt"));
+
+  // No flatbuffer at all.
+  prefix = MakeFilePrefix("");
+  EXPECT_THAT(ReadVerifiedHeader(prefix, /*file_size=*/2000, &header),
+              IsInvalidArgument("FlatBuffer is corrupt"));
+}
+
+TEST(LiteRTLMReadTest, ReadVerifiedHeaderRejectsMissingSectionMetadata) {
+  const std::string prefix =
+      MakeFilePrefix(MakeHeaderFlatbuffer({}, /*has_section_metadata=*/false));
+
+  LitertlmHeader header;
+  EXPECT_THAT(ReadVerifiedHeader(prefix, prefix.size(), &header),
+              IsInvalidArgument("section metadata is missing"));
+}
+
+TEST(LiteRTLMReadTest, ReadVerifiedHeaderRejectsASectionOutsideTheFile) {
+  const std::string prefix =
+      MakeFilePrefix(MakeHeaderFlatbuffer({{1000, 1500}}));
+  LitertlmHeader header;
+
+  EXPECT_OK(ReadVerifiedHeader(prefix, /*file_size=*/1500, &header));
+  EXPECT_THAT(ReadVerifiedHeader(prefix, /*file_size=*/1499, &header),
+              IsInvalidArgument("section 0 covers [1000, 1500)"));
+}
+
+TEST(LiteRTLMReadTest,
+     ReadVerifiedHeaderRejectsASectionThatEndsBeforeItBegins) {
+  const std::string prefix =
+      MakeFilePrefix(MakeHeaderFlatbuffer({{1500, 1000}}));
+
+  LitertlmHeader header;
+  EXPECT_THAT(ReadVerifiedHeader(prefix, /*file_size=*/2000, &header),
+              IsInvalidArgument("section 0 covers [1500, 1000)"));
+}
+
+TEST(LiteRTLMReadTest, ReadVerifiedHeaderRejectsASectionThatOverlapsTheHeader) {
+  // Offset 16 is inside the 32-byte preamble.
+  const std::string prefix = MakeFilePrefix(MakeHeaderFlatbuffer({{16, 1000}}));
+
+  LitertlmHeader header;
+  EXPECT_THAT(ReadVerifiedHeader(prefix, /*file_size=*/2000, &header),
+              IsInvalidArgument("section 0 covers [16, 1000)"));
+}
+
+TEST(LiteRTLMReadTest, ReadVerifiedHeaderRejectsOverlappingSections) {
+  LitertlmHeader header;
+
+  // Partial overlap.
+  std::string prefix =
+      MakeFilePrefix(MakeHeaderFlatbuffer({{1000, 1500}, {1400, 2000}}));
+  EXPECT_THAT(ReadVerifiedHeader(prefix, /*file_size=*/2000, &header),
+              IsInvalidArgument("overlaps"));
+
+  // Overlap when sections are not listed in offset order.
+  prefix = MakeFilePrefix(MakeHeaderFlatbuffer({{1400, 2000}, {1000, 1500}}));
+  EXPECT_THAT(ReadVerifiedHeader(prefix, /*file_size=*/2000, &header),
+              IsInvalidArgument("overlaps"));
+
+  // One section nested inside another.
+  prefix = MakeFilePrefix(MakeHeaderFlatbuffer({{1000, 2000}, {1200, 1400}}));
+  EXPECT_THAT(ReadVerifiedHeader(prefix, /*file_size=*/2000, &header),
+              IsInvalidArgument("overlaps"));
+
+  // Identical non-empty ranges.
+  prefix = MakeFilePrefix(MakeHeaderFlatbuffer({{1000, 1500}, {1000, 1500}}));
+  EXPECT_THAT(ReadVerifiedHeader(prefix, /*file_size=*/2000, &header),
+              IsInvalidArgument("overlaps"));
+
+  // An empty section strictly inside a non-empty section.
+  prefix = MakeFilePrefix(MakeHeaderFlatbuffer({{1000, 1500}, {1200, 1200}}));
+  EXPECT_THAT(ReadVerifiedHeader(prefix, /*file_size=*/2000, &header),
+              IsInvalidArgument("overlaps"));
+}
+
+TEST(LiteRTLMReadTest,
+     ReadVerifiedHeaderAcceptsAdjacentOutOfOrderAndBoundaryEmptySections) {
+  LitertlmHeader header;
+
+  // Adjacent sections in either order.
+  std::string prefix =
+      MakeFilePrefix(MakeHeaderFlatbuffer({{1000, 1500}, {1500, 2000}}));
+  EXPECT_OK(ReadVerifiedHeader(prefix, /*file_size=*/2000, &header));
+
+  prefix = MakeFilePrefix(MakeHeaderFlatbuffer({{1500, 2000}, {1000, 1500}}));
+  EXPECT_OK(ReadVerifiedHeader(prefix, /*file_size=*/2000, &header));
+
+  // Empty section at the start or end of a non-empty section, in either order.
+  prefix = MakeFilePrefix(MakeHeaderFlatbuffer({{1000, 1000}, {1000, 1500}}));
+  EXPECT_OK(ReadVerifiedHeader(prefix, /*file_size=*/2000, &header));
+
+  prefix = MakeFilePrefix(MakeHeaderFlatbuffer({{1000, 1500}, {1000, 1000}}));
+  EXPECT_OK(ReadVerifiedHeader(prefix, /*file_size=*/2000, &header));
+
+  prefix = MakeFilePrefix(MakeHeaderFlatbuffer({{1000, 1500}, {1500, 1500}}));
+  EXPECT_OK(ReadVerifiedHeader(prefix, /*file_size=*/2000, &header));
 }
 
 }  // namespace

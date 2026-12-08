@@ -575,6 +575,31 @@ cc_library(
 )
 
 cc_library(
+    name = "scoped_file_io",
+    srcs = ["scoped_file_io.cc"],
+    hdrs = ["scoped_file_io.h"],
+    deps = [
+        ":scoped_file",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_test(
+    name = "scoped_file_io_test",
+    srcs = ["scoped_file_io_test.cc"],
+    deps = [
+        ":scoped_file",
+        ":scoped_file_io",
+        ":test_utils",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_library(
     name = "model_asset_bundle_resources",
     srcs = ["model_asset_bundle_resources.cc"],
     hdrs = ["model_asset_bundle_resources.h"],
