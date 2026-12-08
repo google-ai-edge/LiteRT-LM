@@ -21,6 +21,7 @@ import {ChatSessionStore} from '../stores/chat_session_store.js';
 import {LocalDirectoryService} from '../stores/local_directory_service.js';
 import {ModelLoaderService} from '../stores/model_loader_service.js';
 import {MODELS, SettingsStore} from '../stores/settings_store.js';
+import {wcagContrastRatio} from '../testing/contrast_util.js';
 import {LitertLmChatApp} from './chat_app.js';
 import {CODE_VARIANT_STORAGE_KEY, LitertCodeDialog} from './code_snippet_dialog.js';
 import {CustomDropdown} from './custom_dropdown.js';
@@ -943,5 +944,78 @@ describe('litert-lm-chat-app', () => {
        await element.updateComplete;
        expect(element.isLearnMoreOpen).toBeTrue();
        expect(element.isCodeDialogOpen).toBeFalse();
+     });
+
+  it('renders Get Code dialog tokens with WCAG AA >= 4.5:1 contrast in both light and dark themes across npm and HTML tabs',
+     async () => {
+       const prevTheme = document.documentElement.getAttribute('data-theme');
+       const prevElementTheme = element.getAttribute('data-theme');
+       try {
+         window.localStorage.removeItem(CODE_VARIANT_STORAGE_KEY);
+         // Seed dark mode on the host element to verify theme switching does
+         // not depend on the test environment defaulting to light mode.
+         element.setAttribute('data-theme', 'dark');
+         const codeBtn = element.shadowRoot!.querySelector<HTMLButtonElement>(
+             '#btn-get-code')!;
+         codeBtn.click();
+         await element.updateComplete;
+
+         const dialogHost = element.shadowRoot!.querySelector<LitertCodeDialog>(
+             'litert-code-dialog')!;
+         expect(dialogHost).toBeTruthy();
+         await dialogHost.updateComplete;
+
+         const pre = dialogHost.shadowRoot!.querySelector<HTMLElement>(
+             '.code-popover-pre')!;
+         const npmTab = dialogHost.shadowRoot!.querySelector<HTMLButtonElement>(
+             '#tab-code-npm')!;
+         const htmlTab = dialogHost.shadowRoot!.querySelector<HTMLButtonElement>(
+             '#tab-code-html')!;
+
+         for (const [tabName, tabBtn] of [
+                  ['npm', npmTab],
+                  ['html', htmlTab],
+              ] as const) {
+           tabBtn.click();
+           await dialogHost.updateComplete;
+
+           document.documentElement.setAttribute('data-theme', 'light');
+           element.setAttribute('data-theme', 'light');
+           const lightBg = getComputedStyle(pre).backgroundColor;
+           expect(lightBg).toBe('rgb(241, 245, 249)');
+           const spans = Array.from(
+               pre.querySelectorAll<HTMLElement>('.hljs, [class*="hljs-"]'));
+           expect(spans.length).toBeGreaterThan(5);
+           const lightSampleColor = getComputedStyle(spans[1]!).color;
+           for (const span of spans) {
+             expect(wcagContrastRatio(getComputedStyle(span).color, lightBg))
+                 .withContext(`light ${tabName} ${span.className}`)
+                 .toBeGreaterThanOrEqual(4.5);
+           }
+
+           document.documentElement.setAttribute('data-theme', 'dark');
+           element.setAttribute('data-theme', 'dark');
+           const darkBg = getComputedStyle(pre).backgroundColor;
+           expect(darkBg).toBe('rgb(8, 11, 16)');
+           expect(getComputedStyle(spans[1]!).color).not.toBe(lightSampleColor);
+           for (const span of spans) {
+             expect(wcagContrastRatio(getComputedStyle(span).color, darkBg))
+                 .withContext(`dark ${tabName} ${span.className}`)
+                 .toBeGreaterThanOrEqual(4.5);
+           }
+         }
+       } finally {
+         window.localStorage.removeItem(CODE_VARIANT_STORAGE_KEY);
+         if (prevTheme === null) {
+           document.documentElement.removeAttribute('data-theme');
+         } else {
+           document.documentElement.setAttribute('data-theme', prevTheme);
+         }
+         if (prevElementTheme === null) {
+           element.removeAttribute('data-theme');
+         } else {
+           element.setAttribute('data-theme', prevElementTheme);
+         }
+       }
      });
 });
