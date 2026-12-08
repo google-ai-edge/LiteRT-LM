@@ -1,0 +1,80 @@
+{%- macro format_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content -%}
+        {%- for item in content -%}
+            {%- if item['type'] == 'text' -%}
+                {{- item['text'] -}}
+            {%- elif item['type'] == 'tool_response' -%}
+                {%- if item['response'] is mapping or (item['response'] is sequence and item['response'] is not string) -%}
+                    {{- item['response'] | tojson -}}
+                {%- else -%}
+                    {{- item['response'] | string -}}
+                {%- endif -%}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- macro render_tool_calls(tool_calls) -%}
+    {%- set calls_ns = namespace(calls=[]) -%}
+    {%- for tool_call in tool_calls -%}
+        {%- set function = tool_call['function'] if 'function' in tool_call else tool_call -%}
+        {%- set args_ns = namespace(args=[]) -%}
+        {%- if function['arguments'] is mapping -%}
+            {%- for key, value in function['arguments'] | items -%}
+                {%- set args_ns.args = args_ns.args + [key ~ '=' ~ (value | tojson)] -%}
+            {%- endfor -%}
+        {%- elif function['arguments'] is string -%}
+            {{- raise_exception('OLMo 3 chat template requires tool call arguments to be a mapping, not a JSON string.') -}}
+        {%- endif -%}
+        {%- set calls_ns.calls = calls_ns.calls + [function['name'] ~ '(' ~ (args_ns.args | join(', ')) ~ ')'] -%}
+    {%- endfor -%}
+    {{- '<function_calls>' + (calls_ns.calls | join('\n')) + '</function_calls>' -}}
+{%- endmacro -%}
+
+{%- set is_first_system = messages and messages[0]['role'] == 'system' -%}
+{%- set loop_messages = messages[1:] if is_first_system else messages -%}
+{#- System block: upstream always renders one, with a default prompt. -#}
+{%- if is_first_system -%}
+    {{- '<|im_start|>system\n' + format_content(messages[0]['content']) -}}
+    {%- if tools -%}
+        {{- '<functions>' + (tools | tojson) + '</functions>' -}}
+    {%- endif -%}
+    {{- '<|im_end|>\n' -}}
+{%- else -%}
+    {{- '<|im_start|>system\nYou are a helpful function-calling AI assistant. ' -}}
+    {%- if tools -%}
+        {{- 'You are provided with function signatures within <functions></functions> XML tags. You may call one or more functions to assist with the user query. Output any function calls within <function_calls></function_calls> XML tags. Do not make assumptions about what values to plug into functions.' -}}
+        {{- '<functions>' + (tools | tojson) + '</functions><|im_end|>\n' -}}
+    {%- else -%}
+        {{- 'You do not currently have access to any functions. <functions></functions><|im_end|>\n' -}}
+    {%- endif -%}
+{%- endif -%}
+
+{%- for message in loop_messages -%}
+    {%- if message['role'] == 'assistant' -%}
+        {{- '<|im_start|>assistant\n' + format_content(message['content']) -}}
+        {%- if message['tool_calls'] -%}
+            {{- render_tool_calls(message['tool_calls']) -}}
+        {%- endif -%}
+        {{- '<|im_end|>\n' -}}
+    {%- elif message['role'] == 'tool' or message['role'] == 'environment' -%}
+        {#- Upstream has one `environment` turn per tool message; LiteRT-LM
+            bundles parallel responses into one message, so emit one turn per
+            response. -#}
+        {%- if message['content'] is string -%}
+            {{- '<|im_start|>environment\n' + message['content'] + '<|im_end|>\n' -}}
+        {%- else -%}
+            {%- for item in message['content'] -%}
+                {{- '<|im_start|>environment\n' + format_content([item]) + '<|im_end|>\n' -}}
+            {%- endfor -%}
+        {%- endif -%}
+    {%- else -%}
+        {{- '<|im_start|>' + message['role'] + '\n' + format_content(message['content']) + '<|im_end|>\n' -}}
+    {%- endif -%}
+{%- endfor -%}
+
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+{%- endif -%}

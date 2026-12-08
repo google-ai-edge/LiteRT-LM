@@ -88,6 +88,28 @@ absl::Status IgnoreEmptyInputError(const absl::Status& status) {
   return IsEmptyInputError(status) ? absl::OkStatus() : status;
 }
 
+// Counts a turn as in progress in `active_turns` from its creation until
+// `End()`, or until it is destroyed if the turn ends without reaching `End()`
+// (e.g. if it fails to start).
+class TurnInProgress {
+ public:
+  explicit TurnInProgress(std::shared_ptr<std::atomic<int>> active_turns)
+      : active_turns_(std::move(active_turns)) {
+    active_turns_->fetch_add(1, std::memory_order_acq_rel);
+  }
+  ~TurnInProgress() { End(); }
+
+  void End() {
+    if (!ended_.exchange(true, std::memory_order_acq_rel)) {
+      active_turns_->fetch_sub(1, std::memory_order_acq_rel);
+    }
+  }
+
+ private:
+  std::shared_ptr<std::atomic<int>> active_turns_;
+  std::atomic<bool> ended_{false};
+};
+
 // Returns whether a prefill did not run because its input does not fit in the
 // context window. This is the case when the context window has no space left
 // for the input, or when it was already full: the prefill then inherits the
@@ -440,7 +462,7 @@ absl::StatusOr<ConversationConfig> ConversationConfig::CreateInternal(
     bool return_error_on_max_tokens_reached,
     std::optional<ThinkingConfig> thinking_config, bool stream_tool_calls,
     const std::string& stream_tool_calls_channel_name,
-    std::optional<bool> enable_rewinding) {
+    std::optional<bool> enable_rewinding, bool allow_file_paths) {
   if (preface.has_value()) {
     ABSL_RETURN_IF_ERROR(ValidatePreface(*preface));
   }
@@ -533,7 +555,7 @@ absl::StatusOr<ConversationConfig> ConversationConfig::CreateInternal(
       filter_channel_content_from_kv_cache, wait_for_channel_content_refill,
       return_error_on_parse_failure, return_error_on_max_tokens_reached,
       thinking_config, stream_tool_calls, stream_tool_calls_channel_name,
-      resolved_enable_rewinding);
+      resolved_enable_rewinding, allow_file_paths);
 }
 
 absl::StatusOr<std::string>
@@ -864,12 +886,12 @@ Conversation::~Conversation() {
       ABSL_LOG(WARNING)
           << "Session already timed out waiting for in-flight tasks; "
              "cancelling in ~Conversation() without waiting again.";
-      CancelProcess();
+      CancelInFlightWork();
     } else if (absl::Status status = session_->WaitUntilDone(); !status.ok()) {
       ABSL_LOG(WARNING)
           << "Waiting for in-flight tasks during ~Conversation() failed: "
           << status;
-      CancelProcess();
+      CancelInFlightWork();
     }
   }
 }
@@ -877,6 +899,7 @@ Conversation::~Conversation() {
 void Conversation::AddTaskController(
     const std::optional<std::string>& task_group_id,
     std::unique_ptr<Engine::Session::TaskController> task_controller) {
+  CancelIfConversationCancelled(task_controller.get());
   if (task_group_id.has_value() && task_controller != nullptr) {
     absl::MutexLock lock(task_controllers_mutex_);
     task_controllers_[*task_group_id].emplace_back(std::move(task_controller));
@@ -926,7 +949,7 @@ absl::StatusOr<Message> Conversation::SendMessage(const Message& message,
   // This should not slow down the threaded execution manager since it will
   // need to wait for all the session's tasks to complete anyway.
   if (absl::Status wait_status = WaitUntilDone(); !wait_status.ok()) {
-    CancelProcess();
+    CancelInFlightWork();
     return wait_status;
   }
 
@@ -971,9 +994,20 @@ absl::Status Conversation::SendMessageAsync(
     const Message& message,
     absl::AnyInvocable<void(absl::StatusOr<Message>)> user_callback,
     OptionalArgs optional_args) {
+  ABSL_RETURN_IF_ERROR(CheckNotCancelled());
   if (!message.is_object()) {
     return absl::InvalidArgumentError("Message must be a JSON object.");
   }
+  // The turn is in progress until its last callback, so that `CancelProcess()`
+  // interrupts it at any step.
+  auto turn = std::make_shared<TurnInProgress>(active_turns_);
+  user_callback = [turn, user_callback = std::move(user_callback)](
+                      absl::StatusOr<Message> message) mutable {
+    if (!message.ok() || IsEndOfTurnMessage(*message)) {
+      turn->End();
+    }
+    user_callback(std::move(message));
+  };
   ABSL_RETURN_IF_ERROR(
       ValidateVisualTokenBudgetForEngine(optional_args, engine_));
 
@@ -1008,6 +1042,18 @@ absl::Status Conversation::SendMessageAsync(
     checkpoint_after_user_prefill_ = false;
   };
 
+  // Returns the status of a session call of this turn that failed before the
+  // turn started: CANCELLED if `CancelProcess()` interrupted the turn (see
+  // `InFlightStatus()`), in which case the turn is removed from the history.
+  auto fail_before_turn_starts =
+      [this, remove_turn_from_history](absl::Status status) {
+        status = InFlightStatus(std::move(status));
+        if (absl::IsCancelled(status)) {
+          remove_turn_from_history();
+        }
+        return status;
+      };
+
   // If the prompt template itself opens a channel at the end of the user
   // prefill (e.g. `<think>\n`), save the checkpoint before prefilling the user
   // message so that the open channel start tag can also be stripped on rewind.
@@ -1021,10 +1067,14 @@ absl::Status Conversation::SendMessageAsync(
     // any background KV-cache refill task from the previous turn to finish
     // first.
     ABSL_RETURN_IF_ERROR(WaitUntilDone());
+    // A `CancelProcess()` that interrupts this turn (e.g. while the refill of
+    // the previous turn runs) makes these fail with FAILED_PRECONDITION.
     if (config_.enable_rewinding()) {
-      ABSL_RETURN_IF_ERROR(session_->SaveCheckpoint(kChannelContentCheckpoint));
+      ABSL_RETURN_IF_ERROR(fail_before_turn_starts(
+          session_->SaveCheckpoint(kChannelContentCheckpoint)));
     } else {
-      ABSL_RETURN_IF_ERROR(session_->SaveContext(kChannelContentCheckpoint));
+      ABSL_RETURN_IF_ERROR(fail_before_turn_starts(
+          session_->SaveContext(kChannelContentCheckpoint)));
     }
     absl::MutexLock lock(history_mutex_);
     checkpoint_message_index_ = history_.size() - 1;
@@ -1060,12 +1110,11 @@ absl::Status Conversation::SendMessageAsync(
                                            /*executor_stats=*/std::nullopt));
       return absl::OkStatus();
     }
-    ABSL_ASSIGN_OR_RETURN(
-        auto task_controller,
+    auto task_controller =
         session_->RunPrefillAsync(
-            session_inputs,
-            [callback = std::move(user_callback), remove_turn_from_history](
-                absl::StatusOr<Responses> responses) mutable {
+            session_inputs, [this, callback = std::move(user_callback),
+                             remove_turn_from_history](
+                                absl::StatusOr<Responses> responses) mutable {
               if (IsContextWindowFull(responses)) {
                 // The input was not prefilled, so it is not part of the
                 // conversation.
@@ -1088,6 +1137,13 @@ absl::Status Conversation::SendMessageAsync(
                 return;
               }
               if (responses->GetTaskState() == TaskState::kDone) {
+                if (cancelled_.load(std::memory_order_acquire)) {
+                  // CancelProcess() was called during the turn, before the
+                  // session had work to cancel.
+                  remove_turn_from_history();
+                  callback(absl::CancelledError("Task cancelled"));
+                  return;
+                }
                 callback(CreateEndOfTurnMessage(
                     FinishReason::kAppended, /*executor_stats=*/std::nullopt));
               } else if (responses->GetTaskState() == TaskState::kCancelled ||
@@ -1106,8 +1162,12 @@ absl::Status Conversation::SendMessageAsync(
                     "Prefill failed with task state: ",
                     TaskStateToString(responses->GetTaskState()))));
               }
-            }));
-    AddTaskController(optional_args.task_group_id, std::move(task_controller));
+            });
+    if (!task_controller.ok()) {
+      // FAILED_PRECONDITION if `CancelProcess()` interrupted this turn.
+      return fail_before_turn_starts(task_controller.status());
+    }
+    AddTaskController(optional_args.task_group_id, std::move(*task_controller));
     return absl::OkStatus();
   }
 
@@ -1196,7 +1256,8 @@ absl::Status Conversation::SendMessageAsync(
             absl::MutexLock lock(refill_state->mutex);
             refill_state->suppress_completion = true;
           }
-          (*shared_user_callback)(refill_session_inputs.status());
+          (*shared_user_callback)(
+              InFlightStatus(refill_session_inputs.status()));
           return;
         }
         if (refill_session_inputs->empty()) {
@@ -1211,15 +1272,18 @@ absl::Status Conversation::SendMessageAsync(
         // Do not attach `refill_task_controller` to `task_group_id`:
         // `complete_message` is already committed to `history_`, so
         // `CancelGroup()` must not cancel the refill and desync the KV cache.
+        // The refill keeps the turn in progress after its end-of-turn message.
+        auto refill_turn = std::make_shared<TurnInProgress>(active_turns_);
         auto refill_task_controller = session_->RunPrefillAsync(
             *refill_session_inputs,
-            [shared_user_callback, refill_state,
-             wait_for_refill](absl::StatusOr<Responses> responses) {
+            [shared_user_callback, refill_state, wait_for_refill,
+             refill_turn](absl::StatusOr<Responses> responses) {
               std::optional<absl::Status> status =
                   GetRefillTerminalStatus(responses);
               if (!status.has_value()) {
                 return;
               }
+              refill_turn->End();
               if (!status->ok()) {
                 ABSL_LOG(WARNING)
                     << "KV-cache refill after channel filtering failed: "
@@ -1248,8 +1312,8 @@ absl::Status Conversation::SendMessageAsync(
               }
             });
         if (!refill_task_controller.ok()) {
-          absl::Status status =
-              IgnoreEmptyInputError(refill_task_controller.status());
+          absl::Status status = InFlightStatus(
+              IgnoreEmptyInputError(refill_task_controller.status()));
           {
             absl::MutexLock lock(refill_state->mutex);
             refill_state->defer_completion = false;
@@ -1261,6 +1325,8 @@ absl::Status Conversation::SendMessageAsync(
           if (!status.ok()) {
             (*shared_user_callback)(status);
           }
+        } else {
+          CancelIfConversationCancelled(refill_task_controller->get());
         }
       };
 
@@ -1275,6 +1341,12 @@ absl::Status Conversation::SendMessageAsync(
               config_.stream_tool_calls_channel_name()));
 
   if (session_inputs.empty()) {
+    if (cancelled_.load(std::memory_order_acquire)) {
+      // CancelProcess() was called during the turn, before the session had
+      // work to cancel.
+      (*internal_callback)(absl::CancelledError("Task cancelled"));
+      return absl::OkStatus();
+    }
     auto decode_task_controller = session_->RunDecodeAsync(
         [callback = internal_callback](absl::StatusOr<Responses> responses) {
           (*callback)(responses);
@@ -1283,13 +1355,12 @@ absl::Status Conversation::SendMessageAsync(
     if (decode_task_controller.ok()) {
       AddTaskController(task_group_id, std::move(*decode_task_controller));
     } else {
-      (*internal_callback)(decode_task_controller.status());
+      (*internal_callback)(InFlightStatus(decode_task_controller.status()));
     }
     return absl::OkStatus();
   }
 
-  ABSL_ASSIGN_OR_RETURN(
-      auto prefill_task_controller,
+  auto prefill_task_controller =
       session_->RunPrefillAsync(
           session_inputs,
           [this, callback = internal_callback, decode_config,
@@ -1324,6 +1395,12 @@ absl::Status Conversation::SendMessageAsync(
               // Scenario 2: Prefill was skipped due to empty input, or
               // prefill completed successfully. In either case, we can now
               // start the decode process.
+              if (cancelled_.load(std::memory_order_acquire)) {
+                // CancelProcess() was called between the prefill and the
+                // decode, or before the session had work to cancel.
+                (*callback)(absl::CancelledError("Task cancelled"));
+                return;
+              }
               if (config_.filter_channel_content_from_kv_cache() &&
                   !config_.GetChannels().empty() &&
                   !open_channel_name.has_value()) {
@@ -1332,7 +1409,7 @@ absl::Status Conversation::SendMessageAsync(
                         ? session_->SaveCheckpoint(kChannelContentCheckpoint)
                         : session_->SaveContext(kChannelContentCheckpoint);
                 if (!save_status.ok()) {
-                  (*callback)(save_status);
+                  (*callback)(InFlightStatus(save_status));
                   return;
                 }
                 absl::MutexLock lock(history_mutex_);
@@ -1357,11 +1434,15 @@ absl::Status Conversation::SendMessageAsync(
                 // If !decode_task_controller.ok(), it means
                 // RunDecodeAsync failed to schedule. Invoke the callback
                 // with the error status.
-                (*callback)(decode_task_controller.status());
+                (*callback)(InFlightStatus(decode_task_controller.status()));
               }
             }
-          }));
-  AddTaskController(task_group_id, std::move(prefill_task_controller));
+          });
+  if (!prefill_task_controller.ok()) {
+    // FAILED_PRECONDITION if `CancelProcess()` interrupted this turn.
+    return fail_before_turn_starts(prefill_task_controller.status());
+  }
+  AddTaskController(task_group_id, std::move(*prefill_task_controller));
 
   return absl::OkStatus();
 };
@@ -1369,6 +1450,7 @@ absl::Status Conversation::SendMessageAsync(
 absl::StatusOr<Responses> Conversation::RunTextScoring(
     const std::vector<absl::string_view>& target_text,
     OptionalArgs optional_args) {
+  ABSL_RETURN_IF_ERROR(CheckNotCancelled());
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<Engine::Session> cloned_session,
                         session_->Clone());
   return cloned_session->RunTextScoring(target_text,
@@ -1379,6 +1461,7 @@ absl::Status Conversation::RunTextScoringAsync(
     const std::vector<absl::string_view>& target_text,
     absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback,
     OptionalArgs optional_args) {
+  ABSL_RETURN_IF_ERROR(CheckNotCancelled());
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<Engine::Session> cloned_session,
                         session_->CloneAsync(nullptr));
   ABSL_ASSIGN_OR_RETURN(
@@ -1452,7 +1535,44 @@ absl::StatusOr<BenchmarkInfo*> Conversation::GetMutableBenchmarkInfo() {
   return session_->GetMutableBenchmarkInfo();
 }
 
-void Conversation::CancelProcess() { session_->CancelProcess(); }
+void Conversation::CancelProcess() {
+  if (active_turns_->load(std::memory_order_acquire) == 0) {
+    ABSL_LOG(WARNING)
+        << "Ignoring Conversation::CancelProcess(): no message is in progress.";
+    return;
+  }
+  CancelInFlightWork();
+}
+
+void Conversation::CancelInFlightWork() {
+  cancelled_.store(true, std::memory_order_release);
+  session_->CancelProcess();
+}
+
+absl::Status Conversation::CheckNotCancelled() const {
+  if (cancelled_.load(std::memory_order_acquire)) {
+    // Callers match on this text (e.g. "cancelled"); keep it stable.
+    return absl::FailedPreconditionError(
+        "Conversation was cancelled by CancelProcess(); delete it.");
+  }
+  return absl::OkStatus();
+}
+
+void Conversation::CancelIfConversationCancelled(
+    Engine::Session::TaskController* task_controller) {
+  if (task_controller != nullptr &&
+      cancelled_.load(std::memory_order_acquire)) {
+    task_controller->Cancel().IgnoreError();
+  }
+}
+
+absl::Status Conversation::InFlightStatus(absl::Status status) const {
+  if (absl::IsFailedPrecondition(status) &&
+      cancelled_.load(std::memory_order_acquire)) {
+    return absl::CancelledError("Task cancelled");
+  }
+  return status;
+}
 
 void Conversation::CancelGroup(absl::string_view task_group_id) {
   absl::MutexLock lock(task_controllers_mutex_);
@@ -1468,6 +1588,7 @@ void Conversation::CancelGroup(absl::string_view task_group_id) {
 }
 
 absl::StatusOr<std::unique_ptr<Conversation>> Conversation::Clone() {
+  ABSL_RETURN_IF_ERROR(CheckNotCancelled());
   ABSL_ASSIGN_OR_RETURN(auto session, session_->Clone());
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<ModelDataProcessor> model_data_processor,
