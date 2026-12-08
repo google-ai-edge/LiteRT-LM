@@ -12,16 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load(
-    "@org_tensorflow//tensorflow:pytype.default.bzl",
-    "pytype_strict_library",
-)
-
+load("@rules_python//python:defs.bzl", "py_library")
 load("@rules_python//python:defs.bzl", "py_test")
 
 package(default_visibility = ["//visibility:public"])
 
-pytype_strict_library(
+py_library(
     name = "model_sync",
     srcs = [
         "__init__.py",
@@ -36,6 +32,7 @@ py_test(
     name = "model_sync_test",
     srcs = ["model_sync_test.py"],
     data = ["//runtime/testdata"],
+    imports = ["../.."],
     tags = ["nowindows"],
     deps = [
         ":model_sync",
@@ -44,5 +41,4 @@ py_test(
         "@absl_py//absl/flags",
         "@absl_py//absl/testing:absltest",
     ],
-    imports = ["../.."],
 )
