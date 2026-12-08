@@ -1812,9 +1812,51 @@ class ServeTest(parameterized.TestCase):
     self.assertIn("data: ", tool_delta_str)
     payload = json.loads(tool_delta_str[len("data: ") :])
     self.assertEqual(
+        payload["choices"][0]["delta"]["tool_calls"][0]["index"], 0
+    )
+    self.assertEqual(
+        payload["choices"][0]["delta"]["tool_calls"][0]["id"],
+        "call_20260918_0",
+    )
+    self.assertEqual(
         payload["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
         "get_weather",
     )
+
+    # Subsequent chunks in the same stream must receive monotonically
+    # increasing index and unique id.
+    tool_delta_bytes_2 = formatter.format_tool_call_delta([
+        {
+            "function": {
+                "name": "read_file",
+                "arguments": {"path": "calc.py"},
+            }
+        },
+        {
+            "function": {
+                "name": "read_file",
+                "arguments": {"path": "test_calc.py"},
+            }
+        },
+    ])
+    payload_2 = json.loads(tool_delta_bytes_2.decode("utf-8")[len("data: ") :])
+    delta_tcs_2 = payload_2["choices"][0]["delta"]["tool_calls"]
+    self.assertLen(delta_tcs_2, 2)
+    self.assertEqual(delta_tcs_2[0]["index"], 1)
+    self.assertEqual(delta_tcs_2[0]["id"], "call_20260918_1")
+    self.assertEqual(delta_tcs_2[1]["index"], 2)
+    self.assertEqual(delta_tcs_2[1]["id"], "call_20260918_2")
+
+    tool_delta_bytes_3 = formatter.format_tool_call_delta([{
+        "function": {
+            "name": "list_dir",
+            "arguments": {"path": "."},
+        }
+    }])
+    payload_3 = json.loads(tool_delta_bytes_3.decode("utf-8")[len("data: ") :])
+    delta_tcs_3 = payload_3["choices"][0]["delta"]["tool_calls"]
+    self.assertEqual(delta_tcs_3[0]["index"], 3)
+    self.assertEqual(delta_tcs_3[0]["id"], "call_20260918_3")
 
     usage_bytes = formatter.format_usage(
         {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
@@ -1932,6 +1974,87 @@ class ServeTest(parameterized.TestCase):
         self.assertIn("data: [DONE]", raw)
       self.assertEqual(
           mock_conv.send_message_stream.call_args.kwargs["tool_choice"], "none"
+      )
+    finally:
+      server.shutdown()
+      thread.join()
+
+  def test_openai_chat_completions_streaming_parallel_tool_calls(self):
+    mock_conv = mock.MagicMock()
+    mock_conv.__enter__.return_value = mock_conv
+    mock_conv.__exit__.return_value = False
+    mock_conv.send_message_stream.return_value = [
+        mock_litert_lm.Message.from_json({
+            "tool_calls": [{
+                "function": {
+                    "name": "read_file",
+                    "arguments": {"path": "calc.py"},
+                }
+            }]
+        }),
+        mock_litert_lm.Message.from_json({
+            "tool_calls": [{
+                "function": {
+                    "name": "read_file",
+                    "arguments": {"path": "test_calc.py"},
+                }
+            }]
+        }),
+    ]
+    mock_engine_instance = mock.MagicMock()
+    mock_engine_instance.create_conversation.return_value = mock_conv
+    self.enter_context(
+        mock.patch.object(
+            openai_handler.OpenAIHandler,
+            "_get_engine",
+            autospec=True,
+            return_value=mock_engine_instance,
+        )
+    )
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      data_stream = json.dumps({
+          "model": "qwen4",
+          "messages": [{"role": "user", "content": "Read both files"}],
+          "tools": [{"type": "function", "function": {"name": "read_file"}}],
+          "stream": True,
+      }).encode("utf-8")
+      req_stream = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/chat/completions",
+          data=data_stream,
+          headers={"Content-Type": "application/json"},
+      )
+      with urllib.request.urlopen(req_stream) as resp:
+        self.assertEqual(resp.status, 200)
+        raw = resp.read().decode("utf-8")
+
+      tool_call_deltas = []
+      for line in raw.splitlines():
+        if not line.startswith("data: ") or line == "data: [DONE]":
+          continue
+        payload = json.loads(line[len("data: ") :])
+        delta = payload["choices"][0]["delta"]
+        if "tool_calls" in delta:
+          tool_call_deltas.extend(delta["tool_calls"])
+
+      self.assertLen(tool_call_deltas, 2)
+      self.assertEqual(tool_call_deltas[0]["index"], 0)
+      self.assertEqual(tool_call_deltas[1]["index"], 1)
+      self.assertNotEqual(tool_call_deltas[0]["id"], tool_call_deltas[1]["id"])
+      self.assertEndsWith(tool_call_deltas[0]["id"], "_0")
+      self.assertEndsWith(tool_call_deltas[1]["id"], "_1")
+      self.assertEqual(
+          json.loads(tool_call_deltas[0]["function"]["arguments"]),
+          {"path": "calc.py"},
+      )
+      self.assertEqual(
+          json.loads(tool_call_deltas[1]["function"]["arguments"]),
+          {"path": "test_calc.py"},
       )
     finally:
       server.shutdown()

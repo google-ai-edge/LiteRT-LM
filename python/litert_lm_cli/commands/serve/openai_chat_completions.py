@@ -112,6 +112,7 @@ class _OpenAIChatCompletionsFormatter(openai_common.OpenAIStreamFormatter):
     super().__init__(now_str, created_ts, model_id)
     self._chunk_id = f"chatcmpl_{now_str}"
     self._include_usage = include_usage
+    self._tool_call_index = 0
 
   def _make_payload(
       self,
@@ -168,20 +169,21 @@ class _OpenAIChatCompletionsFormatter(openai_common.OpenAIStreamFormatter):
     Returns:
       A Server-Sent Event (SSE) message containing the formatted tool calls.
     """
-    openai_tool_calls = [
-        {
-            "index": i,
-            "id": f"call_{self._now_str}_{i}",
-            "type": "function",
-            "function": {
-                "name": tc.get("function", {}).get("name"),
-                "arguments": json.dumps(
-                    tc.get("function", {}).get("arguments", {})
-                ),
-            },
-        }
-        for i, tc in enumerate(tool_calls)
-    ]
+    openai_tool_calls = []
+    for tc in tool_calls:
+      idx = self._tool_call_index
+      self._tool_call_index += 1
+      openai_tool_calls.append({
+          "index": idx,
+          "id": f"call_{self._now_str}_{idx}",
+          "type": "function",
+          "function": {
+              "name": tc.get("function", {}).get("name"),
+              "arguments": json.dumps(
+                  tc.get("function", {}).get("arguments", {})
+              ),
+          },
+      })
 
     return openai_common.sse_data(
         openai_common.dump_json(
