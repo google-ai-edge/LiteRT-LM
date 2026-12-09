@@ -29,6 +29,7 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_model_types.h"  // from @litert
@@ -44,36 +45,18 @@
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_litert_verifier.h"
 #include "runtime/executor/run_options.h"
+#include "runtime/executor/speculative_drafter.h"
 #include "runtime/executor/state_interface.h"
 #include "runtime/proto/sampler_params.pb.h"
 
 namespace litert::lm {
 
 // Statistics of the last successful `LlmLiteRtMtpDrafter::Draft()` call.
-struct MtpRoundStats {
-  // Number of draft steps (γ).
-  int drafted_tokens = 0;
+using MtpRoundStats = SpeculativeRoundStats;
 
-  // Number of drafted tokens accepted by the verifier.
-  int accepted_tokens = 0;
-
-  // Number of tokens emitted: `accepted_tokens` plus the bonus token.
-  int emitted_tokens = 0;
-
-  // Of `accepted_tokens`, the drafts accepted only because of lenience (see
-  // `LlmLiteRtMtpDrafter::SetLenience()`).
-  int lenient_accepted_tokens = 0;
-
-  // Wall time of `RunDraftingLoop()`.
-  absl::Duration drafting_time;
-
-  // Wall time of the verify pass.
-  absl::Duration verify_time;
-};
-
-class LlmLiteRtMtpDrafter {
+class LlmLiteRtMtpDrafter : public SpeculativeDrafter {
  public:
-  ~LlmLiteRtMtpDrafter();
+  ~LlmLiteRtMtpDrafter() override;
 
   // Creates an LlmLiteRtMtpDrafter from model resources.
   //
@@ -129,7 +112,19 @@ class LlmLiteRtMtpDrafter {
   absl::StatusOr<std::vector<std::vector<int>>> Draft(
       int position, int token_id, std::optional<TensorBuffer> activations,
       StateInterface& state, RandomState* absl_nullable random_state,
-      ConstrainedDecoder* constrained_decoder = nullptr);
+      ConstrainedDecoder* constrained_decoder = nullptr,
+      absl::Span<const int> preceding_tokens = {});
+
+  // `SpeculativeDrafter` interface implementation.
+  absl::Status Prime(int position, int token_id,
+                     const absl::flat_hash_map<absl::string_view, TensorBuffer>&
+                         decode_output_buffers) override;
+  absl::StatusOr<std::vector<std::vector<int>>> Draft(
+      int position, int token_id, StateInterface& state,
+      RandomState* absl_nullable random_state,
+      ConstrainedDecoder* absl_nullable constrained_decoder,
+      absl::Span<const int> preceding_tokens) override;
+  void Reset() override { pending_priming_activations_.reset(); }
 
   // Reconfigures the verifier sampler to sample from `sampler_params`
   // (typically the session sampler's configuration), recreating the sampler
@@ -137,27 +132,29 @@ class LlmLiteRtMtpDrafter {
   // which keeps the exact-match acceptance lossless with respect to the
   // verifier's distribution.
   absl::Status UpdateVerifierSamplerConfig(
-      const proto::SamplerParameters& sampler_params);
+      const proto::SamplerParameters& sampler_params) override;
 
   // Sets the lenience factor c in [0, 1] of the acceptance test. With c > 0,
   // a draft token that the verifier's sample disagrees with is still accepted
   // with probability c. c = 0 (the default) is exact.
   // This is a quality/speed trade-off chosen by the caller.
-  absl::Status SetLenience(float lenience);
-  float lenience() const { return lenience_; }
+  absl::Status SetLenience(float lenience) override;
+  float lenience() const override { return lenience_; }
 
-  const MtpRoundStats& last_round_stats() const { return last_round_stats_; }
+  const MtpRoundStats& last_round_stats() const override {
+    return last_round_stats_;
+  }
 
   // Returns the number of tokens drafted per round (γ). A round verifies
   // `num_draft_steps() + 1` positions.
-  int num_draft_steps() const { return num_draft_steps_; }
+  int num_draft_steps() const override { return num_draft_steps_; }
 
   // Sets the factory of the LiteRT options of the drafter model runs, or
   // nullptr (the default) to use the compile-time options. The factory is not
   // owned and must outlive the drafter; it may be changed in place between
   // rounds (e.g. by the executor's SetRunOptions()).
   void SetRunOptionsFactory(
-      const RunOptionsFactory* absl_nullable run_options_factory) {
+      const RunOptionsFactory* absl_nullable run_options_factory) override {
     run_options_factory_ = run_options_factory;
   }
 
@@ -285,6 +282,9 @@ class LlmLiteRtMtpDrafter {
   AttentionMaskParams attn_params_;
 
   std::unique_ptr<LiteRtLogitMaskRunner> drafter_mask_runner_;
+
+  // Activations captured by `Prime()` and consumed on the next `Draft()` call.
+  std::optional<TensorBuffer> pending_priming_activations_;
 };
 
 // Updates existing LiteRT compilation options for the MTP drafter model with

@@ -456,6 +456,7 @@ target_link_libraries(runtime_executor_llm_litert_compiled_model_executor
     LiteRTLM::Runtime::Executor::NvidiaMtpDrafterSupport
     LiteRTLM::Runtime::Executor::NvidiaTokenTableSupport
     LiteRTLM::Runtime::Executor::SpeculativeDecodingController
+    LiteRTLM::Runtime::Executor::SpeculativeDrafter
     LiteRTLM::Runtime::Executor::MagicNumberConfigsHelper
     LiteRTLM::Runtime::Components::ModelResourcesInterface
     LiteRTLM::Runtime::Components::ModelResourcesLitertLm
@@ -765,6 +766,29 @@ target_link_libraries(runtime_executor_llm_litert_verifier
     LiteRTLM::Runtime::Executor::Litert::State
     LiteRTLM::Runtime::Util::ConvertTensorBuffer
     LiteRTLM::Runtime::Util::LoraUtil
+    LiteRTLM::Runtime::Util::TensorBufferUtil
+    LITERTLM_DEPS
+)
+
+# ==============================================================================
+# Speculative Drafter Interface
+# ==============================================================================
+add_litertlm_library(runtime_executor_speculative_drafter INTERFACE)
+add_library(LiteRTLM::Runtime::Executor::SpeculativeDrafter
+  ALIAS runtime_executor_speculative_drafter)
+
+target_include_directories(runtime_executor_speculative_drafter
+  INTERFACE
+    ${LITERTLM_GENERATED_SRC_DIR}
+    ${LITERT_INCLUDE_DIR}
+    ${LITERTLM_INCLUDE_PATHS}
+)
+
+target_link_libraries(runtime_executor_speculative_drafter
+  INTERFACE
+    LiteRTLM::Runtime::Components::ConstrainedDecoding::Decoder
+    LiteRTLM::Runtime::Components::RandomState
+    LiteRTLM::Generated::Protobuf
     LITERTLM_DEPS
 )
 
@@ -790,6 +814,7 @@ target_link_libraries(runtime_executor_llm_litert_mtp_drafter
     LiteRTLM::Runtime::Executor::LlmExecutorSettings
     LiteRTLM::Runtime::Executor::LlmLitertVerifier
     LiteRTLM::Runtime::Executor::NvidiaMtpDrafterSupport
+    LiteRTLM::Runtime::Executor::SpeculativeDrafter
     LiteRTLM::Runtime::Components::ModelResourcesInterface
     LiteRTLM::Runtime::Components::RandomState
     LiteRTLM::Runtime::Components::SamplerInterface
@@ -903,6 +928,7 @@ target_link_libraries(runtime_executor_libs INTERFACE
   LiteRTLM::Runtime::Executor::MtpGatingPolicy
   LiteRTLM::Runtime::Executor::SpeculativeDecodingController
   LiteRTLM::Runtime::Executor::SpeculativeDecodingMode
+  LiteRTLM::Runtime::Executor::SpeculativeDrafter
   LiteRTLM::Runtime::Executor::YnnpackMode
   LiteRTLM::Runtime::Executor::Npu
   LiteRTLM::Runtime::Executor::LlmNpuCompiledModel

@@ -510,10 +510,38 @@ absl::StatusOr<std::vector<int>> LlmLiteRtMtpDrafter::RunDraftingLoop(
   return drafted_tokens;
 }
 
+absl::Status LlmLiteRtMtpDrafter::Prime(
+    int /*position*/, int /*token_id*/,
+    const absl::flat_hash_map<absl::string_view, TensorBuffer>&
+        decode_output_buffers) {
+  auto it = decode_output_buffers.find("activations");
+  if (it == decode_output_buffers.end()) {
+    return absl::FailedPreconditionError(
+        "Decode output buffers do not contain \"activations\" required for "
+        "MTP priming.");
+  }
+  LITERT_ASSIGN_OR_RETURN(auto activations, it->second.Duplicate());
+  pending_priming_activations_ = std::move(activations);
+  return absl::OkStatus();
+}
+
+absl::StatusOr<std::vector<std::vector<int>>> LlmLiteRtMtpDrafter::Draft(
+    int position, int token_id, StateInterface& state,
+    RandomState* absl_nullable random_state,
+    ConstrainedDecoder* absl_nullable constrained_decoder,
+    absl::Span<const int> preceding_tokens) {
+  std::optional<TensorBuffer> activations =
+      std::move(pending_priming_activations_);
+  pending_priming_activations_.reset();
+  return Draft(position, token_id, std::move(activations), state, random_state,
+               constrained_decoder, preceding_tokens);
+}
+
 absl::StatusOr<std::vector<std::vector<int>>> LlmLiteRtMtpDrafter::Draft(
     int position, int token_id, std::optional<TensorBuffer> activations,
     StateInterface& state, RandomState* absl_nullable random_state,
-    ConstrainedDecoder* constrained_decoder) {
+    ConstrainedDecoder* constrained_decoder,
+    absl::Span<const int> preceding_tokens) {
   // Fails before anything changes if the round would draw without the
   // session's random state.
   std::optional<LlmLiteRtVerifier::Lenience> lenience;
@@ -534,7 +562,8 @@ absl::StatusOr<std::vector<std::vector<int>>> LlmLiteRtMtpDrafter::Draft(
   RET_CHECK(litert_state != nullptr);
   LITERT_ASSIGN_OR_RETURN(
       auto state_buffers,
-      litert_state->GetStateBuffers(base_model_, verifier_->signature_key()));
+      litert_state->GetStateBuffers(base_model_, verifier_->signature_key(),
+                                    /*allow_inputs_needing_copy=*/true));
 
   ABSL_RETURN_IF_ERROR(
       PrepareDrafterInputBuffers(position - 1, state_buffers.output_buffers));
@@ -567,8 +596,8 @@ absl::StatusOr<std::vector<std::vector<int>>> LlmLiteRtMtpDrafter::Draft(
       verifier_->Verify(
           position, token_id, drafted_tokens, state_buffers,
           constraint_states_ptr,
-          random_state != nullptr ? &random_state->sampling : nullptr,
-          lenience));
+          random_state != nullptr ? &random_state->sampling : nullptr, lenience,
+          preceding_tokens));
   const absl::Duration verify_time = absl::Now() - verify_start;
 
   // The pass takes all the drafted tokens, so it always decodes a bonus token.

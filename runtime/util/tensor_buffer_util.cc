@@ -26,6 +26,8 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_element_type.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_layout.h"  // from @litert
@@ -51,6 +53,26 @@ bool UsesRawLinearLockMemory(::litert::TensorBufferType buffer_type) {
     case ::litert::TensorBufferType::kIon:
     case ::litert::TensorBufferType::kDmaBuf:
     case ::litert::TensorBufferType::kFastRpc:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Returns true when `TensorBuffer` byte offsets correspond directly to linear
+// host-locked byte offsets (`UsesRawLinearLockMemory` or packed GPU buffer
+// types). Non-packed GPU buffer types (e.g. PHWC4 `kWebGpuBuffer`,
+// `kMetalBuffer`, or textures) repack elements on `Lock()`/`Unlock()`, so
+// host-lock fallback is only sound for whole-buffer distinct-handle copies.
+bool SupportsLinearHostLockSubrange(::litert::TensorBufferType buffer_type) {
+  if (UsesRawLinearLockMemory(buffer_type)) {
+    return true;
+  }
+  switch (buffer_type) {
+    case ::litert::TensorBufferType::kOpenClBufferPacked:
+    case ::litert::TensorBufferType::kWebGpuBufferPacked:
+    case ::litert::TensorBufferType::kMetalBufferPacked:
+    case ::litert::TensorBufferType::kVulkanBufferPacked:
       return true;
     default:
       return false;
@@ -199,6 +221,16 @@ std::atomic<DeviceTensorBufferCopyFn>
 std::atomic<DeviceTensorBufferCopyFn>& DeviceTensorBufferCopyFnSlot(
     DeviceTensorBufferCopyBackend backend) {
   return g_device_tensor_buffer_copy_fns[static_cast<int>(backend)];
+}
+
+// Device region-copy callbacks indexed by `DeviceTensorBufferCopyBackend`.
+std::atomic<DeviceTensorBufferRegionCopyFn>
+    g_device_tensor_buffer_region_copy_fns[kNumDeviceTensorBufferCopyBackends] =
+        {};
+
+std::atomic<DeviceTensorBufferRegionCopyFn>& DeviceTensorBufferRegionCopyFnSlot(
+    DeviceTensorBufferCopyBackend backend) {
+  return g_device_tensor_buffer_region_copy_fns[static_cast<int>(backend)];
 }
 
 // Returns the GPU memory backend shared by `dst` and `src`, or `std::nullopt`
@@ -351,6 +383,162 @@ DeviceTensorBufferCopyFn RegisterDeviceTensorBufferCopyFn(
     DeviceTensorBufferCopyBackend backend, DeviceTensorBufferCopyFn copy_fn) {
   return DeviceTensorBufferCopyFnSlot(backend).exchange(
       copy_fn, std::memory_order_acq_rel);
+}
+
+DeviceTensorBufferRegionCopyFn RegisterDeviceTensorBufferRegionCopyFn(
+    DeviceTensorBufferCopyBackend backend,
+    DeviceTensorBufferRegionCopyFn copy_fn) {
+  return DeviceTensorBufferRegionCopyFnSlot(backend).exchange(
+      copy_fn, std::memory_order_acq_rel);
+}
+
+bool SupportsFastRollingStateCopy(::litert::TensorBufferType buffer_type) {
+  switch (buffer_type) {
+    case ::litert::TensorBufferType::kHostMemory:
+      return true;
+    case ::litert::TensorBufferType::kMetalBuffer:
+    case ::litert::TensorBufferType::kMetalBufferFp16:
+    case ::litert::TensorBufferType::kMetalBufferPacked:
+      return DeviceTensorBufferRegionCopyFnSlot(
+                 DeviceTensorBufferCopyBackend::kMetal)
+                 .load(std::memory_order_acquire) != nullptr;
+    default:
+      return false;
+  }
+}
+
+absl::Status CopyTensorBufferRegions(
+    const ::litert::Environment& env,
+    absl::Span<const TensorBufferRegionCopy> copies) {
+  if (copies.empty()) {
+    return absl::OkStatus();
+  }
+
+  std::optional<DeviceTensorBufferCopyBackend> shared_backend;
+  bool first_entry = true;
+  for (const auto& copy : copies) {
+    if (copy.src == nullptr || copy.dst == nullptr) {
+      return absl::InvalidArgumentError("Null region copy buffer.");
+    }
+    LITERT_ASSIGN_OR_RETURN(const ::litert::TensorBufferType src_type,
+                            copy.src->BufferType());
+    LITERT_ASSIGN_OR_RETURN(const ::litert::TensorBufferType dst_type,
+                            copy.dst->BufferType());
+    if (src_type != dst_type) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Region copy requires matching buffer types: src=",
+                       static_cast<int>(src_type),
+                       " vs dst=", static_cast<int>(dst_type), "."));
+    }
+    LITERT_ASSIGN_OR_RETURN(const size_t src_base_offset, copy.src->Offset());
+    LITERT_ASSIGN_OR_RETURN(const size_t dst_base_offset, copy.dst->Offset());
+    if (src_base_offset != 0 || dst_base_offset != 0) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Region copy requires zero TensorBuffer base offset: "
+                       "src_offset=",
+                       src_base_offset, ", dst_offset=", dst_base_offset, "."));
+    }
+    LITERT_ASSIGN_OR_RETURN(const size_t src_size, copy.src->Size());
+    LITERT_ASSIGN_OR_RETURN(const size_t dst_size, copy.dst->Size());
+    if (copy.size > src_size || copy.src_offset > src_size - copy.size ||
+        copy.size > dst_size || copy.dst_offset > dst_size - copy.size) {
+      return absl::OutOfRangeError(
+          absl::StrCat("Region copy out of range: src ", copy.src_offset, "+",
+                       copy.size, "/", src_size, ", dst ", copy.dst_offset, "+",
+                       copy.size, "/", dst_size));
+    }
+    const std::optional<DeviceTensorBufferCopyBackend> entry_backend =
+        GetDeviceTensorBufferCopyBackend(*copy.dst, *copy.src);
+    if (first_entry) {
+      shared_backend = entry_backend;
+      first_entry = false;
+    } else if (shared_backend != entry_backend) {
+      shared_backend = std::nullopt;
+    }
+  }
+
+  if (shared_backend.has_value()) {
+    DeviceTensorBufferRegionCopyFn copy_fn =
+        DeviceTensorBufferRegionCopyFnSlot(*shared_backend)
+            .load(std::memory_order_acquire);
+    if (copy_fn != nullptr) {
+      ABSL_ASSIGN_OR_RETURN(bool copied_on_device, copy_fn(env, copies));
+      if (copied_on_device) {
+        return absl::OkStatus();
+      }
+    }
+  }
+
+  // Host-lock fallback maps packed host bytes (`PackedSize()`), whereas GPU
+  // buffers may have a different device `Size()` (e.g., FP16 GPU storage where
+  // `Size() == PackedSize() / 2`, or padded PHWC4 buffers where
+  // `Size() > PackedSize()`). Pre-validate all non-empty entries atomically so
+  // a failure on a later entry never leaves earlier destinations mutated.
+  for (const auto& copy : copies) {
+    if (copy.size == 0) {
+      continue;
+    }
+    LITERT_ASSIGN_OR_RETURN(const ::litert::TensorBufferType buf_type,
+                            copy.src->BufferType());
+    LITERT_ASSIGN_OR_RETURN(const size_t src_size, copy.src->Size());
+    LITERT_ASSIGN_OR_RETURN(const size_t src_packed_size,
+                            copy.src->PackedSize());
+    LITERT_ASSIGN_OR_RETURN(const size_t dst_size, copy.dst->Size());
+    LITERT_ASSIGN_OR_RETURN(const size_t dst_packed_size,
+                            copy.dst->PackedSize());
+    if (src_size != src_packed_size || dst_size != dst_packed_size) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "Host-lock region copy requires device Size() == PackedSize(); got "
+          "src ",
+          src_size, "/", src_packed_size, ", dst ", dst_size, "/",
+          dst_packed_size));
+    }
+    if (!SupportsLinearHostLockSubrange(buf_type) &&
+        (copy.src_offset != 0 || copy.dst_offset != 0 ||
+         copy.size != src_packed_size || copy.size != dst_packed_size ||
+         copy.src->Get() == copy.dst->Get())) {
+      return absl::FailedPreconditionError(
+          absl::StrCat("Host-lock region copy on non-linear GPU buffer type ",
+                       static_cast<int>(buf_type),
+                       " only supports full-buffer distinct-handle copies."));
+    }
+  }
+
+  for (const auto& copy : copies) {
+    if (copy.size == 0) {
+      continue;
+    }
+    if (copy.src->Get() == copy.dst->Get()) {
+      if (copy.src_offset == copy.dst_offset) {
+        continue;
+      }
+      LITERT_ASSIGN_OR_RETURN(
+          auto lock,
+          ::litert::TensorBufferScopedLock::Create(
+              *copy.dst, ::litert::TensorBuffer::LockMode::kReadWrite));
+      auto* base = static_cast<char*>(lock.second);
+      std::memmove(base + copy.dst_offset, base + copy.src_offset, copy.size);
+      continue;
+    }
+    LITERT_ASSIGN_OR_RETURN(const size_t dst_size, copy.dst->Size());
+    const ::litert::TensorBuffer::LockMode dst_lock_mode =
+        (copy.dst_offset == 0 && copy.size == dst_size)
+            ? ::litert::TensorBuffer::LockMode::kWrite
+            : ::litert::TensorBuffer::LockMode::kReadWrite;
+    LITERT_ASSIGN_OR_RETURN(
+        auto src_lock, ::litert::TensorBufferScopedLock::Create(
+                           *copy.src, ::litert::TensorBuffer::LockMode::kRead));
+    LITERT_ASSIGN_OR_RETURN(
+        auto dst_lock,
+        ::litert::TensorBufferScopedLock::Create(*copy.dst, dst_lock_mode));
+    // Use `std::memmove` because distinct `TensorBuffer` handles can alias
+    // overlapping ranges of the same underlying memory (e.g. via
+    // `CreateFromHostMemory`).
+    std::memmove(static_cast<char*>(dst_lock.second) + copy.dst_offset,
+                 static_cast<const char*>(src_lock.second) + copy.src_offset,
+                 copy.size);
+  }
+  return absl::OkStatus();
 }
 
 absl::StatusOr<int> NumSignificantDims(
