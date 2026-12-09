@@ -48,7 +48,7 @@ file(REMOVE_RECURSE "${LITERTLM_SENTENCEPIECE_SRC_DIR}/third_party/protobuf-lite
 
 patch_file_content("${LITERTLM_SENTENCEPIECE_SRC_DIR}/src/model_interface.cc"
     "if (sp.piece().find('\\0') != absl::string_view::npos) {"
-    "if (sp.piece().find('\\0') != absl::string_view::npos &&\n        !(sp.piece() == absl::string_view(\"\\0\", 1) &&\n          sp.type() == ModelProto::SentencePiece::NORMAL &&\n          model_proto_->trainer_spec().model_type() == TrainerSpec::BPE &&\n          !model_proto_->trainer_spec().byte_fallback())) {"
+    "if (sp.piece().find('\\0') != absl::string_view::npos &&\n        !((sp.piece() == absl::string_view(\"\\0\", 1) ||\n           sp.piece() == absl::string_view(\"\\0\\0\", 2)) &&\n          sp.type() == ModelProto::SentencePiece::NORMAL &&\n          model_proto_->trainer_spec().model_type() == TrainerSpec::BPE &&\n          !model_proto_->trainer_spec().byte_fallback())) {"
     FALSE
 )
 
