@@ -16,6 +16,7 @@
 package com.google.ai.edge.litertlm
 
 import com.google.gson.JsonArray
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.jvm.Volatile
 
 /**
@@ -43,6 +44,13 @@ class Engine(val engineConfig: EngineConfig) : AutoCloseable {
    * `@Volatile` ensures that changes to the handle are immediately visible across all threads.
    */
   @Volatile private var handle: Long? = null
+
+  /**
+   * The sessions created from the engine whose native sessions are not deleted yet. It is
+   * concurrent so that sessions can unregister themselves without [lock], e.g. while [close] waits
+   * for them.
+   */
+  private val sessions: MutableSet<Session> = ConcurrentHashMap.newKeySet()
 
   /** Returns `true` if the engine is initialized and ready for use; `false` otherwise. */
   fun isInitialized(): Boolean {
@@ -110,11 +118,29 @@ class Engine(val engineConfig: EngineConfig) : AutoCloseable {
   /**
    * Closes the engine and releases the native LiteRT-LM engine's resources.
    *
-   * @throws IllegalStateException if the engine is not initialized.
+   * Close all the sessions created from the engine, and their clones, first: the engine doesn't
+   * close them, and throws [IllegalStateException] if one is still open. A session closed while a
+   * stream was running releases its native resources when the stream ends, so this waits for that
+   * before deleting the native engine.
+   *
+   * @throws IllegalStateException if the engine is not initialized or has open sessions.
    */
   override fun close() {
     synchronized(lock) {
       checkInitialized()
+      // Sessions can still be cloned from a session that is being closed, so this checks again the
+      // sessions registered while it waits, until all the native sessions are deleted.
+      while (sessions.isNotEmpty()) {
+        // Not toList(), which can fail if a session unregisters itself while it copies the set.
+        val sessionsToDelete = ArrayList(sessions)
+        check(sessionsToDelete.all { it.isClosed }) {
+          "Engine has open sessions. Close them before closing the engine."
+        }
+        // Sessions closed during a stream release their native resources when the stream ends.
+        for (session in sessionsToDelete) {
+          session.awaitNativeSessionDeleted()
+        }
+      }
 
       // Using !! is okay. Checked initialization already.
       LiteRtLmJni.nativeDeleteEngine(handle!!)
@@ -194,6 +220,8 @@ class Engine(val engineConfig: EngineConfig) : AutoCloseable {
   /**
    * Creates a new [Session] from the initialized engine.
    *
+   * The session must be closed before the engine.
+   *
    * @param sessionConfig The configuration for the session.
    * @return A new [Session] instance.
    * @throws IllegalStateException if the engine is not initialized.
@@ -205,7 +233,7 @@ class Engine(val engineConfig: EngineConfig) : AutoCloseable {
       // Using !! is okay. Checked initialization already.
       // Keep backward compatibility with deprecated SessionConfig.enableSpeculativeDecoding.
       @Suppress("DEPRECATION")
-      return Session(
+      val sessionHandle =
         LiteRtLmJni.nativeCreateSession(
           handle!!,
           sessionConfig.samplerConfig,
@@ -217,8 +245,18 @@ class Engine(val engineConfig: EngineConfig) : AutoCloseable {
           sessionConfig.maxOutputTokens,
           sessionConfig.applyPromptTemplate,
         )
-      )
+      return Session(sessionHandle, this).also { registerSession(it) }
     }
+  }
+
+  /** Registers [session], created from the engine, until its native session is deleted. */
+  internal fun registerSession(session: Session) {
+    sessions.add(session)
+  }
+
+  /** Unregisters [session], whose native session is deleted. */
+  internal fun unregisterSession(session: Session) {
+    sessions.remove(session)
   }
 
   /** Throws [IllegalStateException] if the engine is not initialized. */

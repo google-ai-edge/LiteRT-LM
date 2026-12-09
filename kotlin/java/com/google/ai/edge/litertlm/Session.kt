@@ -16,7 +16,8 @@
 package com.google.ai.edge.litertlm
 
 import java.util.concurrent.CancellationException
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.CountDownLatch
+import kotlin.concurrent.thread
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -27,25 +28,83 @@ import kotlinx.coroutines.flow.callbackFlow
  * Manages the lifecycle of a LiteRT-LM session, providing an interface for interacting with the
  * native library.
  *
+ * Create a session with [Engine.createSession]. A session keeps its [Engine] from being closed
+ * until the session is closed: [Engine.close] throws while the engine has open sessions.
+ *
+ * The operations of a session must not overlap: they run one at a time, and while a stream (e.g.
+ * [generateContentStream] or [runDecodeStream]) is running, only [cancelProcess] and [close] can be
+ * called, and the other operations throw [IllegalStateException]. The callbacks of a stream run on
+ * a background thread and must not call the session's blocking operations.
+ *
  * @param handle The pointer to the underlying native session object.
+ * @param engine The engine that created the session.
  */
-class Session(private val handle: Long) : AutoCloseable {
-  private val _isAlive = AtomicBoolean(true)
+class Session internal constructor(private val handle: Long, private val engine: Engine) :
+  AutoCloseable {
+  /**
+   * Guards the state below. It is only held for short periods, so that [cancelProcess] can run
+   * while a blocking operation holds [operationLock].
+   */
+  private val stateLock = Any()
 
-  /** Whether the session is alive and ready to be used, */
-  val isAlive: Boolean
-    get() = _isAlive.get()
+  /** Serializes the native calls that use the session, and [close] with them. */
+  private val operationLock = Any()
 
   /**
-   * Closes the session and releases the native session's resources.
+   * Serializes the native cancellation with the deletion of the native session. It is never
+   * acquired while holding [stateLock].
+   */
+  private val nativeCancelLock = Any()
+
+  /** Counted down when the native session is deleted. */
+  private val nativeSessionDeleted = CountDownLatch(1)
+
+  // Guarded by stateLock.
+  private var closed = false
+  private var cancelled = false
+  private var deleted = false
+  private var runningStream: StreamCallback? = null
+  /** The thread that runs the user callback of the final response of a stream, if any. */
+  private var finalCallbackThread: Thread? = null
+
+  /**
+   * Whether the session is alive and ready to be used, i.e. it was neither closed nor cancelled.
+   */
+  val isAlive: Boolean
+    get() = synchronized(stateLock) { !closed && !cancelled }
+
+  /**
+   * Closes the session and releases the native session's resources. Calling it again has no effect.
    *
-   * @throws IllegalStateException if the session has already been closed.
+   * It waits for a running blocking operation to finish. If a stream is running, it cancels the
+   * stream, whose callback then receives a [java.util.concurrent.CancellationException], and
+   * releases the native resources when the stream ends.
    */
   override fun close() {
-    if (_isAlive.compareAndSet(true, false)) {
-      LiteRtLmJni.nativeDeleteSession(handle)
-    } else {
-      throw IllegalStateException("Session is closed already.")
+    var deleteNow = false
+    var deleteInBackground = false
+    var cancelStream = false
+    synchronized(operationLock) {
+      synchronized(stateLock) {
+        if (closed) return
+        closed = true
+        if (runningStream != null) {
+          // The stream's final callback deletes the native session; see streamDidEnd.
+          cancelStream = !cancelled
+          cancelled = true
+        } else {
+          deleted = true
+          deleteNow = true
+          // The native session waits for its tasks when it is deleted, so it can't be deleted on
+          // the thread of its stream callback.
+          deleteInBackground = Thread.currentThread() == finalCallbackThread
+        }
+      }
+      when {
+        cancelStream -> cancelNative()
+        deleteInBackground -> deleteNativeSessionInBackground()
+        deleteNow -> deleteNativeSession()
+      }
     }
   }
 
@@ -58,11 +117,10 @@ class Session(private val handle: Long) : AutoCloseable {
    * This is a blocking call and the function will return when the prefill process is done.
    *
    * @param inputData An array of [InputData] to be processed by the model.
-   * @throws IllegalStateException if the session is not alive.
+   * @throws IllegalStateException if the session is not alive or a stream is running.
    */
   fun runPrefill(inputData: List<InputData>) {
-    checkIsAlive()
-    return LiteRtLmJni.nativeRunPrefill(handle, inputData.toTypedArray())
+    withOperation { LiteRtLmJni.nativeRunPrefill(handle, inputData.toTypedArray()) }
   }
 
   /**
@@ -72,12 +130,9 @@ class Session(private val handle: Long) : AutoCloseable {
    * This is a blocking call and the function will return when the decoding process is done.
    *
    * @return The generated content as a [String].
-   * @throws IllegalStateException if the session is not alive.
+   * @throws IllegalStateException if the session is not alive or a stream is running.
    */
-  fun runDecode(): String {
-    checkIsAlive()
-    return LiteRtLmJni.nativeRunDecode(handle)
-  }
+  fun runDecode(): String = withOperation { LiteRtLmJni.nativeRunDecode(handle) }
 
   /**
    * Runs the decode step for the model to predict the response based on the input data added by
@@ -87,13 +142,12 @@ class Session(private val handle: Long) : AutoCloseable {
    * thread.
    *
    * @param responseCallback The callback to receive the streaming responses.
-   * @throws IllegalStateException if the session is not alive.
+   * @throws IllegalStateException if the session is not alive or a stream is running.
    * @throws LiteRtLmJniException if the stream can't be started, e.g. if no input data was added by
    *   [runPrefill] since the last decode step.
    */
   fun runDecodeStream(responseCallback: ResponseCallback) {
-    checkIsAlive()
-    LiteRtLmJni.nativeRunDecodeAsync(handle, JniInferenceCallbackImpl(responseCallback))
+    val unused = startDecodeStream(responseCallback)
   }
 
   /**
@@ -101,13 +155,17 @@ class Session(private val handle: Long) : AutoCloseable {
    * [runPrefill], and returns the response as a [Flow] of text chunks.
    *
    * The decode step starts when the flow is collected. The flow completes after the last chunk. It
-   * throws an [IllegalStateException] if the session is not alive, a
+   * throws an [IllegalStateException] if the session is not alive or a stream is running, a
    * [java.util.concurrent.CancellationException] if the decode step is cancelled with
-   * [cancelProcess], and a [LiteRtLmJniException] if the stream can't be started or fails.
+   * [cancelProcess] or [close], and a [LiteRtLmJniException] if the stream can't be started or
+   * fails.
+   *
+   * If the collector is cancelled before the flow completes, e.g. with `take(1)`, the decode step
+   * is cancelled like with [cancelProcess], so the session can't be used anymore.
    *
    * @return A [Flow] of the generated text chunks.
    */
-  fun runDecodeStream(): Flow<String> = responseFlow { runDecodeStream(it) }
+  fun runDecodeStream(): Flow<String> = responseFlow { startDecodeStream(it) }
 
   /**
    * Runs the decode step for the model to predict the response based on the input data added by
@@ -146,12 +204,11 @@ class Session(private val handle: Long) : AutoCloseable {
    *   input. To only run the decode step on the input data added by [runPrefill], call [runDecode]
    *   instead.
    * @return The generated content as a [String].
-   * @throws IllegalStateException if the session is not alive.
+   * @throws IllegalStateException if the session is not alive or a stream is running.
    * @throws LiteRtLmJniException if [inputData] is empty or the generation fails.
    */
-  fun generateContent(inputData: List<InputData>): String {
-    checkIsAlive()
-    return LiteRtLmJni.nativeGenerateContent(handle, inputData.toTypedArray())
+  fun generateContent(inputData: List<InputData>): String = withOperation {
+    LiteRtLmJni.nativeGenerateContent(handle, inputData.toTypedArray())
   }
 
   /**
@@ -165,13 +222,11 @@ class Session(private val handle: Long) : AutoCloseable {
    *   input. To only run the decode step on the input data added by [runPrefill], call [runDecode]
    *   instead.
    * @param responseCallback The callback to receive the streaming responses.
-   * @throws IllegalStateException if the session is not alive.
+   * @throws IllegalStateException if the session is not alive or a stream is running.
    * @throws LiteRtLmJniException if [inputData] is empty or the stream can't be started.
    */
   fun generateContentStream(inputData: List<InputData>, responseCallback: ResponseCallback) {
-    checkIsAlive()
-    val jniCallback = JniInferenceCallbackImpl(responseCallback)
-    LiteRtLmJni.nativeGenerateContentStream(handle, inputData.toTypedArray(), jniCallback)
+    val unused = startGenerateContentStream(inputData, responseCallback)
   }
 
   /**
@@ -180,9 +235,12 @@ class Session(private val handle: Long) : AutoCloseable {
    *
    * This handles both the prefilling and decoding steps, which start when the flow is collected.
    * The flow completes after the last chunk. It throws an [IllegalStateException] if the session is
-   * not alive, a [java.util.concurrent.CancellationException] if the generation is cancelled with
-   * [cancelProcess], and a [LiteRtLmJniException] if [inputData] is empty or the stream can't be
-   * started or fails.
+   * not alive or a stream is running, a [java.util.concurrent.CancellationException] if the
+   * generation is cancelled with [cancelProcess] or [close], and a [LiteRtLmJniException] if
+   * [inputData] is empty or the stream can't be started or fails.
+   *
+   * If the collector is cancelled before the flow completes, e.g. with `take(1)`, the generation is
+   * cancelled like with [cancelProcess], so the session can't be used anymore.
    *
    * @param inputData An array of [InputData] to be processed by the model. It is added after the
    *   input data added by [runPrefill], if any. Must not be empty: the native session rejects empty
@@ -191,26 +249,7 @@ class Session(private val handle: Long) : AutoCloseable {
    * @return A [Flow] of the generated text chunks.
    */
   fun generateContentStream(inputData: List<InputData>): Flow<String> = responseFlow {
-    generateContentStream(inputData, it)
-  }
-
-  private inner class JniInferenceCallbackImpl(private val callback: ResponseCallback) :
-    LiteRtLmJni.JniInferenceCallback {
-    override fun onNext(response: String) {
-      callback.onNext(response)
-    }
-
-    override fun onDone() {
-      callback.onDone()
-    }
-
-    override fun onError(statusCode: Int, message: String) {
-      if (statusCode == 1) { // StatusCode::kCancelled
-        callback.onError(CancellationException(message))
-      } else {
-        callback.onError(LiteRtLmJniException("Status Code: $statusCode. Message: $message"))
-      }
-    }
+    startGenerateContentStream(inputData, it)
   }
 
   /**
@@ -221,32 +260,39 @@ class Session(private val handle: Long) : AutoCloseable {
    * engine.
    *
    * @return The benchmark info.
-   * @throws IllegalStateException if the session is not alive.
+   * @throws IllegalStateException if the session is not alive or a stream is running.
    * @throws LiteRtLmJniException if the benchmark is not enabled.
    */
   @ExperimentalApi
-  fun getBenchmarkInfo(): BenchmarkInfo {
-    checkIsAlive()
-    return LiteRtLmJni.nativeSessionGetBenchmarkInfo(handle)
+  fun getBenchmarkInfo(): BenchmarkInfo = withOperation {
+    LiteRtLmJni.nativeSessionGetBenchmarkInfo(handle)
   }
 
   /**
-   * Cancels any ongoing inference process (prefill or decode).
+   * Cancels any ongoing inference process (prefill or decode). It can be called while another
+   * thread runs a blocking operation or while a stream is running, including from the stream's
+   * callback.
    *
    * A cancelled stream calls [ResponseCallback.onError] with a
-   * [java.util.concurrent.CancellationException]. If there is no ongoing inference process, it
-   * doesn't throw.
+   * [java.util.concurrent.CancellationException]. A cancelled blocking operation returns early
+   * without an error: [runDecode] and [generateContent] return the text generated before the
+   * cancellation. Blocking operations don't stop when their coroutine is cancelled: to cancel one
+   * with its coroutine, call this function when the coroutine is cancelled.
    *
-   * Note: The native session must not be reused after a cancellation: its state is undefined
-   * afterwards, so its later operations may fail or behave incorrectly. Clone the session with
-   * [clone] before running an operation that may be cancelled to keep its state, and close the
-   * cancelled session.
+   * The session can't be used afterwards ([isAlive] is `false`), because the native session must
+   * not be reused after a cancellation: its operations throw [IllegalStateException]. Clone the
+   * session with [clone] before running an operation that may be cancelled to keep its state, and
+   * close the cancelled session. Calling it again has no effect.
    *
-   * @throws IllegalStateException if the session is not alive.
+   * @throws IllegalStateException if the session is closed.
    */
   fun cancelProcess() {
-    checkIsAlive()
-    LiteRtLmJni.nativeCancelProcess(handle)
+    synchronized(stateLock) {
+      check(!closed) { "Session is not alive." }
+      if (cancelled) return
+      cancelled = true
+    }
+    cancelNative()
   }
 
   /**
@@ -254,42 +300,205 @@ class Session(private val handle: Long) : AutoCloseable {
    * configuration.
    *
    * @return A new [Session] instance with the cloned state.
-   * @throws IllegalStateException if the session is not alive.
+   * @throws IllegalStateException if the session is not alive or a stream is running.
    * @throws LiteRtLmJniException if the native clone operation fails.
    */
-  fun clone(): Session {
-    checkIsAlive()
-    return Session(LiteRtLmJni.nativeCloneSession(handle))
+  fun clone(): Session = withOperation {
+    val clonedSession = Session(LiteRtLmJni.nativeCloneSession(handle), engine)
+    engine.registerSession(clonedSession)
+    clonedSession
   }
 
-  /** Throws [IllegalStateException] if the session is not alive. */
-  private fun checkIsAlive() {
-    check(isAlive) { "Session is not alive." }
+  /** Whether the session is closed, even if its native session is not deleted yet. */
+  internal val isClosed: Boolean
+    get() = synchronized(stateLock) { closed }
+
+  /** Waits until the native session is deleted. */
+  internal fun awaitNativeSessionDeleted() {
+    nativeSessionDeleted.await()
+  }
+
+  /**
+   * Runs [block] while holding [operationLock].
+   *
+   * @throws IllegalStateException if the session is not alive or a stream is running.
+   */
+  private inline fun <T> withOperation(block: () -> T): T =
+    synchronized(operationLock) {
+      synchronized(stateLock) { checkCanStartOperation() }
+      block()
+    }
+
+  /** Throws [IllegalStateException] if the session is not alive or a stream is running. */
+  private fun checkCanStartOperation() {
+    check(!closed && !cancelled) { "Session is not alive." }
+    check(runningStream == null) { "A stream is running in the session." }
+  }
+
+  private fun startDecodeStream(responseCallback: ResponseCallback): StreamCallback =
+    startStream(responseCallback) { LiteRtLmJni.nativeRunDecodeAsync(handle, it) }
+
+  private fun startGenerateContentStream(
+    inputData: List<InputData>,
+    responseCallback: ResponseCallback,
+  ): StreamCallback =
+    startStream(responseCallback) {
+      LiteRtLmJni.nativeGenerateContentStream(handle, inputData.toTypedArray(), it)
+    }
+
+  /**
+   * Starts a stream with [start], which calls the native streaming function with the given JNI
+   * callback, and registers it as the running stream until it ends.
+   *
+   * @throws IllegalStateException if the session is not alive or a stream is running.
+   */
+  private fun startStream(
+    responseCallback: ResponseCallback,
+    start: (StreamCallback) -> Unit,
+  ): StreamCallback =
+    synchronized(operationLock) {
+      val stream = StreamCallback(responseCallback)
+      synchronized(stateLock) {
+        checkCanStartOperation()
+        runningStream = stream
+      }
+      try {
+        start(stream)
+      } catch (e: Throwable) {
+        // The stream didn't start, so its callback won't be called.
+        synchronized(stateLock) {
+          if (runningStream === stream) {
+            runningStream = null
+          }
+        }
+        throw e
+      }
+      stream
+    }
+
+  /**
+   * Unregisters [stream], which ended.
+   *
+   * @return Whether the caller must delete the native session, because the session was closed while
+   *   the stream was running.
+   */
+  private fun streamDidEnd(stream: StreamCallback): Boolean =
+    synchronized(stateLock) {
+      if (runningStream === stream) {
+        runningStream = null
+      }
+      if (closed && !deleted) {
+        deleted = true
+        true
+      } else {
+        finalCallbackThread = Thread.currentThread()
+        false
+      }
+    }
+
+  /**
+   * Cancels [stream], whose flow collector was cancelled, if it is still running. The session can't
+   * be used afterwards, as after [cancelProcess].
+   */
+  private fun cancelStream(stream: StreamCallback) {
+    synchronized(stateLock) {
+      if (runningStream !== stream || closed || cancelled) return
+      cancelled = true
+    }
+    cancelNative()
+  }
+
+  /** Cancels the native process unless the native session is deleted. */
+  private fun cancelNative() {
+    synchronized(nativeCancelLock) {
+      if (nativeSessionDeleted.count == 0L) return
+      LiteRtLmJni.nativeCancelProcess(handle)
+    }
+  }
+
+  private fun deleteNativeSession() {
+    synchronized(nativeCancelLock) {
+      try {
+        LiteRtLmJni.nativeDeleteSession(handle)
+      } finally {
+        // Always unregisters the session and counts down, so that Engine.close() can't wait forever
+        // if the native deletion throws. Unregisters it before counting down, so that
+        // Engine.close() doesn't see it after awaitNativeSessionDeleted() returns.
+        engine.unregisterSession(this)
+        nativeSessionDeleted.countDown()
+      }
+    }
+  }
+
+  /** Deletes the native session on another thread, e.g. when called from a stream callback. */
+  private fun deleteNativeSessionInBackground() {
+    thread(name = "LiteRtLmSessionDelete", isDaemon = true) { deleteNativeSession() }
+  }
+
+  /**
+   * Forwards the responses of a native stream to [callback], and unregisters the stream when it
+   * ends.
+   */
+  private inner class StreamCallback(private val callback: ResponseCallback) :
+    LiteRtLmJni.JniInferenceCallback {
+    override fun onNext(response: String) {
+      callback.onNext(response)
+    }
+
+    override fun onDone() {
+      finish { callback.onDone() }
+    }
+
+    override fun onError(statusCode: Int, message: String) {
+      val throwable =
+        if (statusCode == 1) { // StatusCode::kCancelled
+          CancellationException(message)
+        } else {
+          LiteRtLmJniException("Status Code: $statusCode. Message: $message")
+        }
+      finish { callback.onError(throwable) }
+    }
+
+    /** Unregisters the stream, then calls [deliver] with the final response. */
+    private inline fun finish(deliver: () -> Unit) {
+      if (streamDidEnd(this)) {
+        deleteNativeSessionInBackground()
+        deliver()
+        return
+      }
+      try {
+        deliver()
+      } finally {
+        synchronized(stateLock) { finalCallbackThread = null }
+      }
+    }
   }
 
   /**
    * Returns a [Flow] that starts a stream with [start] when it is collected, and emits the stream's
-   * responses.
+   * responses. Cancelling the collector cancels the stream if it is still running.
    */
-  private fun responseFlow(start: (ResponseCallback) -> Unit): Flow<String> =
+  private fun responseFlow(start: (ResponseCallback) -> StreamCallback): Flow<String> =
     callbackFlow {
-        start(
-          object : ResponseCallback {
-            override fun onNext(response: String) {
-              // The channel is unlimited, so this doesn't fail unless the flow is closed.
-              val unused = trySend(response)
-            }
+        val stream =
+          start(
+            object : ResponseCallback {
+              override fun onNext(response: String) {
+                // The channel is unlimited, so this doesn't fail unless the flow is closed.
+                val unused = trySend(response)
+              }
 
-            override fun onDone() {
-              close()
-            }
+              override fun onDone() {
+                close()
+              }
 
-            override fun onError(throwable: Throwable) {
-              close(throwable)
+              override fun onError(throwable: Throwable) {
+                close(throwable)
+              }
             }
-          }
-        )
-        awaitClose {}
+          )
+        // Called when the stream ends, or when the collector is cancelled before.
+        awaitClose { cancelStream(stream) }
       }
       .buffer(Channel.UNLIMITED)
 }
