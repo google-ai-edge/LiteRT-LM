@@ -164,11 +164,6 @@ jobs:
           tar -xzf litert_lm_macos_arm64.tar.gz -C "${RUNNER_TEMP}/litert_lm_macos_arm64"
           "${RUNNER_TEMP}/litert_lm_macos_arm64/litert_lm_main" --version
 
-      - name: Update litert_lm_main prebuilt for MacOS if new version tag is pushed.
-        if: github.ref_type == 'tag'
-        run: |
-          gh release upload ${GITHUB_REF_NAME} litert_lm_macos_arm64.tar.gz --clobber
-
       - name: Run bazel build on MacOS with dynamic linking.
         run: |
           bazel build --disk_cache=~/.cache/bazel \
@@ -233,3 +228,58 @@ jobs:
         with:
           path: ~/.cache/bazel
           key: ${{ steps.cache-keys.outputs.CACHE_KEY }}
+
+      # Run after cache save and before release upload so GPU smoke checks don't
+      # block PRs or bloat the presubmit cache, while gating tag uploads and
+      # catching OSS WORKSPACE dependency skew on both WebGPU and Metal.
+      - name: Run GPU smoke tests (WebGPU and Metal)
+        if: >-
+          github.event_name == 'schedule' ||
+          github.event_name == 'workflow_dispatch' ||
+          github.ref_type == 'tag'
+        run: |
+          failed=""
+          for accel in webgpu metal; do
+            echo "=== Building and testing GPU backend: ${accel} ==="
+            # The webgpu pass builds the default configuration, without the
+            # flag. That is the configuration of the release build above, so
+            # its cache is reused and the released binary is tested. It links
+            # the WebGPU accelerator, which is the macOS default, but it is not
+            # the same build as gpu_accelerator=webgpu, which also defines
+            # LITERT_USE_WEBGPU_ACCELERATOR.
+            accel_flag=""
+            if [ "${accel}" != "webgpu" ]; then
+              accel_flag="--//runtime/executor:gpu_accelerator=${accel}"
+            fi
+            if ! bazel build --disk_cache=~/.cache/bazel \
+              --repository_cache=~/.cache/bazel/repo \
+              --config=macos_arm64 \
+              -c opt \
+              ${accel_flag} \
+              //runtime/engine:litert_lm_main \
+              //c:litert-lm; then
+              echo "ERROR: Bazel build failed for GPU backend: ${accel}"
+              failed="${failed} ${accel}"
+              continue
+            fi
+            if [ -f "${MODEL_PATH}" ]; then
+              if ! pytest tools/pytest/ --backend=gpu --model-path="${MODEL_PATH}" --build-system=bazel; then
+                echo "ERROR: GPU pytest failed for backend: ${accel}"
+                failed="${failed} ${accel}"
+              fi
+            else
+              # This step gates the release upload, so a missing model must fail
+              # it: otherwise the GPU backends would be released untested.
+              echo "ERROR: Cannot run ${accel} GPU pytest because ${MODEL_PATH} is not downloaded."
+              failed="${failed} ${accel}"
+            fi
+          done
+          if [ -n "${failed}" ]; then
+            echo "GPU smoke tests failed for backend(s):${failed}"
+            exit 1
+          fi
+
+      - name: Update litert_lm_main prebuilt for MacOS if new version tag is pushed.
+        if: github.ref_type == 'tag'
+        run: |
+          gh release upload ${GITHUB_REF_NAME} litert_lm_macos_arm64.tar.gz --clobber
