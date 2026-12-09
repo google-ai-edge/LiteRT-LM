@@ -1913,12 +1913,16 @@ class ServeTest(parameterized.TestCase):
     self.assertEqual(delta_tcs_2[1]["index"], 2)
     self.assertEqual(delta_tcs_2[1]["id"], "call_20260918_2")
 
-    tool_delta_bytes_3 = formatter.format_tool_call_delta([{
-        "function": {
-            "name": "list_dir",
-            "arguments": {"path": "."},
-        }
-    }])
+    tool_delta_bytes_3 = formatter.format_tool_call_delta(
+        [
+            {
+                "function": {
+                    "name": "list_dir",
+                    "arguments": {"path": "."},
+                }
+            }
+        ]
+    )
     payload_3 = json.loads(tool_delta_bytes_3.decode("utf-8")[len("data: ") :])
     delta_tcs_3 = payload_3["choices"][0]["delta"]["tool_calls"]
     self.assertEqual(delta_tcs_3[0]["index"], 3)
@@ -3285,6 +3289,216 @@ class ServeTest(parameterized.TestCase):
 
       self.assertEqual(mock_engine_instance.create_conversation.call_count, 1)
       self.assertEqual(mock_conv.send_message_stream.call_count, 2)
+    finally:
+      server.close_conversation()
+      server.shutdown()
+      thread.join()
+
+  def test_openai_chat_completions_conversation_cache_hit_tool_call_whitespace_content(
+      self,
+  ):
+    """Streaming tool calls preceded by whitespace still hit cache when stripped."""
+    mock_m = mock.Mock(spec_set=["exists", "model_path", "model_id"])
+    mock_m.exists.return_value = True
+    mock_m.model_path = "/path/to/qwen"
+    mock_m.model_id = "qwen"
+    mock_model_mod.Model.from_model_id.return_value = mock_m
+
+    mock_engine_instance = mock.MagicMock()
+    mock_conv = mock.MagicMock()
+    mock_conv.get_benchmark_info.return_value.last_prefill_token_count = 10
+    mock_conv.get_benchmark_info.return_value.last_decode_token_count = 5
+    mock_engine_instance.create_conversation.return_value.__enter__.return_value = (
+        mock_conv
+    )
+    mock_conv.send_message_stream.side_effect = [
+        iter([
+            mock_litert_lm.Message.from_json({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "\n\n"}],
+            }),
+            mock_litert_lm.Message.from_json({
+                "role": "assistant",
+                "tool_calls": [{
+                    "function": {
+                        "name": "read_file",
+                        "arguments": {"path": "calc.py"},
+                    }
+                }],
+            }),
+        ]),
+        iter([
+            mock_litert_lm.Message.from_json({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Done"}],
+            })
+        ]),
+    ]
+    mock_litert_lm.Engine.return_value = mock_engine_instance
+
+    tools_spec = [{
+        "type": "function",
+        "function": {"name": "read_file", "parameters": {}},
+    }]
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      req1 = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/chat/completions",
+          data=json.dumps({
+              "model": "qwen",
+              "stream": True,
+              "tools": tools_spec,
+              "messages": [{"role": "user", "content": "Read calc.py"}],
+          }).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      tc_id = None
+      with urllib.request.urlopen(req1) as response:
+        self.assertEqual(response.getcode(), 200)
+        for line in response.read().decode("utf-8").splitlines():
+          if line.startswith("data: ") and line != "data: [DONE]":
+            chunk = json.loads(line[len("data: ") :])
+            tcs = chunk["choices"][0]["delta"].get("tool_calls")
+            if tcs:
+              tc_id = tcs[0]["id"]
+      self.assertIsNotNone(tc_id)
+
+      # Client strips whitespace-only content to "" when sending history back.
+      req2 = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/chat/completions",
+          data=json.dumps({
+              "model": "qwen",
+              "stream": True,
+              "tools": tools_spec,
+              "messages": [
+                  {"role": "user", "content": "Read calc.py"},
+                  {
+                      "role": "assistant",
+                      "content": "",
+                      "tool_calls": [{
+                          "id": tc_id,
+                          "type": "function",
+                          "function": {
+                              "name": "read_file",
+                              "arguments": '{"path": "calc.py"}',
+                          },
+                      }],
+                  },
+                  {
+                      "role": "tool",
+                      "tool_call_id": tc_id,
+                      "content": "def add(a, b): return a - b",
+                  },
+              ],
+          }).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with urllib.request.urlopen(req2) as response:
+        self.assertEqual(response.getcode(), 200)
+        response.read()
+
+      self.assertEqual(mock_engine_instance.create_conversation.call_count, 1)
+      self.assertEqual(mock_conv.send_message_stream.call_count, 2)
+    finally:
+      server.close_conversation()
+      server.shutdown()
+      thread.join()
+
+  def test_openai_chat_completions_conversation_cache_normalizes_assistant_content(
+      self,
+  ):
+    """Stripped whitespace and None/empty assistant content still hit cache."""
+    mock_m = mock.Mock(spec_set=["exists", "model_path", "model_id"])
+    mock_m.exists.return_value = True
+    mock_m.model_path = "/path/to/qwen"
+    mock_m.model_id = "qwen"
+    mock_model_mod.Model.from_model_id.return_value = mock_m
+
+    mock_engine_instance = mock.MagicMock()
+    mock_conv = mock.MagicMock()
+    mock_conv.get_benchmark_info.return_value.last_prefill_token_count = 10
+    mock_conv.get_benchmark_info.return_value.last_decode_token_count = 5
+    mock_engine_instance.create_conversation.return_value.__enter__.return_value = (
+        mock_conv
+    )
+    mock_conv.send_message_stream.side_effect = [
+        iter([
+            mock_litert_lm.Message.from_json({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "\n\nHello!\n"}],
+            })
+        ]),
+        iter([
+            mock_litert_lm.Message.from_json({
+                "role": "assistant",
+                "content": [],
+            })
+        ]),
+        iter([
+            mock_litert_lm.Message.from_json({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Third reply"}],
+            })
+        ]),
+        iter([
+            mock_litert_lm.Message.from_json({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Fresh conv"}],
+            })
+        ]),
+    ]
+    mock_litert_lm.Engine.return_value = mock_engine_instance
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+
+      def _post(messages):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"model": "qwen", "messages": messages}).encode(
+                "utf-8"
+            ),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req) as response:
+          self.assertEqual(response.getcode(), 200)
+          response.read()
+
+      # Turn 1: server produces "\n\nHello!\n".
+      _post([{"role": "user", "content": "Hi"}])
+      # Turn 2: client strips assistant content to "Hello!" -> cache hit.
+      # Server produces empty content (saved as None).
+      _post([
+          {"role": "user", "content": "Hi"},
+          {"role": "assistant", "content": "Hello!"},
+          {"role": "user", "content": "Next"},
+      ])
+      # Turn 3: client sends "" for empty assistant turn -> cache hit.
+      _post([
+          {"role": "user", "content": "Hi"},
+          {"role": "assistant", "content": "Hello!"},
+          {"role": "user", "content": "Next"},
+          {"role": "assistant", "content": ""},
+          {"role": "user", "content": "Again"},
+      ])
+      self.assertEqual(mock_engine_instance.create_conversation.call_count, 1)
+
+      # Turn 4: genuinely modified assistant content -> cache miss.
+      _post([
+          {"role": "user", "content": "Hi"},
+          {"role": "assistant", "content": "Modified!"},
+          {"role": "user", "content": "Next"},
+      ])
+      self.assertEqual(mock_engine_instance.create_conversation.call_count, 2)
     finally:
       server.close_conversation()
       server.shutdown()
