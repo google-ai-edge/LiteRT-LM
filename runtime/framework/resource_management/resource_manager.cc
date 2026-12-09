@@ -837,6 +837,12 @@ ResourceManager::AcquireExecutorWithContextHandler(
                                                current_handler_);
   }
 
+  // A released handler needs no snapshot once the manager is its only
+  // owner and no other handler shares its processed context.
+  const bool discard_current_handler =
+      current_handler_ != nullptr && current_handler_.use_count() == 1 &&
+      current_handler_->shared_processed_context()->NumHandlers() == 1;
+
   // If both handler are sharing the same processed context, save the
   // runtime config and runtime state back to the current handler. Then
   // update the executor with the new handler.
@@ -860,10 +866,9 @@ ResourceManager::AcquireExecutorWithContextHandler(
         llm_executor_->UpdateRuntimeConfig(*new_runtime_config));
     ABSL_RETURN_IF_ERROR(llm_executor_->UpdateRuntimeState(*new_runtime_state));
   } else {
-    // If the new handler is not sharing the same processed context with the
-    // current handler, clone the processed context to the new handler. Then
-    // restore the executor with the new LlmContext.
-    if (current_handler_ != nullptr) {
+    // Save the outgoing context if it can still be used, then restore the
+    // incoming context.
+    if (current_handler_ != nullptr && !discard_current_handler) {
       ABSL_ASSIGN_OR_RETURN(auto current_llm_context,
                             llm_executor_->CloneContext());
       ABSL_ASSIGN_OR_RETURN(auto current_runtime_config,
@@ -895,9 +900,9 @@ ResourceManager::AcquireExecutorWithContextHandler(
     ABSL_RETURN_IF_ERROR(llm_executor_->RestoreContext(std::move(llm_context)));
   }
 
-  // If the current handler has an audio context, update it from audio
-  // executor and save it back to the current handler.
-  if (current_handler_ != nullptr && current_handler_->HasAudioContext()) {
+  // Save the outgoing audio context if its handler is still needed.
+  if (current_handler_ != nullptr && !discard_current_handler &&
+      current_handler_->HasAudioContext()) {
     ABSL_ASSIGN_OR_RETURN(auto audio_executor, AcquireAudioExecutor());
     ABSL_ASSIGN_OR_RETURN(auto current_audio_context,
                           audio_executor->CloneContext());

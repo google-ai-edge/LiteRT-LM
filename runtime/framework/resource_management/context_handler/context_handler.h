@@ -169,6 +169,9 @@ class ContextHandler::SharedProcessedContext {
                     handlers_.end());
   }
 
+  // Returns the number of handlers sharing this processed context.
+  int NumHandlers() const ABSL_LOCKS_EXCLUDED(handlers_mutex_);
+
   // Returns the number of tokens in the longest handler.
   absl::StatusOr<int> LongestHandlerTimeStep(LlmExecutor& llm_executor) const;
 
