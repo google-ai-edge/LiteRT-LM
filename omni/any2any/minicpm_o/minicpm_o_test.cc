@@ -29,6 +29,8 @@
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
+#include "omni/any2any/any2any_resources.h"
 #include "omni/any2any/any2any_test_utils.h"
 #include "omni/any2any/io_types.h"
 #include "omni/any2any/minicpm_o/minicpm_o_factory.h"
@@ -48,6 +50,7 @@
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/proto/any2any_metadata.pb.h"
+#include "runtime/proto/any2any_model_type.pb.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "schema/core/litertlm_header_schema_generated.h"
 #include "support/tokenizer/huggingface_tokenizer.h"
@@ -657,6 +660,98 @@ TEST(MiniCpmOTest, LlmStagePrefillsMultiTokenPromptInSingleCall) {
   ASSERT_OK_AND_ASSIGN(Output out, session->Flush());
   ASSERT_TRUE(std::holds_alternative<TextOutput>(out));
   EXPECT_EQ(std::get<TextOutput>(out).confirmed_text, "Hello");
+}
+
+TEST(MiniCpmOModelConfigTest, DefaultsLlmToFp16AndVisionToFp32OnGpu) {
+  MiniCpmOModelConfig config;
+  EXPECT_FALSE(config.force_fp32_on_gpu);
+  EXPECT_EQ(config.llm_gpu_precision, std::nullopt);
+  EXPECT_EQ(config.vision_gpu_precision, std::nullopt);
+
+  ASSERT_OK_AND_ASSIGN(const Any2AnyResourceOptions default_opts,
+                       BuildMiniCpmOResourceOptionsForTesting(config));
+  EXPECT_FALSE(default_opts.force_fp32_on_gpu);
+  EXPECT_EQ(default_opts.llm_gpu_precision, std::nullopt);
+  EXPECT_THAT(default_opts.vision_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp32));
+
+  // Explicit override on vision_encoder beats default FP32 and force_fp32.
+  config.force_fp32_on_gpu = true;
+  config.vision_gpu_precision = ::litert::GpuOptions::Precision::kFp16;
+  config.llm_gpu_precision = ::litert::GpuOptions::Precision::kFp32;
+  ASSERT_OK_AND_ASSIGN(const Any2AnyResourceOptions overridden_opts,
+                       BuildMiniCpmOResourceOptionsForTesting(config));
+  EXPECT_TRUE(overridden_opts.force_fp32_on_gpu);
+  EXPECT_THAT(overridden_opts.llm_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp32));
+  EXPECT_THAT(overridden_opts.vision_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp16));
+
+  // Explicit fp16_32 for llm_backbone is rejected.
+  config.llm_gpu_precision =
+      ::litert::GpuOptions::Precision::kFp16WithFp32Accum;
+  EXPECT_THAT(BuildMiniCpmOResourceOptionsForTesting(config),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(MiniCpmOFactoryTest, PopulateMiniCpmOConfigFromProtoParsesGpuPrecision) {
+  // Without a `minicpm_o` sub-message, top-level metadata fields still apply
+  // (ignoring non-positive sample rates and empty prompts) and return OK.
+  {
+    MiniCpmOModelConfig top_cfg;
+    lm::proto::Any2AnyMetadata top_meta;
+    top_meta.set_input_sample_rate_hz(8000);
+    top_meta.set_output_sample_rate_hz(48000);
+    top_meta.set_system_prompt("Custom prompt");
+    EXPECT_OK(PopulateMiniCpmOConfigFromProto(top_meta, top_cfg));
+    EXPECT_EQ(top_cfg.audio_input_sample_rate_hz, 8000);
+    EXPECT_EQ(top_cfg.audio_output_sample_rate_hz, 48000);
+    EXPECT_EQ(top_cfg.system_prompt, "Custom prompt");
+
+    lm::proto::Any2AnyMetadata ignored_meta;
+    ignored_meta.set_input_sample_rate_hz(0);
+    ignored_meta.set_output_sample_rate_hz(-1);
+    ignored_meta.set_system_prompt("");
+    EXPECT_OK(PopulateMiniCpmOConfigFromProto(ignored_meta, top_cfg));
+    EXPECT_EQ(top_cfg.audio_input_sample_rate_hz, 8000);
+    EXPECT_EQ(top_cfg.audio_output_sample_rate_hz, 48000);
+    EXPECT_EQ(top_cfg.system_prompt, "Custom prompt");
+  }
+
+  MiniCpmOModelConfig config;
+  config.llm_gpu_precision = ::litert::GpuOptions::Precision::kFp16;
+  config.vision_gpu_precision = ::litert::GpuOptions::Precision::kFp16;
+
+  lm::proto::Any2AnyMetadata meta;
+  auto* minicpm = meta.mutable_any2any_model_type()->mutable_minicpm_o();
+  minicpm->set_llm_gpu_precision("fp32");
+  minicpm->set_vision_gpu_precision("");
+  minicpm->set_audio_gpu_precision("fp16_32");
+  minicpm->set_tts_gpu_precision("FP16");
+  minicpm->set_vocoder_gpu_precision("fp32");
+
+  EXPECT_OK(PopulateMiniCpmOConfigFromProto(meta, config));
+  EXPECT_THAT(config.llm_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp32));
+  // Empty proto precision preserves pre-populated generic override.
+  EXPECT_THAT(config.vision_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp16));
+  EXPECT_THAT(config.audio_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp16WithFp32Accum));
+  EXPECT_THAT(config.tts_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp16));
+  EXPECT_THAT(config.vocoder_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp32));
+
+  // Explicit fp16_32 for llm_gpu_precision is rejected.
+  minicpm->set_llm_gpu_precision("fp16_32");
+  EXPECT_THAT(PopulateMiniCpmOConfigFromProto(meta, config),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  minicpm->set_llm_gpu_precision("fp16");
+
+  minicpm->set_vision_gpu_precision("invalid_precision");
+  EXPECT_THAT(PopulateMiniCpmOConfigFromProto(meta, config),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

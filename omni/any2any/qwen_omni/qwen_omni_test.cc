@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -27,6 +28,8 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
+#include "omni/any2any/any2any_resources.h"
 #include "omni/any2any/any2any_session.h"
 #include "omni/any2any/any2any_test_utils.h"
 #include "omni/any2any/qwen_omni/qwen_omni_factory.h"
@@ -446,7 +449,7 @@ TEST(QwenOmniTest, PopulateQwenOmniConfigFromProtoMapsVoiceToBosAndClampsIds) {
     qwen->set_language("zh-CN");
     qwen->set_is_moe(true);
 
-    PopulateQwenOmniConfigFromProto(meta, config);
+    EXPECT_OK(PopulateQwenOmniConfigFromProto(meta, config));
     EXPECT_EQ(config.audio_input_sample_rate_hz, 48000);
     EXPECT_EQ(config.audio_output_sample_rate_hz, 48000);
     EXPECT_EQ(config.system_prompt, "Custom metadata prompt");
@@ -471,26 +474,26 @@ TEST(QwenOmniTest, PopulateQwenOmniConfigFromProtoMapsVoiceToBosAndClampsIds) {
     // Sentinel "default" (case-insensitive) leaves voice_name and BOS token ID
     // unchanged.
     qwen->set_voice("default");
-    PopulateQwenOmniConfigFromProto(meta, config);
+    EXPECT_OK(PopulateQwenOmniConfigFromProto(meta, config));
     EXPECT_EQ(config.voice_name, "Ethan");
     EXPECT_EQ(config.tts_text_bos_token_id, qwen_omni::kEthanTextBosTokenId);
 
     qwen->set_voice("DEFAULT");
-    PopulateQwenOmniConfigFromProto(meta, config);
+    EXPECT_OK(PopulateQwenOmniConfigFromProto(meta, config));
     EXPECT_EQ(config.voice_name, "Ethan");
     EXPECT_EQ(config.tts_text_bos_token_id, qwen_omni::kEthanTextBosTokenId);
 
     // Switching back to Chelsie (case-insensitive) canonicalizes name and
     // updates BOS token ID.
     qwen->set_voice("CHELSIE");
-    PopulateQwenOmniConfigFromProto(meta, config);
+    EXPECT_OK(PopulateQwenOmniConfigFromProto(meta, config));
     EXPECT_EQ(config.voice_name, "Chelsie");
     EXPECT_EQ(config.tts_text_bos_token_id, qwen_omni::kChelsieTextBosTokenId);
 
     // Explicit proto tts_text_bos_token_id takes precedence over voice mapping.
     qwen->set_voice("Ethan");
     qwen->set_tts_text_bos_token_id(4242);
-    PopulateQwenOmniConfigFromProto(meta, config);
+    EXPECT_OK(PopulateQwenOmniConfigFromProto(meta, config));
     EXPECT_EQ(config.voice_name, "Ethan");
     EXPECT_EQ(config.tts_text_bos_token_id, 4242);
   }
@@ -502,7 +505,7 @@ TEST(QwenOmniTest, PopulateQwenOmniConfigFromProtoMapsVoiceToBosAndClampsIds) {
     lm::proto::Any2AnyMetadata meta;
     meta.mutable_any2any_model_type()->mutable_qwen_omni()->set_voice(
         "CustomVoice");
-    PopulateQwenOmniConfigFromProto(meta, config);
+    EXPECT_OK(PopulateQwenOmniConfigFromProto(meta, config));
     EXPECT_EQ(config.voice_name, "CustomVoice");
     EXPECT_EQ(config.tts_text_bos_token_id, qwen_omni::kEthanTextBosTokenId);
   }
@@ -515,7 +518,7 @@ TEST(QwenOmniTest, PopulateQwenOmniConfigFromProtoMapsVoiceToBosAndClampsIds) {
     qwen->set_llm_vocab_size(32);
     qwen->set_tts_vocab_size(8);
     qwen->set_voice("Ethan");
-    PopulateQwenOmniConfigFromProto(meta, config);
+    EXPECT_OK(PopulateQwenOmniConfigFromProto(meta, config));
     EXPECT_EQ(config.tts_text_pad_token_id, 0);
     EXPECT_EQ(config.tts_text_bos_token_id, 0);
     EXPECT_EQ(config.tts_text_eos_token_id, 0);
@@ -638,6 +641,110 @@ TEST(QwenOmniTest,
     EXPECT_FALSE(config.do_sample);
     EXPECT_TRUE(config.tts_do_sample);
   }
+}
+
+TEST(QwenOmniFactoryTest,
+     BuildQwenOmniResourceOptionsDefaultsUnsupportedGpuSubgraphsToCpu) {
+  QwenOmniModelConfig config;
+  ASSERT_OK_AND_ASSIGN(
+      const Any2AnyResourceOptions gpu_opts,
+      BuildQwenOmniResourceOptionsForTesting(config, lm::Backend::GPU));
+  EXPECT_THAT(gpu_opts.vision_backend, Optional(lm::Backend::CPU));
+  EXPECT_THAT(gpu_opts.audio_encoder_backend, Optional(lm::Backend::CPU));
+  EXPECT_THAT(gpu_opts.tts_backend, Optional(lm::Backend::CPU));
+  EXPECT_THAT(gpu_opts.vocoder_backend, Optional(lm::Backend::CPU));
+  EXPECT_EQ(gpu_opts.llm_backend, std::nullopt);
+
+  // Explicit overrides on `config` are preserved even on GPU.
+  config.vision_backend = lm::Backend::GPU;
+  config.audio_encoder_backend = lm::Backend::GPU;
+  config.tts_backend = lm::Backend::GPU;
+  config.vocoder_backend = lm::Backend::GPU;
+  config.llm_gpu_precision = ::litert::GpuOptions::Precision::kFp16;
+  ASSERT_OK_AND_ASSIGN(
+      const Any2AnyResourceOptions gpu_override_opts,
+      BuildQwenOmniResourceOptionsForTesting(config, lm::Backend::GPU));
+  EXPECT_THAT(gpu_override_opts.vision_backend, Optional(lm::Backend::GPU));
+  EXPECT_THAT(gpu_override_opts.audio_encoder_backend,
+              Optional(lm::Backend::GPU));
+  EXPECT_THAT(gpu_override_opts.tts_backend, Optional(lm::Backend::GPU));
+  EXPECT_THAT(gpu_override_opts.vocoder_backend, Optional(lm::Backend::GPU));
+  EXPECT_THAT(gpu_override_opts.llm_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp16));
+
+  // Explicit fp16_32 for llm_backbone is rejected.
+  config.llm_gpu_precision =
+      ::litert::GpuOptions::Precision::kFp16WithFp32Accum;
+  EXPECT_THAT(BuildQwenOmniResourceOptionsForTesting(config, lm::Backend::GPU),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Non-GPU backends leave unset overrides untouched.
+  QwenOmniModelConfig default_config;
+  ASSERT_OK_AND_ASSIGN(
+      const Any2AnyResourceOptions cpu_opts,
+      BuildQwenOmniResourceOptionsForTesting(default_config, lm::Backend::CPU));
+  EXPECT_EQ(cpu_opts.vision_backend, std::nullopt);
+  EXPECT_EQ(cpu_opts.audio_encoder_backend, std::nullopt);
+  EXPECT_EQ(cpu_opts.tts_backend, std::nullopt);
+  EXPECT_EQ(cpu_opts.vocoder_backend, std::nullopt);
+}
+
+TEST(QwenOmniFactoryTest, PopulateQwenOmniConfigFromProtoParsesGpuPrecision) {
+  // Without a `qwen_omni` sub-message, top-level fields apply and return OK.
+  {
+    QwenOmniModelConfig top_cfg;
+    lm::proto::Any2AnyMetadata top_meta;
+    top_meta.set_input_sample_rate_hz(8000);
+    top_meta.set_output_sample_rate_hz(48000);
+    top_meta.set_system_prompt("Custom Qwen prompt");
+    EXPECT_OK(PopulateQwenOmniConfigFromProto(top_meta, top_cfg));
+    EXPECT_EQ(top_cfg.audio_input_sample_rate_hz, 8000);
+    EXPECT_EQ(top_cfg.audio_output_sample_rate_hz, 48000);
+    EXPECT_EQ(top_cfg.system_prompt, "Custom Qwen prompt");
+
+    lm::proto::Any2AnyMetadata ignored_meta;
+    ignored_meta.set_input_sample_rate_hz(0);
+    ignored_meta.set_output_sample_rate_hz(-1);
+    ignored_meta.set_system_prompt("");
+    EXPECT_OK(PopulateQwenOmniConfigFromProto(ignored_meta, top_cfg));
+    EXPECT_EQ(top_cfg.audio_input_sample_rate_hz, 8000);
+    EXPECT_EQ(top_cfg.audio_output_sample_rate_hz, 48000);
+    EXPECT_EQ(top_cfg.system_prompt, "Custom Qwen prompt");
+  }
+
+  QwenOmniModelConfig config;
+  config.llm_gpu_precision = ::litert::GpuOptions::Precision::kFp16;
+  config.vision_gpu_precision = ::litert::GpuOptions::Precision::kFp16;
+
+  lm::proto::Any2AnyMetadata meta;
+  auto* qwen = meta.mutable_any2any_model_type()->mutable_qwen_omni();
+  qwen->set_llm_gpu_precision("fp32");
+  qwen->set_vision_gpu_precision("");
+  qwen->set_audio_gpu_precision("fp16_32");
+  qwen->set_tts_gpu_precision("FP16");
+  qwen->set_vocoder_gpu_precision("fp32");
+
+  EXPECT_OK(PopulateQwenOmniConfigFromProto(meta, config));
+  EXPECT_THAT(config.llm_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp32));
+  // Empty proto precision preserves pre-populated generic override.
+  EXPECT_THAT(config.vision_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp16));
+  EXPECT_THAT(config.audio_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp16WithFp32Accum));
+  EXPECT_THAT(config.tts_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp16));
+  EXPECT_THAT(config.vocoder_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp32));
+
+  // Explicit fp16_32 for llm_gpu_precision is rejected.
+  qwen->set_llm_gpu_precision("fp16_32");
+  EXPECT_THAT(PopulateQwenOmniConfigFromProto(meta, config),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  qwen->set_llm_gpu_precision("invalid_precision");
+  EXPECT_THAT(PopulateQwenOmniConfigFromProto(meta, config),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

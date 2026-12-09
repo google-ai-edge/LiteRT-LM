@@ -19,9 +19,11 @@
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/cc/litert_environment.h"  // from @litert
+#include "omni/any2any/any2any_resources.h"
 #include "omni/any2any/qwen_omni/qwen_omni_model_config.h"
 #include "omni/base/io_types.h"
 #include "omni/base/model_resources.h"
@@ -37,10 +39,11 @@ namespace litert::omni::any2any {
 // Populates `config` from embedded or caller-supplied `Any2AnyMetadata`,
 // ignoring the sentinel voice `"default"` (case-insensitive), canonicalizing
 // built-in voice names (`"Ethan"`, `"Chelsie"`) and resolving them to their
-// speaker text BOS token IDs, and clamping special token IDs to fit within
-// `llm_vocab_size` and `tts_vocab_size`.
-void PopulateQwenOmniConfigFromProto(const lm::proto::Any2AnyMetadata& metadata,
-                                     QwenOmniModelConfig& config);
+// speaker text BOS token IDs, clamping special token IDs to fit within
+// `llm_vocab_size` and `tts_vocab_size`, and parsing optional per-component GPU
+// precision overrides.
+absl::Status PopulateQwenOmniConfigFromProto(
+    const lm::proto::Any2AnyMetadata& metadata, QwenOmniModelConfig& config);
 
 // Applies per-session `Any2AnySessionConfig` overrides onto `config`, ignoring
 // the sentinel voice `"default"` (case-insensitive), canonicalizing built-in
@@ -50,6 +53,15 @@ void PopulateQwenOmniConfigFromProto(const lm::proto::Any2AnyMetadata& metadata,
 void ApplySessionConfigToQwenOmniConfig(
     const lm::proto::Any2AnySessionConfig& session_config,
     QwenOmniModelConfig& config);
+
+// Builds `Any2AnyResourceOptions` for Qwen2.5-Omni. On GPU, subgraphs with
+// WebGPU-unsupported ops (`vision_encoder` rank-8/`GATHER_ND`, `audio_encoder`
+// `GATHER_ND`/2D batch layout, `tts_decoder` rank-5, and `audio_vocoder`
+// `BROADCAST_TO`/`SELECT_V2`) default to CPU unless explicitly overridden on
+// `config`, while `llm_backbone` stays on GPU. Rejects unsupported
+// `llm_gpu_precision = kFp16WithFp32Accum`.
+absl::StatusOr<Any2AnyResourceOptions> BuildQwenOmniResourceOptionsForTesting(
+    const QwenOmniModelConfig& config, lm::Backend backend);
 
 // Creates shared `ModelResources` for Qwen2.5-Omni-3B, compiling the
 // sub-models (`text_embedder`, optional `vision_encoder`, optional

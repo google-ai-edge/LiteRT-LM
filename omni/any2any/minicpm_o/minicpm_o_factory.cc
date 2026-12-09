@@ -15,6 +15,7 @@
 #include "omni/any2any/minicpm_o/minicpm_o_factory.h"
 
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -22,9 +23,11 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/any2any/any2any_input_fan_out_stage.h"
 #include "omni/any2any/any2any_resources.h"
 #include "omni/any2any/minicpm_o/minicpm_o_audio_stage.h"
@@ -44,15 +47,48 @@
 #include "omni/omni_session.h"
 #include "runtime/components/model_resources.h"
 #include "runtime/executor/executor_settings_base.h"
+#include "runtime/proto/any2any_metadata.pb.h"
+#include "runtime/proto/any2any_model_type.pb.h"
 #include "support/tokenizer/tokenizer.h"
 
 namespace litert::omni::any2any {
+namespace {
 
-absl::Status InitMiniCpmOResources(
-    const MiniCpmOModelConfig& config, absl::string_view model_path,
-    absl::string_view cache_dir, lm::Backend backend, int num_threads,
-    std::shared_ptr<Environment> absl_nonnull env, ModelResources& resources) {
-  const Any2AnyResourceOptions resource_options{
+absl::Status ApplyPrecisionOverride(
+    absl::string_view precision_str,
+    std::optional<GpuOptions::Precision>& target) {
+  ABSL_ASSIGN_OR_RETURN(std::optional<GpuOptions::Precision> parsed,
+                        ParseGpuPrecision(precision_str));
+  if (parsed.has_value()) {
+    target = *parsed;
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ApplyLlmPrecisionOverride(
+    absl::string_view precision_str,
+    std::optional<GpuOptions::Precision>& target) {
+  ABSL_ASSIGN_OR_RETURN(std::optional<GpuOptions::Precision> parsed,
+                        ParseGpuPrecision(precision_str));
+  if (parsed == GpuOptions::Precision::kFp16WithFp32Accum) {
+    return absl::InvalidArgumentError(
+        "llm_gpu_precision=fp16_32 is not supported by llm_backbone; use fp16 "
+        "or fp32.");
+  }
+  if (parsed.has_value()) {
+    target = *parsed;
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<Any2AnyResourceOptions> BuildMiniCpmOResourceOptions(
+    const MiniCpmOModelConfig& config) {
+  if (config.llm_gpu_precision == GpuOptions::Precision::kFp16WithFp32Accum) {
+    return absl::InvalidArgumentError(
+        "llm_gpu_precision=fp16_32 is not supported by llm_backbone; use fp16 "
+        "or fp32.");
+  }
+  return Any2AnyResourceOptions{
       .model_display_name = "MiniCPM-o",
       .generate_audio = config.generate_audio,
       .vision_backend = config.vision_backend,
@@ -61,12 +97,120 @@ absl::Status InitMiniCpmOResources(
       .tts_backend = config.tts_backend,
       .vocoder_backend = config.vocoder_backend,
       .force_fp32_on_gpu = config.force_fp32_on_gpu,
-      .llm_gpu_precision = config.gpu_precision,
-      .vision_gpu_precision = config.gpu_precision,
-      .audio_gpu_precision = config.gpu_precision,
-      .tts_gpu_precision = config.gpu_precision,
-      .vocoder_gpu_precision = config.gpu_precision,
+      .llm_gpu_precision = config.llm_gpu_precision,
+      // Default `vision_encoder` to FP32 on GPU while letting the 8B
+      // `llm_backbone` run in FP16 (existing bundles hit `0.0 * (-inf) = NaN`
+      // in vision attention mask under FP16); explicit precision overrides
+      // still take precedence.
+      .vision_gpu_precision = ResolveGpuPrecision(
+          config.vision_gpu_precision, /*default_override=*/std::nullopt,
+          config.force_fp32_on_gpu, GpuOptions::Precision::kFp32),
+      .audio_gpu_precision = config.audio_gpu_precision,
+      .tts_gpu_precision = config.tts_gpu_precision,
+      .vocoder_gpu_precision = config.vocoder_gpu_precision,
   };
+}
+
+}  // namespace
+
+absl::Status PopulateMiniCpmOConfigFromProto(
+    const lm::proto::Any2AnyMetadata& metadata, MiniCpmOModelConfig& config) {
+  if (metadata.has_input_sample_rate_hz() &&
+      metadata.input_sample_rate_hz() > 0) {
+    config.audio_input_sample_rate_hz = metadata.input_sample_rate_hz();
+  }
+  if (metadata.has_output_sample_rate_hz() &&
+      metadata.output_sample_rate_hz() > 0) {
+    config.audio_output_sample_rate_hz = metadata.output_sample_rate_hz();
+  }
+  if (metadata.has_system_prompt() && !metadata.system_prompt().empty()) {
+    config.system_prompt = metadata.system_prompt();
+  }
+  if (!metadata.any2any_model_type().has_minicpm_o()) {
+    return absl::OkStatus();
+  }
+  const lm::proto::MiniCpmO& proto = metadata.any2any_model_type().minicpm_o();
+  if (proto.has_llm_hidden_size() && proto.llm_hidden_size() > 0) {
+    config.llm_hidden_size = proto.llm_hidden_size();
+  }
+  if (proto.has_llm_vocab_size() && proto.llm_vocab_size() > 0) {
+    config.llm_vocab_size = proto.llm_vocab_size();
+  }
+  if (proto.has_tts_hidden_size() && proto.tts_hidden_size() > 0) {
+    config.tts_hidden_size = proto.tts_hidden_size();
+  }
+  if (proto.has_tts_vocab_size() && proto.tts_vocab_size() > 0) {
+    config.tts_vocab_size = proto.tts_vocab_size();
+  }
+  if (proto.has_tts_num_mel_bins() && proto.tts_num_mel_bins() > 0) {
+    config.tts_num_mel_bins = proto.tts_num_mel_bins();
+  }
+  if (proto.has_vision_scale_resolution() &&
+      proto.vision_scale_resolution() > 0) {
+    config.vision_scale_resolution = proto.vision_scale_resolution();
+  }
+  if (proto.has_vision_patch_size() && proto.vision_patch_size() > 0) {
+    config.vision_patch_size = proto.vision_patch_size();
+  }
+  if (proto.has_vision_max_slice_nums() && proto.vision_max_slice_nums() > 0) {
+    config.vision_max_slice_nums = proto.vision_max_slice_nums();
+  }
+  if (proto.has_num_image_queries() && proto.num_image_queries() > 0) {
+    config.num_image_queries = proto.num_image_queries();
+  }
+  if (proto.has_audio_pool_step() && proto.audio_pool_step() > 0) {
+    config.audio_pool_step = proto.audio_pool_step();
+  }
+  if (proto.has_generate_audio()) {
+    config.generate_audio = proto.generate_audio();
+  }
+  if (proto.has_max_new_tokens() && proto.max_new_tokens() > 0) {
+    config.max_new_tokens = proto.max_new_tokens();
+  }
+  if (proto.has_max_tts_tokens() && proto.max_tts_tokens() > 0) {
+    config.max_tts_tokens = proto.max_tts_tokens();
+  }
+  if (proto.has_voice() && !proto.voice().empty() &&
+      !absl::EqualsIgnoreCase(proto.voice(), "default")) {
+    config.voice_name = proto.voice();
+  }
+  if (proto.has_language() && !proto.language().empty()) {
+    config.language = proto.language();
+  }
+  if (proto.has_llm_gpu_precision()) {
+    ABSL_RETURN_IF_ERROR(ApplyLlmPrecisionOverride(proto.llm_gpu_precision(),
+                                                   config.llm_gpu_precision));
+  }
+  if (proto.has_vision_gpu_precision()) {
+    ABSL_RETURN_IF_ERROR(ApplyPrecisionOverride(proto.vision_gpu_precision(),
+                                                config.vision_gpu_precision));
+  }
+  if (proto.has_audio_gpu_precision()) {
+    ABSL_RETURN_IF_ERROR(ApplyPrecisionOverride(proto.audio_gpu_precision(),
+                                                config.audio_gpu_precision));
+  }
+  if (proto.has_tts_gpu_precision()) {
+    ABSL_RETURN_IF_ERROR(ApplyPrecisionOverride(proto.tts_gpu_precision(),
+                                                config.tts_gpu_precision));
+  }
+  if (proto.has_vocoder_gpu_precision()) {
+    ABSL_RETURN_IF_ERROR(ApplyPrecisionOverride(proto.vocoder_gpu_precision(),
+                                                config.vocoder_gpu_precision));
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<Any2AnyResourceOptions> BuildMiniCpmOResourceOptionsForTesting(
+    const MiniCpmOModelConfig& config) {
+  return BuildMiniCpmOResourceOptions(config);
+}
+
+absl::Status InitMiniCpmOResources(
+    const MiniCpmOModelConfig& config, absl::string_view model_path,
+    absl::string_view cache_dir, lm::Backend backend, int num_threads,
+    std::shared_ptr<Environment> absl_nonnull env, ModelResources& resources) {
+  ABSL_ASSIGN_OR_RETURN(const Any2AnyResourceOptions resource_options,
+                        BuildMiniCpmOResourceOptions(config));
   ABSL_ASSIGN_OR_RETURN(
       ModelResources created,
       CreateAny2AnyResources(resource_options, model_path, cache_dir, backend,

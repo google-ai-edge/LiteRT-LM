@@ -23,6 +23,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/flags/flag.h"  // from @com_google_absl
+#include "absl/flags/reflection.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
@@ -33,6 +35,10 @@
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/any2any/any2any_test_utils.h"
+#include "omni/any2any/minicpm_o.h"
+#include "omni/any2any/minicpm_o/minicpm_o_model_config.h"
+#include "omni/any2any/qwen_omni.h"
+#include "omni/any2any/qwen_omni/qwen_omni_model_config.h"
 #include "omni/base/io_types.h"
 #include "omni/base/model_resources.h"
 #include "omni/base/stage.h"
@@ -67,6 +73,7 @@ namespace {
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::Optional;
 
 constexpr absl::string_view kMinimalTokenizerJson = R"json({
   "version": "1.0",
@@ -1166,6 +1173,168 @@ TEST_F(Any2AnySessionTest,
         default_name_factory.Create(std::make_unique<PushInputSource>()),
         StatusIs(absl::StatusCode::kFailedPrecondition,
                  HasSubstr("Another Any2Any session is already active")));
+  }
+}
+
+TEST(Any2AnyConfigResolutionTest, MiniCpmOPrecisionPrecedenceAndValidation) {
+  lm::proto::Any2AnyMetadata meta;
+  auto* minicpm = meta.mutable_any2any_model_type()->mutable_minicpm_o();
+  minicpm->set_llm_gpu_precision("fp16");
+  minicpm->set_vision_gpu_precision("fp16");
+  minicpm->set_audio_gpu_precision("fp16");
+  minicpm->set_tts_gpu_precision("fp16");
+  minicpm->set_vocoder_gpu_precision("fp16");
+
+  // Embedded metadata applies when settings and CLI flags are unset.
+  {
+    OmniEngine::Settings settings;
+    ASSERT_OK_AND_ASSIGN(MiniCpmOModelConfig cfg,
+                         ResolveMiniCpmOConfigForTesting(meta, settings));
+    EXPECT_THAT(cfg.llm_gpu_precision, Optional(GpuOptions::Precision::kFp16));
+    EXPECT_THAT(cfg.vision_gpu_precision,
+                Optional(GpuOptions::Precision::kFp16));
+    EXPECT_THAT(cfg.audio_gpu_precision,
+                Optional(GpuOptions::Precision::kFp16));
+    EXPECT_THAT(cfg.tts_gpu_precision, Optional(GpuOptions::Precision::kFp16));
+    EXPECT_THAT(cfg.vocoder_gpu_precision,
+                Optional(GpuOptions::Precision::kFp16));
+  }
+
+  // Runtime `settings.gpu_precision` overrides embedded metadata across all
+  // subgraphs.
+  {
+    OmniEngine::Settings settings;
+    settings.gpu_precision = GpuOptions::Precision::kFp32;
+    ASSERT_OK_AND_ASSIGN(MiniCpmOModelConfig cfg,
+                         ResolveMiniCpmOConfigForTesting(meta, settings));
+    EXPECT_THAT(cfg.llm_gpu_precision, Optional(GpuOptions::Precision::kFp32));
+    EXPECT_THAT(cfg.vision_gpu_precision,
+                Optional(GpuOptions::Precision::kFp32));
+    EXPECT_THAT(cfg.audio_gpu_precision,
+                Optional(GpuOptions::Precision::kFp32));
+    EXPECT_THAT(cfg.tts_gpu_precision, Optional(GpuOptions::Precision::kFp32));
+    EXPECT_THAT(cfg.vocoder_gpu_precision,
+                Optional(GpuOptions::Precision::kFp32));
+  }
+
+  // Runtime `settings.gpu_precision = fp16_32` warns and falls back to `fp16`
+  // on `llm_backbone` while applying `fp16_32` to other subgraphs.
+  {
+    OmniEngine::Settings settings;
+    settings.gpu_precision = GpuOptions::Precision::kFp16WithFp32Accum;
+    ASSERT_OK_AND_ASSIGN(MiniCpmOModelConfig cfg,
+                         ResolveMiniCpmOConfigForTesting(meta, settings));
+    EXPECT_THAT(cfg.llm_gpu_precision, Optional(GpuOptions::Precision::kFp16));
+    EXPECT_THAT(cfg.vision_gpu_precision,
+                Optional(GpuOptions::Precision::kFp16WithFp32Accum));
+    EXPECT_THAT(cfg.audio_gpu_precision,
+                Optional(GpuOptions::Precision::kFp16WithFp32Accum));
+    EXPECT_THAT(cfg.tts_gpu_precision,
+                Optional(GpuOptions::Precision::kFp16WithFp32Accum));
+    EXPECT_THAT(cfg.vocoder_gpu_precision,
+                Optional(GpuOptions::Precision::kFp16WithFp32Accum));
+  }
+
+  // Per-component CLI flags beat runtime `settings.gpu_precision`.
+  {
+    absl::FlagSaver inner_saver;
+    absl::SetFlag(&FLAGS_minicpm_o_llm_gpu_precision, "fp16");
+    absl::SetFlag(&FLAGS_minicpm_o_vision_gpu_precision, "fp16_32");
+    absl::SetFlag(&FLAGS_minicpm_o_audio_gpu_precision, "fp16");
+    absl::SetFlag(&FLAGS_minicpm_o_vocoder_gpu_precision, "fp16_32");
+    OmniEngine::Settings settings;
+    settings.gpu_precision = GpuOptions::Precision::kFp32;
+    ASSERT_OK_AND_ASSIGN(MiniCpmOModelConfig cfg,
+                         ResolveMiniCpmOConfigForTesting(meta, settings));
+    EXPECT_THAT(cfg.llm_gpu_precision, Optional(GpuOptions::Precision::kFp16));
+    EXPECT_THAT(cfg.vision_gpu_precision,
+                Optional(GpuOptions::Precision::kFp16WithFp32Accum));
+    EXPECT_THAT(cfg.audio_gpu_precision,
+                Optional(GpuOptions::Precision::kFp16));
+    EXPECT_THAT(cfg.vocoder_gpu_precision,
+                Optional(GpuOptions::Precision::kFp16WithFp32Accum));
+  }
+
+  // Explicit CLI `--minicpm_o_llm_gpu_precision=fp16_32` and invalid values
+  // fail with InvalidArgumentError.
+  {
+    absl::FlagSaver inner_saver;
+    absl::SetFlag(&FLAGS_minicpm_o_llm_gpu_precision, "fp16_32");
+    EXPECT_THAT(ResolveMiniCpmOConfigForTesting(meta, OmniEngine::Settings{}),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    absl::FlagSaver inner_saver;
+    absl::SetFlag(&FLAGS_minicpm_o_vision_gpu_precision, "bad_value");
+    EXPECT_THAT(ResolveMiniCpmOConfigForTesting(meta, OmniEngine::Settings{}),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
+TEST(Any2AnyConfigResolutionTest, QwenOmniPrecisionPrecedenceAndValidation) {
+  lm::proto::Any2AnyMetadata meta;
+  auto* qwen = meta.mutable_any2any_model_type()->mutable_qwen_omni();
+  qwen->set_llm_gpu_precision("fp16");
+  qwen->set_vision_gpu_precision("fp16");
+  qwen->set_audio_gpu_precision("fp16");
+  qwen->set_tts_gpu_precision("fp16");
+  qwen->set_vocoder_gpu_precision("fp16");
+
+  // Runtime `settings.gpu_precision` overrides embedded metadata across all
+  // subgraphs.
+  {
+    OmniEngine::Settings settings;
+    settings.gpu_precision = GpuOptions::Precision::kFp32;
+    ASSERT_OK_AND_ASSIGN(QwenOmniModelConfig cfg,
+                         ResolveQwenOmniConfigForTesting(meta, settings));
+    EXPECT_THAT(cfg.llm_gpu_precision, Optional(GpuOptions::Precision::kFp32));
+    EXPECT_THAT(cfg.vision_gpu_precision,
+                Optional(GpuOptions::Precision::kFp32));
+    EXPECT_THAT(cfg.audio_gpu_precision,
+                Optional(GpuOptions::Precision::kFp32));
+    EXPECT_THAT(cfg.tts_gpu_precision, Optional(GpuOptions::Precision::kFp32));
+    EXPECT_THAT(cfg.vocoder_gpu_precision,
+                Optional(GpuOptions::Precision::kFp32));
+  }
+
+  // Inherited `settings.gpu_precision = fp16_32` warns and falls back to `fp16`
+  // on `llm_backbone`.
+  {
+    OmniEngine::Settings settings;
+    settings.gpu_precision = GpuOptions::Precision::kFp16WithFp32Accum;
+    ASSERT_OK_AND_ASSIGN(QwenOmniModelConfig cfg,
+                         ResolveQwenOmniConfigForTesting(meta, settings));
+    EXPECT_THAT(cfg.llm_gpu_precision, Optional(GpuOptions::Precision::kFp16));
+    EXPECT_THAT(cfg.vision_gpu_precision,
+                Optional(GpuOptions::Precision::kFp16WithFp32Accum));
+    EXPECT_THAT(cfg.audio_gpu_precision,
+                Optional(GpuOptions::Precision::kFp16WithFp32Accum));
+  }
+
+  // CLI `--qwen_omni_llm_gpu_precision` overrides `settings.gpu_precision`.
+  {
+    absl::FlagSaver inner_saver;
+    absl::SetFlag(&FLAGS_qwen_omni_llm_gpu_precision, "fp16");
+    OmniEngine::Settings settings;
+    settings.gpu_precision = GpuOptions::Precision::kFp32;
+    ASSERT_OK_AND_ASSIGN(QwenOmniModelConfig cfg,
+                         ResolveQwenOmniConfigForTesting(meta, settings));
+    EXPECT_THAT(cfg.llm_gpu_precision, Optional(GpuOptions::Precision::kFp16));
+  }
+
+  // Explicit CLI `--qwen_omni_llm_gpu_precision=fp16_32` and invalid values
+  // fail with InvalidArgumentError.
+  {
+    absl::FlagSaver inner_saver;
+    absl::SetFlag(&FLAGS_qwen_omni_llm_gpu_precision, "fp16_32");
+    EXPECT_THAT(ResolveQwenOmniConfigForTesting(meta, OmniEngine::Settings{}),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    absl::FlagSaver inner_saver;
+    absl::SetFlag(&FLAGS_qwen_omni_llm_gpu_precision, "not_a_precision");
+    EXPECT_THAT(ResolveQwenOmniConfigForTesting(meta, OmniEngine::Settings{}),
+                StatusIs(absl::StatusCode::kInvalidArgument));
   }
 }
 

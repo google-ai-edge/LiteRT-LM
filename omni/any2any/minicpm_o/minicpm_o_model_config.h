@@ -198,11 +198,16 @@ struct MiniCpmOModelConfig {
   std::optional<lm::Backend> tts_backend;
   // Optional backend override for the audio vocoder model.
   std::optional<lm::Backend> vocoder_backend;
-  // Whether to force float32 precision on GPU instead of float16.
+  // If true, forces FP32 on GPU for all subgraphs unless overridden per
+  // component. By default, `llm_backbone` runs in FP16 and only
+  // `vision_encoder` defaults to FP32 in `InitMiniCpmOResources`.
   bool force_fp32_on_gpu = false;
-  // Optional explicit GPU precision override. When set, takes precedence over
-  // `force_fp32_on_gpu`.
-  std::optional<::litert::GpuOptions::Precision> gpu_precision;
+  // Optional per-component GPU precision overrides.
+  std::optional<GpuOptions::Precision> llm_gpu_precision;
+  std::optional<GpuOptions::Precision> vision_gpu_precision;
+  std::optional<GpuOptions::Precision> audio_gpu_precision;
+  std::optional<GpuOptions::Precision> tts_gpu_precision;
+  std::optional<GpuOptions::Precision> vocoder_gpu_precision;
 };
 
 }  // namespace litert::omni::any2any

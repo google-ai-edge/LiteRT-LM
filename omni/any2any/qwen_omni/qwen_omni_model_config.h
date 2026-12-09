@@ -173,9 +173,12 @@ struct QwenOmniModelConfig {
   std::optional<lm::Backend> tts_backend;
   std::optional<lm::Backend> vocoder_backend;
   bool force_fp32_on_gpu = false;
-  // Optional explicit GPU precision override. When set, takes precedence over
-  // `force_fp32_on_gpu`.
-  std::optional<::litert::GpuOptions::Precision> gpu_precision;
+  // Optional per-component GPU precision overrides.
+  std::optional<GpuOptions::Precision> llm_gpu_precision;
+  std::optional<GpuOptions::Precision> vision_gpu_precision;
+  std::optional<GpuOptions::Precision> audio_gpu_precision;
+  std::optional<GpuOptions::Precision> tts_gpu_precision;
+  std::optional<GpuOptions::Precision> vocoder_gpu_precision;
 };
 
 }  // namespace litert::omni::any2any

@@ -12,16 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "omni/any2any/minicpm_o.h"
+
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/flags/flag.h"  // from @com_google_absl
 #include "absl/log/absl_check.h"  // from @com_google_absl
+#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -30,6 +35,7 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/any2any/any2any_session.h"
 #include "omni/any2any/minicpm_o/minicpm_o_factory.h"
 #include "omni/any2any/minicpm_o/minicpm_o_model_config.h"
@@ -45,6 +51,19 @@
 #include "runtime/proto/any2any_model_type.pb.h"
 #include "runtime/proto/any2any_session_config.pb.h"
 
+ABSL_FLAG(std::string, minicpm_o_llm_gpu_precision, "",
+          "Optional GPU precision override for MiniCPM-o llm_backbone "
+          "('', 'fp16', 'fp32').");
+ABSL_FLAG(std::string, minicpm_o_vision_gpu_precision, "",
+          "Optional GPU precision override for MiniCPM-o vision_encoder "
+          "('', 'fp16', 'fp16_32', 'fp32').");
+ABSL_FLAG(std::string, minicpm_o_audio_gpu_precision, "",
+          "Optional GPU precision override for MiniCPM-o audio_encoder "
+          "('', 'fp16', 'fp16_32', 'fp32').");
+ABSL_FLAG(std::string, minicpm_o_vocoder_gpu_precision, "",
+          "Optional GPU precision override for MiniCPM-o audio_vocoder "
+          "('', 'fp16', 'fp16_32', 'fp32').");
+
 namespace litert::omni::any2any {
 namespace {
 
@@ -58,70 +77,62 @@ constexpr absl::string_view kModelNames[] = {
     "openbmb/MiniCPM-o-4.5",
 };
 
-void PopulateMiniCpmOConfigFromProto(const lm::proto::Any2AnyMetadata& metadata,
-                                     MiniCpmOModelConfig& config) {
-  if (metadata.has_input_sample_rate_hz() &&
-      metadata.input_sample_rate_hz() > 0) {
-    config.audio_input_sample_rate_hz = metadata.input_sample_rate_hz();
+absl::Status ApplyPrecisionFlag(absl::string_view flag_value,
+                                std::optional<GpuOptions::Precision>& target) {
+  ABSL_ASSIGN_OR_RETURN(std::optional<GpuOptions::Precision> parsed,
+                        ParseGpuPrecision(flag_value));
+  if (parsed.has_value()) {
+    target = *parsed;
   }
-  if (metadata.has_output_sample_rate_hz() &&
-      metadata.output_sample_rate_hz() > 0) {
-    config.audio_output_sample_rate_hz = metadata.output_sample_rate_hz();
+  return absl::OkStatus();
+}
+
+absl::StatusOr<MiniCpmOModelConfig> ResolveMiniCpmOConfig(
+    const lm::proto::Any2AnyMetadata& resolved_metadata,
+    const OmniEngine::Settings& settings) {
+  MiniCpmOModelConfig config;
+  // Precedence: CLI flag > `EffectiveGpuPrecision(settings)` > embedded
+  // metadata > model default.
+  ABSL_RETURN_IF_ERROR(
+      PopulateMiniCpmOConfigFromProto(resolved_metadata, config));
+  ABSL_ASSIGN_OR_RETURN(
+      std::optional<GpuOptions::Precision> llm_flag_precision,
+      ParseGpuPrecision(absl::GetFlag(FLAGS_minicpm_o_llm_gpu_precision)));
+  if (llm_flag_precision == GpuOptions::Precision::kFp16WithFp32Accum) {
+    return absl::InvalidArgumentError(
+        "--minicpm_o_llm_gpu_precision=fp16_32 is not supported by "
+        "llm_backbone; use fp16 or fp32.");
   }
-  if (metadata.has_system_prompt() && !metadata.system_prompt().empty()) {
-    config.system_prompt = metadata.system_prompt();
+  if (const std::optional<GpuOptions::Precision> settings_gpu_precision =
+          EffectiveGpuPrecision(settings);
+      settings_gpu_precision.has_value()) {
+    if (!llm_flag_precision.has_value() &&
+        *settings_gpu_precision == GpuOptions::Precision::kFp16WithFp32Accum) {
+      ABSL_LOG(WARNING)
+          << "MiniCPM-o llm_backbone does not support fp16_32 (LlmExecutor "
+             "only supports fp16 or fp32); falling back to fp16.";
+      config.llm_gpu_precision = GpuOptions::Precision::kFp16;
+    } else if (!llm_flag_precision.has_value()) {
+      config.llm_gpu_precision = *settings_gpu_precision;
+    }
+    config.vision_gpu_precision = *settings_gpu_precision;
+    config.audio_gpu_precision = *settings_gpu_precision;
+    config.tts_gpu_precision = *settings_gpu_precision;
+    config.vocoder_gpu_precision = *settings_gpu_precision;
   }
-  if (!metadata.any2any_model_type().has_minicpm_o()) {
-    return;
+  if (llm_flag_precision.has_value()) {
+    config.llm_gpu_precision = *llm_flag_precision;
   }
-  const lm::proto::MiniCpmO& proto = metadata.any2any_model_type().minicpm_o();
-  if (proto.has_llm_hidden_size() && proto.llm_hidden_size() > 0) {
-    config.llm_hidden_size = proto.llm_hidden_size();
-  }
-  if (proto.has_llm_vocab_size() && proto.llm_vocab_size() > 0) {
-    config.llm_vocab_size = proto.llm_vocab_size();
-  }
-  if (proto.has_tts_hidden_size() && proto.tts_hidden_size() > 0) {
-    config.tts_hidden_size = proto.tts_hidden_size();
-  }
-  if (proto.has_tts_vocab_size() && proto.tts_vocab_size() > 0) {
-    config.tts_vocab_size = proto.tts_vocab_size();
-  }
-  if (proto.has_tts_num_mel_bins() && proto.tts_num_mel_bins() > 0) {
-    config.tts_num_mel_bins = proto.tts_num_mel_bins();
-  }
-  if (proto.has_vision_scale_resolution() &&
-      proto.vision_scale_resolution() > 0) {
-    config.vision_scale_resolution = proto.vision_scale_resolution();
-  }
-  if (proto.has_vision_patch_size() && proto.vision_patch_size() > 0) {
-    config.vision_patch_size = proto.vision_patch_size();
-  }
-  if (proto.has_vision_max_slice_nums() && proto.vision_max_slice_nums() > 0) {
-    config.vision_max_slice_nums = proto.vision_max_slice_nums();
-  }
-  if (proto.has_num_image_queries() && proto.num_image_queries() > 0) {
-    config.num_image_queries = proto.num_image_queries();
-  }
-  if (proto.has_audio_pool_step() && proto.audio_pool_step() > 0) {
-    config.audio_pool_step = proto.audio_pool_step();
-  }
-  if (proto.has_generate_audio()) {
-    config.generate_audio = proto.generate_audio();
-  }
-  if (proto.has_max_new_tokens() && proto.max_new_tokens() > 0) {
-    config.max_new_tokens = proto.max_new_tokens();
-  }
-  if (proto.has_max_tts_tokens() && proto.max_tts_tokens() > 0) {
-    config.max_tts_tokens = proto.max_tts_tokens();
-  }
-  if (proto.has_voice() && !proto.voice().empty() &&
-      !absl::EqualsIgnoreCase(proto.voice(), "default")) {
-    config.voice_name = proto.voice();
-  }
-  if (proto.has_language() && !proto.language().empty()) {
-    config.language = proto.language();
-  }
+  ABSL_RETURN_IF_ERROR(
+      ApplyPrecisionFlag(absl::GetFlag(FLAGS_minicpm_o_vision_gpu_precision),
+                         config.vision_gpu_precision));
+  ABSL_RETURN_IF_ERROR(
+      ApplyPrecisionFlag(absl::GetFlag(FLAGS_minicpm_o_audio_gpu_precision),
+                         config.audio_gpu_precision));
+  ABSL_RETURN_IF_ERROR(
+      ApplyPrecisionFlag(absl::GetFlag(FLAGS_minicpm_o_vocoder_gpu_precision),
+                         config.vocoder_gpu_precision));
+  return config;
 }
 
 void ApplySessionConfigToModelConfig(
@@ -191,9 +202,8 @@ absl::StatusOr<std::unique_ptr<OmniSessionFactory>> GetMiniCpmOSessionFactory(
   lm::proto::Any2AnyMetadata resolved_metadata =
       ResolveAny2AnyMetadata(metadata);
   resolved_metadata.mutable_any2any_model_type()->mutable_minicpm_o();
-  MiniCpmOModelConfig config;
-  config.gpu_precision = EffectiveGpuPrecision(settings);
-  PopulateMiniCpmOConfigFromProto(resolved_metadata, config);
+  ABSL_ASSIGN_OR_RETURN(MiniCpmOModelConfig config,
+                        ResolveMiniCpmOConfig(resolved_metadata, settings));
   if (session_config != nullptr) {
     lm::proto::Any2AnySessionConfig init_session_cfg;
     init_session_cfg.CheckTypeAndMergeFrom(*session_config);
@@ -253,4 +263,11 @@ absl::StatusOr<std::unique_ptr<OmniSessionFactory>> GetMiniCpmOSessionFactory(
 }();
 
 }  // namespace
+
+absl::StatusOr<MiniCpmOModelConfig> ResolveMiniCpmOConfigForTesting(
+    const lm::proto::Any2AnyMetadata& metadata,
+    const OmniEngine::Settings& settings) {
+  return ResolveMiniCpmOConfig(metadata, settings);
+}
+
 }  // namespace litert::omni::any2any

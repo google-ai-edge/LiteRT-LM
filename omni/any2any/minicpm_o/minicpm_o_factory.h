@@ -23,14 +23,27 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/cc/litert_environment.h"  // from @litert
+#include "omni/any2any/any2any_resources.h"
 #include "omni/any2any/minicpm_o/minicpm_o_model_config.h"
 #include "omni/base/io_types.h"
 #include "omni/base/model_resources.h"
 #include "omni/base/stage.h"
 #include "omni/omni_session.h"
 #include "runtime/executor/executor_settings_base.h"
+#include "runtime/proto/any2any_metadata.pb.h"
 
 namespace litert::omni::any2any {
+
+// Populates `config` from embedded or caller-supplied `Any2AnyMetadata`,
+// including optional per-component GPU precision overrides.
+absl::Status PopulateMiniCpmOConfigFromProto(
+    const lm::proto::Any2AnyMetadata& metadata, MiniCpmOModelConfig& config);
+
+// Builds `Any2AnyResourceOptions` for MiniCPM-o 4.5, defaulting
+// `vision_encoder` to FP32 on GPU unless explicitly overridden, and rejecting
+// unsupported `llm_gpu_precision = kFp16WithFp32Accum`.
+absl::StatusOr<Any2AnyResourceOptions> BuildMiniCpmOResourceOptionsForTesting(
+    const MiniCpmOModelConfig& config);
 
 // Compiles and populates all MiniCPM-o 4.5 LiteRT models from a `.litertlm`
 // file into shared `ModelResources`.

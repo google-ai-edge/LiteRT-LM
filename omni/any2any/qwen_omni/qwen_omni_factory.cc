@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -27,6 +28,7 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/any2any/any2any_input_fan_out_stage.h"
 #include "omni/any2any/any2any_resources.h"
 #include "omni/any2any/qwen_omni/qwen_omni_audio_stage.h"
@@ -41,6 +43,7 @@
 #include "omni/base/litert_lm_runner.h"
 #include "omni/base/litert_runner.h"
 #include "omni/base/model_resources.h"
+#include "omni/base/model_utils.h"
 #include "omni/base/stage.h"
 #include "omni/omni_session.h"
 #include "runtime/components/model_resources.h"
@@ -51,9 +54,87 @@
 #include "support/tokenizer/tokenizer.h"
 
 namespace litert::omni::any2any {
+namespace {
 
-void PopulateQwenOmniConfigFromProto(const lm::proto::Any2AnyMetadata& metadata,
-                                     QwenOmniModelConfig& config) {
+absl::Status ApplyPrecisionOverride(
+    absl::string_view precision_str,
+    std::optional<GpuOptions::Precision>& target) {
+  ABSL_ASSIGN_OR_RETURN(std::optional<GpuOptions::Precision> parsed,
+                        ParseGpuPrecision(precision_str));
+  if (parsed.has_value()) {
+    target = *parsed;
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ApplyLlmPrecisionOverride(
+    absl::string_view precision_str,
+    std::optional<GpuOptions::Precision>& target) {
+  ABSL_ASSIGN_OR_RETURN(std::optional<GpuOptions::Precision> parsed,
+                        ParseGpuPrecision(precision_str));
+  if (parsed == GpuOptions::Precision::kFp16WithFp32Accum) {
+    return absl::InvalidArgumentError(
+        "llm_gpu_precision=fp16_32 is not supported by llm_backbone; use fp16 "
+        "or fp32.");
+  }
+  if (parsed.has_value()) {
+    target = *parsed;
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<Any2AnyResourceOptions> BuildQwenOmniResourceOptions(
+    const QwenOmniModelConfig& config, lm::Backend backend) {
+  if (config.llm_gpu_precision == GpuOptions::Precision::kFp16WithFp32Accum) {
+    return absl::InvalidArgumentError(
+        "llm_gpu_precision=fp16_32 is not supported by llm_backbone; use fp16 "
+        "or fp32.");
+  }
+  std::optional<lm::Backend> vision_backend = config.vision_backend;
+  std::optional<lm::Backend> audio_encoder_backend =
+      config.audio_encoder_backend;
+  std::optional<lm::Backend> tts_backend = config.tts_backend;
+  std::optional<lm::Backend> vocoder_backend = config.vocoder_backend;
+  if (backend == lm::Backend::GPU) {
+    // `vision_encoder` uses rank-8 reshape/transpose and `GATHER_ND`,
+    // `audio_encoder` uses `GATHER_ND`, `tts_decoder` uses rank-5 tensors, and
+    // `audio_vocoder` uses `BROADCAST_TO`/`SELECT_V2` — all unsupported on
+    // WebGPU. Fall back those four subgraphs to CPU when unset while keeping
+    // `llm_backbone` on GPU.
+    if (!vision_backend.has_value()) {
+      vision_backend = lm::Backend::CPU;
+    }
+    if (!audio_encoder_backend.has_value()) {
+      audio_encoder_backend = lm::Backend::CPU;
+    }
+    if (!tts_backend.has_value()) {
+      tts_backend = lm::Backend::CPU;
+    }
+    if (!vocoder_backend.has_value()) {
+      vocoder_backend = lm::Backend::CPU;
+    }
+  }
+  return Any2AnyResourceOptions{
+      .model_display_name = "Qwen-Omni",
+      .generate_audio = config.generate_audio,
+      .vision_backend = vision_backend,
+      .audio_encoder_backend = audio_encoder_backend,
+      .llm_backend = config.llm_backend,
+      .tts_backend = tts_backend,
+      .vocoder_backend = vocoder_backend,
+      .force_fp32_on_gpu = config.force_fp32_on_gpu,
+      .llm_gpu_precision = config.llm_gpu_precision,
+      .vision_gpu_precision = config.vision_gpu_precision,
+      .audio_gpu_precision = config.audio_gpu_precision,
+      .tts_gpu_precision = config.tts_gpu_precision,
+      .vocoder_gpu_precision = config.vocoder_gpu_precision,
+  };
+}
+
+}  // namespace
+
+absl::Status PopulateQwenOmniConfigFromProto(
+    const lm::proto::Any2AnyMetadata& metadata, QwenOmniModelConfig& config) {
   if (metadata.has_input_sample_rate_hz() &&
       metadata.input_sample_rate_hz() > 0) {
     config.audio_input_sample_rate_hz = metadata.input_sample_rate_hz();
@@ -66,7 +147,7 @@ void PopulateQwenOmniConfigFromProto(const lm::proto::Any2AnyMetadata& metadata,
     config.system_prompt = metadata.system_prompt();
   }
   if (!metadata.any2any_model_type().has_qwen_omni()) {
-    return;
+    return absl::OkStatus();
   }
   const lm::proto::QwenOmni& proto = metadata.any2any_model_type().qwen_omni();
   if (proto.has_llm_hidden_size() && proto.llm_hidden_size() > 0) {
@@ -136,6 +217,26 @@ void PopulateQwenOmniConfigFromProto(const lm::proto::Any2AnyMetadata& metadata,
   if (proto.has_is_moe()) {
     config.is_moe = proto.is_moe();
   }
+  if (proto.has_llm_gpu_precision()) {
+    ABSL_RETURN_IF_ERROR(ApplyLlmPrecisionOverride(proto.llm_gpu_precision(),
+                                                   config.llm_gpu_precision));
+  }
+  if (proto.has_vision_gpu_precision()) {
+    ABSL_RETURN_IF_ERROR(ApplyPrecisionOverride(proto.vision_gpu_precision(),
+                                                config.vision_gpu_precision));
+  }
+  if (proto.has_audio_gpu_precision()) {
+    ABSL_RETURN_IF_ERROR(ApplyPrecisionOverride(proto.audio_gpu_precision(),
+                                                config.audio_gpu_precision));
+  }
+  if (proto.has_tts_gpu_precision()) {
+    ABSL_RETURN_IF_ERROR(ApplyPrecisionOverride(proto.tts_gpu_precision(),
+                                                config.tts_gpu_precision));
+  }
+  if (proto.has_vocoder_gpu_precision()) {
+    ABSL_RETURN_IF_ERROR(ApplyPrecisionOverride(proto.vocoder_gpu_precision(),
+                                                config.vocoder_gpu_precision));
+  }
   if (config.llm_vocab_size > 0) {
     if (config.tts_text_pad_token_id >= config.llm_vocab_size) {
       config.tts_text_pad_token_id = 0;
@@ -158,6 +259,7 @@ void PopulateQwenOmniConfigFromProto(const lm::proto::Any2AnyMetadata& metadata,
       config.tts_eos_token_id = config.tts_vocab_size - 1;
     }
   }
+  return absl::OkStatus();
 }
 
 void ApplySessionConfigToQwenOmniConfig(
@@ -221,26 +323,18 @@ void ApplySessionConfigToQwenOmniConfig(
   }
 }
 
+absl::StatusOr<Any2AnyResourceOptions> BuildQwenOmniResourceOptionsForTesting(
+    const QwenOmniModelConfig& config, lm::Backend backend) {
+  return BuildQwenOmniResourceOptions(config, backend);
+}
+
 absl::StatusOr<ModelResources> CreateQwenOmniResources(
     const QwenOmniModelConfig& config, absl::string_view model_path,
     absl::string_view cache_dir, lm::Backend backend, int num_threads,
     std::shared_ptr<Environment> absl_nonnull env,
     std::shared_ptr<lm::ModelResources> absl_nullable lm_resources) {
-  const Any2AnyResourceOptions resource_options{
-      .model_display_name = "Qwen-Omni",
-      .generate_audio = config.generate_audio,
-      .vision_backend = config.vision_backend,
-      .audio_encoder_backend = config.audio_encoder_backend,
-      .llm_backend = config.llm_backend,
-      .tts_backend = config.tts_backend,
-      .vocoder_backend = config.vocoder_backend,
-      .force_fp32_on_gpu = config.force_fp32_on_gpu,
-      .llm_gpu_precision = config.gpu_precision,
-      .vision_gpu_precision = config.gpu_precision,
-      .audio_gpu_precision = config.gpu_precision,
-      .tts_gpu_precision = config.gpu_precision,
-      .vocoder_gpu_precision = config.gpu_precision,
-  };
+  ABSL_ASSIGN_OR_RETURN(const Any2AnyResourceOptions resource_options,
+                        BuildQwenOmniResourceOptions(config, backend));
   return CreateAny2AnyResources(resource_options, model_path, cache_dir,
                                 backend, num_threads, std::move(env),
                                 std::move(lm_resources));
