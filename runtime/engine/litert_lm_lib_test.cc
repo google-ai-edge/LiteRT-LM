@@ -616,6 +616,11 @@ class DeadlineExpiredEngine : public Engine {
     return absl::UnimplementedError("Not used by the test.");
   }
 
+  absl::StatusOr<LlmExecutorProperties> GetLlmExecutorProperties()
+      const override {
+    return absl::UnimplementedError("Not used by the test.");
+  }
+
  private:
   const Engine& real_engine_;
 };

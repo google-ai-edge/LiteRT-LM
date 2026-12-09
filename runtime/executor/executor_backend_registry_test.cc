@@ -266,6 +266,10 @@ class ValidatingStubExecutor : public LlmExecutor {
   absl::string_view ExecutorBackendName() const override {
     return "ValidatingStubExecutor";
   }
+  absl::StatusOr<LlmExecutorProperties> GetLlmExecutorProperties()
+      const override {
+    return LlmExecutorProperties{};
+  }
   absl::Status Prefill(const ExecutorInputs&) override {
     return absl::UnimplementedError("Stub");
   }

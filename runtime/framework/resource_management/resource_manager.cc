@@ -487,8 +487,9 @@ class LockedLlmExecutor : public LlmExecutor {
     return llm_executor_->GetCumulativeExecutorStats();
   }
 
-  absl::Status CheckDraftVerificationSupport() const override {
-    return llm_executor_->CheckDraftVerificationSupport();
+  absl::StatusOr<LlmExecutorProperties> GetLlmExecutorProperties()
+      const override {
+    return llm_executor_->GetLlmExecutorProperties();
   }
 
   absl::StatusOr<DraftVerificationResult> VerifyDraft(

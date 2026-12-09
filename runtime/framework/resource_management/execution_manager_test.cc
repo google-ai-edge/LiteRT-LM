@@ -1155,7 +1155,8 @@ TEST_P(ExecutionManagerTest, AddDecodeTaskWithInternalSampler) {
 
 TEST_P(ExecutionManagerTest, AddDecodeTaskVerifiesTheDraft) {
   std::unique_ptr<FakeLlmExecutor> executor = CreateDefaultFakeLlmExecutor();
-  executor->SetDraftVerificationSupport(absl::OkStatus());
+  executor->SetLlmExecutorProperties(
+      LlmExecutorProperties{.supports_draft_verification = true});
   const FakeLlmExecutor* fake_executor = executor.get();
   CreateExecutionManager(std::move(executor));
   ASSERT_OK_AND_ASSIGN(auto session_config, CreateDefaultSessionConfig());
@@ -1345,7 +1346,8 @@ TEST_P(ExecutionManagerTest, TasksLendTheSessionRandomStateToTheExecutor) {
       kVocabSize,
       /*prefill_tokens=*/std::vector<std::vector<int>>{{1, 2, 3}},
       /*decode_tokens=*/std::vector<std::vector<int>>{{4}, {5}, {6}});
-  executor->SetDraftVerificationSupport(absl::OkStatus());
+  executor->SetLlmExecutorProperties(
+      LlmExecutorProperties{.supports_draft_verification = true});
   RandomStateRecordingFakeLlmExecutor* executor_ptr = executor.get();
   CreateExecutionManager(std::move(executor));
 

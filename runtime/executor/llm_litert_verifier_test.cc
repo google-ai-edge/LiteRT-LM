@@ -1017,11 +1017,13 @@ class LlmLiteRtDraftVerifierTest : public LlmLiteRtVerifierTest {
 
 TEST_F(LlmLiteRtDraftVerifierTest, SupportsModelsWithAUsableVerifySignature) {
   ASSERT_NO_FATAL_FAILURE(CreateDraftVerifier(kTokenInputLm));
+  EXPECT_TRUE(draft_verifier_->IsSupported());
   EXPECT_OK(draft_verifier_->CheckSupport());
 }
 
 TEST_F(LlmLiteRtDraftVerifierTest, DoesntSupportModelsWithoutVerifySignatures) {
   ASSERT_NO_FATAL_FAILURE(CreateDraftVerifier(kNoVerifyLm));
+  EXPECT_FALSE(draft_verifier_->IsSupported());
   EXPECT_THAT(
       draft_verifier_->CheckSupport(),
       StatusIs(absl::StatusCode::kFailedPrecondition, HasSubstr("has none")));
@@ -1030,6 +1032,7 @@ TEST_F(LlmLiteRtDraftVerifierTest, DoesntSupportModelsWithoutVerifySignatures) {
 TEST_F(LlmLiteRtDraftVerifierTest, ReportsWhyNoVerifySignatureIsUsable) {
   ASSERT_NO_FATAL_FAILURE(
       CreateDraftVerifier(kTokenInputLm, {"prefill_8", "decode"}));
+  EXPECT_FALSE(draft_verifier_->IsSupported());
   EXPECT_THAT(draft_verifier_->CheckSupport(),
               StatusIs(absl::StatusCode::kFailedPrecondition,
                        AllOf(HasSubstr("verify: "), HasSubstr("verify_8: "))));

@@ -226,6 +226,11 @@ class ScriptedScoringFakeEngine : public Engine {
     return absl::UnimplementedError("No vision.");
   }
 
+  absl::StatusOr<LlmExecutorProperties> GetLlmExecutorProperties()
+      const override {
+    return absl::UnimplementedError("No LLM properties.");
+  }
+
  private:
   class FakeSession : public SessionInterface {
    public:

@@ -1006,6 +1006,9 @@ LlmLiteRtDraftVerifier::LlmLiteRtDraftVerifier(
       widths_.push_back(info.width);
     }
   }
+  if (!signatures_.empty() && widths_.empty()) {
+    ABSL_LOG(WARNING) << CheckSupport().message();
+  }
 }
 
 absl::Status LlmLiteRtDraftVerifier::CheckSupport() const {
