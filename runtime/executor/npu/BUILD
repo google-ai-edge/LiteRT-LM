@@ -121,6 +121,8 @@ cc_test(
         "@litert//litert/test:matchers",
         "//runtime/components:model_resources",
         "//runtime/components:random_state",
+        "//runtime/components/constrained_decoding:constrained_decoder",
+        "//runtime/components/constrained_decoding:fake_constraint",
         "//runtime/executor:executor_settings_base",
         "//runtime/executor:litert_compiled_model_executor_utils",
         "//runtime/executor:llm_executor_io_types",
