@@ -416,9 +416,11 @@ cc_library(
         ],
         ":macos_metal": [
             "@litert//litert/runtime/accelerators/gpu:ml_drift_metal_accelerator",
+            "//runtime/util:metal_tensor_buffer_copy",
         ],
         "@platforms//os:ios": [
             "@litert//litert/runtime/accelerators/gpu:ml_drift_metal_accelerator",
+            "//runtime/util:metal_tensor_buffer_copy",
         ],
         "//conditions:default": [
             "@litert//litert/runtime/accelerators/gpu:ml_drift_webgpu_accelerator",
@@ -1045,6 +1047,8 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@litert//litert/cc:litert_common",
         "@litert//litert/cc:litert_macros",
+        "@litert//litert/cc:litert_model",
+        "@litert//litert/cc:litert_model_types",
         "@litert//litert/cc:litert_options",
         "@litert//litert/cc/options:litert_cpu_options",
         "@litert//litert/cc/options:litert_google_tensor_options",
@@ -1072,6 +1076,7 @@ cc_test(
     }),
     deps = [
         ":executor_settings_base",
+        ":litert_compiled_model_executor_utils",
         ":llm_executor_settings",
         ":llm_executor_settings_utils",
         ":ynnpack_mode",
@@ -1083,6 +1088,7 @@ cc_test(
         "@flatbuffers",
         "@litert//litert/c:litert_common",
         "@litert//litert/c/options:litert_gpu_options",
+        "@litert//litert/cc:litert_buffer_ref",
         "@litert//litert/cc:litert_common",
         "@litert//litert/cc:litert_model",
         "@litert//litert/cc:litert_options",
