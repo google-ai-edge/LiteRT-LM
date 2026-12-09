@@ -1,0 +1,70 @@
+diff --git ml_drift/common/gpu_info.cc ml_drift/common/gpu_info.cc
+--- ml_drift/common/gpu_info.cc
++++ ml_drift/common/gpu_info.cc
+@@ -2014,6 +2014,26 @@
+   return 64 * 1024;
+ }
+ 
++namespace {
++
++int GetMetalMaxTextureArguments(const GpuInfo& gpu_info) {
++  if (gpu_info.IsApple()) {
++    if (gpu_info.apple_info.IsFamilyOrLower(AppleInfo::Family::kApple3)) {
++      return 31;
++    }
++    if (gpu_info.apple_info.IsFamilyOrLower(AppleInfo::Family::kApple5)) {
++      return 96;
++    }
++    return 128;
++  }
++  if (gpu_info.IsIntel() || gpu_info.IsAMD() || gpu_info.IsNvidia()) {
++    return 128;
++  }
++  return 31;
++}
++
++}  // namespace
++
+ int GpuInfo::GetMaxImageArguments() const {
+   if (IsApiOpenGl()) {
+     return opengl_info.max_image_bindings;
+@@ -2022,7 +2042,7 @@
+     return vulkan_info.max_per_stage_descriptor_storage_images;
+   }
+   if (IsApiMetal()) {
+-    return 32;
++    return GetMetalMaxTextureArguments(*this);
+   }
+   if (IsApiOpenCl()) {
+     return 128;
+@@ -2041,7 +2061,7 @@
+     return vulkan_info.max_per_stage_descriptor_sampled_images;
+   }
+   if (IsApiMetal()) {
+-    return 32;
++    return GetMetalMaxTextureArguments(*this);
+   }
+   if (IsApiOpenCl()) {
+     return 128;
+@@ -2060,7 +2080,7 @@
+     return vulkan_info.max_per_stage_descriptor_storage_buffers;
+   }
+   if (IsApiMetal()) {
+-    return 32;
++    return 31;
+   }
+   if (IsApiOpenCl()) {
+     return 128;
+
+diff --git ml_drift/common/gpu_model_builder.cc ml_drift/common/gpu_model_builder.cc
+--- ml_drift/common/gpu_model_builder.cc
++++ ml_drift/common/gpu_model_builder.cc
+@@ -3580,7 +3580,7 @@
+   const uint32_t max_buffer_arguments = gpu_info_.GetMaxBufferArguments();
+ 
+   uint32_t max_total_arguments =
+-      std::max(max_buffer_arguments, max_image_arguments);
++      std::max(8u, std::min(max_image_arguments, max_buffer_arguments)) - 4;
+   if (gpu_info_.IsMali()) {
+     // Mali can fail clEnqueueNDRangeKernel with "Out of resources" when it
+     // receives too big kernel.

@@ -550,6 +550,11 @@ http_archive(
         # Avoid int -> uint32_t narrowing conversion in VulkanInfo default member initializers on MSVC.
         "grep -q 'uint32_t api_version.* = -1;' ml_drift/common/gpu_info.h && sed -i.bak -e 's|uint32_t api_version\\(.*\\) = -1;|uint32_t api_version\\1 = static_cast<uint32_t>(-1);|g' ml_drift/common/gpu_info.h && rm -f ml_drift/common/gpu_info.h.bak",
     ],
+    patches = [
+        # Enforce Metal's 31-buffer binding limit in GpuModelBuilder::Split
+        # when Metal argument buffers are disabled (#4886).
+        "@//third_party/ml_drift:metal_buffer_limits.patch",
+    ],
     repo_mapping = {
         "@fp16": "@FP16",
         "@com_github_google_re2": "@com_googlesource_code_re2",
