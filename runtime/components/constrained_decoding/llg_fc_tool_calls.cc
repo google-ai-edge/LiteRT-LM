@@ -271,7 +271,15 @@ function_block: %s
     }
     case LlgConstraintMode::kTextAndOrFunctionCalls: {
       if (tool_call_cases.empty()) {
-        return text_only_block;
+        // Without tools, reuse the plain text rule of the branch with tools.
+        // It allows an empty or whitespace-only answer and the fence spelled
+        // with ordinary tokens; text still can't match the fence token, which
+        // is a special token. kTextOnly's `& ~FORBIDDEN_CALL` lexeme, and even
+        // a `\s{0,2}\S` guard before the first character that isn't
+        // whitespace, keep LLGuidance off its token slices, so each new mask
+        // walks the whole vocabulary.
+        return absl::StrCat(GetStartRule(options, "TEXT_CONTENT?"),
+                            "TEXT_CONTENT: /(.|\\n)+/\n");
       }
       start_rule = absl::StrCat(
           GetStartRule(options, "TEXT_CONTENT? function_block_opt"),
