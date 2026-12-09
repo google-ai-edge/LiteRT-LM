@@ -14,6 +14,7 @@
 
 # [Google-internal load of `cc_library`]
 # [Google-internal load of `cc_test`]
+# [Google-internal load of `objc_library`]
 
 package(
     default_hdrs_check = "strict",
@@ -385,6 +386,7 @@ cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@litert//litert/cc:litert_element_type",
         "@litert//litert/cc:litert_environment",
@@ -394,6 +396,39 @@ cc_library(
         "@litert//litert/cc:litert_tensor_buffer",
         "@litert//litert/cc:litert_tensor_buffer_types",
     ],
+)
+
+# TODO: b/582556349 - Remove once LiteRT provides a batched TensorBuffer device
+# region-copy API; use that API from `:tensor_buffer_util` instead.
+objc_library(
+    name = "metal_tensor_buffer_copy",
+    srcs = ["metal_tensor_buffer_copy.mm"],
+    copts = ["-ObjC++"],
+    features = ["-layering_check"],
+    target_compatible_with = select({
+        "@platforms//os:macos": [],
+        "@platforms//os:ios": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    textual_hdrs = ["metal_tensor_buffer_copy.h"],
+    deps = [
+        ":tensor_buffer_util",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+
+
+        "@litert//litert/cc:litert_any",
+        "@litert//litert/cc:litert_environment_api",
+        "@litert//litert/cc:litert_environment_options",
+        "@litert//litert/cc:litert_event",
+        "@litert//litert/cc:litert_macros",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/cc:litert_tensor_buffer_types",
+    ],
+    alwayslink = 1,
 )
 
 # TODO: b/582556349 - Remove once LiteRT provides a TensorBuffer device copy API;
@@ -440,7 +475,9 @@ cc_test(
         "@com_google_absl//absl/types:span",
         "@litert//litert/cc:litert_element_type",
         "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_expected",
         "@litert//litert/cc:litert_layout",
+        "@litert//litert/cc:litert_macros",
         "@litert//litert/cc:litert_ranked_tensor_type",
         "@litert//litert/cc:litert_tensor_buffer",
         "@litert//litert/cc:litert_tensor_buffer_types",

@@ -18,6 +18,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>  // NOLINT(build/c++17)
 #include <functional>
 #include <iterator>
@@ -25,30 +26,39 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/memory/memory.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
+#include "litert/cc/litert_buffer_ref.h"  // from @litert
 #include "litert/cc/litert_common.h"  // from @litert
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/test/matchers.h"  // from @litert
 #include "runtime/components/embedding_lookup/embedding_lookup_manager.h"
 #include "runtime/components/model_resources.h"
 #include "runtime/executor/executor_settings_base.h"
+#include "runtime/executor/litert/state.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_litert_verifier.h"
+#include "runtime/executor/speculative_drafter.h"
 #include "runtime/proto/llm_metadata.pb.h"
+#include "runtime/util/convert_tensor_buffer.h"
 #include "runtime/util/scoped_file.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
+#include "tflite/schema/schema_generated.h"  // from @litert
 
 namespace litert::lm {
 namespace {
@@ -447,6 +457,320 @@ TEST(LlmLiteRtMtpDrafterTest, LenientAcceptanceSamplesFromMixture) {
   // And it is distinguishable from the unmodified target.
   const std::vector<double> target(p.begin(), p.end());
   EXPECT_GT(ChiSquared(counts, target, kTrials), 18.47);
+}
+
+// `third_party/tensorflow/lite/schema/schema_generated.h` is used directly for
+// OSS/Copybara compatibility.
+// NOLINTBEGIN(misc-include-cleaner)
+
+std::vector<uint8_t> BuildFloatBytes(const std::vector<float>& vals) {
+  std::vector<uint8_t> bytes(vals.size() * sizeof(float));
+  std::copy_n(reinterpret_cast<const uint8_t*>(vals.data()), bytes.size(),
+              bytes.data());
+  return bytes;
+}
+
+// Builds a minimal embedder model: `tokens` [1, 1] (int32) -> `embeddings`
+// [1, 1, 4] (float32).
+std::vector<uint8_t> BuildMinimalEmbedderModel() {
+  flatbuffers::FlatBufferBuilder builder;
+  auto opcodes = builder.CreateVector({
+      tflite::CreateOperatorCode(builder, tflite::BuiltinOperator_CAST),
+      tflite::CreateOperatorCode(builder, tflite::BuiltinOperator_ADD),
+  });
+  auto zero_bytes = BuildFloatBytes({0.0f, 0.0f, 0.0f, 0.0f});
+  auto buffers = builder.CreateVector({
+      tflite::CreateBuffer(builder),
+      tflite::CreateBuffer(builder, builder.CreateVector(zero_bytes)),
+  });
+  auto tensor = [&](const std::vector<int32_t>& dims, tflite::TensorType type,
+                    uint32_t buf_idx, absl::string_view name) {
+    return tflite::CreateTensor(builder, builder.CreateVector(dims), type,
+                                buf_idx,
+                                builder.CreateString(std::string(name)));
+  };
+  auto tensors = builder.CreateVector({
+      tensor({1, 1}, tflite::TensorType_INT32, 0, "tokens"),
+      tensor({1, 1, 1}, tflite::TensorType_FLOAT32, 0, "cast_out"),
+      tensor({1, 1, 4}, tflite::TensorType_FLOAT32, 1, "zeros"),
+      tensor({1, 1, 4}, tflite::TensorType_FLOAT32, 0, "embeddings"),
+  });
+  auto ops = builder.CreateVector({
+      tflite::CreateOperator(
+          builder, /*opcode_index=*/0, builder.CreateVector({0}),
+          builder.CreateVector({1}), tflite::BuiltinOptions_CastOptions,
+          tflite::CreateCastOptions(builder, tflite::TensorType_INT32,
+                                    tflite::TensorType_FLOAT32)
+              .Union()),
+      tflite::CreateOperator(
+          builder, /*opcode_index=*/1, builder.CreateVector({1, 2}),
+          builder.CreateVector({3}), tflite::BuiltinOptions_AddOptions,
+          tflite::CreateAddOptions(builder).Union()),
+  });
+  auto subgraphs = builder.CreateVector({tflite::CreateSubGraph(
+      builder, tensors, builder.CreateVector({0}), builder.CreateVector({3}),
+      ops, builder.CreateString("serving_default"))});
+  auto sig_defs = builder.CreateVector({tflite::CreateSignatureDef(
+      builder,
+      builder.CreateVector({tflite::CreateTensorMap(
+          builder, builder.CreateString("tokens"), 0)}),
+      builder.CreateVector({tflite::CreateTensorMap(
+          builder, builder.CreateString("embeddings"), 3)}),
+      builder.CreateString("serving_default"), 0)});
+  auto model = tflite::CreateModel(builder, /*version=*/3, opcodes, subgraphs,
+                                   builder.CreateString("minimal_embedder"),
+                                   buffers, /*metadata_buffer=*/0,
+                                   /*metadata=*/0, sig_defs);
+  builder.Finish(model, "TFL3");
+  return std::vector<uint8_t>(builder.GetBufferPointer(),
+                              builder.GetBufferPointer() + builder.GetSize());
+}
+
+// Builds a minimal base model with `decode` (width=1) and `verify` (width=3)
+// signatures, vocab=4, hidden=4, context=16. Constant logits select token 2 at
+// every row so a drafter predicting token 2 gets 100% acceptance.
+std::vector<uint8_t> BuildMinimalBaseModel() {
+  flatbuffers::FlatBufferBuilder builder;
+  auto opcodes = builder.CreateVector({
+      tflite::CreateOperatorCode(builder, tflite::BuiltinOperator_ADD),
+  });
+  std::vector<float> logits_row = {0.0f, 0.0f, 10.0f, 0.0f};
+  std::vector<float> logits_w3;
+  for (int i = 0; i < 3; ++i) {
+    logits_w3.insert(logits_w3.end(), logits_row.begin(), logits_row.end());
+  }
+  auto logits1_bytes = BuildFloatBytes(logits_row);
+  auto logits3_bytes = BuildFloatBytes(logits_w3);
+  auto zeros1_bytes = BuildFloatBytes(std::vector<float>(4, 0.0f));
+  auto zeros3_bytes = BuildFloatBytes(std::vector<float>(12, 0.0f));
+  auto buffers = builder.CreateVector({
+      tflite::CreateBuffer(builder),
+      tflite::CreateBuffer(builder, builder.CreateVector(logits1_bytes)),
+      tflite::CreateBuffer(builder, builder.CreateVector(zeros1_bytes)),
+      tflite::CreateBuffer(builder, builder.CreateVector(logits3_bytes)),
+      tflite::CreateBuffer(builder, builder.CreateVector(zeros3_bytes)),
+  });
+
+  std::vector<flatbuffers::Offset<tflite::SubGraph>> subgraphs;
+  std::vector<flatbuffers::Offset<tflite::SignatureDef>> sig_defs;
+  const std::vector<std::tuple<std::string, int32_t, uint32_t, uint32_t>>
+      specs = {
+          {"decode", 1, 1, 2},
+          {"verify", 3, 3, 4},
+  };
+  for (int32_t sg = 0; sg < static_cast<int32_t>(specs.size()); ++sg) {
+    const auto& [name, width, logits_buf, zeros_buf] = specs[sg];
+    auto tensor = [&](const std::vector<int32_t>& dims, tflite::TensorType type,
+                      uint32_t buf_idx, absl::string_view tname) {
+      return tflite::CreateTensor(builder, builder.CreateVector(dims), type,
+                                  buf_idx,
+                                  builder.CreateString(std::string(tname)));
+    };
+    const std::vector<int32_t> kv_dims = {1, 1, 16, 1};
+    // 0: tokens, 1: input_pos, 2: kv_k_in, 3: kv_v_in,
+    // 4: kv_k_out, 5: kv_v_out, 6: c_logits, 7: c_zeros,
+    // 8: logits, 9: activations
+    auto tensors = builder.CreateVector({
+        tensor({1, width}, tflite::TensorType_INT32, 0, "tokens"),
+        tensor({width}, tflite::TensorType_INT32, 0, "input_pos"),
+        tensor(kv_dims, tflite::TensorType_FLOAT32, 0, "kv_cache_k_0"),
+        tensor(kv_dims, tflite::TensorType_FLOAT32, 0, "kv_cache_v_0"),
+        tensor(kv_dims, tflite::TensorType_FLOAT32, 0, "kv_cache_k_0_out"),
+        tensor(kv_dims, tflite::TensorType_FLOAT32, 0, "kv_cache_v_0_out"),
+        tensor({1, width, 4}, tflite::TensorType_FLOAT32, logits_buf, "c_log"),
+        tensor({1, width, 4}, tflite::TensorType_FLOAT32, zeros_buf, "c_zero"),
+        tensor({1, width, 4}, tflite::TensorType_FLOAT32, 0, "logits"),
+        tensor({1, width, 4}, tflite::TensorType_FLOAT32, 0, "activations"),
+    });
+    auto add = [&](int32_t a, int32_t b, int32_t out) {
+      return tflite::CreateOperator(builder, 0, builder.CreateVector({a, b}),
+                                    builder.CreateVector({out}),
+                                    tflite::BuiltinOptions_AddOptions,
+                                    tflite::CreateAddOptions(builder).Union());
+    };
+    auto ops = builder.CreateVector({
+        add(2, 2, 4),
+        add(3, 3, 5),
+        add(6, 7, 8),
+        add(7, 7, 9),
+    });
+    subgraphs.push_back(tflite::CreateSubGraph(
+        builder, tensors, builder.CreateVector({0, 1, 2, 3}),
+        builder.CreateVector({4, 5, 8, 9}), ops, builder.CreateString(name)));
+    sig_defs.push_back(tflite::CreateSignatureDef(
+        builder,
+        builder.CreateVector({
+            tflite::CreateTensorMap(builder, builder.CreateString("tokens"), 0),
+            tflite::CreateTensorMap(builder, builder.CreateString("input_pos"),
+                                    1),
+            tflite::CreateTensorMap(builder,
+                                    builder.CreateString("kv_cache_k_0"), 2),
+            tflite::CreateTensorMap(builder,
+                                    builder.CreateString("kv_cache_v_0"), 3),
+        }),
+        builder.CreateVector({
+            tflite::CreateTensorMap(builder,
+                                    builder.CreateString("kv_cache_k_0"), 4),
+            tflite::CreateTensorMap(builder,
+                                    builder.CreateString("kv_cache_v_0"), 5),
+            tflite::CreateTensorMap(builder, builder.CreateString("logits"), 8),
+            tflite::CreateTensorMap(builder,
+                                    builder.CreateString("activations"), 9),
+        }),
+        builder.CreateString(name), sg));
+  }
+  auto model = tflite::CreateModel(
+      builder, /*version=*/3, opcodes, builder.CreateVector(subgraphs),
+      builder.CreateString("minimal_base"), buffers, /*metadata_buffer=*/0,
+      /*metadata=*/0, builder.CreateVector(sig_defs));
+  builder.Finish(model, "TFL3");
+  return std::vector<uint8_t>(builder.GetBufferPointer(),
+                              builder.GetBufferPointer() + builder.GetSize());
+}
+
+// Builds a minimal MTP drafter model taking `activations` [1, 1, 8],
+// `input_pos` [1], `kv_cache_k_0` [1, 1, 16, 1] and outputting `logits`
+// [1, 1, 4] (argmax = 2) and `projected_activations` [1, 1, 4].
+std::vector<uint8_t> BuildMinimalMtpDrafterModel() {
+  flatbuffers::FlatBufferBuilder builder;
+  auto opcodes = builder.CreateVector({
+      tflite::CreateOperatorCode(builder, tflite::BuiltinOperator_ADD),
+  });
+  auto logits_bytes = BuildFloatBytes({0.0f, 0.0f, 10.0f, 0.0f});
+  auto zeros_bytes = BuildFloatBytes({0.0f, 0.0f, 0.0f, 0.0f});
+  auto buffers = builder.CreateVector({
+      tflite::CreateBuffer(builder),
+      tflite::CreateBuffer(builder, builder.CreateVector(logits_bytes)),
+      tflite::CreateBuffer(builder, builder.CreateVector(zeros_bytes)),
+  });
+  auto tensor = [&](const std::vector<int32_t>& dims, tflite::TensorType type,
+                    uint32_t buf_idx, absl::string_view tname) {
+    return tflite::CreateTensor(builder, builder.CreateVector(dims), type,
+                                buf_idx,
+                                builder.CreateString(std::string(tname)));
+  };
+  auto tensors = builder.CreateVector({
+      tensor({1, 1, 8}, tflite::TensorType_FLOAT32, 0, "activations"),
+      tensor({1}, tflite::TensorType_INT32, 0, "input_pos"),
+      tensor({1, 1, 16, 1}, tflite::TensorType_FLOAT32, 0, "kv_cache_k_0"),
+      tensor({1, 1, 4}, tflite::TensorType_FLOAT32, 1, "c_logits"),
+      tensor({1, 1, 4}, tflite::TensorType_FLOAT32, 2, "c_zeros"),
+      tensor({1, 1, 4}, tflite::TensorType_FLOAT32, 0, "logits"),
+      tensor({1, 1, 4}, tflite::TensorType_FLOAT32, 0, "projected_activations"),
+  });
+  auto add = [&](int32_t a, int32_t b, int32_t out) {
+    return tflite::CreateOperator(builder, 0, builder.CreateVector({a, b}),
+                                  builder.CreateVector({out}),
+                                  tflite::BuiltinOptions_AddOptions,
+                                  tflite::CreateAddOptions(builder).Union());
+  };
+  auto ops = builder.CreateVector({add(3, 4, 5), add(4, 4, 6)});
+  auto subgraphs = builder.CreateVector({tflite::CreateSubGraph(
+      builder, tensors, builder.CreateVector({0, 1, 2}),
+      builder.CreateVector({5, 6}), ops, builder.CreateString("mtp"))});
+  auto sig_defs = builder.CreateVector({tflite::CreateSignatureDef(
+      builder,
+      builder.CreateVector({
+          tflite::CreateTensorMap(builder, builder.CreateString("activations"),
+                                  0),
+          tflite::CreateTensorMap(builder, builder.CreateString("input_pos"),
+                                  1),
+          tflite::CreateTensorMap(builder, builder.CreateString("kv_cache_k_0"),
+                                  2),
+      }),
+      builder.CreateVector({
+          tflite::CreateTensorMap(builder, builder.CreateString("logits"), 5),
+          tflite::CreateTensorMap(
+              builder, builder.CreateString("projected_activations"), 6),
+      }),
+      builder.CreateString("mtp"), 0)});
+  auto model =
+      tflite::CreateModel(builder, /*version=*/3, opcodes, subgraphs,
+                          builder.CreateString("minimal_mtp_drafter"), buffers,
+                          /*metadata_buffer=*/0, /*metadata=*/0, sig_defs);
+  builder.Finish(model, "TFL3");
+  return std::vector<uint8_t>(builder.GetBufferPointer(),
+                              builder.GetBufferPointer() + builder.GetSize());
+}
+
+// NOLINTEND(misc-include-cleaner)
+
+TEST(LlmLiteRtMtpDrafterTest, SpeculativeDrafterInterfacePrimeAndDraft) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, Environment::Create(std::vector<Environment::Option>()));
+
+  std::vector<uint8_t> embedder_bytes = BuildMinimalEmbedderModel();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto embedder_model, Model::CreateFromBuffer(BufferRef<uint8_t>(
+                               embedder_bytes.data(), embedder_bytes.size())));
+  ASSERT_OK_AND_ASSIGN(
+      auto embedding_lookup,
+      EmbeddingLookupManager::Create(env, &embedder_model,
+                                     /*fully_supports_multi_modal=*/false));
+
+  std::vector<uint8_t> base_bytes = BuildMinimalBaseModel();
+  LITERT_ASSERT_OK_AND_ASSIGN(auto base_model_desc,
+                              Model::CreateFromBuffer(BufferRef<uint8_t>(
+                                  base_bytes.data(), base_bytes.size())));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto base_model,
+      CompiledModel::Create(
+          env, BufferRef<uint8_t>(base_bytes.data(), base_bytes.size()),
+          litert::HwAccelerators::kCpu));
+
+  std::vector<uint8_t> drafter_bytes = BuildMinimalMtpDrafterModel();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto compiled_drafter,
+      CompiledModel::Create(
+          env, BufferRef<uint8_t>(drafter_bytes.data(), drafter_bytes.size()),
+          litert::HwAccelerators::kCpu));
+
+  ASSERT_OK_AND_ASSIGN(auto model_assets, ModelAssets::Create(""));
+  ASSERT_OK_AND_ASSIGN(auto settings, LlmExecutorSettings::CreateDefault(
+                                          model_assets, Backend::CPU));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<SpeculativeDrafter> drafter,
+                       LlmLiteRtMtpDrafter::Create(
+                           env, std::move(compiled_drafter), settings,
+                           base_model, base_model_desc, *embedding_lookup));
+  EXPECT_EQ(drafter->num_draft_steps(), 2);
+
+  // OnPrefill is a no-op for the stateless MTP drafter.
+  absl::flat_hash_map<absl::string_view, TensorBuffer> empty_buffers;
+  EXPECT_OK(drafter->OnPrefill(empty_buffers, /*start_step=*/0,
+                               /*row_tokens=*/{1}, /*next_token=*/2));
+
+  // Prime requires "activations" in decode_output_buffers.
+  EXPECT_THAT(drafter->Prime(/*position=*/1, /*token_id=*/2, empty_buffers),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  // Prime with valid activations buffer and then Reset clears it cleanly.
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer activations_buf,
+                              CreateTensorBuffer<float>({1, 1, 4}));
+  absl::flat_hash_map<absl::string_view, TensorBuffer> decode_outputs;
+  decode_outputs.insert_or_assign("activations", std::move(activations_buf));
+  EXPECT_OK(drafter->Prime(/*position=*/1, /*token_id=*/2, decode_outputs));
+  drafter->Reset();
+
+  // Prime again and run a full Draft round through the SpeculativeDrafter API.
+  EXPECT_OK(drafter->Prime(/*position=*/1, /*token_id=*/2, decode_outputs));
+  ASSERT_OK_AND_ASSIGN(
+      auto state, LitertState::Create(env, base_model, "decode",
+                                      /*executor_metadata=*/nullptr,
+                                      LitertState::AllocationPolicy::kPingPong,
+                                      /*batch_size=*/1));
+  ASSERT_OK_AND_ASSIGN(auto emitted,
+                       drafter->Draft(/*position=*/1, /*token_id=*/2, *state,
+                                      /*random_state=*/nullptr,
+                                      /*constrained_decoder=*/nullptr,
+                                      /*preceding_tokens=*/{}));
+  EXPECT_EQ(drafter->max_round_tokens(), 3);
+  ASSERT_EQ(emitted.size(), 1);
+  // 2 accepted draft tokens (both 2) + 1 bonus token (2).
+  EXPECT_THAT(emitted[0], ::testing::ElementsAre(2, 2, 2));
+  EXPECT_EQ(drafter->last_round_stats().drafted_tokens, 2);
+  EXPECT_EQ(drafter->last_round_stats().accepted_tokens, 2);
+  EXPECT_EQ(drafter->last_round_stats().emitted_tokens, 3);
 }
 
 }  // namespace

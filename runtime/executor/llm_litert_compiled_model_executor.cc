@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -36,6 +37,7 @@
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
+#include "absl/strings/numbers.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
@@ -76,12 +78,14 @@
 #include "runtime/executor/llm_executor_settings_utils.h"
 #include "runtime/executor/llm_litert_compiled_model_cache_utils.h"
 #include "runtime/executor/llm_litert_mtp_drafter.h"
+#include "runtime/executor/llm_litert_stateful_mtp_drafter.h"
 #include "runtime/executor/llm_litert_verifier.h"
 #include "runtime/executor/nvidia_mtp_drafter_support.h"
 #include "runtime/executor/nvidia_token_table_support.h"
 #include "runtime/executor/run_options.h"
 #include "runtime/executor/speculative_decoding_controller.h"
 #include "runtime/executor/speculative_decoding_mode.h"
+#include "runtime/executor/speculative_drafter.h"
 #include "runtime/executor/state_interface.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/proto/sampler_params.pb.h"
@@ -387,10 +391,24 @@ bool LoadsMtpDrafterAtCreation(const LlmExecutorSettings& executor_settings,
              SpeculativeDecodingMode::kOff;
 }
 
-// Creates the MTP drafter of `base_model`, whose verify passes start with
-// `verify_pass_runner`. The drafter model is `compiled_mtp_drafter_model` if
-// not null, or else loaded from `resources` and compiled.
-absl::StatusOr<std::unique_ptr<LlmLiteRtMtpDrafter>> CreateMtpDrafter(
+// Applies diagnostic environment overrides for stateful MTP drafting
+// (`LITERT_LM_MTP_DRAFTS`, `LITERT_LM_MTP_PROMPT_ROWS`) when set.
+void ApplyStatefulMtpEnvOverrides(StatefulMtpDrafterConfig& config) {
+  int value = 0;
+  if (const char* drafts = std::getenv("LITERT_LM_MTP_DRAFTS");
+      drafts != nullptr && absl::SimpleAtoi(drafts, &value) && value >= 0) {
+    config.max_draft_tokens = value;
+  }
+  if (const char* rows = std::getenv("LITERT_LM_MTP_PROMPT_ROWS");
+      rows != nullptr && absl::SimpleAtoi(rows, &value) && value >= 0) {
+    config.prompt_tail_rows = value;
+  }
+}
+
+// Creates the speculative drafter of `base_model`, whose verify passes start
+// with `verify_pass_runner`. The drafter model is `compiled_mtp_drafter_model`
+// if not null, or else loaded from `resources` and compiled.
+absl::StatusOr<std::unique_ptr<SpeculativeDrafter>> CreateMtpDrafter(
     Environment& env, ModelResources& resources,
     const LlmExecutorSettings& executor_settings, CompiledModel& base_model,
     EmbeddingLookupManager* embedding_lookup,
@@ -404,18 +422,48 @@ absl::StatusOr<std::unique_ptr<LlmLiteRtMtpDrafter>> CreateMtpDrafter(
   if (per_layer_embedding_lookup != nullptr) {
     ple_manager_opt = std::ref(*per_layer_embedding_lookup);
   }
+  auto drafter_model_desc =
+      resources.GetTFLiteModel(proto::LlmMetadata::TF_LITE_MTP_DRAFTER);
+  if (drafter_model_desc.ok() &&
+      LlmLiteRtStatefulMtpDrafter::IsStatefulMtpModel(**drafter_model_desc)) {
+    StatefulMtpDrafterConfig config;
+    ApplyStatefulMtpEnvOverrides(config);
+    if (compiled_mtp_drafter_model != nullptr) {
+      ABSL_ASSIGN_OR_RETURN(
+          std::unique_ptr<LlmLiteRtStatefulMtpDrafter> drafter,
+          LlmLiteRtStatefulMtpDrafter::Create(
+              env, std::move(*compiled_mtp_drafter_model), config,
+              executor_settings, base_model, *embedding_lookup,
+              per_layer_embedding_lookup, executor_metadata,
+              std::move(verify_pass_runner)));
+      return drafter;
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<LlmLiteRtStatefulMtpDrafter> drafter,
+        LlmLiteRtStatefulMtpDrafter::Create(
+            env, resources, config, executor_settings, base_model,
+            *embedding_lookup, per_layer_embedding_lookup, executor_metadata,
+            std::move(verify_pass_runner)));
+    return drafter;
+  }
   if (compiled_mtp_drafter_model == nullptr) {
-    return LlmLiteRtMtpDrafter::Create(
-        env, resources, executor_settings, base_model, *embedding_lookup,
-        ple_manager_opt, executor_metadata, std::move(verify_pass_runner));
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<LlmLiteRtMtpDrafter> drafter,
+        LlmLiteRtMtpDrafter::Create(
+            env, resources, executor_settings, base_model, *embedding_lookup,
+            ple_manager_opt, executor_metadata, std::move(verify_pass_runner)));
+    return drafter;
   }
   ABSL_ASSIGN_OR_RETURN(
       const litert::Model* base_model_desc,
       resources.GetTFLiteModel(proto::LlmMetadata::TF_LITE_PREFILL_DECODE));
-  return LlmLiteRtMtpDrafter::Create(
-      env, std::move(*compiled_mtp_drafter_model), executor_settings,
-      base_model, *base_model_desc, *embedding_lookup, ple_manager_opt,
-      executor_metadata, std::move(verify_pass_runner));
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<LlmLiteRtMtpDrafter> drafter,
+      LlmLiteRtMtpDrafter::Create(
+          env, std::move(*compiled_mtp_drafter_model), executor_settings,
+          base_model, *base_model_desc, *embedding_lookup, ple_manager_opt,
+          executor_metadata, std::move(verify_pass_runner)));
+  return drafter;
 }
 
 const TensorBuffer* FindBufferOrNull(
@@ -729,6 +777,9 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::OnContextSwitch() {
   // The drafter's activations and the adaptive policy's content estimates come
   // from the previous context's decode steps.
   mtp_primed_ = false;
+  if (mtp_drafter_ != nullptr) {
+    mtp_drafter_->Reset();
+  }
   speculative_decoding_controller_.OnContextSwitch();
   if (sampler_ != nullptr && sampler_->HandlesInput()) {
     ABSL_RETURN_IF_ERROR(SetSamplerInputHandling(/*reset=*/true));
@@ -768,6 +819,8 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::PrefillInternal(
           .processed_tokens()
           .GetNextUnprocessedToken();
 
+  int prefill_start_step = 0;
+  std::vector<int> prefill_row_tokens;
   {
     // Fill the input buffers with scoped locks.
     auto& prefill_input_pos =
@@ -803,8 +856,12 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::PrefillInternal(
     // skip the prefill by storing the token as a pending input token.
     bool skip_prefill = !has_pending_input_token && prefill_length == 0;
     if (!skip_prefill) {
+      prefill_start_step = start_step;
       int input_idx = 0;
       if (has_pending_input_token) {
+        if (mtp_drafter_ != nullptr) {
+          prefill_row_tokens.push_back(pending_input_token[0]->id());
+        }
         if (use_token_as_lookup) {
           ABSL_RETURN_IF_ERROR(FillInputBufferWithToken(
               pending_input_token,
@@ -841,6 +898,11 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::PrefillInternal(
                      });
       std::vector<int> processed_input_tokens(ids.begin(),
                                               ids.begin() + prefill_length);
+      if (mtp_drafter_ != nullptr) {
+        prefill_row_tokens.insert(prefill_row_tokens.end(),
+                                  processed_input_tokens.begin(),
+                                  processed_input_tokens.end());
+      }
       llm_context_->processed_context().processed_tokens().AddProcessedTokens(
           processed_input_tokens);
 
@@ -979,8 +1041,14 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::PrefillInternal(
       return absl::OkStatus();
     }
   }
-  return BindTensorsAndRunPrefill(prefill_signature, prefill_input_buffers,
-                                  prefill_output_buffers, async);
+  ABSL_RETURN_IF_ERROR(BindTensorsAndRunPrefill(
+      prefill_signature, prefill_input_buffers, prefill_output_buffers, async));
+  if (mtp_drafter_ != nullptr && !prefill_row_tokens.empty()) {
+    ABSL_RETURN_IF_ERROR(
+        mtp_drafter_->OnPrefill(prefill_output_buffers, prefill_start_step,
+                                prefill_row_tokens, ids.back()));
+  }
+  return absl::OkStatus();
 }
 
 absl::Status LlmLiteRtCompiledModelExecutorBase::BindTensorsAndRunPrefill(
@@ -1521,7 +1589,7 @@ LlmLiteRtCompiledModelExecutorBase::Decode(
   // past it. Such steps are not reported to the adaptive policy.
   if (speculation.speculate) {
     const int max_round_tokens =
-        mtp_drafter_->num_draft_steps() + (drafter_is_primed ? 1 : 2);
+        mtp_drafter_->max_round_tokens() + (drafter_is_primed ? 0 : 1);
     const int remaining_tokens =
         static_cast<int>(executor_settings_.GetMaxNumTokens()) -
         llm_context_->runtime_state().current_step;
@@ -1575,19 +1643,30 @@ LlmLiteRtCompiledModelExecutorBase::Decode(
 
     ConstrainedDecoder* constrained_decoder =
         decode_params.GetConstrainedDecoder();
+    auto get_verify_preceding_tokens = [&](int num_trailing_tokens_to_skip) {
+      const int history_size = static_cast<int>(GetTokenWindowSize(
+                                   per_layer_embedding_lookup_.get())) -
+                               1;
+      return history_size > 0
+                 ? GetPrecedingTokens(
+                       llm_context_->processed_context().processed_tokens(),
+                       history_size, num_trailing_tokens_to_skip)
+                 : std::vector<int>{};
+    };
 
     if (drafter_is_primed) {
       ABSL_ASSIGN_OR_RETURN(auto step_and_token,
                             GetTokenToDecode(ExecutorInputs()));
       ABSL_RETURN_IF_ERROR(
           ConsumePendingOrAddProcessedToken(step_and_token.token));
+      const std::vector<int> preceding_tokens =
+          get_verify_preceding_tokens(/*num_trailing_tokens_to_skip=*/1);
       // Output: [Batch, drafted and verified tokens]
       LITERT_ASSIGN_OR_RETURN(
           output_tokens_vector,
-          mtp_drafter_->Draft(step_and_token.step,
-                              step_and_token.token[0]->id(),
-                              /*activations=*/std::nullopt, *active_state,
-                              random_state, constrained_decoder));
+          mtp_drafter_->Draft(
+              step_and_token.step, step_and_token.token[0]->id(), *active_state,
+              random_state, constrained_decoder, preceding_tokens));
       RET_CHECK_EQ(output_tokens_vector.size(), 1);
       llm_context_->runtime_state().current_step +=
           output_tokens_vector[0].size();
@@ -1619,17 +1698,19 @@ LlmLiteRtCompiledModelExecutorBase::Decode(
       priming_time = absl::Now() - priming_start;
       executor_stats_.AccumulatePlainStep(priming_time);
 
-      RET_CHECK(decode_output_buffers_.contains("activations"));
-      LITERT_ASSIGN_OR_RETURN(
-          auto activations, decode_output_buffers_["activations"].Duplicate());
       // Note: Position remains the same as the prefill step. However,
       // current_step is incremented in DecodeLogits and as such needs to be
       // decremented.
+      const int prime_position = llm_context_->runtime_state().current_step - 1;
+      ABSL_RETURN_IF_ERROR(mtp_drafter_->Prime(prime_position, token_id,
+                                               decode_output_buffers_));
+      const std::vector<int> preceding_tokens =
+          get_verify_preceding_tokens(/*num_trailing_tokens_to_skip=*/0);
       LITERT_ASSIGN_OR_RETURN(
           output_tokens_vector,
-          mtp_drafter_->Draft(llm_context_->runtime_state().current_step - 1,
-                              token_id, std::move(activations), *active_state,
-                              random_state, constrained_decoder));
+          mtp_drafter_->Draft(prime_position, token_id, *active_state,
+                              random_state, constrained_decoder,
+                              preceding_tokens));
       llm_context_->runtime_state().current_step +=
           output_tokens_vector[0].size();
       output_tokens_vector[0].insert(output_tokens_vector[0].begin(), token_id);
@@ -1908,6 +1989,9 @@ LlmLiteRtCompiledModelExecutorBase::CloneLocalOrRecurrentState() const {
 absl::Status LlmLiteRtCompiledModelExecutorBase::RestoreLocalOrRecurrentState(
     std::unique_ptr<StateInterface> state) {
   mtp_primed_ = false;
+  if (mtp_drafter_ != nullptr) {
+    mtp_drafter_->Reset();
+  }
   if (sampler_ != nullptr && sampler_->HandlesInput()) {
     ABSL_RETURN_IF_ERROR(SetSamplerInputHandling(/*reset=*/true));
   }
@@ -2265,6 +2349,9 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::SetCurrentStep(int new_step) {
   }
   // Moving the step (e.g. rewinding) invalidates the MTP drafter state.
   mtp_primed_ = false;
+  if (mtp_drafter_ != nullptr) {
+    mtp_drafter_->Reset();
+  }
 
   int max_step = old_step;
   ABSL_ASSIGN_OR_RETURN(auto processed_tokens, GetProcessedTokens());
@@ -2300,6 +2387,9 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::Reset() {
   llm_context_->processed_context().processed_tokens() = ProcessedTokens();
   force_prepare_needed_ = false;
   mtp_primed_ = false;
+  if (mtp_drafter_ != nullptr) {
+    mtp_drafter_->Reset();
+  }
   if (sampler_ != nullptr && sampler_->HandlesInput()) {
     ABSL_RETURN_IF_ERROR(SetSamplerInputHandling(/*reset=*/true));
   }

@@ -359,5 +359,128 @@ TEST_F(WebGpuTensorBufferCopyNullBackendTest,
               StatusIs(absl::StatusCode::kInternal));
 }
 
+struct ScopedWebGpuRegionCopyFnOverride {
+  DeviceTensorBufferRegionCopyFn previous;
+
+  explicit ScopedWebGpuRegionCopyFnOverride(
+      DeviceTensorBufferRegionCopyFn replacement)
+      : previous(RegisterDeviceTensorBufferRegionCopyFn(
+            DeviceTensorBufferCopyBackend::kWebGpu, replacement)) {}
+
+  ~ScopedWebGpuRegionCopyFnOverride() {
+    RegisterDeviceTensorBufferRegionCopyFn(
+        DeviceTensorBufferCopyBackend::kWebGpu, previous);
+  }
+};
+
+std::atomic<int> g_region_copy_call_count{0};
+
+absl::StatusOr<bool> SucceedingRegionCopyCallback(
+    const Environment& env, absl::Span<const TensorBufferRegionCopy> copies) {
+  g_region_copy_call_count.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+absl::StatusOr<bool> FallbackRegionCopyCallback(
+    const Environment& env, absl::Span<const TensorBufferRegionCopy> copies) {
+  g_region_copy_call_count.fetch_add(1, std::memory_order_relaxed);
+  return false;
+}
+
+absl::StatusOr<bool> FailingRegionCopyCallback(
+    const Environment& env, absl::Span<const TensorBufferRegionCopy> copies) {
+  g_region_copy_call_count.fetch_add(1, std::memory_order_relaxed);
+  return absl::InternalError("Injected device region copy failure");
+}
+
+TEST_F(WebGpuTensorBufferCopyNullBackendTest,
+       CopyTensorBufferRegionsPropagatesCallbackErrorsAndHandlesFallback) {
+  const RankedTensorType tensor_type = MakeRankedTensorType<float>({4});
+  constexpr size_t kBufferBytes = 4 * sizeof(float);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer src,
+      TensorBuffer::CreateManaged(*env_, TensorBufferType::kWebGpuBufferPacked,
+                                  tensor_type, kBufferBytes));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer dst,
+      TensorBuffer::CreateManaged(*env_, TensorBufferType::kWebGpuBufferPacked,
+                                  tensor_type, kBufferBytes));
+  const std::array<TensorBufferRegionCopy, 1> copies = {{
+      {&src, 0, &dst, 0, kBufferBytes},
+  }};
+
+  // Callback returning true completes on device without host fallback.
+  {
+    ScopedWebGpuRegionCopyFnOverride ok_override(&SucceedingRegionCopyCallback);
+    g_region_copy_call_count.store(0, std::memory_order_relaxed);
+    ASSERT_OK(CopyTensorBufferRegions(*env_, copies));
+    EXPECT_EQ(g_region_copy_call_count.load(std::memory_order_relaxed), 1);
+  }
+
+  // Callback returning an error propagates immediately (no host fallback).
+  {
+    ScopedWebGpuRegionCopyFnOverride err_override(&FailingRegionCopyCallback);
+    g_region_copy_call_count.store(0, std::memory_order_relaxed);
+    EXPECT_THAT(CopyTensorBufferRegions(*env_, copies),
+                StatusIs(absl::StatusCode::kInternal));
+    EXPECT_EQ(g_region_copy_call_count.load(std::memory_order_relaxed), 1);
+  }
+
+  // Callback returning false falls back to host-lock copy.
+  {
+    ScopedWebGpuRegionCopyFnOverride fallback_override(
+        &FallbackRegionCopyCallback);
+    g_region_copy_call_count.store(0, std::memory_order_relaxed);
+    ASSERT_OK(CopyTensorBufferRegions(*env_, copies));
+    EXPECT_EQ(g_region_copy_call_count.load(std::memory_order_relaxed), 1);
+  }
+}
+
+TEST_F(WebGpuTensorBufferCopyNullBackendTest,
+       HostFallbackRejectsPartialOffsetOrSameBufferOnNonLinearGpuBuffer) {
+  // Shape [1, 2, 1, 4] has C=4 so PHWC4 device `Size()` equals `PackedSize()`,
+  // exercising the non-linear GPU buffer guard in the host-lock fallback path.
+  const RankedTensorType tensor_type =
+      MakeRankedTensorType<float>({1, 2, 1, 4});
+  constexpr size_t kBufferBytes = 8 * sizeof(float);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer src,
+      TensorBuffer::CreateManaged(*env_, TensorBufferType::kWebGpuBuffer,
+                                  tensor_type, kBufferBytes));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer dst,
+      TensorBuffer::CreateManaged(*env_, TensorBufferType::kWebGpuBuffer,
+                                  tensor_type, kBufferBytes));
+
+  // Partial subrange copy on non-linear GPU buffer is rejected.
+  const std::array<TensorBufferRegionCopy, 1> partial_copy = {{
+      {&src, 0, &dst, 0, 4 * sizeof(float)},
+  }};
+  EXPECT_THAT(CopyTensorBufferRegions(*env_, partial_copy),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  // Non-zero offset copy on non-linear GPU buffer is rejected.
+  const std::array<TensorBufferRegionCopy, 1> offset_copy = {{
+      {&src, sizeof(float), &dst, 0, 4 * sizeof(float)},
+  }};
+  EXPECT_THAT(CopyTensorBufferRegions(*env_, offset_copy),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  // Same-buffer fallback on non-linear GPU buffer is rejected.
+  const std::array<TensorBufferRegionCopy, 1> same_buf_copy = {{
+      {&src, 0, &src, 0, kBufferBytes},
+  }};
+  EXPECT_THAT(CopyTensorBufferRegions(*env_, same_buf_copy),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  // Full-buffer distinct-handle copy repacks cleanly via host lock.
+  const std::array<TensorBufferRegionCopy, 1> full_copy = {{
+      {&src, 0, &dst, 0, kBufferBytes},
+  }};
+  ASSERT_OK(CopyTensorBufferRegions(*env_, full_copy));
+}
+
 }  // namespace
 }  // namespace litert::lm

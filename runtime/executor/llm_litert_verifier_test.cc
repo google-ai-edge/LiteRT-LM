@@ -14,6 +14,7 @@
 
 #include "runtime/executor/llm_litert_verifier.h"
 
+#include <cstdint>
 #include <filesystem>  // NOLINT(build/c++17)
 #include <limits>
 #include <memory>
@@ -35,12 +36,15 @@
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
+#include "litert/cc/litert_buffer_ref.h"  // from @litert
 #include "litert/cc/litert_common.h"  // from @litert
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/test/matchers.h"  // from @litert
 #include "runtime/components/constrained_decoding/composite_constraint.h"
 #include "runtime/components/constrained_decoding/constrained_decoder.h"
@@ -49,6 +53,7 @@
 #include "runtime/components/constrained_decoding/logit_mask.h"
 #include "runtime/components/constrained_decoding/suppress_tokens_constraint.h"
 #include "runtime/components/embedding_lookup/embedding_lookup_manager.h"
+#include "runtime/components/embedding_lookup/windowed_cast_embedder_test_util.h"
 #include "runtime/components/random_state.h"
 #include "runtime/components/sampler_params_util.h"
 #include "runtime/executor/executor_settings_base.h"
@@ -57,7 +62,10 @@
 #include "runtime/executor/state_interface.h"
 #include "runtime/proto/executor_metadata.pb.h"
 #include "runtime/proto/sampler_params.pb.h"
+#include "runtime/util/convert_tensor_buffer.h"
+#include "runtime/util/tensor_buffer_util.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
+#include "tflite/schema/schema_generated.h"  // from @litert
 #include "tflite/types/half.h"  // from @litert
 
 namespace litert::lm {
@@ -1477,6 +1485,472 @@ TEST(ValidateDraftTokenIdsTest, RejectsTokenIdsOutsideTheVocabulary) {
               StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_THAT(ValidateDraftTokenIds({-1}, /*vocab_size=*/32),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+// `third_party/tensorflow/lite/schema/schema_generated.h` is used directly for
+// OSS/Copybara compatibility.
+// NOLINTBEGIN(misc-include-cleaner)
+
+std::vector<uint8_t> BuildStepStateVerifyModel(
+    bool omit_ple_ng_vstep1 = false) {
+  flatbuffers::FlatBufferBuilder builder;
+  auto opcodes = builder.CreateVector(
+      {tflite::CreateOperatorCode(builder, tflite::BuiltinOperator_ADD)});
+  auto buffers = builder.CreateVector({tflite::CreateBuffer(builder)});
+  auto tensor = [&](const std::vector<int32_t>& dims, tflite::TensorType type,
+                    absl::string_view name) {
+    return tflite::CreateTensor(builder, builder.CreateVector(dims), type, 0,
+                                builder.CreateString(std::string(name)));
+  };
+  auto add = [&](int32_t a, int32_t b, int32_t out) {
+    return tflite::CreateOperator(builder, 0, builder.CreateVector({a, b}),
+                                  builder.CreateVector({out}),
+                                  tflite::BuiltinOptions_AddOptions,
+                                  tflite::CreateAddOptions(builder).Union());
+  };
+  // Width = 3, vocab = 4, state shape = [1, 4].
+  // Inputs: 0=tokens, 1=input_pos, 2=kv_cache_r_0, 3=kv_cache_ple_ng_0
+  // Outputs: 4=logits, 5=kv_cache_r_0, 6=kv_cache_ple_ng_0,
+  //          7=kv_cache_vstep0_r_0, 8=kv_cache_vstep1_r_0,
+  //          9=kv_cache_vstep0_ple_ng_0, 10=kv_cache_vstep1_ple_ng_0,
+  //          11=kv_cache_vstep5_r_0 (out-of-range, must be ignored),
+  //          12=kv_cache_vstepbad_r_0 (malformed, must be ignored).
+  auto tensors = builder.CreateVector({
+      tensor({1, 3}, tflite::TensorType_INT32, "tokens"),
+      tensor({3}, tflite::TensorType_INT32, "input_pos"),
+      tensor({1, 4}, tflite::TensorType_FLOAT32, "kv_cache_r_0"),
+      tensor({1, 4}, tflite::TensorType_FLOAT32, "kv_cache_ple_ng_0"),
+      tensor({1, 3, 4}, tflite::TensorType_FLOAT32, "logits"),
+      tensor({1, 4}, tflite::TensorType_FLOAT32, "kv_cache_r_0_out"),
+      tensor({1, 4}, tflite::TensorType_FLOAT32, "kv_cache_ple_ng_0_out"),
+      tensor({1, 4}, tflite::TensorType_FLOAT32, "kv_cache_vstep0_r_0"),
+      tensor({1, 4}, tflite::TensorType_FLOAT32, "kv_cache_vstep1_r_0"),
+      tensor({1, 4}, tflite::TensorType_FLOAT32, "kv_cache_vstep0_ple_ng_0"),
+      tensor({1, 4}, tflite::TensorType_FLOAT32, "kv_cache_vstep1_ple_ng_0"),
+      tensor({1, 4}, tflite::TensorType_FLOAT32, "kv_cache_vstep5_r_0"),
+      tensor({1, 4}, tflite::TensorType_FLOAT32, "kv_cache_vstepbad_r_0"),
+  });
+  auto ops = builder.CreateVector({
+      add(2, 2, 5),
+      add(3, 3, 6),
+      add(2, 2, 7),
+      add(2, 2, 8),
+      add(3, 3, 9),
+      add(3, 3, 10),
+      add(2, 2, 11),
+      add(2, 2, 12),
+  });
+  std::vector<int32_t> sg_outputs = {4, 5, 6, 7, 8, 9};
+  if (!omit_ple_ng_vstep1) {
+    sg_outputs.push_back(10);
+  }
+  sg_outputs.push_back(11);
+  sg_outputs.push_back(12);
+  auto subgraphs = builder.CreateVector({tflite::CreateSubGraph(
+      builder, tensors, builder.CreateVector({0, 1, 2, 3}),
+      builder.CreateVector(sg_outputs), ops, builder.CreateString("verify"))});
+  auto sig_defs = builder.CreateVector({tflite::CreateSignatureDef(
+      builder,
+      builder.CreateVector({
+          tflite::CreateTensorMap(builder, builder.CreateString("tokens"), 0),
+          tflite::CreateTensorMap(builder, builder.CreateString("input_pos"),
+                                  1),
+          tflite::CreateTensorMap(builder, builder.CreateString("kv_cache_r_0"),
+                                  2),
+          tflite::CreateTensorMap(builder,
+                                  builder.CreateString("kv_cache_ple_ng_0"), 3),
+      }),
+      builder.CreateVector([&]() {
+        std::vector<flatbuffers::Offset<tflite::TensorMap>> outs = {
+            tflite::CreateTensorMap(builder, builder.CreateString("logits"), 4),
+            tflite::CreateTensorMap(builder,
+                                    builder.CreateString("kv_cache_r_0"), 5),
+            tflite::CreateTensorMap(
+                builder, builder.CreateString("kv_cache_ple_ng_0"), 6),
+            tflite::CreateTensorMap(
+                builder, builder.CreateString("kv_cache_vstep0_r_0"), 7),
+            tflite::CreateTensorMap(
+                builder, builder.CreateString("kv_cache_vstep1_r_0"), 8),
+            tflite::CreateTensorMap(
+                builder, builder.CreateString("kv_cache_vstep0_ple_ng_0"), 9),
+        };
+        if (!omit_ple_ng_vstep1) {
+          outs.push_back(tflite::CreateTensorMap(
+              builder, builder.CreateString("kv_cache_vstep1_ple_ng_0"), 10));
+        }
+        outs.push_back(tflite::CreateTensorMap(
+            builder, builder.CreateString("kv_cache_vstep5_r_0"), 11));
+        outs.push_back(tflite::CreateTensorMap(
+            builder, builder.CreateString("kv_cache_vstepbad_r_0"), 12));
+        return outs;
+      }()),
+      builder.CreateString("verify"), 0)});
+  auto model = tflite::CreateModel(builder, /*version=*/3, opcodes, subgraphs,
+                                   builder.CreateString("step_state_verify"),
+                                   buffers, /*metadata_buffer=*/0,
+                                   /*metadata=*/0, sig_defs);
+  builder.Finish(model, "TFL3");
+  return std::vector<uint8_t>(builder.GetBufferPointer(),
+                              builder.GetBufferPointer() + builder.GetSize());
+}
+
+std::vector<uint8_t> BuildWindowedPleVerifyModel() {
+  flatbuffers::FlatBufferBuilder builder;
+  auto opcodes = builder.CreateVector(
+      {tflite::CreateOperatorCode(builder, tflite::BuiltinOperator_ADD)});
+  auto buffers = builder.CreateVector({tflite::CreateBuffer(builder)});
+  auto tensor = [&](const std::vector<int32_t>& dims, tflite::TensorType type,
+                    absl::string_view name) {
+    return tflite::CreateTensor(builder, builder.CreateVector(dims), type, 0,
+                                builder.CreateString(std::string(name)));
+  };
+  auto add = [&](int32_t a, int32_t b, int32_t out) {
+    return tflite::CreateOperator(builder, 0, builder.CreateVector({a, b}),
+                                  builder.CreateVector({out}),
+                                  tflite::BuiltinOptions_AddOptions,
+                                  tflite::CreateAddOptions(builder).Union());
+  };
+  // Width = 3, window = 3 (vocab = 3), embed_dim = 1.
+  auto tensors = builder.CreateVector({
+      tensor({1, 3, 1}, tflite::TensorType_FLOAT32, "embeddings"),
+      tensor({1, 3, 3}, tflite::TensorType_FLOAT32, "per_layer_embeddings"),
+      tensor({3}, tflite::TensorType_INT32, "input_pos"),
+      tensor({1, 3, 3}, tflite::TensorType_FLOAT32, "logits"),
+  });
+  auto ops = builder.CreateVector({add(1, 0, 3)});
+  auto subgraphs = builder.CreateVector({tflite::CreateSubGraph(
+      builder, tensors, builder.CreateVector({0, 1, 2}),
+      builder.CreateVector({3}), ops, builder.CreateString("verify"))});
+  auto sig_defs = builder.CreateVector({tflite::CreateSignatureDef(
+      builder,
+      builder.CreateVector({
+          tflite::CreateTensorMap(builder, builder.CreateString("embeddings"),
+                                  0),
+          tflite::CreateTensorMap(
+              builder, builder.CreateString("per_layer_embeddings"), 1),
+          tflite::CreateTensorMap(builder, builder.CreateString("input_pos"),
+                                  2),
+      }),
+      builder.CreateVector({
+          tflite::CreateTensorMap(builder, builder.CreateString("logits"), 3),
+      }),
+      builder.CreateString("verify"), 0)});
+  auto model =
+      tflite::CreateModel(builder, /*version=*/3, opcodes, subgraphs,
+                          builder.CreateString("windowed_ple_verify"), buffers,
+                          /*metadata_buffer=*/0, /*metadata=*/0, sig_defs);
+  builder.Finish(model, "TFL3");
+  return std::vector<uint8_t>(builder.GetBufferPointer(),
+                              builder.GetBufferPointer() + builder.GetSize());
+}
+
+// NOLINTEND(misc-include-cleaner)
+
+TEST(LlmLiteRtVerifierStepStateTest,
+     PrefillsStepStatesAndRollsBackAcceptedRowAndInputsNeedingCopy) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, Environment::Create(std::vector<Environment::Option>()));
+  std::vector<uint8_t> model_bytes = BuildStepStateVerifyModel();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto model,
+      CompiledModel::Create(
+          env, BufferRef<uint8_t>(model_bytes.data(), model_bytes.size()),
+          litert::HwAccelerators::kCpu));
+
+  ASSERT_OK_AND_ASSIGN(auto model_assets, ModelAssets::Create(""));
+  ASSERT_OK_AND_ASSIGN(auto settings, LlmExecutorSettings::CreateDefault(
+                                          model_assets, Backend::CPU));
+
+  std::vector<float> observed_prefilled_vstep0_r;
+  std::vector<float> observed_copied_ple_ng_input;
+  LlmLiteRtVerifier::PassRunner fake_runner =
+      [&](absl::string_view /*sig*/,
+          absl::flat_hash_map<absl::string_view, TensorBuffer>& inputs,
+          absl::flat_hash_map<absl::string_view, TensorBuffer>& outputs)
+      -> absl::Status {
+    // Check that PrefillRecurrentStepStates copied pre-pass kv_cache_r_0 into
+    // kv_cache_vstep0_r_0 and bound the scratch copy for inputs_needing_copy.
+    LITERT_ASSIGN_OR_RETURN(
+        observed_prefilled_vstep0_r,
+        CopyFromTensorBuffer<float>(outputs.at("kv_cache_vstep0_r_0")));
+    LITERT_ASSIGN_OR_RETURN(
+        observed_copied_ple_ng_input,
+        CopyFromTensorBuffer<float>(inputs.at("kv_cache_ple_ng_0")));
+
+    // Write logits picking token 2 on all 3 rows.
+    std::vector<float> logits = {
+        0, 0, 10, 0,  //
+        0, 0, 10, 0,  //
+        0, 0, 10, 0,  //
+    };
+    LITERT_RETURN_IF_ERROR(
+        outputs.at("logits").Write<float>(absl::MakeConstSpan(logits)));
+    // Write distinct values per step row so rollback selection is observable.
+    const std::vector<float> v0 = {10, 10, 10, 10};
+    const std::vector<float> v1 = {20, 20, 20, 20};
+    const std::vector<float> v2 = {30, 30, 30, 30};
+    LITERT_RETURN_IF_ERROR(outputs.at("kv_cache_vstep0_r_0")
+                               .Write<float>(absl::MakeConstSpan(v0)));
+    LITERT_RETURN_IF_ERROR(outputs.at("kv_cache_vstep1_r_0")
+                               .Write<float>(absl::MakeConstSpan(v1)));
+    LITERT_RETURN_IF_ERROR(
+        outputs.at("kv_cache_r_0").Write<float>(absl::MakeConstSpan(v2)));
+    LITERT_RETURN_IF_ERROR(outputs.at("kv_cache_vstep0_ple_ng_0")
+                               .Write<float>(absl::MakeConstSpan(v0)));
+    LITERT_RETURN_IF_ERROR(outputs.at("kv_cache_vstep1_ple_ng_0")
+                               .Write<float>(absl::MakeConstSpan(v1)));
+    LITERT_RETURN_IF_ERROR(
+        outputs.at("kv_cache_ple_ng_0").Write<float>(absl::MakeConstSpan(v2)));
+    return absl::OkStatus();
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      auto verifier,
+      LlmLiteRtVerifier::Create(env, model, "verify", settings,
+                                /*embedding_lookup=*/nullptr,
+                                /*per_layer_embedding_lookup=*/nullptr,
+                                /*executor_metadata=*/nullptr,
+                                std::move(fake_runner)));
+  EXPECT_TRUE(verifier->has_step_states());
+
+  auto make_state_buffers = [&]() {
+    LitertState::StateBuffers sb;
+    auto r_in = CreateTensorBuffer<float>({1, 4});
+    EXPECT_TRUE(r_in.HasValue());
+    const std::vector<float> init_r = {7, 7, 7, 7};
+    EXPECT_TRUE(r_in->Write<float>(absl::MakeConstSpan(init_r)).HasValue());
+    auto r_out = CreateTensorBuffer<float>({1, 4});
+    EXPECT_TRUE(r_out.HasValue());
+    auto ple_out = CreateTensorBuffer<float>({1, 4});
+    EXPECT_TRUE(ple_out.HasValue());
+    const std::vector<float> init_ple = {9, 9, 9, 9};
+    EXPECT_TRUE(
+        ple_out->Write<float>(absl::MakeConstSpan(init_ple)).HasValue());
+    sb.input_buffers.insert_or_assign("kv_cache_r_0", std::move(*r_in));
+    sb.output_buffers.insert_or_assign("kv_cache_r_0", std::move(*r_out));
+    // Simulate kGpuOptimizedInplace: kv_cache_ple_ng_0 is omitted from
+    // input_buffers and listed in inputs_needing_copy.
+    sb.output_buffers.insert_or_assign("kv_cache_ple_ng_0",
+                                       std::move(*ple_out));
+    sb.inputs_needing_copy.push_back("kv_cache_ple_ng_0");
+    return sb;
+  };
+
+  // Case 1: 0 drafts accepted (kept_rows = 1 -> restore vstep0 = 10).
+  EXPECT_TRUE(verifier->has_step_states());
+  EXPECT_OK(verifier->CheckRollingStateCopySupport());
+  {
+    LitertState::StateBuffers sb = make_state_buffers();
+    ASSERT_OK_AND_ASSIGN(
+        VerifyPassResult res,
+        verifier->Verify(/*position=*/0, /*pending_token=*/0,
+                         /*drafts=*/{1, 1}, sb, /*constraint_states=*/nullptr,
+                         /*rng=*/nullptr));
+    EXPECT_EQ(res.outcome.num_accepted, 0);
+    EXPECT_EQ(verifier->last_kept_rows(), 1);
+    EXPECT_THAT(observed_prefilled_vstep0_r, ElementsAre(7, 7, 7, 7));
+    EXPECT_THAT(observed_copied_ple_ng_input, ElementsAre(9, 9, 9, 9));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto r_after,
+        CopyFromTensorBuffer<float>(sb.output_buffers.at("kv_cache_r_0")));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto ple_after,
+        CopyFromTensorBuffer<float>(sb.output_buffers.at("kv_cache_ple_ng_0")));
+    EXPECT_THAT(r_after, ElementsAre(10, 10, 10, 10));
+    EXPECT_THAT(ple_after, ElementsAre(10, 10, 10, 10));
+  }
+
+  // Case 2: 1 draft accepted (kept_rows = 2 -> restore vstep1 = 20).
+  {
+    LitertState::StateBuffers sb = make_state_buffers();
+    ASSERT_OK_AND_ASSIGN(
+        VerifyPassResult res,
+        verifier->Verify(/*position=*/0, /*pending_token=*/0,
+                         /*drafts=*/{2, 1}, sb, /*constraint_states=*/nullptr,
+                         /*rng=*/nullptr));
+    EXPECT_EQ(res.outcome.num_accepted, 1);
+    EXPECT_EQ(verifier->last_kept_rows(), 2);
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto r_after,
+        CopyFromTensorBuffer<float>(sb.output_buffers.at("kv_cache_r_0")));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto ple_after,
+        CopyFromTensorBuffer<float>(sb.output_buffers.at("kv_cache_ple_ng_0")));
+    EXPECT_THAT(r_after, ElementsAre(20, 20, 20, 20));
+    EXPECT_THAT(ple_after, ElementsAre(20, 20, 20, 20));
+  }
+
+  // Case 3: all 2 drafts accepted (kept_rows = 3 == width -> keep final 30).
+  {
+    LitertState::StateBuffers sb = make_state_buffers();
+    ASSERT_OK_AND_ASSIGN(
+        VerifyPassResult res,
+        verifier->Verify(/*position=*/0, /*pending_token=*/0,
+                         /*drafts=*/{2, 2}, sb, /*constraint_states=*/nullptr,
+                         /*rng=*/nullptr));
+    EXPECT_EQ(res.outcome.num_accepted, 2);
+    EXPECT_EQ(verifier->last_kept_rows(), 3);
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto r_after,
+        CopyFromTensorBuffer<float>(sb.output_buffers.at("kv_cache_r_0")));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto ple_after,
+        CopyFromTensorBuffer<float>(sb.output_buffers.at("kv_cache_ple_ng_0")));
+    EXPECT_THAT(r_after, ElementsAre(30, 30, 30, 30));
+    EXPECT_THAT(ple_after, ElementsAre(30, 30, 30, 30));
+  }
+}
+
+TEST(LlmLiteRtVerifierStepStateTest,
+     IncompleteStepStateCoverageDisablesStepStates) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, Environment::Create(std::vector<Environment::Option>()));
+  std::vector<uint8_t> model_bytes =
+      BuildStepStateVerifyModel(/*omit_ple_ng_vstep1=*/true);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto model,
+      CompiledModel::Create(
+          env, BufferRef<uint8_t>(model_bytes.data(), model_bytes.size()),
+          litert::HwAccelerators::kCpu));
+
+  ASSERT_OK_AND_ASSIGN(auto model_assets, ModelAssets::Create(""));
+  ASSERT_OK_AND_ASSIGN(auto settings, LlmExecutorSettings::CreateDefault(
+                                          model_assets, Backend::CPU));
+  ASSERT_OK_AND_ASSIGN(
+      auto verifier,
+      LlmLiteRtVerifier::Create(env, model, "verify", settings,
+                                /*embedding_lookup=*/nullptr,
+                                /*per_layer_embedding_lookup=*/nullptr));
+  // Missing kv_cache_vstep1_ple_ng_0 clears step_states_ so callers reject
+  // incomplete rollback coverage cleanly.
+  EXPECT_FALSE(verifier->has_step_states());
+}
+
+TEST(LlmLiteRtVerifierStepStateTest,
+     VerifyThreadsPrecedingTokensToWindowedPerLayerEmbedder) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, Environment::Create(std::vector<Environment::Option>()));
+
+  std::vector<uint8_t> emb_bytes =
+      BuildWindowedCastEmbedderModelBuffer(/*window=*/1);
+  LITERT_ASSERT_OK_AND_ASSIGN(auto emb_model,
+                              Model::CreateFromBuffer(BufferRef<uint8_t>(
+                                  emb_bytes.data(), emb_bytes.size())));
+  ASSERT_OK_AND_ASSIGN(
+      auto embedding_lookup,
+      EmbeddingLookupManager::Create(env, &emb_model,
+                                     /*fully_supports_multi_modal=*/false));
+
+  std::vector<uint8_t> ple_bytes =
+      BuildWindowedCastEmbedderModelBuffer(/*window=*/3);
+  LITERT_ASSERT_OK_AND_ASSIGN(auto ple_model,
+                              Model::CreateFromBuffer(BufferRef<uint8_t>(
+                                  ple_bytes.data(), ple_bytes.size())));
+  ASSERT_OK_AND_ASSIGN(
+      auto ple_lookup,
+      EmbeddingLookupManager::Create(env, &ple_model,
+                                     /*fully_supports_multi_modal=*/false));
+
+  std::vector<uint8_t> verify_bytes = BuildWindowedPleVerifyModel();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto base_model,
+      CompiledModel::Create(
+          env, BufferRef<uint8_t>(verify_bytes.data(), verify_bytes.size()),
+          litert::HwAccelerators::kCpu));
+
+  ASSERT_OK_AND_ASSIGN(auto model_assets, ModelAssets::Create(""));
+  ASSERT_OK_AND_ASSIGN(auto settings, LlmExecutorSettings::CreateDefault(
+                                          model_assets, Backend::CPU));
+
+  std::vector<float> captured_ple;
+  LlmLiteRtVerifier::PassRunner spy_runner =
+      [&](absl::string_view /*sig*/,
+          absl::flat_hash_map<absl::string_view, TensorBuffer>& inputs,
+          absl::flat_hash_map<absl::string_view, TensorBuffer>& outputs)
+      -> absl::Status {
+    LITERT_ASSIGN_OR_RETURN(
+        captured_ple,
+        CopyFromTensorBuffer<float>(inputs.at("per_layer_embeddings")));
+    std::vector<float> logits(9, 0.0f);
+    LITERT_RETURN_IF_ERROR(
+        outputs.at("logits").Write<float>(absl::MakeConstSpan(logits)));
+    return absl::OkStatus();
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      auto verifier, LlmLiteRtVerifier::Create(
+                         env, base_model, "verify", settings,
+                         embedding_lookup.get(), ple_lookup.get(),
+                         /*executor_metadata=*/nullptr, std::move(spy_runner)));
+
+  LitertState::StateBuffers empty_state;
+  // Pass tokens [10, 11] with preceding_tokens [8, 9] -> row 0 window is
+  // [8, 9, 10], row 1 window is [9, 10, 11], row 2 (padding) is [0, 0, 0].
+  ASSERT_OK(verifier->Run(/*position=*/2, /*ids=*/{10, 11}, empty_state,
+                          /*preceding_tokens=*/{8, 9}));
+  EXPECT_THAT(captured_ple, ElementsAre(8, 9, 10,   //
+                                        9, 10, 11,  //
+                                        0, 0, 0));
+}
+
+TEST(LlmLiteRtVerifierRollingStateGuardTest,
+     AllowsHostAndRejectsNonHostNonMetalBufferTypes) {
+  EXPECT_OK(LlmLiteRtVerifier::ValidateRollingStateBufferTypes({}));
+  EXPECT_OK(LlmLiteRtVerifier::ValidateRollingStateBufferTypes(
+      {{"kv_cache_vstep0_r_0", TensorBufferType::kHostMemory},
+       {"kv_cache_r_0", TensorBufferType::kHostMemory}}));
+
+  EXPECT_THAT(LlmLiteRtVerifier::ValidateRollingStateBufferTypes(
+                  {{"kv_cache_vstep0_r_0", TensorBufferType::kHostMemory},
+                   {"kv_cache_r_0", TensorBufferType::kWebGpuBuffer}}),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(LlmLiteRtVerifier::ValidateRollingStateBufferTypes(
+                  {{"kv_cache_ple_c_0", TensorBufferType::kWebGpuBufferFp16}}),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(LlmLiteRtVerifier::ValidateRollingStateBufferTypes(
+                  {{"kv_cache_c_0", TensorBufferType::kOpenClBuffer}}),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(LlmLiteRtVerifier::ValidateRollingStateBufferTypes(
+                  {{"kv_cache_c_0", TensorBufferType::kVulkanBuffer}}),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(LlmLiteRtVerifier::ValidateRollingStateBufferTypes(
+                  {{"kv_cache_c_0", TensorBufferType::kMetalTexture}}),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  // Metal rolling-state buffers are accepted iff a Metal region-copy handler is
+  // registered, independent of host platform.
+  struct ScopedMetalRegionCopy {
+    explicit ScopedMetalRegionCopy(DeviceTensorBufferRegionCopyFn fn)
+        : prev(RegisterDeviceTensorBufferRegionCopyFn(
+              DeviceTensorBufferCopyBackend::kMetal, fn)) {}
+    ~ScopedMetalRegionCopy() {
+      RegisterDeviceTensorBufferRegionCopyFn(
+          DeviceTensorBufferCopyBackend::kMetal, prev);
+    }
+    DeviceTensorBufferRegionCopyFn prev;
+  };
+
+  {
+    ScopedMetalRegionCopy clear_handler(nullptr);
+    EXPECT_THAT(LlmLiteRtVerifier::ValidateRollingStateBufferTypes(
+                    {{"kv_cache_r_0", TensorBufferType::kMetalBuffer}}),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+  }
+  {
+    auto dummy_metal_copy =
+        +[](const Environment&,
+            absl::Span<const TensorBufferRegionCopy>) -> absl::StatusOr<bool> {
+      return true;
+    };
+    ScopedMetalRegionCopy install_handler(dummy_metal_copy);
+    EXPECT_OK(LlmLiteRtVerifier::ValidateRollingStateBufferTypes(
+        {{"kv_cache_vstep0_r_0", TensorBufferType::kMetalBuffer},
+         {"kv_cache_r_0", TensorBufferType::kMetalBufferFp16},
+         {"kv_cache_ple_c_0", TensorBufferType::kMetalBufferPacked}}));
+    EXPECT_THAT(LlmLiteRtVerifier::ValidateRollingStateBufferTypes(
+                    {{"kv_cache_c_0", TensorBufferType::kMetalTexture}}),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+  }
 }
 
 }  // namespace

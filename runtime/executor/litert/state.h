@@ -19,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
@@ -83,6 +84,10 @@ class LitertState : public StateInterface {
   absl::Status RestoreLocalOrRecurrentState(
       const StateInterface& other) override;
 
+  // Returns true if this state contains any local or recurrent state buffers
+  // (e.g., Gated DeltaNet conv/recurrent states or PLE conv states).
+  bool HasLocalOrRecurrentState() const;
+
   // Creates a deep copy of this state with all state buffers backed by host
   // memory (`TensorBufferType::kHostMemory`), preserving allocation policy,
   // metadata, and ping-pong bank state.
@@ -135,6 +140,10 @@ class LitertState : public StateInterface {
   struct StateBuffers {
     absl::flat_hash_map<absl::string_view, TensorBuffer> input_buffers;
     absl::flat_hash_map<absl::string_view, TensorBuffer> output_buffers;
+    // Under `kGpuOptimizedInplace`, the skipped input states that the
+    // signature still reads (e.g. outside in-place composites). The caller
+    // must bind a copy of their current value (`output_buffers`) as input.
+    std::vector<std::string> inputs_needing_copy;
   };
 
   // For backends that support inplace update, this returns a single set of
@@ -143,8 +152,38 @@ class LitertState : public StateInterface {
   // For backends that don't support inplace update, this returns two distinct
   // sets of state cache buffers, one for input and one for output. On each
   // call, the input/output buffers will be swapped.
+  //
+  // Under `kGpuOptimizedInplace`, skipped state inputs are expected to be
+  // dropped by in-place GPU composites (host-only input requirement). When
+  // `allow_inputs_needing_copy` is false (default), any skipped input that
+  // still requires a device buffer fails fast. Callers that explicitly copy
+  // and bind `StateBuffers::inputs_needing_copy` (e.g., speculative verifiers)
+  // pass `allow_inputs_needing_copy = true`.
   absl::StatusOr<StateBuffers> GetStateBuffers(
-      CompiledModel& compiled_model, absl::string_view signature_name);
+      CompiledModel& compiled_model, absl::string_view signature_name,
+      bool allow_inputs_needing_copy = false);
+
+  // Test-only helper exposing validation of a skipped `kGpuOptimizedInplace`
+  // input's preferred buffer type. Returns `false` if the input was dropped
+  // (`kHostMemory`), `true` if the caller must bind a copy
+  // (`allow_inputs_needing_copy` is true), or an error when a device buffer is
+  // required and `allow_inputs_needing_copy` is false.
+  static absl::StatusOr<bool> CheckSkippedGpuInplaceInputRequirementForTesting(
+      absl::string_view signature_name, absl::string_view input_name,
+      TensorBufferType supported_type, bool allow_inputs_needing_copy);
+
+  // Test-only helper to seed cached `kGpuOptimizedInplace` verification state
+  // (e.g., to verify cloning preserves `inputs_needing_copy_`).
+  void SetVerifiedGpuInplaceInputsNeedingCopyForTesting(
+      absl::string_view signature_name, std::vector<std::string> inputs) {
+    verified_gpu_inplace_signatures_.insert(std::string(signature_name));
+    if (inputs.empty()) {
+      inputs_needing_copy_.erase(signature_name);
+    } else {
+      inputs_needing_copy_.insert_or_assign(std::string(signature_name),
+                                            std::move(inputs));
+    }
+  }
 
  private:
   struct StateBuffer {
@@ -152,6 +191,11 @@ class LitertState : public StateInterface {
     proto::StateBuffer::Type type = proto::StateBuffer::TYPE_UNSPECIFIED;
     std::optional<int> dynamic_dim;
   };
+
+  // Validates a skipped `kGpuOptimizedInplace` input's preferred buffer type.
+  static absl::StatusOr<bool> CheckSkippedGpuInplaceInputRequirement(
+      absl::string_view signature_name, absl::string_view input_name,
+      TensorBufferType supported_type, bool allow_inputs_needing_copy);
 
   // Returns the state buffer bank that will be bound as input on the next step.
   const absl::flat_hash_map<std::string, StateBuffer>& ActiveInputBank() const;
@@ -230,6 +274,10 @@ class LitertState : public StateInterface {
   // Signatures for which skipped kGpuOptimizedInplace input buffer requirements
   // have already been verified.
   absl::flat_hash_set<std::string> verified_gpu_inplace_signatures_;
+  // Per signature, the skipped input states it still reads (see
+  // `StateBuffers::inputs_needing_copy`).
+  absl::flat_hash_map<std::string, std::vector<std::string>>
+      inputs_needing_copy_;
 };
 
 }  // namespace litert::lm
