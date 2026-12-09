@@ -1002,6 +1002,26 @@ absl::Status SessionConfig::MaybeUpdateAndValidate(
           llm_metadata.suppress_tokens().ids().cbegin(),
           llm_metadata.suppress_tokens().ids().cend()));
     }
+
+    if (output_vocab_token_ids_.empty() &&
+        !llm_metadata.output_vocab_token_ids().ids().empty()) {
+      output_vocab_token_ids_.assign(
+          llm_metadata.output_vocab_token_ids().ids().cbegin(),
+          llm_metadata.output_vocab_token_ids().ids().cend());
+    }
+  }
+
+  if (!output_vocab_token_ids_.empty()) {
+    absl::flat_hash_set<int> seen_ids;
+    seen_ids.reserve(output_vocab_token_ids_.size());
+    for (int token_id : output_vocab_token_ids_) {
+      if (token_id < 0 || !seen_ids.insert(token_id).second) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "output_vocab_token_ids must contain unique non-negative token "
+            "IDs, got: ",
+            token_id));
+      }
+    }
   }
 
   // Validating the required fields are set correctly.
@@ -1120,6 +1140,15 @@ void SessionConfig::SetSuppressTokensConfig(
   suppress_tokens_config_ = suppress_tokens_config;
 }
 
+const std::vector<int>& SessionConfig::GetOutputVocabTokenIds() const {
+  return output_vocab_token_ids_;
+}
+
+void SessionConfig::SetOutputVocabTokenIds(
+    std::vector<int> output_vocab_token_ids) {
+  output_vocab_token_ids_ = std::move(output_vocab_token_ids);
+}
+
 std::shared_ptr<ScopedFile> SessionConfig::GetScopedLoraFile() const {
   return scoped_lora_file_;
 }
@@ -1170,6 +1199,10 @@ std::ostream& operator<<(std::ostream& os, const SessionConfig& config) {
      << std::endl;
   os << "  SpeculativeDecodingConfig: " << config.GetSpeculativeDecodingConfig()
      << std::endl;
+  if (!config.GetOutputVocabTokenIds().empty()) {
+    os << "  OutputVocabTokenIds: " << config.GetOutputVocabTokenIds().size()
+       << " entries\n";
+  }
   return os;
 }
 

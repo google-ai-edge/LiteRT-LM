@@ -73,6 +73,7 @@ using ::litert::support::Tokenizer;
 using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::Not;
 using ::testing::Optional;
 using ::testing::Return;
@@ -7164,6 +7165,64 @@ TEST_P(ConversationTest,
 
   EXPECT_THAT(Conversation::Create(*mock_engine, conversation_config),
               StatusIs(absl::StatusCode::kDeadlineExceeded));
+}
+
+TEST_P(ConversationTest, SendMessageFailsClosedBeforePrefillWhenHeadTrimmed) {
+  session_config_.SetOutputVocabTokenIds({10, 20});
+  std::unique_ptr<MockSession> mock_session = CreateMockSession();
+  MockSession* mock_session_ptr = mock_session.get();
+  ASSERT_OK_AND_ASSIGN(MockConversation mock_conversation,
+                       CreateMockConversation(std::move(mock_session)));
+
+  EXPECT_CALL(*mock_session_ptr, RunPrefillAsync(testing::_, testing::_))
+      .Times(0);
+  EXPECT_CALL(*mock_session_ptr,
+              RunDecodeAsync(testing::_, testing::An<const DecodeConfig&>()))
+      .Times(0);
+
+  const Message user_msg = {{"role", "user"}, {"content", "hello"}};
+  EXPECT_THAT(mock_conversation.conversation->SendMessage(user_msg),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(mock_conversation.conversation->SendMessageAsync(
+                  user_msg,
+                  [](absl::StatusOr<Message>) {
+                    ADD_FAILURE() << "Unexpected callback";
+                  }),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(mock_conversation.conversation->GetHistory(), IsEmpty());
+}
+
+TEST_P(ConversationTest, SendMessageWithPendingMessagePrefillsWhenHeadTrimmed) {
+  session_config_.SetOutputVocabTokenIds({10, 20});
+  std::unique_ptr<MockSession> mock_session = CreateMockSession();
+  MockSession* mock_session_ptr = mock_session.get();
+  std::unique_ptr<MockEngine> mock_engine =
+      CreateMockEngine(std::move(mock_session));
+
+  const std::string template_text =
+      ReadFile(GetTestdataPath(kGemma4TemplatePath));
+  ASSERT_OK_AND_ASSIGN(
+      ConversationConfig conversation_config,
+      ConversationConfig::Builder()
+          .SetSessionConfig(session_config_)
+          .SetOverwritePromptTemplate(PromptTemplate(template_text))
+          .Build(*mock_engine));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Conversation> conversation,
+                       Conversation::Create(*mock_engine, conversation_config));
+
+  EXPECT_CALL(*mock_session_ptr, RunPrefillAsync(testing::_, testing::_))
+      .WillOnce([](const std::vector<InputData>& contents,
+                   absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                       user_callback) {
+        user_callback(Responses(TaskState::kDone));
+        return nullptr;
+      });
+  EXPECT_CALL(*mock_session_ptr,
+              RunDecodeAsync(testing::_, testing::An<const DecodeConfig&>()))
+      .Times(0);
+
+  const Message user_msg = {{"role", "user"}, {"content", "hello"}};
+  EXPECT_OK(conversation->SendMessage(user_msg, {.has_pending_message = true}));
 }
 
 }  // namespace

@@ -85,6 +85,7 @@ using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Not;
 using ::testing::Return;
+using ::testing::status::StatusIs;
 
 constexpr int kVocabSize = 10;
 constexpr int kValidTokensInAudioData = 4;
@@ -2635,6 +2636,88 @@ TEST_P(ExecutionManagerTest, AddTextScoringTaskStepProgression) {
   ASSERT_OK_AND_ASSIGN(int step_after_scoring,
                        execution_manager_->GetCurrentStep(*session_info));
   EXPECT_EQ(step_after_scoring, 5);
+}
+
+TEST_P(ExecutionManagerTest, AddTextScoringTaskPropagatesOutputVocabTokenIds) {
+  // Compact 2-row output head where row 0 = token 5, row 1 = token 4, and
+  // FakeLlmExecutor puts all probability mass on compact row 1.
+  auto fake_llm_executor = std::make_unique<FakeLlmExecutor>(
+      /*vocab_size=*/2,
+      /*prefill_tokens=*/std::vector<std::vector<int>>{{1, 2, 3}},
+      /*decode_tokens=*/std::vector<std::vector<int>>{{1}});
+  CreateExecutionManager(std::move(fake_llm_executor));
+
+  ASSERT_OK_AND_ASSIGN(SessionConfig session_config,
+                       CreateDefaultSessionConfig());
+  session_config.SetOutputVocabTokenIds({5, 4});
+  ASSERT_OK_AND_ASSIGN(const SessionId session_id,
+                       execution_manager_->RegisterNewSession(session_config));
+
+  std::vector<InputData> inputs;
+  ASSERT_OK_AND_ASSIGN(litert::TensorBuffer input_text,
+                       tokenizer_->TokenIdsToTensorBuffer({1, 2, 3}));
+  inputs.push_back(InputText(std::move(input_text)));
+  ASSERT_OK_AND_ASSIGN(const TaskId prefill_task_id,
+                       execution_manager_->GetNewTaskId());
+  ASSERT_OK(execution_manager_->AddPrefillTask(
+      session_id, prefill_task_id, std::move(inputs),
+      /*dependency_task_ids=*/{},
+      /*cancelled=*/std::make_shared<std::atomic<bool>>(false),
+      /*callback=*/[](absl::StatusOr<Responses> responses) {}));
+  ASSERT_OK(
+      execution_manager_->WaitUntilDone(prefill_task_id, absl::Seconds(3)));
+
+  ASSERT_OK_AND_ASSIGN(const TaskId scoring_task_id,
+                       execution_manager_->GetNewTaskId());
+  const std::vector<absl::string_view> target_texts = {"4", "5"};
+  EXPECT_CALL(*tokenizer_, TextToTokenIds("4"))
+      .WillOnce(Return(std::vector<int>({4})));
+  EXPECT_CALL(*tokenizer_, TextToTokenIds("5"))
+      .WillOnce(Return(std::vector<int>({5})));
+
+  absl::StatusOr<Responses> scoring_responses =
+      absl::InternalError("Scoring callback did not produce scores.");
+  ASSERT_OK(execution_manager_->AddTextScoringTask(
+      session_id, scoring_task_id,
+      /*dep_tasks=*/{}, target_texts,
+      /*store_token_lengths=*/false,
+      /*cancelled=*/std::make_shared<std::atomic<bool>>(false),
+      [&scoring_responses](absl::StatusOr<Responses> responses) {
+        if (!responses.ok() || !responses->GetScores().empty()) {
+          scoring_responses = std::move(responses);
+        }
+      }));
+  ASSERT_OK(
+      execution_manager_->WaitUntilDone(scoring_task_id, absl::Seconds(3)));
+  ASSERT_OK(scoring_responses);
+  EXPECT_THAT(scoring_responses->GetScores(),
+              ElementsAre(0.0f, -std::numeric_limits<float>::infinity()));
+}
+
+TEST_P(ExecutionManagerTest, AddDecodeTaskFailsClosedWhenOutputVocabSet) {
+  CreateExecutionManager(CreateDefaultFakeLlmExecutor());
+  ASSERT_OK_AND_ASSIGN(SessionConfig session_config,
+                       CreateDefaultSessionConfig());
+  session_config.SetOutputVocabTokenIds({5, 4});
+  ASSERT_OK_AND_ASSIGN(const SessionId session_id,
+                       execution_manager_->RegisterNewSession(session_config));
+
+  ASSERT_OK_AND_ASSIGN(const TaskId decode_task_id,
+                       execution_manager_->GetNewTaskId());
+  absl::Status decode_status = absl::OkStatus();
+  ASSERT_OK(execution_manager_->AddDecodeTask(
+      session_id, decode_task_id, /*dep_tasks=*/{},
+      RepetitionPenaltyConfig::Default(), NoRepeatNgramConfig::Default(),
+      SuppressTokensConfig::Default(), /*constraint=*/nullptr,
+      /*cancelled=*/std::make_shared<std::atomic<bool>>(false),
+      [&decode_status](absl::StatusOr<Responses> responses) {
+        if (!responses.ok()) {
+          decode_status = responses.status();
+        }
+      }));
+  ASSERT_OK(
+      execution_manager_->WaitUntilDone(decode_task_id, absl::Seconds(3)));
+  EXPECT_THAT(decode_status, StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
 TEST_P(ExecutionManagerTest, GetCurrentStep) {

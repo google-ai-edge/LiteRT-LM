@@ -76,6 +76,8 @@ using TokenizerType = ::litert::support::TokenizerType;
 
 namespace {
 
+using ::testing::ElementsAre;
+using ::testing::Optional;
 using ::testing::status::StatusIs;
 
 constexpr absl::string_view kTestdataDir =
@@ -2915,6 +2917,55 @@ TEST_F(SessionAdvancedTest, RunTextScoringAsyncSingleTokenTargetsSuccess) {
       testing::ElementsAre(0.0f, -std::numeric_limits<float>::infinity()));
   EXPECT_THAT(responses->GetTokenLengths(),
               testing::Optional(testing::ElementsAre(1, 1)));
+}
+
+TEST_F(SessionAdvancedTest,
+       RunDecodeAndGenerateContentFailClosedWithOutputVocabTokenIds) {
+  SessionConfig session_config = SessionConfig::CreateDefault();
+  session_config.GetMutableSamplerParams() = sampler_params_;
+  session_config.GetMutableStopTokenIds() = {{2294}};
+  session_config.SetStartTokenId(2);
+  session_config.SetSamplerBackend(Backend::CPU);
+  session_config.SetOutputVocabTokenIds({66, 224});
+
+  auto executor = std::make_unique<FakeLlmExecutor>(
+      /*vocab_size=*/2,
+      /*prefill_tokens=*/
+      std::vector<std::vector<int>>{{2, 90, 547, 58, 735, 210, 466, 2294}},
+      /*decode_tokens=*/std::vector<std::vector<int>>{{1}});
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<ExecutionManager> execution_manager,
+      ThreadedExecutionManager::Create(tokenizer_.get(), model_resources_.get(),
+                                       std::move(executor),
+                                       /*vision_executor_settings=*/nullptr,
+                                       /*audio_executor_settings=*/nullptr,
+                                       /*litert_env=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<SessionAdvanced> session,
+      SessionAdvanced::Create(execution_manager, tokenizer_.get(),
+                              session_config, /*benchmark_info=*/std::nullopt));
+
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello World!"));
+  EXPECT_THAT(session->GenerateContent(inputs),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(
+      session->GenerateContentStream(inputs, [](absl::StatusOr<Responses>) {}),
+      StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  ASSERT_OK(session->RunPrefill(inputs));
+  EXPECT_THAT(session->RunDecode(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session->RunDecodeAsync([](absl::StatusOr<Responses>) {}),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  // Text scoring remaps "How" (224 -> row 1) and "it" (66 -> row 0).
+  ASSERT_OK_AND_ASSIGN(
+      const Responses responses,
+      session->RunTextScoring({"How", "it"}, /*store_token_lengths=*/true));
+  EXPECT_THAT(responses.GetScores(),
+              ElementsAre(0.0f, -std::numeric_limits<float>::infinity()));
+  EXPECT_THAT(responses.GetTokenLengths(), Optional(ElementsAre(1, 1)));
 }
 
 class FakeEngineForEnvironmentTest : public Engine {

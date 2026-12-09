@@ -15,6 +15,7 @@
 #include "runtime/core/tasks.h"
 
 #include <atomic>
+#include <cmath>
 #include <filesystem>  // NOLINT: Required for path manipulation.
 #include <limits>
 #include <memory>
@@ -35,6 +36,8 @@
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/cc/litert_expected.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "runtime/components/constrained_decoding/constraint.h"
 #include "runtime/components/constrained_decoding/fake_constraint.h"
 #include "runtime/components/constrained_decoding/no_repeat_ngram_config.h"
@@ -67,6 +70,9 @@ using ::litert::support::Tokenizer;
 using ::litert::support::TokenizerType;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
+using ::testing::FloatNear;
+using ::testing::HasSubstr;
+using ::testing::Optional;
 using ::testing::status::IsOkAndHolds;
 using ::testing::status::StatusIs;
 
@@ -2805,6 +2811,303 @@ TEST_F(TasksCustomSamplingTest, ScoreSingleTokenTargetsInOneDecodeStep) {
       *responses.GetTokenScores(),
       ElementsAre(ElementsAre(0.0f),
                   ElementsAre(-std::numeric_limits<float>::infinity())));
+}
+
+// A fake executor with a compact output logits head whose vocab size differs
+// from the tokenizer vocab size. Records the token IDs fed into DecodeLogits
+// at each step so tests can verify original tokenizer IDs are preserved.
+class TrimmedHeadFakeLlmExecutor : public FakeLlmExecutor {
+ public:
+  TrimmedHeadFakeLlmExecutor(
+      int output_vocab_size,
+      const std::vector<std::vector<int>>& prefill_tokens,
+      std::vector<std::vector<float>> step_logits, int batch_size = 1,
+      bool report_vocab_size = true)
+      : FakeLlmExecutor(output_vocab_size, prefill_tokens,
+                        /*decode_tokens_set=*/{}, batch_size),
+        output_vocab_size_(output_vocab_size),
+        batch_size_(batch_size),
+        report_vocab_size_(report_vocab_size),
+        step_logits_(std::move(step_logits)) {}
+
+  absl::StatusOr<int> GetVocabSize() override {
+    if (!report_vocab_size_) {
+      return absl::UnimplementedError("Vocab size unavailable.");
+    }
+    return FakeLlmExecutor::GetVocabSize();
+  }
+
+  absl::StatusOr<litert::TensorBuffer> DecodeLogits(
+      const ExecutorInputs& inputs) override {
+    const int call_idx = decode_logits_calls_++;
+    if (call_idx >= static_cast<int>(step_logits_.size())) {
+      return absl::OutOfRangeError("Unexpected DecodeLogits call.");
+    }
+    ABSL_ASSIGN_OR_RETURN(const litert::TensorBuffer* text_token_ids,
+                          inputs.GetTextTokenIdsPtr());
+    litert::Expected<absl::Span<int>> input_span =
+        ReferTensorBufferAsSpan<int>(*text_token_ids);
+    if (!input_span.HasValue()) {
+      return absl::InternalError("Failed to read input token IDs.");
+    }
+    recorded_inputs_.emplace_back(input_span->begin(), input_span->end());
+
+    litert::Expected<litert::TensorBuffer> logits_buffer =
+        CopyToTensorBuffer<float>(step_logits_[call_idx],
+                                  {batch_size_, 1, output_vocab_size_});
+    if (!logits_buffer.HasValue()) {
+      return absl::InternalError("Failed to create logits tensor buffer.");
+    }
+    return std::move(logits_buffer.Value());
+  }
+
+  int decode_logits_calls() const { return decode_logits_calls_; }
+  const std::vector<std::vector<int>>& recorded_inputs() const {
+    return recorded_inputs_;
+  }
+
+ private:
+  int output_vocab_size_;
+  int batch_size_;
+  bool report_vocab_size_;
+  std::vector<std::vector<float>> step_logits_;
+  int decode_logits_calls_ = 0;
+  std::vector<std::vector<int>> recorded_inputs_;
+};
+
+float LogSumExp(absl::Span<const float> values) {
+  float sum = 0.0f;
+  for (float v : values) {
+    sum += std::exp(v);
+  }
+  return std::log(sum);
+}
+
+absl::StatusOr<Responses> PrefillBosAndScore(
+    TrimmedHeadFakeLlmExecutor& executor, Tokenizer& tokenizer,
+    RandomState& random_state, const std::vector<absl::string_view>& targets,
+    absl::Span<const int> output_vocab_token_ids, int batch_size = 1) {
+  std::optional<BenchmarkInfo> benchmark_info;
+  ABSL_ASSIGN_OR_RETURN(litert::TensorBuffer prefill_buf,
+                        tokenizer.TokenIdsToTensorBuffer({2}));
+  ExecutorInputs prefill_inputs(ExecutorTextData(std::move(prefill_buf)),
+                                std::nullopt, std::nullopt);
+  ABSL_RETURN_IF_ERROR(Tasks::Prefill(executor, prefill_inputs,
+                                      /*wait_for_completion=*/true,
+                                      benchmark_info, random_state)
+                           .status());
+  litert::Expected<litert::TensorBuffer> decoded_ids =
+      CopyToTensorBuffer<int>(std::vector<int>(batch_size, 2), {batch_size, 1});
+  if (!decoded_ids.HasValue()) {
+    return absl::InternalError("Failed to create decoded_ids.");
+  }
+  return Tasks::Score(executor, tokenizer, targets, /*temperature=*/1.0f,
+                      std::move(decoded_ids.Value()),
+                      /*store_token_lengths=*/true, output_vocab_token_ids);
+}
+
+TEST_F(TasksCustomSamplingTest, ScoreSingleTokenTargetsWithOutputVocabIds) {
+  ASSERT_OK_AND_ASSIGN(std::vector<int> how_ids,
+                       tokenizer_->TextToTokenIds("How"));
+  ASSERT_OK_AND_ASSIGN(std::vector<int> it_ids,
+                       tokenizer_->TextToTokenIds("it"));
+  ASSERT_EQ(how_ids.size(), 1);
+  ASSERT_EQ(it_ids.size(), 1);
+
+  // Compact 3-row output head: row 0 = "it", row 1 = "How", row 2 = unused.
+  const std::vector<int> output_vocab_token_ids = {it_ids[0], how_ids[0], 999};
+  const std::vector<float> logits = {0.0f, 2.0f, 1.0f};
+  TrimmedHeadFakeLlmExecutor executor(/*output_vocab_size=*/3,
+                                      /*prefill_tokens=*/{{2}}, {logits});
+  ASSERT_OK_AND_ASSIGN(
+      const Responses responses,
+      PrefillBosAndScore(executor, *tokenizer_, random_state_, {"How", "it"},
+                         output_vocab_token_ids));
+  EXPECT_EQ(executor.decode_logits_calls(), 1);
+  const float log_z = LogSumExp(logits);
+  EXPECT_THAT(responses.GetScores(),
+              ElementsAre(FloatNear(2.0f - log_z, 1e-5f),
+                          FloatNear(0.0f - log_z, 1e-5f)));
+  EXPECT_THAT(responses.GetTokenLengths(), Optional(ElementsAre(1, 1)));
+  // Responses still report the original tokenizer token IDs.
+  EXPECT_THAT(responses.GetTokenIds(),
+              ElementsAre(ElementsAre(how_ids[0]), ElementsAre(it_ids[0])));
+}
+
+TEST_F(TasksCustomSamplingTest,
+       ScoreMultiTokenTargetWithOutputVocabIdsPreservesOriginalInputIds) {
+  ASSERT_OK_AND_ASSIGN(std::vector<int> hows_ids,
+                       tokenizer_->TextToTokenIds("How'"));
+  ASSERT_EQ(hows_ids.size(), 2);
+
+  // Compact 3-row output head: row 0 = unused, row 1 = "'", row 2 = "How".
+  const std::vector<int> output_vocab_token_ids = {999, hows_ids[1],
+                                                   hows_ids[0]};
+  const std::vector<float> step0_logits = {0.0f, 1.0f, 3.0f};
+  const std::vector<float> step1_logits = {0.5f, 2.5f, -0.5f};
+  TrimmedHeadFakeLlmExecutor executor(/*output_vocab_size=*/3,
+                                      /*prefill_tokens=*/{{2}},
+                                      {step0_logits, step1_logits});
+  ASSERT_OK_AND_ASSIGN(
+      const Responses responses,
+      PrefillBosAndScore(executor, *tokenizer_, random_state_, {"How'"},
+                         output_vocab_token_ids));
+  EXPECT_EQ(executor.decode_logits_calls(), 2);
+  // Step 1 must feed the original tokenizer ID for "How", not compact row 2.
+  ASSERT_EQ(executor.recorded_inputs().size(), 2);
+  EXPECT_THAT(executor.recorded_inputs()[1], ElementsAre(hows_ids[0]));
+
+  const float expected_step0 = 3.0f - LogSumExp(step0_logits);
+  const float expected_step1 = 2.5f - LogSumExp(step1_logits);
+  EXPECT_THAT(responses.GetScores(),
+              ElementsAre(FloatNear(expected_step0 + expected_step1, 1e-5f)));
+  EXPECT_THAT(responses.GetTokenScores(),
+              Optional(ElementsAre(ElementsAre(FloatNear(expected_step0, 1e-5f),
+                                               FloatNear(expected_step1,
+                                                         1e-5f)))));
+  EXPECT_THAT(responses.GetTokenLengths(), Optional(ElementsAre(2)));
+  EXPECT_THAT(responses.GetTokenIds(),
+              ElementsAre(ElementsAre(hows_ids[0], hows_ids[1])));
+}
+
+TEST_F(TasksCustomSamplingTest,
+       ScoreMultiBatchUnequalLengthTargetsWithOutputVocabIds) {
+  ASSERT_OK_AND_ASSIGN(std::vector<int> how_ids,
+                       tokenizer_->TextToTokenIds("How"));
+  ASSERT_OK_AND_ASSIGN(std::vector<int> hows_ids,
+                       tokenizer_->TextToTokenIds("How'"));
+  ASSERT_EQ(how_ids.size(), 1);
+  ASSERT_EQ(hows_ids.size(), 2);
+
+  // Compact 3-row output head omitting token ID 0: row 0 = unused, row 1 = "'",
+  // row 2 = "How". Exercises batch_size == 2 padding on the shorter target.
+  const std::vector<int> output_vocab_token_ids = {999, hows_ids[1],
+                                                   hows_ids[0]};
+  const std::vector<float> step0_logits = {
+      0.0f, 1.0f, 3.0f,  // batch 0 ("How")
+      0.0f, 1.0f, 2.0f,  // batch 1 ("How'")
+  };
+  const std::vector<float> step1_logits = {
+      0.0f, 0.0f, 0.0f,   // batch 0 (padded, ignored)
+      0.5f, 2.5f, -0.5f,  // batch 1 ("'")
+  };
+  TrimmedHeadFakeLlmExecutor executor(
+      /*output_vocab_size=*/3, /*prefill_tokens=*/{{2}},
+      {step0_logits, step1_logits}, /*batch_size=*/2);
+  ASSERT_OK_AND_ASSIGN(
+      const Responses responses,
+      PrefillBosAndScore(executor, *tokenizer_, random_state_, {"How", "How'"},
+                         output_vocab_token_ids, /*batch_size=*/2));
+  EXPECT_EQ(executor.decode_logits_calls(), 2);
+  const float log_z_b0 = LogSumExp({0.0f, 1.0f, 3.0f});
+  const float log_z_b1_s0 = LogSumExp({0.0f, 1.0f, 2.0f});
+  const float log_z_b1_s1 = LogSumExp({0.5f, 2.5f, -0.5f});
+  EXPECT_THAT(responses.GetScores(),
+              ElementsAre(FloatNear(3.0f - log_z_b0, 1e-5f),
+                          FloatNear((2.0f - log_z_b1_s0) + (2.5f - log_z_b1_s1),
+                                    1e-5f)));
+  EXPECT_THAT(responses.GetTokenLengths(), Optional(ElementsAre(1, 2)));
+}
+
+struct TrimmedScoreAttempt {
+  absl::StatusOr<Responses> responses;
+  int decode_logits_calls = 0;
+};
+
+TrimmedScoreAttempt RunTrimmedHeadScoreAttempt(
+    Tokenizer& tokenizer, int executor_vocab_size,
+    absl::Span<const int> output_vocab_token_ids,
+    const std::vector<absl::string_view>& targets, bool report_vocab_size,
+    int num_steps) {
+  std::vector<std::vector<float>> steps(
+      num_steps, std::vector<float>(executor_vocab_size, 0.0f));
+  TrimmedHeadFakeLlmExecutor executor(
+      executor_vocab_size, /*prefill_tokens=*/{{2}}, std::move(steps),
+      /*batch_size=*/1, report_vocab_size);
+  litert::Expected<litert::TensorBuffer> decoded_ids =
+      CopyToTensorBuffer<int>({2}, {1, 1});
+  if (!decoded_ids.HasValue()) {
+    return {absl::InternalError("Failed to create decoded_ids."), 0};
+  }
+  absl::StatusOr<Responses> responses = Tasks::Score(
+      executor, tokenizer, targets, /*temperature=*/1.0f,
+      std::move(decoded_ids.Value()), /*store_token_lengths=*/false,
+      output_vocab_token_ids);
+  return {std::move(responses), executor.decode_logits_calls()};
+}
+
+TEST_F(TasksCustomSamplingTest, ScoreRejectsTargetTokenNotInOutputVocab) {
+  TrimmedScoreAttempt attempt = RunTrimmedHeadScoreAttempt(
+      *tokenizer_, /*executor_vocab_size=*/2, {10, 20}, {"How"},
+      /*report_vocab_size=*/true, /*num_steps=*/1);
+  EXPECT_THAT(attempt.responses, StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(attempt.decode_logits_calls, 0);
+}
+
+TEST_F(TasksCustomSamplingTest, ScoreRejectsOutputVocabSizeMismatchPreDecode) {
+  ASSERT_OK_AND_ASSIGN(std::vector<int> how_ids,
+                       tokenizer_->TextToTokenIds("How"));
+  ASSERT_EQ(how_ids.size(), 1);
+  TrimmedScoreAttempt attempt = RunTrimmedHeadScoreAttempt(
+      *tokenizer_, /*executor_vocab_size=*/3, {how_ids[0], 20}, {"How"},
+      /*report_vocab_size=*/true, /*num_steps=*/1);
+  EXPECT_THAT(attempt.responses, StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(attempt.decode_logits_calls, 0);
+}
+
+TEST_F(TasksCustomSamplingTest, ScoreRejectsDuplicateOutputVocabTokenId) {
+  ASSERT_OK_AND_ASSIGN(std::vector<int> how_ids,
+                       tokenizer_->TextToTokenIds("How"));
+  ASSERT_EQ(how_ids.size(), 1);
+  TrimmedScoreAttempt attempt = RunTrimmedHeadScoreAttempt(
+      *tokenizer_, /*executor_vocab_size=*/2, {how_ids[0], how_ids[0]}, {"How"},
+      /*report_vocab_size=*/true, /*num_steps=*/1);
+  EXPECT_THAT(attempt.responses, StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(attempt.decode_logits_calls, 0);
+}
+
+TEST_F(TasksCustomSamplingTest, ScoreRejectsNegativeOutputVocabTokenId) {
+  ASSERT_OK_AND_ASSIGN(std::vector<int> how_ids,
+                       tokenizer_->TextToTokenIds("How"));
+  ASSERT_EQ(how_ids.size(), 1);
+  TrimmedScoreAttempt attempt = RunTrimmedHeadScoreAttempt(
+      *tokenizer_, /*executor_vocab_size=*/2, {how_ids[0], -1}, {"How"},
+      /*report_vocab_size=*/true, /*num_steps=*/1);
+  EXPECT_THAT(attempt.responses, StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(attempt.decode_logits_calls, 0);
+}
+
+TEST_F(TasksCustomSamplingTest,
+       ScoreRejectsSingleTokenLogitsDimensionMismatchPostDecode) {
+  ASSERT_OK_AND_ASSIGN(std::vector<int> how_ids,
+                       tokenizer_->TextToTokenIds("How"));
+  ASSERT_OK_AND_ASSIGN(std::vector<int> it_ids,
+                       tokenizer_->TextToTokenIds("it"));
+  ASSERT_EQ(how_ids.size(), 1);
+  ASSERT_EQ(it_ids.size(), 1);
+  TrimmedScoreAttempt attempt = RunTrimmedHeadScoreAttempt(
+      *tokenizer_, /*executor_vocab_size=*/3, {how_ids[0], it_ids[0]},
+      {"How", "it"}, /*report_vocab_size=*/false, /*num_steps=*/1);
+  EXPECT_THAT(
+      attempt.responses,
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("does not match model logits dimension")));
+  EXPECT_EQ(attempt.decode_logits_calls, 1);
+}
+
+TEST_F(TasksCustomSamplingTest,
+       ScoreRejectsMultiTokenLogitsDimensionMismatchPostDecode) {
+  ASSERT_OK_AND_ASSIGN(std::vector<int> hows_ids,
+                       tokenizer_->TextToTokenIds("How'"));
+  ASSERT_EQ(hows_ids.size(), 2);
+  TrimmedScoreAttempt attempt = RunTrimmedHeadScoreAttempt(
+      *tokenizer_, /*executor_vocab_size=*/3, {hows_ids[0], hows_ids[1]},
+      {"How'"}, /*report_vocab_size=*/false, /*num_steps=*/2);
+  EXPECT_THAT(
+      attempt.responses,
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("does not match model logits dimension")));
+  EXPECT_EQ(attempt.decode_logits_calls, 1);
 }
 
 TEST_F(TasksCustomSamplingTest, ScoreCustomSamplingMultiBatchWithTokenLengths) {

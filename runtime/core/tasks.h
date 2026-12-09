@@ -71,10 +71,22 @@ absl::StatusOr<Responses> Decode(
     const SpeculativeDecodingConfig& speculative_decoding_config = {},
     absl::Span<const int> draft_token_ids = {});
 
+// Scores `target_texts` by running decode steps over `executor` and computing
+// token log-likelihoods at `temperature`.
+//
+// When `output_vocab_token_ids` is non-empty, compact output logit row `i`
+// corresponds to tokenizer token ID `output_vocab_token_ids[i]`, and token
+// log-likelihoods are normalized conditionally over `output_vocab_token_ids`
+// rather than the full tokenizer vocabulary. Returns `InvalidArgumentError` if
+// `output_vocab_token_ids` contains negative or duplicate IDs, does not match
+// the executor output logits dimension, or omits any target token. When empty,
+// uses the standard full-vocabulary identity mapping. Returned `Responses`
+// always report original tokenizer token IDs.
 absl::StatusOr<Responses> Score(
     LlmExecutor& executor, Tokenizer& tokenizer,
     const std::vector<absl::string_view>& target_texts, float temperature,
-    litert::TensorBuffer decoded_ids, bool store_token_lengths = false);
+    litert::TensorBuffer decoded_ids, bool store_token_lengths = false,
+    absl::Span<const int> output_vocab_token_ids = {});
 
 }  // namespace litert::lm::Tasks
 

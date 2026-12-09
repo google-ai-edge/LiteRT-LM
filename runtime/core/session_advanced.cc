@@ -83,6 +83,15 @@ absl::Status ValidateScoringTargets(
   return absl::OkStatus();
 }
 
+absl::Status CheckDecodeSupported(const SessionConfig& session_config) {
+  if (!session_config.GetOutputVocabTokenIds().empty()) {
+    return absl::FailedPreconditionError(
+        "Decode is not supported for models with output_vocab_token_ids; use "
+        "RunTextScoring instead.");
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 // static
@@ -323,6 +332,7 @@ absl::StatusOr<std::unique_ptr<TaskController>> SessionAdvanced::RunDecodeAsync(
     absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback,
     const DecodeConfig& decode_config) {
   absl::MutexLock lock(mutex_);
+  ABSL_RETURN_IF_ERROR(CheckDecodeSupported(session_info_->session_config));
   if (session_state_ != SessionState::kPrefilled) {
     return absl::InternalError("Session is not prefilled yet.");
   }
@@ -433,6 +443,7 @@ SessionAdvanced::RunTextScoringAsync(
 
 absl::StatusOr<Responses> SessionAdvanced::GenerateContent(
     const std::vector<InputData>& contents) {
+  ABSL_RETURN_IF_ERROR(CheckDecodeSupported(session_info_->session_config));
   ABSL_RETURN_IF_ERROR(RunPrefill(contents));
   return RunDecode();
 }
@@ -448,6 +459,7 @@ absl::Status SessionAdvanced::GenerateContentStream(
     const std::vector<InputData>& contents,
     absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback,
     const DecodeConfig& decode_config) {
+  ABSL_RETURN_IF_ERROR(CheckDecodeSupported(session_info_->session_config));
   absl::AnyInvocable<void(absl::StatusOr<Responses>)> prefill_callback =
       [this, decode_config, stream_callback = std::move(callback)](
           absl::StatusOr<Responses> prefill_responses) mutable {

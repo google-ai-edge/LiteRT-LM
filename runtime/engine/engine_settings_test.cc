@@ -64,6 +64,7 @@ using ::litert::lm::EngineSettings;
 using ::testing::ContainsRegex;
 using ::testing::ElementsAre;
 using ::testing::Eq;
+using ::testing::HasSubstr;
 using ::testing::Return;
 using ::testing::UnorderedElementsAre;
 using ::testing::status::StatusIs;
@@ -2354,6 +2355,73 @@ TEST(EngineSettingsTest,
                        explicit_on_settings.GetMainExecutorSettings()
                            .GetBackendConfig<CpuConfig>());
   EXPECT_EQ(updated_on_config.enable_ynnpack, YnnpackMode::kOn);
+}
+
+TEST(SessionConfigTest, MaybeUpdateAndValidatePropagatesOutputVocabTokenIds) {
+  ASSERT_OK_AND_ASSIGN(ModelAssets model_assets,
+                       ModelAssets::Create("test_model_path_1"));
+  MockTokenizer tokenizer;
+  EXPECT_CALL(tokenizer, TokenToId).WillRepeatedly(Return(1));
+  EXPECT_CALL(tokenizer, TextToTokenIds)
+      .WillRepeatedly(Return(std::vector<int>{1}));
+  EXPECT_CALL(tokenizer, TokenIdsToText).WillRepeatedly(Return("fake_text"));
+
+  ASSERT_OK_AND_ASSIGN(EngineSettings settings,
+                       EngineSettings::CreateDefault(model_assets));
+  proto::LlmMetadata llm_metadata = CreateLlmMetadata();
+  llm_metadata.mutable_output_vocab_token_ids()->add_ids(562);
+  llm_metadata.mutable_output_vocab_token_ids()->add_ids(236776);
+  ASSERT_OK(settings.MaybeUpdateAndValidate(&tokenizer, &llm_metadata));
+
+  SessionConfig session_config = SessionConfig::CreateDefault();
+  ASSERT_OK(session_config.MaybeUpdateAndValidate(settings));
+  EXPECT_THAT(session_config.GetOutputVocabTokenIds(),
+              ElementsAre(562, 236776));
+  std::stringstream ss;
+  ss << session_config;
+  EXPECT_THAT(ss.str(), HasSubstr("OutputVocabTokenIds: 2 entries"));
+
+  // Explicit SessionConfig override is preserved instead of overwritten by
+  // LlmMetadata.
+  SessionConfig override_config = SessionConfig::CreateDefault();
+  override_config.SetOutputVocabTokenIds({10, 20});
+  ASSERT_OK(override_config.MaybeUpdateAndValidate(settings));
+  EXPECT_THAT(override_config.GetOutputVocabTokenIds(), ElementsAre(10, 20));
+}
+
+TEST(SessionConfigTest, MaybeUpdateAndValidateRejectsInvalidOutputVocabIds) {
+  ASSERT_OK_AND_ASSIGN(ModelAssets model_assets,
+                       ModelAssets::Create("test_model_path_1"));
+  MockTokenizer tokenizer;
+  EXPECT_CALL(tokenizer, TokenToId).WillRepeatedly(Return(1));
+  EXPECT_CALL(tokenizer, TextToTokenIds)
+      .WillRepeatedly(Return(std::vector<int>{1}));
+  EXPECT_CALL(tokenizer, TokenIdsToText).WillRepeatedly(Return("fake_text"));
+
+  // Duplicate IDs from metadata are rejected.
+  {
+    ASSERT_OK_AND_ASSIGN(EngineSettings settings,
+                         EngineSettings::CreateDefault(model_assets));
+    proto::LlmMetadata llm_metadata = CreateLlmMetadata();
+    llm_metadata.mutable_output_vocab_token_ids()->add_ids(42);
+    llm_metadata.mutable_output_vocab_token_ids()->add_ids(42);
+    ASSERT_OK(settings.MaybeUpdateAndValidate(&tokenizer, &llm_metadata));
+    SessionConfig session_config = SessionConfig::CreateDefault();
+    EXPECT_THAT(session_config.MaybeUpdateAndValidate(settings),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Negative IDs set explicitly on SessionConfig are rejected.
+  {
+    ASSERT_OK_AND_ASSIGN(EngineSettings settings,
+                         EngineSettings::CreateDefault(model_assets));
+    proto::LlmMetadata llm_metadata = CreateLlmMetadata();
+    ASSERT_OK(settings.MaybeUpdateAndValidate(&tokenizer, &llm_metadata));
+    SessionConfig session_config = SessionConfig::CreateDefault();
+    session_config.SetOutputVocabTokenIds({5, -1});
+    EXPECT_THAT(session_config.MaybeUpdateAndValidate(settings),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
 }
 
 }  // namespace
