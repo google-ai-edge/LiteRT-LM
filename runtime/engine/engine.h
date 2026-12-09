@@ -120,6 +120,9 @@ class SessionInterface {
   // control over execution steps or single-turn inference, use RunPrefill and
   // RunDecode.
   // - contents: The input data for generation.
+  // Returns CANCELLED, without partial output, if `CancelProcess()` interrupts
+  // it, and FAILED_PRECONDITION if earlier work of the session was
+  // interrupted.
   ABSL_DEPRECATED(
       "Prefer Conversation API for chat/context management, or RunPrefill and "
       "RunDecode for fine-grained execution control.")
@@ -183,6 +186,8 @@ class SessionInterface {
   // text, in the order of `target_text`. Each score is the log likelihood of
   // the target text given the prefilled context: the sum of the log
   // probabilities of its tokens.
+  // Returns CANCELLED if `CancelProcess()` interrupts it, and
+  // FAILED_PRECONDITION if earlier work of the session was interrupted.
   // If waiting for completion fails (for example, on stall timeout), active
   // tasks in the session are cancelled (see `CancelProcess()`).
   virtual absl::StatusOr<Responses> RunTextScoring(
@@ -209,9 +214,10 @@ class SessionInterface {
   // multiple chunks and call this function multiple times.
   //
   // This is a blocking call and the function will return when the prefill
-  // process is done. If waiting for completion fails (for example, on stall
-  // timeout), active tasks in the session are cancelled (see
-  // `CancelProcess()`).
+  // process is done. Returns CANCELLED if `CancelProcess()` interrupts it, and
+  // FAILED_PRECONDITION if earlier work of the session was interrupted. If
+  // waiting for completion fails (for example, on stall timeout), active tasks
+  // in the session are cancelled (see `CancelProcess()`).
   virtual absl::Status RunPrefill(const std::vector<InputData>& contents) = 0;
 
   // This is a not blocking call and the function will return right away. The
@@ -238,8 +244,10 @@ class SessionInterface {
   // Starts the decoding process for the model to predict the response based
   // on the input prompt/query added after using RunPrefill* functions.
   // This is a blocking call and the function will return when the decoding
-  // process is done. If waiting for completion fails (for example, on stall
-  // timeout), active tasks in the session are cancelled (see
+  // process is done. Returns CANCELLED, without the partial output, if
+  // `CancelProcess()` interrupts it, and FAILED_PRECONDITION if earlier work
+  // of the session was interrupted. If waiting for completion fails (for
+  // example, on stall timeout), active tasks in the session are cancelled (see
   // `CancelProcess()`).
   virtual absl::StatusOr<Responses> RunDecode() = 0;
 
@@ -274,12 +282,28 @@ class SessionInterface {
   // benchmark is not enabled.
   virtual absl::StatusOr<BenchmarkInfo*> GetMutableBenchmarkInfo() = 0;
 
-  // Cancels the ongoing inference process. Note that if this function is
-  // called, the inference process will return with a kCancelled error.
+  // Cancels the ongoing inference process. A blocking call that it interrupts
+  // (`RunPrefill`, `RunDecode`, `GenerateContent`, `RunTextScoring`) returns
+  // CANCELLED, without partial output. A stream that it interrupts ends with
+  // CANCELLED (or a `Responses` in a cancelled `TaskState` for the `*Async`
+  // functions).
   //
-  // NOTE: Reusing the session after calling CancelProcess() is neither
-  // recommended nor supported. Calling CancelProcess() leaves the session
-  // state poisoned, and subsequent operations may fail or behave incorrectly.
+  // It only requests the cancellation and does not wait for it, and it may be
+  // called from a stream callback of the session while handling a chunk that
+  // is not the last one. It can be called again; a later call doesn't change
+  // the result.
+  //
+  // If the session has no in-flight task, it does nothing and the session
+  // stays usable. This includes a cancel that lands just before a call starts:
+  // that call then runs to the end.
+  //
+  // A session whose work was interrupted can't be reused: every later call
+  // that runs or changes the session (prefill, decode, scoring, clone,
+  // checkpoints and rewinds) returns FAILED_PRECONDITION. Only delete it;
+  // calls that only read its state or wait for it (e.g. `WaitUntilDone()`,
+  // `GetBenchmarkInfo()`) keep working. To try again, clone the session before
+  // running the call that may be cancelled, or create a new one. The same
+  // applies after a blocking call fails because waiting for it timed out.
   virtual void CancelProcess() {
     ABSL_LOG(FATAL) << "CancelProcess is not implemented.";
   }
@@ -292,8 +316,10 @@ class SessionInterface {
   // Clones the session.
   // The cloned session have all the settings and context
   // of the original session up to the point that the clone function is
-  // called. If waiting for completion fails (for example, on stall timeout),
-  // active tasks in the cloned session are cancelled (see `CancelProcess()`).
+  // called. Returns FAILED_PRECONDITION if work of the session was interrupted
+  // (see `CancelProcess()`). If waiting for completion fails (for example, on
+  // stall timeout), active tasks in the cloned session are cancelled (see
+  // `CancelProcess()`).
   // - callback: Callback to when the streamed results.
   //
   // Example usage:

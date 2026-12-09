@@ -14,10 +14,13 @@
 
 #include "omni/text2image/text_encoder_stage.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -29,6 +32,7 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/litert_element_type.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_layout.h"  // from @litert
@@ -39,6 +43,7 @@
 #include "omni/base/io_types.h"
 #include "omni/base/litert_runner.h"
 #include "omni/base/mock_litert_runner.h"
+#include "omni/base/nvidia_cuda_copy.h"
 #include "omni/text2image/prompt_source.h"
 #include "support/tokenizer/tokenizer.h"
 #include "support/util/test_utils.h"  // IWYU pragma: keep for ASSERT_OK
@@ -699,6 +704,254 @@ TEST_F(TextEncoderStageTest, PropagatesNegativePromptEncodeError) {
   EXPECT_THAT(stage->Schedule(), StatusIs(absl::StatusCode::kUnavailable));
   EXPECT_TRUE(stage->IsIdle());
   EXPECT_FALSE(stage->HasOutput());
+}
+
+TEST_F(TextEncoderStageTest,
+       FormatTextEncodeTimingLineFormatsJsonAndClampsNegatives) {
+  TextEncodeTimingBreakdown populated;
+  populated.stage = "klein_text_encoder";
+  populated.tokenize_ms = 0.25;
+  populated.embed_ms = 0.75;
+  populated.mask_ms = 1.5;
+  populated.handover_ms = {0.0, 0.375};
+  populated.shard_run_ms = {5.1, 5.2, 5.3};
+  populated.fetch_ms = 3.25;
+  populated.total_ms = 21.725;
+  populated.mask_updated = true;
+  populated.mask_shared = {false, true, true};
+  populated.hidden_linked = {false, true, false};
+
+  EXPECT_EQ(
+      FormatTextEncodeTimingLine(populated),
+      "OMNI_T2I_TEXT_ENCODE_TIMING "
+      "{\"stage\":\"klein_text_encoder\",\"tokenize_ms\":0.250,"
+      "\"embed_ms\":0.750,\"mask_ms\":1.500,\"handover_ms\":[0.000,0.375],"
+      "\"shard_run_ms\":[5.100,5.200,5.300],\"fetch_ms\":3.250,"
+      "\"total_ms\":21.725,\"mask_updated\":true,"
+      "\"mask_shared\":[false,true,true],\"hidden_linked\":[false,true,false]"
+      "}");
+
+  TextEncodeTimingBreakdown edge;
+  edge.stage = "a\"b\\c\n";
+  edge.tokenize_ms = -1.0;
+  edge.embed_ms = -2.0;
+  edge.mask_ms = -3.0;
+  edge.handover_ms = {-0.5};
+  edge.shard_run_ms = {-0.25};
+  edge.fetch_ms = -4.0;
+  edge.total_ms = -5.0;
+  edge.mask_updated = false;
+  EXPECT_EQ(FormatTextEncodeTimingLine(edge),
+            "OMNI_T2I_TEXT_ENCODE_TIMING "
+            "{\"stage\":\"a\\\"b\\\\c\\n\",\"tokenize_ms\":0.000,"
+            "\"embed_ms\":0.000,\"mask_ms\":0.000,\"handover_ms\":[0.000],"
+            "\"shard_run_ms\":[0.000],\"fetch_ms\":0.000,\"total_ms\":0.000,"
+            "\"mask_updated\":false,\"mask_shared\":[],\"hidden_linked\":[]}");
+}
+
+TEST_F(TextEncoderStageTest,
+       PopulatesTextEncodeTimingBreakdownSingleAndNegativePrompt) {
+  constexpr int kSeqLen = 16;
+  constexpr int kPromptDim = 4;
+
+  for (const bool with_negative : {false, true}) {
+    PushPromptSource prompt_source;
+    auto runner = std::make_unique<MockLiteRtRunner>();
+    ExpectBuffers(*runner,
+                  {{ElementType::Int32, {1, kSeqLen}, 4},
+                   {ElementType::Int32, {1, kSeqLen}, 4}},
+                  {{ElementType::Float32, {1, kSeqLen, kPromptDim}, 4}});
+    int call_index = 0;
+    EXPECT_CALL(*runner, Run(absl::string_view(""), _, _))
+        .Times(with_negative ? 2 : 1)
+        .WillRepeatedly([&call_index](absl::string_view,
+                                      absl::Span<const TensorBuffer>,
+                                      absl::Span<const TensorBuffer> outputs) {
+          const int sleep_ms = (call_index++ == 0) ? 12 : 24;
+          std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+          std::vector<float> fake_embeds(kSeqLen * kPromptDim, 1.0f);
+          auto& out = const_cast<TensorBuffer&>(outputs[0]);
+          EXPECT_TRUE(out.Write<float>(fake_embeds).HasValue());
+          return absl::OkStatus();
+        });
+
+    TextEncoderStage::Config config;
+    config.seq_len = kSeqLen;
+    config.encode_negative_prompt = with_negative;
+    config.negative_prompt = "blurry";
+
+    ASSERT_OK_AND_ASSIGN(
+        auto stage, TextEncoderStage::Create(&prompt_source,
+                                             std::make_unique<FakeTokenizer>(
+                                                 support::TokenIds{1, 2}),
+                                             std::move(runner), config));
+    ASSERT_OK(prompt_source.PushPrompt("sharp cat"));
+    ASSERT_OK(stage->Schedule());
+    ASSERT_OK_AND_ASSIGN(TextEncoderOutput out, stage->GetOutput());
+
+    ASSERT_TRUE(out.timing.has_value());
+    ASSERT_TRUE(out.timing->text_encode_breakdown.has_value());
+    const TextEncodeTimingBreakdown& b = *out.timing->text_encode_breakdown;
+    EXPECT_EQ(b.stage, "text_encoder");
+    EXPECT_DOUBLE_EQ(b.total_ms, out.timing->text_encode_ms);
+    EXPECT_GE(b.tokenize_ms, 0.0);
+    EXPECT_GE(b.embed_ms, 0.0);
+    EXPECT_EQ(b.mask_ms, 0.0);
+    EXPECT_FALSE(b.mask_updated);
+    EXPECT_TRUE(b.handover_ms.empty());
+    EXPECT_TRUE(b.mask_shared.empty());
+    EXPECT_TRUE(b.hidden_linked.empty());
+    EXPECT_GE(b.fetch_ms, 0.0);
+    ASSERT_EQ(b.shard_run_ms.size(), with_negative ? 2u : 1u);
+    EXPECT_GE(b.shard_run_ms[0], 10.0);
+    double sum_parts =
+        b.tokenize_ms + b.embed_ms + b.fetch_ms + b.shard_run_ms[0];
+    if (with_negative) {
+      EXPECT_GE(b.shard_run_ms[1], 20.0);
+      sum_parts += b.shard_run_ms[1];
+    }
+    EXPECT_GE(b.total_ms, sum_parts - 0.5);
+  }
+}
+
+TEST_F(TextEncoderStageTest,
+       DeviceResidentHandoverCopiesOnDeviceAndFallsBackWhenBusyOrFailed) {
+  class FakeDeviceCopyOps final : public NvidiaDeviceCopyOps {
+   public:
+    bool Available() const override { return true; }
+    bool CopyHostToDevice(uint64_t, const void*, size_t) const override {
+      return false;
+    }
+    bool CopyDeviceToDevice(uint64_t dst, uint64_t src,
+                            size_t bytes) const override {
+      ++dtod_calls_;
+      if (fail_dtod_) return false;
+      std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(dst)),
+                  reinterpret_cast<const void*>(static_cast<uintptr_t>(src)),
+                  bytes);
+      return true;
+    }
+    bool Copy2DDeviceToDevice(uint64_t, size_t, size_t, uint64_t, size_t,
+                              size_t, size_t) const override {
+      return false;
+    }
+    bool Synchronize(uint64_t) const override {
+      ++sync_calls_;
+      return true;
+    }
+    bool fail_dtod_ = false;
+    mutable int dtod_calls_ = 0;
+    mutable int sync_calls_ = 0;
+  };
+
+  constexpr int kSeqLen = 12;
+  constexpr int kPromptDim = 4;
+  constexpr size_t kNumElems = kSeqLen * kPromptDim;
+
+  PushPromptSource prompt_source;
+  auto runner = std::make_unique<MockLiteRtRunner>();
+  ExpectBuffers(*runner,
+                {{ElementType::Int32, {1, kSeqLen}, 4},
+                 {ElementType::Int32, {1, kSeqLen}, 4}},
+                {{ElementType::Float32, {1, kSeqLen, kPromptDim}, 4}});
+  int call_count = 0;
+  EXPECT_CALL(*runner, Run(absl::string_view(""), _, _))
+      .WillRepeatedly([&call_count](absl::string_view,
+                                    absl::Span<const TensorBuffer>,
+                                    absl::Span<const TensorBuffer> outputs) {
+        ++call_count;
+        std::vector<float> vals(kNumElems);
+        for (size_t i = 0; i < kNumElems; ++i) {
+          vals[i] = static_cast<float>(call_count * 100 + i);
+        }
+        EXPECT_TRUE(const_cast<TensorBuffer&>(outputs[0])
+                        .Write<float>(absl::MakeConstSpan(vals))
+                        .HasValue());
+        return absl::OkStatus();
+      });
+
+  FakeDeviceCopyOps copy_ops;
+  TextEncoderStage::Config config;
+  config.seq_len = kSeqLen;
+  ASSERT_OK_AND_ASSIGN(
+      auto stage, TextEncoderStage::Create(
+                      &prompt_source,
+                      std::make_unique<FakeTokenizer>(support::TokenIds{7, 8}),
+                      std::move(runner), config));
+
+  ASSERT_OK_AND_ASSIGN(
+      TensorBuffer wrong_dtype_buf,
+      CreateBuffer(ElementType::Int32, {1, kSeqLen, kPromptDim}, 4));
+  ASSERT_OK_AND_ASSIGN(auto wrong_dtype_handover,
+                       DeviceBufferHandover::Create(wrong_dtype_buf));
+  EXPECT_FALSE(stage->TryLinkPromptEmbedsTarget(
+      wrong_dtype_handover, &copy_ops, kLiteRtTensorBufferTypeHostMemory));
+
+  ASSERT_OK_AND_ASSIGN(
+      TensorBuffer target_buf,
+      CreateBuffer(ElementType::Float32, {1, kSeqLen, kPromptDim}, 4));
+  ASSERT_OK_AND_ASSIGN(auto handover, DeviceBufferHandover::Create(target_buf));
+  ASSERT_TRUE(stage->TryLinkPromptEmbedsTarget(
+      handover, &copy_ops, kLiteRtTensorBufferTypeHostMemory));
+
+  // 1. Uncontended prompt copies directly on device and leaves host vector
+  // empty.
+  ASSERT_OK(prompt_source.PushPrompt("first"));
+  ASSERT_OK(stage->Schedule());
+  ASSERT_OK_AND_ASSIGN(TextEncoderOutput out1, stage->GetOutput());
+  EXPECT_TRUE(out1.prompt_embeds.empty());
+  EXPECT_EQ(out1.prompt_embeds_device_target, handover.get());
+  ASSERT_NE(out1.prompt_embeds_device_lease, nullptr);
+  EXPECT_TRUE(handover->IsInUse());
+  EXPECT_EQ(copy_ops.dtod_calls_, 1);
+  EXPECT_EQ(copy_ops.sync_calls_, 1);
+  std::vector<float> got_target(kNumElems, 0.0f);
+  ASSERT_TRUE(target_buf.Read<float>(absl::MakeSpan(got_target)).HasValue());
+  EXPECT_FLOAT_EQ(got_target[0], 100.0f);
+  EXPECT_FLOAT_EQ(got_target[kNumElems - 1], 100.0f + kNumElems - 1);
+
+  // 2. While `out1`'s lease is still held, a second prompt falls back cleanly
+  // to host embeddings without overwriting `target_buf` and attaches a
+  // `FlightToken` so a third prompt cannot steal the device buffer while `out2`
+  // is still queued/running.
+  ASSERT_OK(prompt_source.PushPrompt("second"));
+  ASSERT_OK(stage->Schedule());
+  ASSERT_OK_AND_ASSIGN(TextEncoderOutput out2, stage->GetOutput());
+  EXPECT_EQ(out2.prompt_embeds_device_lease, nullptr);
+  ASSERT_NE(out2.prompt_embeds_flight_token, nullptr);
+  ASSERT_EQ(out2.prompt_embeds.size(), kNumElems);
+  EXPECT_FLOAT_EQ(out2.prompt_embeds[0], 200.0f);
+  EXPECT_EQ(copy_ops.dtod_calls_, 1);
+
+  // Releasing `out1`'s lease while `out2` is still queued must keep the
+  // handover in use so the next prompt also falls back to host.
+  out1.prompt_embeds_device_lease.reset();
+  EXPECT_TRUE(handover->IsInUse());
+  ASSERT_OK(prompt_source.PushPrompt("second_b"));
+  ASSERT_OK(stage->Schedule());
+  ASSERT_OK_AND_ASSIGN(TextEncoderOutput out2b, stage->GetOutput());
+  EXPECT_EQ(out2b.prompt_embeds_device_lease, nullptr);
+  ASSERT_NE(out2b.prompt_embeds_flight_token, nullptr);
+  EXPECT_EQ(copy_ops.dtod_calls_, 1);
+
+  // 3. Releasing all queued host tokens allows device copy again; injecting a
+  // copy failure falls back cleanly to host embeddings and tracks the prompt
+  // with a `FlightToken` until consumed.
+  out2.prompt_embeds_flight_token.reset();
+  out2b.prompt_embeds_flight_token.reset();
+  EXPECT_FALSE(handover->IsInUse());
+  copy_ops.fail_dtod_ = true;
+  ASSERT_OK(prompt_source.PushPrompt("third"));
+  ASSERT_OK(stage->Schedule());
+  ASSERT_OK_AND_ASSIGN(TextEncoderOutput out3, stage->GetOutput());
+  EXPECT_EQ(out3.prompt_embeds_device_lease, nullptr);
+  ASSERT_NE(out3.prompt_embeds_flight_token, nullptr);
+  EXPECT_TRUE(handover->IsInUse());
+  EXPECT_EQ(copy_ops.dtod_calls_, 2);
+  ASSERT_EQ(out3.prompt_embeds.size(), kNumElems);
+  EXPECT_FLOAT_EQ(out3.prompt_embeds[0], 400.0f);
+  out3.prompt_embeds_flight_token.reset();
+  EXPECT_FALSE(handover->IsInUse());
 }
 
 }  // namespace
