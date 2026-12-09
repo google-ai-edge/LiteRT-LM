@@ -60,7 +60,6 @@
 #include "runtime/executor/llm_executor.h"
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/llm_executor_settings.h"
-#include "runtime/executor/llm_litert_compiled_model_executor.h"
 #include "runtime/executor/llm_litert_verifier.h"
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/util/convert_tensor_buffer.h"
@@ -805,11 +804,7 @@ absl::StatusOr<Responses> Decode(
       executor.ResetExecutorStats();
     }
     // Initialize sampler early if the executor supports it.
-    auto* compiled_model_executor =
-        dynamic_cast<LlmLiteRtCompiledModelExecutorBase*>(&executor);
-    if (compiled_model_executor != nullptr) {
-      compiled_model_executor->InitializeSampler().IgnoreError();
-    }
+    executor.InitializeSampler().IgnoreError();
     benchmark_decode_token_count =
         benchmark_info->GetBenchmarkParams().num_decode_tokens();
     ABSL_RETURN_IF_ERROR(benchmark_info->TimeDecodeTurnStart());

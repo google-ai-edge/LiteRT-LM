@@ -623,7 +623,6 @@ cc_library(
         "//runtime/executor:llm_executor",
         "//runtime/executor:llm_executor_io_types",
         "//runtime/executor:llm_executor_settings",
-        "//runtime/executor:llm_litert_compiled_model_executor",
         "//runtime/executor:llm_litert_verifier",
         "//runtime/executor:speculative_decoding_mode",
         "//runtime/util:convert_tensor_buffer",

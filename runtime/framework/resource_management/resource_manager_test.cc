@@ -101,6 +101,44 @@ TEST(ResourceManagerTest, AcquiredExecutorForwardsExecutorStats) {
   EXPECT_EQ(num_resets, 1);
 }
 
+// A fake executor that tracks InitializeSampler() invocations.
+class InitializeSamplerFakeLlmExecutor : public FakeLlmExecutor {
+ public:
+  explicit InitializeSamplerFakeLlmExecutor(int* num_inits, absl::Status status)
+      : FakeLlmExecutor(/*vocab_size=*/16, /*prefill_tokens_set=*/{},
+                        /*decode_tokens_set=*/{}),
+        num_inits_(num_inits),
+        status_(std::move(status)) {}
+
+  absl::Status InitializeSampler() override {
+    ++*num_inits_;
+    return status_;
+  }
+
+ private:
+  int* num_inits_;
+  absl::Status status_;
+};
+
+// Tasks::Decode receives the `LockedLlmExecutor` wrapper rather than the
+// underlying executor, so InitializeSampler() must be forwarded through it.
+TEST(ResourceManagerTest, AcquiredExecutorForwardsInitializeSampler) {
+  int num_inits = 0;
+  ASSERT_OK_AND_ASSIGN(
+      auto resource_manager,
+      ResourceManager::Create(
+          /*model_resources=*/nullptr,
+          std::make_unique<InitializeSamplerFakeLlmExecutor>(
+              &num_inits, absl::OkStatus()),
+          /*vision_executor_settings=*/nullptr,
+          /*audio_executor_settings=*/nullptr, /*litert_env=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> executor,
+                       resource_manager->AcquireExecutor());
+
+  EXPECT_OK(executor->InitializeSampler());
+  EXPECT_EQ(num_inits, 1);
+}
+
 // A fake executor that reports a given draft verification support and accepts
 // every draft that it verifies.
 class DraftVerificationFakeLlmExecutor : public FakeLlmExecutor {
