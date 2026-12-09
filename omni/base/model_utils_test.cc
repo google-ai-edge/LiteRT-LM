@@ -840,5 +840,28 @@ TEST(ModelUtilsTest, CreateCompilationOptionsPropagatesGpuPrecision) {
   std::filesystem::remove_all(dir);
 }
 
+TEST(ModelUtilsTest, CreateCompiledModelBindsTfLiteWeightsSection) {
+  // The prefill/decode model of this bundle references weights in the
+  // bundle's TFLiteWeights sections.
+  const std::filesystem::path model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm_tflite_weights.litertlm";
+  ASSERT_OK_AND_ASSIGN(auto lm_res,
+                       CreateLmModelResources(model_path.string()));
+  auto env = Environment::Create({});
+  ASSERT_TRUE(env.HasValue());
+  OmniEngine::Settings settings;
+  settings.model_path = model_path.string();
+  settings.cache_dir = ":nocache";
+  settings.num_threads = 1;
+  ASSERT_OK_AND_ASSIGN(
+      auto compiled,
+      CreateCpuSubmodelCompiledModel(
+          "tflite_weights_test", settings, *env, lm_res.get(),
+          lm::proto::LlmMetadata::TF_LITE_PREFILL_DECODE,
+          /*selected_signatures=*/{}));
+  EXPECT_NE(compiled, nullptr);
+}
+
 }  // namespace
 }  // namespace litert::omni

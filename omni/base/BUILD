@@ -193,6 +193,7 @@ cc_library(
 cc_test(
     name = "model_utils_test",
     srcs = ["model_utils_test.cc"],
+    data = ["//runtime/testdata:test_lm_tflite_weights.litertlm"],
     deps = [
         ":model_cache",
         ":model_resources",

@@ -509,6 +509,9 @@ absl::StatusOr<std::unique_ptr<CompiledModel>> CreateCompiledModel(
   if (lm_resources != nullptr) {
     ABSL_ASSIGN_OR_RETURN(absl::string_view model_buffer,
                           lm_resources->GetTFLiteModelBuffer(model_type));
+    // Bind the TFLiteWeights sections that the model references, if any.
+    ABSL_RETURN_IF_ERROR(
+        lm::SetExternalWeightOptions(*lm_resources, model_type, options));
     LITERT_ASSIGN_OR_RETURN(
         auto comp_model,
         CompiledModel::Create(
