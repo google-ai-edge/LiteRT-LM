@@ -27,6 +27,7 @@ cc_library(
     name = "qwen_omni_model_config",
     hdrs = ["qwen_omni_model_config.h"],
     deps = [
+        "@litert//litert/cc/options:litert_gpu_options",
         "//runtime/executor:executor_settings_base",
     ],
 )

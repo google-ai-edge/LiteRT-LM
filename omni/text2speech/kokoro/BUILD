@@ -25,6 +25,7 @@ cc_library(
     deps = [
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/strings",
+        "@litert//litert/cc/options:litert_gpu_options",
         "//runtime/executor:executor_settings_base",
     ],
 )
@@ -255,6 +256,7 @@ cc_test(
         "@flatbuffers",
         "@litert//litert/cc:litert_environment",
         "@litert//litert/cc:litert_model",
+        "@litert//litert/cc/options:litert_gpu_options",
         "//omni/base:io_types",
         "//omni/base:model_resources",
         "//omni/base:stage",

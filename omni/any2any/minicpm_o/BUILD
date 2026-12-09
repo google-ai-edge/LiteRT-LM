@@ -23,6 +23,7 @@ cc_library(
     name = "minicpm_o_model_config",
     hdrs = ["minicpm_o_model_config.h"],
     deps = [
+        "@litert//litert/cc/options:litert_gpu_options",
         "//runtime/executor:executor_settings_base",
     ],
 )

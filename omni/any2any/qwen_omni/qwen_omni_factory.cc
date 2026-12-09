@@ -235,6 +235,11 @@ absl::StatusOr<ModelResources> CreateQwenOmniResources(
       .tts_backend = config.tts_backend,
       .vocoder_backend = config.vocoder_backend,
       .force_fp32_on_gpu = config.force_fp32_on_gpu,
+      .llm_gpu_precision = config.gpu_precision,
+      .vision_gpu_precision = config.gpu_precision,
+      .audio_gpu_precision = config.gpu_precision,
+      .tts_gpu_precision = config.gpu_precision,
+      .vocoder_gpu_precision = config.gpu_precision,
   };
   return CreateAny2AnyResources(resource_options, model_path, cache_dir,
                                 backend, num_threads, std::move(env),

@@ -72,7 +72,7 @@ absl::StatusOr<std::unique_ptr<OmniSessionFactory>> GetQwenOmniSessionFactory(
       ResolveAny2AnyMetadata(metadata);
   resolved_metadata.mutable_any2any_model_type()->mutable_qwen_omni();
   QwenOmniModelConfig config;
-  config.force_fp32_on_gpu = settings.force_fp32_on_gpu;
+  config.gpu_precision = EffectiveGpuPrecision(settings);
   PopulateQwenOmniConfigFromProto(resolved_metadata, config);
   if (session_config != nullptr) {
     lm::proto::Any2AnySessionConfig init_session_cfg;

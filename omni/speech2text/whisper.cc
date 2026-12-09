@@ -38,6 +38,7 @@
 #include "litert/cc/litert_options.h"  // from @litert
 #include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/base/litert_runner.h"
+#include "omni/base/model_cache.h"
 #include "omni/base/model_utils.h"
 #include "omni/multi_staged_session.h"
 #include "omni/omni_engine.h"
@@ -266,12 +267,12 @@ absl::StatusOr<std::unique_ptr<OmniSessionFactory>> GetWhisperSessionFactory(
   // whisper-medium for better quality, as medium model's deep layers easily
   // overflow FP16 dynamic range.
   if (settings.backend == OmniEngine::Settings::Backend::kGpu &&
-      !settings.force_fp32_on_gpu &&
+      !EffectiveGpuPrecision(settings).has_value() &&
       absl::c_linear_search(kWhisperMediumModelNames, model_name)) {
     auto gpu_options = options.GetGpuOptions();
     if (gpu_options.HasValue()) {
-      (void)gpu_options->SetPrecision(
-          ::litert::GpuOptions::Precision::kFp16WithFp32Accum);
+      ABSL_RETURN_IF_ERROR(SetGpuPrecisionAndUpdateCacheKey(
+          *gpu_options, ::litert::GpuOptions::Precision::kFp16WithFp32Accum));
     }
   }
   ABSL_ASSIGN_OR_RETURN(

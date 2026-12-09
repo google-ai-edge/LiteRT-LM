@@ -20,6 +20,7 @@
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "runtime/executor/executor_settings_base.h"
 
 namespace litert::omni::tts {
@@ -38,8 +39,12 @@ struct KokoroModelConfig {
   std::string voice_file;
   // Target sequence length bucket (0 = auto / load all available).
   int target_bucket = 0;
+  // Deprecated: prefer `gpu_precision`.
   // If true, forces FP32 precision on GPU instead of FP16.
   bool force_fp32_on_gpu = false;
+  // Optional explicit GPU precision override. When set, takes precedence over
+  // `force_fp32_on_gpu`.
+  std::optional<::litert::GpuOptions::Precision> gpu_precision;
   // Model filenames under model directory.
   std::string acoustic_file = "kokoro_acoustic.tflite";
   std::string vocoder_file = "kokoro_vocoder.tflite";

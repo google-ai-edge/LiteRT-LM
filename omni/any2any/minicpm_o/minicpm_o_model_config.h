@@ -19,6 +19,7 @@
 #include <optional>
 #include <string>
 
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "runtime/executor/executor_settings_base.h"
 
 namespace litert::omni::any2any {
@@ -199,6 +200,9 @@ struct MiniCpmOModelConfig {
   std::optional<lm::Backend> vocoder_backend;
   // Whether to force float32 precision on GPU instead of float16.
   bool force_fp32_on_gpu = false;
+  // Optional explicit GPU precision override. When set, takes precedence over
+  // `force_fp32_on_gpu`.
+  std::optional<::litert::GpuOptions::Precision> gpu_precision;
 };
 
 }  // namespace litert::omni::any2any

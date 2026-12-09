@@ -883,6 +883,7 @@ cc_library(
         "//omni:omni_registry",
         "//omni:omni_session",
         "//omni/base:litert_runner",
+        "//omni/base:model_cache",
         "//omni/base:model_utils",
         "//runtime/components:model_resources",
         "//runtime/proto:speech2text_metadata_cc_proto",

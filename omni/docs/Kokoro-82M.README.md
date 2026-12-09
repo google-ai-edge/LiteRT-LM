@@ -483,7 +483,7 @@ adb pull $DEVICE_DIR/hello.wav .
 
 > `--model_name=kokoro` tells the runner which model family the file is. Keep it: builds before 2026-10-17 only infer
 > it when the file is literally named `kokoro.litertlm`. The first GPU run compiles kernels and is slower; they are cached in
-> `--cache_dir` so later runs start fast. GPU runs use FP16 precision by default; add `--force_fp32_on_gpu` for FP32
+> `--cache_dir` so later runs start fast. GPU runs use FP16 precision by default; add `--gpu_precision=fp32` for FP32
 > (about 2× slower).
 
 Change `--language` and `--voice` to switch language (e.g. `--language=ja --voice=jf_alpha`). The full list of flags
@@ -614,7 +614,7 @@ resident set (`VmHWM`), including model load.
 ### GPU FP16 vs FP32
 
 Galaxy S26 (SM-S942U1), head `omni_runner`, 4 CPU threads, one short paragraph per language, mean of 5 warm runs.
-FP16 is the default; FP32 is `--force_fp32_on_gpu`.
+FP16 is the default; FP32 is `--gpu_precision=fp32`.
 
 | Language (audio length) | `kokoro_int8_gpu_fp16.litertlm`, GPU FP16 | Same file, GPU FP32 | `kokoro_int8_fp16.litertlm`, CPU |
 |---|---:|---:|---:|
@@ -642,7 +642,7 @@ and quantized with the AI Edge Quantizer. No retraining or fine-tuning was done.
 - Mixed-script input works (e.g. English words inside Chinese text), but all-caps acronyms inside Chinese text are read as words rather than spelled out.
 - Very large numbers (≥ 1,000,000) in Portuguese and Hindi and some 4-digit currency amounts in English may be read as years rather than cardinals.
 - The GPU version needs a GPU supported by the LiteRT GPU delegate (OpenCL, WebGPU or Metal); it was tested on Qualcomm Adreno and Pixel (PowerVR). Use `kokoro_int8_fp16.litertlm` elsewhere.
-- GPU FP16 output was verified on Qualcomm Adreno (Galaxy S26). If a GPU produces noisy audio in FP16, pass `--force_fp32_on_gpu`.
+- GPU FP16 output was verified on Qualcomm Adreno (Galaxy S26). If a GPU produces noisy audio in FP16, pass `--gpu_precision=fp32`.
 
 ## License & acknowledgements
 

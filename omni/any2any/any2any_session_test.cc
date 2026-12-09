@@ -31,6 +31,7 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/synchronization/notification.h"  // from @com_google_absl
 #include "litert/cc/litert_environment.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/any2any/any2any_test_utils.h"
 #include "omni/base/io_types.h"
 #include "omni/base/model_resources.h"
@@ -590,7 +591,7 @@ TEST_F(Any2AnySessionTest,
   settings.cache_dir = ":nocache";
   settings.backend = OmniEngine::Settings::Backend::kCpu;
   settings.num_threads = 1;
-  settings.force_fp32_on_gpu = true;
+  settings.gpu_precision = ::litert::GpuOptions::Precision::kFp32;
 
   lm::proto::Any2AnySessionConfig init_cfg;
   init_cfg.set_generate_audio(false);
@@ -721,7 +722,7 @@ TEST_F(Any2AnySessionTest,
   settings.cache_dir = ":nocache";
   settings.backend = OmniEngine::Settings::Backend::kCpu;
   settings.num_threads = 1;
-  settings.force_fp32_on_gpu = true;
+  settings.gpu_precision = ::litert::GpuOptions::Precision::kFp32;
 
   lm::proto::Any2AnySessionConfig init_cfg;
   init_cfg.set_generate_audio(false);

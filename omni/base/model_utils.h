@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -30,6 +31,7 @@
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/base/litert_lm_engine_runner.h"
 #include "omni/base/litert_lm_runner.h"
 #include "omni/base/model_resources.h"
@@ -85,8 +87,12 @@ struct ModelOptions {
   lm::Backend backend = lm::Backend::CPU;
   // Number of threads for CPU execution.
   int num_threads = 4;
+  // Deprecated: prefer `gpu_precision`.
   // If true, forces FP32 precision on GPU instead of FP16.
   bool force_fp32_on_gpu = false;
+  // Optional explicit GPU precision override. When set, takes precedence over
+  // `force_fp32_on_gpu`.
+  std::optional<GpuOptions::Precision> gpu_precision;
   // Patterns for tensor names to be declared as external tensors for GPU
   // (ml_drift).
   std::vector<std::string> external_tensor_patterns;
@@ -112,6 +118,37 @@ absl::StatusOr<OmniEngine::Settings::Backend> ParseOmniBackend(
 // returns
 // - Corresponding `lm::Backend` enum value.
 lm::Backend ToLmBackend(OmniEngine::Settings::Backend backend);
+
+// Parses an optional GPU precision string ("", "fp16", "fp16_32", "fp32",
+// case-insensitive; leading/trailing ASCII whitespace is ignored). Empty string
+// returns `std::nullopt`.
+absl::StatusOr<std::optional<GpuOptions::Precision>> ParseGpuPrecision(
+    absl::string_view precision_str);
+
+// Returns the effective explicit GPU precision override for `settings`:
+// `settings.gpu_precision` if set (and not `kDefault`), otherwise
+// `GpuOptions::Precision::kFp32` when the deprecated
+// `settings.force_fp32_on_gpu` is true, or `std::nullopt` when no override is
+// configured.
+std::optional<GpuOptions::Precision> EffectiveGpuPrecision(
+    const OmniEngine::Settings& settings);
+
+// Resolves the effective GPU precision for a subgraph with precedence:
+// `subgraph_override` > `default_override` > `force_fp32_on_gpu` (`kFp32`) >
+// `default_precision`.
+GpuOptions::Precision ResolveGpuPrecision(
+    std::optional<GpuOptions::Precision> subgraph_override,
+    std::optional<GpuOptions::Precision> default_override,
+    bool force_fp32_on_gpu, GpuOptions::Precision default_precision);
+
+// Resolves the effective GPU precision for `options`, giving explicit
+// `options.gpu_precision` precedence over `options.force_fp32_on_gpu`.
+GpuOptions::Precision ResolveGpuPrecision(const ModelOptions& options);
+
+// Resolves the LLM executor GPU activation data type for `options`
+// (`kFp32` -> `FLOAT32`, `kFp16` / `kFp16WithFp32Accum` -> `FLOAT16`).
+lm::ActivationDataType ResolveGpuActivationDataType(
+    const ModelOptions& options);
 
 // Converts `OmniEngine::Settings` to `ModelOptions` for LM runners.
 //
@@ -383,9 +420,10 @@ absl::StatusOr<size_t> ResolveSignatureArgInputIndex(
     absl::string_view fallback_name = "", absl::string_view signature_key = "");
 
 // Constructs a `ModelOptions` struct with common runner defaults.
-ModelOptions MakeModelOptions(absl::string_view model_dir,
-                              absl::string_view cache_dir, lm::Backend backend,
-                              int num_threads, bool force_fp32_on_gpu = false);
+ModelOptions MakeModelOptions(
+    absl::string_view model_dir, absl::string_view cache_dir,
+    lm::Backend backend, int num_threads, bool force_fp32_on_gpu = false,
+    std::optional<GpuOptions::Precision> gpu_precision = std::nullopt);
 
 // Returns `existing_resources` if non-null, otherwise locates `.litertlm` in
 // `model_path` and opens shared `lm::ModelResources`.
