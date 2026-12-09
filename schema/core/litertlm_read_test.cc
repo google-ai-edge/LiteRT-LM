@@ -14,11 +14,14 @@
 
 #include "schema/core/litertlm_read.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>  // NOLINT: Required for path manipulation.
 #include <fstream>
 #include <ios>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -30,9 +33,13 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
+#include "flatbuffers/buffer.h"  // from @flatbuffers
+#include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/util/memory_mapped_file.h"
 #include "runtime/util/test_utils.h"  // NOLINT
+#include "schema/core/litertlm_header.h"
 #include "schema/core/litertlm_header_schema_generated.h"
 #include "sentencepiece_processor.h"  // from @sentencepiece
 #include "tflite/model_builder.h"  // from @litert
@@ -58,6 +65,49 @@ absl::StatusOr<std::string> ReadFileToString(const std::string& filename) {
   content.assign((std::istreambuf_iterator<char>(input_stream)),
                  (std::istreambuf_iterator<char>()));
   return content;
+}
+
+// The size of the part of a LiteRT-LM file before the header FlatBuffer: the
+// magic number, the version, the padding and the header end offset.
+constexpr uint64_t kHeaderPreambleSize = 32;
+
+// Returns the first bytes of a LiteRT-LM file whose header FlatBuffer is
+// `metadata` and whose header end offset is `header_end_offset`.
+std::string MakeFileHeader(absl::string_view metadata,
+                           uint64_t header_end_offset) {
+  std::string bytes = "LITERTLM";
+  for (uint32_t version : {LITERTLM_MAJOR_VERSION, LITERTLM_MINOR_VERSION,
+                           LITERTLM_PATCH_VERSION}) {
+    bytes.append(reinterpret_cast<const char*>(&version), sizeof(version));
+  }
+  bytes.append(4, '\0');  // Padding.
+  bytes.append(reinterpret_cast<const char*>(&header_end_offset),
+               sizeof(header_end_offset));
+  bytes.append(metadata);
+  return bytes;
+}
+
+// As above, with the header ending at the end of `metadata`.
+std::string MakeFileHeader(absl::string_view metadata) {
+  return MakeFileHeader(metadata, kHeaderPreambleSize + metadata.size());
+}
+
+// Returns the bytes of the FlatBuffer that `builder` has finished.
+std::string FinishedBytes(const flatbuffers::FlatBufferBuilder& builder) {
+  return std::string(reinterpret_cast<const char*>(builder.GetBufferPointer()),
+                     builder.GetSize());
+}
+
+// Returns a header FlatBuffer that has one section.
+std::string MakeMetadataWithOneSection() {
+  flatbuffers::FlatBufferBuilder builder;
+  const flatbuffers::Offset<SectionObject> section = CreateSectionObject(
+      builder, /*items=*/0, /*begin_offset=*/16384, /*end_offset=*/16484,
+      AnySectionDataType_GenericBinaryData);
+  builder.Finish(CreateLiteRTLMMetaData(
+      builder, /*system_metadata=*/0,
+      CreateSectionMetadata(builder, builder.CreateVector(&section, 1))));
+  return FinishedBytes(builder);
 }
 
 TEST(LiteRTLMReadTest, IsLiteRTLMFileValidFile) {
@@ -114,6 +164,96 @@ TEST(LiteRTLMReadTest, HeaderReadIstream) {
   auto entries = system_metadata->entries();
   ASSERT_TRUE(!!entries);         // Ensure entries is not null
   ASSERT_EQ(entries->size(), 2);  // Check the number of key-value pairs.
+}
+
+TEST(LiteRTLMReadTest, HeaderReadVerifiedHeader) {
+  std::istringstream stream(MakeFileHeader(MakeMetadataWithOneSection()));
+
+  LitertlmHeader header;
+  ASSERT_OK(ReadHeaderFromLiteRTLM(stream, &header));
+  ASSERT_NE(header.metadata, nullptr);
+  ASSERT_NE(header.metadata->section_metadata(), nullptr);
+  EXPECT_EQ(header.metadata->section_metadata()->objects()->size(), 1);
+}
+
+TEST(LiteRTLMReadTest, HeaderReadRejectsBytesThatAreNotAFlatBuffer) {
+  // The first 4 bytes of a FlatBuffer are the offset of its root table. Here
+  // that offset is 0xFFFFFFFF, far outside the 64-byte header.
+  std::istringstream stream(MakeFileHeader(std::string(64, '\xff')));
+
+  LitertlmHeader header;
+  absl::Status status = ReadHeaderFromLiteRTLM(stream, &header);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(status.message(), ::testing::HasSubstr("FlatBuffer is corrupt"));
+}
+
+TEST(LiteRTLMReadTest, HeaderReadRejectsVectorLengthPastEndOfHeader) {
+  std::string metadata = MakeMetadataWithOneSection();
+  // A FlatBuffers vector starts with its length. Overwrite the length of the
+  // section vector with one that extends the vector far past the end of the
+  // header.
+  const auto* sections =
+      GetLiteRTLMMetaData(metadata.data())->section_metadata()->objects();
+  const size_t length_offset =
+      reinterpret_cast<const char*>(sections) - metadata.data();
+  const uint32_t oversized_length = 0x7FFFFFFF;
+  std::memcpy(&metadata[length_offset], &oversized_length,
+              sizeof(oversized_length));
+  std::istringstream stream(MakeFileHeader(metadata));
+
+  LitertlmHeader header;
+  absl::Status status = ReadHeaderFromLiteRTLM(stream, &header);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(status.message(), ::testing::HasSubstr("FlatBuffer is corrupt"));
+}
+
+TEST(LiteRTLMReadTest, HeaderReadRejectsMissingSectionMetadata) {
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(CreateLiteRTLMMetaData(builder));
+  std::istringstream stream(MakeFileHeader(FinishedBytes(builder)));
+
+  LitertlmHeader header;
+  absl::Status status = ReadHeaderFromLiteRTLM(stream, &header);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(status.message(),
+              ::testing::HasSubstr("section metadata is missing"));
+}
+
+TEST(LiteRTLMReadTest, HeaderReadRejectsMaxUint64HeaderEndOffset) {
+  // The header end offset is UINT64_MAX, and no header bytes follow.
+  std::istringstream stream(
+      MakeFileHeader(/*metadata=*/"", std::numeric_limits<uint64_t>::max()));
+
+  LitertlmHeader header;
+  absl::Status status = ReadHeaderFromLiteRTLM(stream, &header);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(status.message(), ::testing::HasSubstr("header is too large"));
+}
+
+TEST(LiteRTLMReadTest, HeaderReadRejectsHeaderAboveTheSizeLimit) {
+  // The header end offset claims a header of 64 MiB + 1 byte, which is small
+  // enough for a FlatBuffer but above the limit of the reader.
+  std::istringstream stream(MakeFileHeader(
+      /*metadata=*/"", kHeaderPreambleSize + uint64_t{64} * 1024 * 1024 + 1));
+
+  LitertlmHeader header;
+  absl::Status status = ReadHeaderFromLiteRTLM(stream, &header);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(status.message(), ::testing::HasSubstr("header is too large"));
+}
+
+TEST(LiteRTLMReadTest, HeaderReadRejectsFileShorterThanItsHeader) {
+  // The header end offset claims a 32 MiB header, which is within the limit,
+  // but only a few header bytes follow.
+  std::istringstream stream(MakeFileHeader(
+      /*metadata=*/"abcd", kHeaderPreambleSize + uint64_t{32} * 1024 * 1024));
+
+  LitertlmHeader header;
+  absl::Status status = ReadHeaderFromLiteRTLM(stream, &header);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInternal);
+  EXPECT_THAT(status.message(),
+              ::testing::HasSubstr("Failed to read header data"));
+  EXPECT_EQ(header.metadata, nullptr);
 }
 
 TEST(LiteRTLMReadTest, TokenizerRead) {
