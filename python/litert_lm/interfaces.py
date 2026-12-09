@@ -437,7 +437,10 @@ class AbstractEngine(abc.ABC):
 
   Attributes:
       model_path: Path to the model file.
-      backend: The hardware backend used for inference.
+      backend: The hardware backend used for inference. If None (the default),
+        the engine chooses: CPU on desktop. See
+        `ModelInfo.supported_backends_for_modality` for the backends a model
+        supports.
       max_num_tokens: Maximum number of tokens for the KV cache. If None, use
         the engine/model's default.
       max_num_images: Maximum number of images that can be processed in a single
@@ -495,7 +498,7 @@ class AbstractEngine(abc.ABC):
   """
 
   model_path: str
-  backend: Backend
+  backend: Backend | None = None
   max_num_tokens: int | None = None
   max_num_images: int | None = None
   cache_dir: str | None = None

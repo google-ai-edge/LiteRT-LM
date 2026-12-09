@@ -115,6 +115,33 @@ class EmbeddingEngineTest(parameterized.TestCase):
     finally:
       engine.close()
 
+  def test_compute_embedding_without_backend_lets_engine_choose(self):
+    mock_create_checked = self.enter_context(
+        mock.patch.object(
+            litert_lm.embedding_engine,
+            "create_checked",
+            autospec=True,
+            side_effect=litert_lm.embedding_engine.create_checked,
+        )
+    )
+
+    engine = litert_lm.EmbeddingEngine(model_path=self.model_path)
+    try:
+      self.assertIsNone(engine.backend)
+      # The C API receives NULL, so the engine picks its default backend (CPU).
+      mock_create_checked.assert_any_call(
+          mock.ANY,
+          "litert_lm_embedding_engine_settings_create",
+          self.model_path,
+          None,
+          None,
+          None,
+      )
+      response = engine.compute_embedding(contents="'s")
+      self.assertNotEmpty(response.embedding)
+    finally:
+      engine.close()
+
   def test_compute_embedding_with_cpu_thread_count(self):
     engine = litert_lm.EmbeddingEngine(
         model_path=self.model_path,

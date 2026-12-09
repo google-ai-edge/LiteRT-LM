@@ -1380,6 +1380,32 @@ class EngineTest(LiteRtLmTestBase):
       )
       self.assertIsInstance(engine.backend, litert_lm.Backend.CPU)
 
+  def test_engine_init_without_backend_lets_engine_choose(self):
+    mock_create_checked = self.enter_context(
+        mock.patch.object(
+            litert_lm.engine,
+            "create_checked",
+            autospec=True,
+            side_effect=litert_lm.engine.create_checked,
+        )
+    )
+
+    with litert_lm.Engine(
+        self.model_path, max_num_tokens=10, cache_dir=":nocache"
+    ) as engine:
+      self.assertIsNone(engine.backend)
+      # The C API receives NULL, so the engine picks its default backend (CPU).
+      mock_create_checked.assert_any_call(
+          mock.ANY,
+          "litert_lm_engine_settings_create",
+          self.model_path,
+          None,
+          None,
+          None,
+      )
+      with engine.create_conversation() as conversation:
+        self.assertIsNotNone(conversation)
+
   def test_sampler_config_validation(self):
     # Invalid top_k
     with self.assertRaisesRegex(ValueError, "top_k should be positive"):

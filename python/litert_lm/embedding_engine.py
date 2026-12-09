@@ -226,7 +226,7 @@ class EmbeddingEngine:
   def __init__(
       self,
       model_path: str,
-      backend: interfaces.Backend = interfaces.Backend.CPU(),
+      backend: interfaces.Backend | None = None,
       vision_backend: interfaces.Backend | None = None,
       audio_backend: interfaces.Backend | None = None,
       cache_dir: str | None = None,
@@ -252,7 +252,8 @@ class EmbeddingEngine:
         self._lib,
         "litert_lm_embedding_engine_settings_create",
         self._model_path,
-        self._backend.get_name(),
+        # None lets the engine choose its default backend.
+        (self._backend.get_name() if self._backend is not None else None),
         (self._vision_backend.get_name() if self._vision_backend else None),
         (self._audio_backend.get_name() if self._audio_backend else None),
     )
@@ -338,7 +339,8 @@ class EmbeddingEngine:
     return self._model_path
 
   @property
-  def backend(self) -> interfaces.Backend:
+  def backend(self) -> interfaces.Backend | None:
+    """The main backend, or None if the engine chooses it (CPU on desktop)."""
     return self._backend
 
   @property

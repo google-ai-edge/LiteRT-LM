@@ -61,9 +61,7 @@ class Engine(interfaces.AbstractEngine):
   def __init__(
       self,
       model_path: str,
-      backend: (
-          interfaces.Backend | type[interfaces.Backend]
-      ) = interfaces.Backend.CPU(),
+      backend: interfaces.Backend | type[interfaces.Backend] | None = None,
       max_num_tokens: int | None = None,
       max_num_images: int | None = None,
       cache_dir: str | None = None,
@@ -130,7 +128,8 @@ class Engine(interfaces.AbstractEngine):
         self._lib,
         "litert_lm_engine_settings_create",
         self.model_path,
-        self.backend.get_name(),
+        # None lets the engine choose its default backend.
+        (self.backend.get_name() if self.backend is not None else None),
         (self.vision_backend.get_name() if self.vision_backend else None),
         (self.audio_backend.get_name() if self.audio_backend else None),
     )
