@@ -852,17 +852,16 @@ TEST(EngineCTest, SetHeadChunkedAttentionMib) {
   auto default_config = settings->settings->GetMainExecutorSettings()
                             .GetBackendConfig<litert::lm::GpuArtisanConfig>();
   ASSERT_OK(default_config);
-  EXPECT_EQ(default_config->head_chunked_attention_mib, -1);
+  EXPECT_EQ(default_config->head_chunked_attention_mib, 0);
 
   EXPECT_EQ(
       litert_lm_experimental_engine_settings_set_head_chunked_attention_mib(
-          settings.get(), 0),
+          settings.get(), -1),
       kLiteRtLmStatusOk);
-  auto config_default_on =
-      settings->settings->GetMainExecutorSettings()
-          .GetBackendConfig<litert::lm::GpuArtisanConfig>();
-  ASSERT_OK(config_default_on);
-  EXPECT_EQ(config_default_on->head_chunked_attention_mib, 0);
+  auto config_off = settings->settings->GetMainExecutorSettings()
+                        .GetBackendConfig<litert::lm::GpuArtisanConfig>();
+  ASSERT_OK(config_off);
+  EXPECT_EQ(config_off->head_chunked_attention_mib, -1);
 
   EXPECT_EQ(
       litert_lm_experimental_engine_settings_set_head_chunked_attention_mib(
@@ -875,12 +874,12 @@ TEST(EngineCTest, SetHeadChunkedAttentionMib) {
 
   EXPECT_EQ(
       litert_lm_experimental_engine_settings_set_head_chunked_attention_mib(
-          settings.get(), -1),
+          settings.get(), 0),
       kLiteRtLmStatusOk);
-  auto config_off = settings->settings->GetMainExecutorSettings()
-                        .GetBackendConfig<litert::lm::GpuArtisanConfig>();
-  ASSERT_OK(config_off);
-  EXPECT_EQ(config_off->head_chunked_attention_mib, -1);
+  auto config_auto = settings->settings->GetMainExecutorSettings()
+                         .GetBackendConfig<litert::lm::GpuArtisanConfig>();
+  ASSERT_OK(config_auto);
+  EXPECT_EQ(config_auto->head_chunked_attention_mib, 0);
 }
 
 TEST(EngineCTest, SetKvCacheType) {

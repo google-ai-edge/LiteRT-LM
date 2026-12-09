@@ -116,7 +116,7 @@ export class LitertLmSettingsEditor extends LitElement {
     enable_external_embeddings: false,
     use_submodel: false,
     use_autosized_ringbuffers: false,
-    head_chunked_attention_mib: -1,
+    head_chunked_attention_mib: 0,
     kv_cache_type: KvCacheType.DEFAULT,
   };
 
@@ -512,7 +512,7 @@ export class LitertLmSettingsEditor extends LitElement {
               this.gpuArtisanConfig.head_chunked_attention_mib = val;
               this.requestUpdate();
             },
-            'Target size in MiB for splitting prefill attention scores across query-head chunks (-1 = off, 0 = 768 MiB default, > 0 = custom MiB).')}
+            'Target size in MiB for splitting prefill attention scores across query-head chunks (-1 = off, 0 = auto, > 0 = custom MiB).')}
       <div class="config-field ${
         isChanged(config, loaded, 'kv_cache_type') ? 'changed' : ''}"
         title="KV cache quantization type on global attention layers when static range quantization is not used.">

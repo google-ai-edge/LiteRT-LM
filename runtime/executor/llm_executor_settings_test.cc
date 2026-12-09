@@ -207,7 +207,7 @@ GpuArtisanConfig CreateGpuArtisanConfig() {
 
 TEST(LlmExecutorConfigTest, GpuArtisanConfig) {
   GpuArtisanConfig default_config;
-  EXPECT_EQ(default_config.head_chunked_attention_mib, -1);
+  EXPECT_EQ(default_config.head_chunked_attention_mib, 0);
   EXPECT_EQ(default_config.kv_cache_type, KvCacheType::DEFAULT);
   EXPECT_EQ(default_config.num_draft_tokens, 0);
 

@@ -117,9 +117,10 @@ struct GpuArtisanConfig {
 
   // Target size in MiB for splitting multi-token GQA prefill attention scores
   // across query-head chunks to reduce peak intermediate score buffer size.
-  // Negative values disable chunking, 0 uses the default target (768 MiB), and
-  // positive values specify the per-chunk target size in MiB.
-  int32_t head_chunked_attention_mib = -1;
+  // Negative values disable chunking, 0 (default) autosizes up to 768 MiB based
+  // on available GPU memory (using 768 MiB when GPU memory is unknown), and
+  // positive values specify an explicit per-chunk target in MiB.
+  int32_t head_chunked_attention_mib = 0;
 
   // KV cache quantization type on global attention layers for supported models
   // when static range quantization is not used.

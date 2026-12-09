@@ -283,9 +283,10 @@ def common_inference_options(f):
       help=(
           "Target size in MiB for splitting prefill attention scores across"
           " query-head chunks on supported GPU models. Negative values disable"
-          " chunking, 0 uses the default target (768 MiB), and positive values"
-          " set the target size in MiB. Note: This option is experimental and"
-          " may change or be removed."
+          " chunking, 0 (default) autosizes up to 768 MiB based on available"
+          " GPU memory (using 768 MiB when unknown), and positive values set"
+          " the target size in MiB. Note: This option is experimental and may"
+          " change or be removed."
       ),
   )(f)
   f = click.option(

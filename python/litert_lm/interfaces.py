@@ -468,8 +468,9 @@ class AbstractEngine(abc.ABC):
         instant rewinding at higher memory cost.
       head_chunked_attention_mib: Experimental. Target size in MiB for splitting
         multi-token GQA prefill attention scores across query-head chunks on
-        supported GPU models. Negative values disable chunking, 0 uses the
-        default target (768 MiB), and positive values set the target size in
+        supported GPU models. Negative values disable chunking, 0 (default)
+        autosizes up to 768 MiB based on available GPU memory (using 768 MiB
+        when GPU memory is unknown), and positive values set the target size in
         MiB. If None, use the native engine's default.
       kv_cache_type: Experimental. KV cache quantization type
         (`KvCacheType.DEFAULT` or `KvCacheType.INT8`) on global attention layers
@@ -1089,8 +1090,9 @@ class AbstractBenchmark(abc.ABC):
         instant rewinding at higher memory cost.
       head_chunked_attention_mib: Experimental. Target size in MiB for splitting
         multi-token GQA prefill attention scores across query-head chunks on
-        supported GPU models. Negative values disable chunking, 0 uses the
-        default target (768 MiB), and positive values set the target size in
+        supported GPU models. Negative values disable chunking, 0 (default)
+        autosizes up to 768 MiB based on available GPU memory (using 768 MiB
+        when GPU memory is unknown), and positive values set the target size in
         MiB. If None, use the native engine's default.
       kv_cache_type: Experimental. KV cache quantization type
         (`KvCacheType.DEFAULT` or `KvCacheType.INT8`) on global attention layers

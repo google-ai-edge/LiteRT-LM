@@ -159,7 +159,7 @@ describe('EngineSettings', () => {
          enable_external_embeddings: false,
          use_submodel: false,
          use_autosized_ringbuffers: false,
-         head_chunked_attention_mib: -1,
+         head_chunked_attention_mib: 0,
          kv_cache_type: KvCacheType.DEFAULT,
        });
        expect(omittedBackendConfig).toEqual(omittedMain);
