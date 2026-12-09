@@ -21,8 +21,10 @@
 
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/cc/litert_environment.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/model_resources.h"
 #include "omni/base/stage.h"
@@ -30,17 +32,39 @@
 #include "omni/text2image/prompt_source.h"
 #include "omni/text2image/text2image_session.h"
 #include "runtime/executor/executor_settings_base.h"
+#include "runtime/proto/text2image_metadata.pb.h"
 
 namespace litert::omni::text2image {
 
+// Effective per-subgraph GPU precisions for FLUX.2. By default `text_encoder`
+// and `vae` run in pure FP16 while `dit` uses FP32.
+struct Flux2ResolvedGpuPrecisions {
+  GpuOptions::Precision textenc = GpuOptions::Precision::kFp16;
+  GpuOptions::Precision dit = GpuOptions::Precision::kFp32;
+  GpuOptions::Precision vae = GpuOptions::Precision::kFp16;
+};
+
+// Resolves effective per-subgraph GPU precisions for FLUX.2 from `config` and
+// optional embedded `.litertlm` `embedded_metadata` (used as stage defaults
+// when non-null).
+absl::StatusOr<Flux2ResolvedGpuPrecisions> ResolveFlux2GpuPrecisionsForTesting(
+    const Flux2ModelConfig& config,
+    const lm::proto::Text2ImageMetadata* absl_nullable embedded_metadata =
+        nullptr);
+
 // Compiles and populates all FLUX.2 LiteRT models (`textenc`, `dit`, `vae_dec`)
-// into shared `ModelResources`.
+// into shared `ModelResources`. When `use_embedded_precision_defaults` is true
+// (default for direct callers), raw embedded container precision metadata
+// supplies per-stage defaults; session factories backed by OmniRegistry's
+// merged metadata pass false so cleared or overridden embedded precision fields
+// are neither resurrected nor re-parsed.
 absl::Status InitFlux2Resources(Flux2ModelConfig& config,
                                 absl::string_view model_folder,
                                 absl::string_view cache_dir,
                                 lm::Backend backend, int num_threads,
                                 ::litert::Environment& env,
-                                ModelResources& resources);
+                                ModelResources& resources,
+                                bool use_embedded_precision_defaults = true);
 
 // Instantiates all stage components for a FLUX.2 image generation inference
 // session.

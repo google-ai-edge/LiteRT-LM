@@ -12,21 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "omni/text2image/bonsai_flux2.h"
+
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/flags/flag.h"  // from @com_google_absl
 #include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/model_resources.h"
 #include "omni/base/model_utils.h"
@@ -40,6 +46,16 @@
 #include "runtime/proto/image_gen_model_type.pb.h"
 #include "runtime/proto/text2image_metadata.pb.h"
 
+ABSL_FLAG(std::string, bonsai_flux2_textenc_gpu_precision, "",
+          "Optional GPU precision override for Bonsai-FLUX.2 text encoder "
+          "('', 'fp16', 'fp16_32', 'fp32').");
+ABSL_FLAG(std::string, bonsai_flux2_dit_gpu_precision, "",
+          "Optional GPU precision override for Bonsai-FLUX.2 DiT denoiser "
+          "('', 'fp16', 'fp16_32', 'fp32').");
+ABSL_FLAG(std::string, bonsai_flux2_vae_gpu_precision, "",
+          "Optional GPU precision override for Bonsai-FLUX.2 VAE decoder "
+          "('', 'fp16', 'fp16_32', 'fp32').");
+
 namespace litert::omni::text2image {
 namespace {
 
@@ -49,14 +65,60 @@ constexpr absl::string_view kModelNames[] = {
     "flux2",
 };
 
+absl::Status ApplyPrecisionFlag(absl::string_view flag_value,
+                                std::optional<GpuOptions::Precision>& target) {
+  ABSL_ASSIGN_OR_RETURN(std::optional<GpuOptions::Precision> parsed,
+                        ParseGpuPrecision(flag_value));
+  if (parsed.has_value()) {
+    target = *parsed;
+  }
+  return absl::OkStatus();
+}
+
 lm::proto::Text2ImageMetadata ResolveMetadata(
     const MessageLite* absl_nullable metadata) {
   lm::proto::Text2ImageMetadata resolved;
   if (metadata != nullptr) {
     resolved.CheckTypeAndMergeFrom(*metadata);
   }
-  resolved.mutable_image_gen_model_type()->mutable_bonsai_flux2();
+  if (!resolved.image_gen_model_type().has_flux2_klein()) {
+    resolved.mutable_image_gen_model_type()->mutable_bonsai_flux2();
+  }
   return resolved;
+}
+
+absl::StatusOr<Flux2ModelConfig> ResolveBonsaiFlux2Config(
+    const lm::proto::Text2ImageMetadata& resolved_metadata,
+    const OmniEngine::Settings& settings) {
+  Flux2ModelConfig config;
+  // Precedence: CLI flag > `EffectiveGpuPrecision(settings)` > merged
+  // metadata proto > model default (textenc=fp16, vae=fp16, dit=fp32).
+  const auto& model_type = resolved_metadata.image_gen_model_type();
+  if (model_type.has_flux2_klein()) {
+    ABSL_RETURN_IF_ERROR(
+        PopulateFlux2ConfigFromProto(model_type.flux2_klein(), config));
+  } else {
+    ABSL_RETURN_IF_ERROR(
+        PopulateFlux2ConfigFromProto(model_type.bonsai_flux2(), config));
+  }
+  if (const std::optional<GpuOptions::Precision> settings_precision =
+          EffectiveGpuPrecision(settings);
+      settings_precision.has_value()) {
+    config.gpu_precision = *settings_precision;
+    config.textenc_gpu_precision.reset();
+    config.dit_gpu_precision.reset();
+    config.vae_gpu_precision.reset();
+  }
+  ABSL_RETURN_IF_ERROR(ApplyPrecisionFlag(
+      absl::GetFlag(FLAGS_bonsai_flux2_textenc_gpu_precision),
+      config.textenc_gpu_precision));
+  ABSL_RETURN_IF_ERROR(
+      ApplyPrecisionFlag(absl::GetFlag(FLAGS_bonsai_flux2_dit_gpu_precision),
+                         config.dit_gpu_precision));
+  ABSL_RETURN_IF_ERROR(
+      ApplyPrecisionFlag(absl::GetFlag(FLAGS_bonsai_flux2_vae_gpu_precision),
+                         config.vae_gpu_precision));
+  return config;
 }
 
 absl::StatusOr<std::unique_ptr<OmniSessionFactory>>
@@ -71,9 +133,9 @@ GetBonsaiFlux2SessionFactory(
         absl::StrCat("Unexpected model_name: ", model_name));
   }
   lm::proto::Text2ImageMetadata resolved_metadata = ResolveMetadata(metadata);
-  Flux2ModelConfig config;
-  PopulateFlux2ConfigFromProto(
-      resolved_metadata.image_gen_model_type().bonsai_flux2(), config);
+  ABSL_ASSIGN_OR_RETURN(
+      Flux2ModelConfig config,
+      ResolveBonsaiFlux2Config(resolved_metadata, settings));
 
   auto shared_env = std::make_shared<Environment>(std::move(env));
   auto resources = std::make_shared<ModelResources>(shared_env);
@@ -91,7 +153,8 @@ GetBonsaiFlux2SessionFactory(
   const int num_threads = settings.num_threads > 0 ? settings.num_threads : 4;
   LITERT_RETURN_IF_ERROR(InitFlux2Resources(
       config, settings.model_path, settings.cache_dir,
-      ToLmBackend(settings.backend), num_threads, *shared_env, *resources));
+      ToLmBackend(settings.backend), num_threads, *shared_env, *resources,
+      /*use_embedded_precision_defaults=*/false));
 
   LeasedText2ImageSessionOptions lease_options{
       .model_display_name = "Bonsai-FLUX.2",
@@ -122,4 +185,11 @@ GetBonsaiFlux2SessionFactory(
 }();
 
 }  // namespace
+
+absl::StatusOr<Flux2ModelConfig> ResolveBonsaiFlux2ConfigForTesting(
+    const lm::proto::Text2ImageMetadata& metadata,
+    const OmniEngine::Settings& settings) {
+  return ResolveBonsaiFlux2Config(ResolveMetadata(&metadata), settings);
+}
+
 }  // namespace litert::omni::text2image
