@@ -26,6 +26,7 @@
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 
 namespace litert::lm {
 
@@ -128,6 +129,59 @@ enum class DeviceTensorBufferCopyBackend {
 //   none was set).
 DeviceTensorBufferCopyFn RegisterDeviceTensorBufferCopyFn(
     DeviceTensorBufferCopyBackend backend, DeviceTensorBufferCopyFn copy_fn);
+
+// Describes a single byte-range copy between two TensorBuffers of the same
+// buffer type and device layout (for example, rolling-state rollback blits).
+struct TensorBufferRegionCopy {
+  const litert::TensorBuffer* src = nullptr;
+  size_t src_offset = 0;
+  litert::TensorBuffer* dst = nullptr;
+  size_t dst_offset = 0;
+  size_t size = 0;
+};
+
+// TODO: b/582556349 - Replace with a LiteRT batched region-copy API once
+// LiteRT provides one, and remove this registry and `:metal_tensor_buffer_copy`
+// instead of maintaining GPU-to-GPU region copies in LiteRT-LM.
+//
+// Callback that executes a batch of byte-range copies on the device owned by
+// `env` without a host-memory round trip.
+//
+// returns: true when all device copies succeeded, false when the caller should
+//   fall back to a locked host-memory copy, or an error status on failure.
+using DeviceTensorBufferRegionCopyFn =
+    absl::StatusOr<bool> (*)(const litert::Environment& env,
+                             absl::Span<const TensorBufferRegionCopy> copies);
+
+// Registers (or clears when `copy_fn` is nullptr) the callback used by
+// `CopyTensorBufferRegions` to copy byte ranges between `TensorBuffer`s of the
+// given GPU memory `backend` on the device. Backend implementations (e.g.
+// `:metal_tensor_buffer_copy`) register themselves when linked.
+DeviceTensorBufferRegionCopyFn RegisterDeviceTensorBufferRegionCopyFn(
+    DeviceTensorBufferCopyBackend backend,
+    DeviceTensorBufferRegionCopyFn copy_fn);
+
+// Returns true when `CopyTensorBufferRegions` can copy buffers of `buffer_type`
+// safely and without lossy host-staging round trips for speculative rolling-
+// state rollback:
+//   - `kHostMemory` (direct CPU memcpy/memmove), or
+//   - Metal buffer types (`kMetalBuffer`, `kMetalBufferFp16`,
+//     `kMetalBufferPacked`, including PHWC4-padded same-type device copies)
+//     when a `kMetal` `DeviceTensorBufferRegionCopyFn` is registered.
+bool SupportsFastRollingStateCopy(litert::TensorBufferType buffer_type);
+
+// Copies `copies[i].size` bytes from `copies[i].src` at `copies[i].src_offset`
+// to `copies[i].dst` at `copies[i].dst_offset`.
+//
+// All entries are validated up front before mutating any destination buffer.
+// When all entries share a GPU memory backend with a registered
+// `DeviceTensorBufferRegionCopyFn`, that callback runs as a single batch;
+// non-OK statuses from the callback propagate immediately, while returning
+// `false` falls back to locked host-memory copies (which require `Size() ==
+// PackedSize()` on every non-empty entry).
+absl::Status CopyTensorBufferRegions(
+    const litert::Environment& env,
+    absl::Span<const TensorBufferRegionCopy> copies);
 
 // Struct to hold a TensorBuffer and a boolean indicating if the buffer is
 // wrapped around existing memory or if it owns the memory.
