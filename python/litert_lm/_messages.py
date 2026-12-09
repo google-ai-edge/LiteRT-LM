@@ -36,7 +36,14 @@ class Role(enum.Enum):
 
 @dataclasses.dataclass
 class ToolCall:
-  """Tool call returned by the model."""
+  """Tool call returned by the model.
+
+  Attributes:
+    name: The name of the tool to call.
+    arguments: The arguments to call the tool with, by parameter name.
+    id: The ID of the tool call, if the model provides one.
+    type: The type of the tool call, "function" by default.
+  """
 
   name: str
   arguments: dict[str, Any]
@@ -44,6 +51,7 @@ class ToolCall:
   type: str = "function"
 
   def to_json(self) -> dict[str, Any]:
+    """Returns the tool call as a JSON-serializable dict."""
     res: dict[str, Any] = {
         "type": self.type,
         "function": {
@@ -74,12 +82,17 @@ class Content(abc.ABC):
 
   @abc.abstractmethod
   def to_json(self) -> dict[str, Any]:
+    """Returns the content as a JSON-serializable content item dict."""
     raise NotImplementedError
 
 
 @dataclasses.dataclass
 class Text(Content):
-  """Text content."""
+  """Text content.
+
+  Attributes:
+    text: The text.
+  """
 
   text: str
 
@@ -92,7 +105,11 @@ class Text(Content):
 
 @dataclasses.dataclass
 class ImageBytes(Content):
-  """Image provided as raw bytes."""
+  """Image provided as raw bytes.
+
+  Attributes:
+    bytes: The encoded image bytes (e.g. JPEG or PNG).
+  """
 
   bytes: bytes
 
@@ -105,7 +122,11 @@ class ImageBytes(Content):
 
 @dataclasses.dataclass
 class ImageFile(Content):
-  """Image provided by a file."""
+  """Image provided by a file.
+
+  Attributes:
+    absolute_path: Absolute path of the image file.
+  """
 
   absolute_path: str
 
@@ -115,7 +136,11 @@ class ImageFile(Content):
 
 @dataclasses.dataclass
 class AudioBytes(Content):
-  """Audio provided as raw bytes."""
+  """Audio provided as raw bytes.
+
+  Attributes:
+    bytes: The encoded audio bytes (e.g. WAV).
+  """
 
   bytes: bytes
 
@@ -128,7 +153,11 @@ class AudioBytes(Content):
 
 @dataclasses.dataclass
 class AudioFile(Content):
-  """Audio provided by a file."""
+  """Audio provided by a file.
+
+  Attributes:
+    absolute_path: Absolute path of the audio file.
+  """
 
   absolute_path: str
 
@@ -138,7 +167,12 @@ class AudioFile(Content):
 
 @dataclasses.dataclass
 class ToolResponse(Content):
-  """Tool response provided by the user."""
+  """Tool response provided by the user.
+
+  Attributes:
+    name: The name of the tool that produced the response.
+    response: The result of the tool call. Must be JSON-serializable.
+  """
 
   name: str
   response: Any
@@ -313,6 +347,7 @@ class Contents(list[Content]):
     return self
 
   def to_json(self) -> list[dict[str, Any]]:
+    """Returns the contents as a list of JSON-serializable content items."""
     return [c.to_json() for c in self]
 
   def __str__(self) -> str:
@@ -563,6 +598,7 @@ class Message(dict[str, Any]):
     super().update(new_dict)
 
   def to_json(self) -> dict[str, Any]:
+    """Returns the message as a JSON-serializable dict."""
     self._sync_dict()
     return dict(super().items())
 

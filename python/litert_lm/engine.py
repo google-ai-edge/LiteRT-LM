@@ -349,6 +349,7 @@ class Engine(interfaces.AbstractEngine):
         )
 
   def close(self):
+    """Deletes the native engine. Calling it again has no effect."""
     if hasattr(self, "_engine_ptr") and self._engine_ptr and self._lib:
       try:
         self._lib.litert_lm_engine_delete(self._engine_ptr)

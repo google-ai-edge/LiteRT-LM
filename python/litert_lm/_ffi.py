@@ -77,6 +77,8 @@ class SpeculativeDecodingMode(enum.IntEnum):
 
 
 class LiteRtLmModality(enum.IntEnum):
+  """Input modality of a model, e.g. to query `ModelInfo` per modality."""
+
   TEXT = 0
   VISION = 1
   AUDIO = 2
@@ -84,6 +86,8 @@ class LiteRtLmModality(enum.IntEnum):
 
 
 class LiteRtLmNpuBrand(enum.IntEnum):
+  """Brand of the NPU that a model is compiled for."""
+
   UNKNOWN = 0
   QUALCOMM = 1
   GOOGLE_TENSOR = 2
@@ -93,6 +97,8 @@ class LiteRtLmNpuBrand(enum.IntEnum):
 
 
 class LiteRtLmBackendType(enum.IntEnum):
+  """Type of hardware backend that a model supports."""
+
   UNSPECIFIED = 0
   CPU = 1
   GPU = 2
@@ -100,6 +106,8 @@ class LiteRtLmBackendType(enum.IntEnum):
 
 
 class LiteRtLmModelType(enum.IntEnum):
+  """Type of a model: a generative LLM or an embedding model."""
+
   UNKNOWN = 0
   LLM = 1
   EMBEDDING = 2
@@ -119,6 +127,11 @@ STREAM_CALLBACK_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
 
 
 class LogSeverity(enum.IntEnum):
+  """Severity of native library logs, for `set_min_log_severity`.
+
+  `SILENT` disables all logs.
+  """
+
   VERBOSE = 0
   DEBUG = 1
   INFO = 2
@@ -169,6 +182,12 @@ class LiteRtLmConstraintType(enum.IntEnum):
 
 
 class LiteRtLmConstraintProviderType(enum.IntEnum):
+  """Provider of constrained decoding, for `ConstrainedDecodingConfig`.
+
+  `NONE` uses the conversation's default provider. `LL_GUIDANCE` uses
+  LLGuidance, which `ResponseFormat` requires.
+  """
+
   NONE = 0
   LL_GUIDANCE = 1
 

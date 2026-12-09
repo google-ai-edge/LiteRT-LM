@@ -116,6 +116,7 @@ class Conversation(interfaces.AbstractConversation):
     self._current_callback = None
 
   def close(self):
+    """Deletes the native conversation. Calling it again has no effect."""
     if hasattr(self, "_ptr") and self._ptr and self._lib:
       try:
         self._lib.litert_lm_conversation_delete(self._ptr)

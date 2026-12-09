@@ -44,6 +44,7 @@ class Session(interfaces.AbstractSession):
     self._current_callback = None
 
   def close(self):
+    """Deletes the native session. Calling it again has no effect."""
     if hasattr(self, "_ptr") and self._ptr and self._lib:
       try:
         self._lib.litert_lm_session_delete(self._ptr)

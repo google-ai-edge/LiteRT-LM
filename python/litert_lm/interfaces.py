@@ -643,10 +643,19 @@ class AbstractEngine(abc.ABC):
 class ResponseFormat:
   """Response format for constrained decoding.
 
-  Currently supports JSON Schema and Regex.
+  Currently supports JSON Schema and Regex. Create one with `json()` or
+  `regex()`.
+
+  Attributes:
+    type: The kind of constraint, a `ResponseFormat.Type` value.
+    schema_or_pattern: The JSON schema string if `type` is
+      `ResponseFormat.Type.JSON_OBJECT`, or the regex pattern if `type` is
+      `ResponseFormat.Type.REGEX`.
   """
 
   class Type:
+    """The kinds of response format constraints."""
+
     NONE = 0
     REGEX = 1
     JSON_OBJECT = 2

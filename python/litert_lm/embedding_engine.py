@@ -336,6 +336,7 @@ class EmbeddingEngine:
 
   @property
   def model_path(self) -> str:
+    """Returns the path of the model file."""
     return self._model_path
 
   @property
@@ -345,14 +346,17 @@ class EmbeddingEngine:
 
   @property
   def vision_backend(self) -> interfaces.Backend | None:
+    """Returns the hardware backend used for vision encoding, if any."""
     return self._vision_backend
 
   @property
   def audio_backend(self) -> interfaces.Backend | None:
+    """Returns the hardware backend used for audio encoding, if any."""
     return self._audio_backend
 
   @property
   def cache_dir(self) -> str | None:
+    """Returns the directory for compiled model artifacts, or None if unset."""
     return self._cache_dir
 
   @property
@@ -511,9 +515,11 @@ class EmbeddingEngine:
       self._engine_ptr = None
 
   def __enter__(self) -> EmbeddingEngine:
+    """Returns the engine, to use it as a context manager."""
     return self
 
   def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    """Closes the engine."""
     self.close()
 
   def __del__(self) -> None:
