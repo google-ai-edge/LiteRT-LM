@@ -610,6 +610,10 @@ export declare interface Conversation extends Deletable {
       visualTokenBudget: number): Promise<WasmResult<void>>;
   getHistory(): string;
   getTokenCount(): WasmResult<number>;
+  renderMessageIntoString(
+      messageJson: string, blobs: Uint8Array[],
+      extraContextJson: string): WasmResult<string>;
+  renderPrefaceIntoString(extraContextJson: string): WasmResult<string>;
   getBenchmarkInfo(): BenchmarkInfo;
   cancelProcess(): void;
   clone(): WasmResult<Conversation>;

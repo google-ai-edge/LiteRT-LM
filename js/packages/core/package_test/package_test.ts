@@ -136,5 +136,22 @@ describe('@litert-lm/core package', () => {
            await conversation.close();
          }
        });
+
+    it('renders preface and messages into strings without mutating history',
+       async () => {
+         const conversation = await engine.createConversation(
+             {systemMessage: 'You are concise.'});
+         try {
+           const preface = await conversation.renderPrefaceIntoString();
+           expect(preface).toContain('You are concise.');
+
+           const rendered =
+               await conversation.renderMessageIntoString('Hello world');
+           expect(rendered).toContain('Hello world');
+           expect(await conversation.getHistory()).toEqual([]);
+         } finally {
+           await conversation.close();
+         }
+       });
   });
 });

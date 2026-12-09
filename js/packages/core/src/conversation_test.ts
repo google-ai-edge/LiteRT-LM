@@ -39,7 +39,8 @@ describe('Conversation', () => {
   beforeEach(() => {
     mockWasmConversation = jasmine.createSpyObj('WasmConversation', [
       'sendMessage', 'sendMessageAsync', 'getHistory', 'getTokenCount',
-      'getBenchmarkInfo', 'cancelProcess', 'delete', 'clone'
+      'renderMessageIntoString', 'renderPrefaceIntoString', 'getBenchmarkInfo',
+      'cancelProcess', 'delete', 'clone'
     ]);
 
     mockWasmEngine = jasmine.createSpyObj('WasmEngine', ['waitUntilDone']);
@@ -149,6 +150,54 @@ describe('Conversation', () => {
        await expectAsync(reader.read())
            .toBeRejectedWithError('Conversation is closed.');
        expect(mockWasmConversation.sendMessageAsync).not.toHaveBeenCalled();
+     });
+
+  it('forwards renderMessageIntoString and renderPrefaceIntoString with optional extraContext',
+     async () => {
+       const conversation =
+           new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
+       mockWasmConversation.renderMessageIntoString.and.returnValue(
+           '<start_of_turn>user\nhi<end_of_turn>');
+       mockWasmConversation.renderPrefaceIntoString.and.returnValue(
+           '<start_of_turn>system\nbe brief<end_of_turn>');
+
+       const renderedMsg = await conversation.renderMessageIntoString(
+           'hi', {'enable_thinking': true});
+       expect(renderedMsg).toBe('<start_of_turn>user\nhi<end_of_turn>');
+       expect(mockWasmConversation.renderMessageIntoString)
+           .toHaveBeenCalledWith(
+               JSON.stringify({role: 'user', content: 'hi'}), [],
+               JSON.stringify({'enable_thinking': true}));
+
+       const renderedPreface = await conversation.renderPrefaceIntoString();
+       expect(renderedPreface)
+           .toBe('<start_of_turn>system\nbe brief<end_of_turn>');
+       expect(mockWasmConversation.renderPrefaceIntoString)
+           .toHaveBeenCalledWith('');
+
+       const renderedPrefaceWithContext =
+           await conversation.renderPrefaceIntoString(
+               {'enable_thinking': false});
+       expect(renderedPrefaceWithContext)
+           .toBe('<start_of_turn>system\nbe brief<end_of_turn>');
+       expect(mockWasmConversation.renderPrefaceIntoString)
+           .toHaveBeenCalledWith(JSON.stringify({'enable_thinking': false}));
+
+       const renderErr = new Error('template failed');
+       mockWasmConversation.renderMessageIntoString.and.returnValue(renderErr);
+       await expectAsync(conversation.renderMessageIntoString('hi'))
+           .toBeRejectedWith(renderErr);
+
+       const prefaceErr = new Error('preface template failed');
+       mockWasmConversation.renderPrefaceIntoString.and.returnValue(prefaceErr);
+       await expectAsync(conversation.renderPrefaceIntoString())
+           .toBeRejectedWith(prefaceErr);
+
+       await conversation.close();
+       await expectAsync(conversation.renderMessageIntoString('hi'))
+           .toBeRejectedWithError('Conversation is closed.');
+       await expectAsync(conversation.renderPrefaceIntoString())
+           .toBeRejectedWithError('Conversation is closed.');
      });
 
   it('forwards the visual token budget', async () => {

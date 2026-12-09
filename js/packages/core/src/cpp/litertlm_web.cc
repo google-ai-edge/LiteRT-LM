@@ -275,7 +275,7 @@ static absl::Status AttachBlobsToSingleMessage(nlohmann::ordered_json& message,
 // Parses `json` without aborting on invalid input. This build has no C++
 // exception support, so nlohmann::json's throwing parse would abort.
 static absl::StatusOr<nlohmann::ordered_json> ParseJson(
-    const std::string& json, absl::string_view description) {
+    absl::string_view json, absl::string_view description) {
   auto parsed = nlohmann::ordered_json::parse(json, /*cb=*/nullptr,
                                               /*allow_exceptions=*/false);
   if (parsed.is_discarded()) {
@@ -293,6 +293,21 @@ static absl::StatusOr<nlohmann::ordered_json> ParseMessageJsonWithBlobs(
   }
   ABSL_RETURN_IF_ERROR(AttachBlobsToSingleMessage(message, blobs_val));
   return message;
+}
+
+static absl::StatusOr<litert::lm::OptionalArgs> ParseExtraContextOptionalArgs(
+    absl::string_view extra_context_json) {
+  litert::lm::OptionalArgs optional_args;
+  if (extra_context_json.empty()) {
+    return optional_args;
+  }
+  ABSL_ASSIGN_OR_RETURN(nlohmann::ordered_json extra_context,
+                        ParseJson(extra_context_json, "Extra context"));
+  if (!extra_context.is_object()) {
+    return absl::InvalidArgumentError("Extra context must be a JSON object.");
+  }
+  optional_args.extra_context = std::move(extra_context);
+  return optional_args;
 }
 
 static absl::StatusOr<std::vector<litert::lm::InputData>> ParseInputData(
@@ -967,6 +982,35 @@ EMSCRIPTEN_BINDINGS(litertlm_web) {
           "getTokenCount",
           optional_override([](const litert::lm::Conversation& conversation) {
             return StatusOrToVal(conversation.GetTokenCount());
+          }))
+      .function(
+          "renderMessageIntoString",
+          optional_override([](litert::lm::Conversation& conversation,
+                               std::string message_json,
+                               emscripten::val blobs_val,
+                               std::string extra_context_json) {
+            return StatusOrToVal([&]() -> absl::StatusOr<std::string> {
+              ABSL_ASSIGN_OR_RETURN(
+                  nlohmann::ordered_json message,
+                  ParseMessageJsonWithBlobs(message_json, blobs_val));
+              ABSL_ASSIGN_OR_RETURN(
+                  litert::lm::OptionalArgs optional_args,
+                  ParseExtraContextOptionalArgs(extra_context_json));
+              return conversation.RenderMessageIntoString(
+                  message, std::move(optional_args));
+            }());
+          }))
+      .function(
+          "renderPrefaceIntoString",
+          optional_override([](litert::lm::Conversation& conversation,
+                               std::string extra_context_json) {
+            return StatusOrToVal([&]() -> absl::StatusOr<std::string> {
+              ABSL_ASSIGN_OR_RETURN(
+                  litert::lm::OptionalArgs optional_args,
+                  ParseExtraContextOptionalArgs(extra_context_json));
+              return conversation.RenderPrefaceIntoString(
+                  std::move(optional_args));
+            }());
           }))
       .function("getBenchmarkInfo",
                 optional_override([](litert::lm::Conversation& conversation) {

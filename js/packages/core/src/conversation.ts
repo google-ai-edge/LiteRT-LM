@@ -17,6 +17,7 @@
 import {AudioContentPart, ContentPart, ExecutorStats, ImageContentPart, Message, MessageLike} from './conversation_config.js';
 import {Mutex} from './mutex.js';
 import {ChatInterface} from './orchestration/chat_interface.js';
+import {JsonValue} from './types.js';
 import {BenchmarkInfo, Conversation as WasmConversation, Engine as WasmEngine, unwrapWasmResult} from './wasm_binding_types.js';
 
 const BUSY_MESSAGE =
@@ -186,6 +187,55 @@ export class Conversation implements ChatInterface {
         throw new Error(CLOSED_MESSAGE);
       }
       return unwrapWasmResult(this.conversation.getTokenCount());
+    });
+  }
+
+  /**
+   * Renders `message` with the conversation's chat template for testing and
+   * debugging without mutating the conversation state or KV cache.
+   *
+   * Returns the text that would be prefilled for this turn rather than the full
+   * conversation prompt: for full-history templates on the first turn this
+   * includes the preface, and on subsequent turns it is only the delta for
+   * `message` plus the generation prompt.
+   *
+   * @param message The message to render.
+   * @param extraContext Extra variables passed to the prompt template (for
+   *     example, overriding keys such as `enable_thinking`).
+   */
+  async renderMessageIntoString(
+      message: MessageLike,
+      extraContext?: Record<string, JsonValue>): Promise<string> {
+    if (this.isClosed) {
+      throw new Error(CLOSED_MESSAGE);
+    }
+    const {json, blobs} = await serializeMessage(message);
+    const extraContextJson = extraContext ? JSON.stringify(extraContext) : '';
+    return this.mutexes.executor.acquireAndRun(() => {
+      if (this.isClosed) {
+        throw new Error(CLOSED_MESSAGE);
+      }
+      return unwrapWasmResult(this.conversation.renderMessageIntoString(
+          json, blobs, extraContextJson));
+    });
+  }
+
+  /**
+   * Renders the conversation's preface with the chat template for testing and
+   * debugging without mutating the conversation state or KV cache.
+   */
+  async renderPrefaceIntoString(extraContext?: Record<string, JsonValue>):
+      Promise<string> {
+    if (this.isClosed) {
+      throw new Error(CLOSED_MESSAGE);
+    }
+    const extraContextJson = extraContext ? JSON.stringify(extraContext) : '';
+    return this.mutexes.executor.acquireAndRun(() => {
+      if (this.isClosed) {
+        throw new Error(CLOSED_MESSAGE);
+      }
+      return unwrapWasmResult(
+          this.conversation.renderPrefaceIntoString(extraContextJson));
     });
   }
 
