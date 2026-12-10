@@ -60,6 +60,7 @@
 #include "runtime/executor/executor_stats.h"
 #include "runtime/executor/fake_llm_executor.h"
 #include "runtime/executor/llm_executor_io_types.h"
+#include "runtime/executor/llm_executor_processed_tokens.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/framework/resource_management/serial_execution_manager.h"
 #include "runtime/framework/resource_management/threaded_execution_manager.h"
@@ -2694,7 +2695,7 @@ TEST_P(ExecutionManagerTest, SetCurrentStep) {
   EXPECT_EQ(step1, 3);
 
   // Set current step to 1.
-  EXPECT_OK(execution_manager_->SetCurrentStep(*session_info, 1));
+  EXPECT_OK(execution_manager_->SetCurrentStep(session_id, 1));
 
   // Verify current step is now 1.
   ASSERT_OK_AND_ASSIGN(int step2,
@@ -2702,8 +2703,356 @@ TEST_P(ExecutionManagerTest, SetCurrentStep) {
   EXPECT_EQ(step2, 1);
 
   // Try to set current step to 5 (greater than current step 1).
-  EXPECT_THAT(execution_manager_->SetCurrentStep(*session_info, 5),
+  EXPECT_THAT(execution_manager_->SetCurrentStep(session_id, 5),
               testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+// Runs a prefill of `token_ids` in the session and waits for it.
+void PrefillAndWait(ExecutionManager& execution_manager, Tokenizer& tokenizer,
+                    SessionId session_id, const std::vector<int>& token_ids) {
+  std::vector<InputData> inputs;
+  ASSERT_OK_AND_ASSIGN(auto input_text,
+                       tokenizer.TokenIdsToTensorBuffer(token_ids));
+  inputs.push_back(InputText(std::move(input_text)));
+  ASSERT_OK_AND_ASSIGN(const TaskId task_id, execution_manager.GetNewTaskId());
+  ASSERT_OK(execution_manager.AddPrefillTask(
+      session_id, task_id, std::move(inputs), /*dep_tasks=*/{},
+      std::make_shared<std::atomic<bool>>(false),
+      /*callback=*/[](absl::StatusOr<Responses> responses) {
+        EXPECT_OK(responses);
+      }));
+  ASSERT_OK(execution_manager.WaitUntilDone(task_id, absl::Seconds(3)));
+}
+
+// A fake executor whose saved context brings the executor back to the step at
+// which it was saved, like the saved context of a real executor does.
+class ContextRestoringFakeLlmExecutor : public FakeLlmExecutor {
+ public:
+  using FakeLlmExecutor::FakeLlmExecutor;
+  using FakeLlmExecutor::RestoreContext;
+
+  struct ContextAtStep : public FakeProcessedContext {
+    int step = 0;
+  };
+
+  absl::StatusOr<std::unique_ptr<ProcessedContext>> SaveContext()
+      const override {
+    auto context = std::make_unique<ContextAtStep>();
+    ABSL_ASSIGN_OR_RETURN(context->step, GetCurrentStep());
+    return context;
+  }
+
+  absl::Status RestoreContext(
+      std::unique_ptr<ProcessedContext> processed_context) override {
+    const auto* context =
+        dynamic_cast<const ContextAtStep*>(processed_context.get());
+    if (context == nullptr) {
+      return absl::InvalidArgumentError("Invalid processed context.");
+    }
+    return SetCurrentStep(context->step);
+  }
+};
+
+// A fake executor that records the token that each decode step gets as input.
+class DecodeInputRecordingFakeLlmExecutor : public FakeLlmExecutor {
+ public:
+  DecodeInputRecordingFakeLlmExecutor(
+      std::shared_ptr<std::vector<int>> decode_inputs, int vocab_size,
+      const std::vector<std::vector<int>>& prefill_tokens,
+      const std::vector<std::vector<int>>& decode_tokens)
+      : FakeLlmExecutor(vocab_size, prefill_tokens, decode_tokens),
+        decode_inputs_(std::move(decode_inputs)) {}
+
+  using FakeLlmExecutor::Decode;
+
+  absl::Status Decode(const ExecutorInputs& inputs,
+                      ::litert::TensorBuffer& output_logits) override {
+    ABSL_ASSIGN_OR_RETURN(const ::litert::TensorBuffer* token_ids,
+                          inputs.GetTextTokenIdsPtr());
+    LITERT_ASSIGN_OR_RETURN(auto token_ids_span,
+                            ReferTensorBufferAsSpan<int>(*token_ids));
+    decode_inputs_->push_back(token_ids_span[0]);
+    return FakeLlmExecutor::Decode(inputs, output_logits);
+  }
+
+ private:
+  std::shared_ptr<std::vector<int>> decode_inputs_;
+};
+
+// A fake executor that holds no processed tokens, whatever its step.
+class NoProcessedTokensFakeLlmExecutor : public FakeLlmExecutor {
+ public:
+  using FakeLlmExecutor::FakeLlmExecutor;
+
+  absl::StatusOr<const ProcessedTokens*> GetProcessedTokens() const override {
+    return &no_processed_tokens_;
+  }
+
+ private:
+  ProcessedTokens no_processed_tokens_;
+};
+
+// A fake executor whose first clone takes a while, so that a test can rewind
+// the session while it is cloned.
+class SlowCloneFakeLlmExecutor : public ContextSwitchingFakeLlmExecutor {
+ public:
+  using ContextSwitchingFakeLlmExecutor::ContextSwitchingFakeLlmExecutor;
+
+  // A clone reads the runtime state of the session, with the executor locked.
+  absl::StatusOr<RuntimeState> GetRuntimeState() const override {
+    if (!clone_started_.HasBeenNotified()) {
+      clone_started_.Notify();
+      // Long enough for the test to start a rewind, which waits for the clone.
+      absl::SleepFor(absl::Milliseconds(100));
+    }
+    return ContextSwitchingFakeLlmExecutor::GetRuntimeState();
+  }
+
+  // A rewind next to a clone copies the context that the two share.
+  absl::StatusOr<std::unique_ptr<LlmContext>> CloneContext() const override {
+    return std::make_unique<LlmContext>(
+        std::make_unique<FakeProcessedContext>(),
+        std::make_unique<RuntimeConfig>(), std::make_unique<RuntimeState>());
+  }
+
+  void WaitUntilCloneStarts() const { clone_started_.WaitForNotification(); }
+
+ private:
+  mutable absl::Notification clone_started_;
+};
+
+// The external sampler gets the first token of a decode from the session, not
+// from the executor. After a rewind that token must be the last one of the
+// context, not the last one of a prefill that is no longer in it.
+TEST_P(ExecutionManagerTest,
+       DecodeAfterSetCurrentStepStartsFromTheLastTokenOfTheContext) {
+  auto decode_inputs = std::make_shared<std::vector<int>>();
+  // The decode samples the stop token 6 at once, and prefills it at the end.
+  CreateExecutionManager(std::make_unique<DecodeInputRecordingFakeLlmExecutor>(
+      decode_inputs, kVocabSize,
+      /*prefill_tokens=*/std::vector<std::vector<int>>{{1, 2, 3}, {7, 8}, {6}},
+      /*decode_tokens=*/std::vector<std::vector<int>>{{6}}));
+  ASSERT_OK_AND_ASSIGN(auto session_config, CreateDefaultSessionConfig(
+                                                /*use_external_sampler=*/true));
+  ASSERT_OK_AND_ASSIGN(const SessionId session_id,
+                       execution_manager_->RegisterNewSession(session_config));
+  ASSERT_NO_FATAL_FAILURE(
+      PrefillAndWait(*execution_manager_, *tokenizer_, session_id, {1, 2, 3}));
+  ASSERT_NO_FATAL_FAILURE(
+      PrefillAndWait(*execution_manager_, *tokenizer_, session_id, {7, 8}));
+
+  ASSERT_OK(execution_manager_->SetCurrentStep(session_id, 3));
+  ASSERT_OK_AND_ASSIGN(const TaskId decode_task_id,
+                       execution_manager_->GetNewTaskId());
+  ASSERT_OK(execution_manager_->AddDecodeTask(
+      session_id, decode_task_id,
+      /*dependency_task_ids=*/{}, RepetitionPenaltyConfig::Default(),
+      NoRepeatNgramConfig::Default(), SuppressTokensConfig::Default(),
+      /*constraint=*/nullptr,
+      /*cancelled=*/std::make_shared<std::atomic<bool>>(false),
+      /*callback=*/[](absl::StatusOr<Responses> responses) {
+        EXPECT_OK(responses);
+      }));
+  ASSERT_OK(
+      execution_manager_->WaitUntilDone(decode_task_id, absl::Seconds(3)));
+
+  EXPECT_THAT(*decode_inputs, ElementsAre(3));
+}
+
+TEST_P(ExecutionManagerTest,
+       SetCurrentStepRestoresTheTokenThatDecodeStartsFrom) {
+  CreateExecutionManager(std::make_unique<FakeLlmExecutor>(
+      kVocabSize,
+      /*prefill_tokens=*/std::vector<std::vector<int>>{{1, 2, 3}, {7, 8}},
+      /*decode_tokens=*/std::vector<std::vector<int>>{}));
+  ASSERT_OK_AND_ASSIGN(auto session_config, CreateDefaultSessionConfig());
+  ASSERT_OK_AND_ASSIGN(const SessionId session_id,
+                       execution_manager_->RegisterNewSession(session_config));
+  ASSERT_OK_AND_ASSIGN(auto session_info,
+                       execution_manager_->GetSessionInfo(session_id));
+  ASSERT_NO_FATAL_FAILURE(
+      PrefillAndWait(*execution_manager_, *tokenizer_, session_id, {1, 2, 3}));
+  ASSERT_NO_FATAL_FAILURE(
+      PrefillAndWait(*execution_manager_, *tokenizer_, session_id, {7, 8}));
+  ASSERT_EQ(session_info->last_prefill_token_id, 8);
+
+  ASSERT_OK(execution_manager_->SetCurrentStep(session_id, 3));
+  EXPECT_EQ(session_info->last_prefill_token_id, 3);
+
+  ASSERT_OK(execution_manager_->SetCurrentStep(session_id, 1));
+  EXPECT_EQ(session_info->last_prefill_token_id, 1);
+
+  // An empty context has no token to start from, like a new session.
+  ASSERT_OK(execution_manager_->SetCurrentStep(session_id, 0));
+  EXPECT_EQ(session_info->last_prefill_token_id, 0);
+}
+
+TEST_P(ExecutionManagerTest,
+       RestoreContextRestoresTheTokenThatDecodeStartsFrom) {
+  CreateExecutionManager(std::make_unique<ContextRestoringFakeLlmExecutor>(
+      kVocabSize,
+      /*prefill_tokens=*/std::vector<std::vector<int>>{{1, 2, 3}, {7, 8}},
+      /*decode_tokens=*/std::vector<std::vector<int>>{}));
+  ASSERT_OK_AND_ASSIGN(auto session_config, CreateDefaultSessionConfig());
+  ASSERT_OK_AND_ASSIGN(const SessionId session_id,
+                       execution_manager_->RegisterNewSession(session_config));
+  ASSERT_OK_AND_ASSIGN(auto session_info,
+                       execution_manager_->GetSessionInfo(session_id));
+  ASSERT_NO_FATAL_FAILURE(
+      PrefillAndWait(*execution_manager_, *tokenizer_, session_id, {1, 2, 3}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<ProcessedContext> processed_context,
+                       execution_manager_->SaveContext(*session_info));
+  ASSERT_NO_FATAL_FAILURE(
+      PrefillAndWait(*execution_manager_, *tokenizer_, session_id, {7, 8}));
+  ASSERT_EQ(session_info->last_prefill_token_id, 8);
+
+  ASSERT_OK(execution_manager_->RestoreContext(session_id,
+                                               std::move(processed_context)));
+
+  ASSERT_THAT(execution_manager_->GetCurrentStep(*session_info),
+              testing::status::IsOkAndHolds(3));
+  EXPECT_EQ(session_info->last_prefill_token_id, 3);
+}
+
+// A decode ends with its last sampled token as the last token of the context,
+// so a context that was saved after a decode restores that token.
+TEST_P(ExecutionManagerTest,
+       RestoreContextAfterDecodeRestoresTheLastSampledToken) {
+  // The decode samples the stop token 6 at once.
+  CreateExecutionManager(std::make_unique<ContextRestoringFakeLlmExecutor>(
+      kVocabSize,
+      /*prefill_tokens=*/std::vector<std::vector<int>>{{1, 2, 3}, {7, 8}},
+      /*decode_tokens=*/std::vector<std::vector<int>>{{6}}));
+  ASSERT_OK_AND_ASSIGN(auto session_config, CreateDefaultSessionConfig(
+                                                /*use_external_sampler=*/true));
+  ASSERT_OK_AND_ASSIGN(const SessionId session_id,
+                       execution_manager_->RegisterNewSession(session_config));
+  ASSERT_OK_AND_ASSIGN(auto session_info,
+                       execution_manager_->GetSessionInfo(session_id));
+  ASSERT_NO_FATAL_FAILURE(
+      PrefillAndWait(*execution_manager_, *tokenizer_, session_id, {1, 2, 3}));
+  ASSERT_OK_AND_ASSIGN(const TaskId decode_task_id,
+                       execution_manager_->GetNewTaskId());
+  ASSERT_OK(execution_manager_->AddDecodeTask(
+      session_id, decode_task_id,
+      /*dependency_task_ids=*/{}, RepetitionPenaltyConfig::Default(),
+      NoRepeatNgramConfig::Default(), SuppressTokensConfig::Default(),
+      /*constraint=*/nullptr,
+      /*cancelled=*/std::make_shared<std::atomic<bool>>(false),
+      /*callback=*/[](absl::StatusOr<Responses> responses) {
+        EXPECT_OK(responses);
+      }));
+  ASSERT_OK(
+      execution_manager_->WaitUntilDone(decode_task_id, absl::Seconds(3)));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<ProcessedContext> processed_context,
+                       execution_manager_->SaveContext(*session_info));
+  ASSERT_NO_FATAL_FAILURE(
+      PrefillAndWait(*execution_manager_, *tokenizer_, session_id, {7, 8}));
+  ASSERT_EQ(session_info->last_prefill_token_id, 8);
+
+  ASSERT_OK(execution_manager_->RestoreContext(session_id,
+                                               std::move(processed_context)));
+
+  ASSERT_THAT(execution_manager_->GetCurrentStep(*session_info),
+              testing::status::IsOkAndHolds(4));
+  EXPECT_EQ(session_info->last_prefill_token_id, 6);
+}
+
+TEST_P(ExecutionManagerTest,
+       RestoreContextFailsIfTheExecutorHoldsNoTokenBeforeItsStep) {
+  CreateExecutionManager(std::make_unique<ContextRestoringFakeLlmExecutor>(
+      kVocabSize, /*prefill_tokens=*/std::vector<std::vector<int>>{},
+      /*decode_tokens=*/std::vector<std::vector<int>>{}));
+  ASSERT_OK_AND_ASSIGN(auto session_config, CreateDefaultSessionConfig());
+  ASSERT_OK_AND_ASSIGN(const SessionId session_id,
+                       execution_manager_->RegisterNewSession(session_config));
+  // A context at a step that the executor holds no tokens for.
+  auto processed_context =
+      std::make_unique<ContextRestoringFakeLlmExecutor::ContextAtStep>();
+  processed_context->step = 2;
+
+  EXPECT_THAT(execution_manager_->RestoreContext(session_id,
+                                                 std::move(processed_context)),
+              testing::status::StatusIs(absl::StatusCode::kInternal));
+}
+
+TEST_P(ExecutionManagerTest,
+       PrefillFailsIfTheExecutorHoldsNoTokenBeforeItsStep) {
+  CreateExecutionManager(std::make_unique<NoProcessedTokensFakeLlmExecutor>(
+      kVocabSize, /*prefill_tokens=*/std::vector<std::vector<int>>{{1, 2, 3}},
+      /*decode_tokens=*/std::vector<std::vector<int>>{}));
+  ASSERT_OK_AND_ASSIGN(auto session_config, CreateDefaultSessionConfig());
+  ASSERT_OK_AND_ASSIGN(const SessionId session_id,
+                       execution_manager_->RegisterNewSession(session_config));
+  std::vector<InputData> inputs;
+  ASSERT_OK_AND_ASSIGN(auto input_text,
+                       tokenizer_->TokenIdsToTensorBuffer({1, 2, 3}));
+  inputs.push_back(InputText(std::move(input_text)));
+  ASSERT_OK_AND_ASSIGN(const TaskId task_id,
+                       execution_manager_->GetNewTaskId());
+  absl::Status prefill_status;
+  ASSERT_OK(execution_manager_->AddPrefillTask(
+      session_id, task_id, std::move(inputs), /*dep_tasks=*/{},
+      std::make_shared<std::atomic<bool>>(false),
+      /*callback=*/[&prefill_status](absl::StatusOr<Responses> responses) {
+        prefill_status = responses.status();
+      }));
+  ASSERT_OK(execution_manager_->WaitUntilDone(task_id, absl::Seconds(3)));
+
+  EXPECT_THAT(prefill_status,
+              testing::status::StatusIs(absl::StatusCode::kInternal));
+}
+
+TEST_P(ExecutionManagerTest, RewindsFailForAnUnknownSession) {
+  CreateExecutionManager(CreateDefaultFakeLlmExecutor());
+  constexpr SessionId kUnknownSessionId = 12345;
+
+  EXPECT_THAT(execution_manager_->SetCurrentStep(kUnknownSessionId, 0),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(execution_manager_->RestoreContext(
+                  kUnknownSessionId,
+                  std::make_unique<FakeLlmExecutor::FakeProcessedContext>()),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+// A rewind runs on its caller's thread, and a clone on the execution thread.
+TEST_P(ExecutionManagerTest,
+       CloneKeepsTheTokenOfItsContextIfTheSessionRewindsMeanwhile) {
+  if (GetParam() == ExecutionManagerType::kSerial) {
+    GTEST_SKIP() << "Skipping for SerialExecutionManager as it is synchronous";
+  }
+  auto executor = std::make_unique<SlowCloneFakeLlmExecutor>(
+      kVocabSize, /*prefill_tokens=*/std::vector<std::vector<int>>{{1, 2, 3}},
+      /*decode_tokens=*/std::vector<std::vector<int>>{});
+  const SlowCloneFakeLlmExecutor* executor_ptr = executor.get();
+  CreateExecutionManager(std::move(executor));
+  ASSERT_OK_AND_ASSIGN(auto session_config, CreateDefaultSessionConfig());
+  ASSERT_OK_AND_ASSIGN(const SessionId session_id,
+                       execution_manager_->RegisterNewSession(session_config));
+  ASSERT_OK_AND_ASSIGN(const SessionId cloned_session_id,
+                       execution_manager_->RegisterNewSession(session_config));
+  ASSERT_NO_FATAL_FAILURE(
+      PrefillAndWait(*execution_manager_, *tokenizer_, session_id, {1, 2, 3}));
+
+  ASSERT_OK_AND_ASSIGN(const TaskId clone_task_id,
+                       execution_manager_->GetNewTaskId());
+  ASSERT_OK(execution_manager_->AddCloneSessionTask(
+      session_id, clone_task_id, /*dep_tasks=*/{}, cloned_session_id,
+      /*cancelled=*/std::make_shared<std::atomic<bool>>(false),
+      /*callback=*/[](absl::StatusOr<Responses> responses) {
+        EXPECT_OK(responses);
+      }));
+  executor_ptr->WaitUntilCloneStarts();
+  ASSERT_OK(execution_manager_->SetCurrentStep(session_id, 1));
+  ASSERT_OK(execution_manager_->WaitUntilDone(clone_task_id, absl::Seconds(3)));
+
+  ASSERT_OK_AND_ASSIGN(auto session_info,
+                       execution_manager_->GetSessionInfo(session_id));
+  ASSERT_OK_AND_ASSIGN(auto cloned_session_info,
+                       execution_manager_->GetSessionInfo(cloned_session_id));
+  EXPECT_EQ(session_info->last_prefill_token_id, 1);
+  // The clone has the context from before the rewind.
+  EXPECT_EQ(cloned_session_info->last_prefill_token_id, 3);
 }
 
 TEST_P(ExecutionManagerTest, DestructorWaitsForActiveTasks) {

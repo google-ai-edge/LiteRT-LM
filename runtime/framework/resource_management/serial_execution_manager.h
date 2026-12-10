@@ -221,22 +221,27 @@ class SerialExecutionManager : public ExecutionManager {
   // - The current step of the session.
   absl::StatusOr<int> GetCurrentStep(const SessionInfo& session_info) override;
 
-  // Sets the current step of the session to the target step.
-  // - session_info: The session info of the session.
+  // Sets the current step of the session to the target step, and makes the
+  // last token of the context at that step the token that the next decode
+  // starts from.
+  // - session_id: The ID of the session.
   // - target_step: The step to set the executor's current step to.
   // Returns:
   // - OK if the current step is set successfully.
-  // - INVALID_ARGUMENT if the target step is greater than the current step.
-  absl::Status SetCurrentStep(const SessionInfo& session_info,
-                              int target_step) override;
+  // - INVALID_ARGUMENT if the session ID is not found, or if the target step
+  //   is greater than the current step.
+  absl::Status SetCurrentStep(SessionId session_id, int target_step) override;
 
   // Saves the processed context of the session.
   absl::StatusOr<std::unique_ptr<ProcessedContext>> SaveContext(
       const SessionInfo& session_info) override;
 
-  // Restores the processed context of the session.
+  // Restores the processed context of the session, and makes its last token
+  // at the executor's step the token that the next decode starts from. The
+  // caller sets that step first; see `ExecutionManager::RestoreContext()`.
+  // Returns INVALID_ARGUMENT if the session ID is not found.
   absl::Status RestoreContext(
-      const SessionInfo& session_info,
+      SessionId session_id,
       std::unique_ptr<ProcessedContext> processed_context) override;
 
   // Returns the audio executor properties.
@@ -353,6 +358,11 @@ class SerialExecutionManager : public ExecutionManager {
   absl::StatusOr<ExecutorInputs> ProcessAndCombineContents(
       const std::vector<InputData>& preprocessed_contents,
       std::optional<BenchmarkInfo>& benchmark_info);
+
+  // Returns the info of the session, for the operations that change it.
+  // Returns INVALID_ARGUMENT if the session ID is not found.
+  absl::StatusOr<std::shared_ptr<SessionInfo>> GetMutableSessionInfo(
+      SessionId session_id);
 
   // The tokenizer used for encoding the text input.
   Tokenizer* tokenizer_;

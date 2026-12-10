@@ -628,7 +628,7 @@ absl::Status SessionAdvanced::RewindToCheckpoint(absl::string_view label) {
   if (execution_manager_lock == nullptr) {
     return absl::FailedPreconditionError("Execution manager is not available.");
   }
-  return execution_manager_lock->SetCurrentStep(*session_info_, target_step);
+  return execution_manager_lock->SetCurrentStep(session_id_, target_step);
 }
 
 absl::Status SessionAdvanced::SaveContext(absl::string_view label) {
@@ -686,8 +686,8 @@ absl::Status SessionAdvanced::RestoreContext(absl::string_view label) {
     return absl::FailedPreconditionError("Execution manager is not available.");
   }
   ABSL_RETURN_IF_ERROR(
-      execution_manager_lock->SetCurrentStep(*session_info_, target_step));
-  return execution_manager_lock->RestoreContext(*session_info_,
+      execution_manager_lock->SetCurrentStep(session_id_, target_step));
+  return execution_manager_lock->RestoreContext(session_id_,
                                                 std::move(processed_context));
 }
 
@@ -713,7 +713,7 @@ absl::Status SessionAdvanced::RewindToStep(int step) {
   absl::erase_if(checkpoint_map_,
                  [step](const auto& pair) { return pair.second.step > step; });
 
-  return execution_manager_lock->SetCurrentStep(*session_info_, step);
+  return execution_manager_lock->SetCurrentStep(session_id_, step);
 }
 
 absl::StatusOr<int> SessionAdvanced::GetCurrentStep() const {

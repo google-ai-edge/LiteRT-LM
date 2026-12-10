@@ -60,6 +60,7 @@
 #include "runtime/executor/executor_stats.h"
 #include "runtime/executor/llm_executor.h"
 #include "runtime/executor/llm_executor_io_types.h"
+#include "runtime/executor/llm_executor_processed_tokens.h"
 #include "runtime/executor/vision/vision_executor.h"
 #include "runtime/executor/vision/vision_executor_settings.h"
 #include "runtime/framework/resource_management/execution_manager.h"
@@ -81,6 +82,37 @@ namespace {
                            std::move(callback));                      \
     return;                                                           \
   }
+
+// Makes the last token of the context that `executor` holds the token that the
+// next decode of the session starts from. After a prefill, that is the last
+// token of the prefill; after a rewind, it is the last token that remains.
+// That token can be one that a decode sampled: a decode ends with its last
+// sampled token as the pending input token of the executor.
+// An external sampler takes this token from the session, not from the
+// executor, so it has to follow every change of the context.
+absl::Status UpdateLastPrefillTokenId(LlmExecutor& executor,
+                                      SessionInfo& session_info) {
+  ABSL_ASSIGN_OR_RETURN(const int current_step, executor.GetCurrentStep());
+  if (current_step <= 0) {
+    // An empty context has no token to start from, like a new session.
+    session_info.last_prefill_token_id = 0;
+    return absl::OkStatus();
+  }
+  ABSL_ASSIGN_OR_RETURN(const ProcessedTokens* processed_tokens,
+                        executor.GetProcessedTokens());
+  const std::vector<int> token_ids =
+      processed_tokens->GetTokenAtStep(current_step - 1);
+  if (token_ids.empty()) {
+    return absl::InternalError(
+        absl::StrCat("The executor is at step ", current_step,
+                     ", but it holds no token for the step before it."));
+  }
+  // A decode step holds one token per output candidate. The session continues
+  // from the first candidate, like the compiled model executor when it
+  // prefills after a decode.
+  session_info.last_prefill_token_id = token_ids[0];
+  return absl::OkStatus();
+}
 
 }  // namespace
 
@@ -875,23 +907,10 @@ absl::Status SerialExecutionManager::AddPrefillTask(
 
     if (cancelled != nullptr && cancelled->load()) {
       responses = Responses(TaskState::kCancelled);
-    } else {
-      auto processed_tokens = llm_executor.value()->GetProcessedTokens();
-      if (!processed_tokens.ok()) {
-        FinishTaskAndLogErrors(task_id, processed_tokens.status(),
-                               std::move(callback));
-        return;
-      }
-      auto current_step = llm_executor.value()->GetCurrentStep();
-      if (!current_step.ok()) {
-        FinishTaskAndLogErrors(task_id, current_step.status(),
-                               std::move(callback));
-        return;
-      }
-      session_info->last_prefill_token_id =
-          processed_tokens.value()
-              ->GetTokenAtStep(current_step.value() - 1)
-              .at(0);
+    } else if (absl::Status status = UpdateLastPrefillTokenId(
+                   *llm_executor.value(), *session_info);
+               !status.ok()) {
+      responses = std::move(status);
     }
 
     llm_executor.value().reset();
@@ -1202,17 +1221,20 @@ absl::StatusOr<int> SerialExecutionManager::GetCurrentStep(
   return llm_executor->GetCurrentStep();
 }
 
-absl::Status SerialExecutionManager::SetCurrentStep(
-    const SessionInfo& session_info, int target_step) {
+absl::Status SerialExecutionManager::SetCurrentStep(SessionId session_id,
+                                                    int target_step) {
+  ABSL_ASSIGN_OR_RETURN(const std::shared_ptr<SessionInfo> session_info,
+                        GetMutableSessionInfo(session_id));
   ABSL_ASSIGN_OR_RETURN(auto llm_executor,
                         resource_manager_->AcquireExecutorWithContextHandler(
-                            session_info.context_handler));
+                            session_info->context_handler));
   ABSL_ASSIGN_OR_RETURN(int current_step, llm_executor->GetCurrentStep());
   if (target_step > current_step) {
     return absl::InvalidArgumentError(absl::StrCat(
         "Target step is greater than the current step: ", current_step));
   }
-  return llm_executor->SetCurrentStep(target_step);
+  ABSL_RETURN_IF_ERROR(llm_executor->SetCurrentStep(target_step));
+  return UpdateLastPrefillTokenId(*llm_executor, *session_info);
 }
 
 absl::StatusOr<std::unique_ptr<ProcessedContext>>
@@ -1224,12 +1246,25 @@ SerialExecutionManager::SaveContext(const SessionInfo& session_info) {
 }
 
 absl::Status SerialExecutionManager::RestoreContext(
-    const SessionInfo& session_info,
-    std::unique_ptr<ProcessedContext> processed_context) {
+    SessionId session_id, std::unique_ptr<ProcessedContext> processed_context) {
+  ABSL_ASSIGN_OR_RETURN(const std::shared_ptr<SessionInfo> session_info,
+                        GetMutableSessionInfo(session_id));
   ABSL_ASSIGN_OR_RETURN(auto llm_executor,
                         resource_manager_->AcquireExecutorWithContextHandler(
-                            session_info.context_handler));
-  return llm_executor->RestoreContext(std::move(processed_context));
+                            session_info->context_handler));
+  ABSL_RETURN_IF_ERROR(
+      llm_executor->RestoreContext(std::move(processed_context)));
+  return UpdateLastPrefillTokenId(*llm_executor, *session_info);
+}
+
+absl::StatusOr<std::shared_ptr<SessionInfo>>
+SerialExecutionManager::GetMutableSessionInfo(SessionId session_id) {
+  auto it = session_lookup_.find(session_id);
+  if (it == session_lookup_.end()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Session ", session_id, " not found in session list."));
+  }
+  return it->second;
 }
 
 absl::StatusOr<AudioExecutorProperties>

@@ -3159,8 +3159,7 @@ class TimeoutExecutionManager : public ExecutionManager {
   absl::StatusOr<int> GetCurrentStep(const SessionInfo& session_info) override {
     return 0;
   }
-  absl::Status SetCurrentStep(const SessionInfo& session_info,
-                              int target_step) override {
+  absl::Status SetCurrentStep(SessionId session_id, int target_step) override {
     return absl::OkStatus();
   }
   absl::StatusOr<std::unique_ptr<ProcessedContext>> SaveContext(
@@ -3168,7 +3167,7 @@ class TimeoutExecutionManager : public ExecutionManager {
     return absl::UnimplementedError("Not implemented");
   }
   absl::Status RestoreContext(
-      const SessionInfo& session_info,
+      SessionId session_id,
       std::unique_ptr<ProcessedContext> processed_context) override {
     return absl::UnimplementedError("Not implemented");
   }

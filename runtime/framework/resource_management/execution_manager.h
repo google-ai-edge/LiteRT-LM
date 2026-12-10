@@ -279,22 +279,31 @@ class ExecutionManager {
   virtual absl::StatusOr<int> GetCurrentStep(
       const SessionInfo& session_info) = 0;
 
-  // Sets the current step of the session to the target step.
-  // - session_info: The session info of the session.
+  // Sets the current step of the session to the target step. The last token
+  // of the context at that step becomes the token that the next decode of the
+  // session starts from, as it is after a prefill.
+  // - session_id: The ID of the session.
   // - target_step: The step to set the executor's current step to.
   // Returns:
   // - OK if the current step is set successfully.
-  // - INVALID_ARGUMENT if the target step is greater than the current step.
-  virtual absl::Status SetCurrentStep(const SessionInfo& session_info,
+  // - INVALID_ARGUMENT if the session ID is not found, or if the target step
+  //   is greater than the current step.
+  virtual absl::Status SetCurrentStep(SessionId session_id,
                                       int target_step) = 0;
 
   // Saves the processed context of the session.
   virtual absl::StatusOr<std::unique_ptr<ProcessedContext>> SaveContext(
       const SessionInfo& session_info) = 0;
 
-  // Restores the processed context of the session.
+  // Restores the processed context of the session. The last token of the
+  // restored context at the executor's step becomes the token that the next
+  // decode of the session starts from.
+  // An executor may leave its step unchanged when it restores a context, so
+  // the caller first sets the step at which the context was saved
+  // (`SetCurrentStep()`).
+  // Returns INVALID_ARGUMENT if the session ID is not found.
   virtual absl::Status RestoreContext(
-      const SessionInfo& session_info,
+      SessionId session_id,
       std::unique_ptr<ProcessedContext> processed_context) = 0;
 
   // Returns the audio executor properties.
