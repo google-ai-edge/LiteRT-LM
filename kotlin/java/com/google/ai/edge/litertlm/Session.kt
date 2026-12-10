@@ -269,6 +269,46 @@ class Session internal constructor(private val handle: Long, private val engine:
   }
 
   /**
+   * Scores target texts given the input data added by [runPrefill].
+   *
+   * Pass one target text, or several target texts that are each a single token: several targets are
+   * all scored from the logits of one decode step.
+   *
+   * Every call changes the session's state: to score targets one by one from the same prefilled
+   * input data, score each of them in a clone of the session made with [clone] before scoring. The
+   * scores are usually more meaningful on raw text, i.e. in a session created with
+   * [SessionConfig.applyPromptTemplate] set to `false`.
+   *
+   * This is a blocking call and the function will return when the scoring is done.
+   *
+   * @param targets The target texts to score. Must not be empty.
+   * @return The scores of the target texts, in the order of [targets].
+   * @throws IllegalArgumentException if [targets] is empty.
+   * @throws IllegalStateException if the session is not alive or a stream is running.
+   * @throws java.util.concurrent.CancellationException if the scoring is cancelled with
+   *   [cancelProcess].
+   * @throws LiteRtLmJniException if [targets] is invalid or the scoring fails.
+   */
+  fun runTextScoring(targets: List<String>): List<TextScore> {
+    require(targets.isNotEmpty()) { "targets must not be empty." }
+    // A copy, so that the texts match the scores even if the caller changes [targets] meanwhile.
+    val targetArray = targets.toTypedArray()
+    val result = withOperation {
+      LiteRtLmJni.nativeRunTextScoring(handle, targetArray, storeTokenLengths = true)
+    }
+    val tokenLengths =
+      checkNotNull(result.tokenLengths) { "The native text scoring didn't return the token lengths." }
+    return targetArray.mapIndexed { index, target ->
+      TextScore(
+        text = target,
+        score = result.scores[index],
+        tokenLength = tokenLengths[index],
+        tokenScores = result.tokenScores?.get(index)?.toList() ?: emptyList(),
+      )
+    }
+  }
+
+  /**
    * Cancels any ongoing inference process (prefill or decode). It can be called while another
    * thread runs a blocking operation or while a stream is running, including from the stream's
    * callback.
@@ -276,7 +316,8 @@ class Session internal constructor(private val handle: Long, private val engine:
    * A cancelled stream calls [ResponseCallback.onError] with a
    * [java.util.concurrent.CancellationException]. A cancelled blocking operation returns early
    * without an error: [runDecode] and [generateContent] return the text generated before the
-   * cancellation. Blocking operations don't stop when their coroutine is cancelled: to cancel one
+   * cancellation. [runTextScoring] is the exception: it throws a
+   * [java.util.concurrent.CancellationException], as it has no partial result. Blocking operations don't stop when their coroutine is cancelled: to cancel one
    * with its coroutine, call this function when the coroutine is cancelled.
    *
    * The session can't be used afterwards ([isAlive] is `false`), because the native session must
@@ -537,6 +578,23 @@ sealed class InputData {
   // TODO(b/439003966): add Android-friendly methods to create image input data.
   data class Image(val bytes: ByteArray) : InputData()
 }
+
+/**
+ * The score of one target text, returned by [Session.runTextScoring].
+ *
+ * @property text The scored target text.
+ * @property score The log likelihood of [text] given the prefilled input data: the sum of the log
+ *   probabilities of its tokens.
+ * @property tokenLength The number of tokens of [text].
+ * @property tokenScores The log likelihood of each token of [text], or an empty list if the runtime
+ *   didn't report them.
+ */
+data class TextScore(
+  val text: String,
+  val score: Float,
+  val tokenLength: Int,
+  val tokenScores: List<Float>,
+)
 
 /** An callback for receiving streaming responses. */
 interface ResponseCallback {
