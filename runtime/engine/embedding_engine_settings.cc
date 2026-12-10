@@ -24,6 +24,7 @@
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/ascii.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_split.h"  // from @com_google_absl
@@ -225,7 +226,8 @@ absl::Status ValidateBackendConstraint(
   bool found =
       std::any_of(constraints.begin(), constraints.end(),
                   [&](absl::string_view constraint) {
-                    return absl::EqualsIgnoreCase(constraint, backend_str);
+                    return absl::EqualsIgnoreCase(
+                        absl::StripAsciiWhitespace(constraint), backend_str);
                   });
   if (!found) {
     return absl::InvalidArgumentError(absl::StrCat(

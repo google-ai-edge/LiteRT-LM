@@ -344,6 +344,17 @@ TEST(EmbeddingEngineSettingsTest, ValidateBackendConstraintMismatch) {
   EXPECT_FALSE(settings.Validate(/*text_backend_constraint=*/"cpu").ok());
 }
 
+TEST(EmbeddingEngineSettingsTest, ValidateBackendConstraintStripsWhitespace) {
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create("test_embedding_model.tflite"));
+  ASSERT_OK_AND_ASSIGN(auto settings, EmbeddingEngineSettings::CreateDefault(
+                                          model_assets, Backend::GPU));
+
+  EXPECT_OK(settings.Validate(/*text_backend_constraint=*/"cpu, gpu"));
+  EXPECT_OK(settings.Validate(/*text_backend_constraint=*/" GPU , npu "));
+  EXPECT_FALSE(settings.Validate(/*text_backend_constraint=*/"cpu, npu").ok());
+}
+
 TEST(EmbeddingEngineSettingsTest, ValidateInvalidCacheDir) {
   ASSERT_OK_AND_ASSIGN(auto model_assets,
                        ModelAssets::Create("test_embedding_model.tflite"));

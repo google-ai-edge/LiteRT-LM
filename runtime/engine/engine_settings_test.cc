@@ -478,6 +478,33 @@ TEST(EngineSettingsTest, VisionBackendConstraintMultiMatch) {
       /*audio_backend_constraint=*/{}));
 }
 
+TEST(EngineSettingsTest, VisionBackendConstraintStripsWhitespace) {
+  auto model_assets = ModelAssets::Create("test_model_path_1");
+  ASSERT_OK(model_assets);
+  auto settings = EngineSettings::CreateDefault(
+      *model_assets, /*backend=*/Backend::CPU, /*vision_backend=*/Backend::GPU);
+  ASSERT_OK(settings);
+  MockTokenizer tokenizer;
+  EXPECT_CALL(tokenizer, TokenIdsToText).WillRepeatedly(Return("fake_text"));
+  EXPECT_CALL(tokenizer, TokenToId).WillRepeatedly(Return(1));
+  EXPECT_CALL(tokenizer, TextToTokenIds)
+      .WillRepeatedly(Return(std::vector<int>{1}));
+
+  EXPECT_OK(settings->MaybeUpdateAndValidate(
+      &tokenizer, nullptr, "", /*text_backend_constraint=*/{},
+      /*vision_backend_constraint=*/"cpu, gpu",
+      /*audio_backend_constraint=*/{}));
+  EXPECT_OK(settings->MaybeUpdateAndValidate(
+      &tokenizer, nullptr, "", /*text_backend_constraint=*/{},
+      /*vision_backend_constraint=*/" GPU , npu ",
+      /*audio_backend_constraint=*/{}));
+  EXPECT_THAT(settings->MaybeUpdateAndValidate(
+                  &tokenizer, nullptr, "", /*text_backend_constraint=*/{},
+                  /*vision_backend_constraint=*/"cpu, npu",
+                  /*audio_backend_constraint=*/{}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 TEST(EngineSettingsTest, VisionBackendConstraintNoMatch) {
   auto model_assets = ModelAssets::Create("test_model_path_1");
   ASSERT_OK(model_assets);
