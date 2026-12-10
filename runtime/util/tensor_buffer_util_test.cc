@@ -15,9 +15,12 @@
 #include "runtime/util/tensor_buffer_util.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -28,7 +31,9 @@
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_element_type.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
+#include "litert/cc/litert_expected.h"  // from @litert
 #include "litert/cc/litert_layout.h"  // from @litert
+#include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
@@ -433,6 +438,211 @@ TEST(TensorBufferUtilTest,
   EXPECT_EQ(RegisterDeviceTensorBufferCopyFn(
                 DeviceTensorBufferCopyBackend::kWebGpu, override_fn.previous),
             &DummyWebGpuCopyCallback);
+}
+
+struct ScopedRegionCopyFnOverride {
+  DeviceTensorBufferCopyBackend backend;
+  DeviceTensorBufferRegionCopyFn previous;
+
+  ScopedRegionCopyFnOverride(DeviceTensorBufferCopyBackend backend,
+                             DeviceTensorBufferRegionCopyFn replacement)
+      : backend(backend),
+        previous(RegisterDeviceTensorBufferRegionCopyFn(backend, replacement)) {
+  }
+
+  ~ScopedRegionCopyFnOverride() {
+    RegisterDeviceTensorBufferRegionCopyFn(backend, previous);
+  }
+};
+
+absl::StatusOr<bool> DummyMetalRegionCopyCallback(
+    const Environment& env, absl::Span<const TensorBufferRegionCopy> copies) {
+  return false;
+}
+
+Expected<TensorBuffer> MakeManagedHostFloatBuffer(
+    Environment& env, absl::Span<const float> values) {
+  const RankedTensorType type(
+      ElementType::Float32,
+      Layout(Dimensions({static_cast<int32_t>(values.size())})));
+  LITERT_ASSIGN_OR_RETURN(
+      TensorBuffer buf,
+      TensorBuffer::CreateManaged(env, TensorBufferType::kHostMemory, type,
+                                  values.size() * sizeof(float)));
+  LITERT_RETURN_IF_ERROR(buf.Write<float>(values));
+  return buf;
+}
+
+std::vector<float> ReadHostFloatBuffer(TensorBuffer& buf, int count) {
+  std::vector<float> out(count);
+  EXPECT_TRUE(buf.Read<float>(absl::MakeSpan(out)).HasValue());
+  return out;
+}
+
+TEST(TensorBufferUtilTest, CopyTensorBufferRegionsEmptyIsNoOp) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, litert::Environment::Create({}));
+  EXPECT_OK(CopyTensorBufferRegions(env, {}));
+}
+
+TEST(TensorBufferUtilTest, CopyTensorBufferRegionsCopiesMultipleRegions) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, litert::Environment::Create({}));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer src0,
+      MakeManagedHostFloatBuffer(env, {1.0f, 2.0f, 3.0f, 4.0f}));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer dst0,
+      MakeManagedHostFloatBuffer(env, {10.0f, 20.0f, 30.0f, 40.0f}));
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer src1,
+                              MakeManagedHostFloatBuffer(env, {5.0f, 6.0f}));
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer dst1,
+                              MakeManagedHostFloatBuffer(env, {50.0f, 60.0f}));
+
+  const std::array<TensorBufferRegionCopy, 3> copies = {{
+      {&src0, sizeof(float), &dst0, 2 * sizeof(float), 2 * sizeof(float)},
+      {&src1, 0, &dst1, 0, 2 * sizeof(float)},
+      // Zero-size copy is a valid no-op.
+      {&src0, 4 * sizeof(float), &dst0, 4 * sizeof(float), 0},
+  }};
+  ASSERT_OK(CopyTensorBufferRegions(env, copies));
+  EXPECT_THAT(ReadHostFloatBuffer(dst0, 4),
+              ElementsAre(10.0f, 20.0f, 2.0f, 3.0f));
+  EXPECT_THAT(ReadHostFloatBuffer(dst1, 2), ElementsAre(5.0f, 6.0f));
+}
+
+TEST(TensorBufferUtilTest, CopyTensorBufferRegionsSameBufferAndOverlapping) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, litert::Environment::Create({}));
+  // Forward overlapping shift on the same buffer.
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer buf,
+      MakeManagedHostFloatBuffer(env, {1.0f, 2.0f, 3.0f, 4.0f}));
+  const std::array<TensorBufferRegionCopy, 1> shift_right = {{
+      {&buf, 0, &buf, sizeof(float), 3 * sizeof(float)},
+  }};
+  ASSERT_OK(CopyTensorBufferRegions(env, shift_right));
+  EXPECT_THAT(ReadHostFloatBuffer(buf, 4), ElementsAre(1.0f, 1.0f, 2.0f, 3.0f));
+
+  // Backward overlapping shift through a `Duplicate()` alias handle.
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer alias, buf.Duplicate());
+  LITERT_ASSERT_OK(buf.Write<float>({1.0f, 2.0f, 3.0f, 4.0f}));
+  const std::array<TensorBufferRegionCopy, 1> shift_left = {{
+      {&alias, sizeof(float), &buf, 0, 3 * sizeof(float)},
+  }};
+  ASSERT_OK(CopyTensorBufferRegions(env, shift_left));
+  EXPECT_THAT(ReadHostFloatBuffer(buf, 4), ElementsAre(2.0f, 3.0f, 4.0f, 4.0f));
+
+  // Same-buffer, same-offset is a no-op.
+  const std::array<TensorBufferRegionCopy, 1> self_noop = {{
+      {&alias, sizeof(float), &buf, sizeof(float), 2 * sizeof(float)},
+  }};
+  ASSERT_OK(CopyTensorBufferRegions(env, self_noop));
+  EXPECT_THAT(ReadHostFloatBuffer(buf, 4), ElementsAre(2.0f, 3.0f, 4.0f, 4.0f));
+}
+
+TEST(TensorBufferUtilTest,
+     CopyTensorBufferRegionsDistinctHandlesAliasingSameBackingMemory) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, litert::Environment::Create({}));
+  alignas(::litert::kHostMemoryBufferAlignment) std::array<float, 4> backing = {
+      1.0f, 2.0f, 3.0f, 4.0f};
+  const RankedTensorType type(ElementType::Float32, Layout(Dimensions({4})));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer handle_a,
+      TensorBuffer::CreateFromHostMemory(type, backing.data(),
+                                         backing.size() * sizeof(float)));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer handle_b,
+      TensorBuffer::CreateFromHostMemory(type, backing.data(),
+                                         backing.size() * sizeof(float)));
+  ASSERT_NE(handle_a.Get(), handle_b.Get());
+
+  // Forward overlapping copy across distinct handles must use memmove safely.
+  const std::array<TensorBufferRegionCopy, 1> forward_overlap = {{
+      {&handle_a, 0, &handle_b, sizeof(float), 3 * sizeof(float)},
+  }};
+  ASSERT_OK(CopyTensorBufferRegions(env, forward_overlap));
+  EXPECT_THAT(backing, ElementsAre(1.0f, 1.0f, 2.0f, 3.0f));
+
+  // Backward overlapping copy across distinct handles.
+  backing = {1.0f, 2.0f, 3.0f, 4.0f};
+  const std::array<TensorBufferRegionCopy, 1> backward_overlap = {{
+      {&handle_a, sizeof(float), &handle_b, 0, 3 * sizeof(float)},
+  }};
+  ASSERT_OK(CopyTensorBufferRegions(env, backward_overlap));
+  EXPECT_THAT(backing, ElementsAre(2.0f, 3.0f, 4.0f, 4.0f));
+}
+
+TEST(TensorBufferUtilTest,
+     CopyTensorBufferRegionsValidationIsAtomicAndOverflowSafe) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, litert::Environment::Create({}));
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer src,
+                              MakeManagedHostFloatBuffer(env, {1.0f, 2.0f}));
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer dst,
+                              MakeManagedHostFloatBuffer(env, {9.0f, 9.0f}));
+
+  EXPECT_THAT(CopyTensorBufferRegions(env, {{nullptr, 0, &dst, 0, 4}}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(CopyTensorBufferRegions(env, {{&src, 0, nullptr, 0, 4}}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Overflow in `offset + size` must be rejected cleanly.
+  const size_t kNearMax = std::numeric_limits<size_t>::max() - 2;
+  EXPECT_THAT(CopyTensorBufferRegions(env, {{&src, kNearMax, &dst, 0, 4}}),
+              StatusIs(absl::StatusCode::kOutOfRange));
+  EXPECT_THAT(CopyTensorBufferRegions(env, {{&src, 0, &dst, kNearMax, 4}}),
+              StatusIs(absl::StatusCode::kOutOfRange));
+
+  // Out-of-range second entry must leave first destination unmodified.
+  const std::array<TensorBufferRegionCopy, 2> partial_bad = {{
+      {&src, 0, &dst, 0, 2 * sizeof(float)},
+      {&src, sizeof(float), &dst, 0, 2 * sizeof(float)},
+  }};
+  EXPECT_THAT(CopyTensorBufferRegions(env, partial_bad),
+              StatusIs(absl::StatusCode::kOutOfRange));
+  EXPECT_THAT(ReadHostFloatBuffer(dst, 2), ElementsAre(9.0f, 9.0f));
+
+  // Padded buffer (`Size() != PackedSize()`) fails atomically before mutating
+  // earlier valid entries.
+  const RankedTensorType type(ElementType::Float32, Layout(Dimensions({2})));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer padded, TensorBuffer::CreateManaged(
+                               env, TensorBufferType::kHostMemory, type, 64));
+  const std::array<TensorBufferRegionCopy, 2> partial_padded = {{
+      {&src, 0, &dst, 0, 2 * sizeof(float)},
+      {&padded, 0, &dst, 0, 2 * sizeof(float)},
+  }};
+  EXPECT_THAT(CopyTensorBufferRegions(env, partial_padded),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(ReadHostFloatBuffer(dst, 2), ElementsAre(9.0f, 9.0f));
+}
+
+TEST(TensorBufferUtilTest,
+     SupportsFastRollingStateCopyTracksMetalRegionCopyRegistration) {
+  EXPECT_TRUE(SupportsFastRollingStateCopy(TensorBufferType::kHostMemory));
+  EXPECT_FALSE(SupportsFastRollingStateCopy(TensorBufferType::kWebGpuBuffer));
+  EXPECT_FALSE(
+      SupportsFastRollingStateCopy(TensorBufferType::kWebGpuBufferPacked));
+  EXPECT_FALSE(SupportsFastRollingStateCopy(TensorBufferType::kOpenClBuffer));
+
+  {
+    ScopedRegionCopyFnOverride clear_metal(
+        DeviceTensorBufferCopyBackend::kMetal, nullptr);
+    EXPECT_FALSE(SupportsFastRollingStateCopy(TensorBufferType::kMetalBuffer));
+    EXPECT_FALSE(
+        SupportsFastRollingStateCopy(TensorBufferType::kMetalBufferFp16));
+    EXPECT_FALSE(
+        SupportsFastRollingStateCopy(TensorBufferType::kMetalBufferPacked));
+  }
+  {
+    ScopedRegionCopyFnOverride set_metal(DeviceTensorBufferCopyBackend::kMetal,
+                                         &DummyMetalRegionCopyCallback);
+    EXPECT_TRUE(SupportsFastRollingStateCopy(TensorBufferType::kMetalBuffer));
+    EXPECT_TRUE(
+        SupportsFastRollingStateCopy(TensorBufferType::kMetalBufferFp16));
+    EXPECT_TRUE(
+        SupportsFastRollingStateCopy(TensorBufferType::kMetalBufferPacked));
+    EXPECT_EQ(RegisterDeviceTensorBufferRegionCopyFn(
+                  DeviceTensorBufferCopyBackend::kMetal, set_metal.previous),
+              &DummyMetalRegionCopyCallback);
+  }
 }
 
 }  // namespace
