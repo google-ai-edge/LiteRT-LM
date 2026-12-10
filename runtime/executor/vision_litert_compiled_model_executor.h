@@ -86,6 +86,12 @@ absl::StatusOr<std::vector<VisionEncoderVariant>> GetVisionEncoderVariants(
     const litert::Model& model,
     const std::vector<std::string>& selected_signatures);
 
+// Returns the index of the signature of the vision encoder `model` that
+// `variant` (one of the variants returned by GetVisionEncoderVariants) was
+// created from, or a NotFoundError if there is none.
+absl::StatusOr<int> GetVisionEncoderSignatureIndex(
+    const litert::Model& model, const VisionEncoderVariant& variant);
+
 // The Vision Executor that uses the LiteRT CompiledModel to run the vision
 // encoder and vision adapter models to encode the image tensor into vision
 // soft token embeddings.
@@ -309,6 +315,14 @@ class VisionLiteRtCompiledModelExecutor : public VisionExecutor {
       absl::Span<const litert::TensorBuffer> input_buffers,
       absl::Span<const litert::TensorBuffer> output_buffers,
       absl::string_view latency_metric, CancellationLatch* latch);
+
+  // Runs the vision encoder (and adapter) once on synthetic inputs, so that the
+  // first real Encode() does not pay the lazy NPU model import and the slow
+  // first inference. Only signature 0 of a single-signature encoder, or the
+  // largest selected variant of a multi-signature one, is warmed up. Bypasses
+  // RunCompiledModel so that the latency stats are unaffected, and clears the
+  // cached input buffers afterwards.
+  absl::Status Warmup();
 
   // The VisionExecutorSettings for the vision encoder and vision adapter
   // models.
