@@ -1003,6 +1003,11 @@ absl::StatusOr<EngineSettings> CreateEngineSettings(
       engine_settings.GetMutableVisionExecutorSettings().has_value()) {
     engine_settings.GetMutableVisionExecutorSettings()->SetUseIrModel(
         settings.gpu_use_ir_model);
+    // Warm up the vision encoder on creation by default only for NPU.
+    engine_settings.GetMutableVisionExecutorSettings()->SetWarmupOnCreate(
+        settings.vision_warmup.value_or(
+            engine_settings.GetVisionExecutorSettings()->GetEncoderBackend() ==
+            Backend::NPU));
   }
   if (settings.audio_backend.has_value() &&
       engine_settings.GetMutableAudioExecutorSettings().has_value()) {

@@ -80,6 +80,7 @@ enum class ConvType {
 struct LiteRtLmSettings {
   std::string backend = "gpu";
   std::optional<std::string> vision_backend = std::nullopt;
+  std::optional<bool> vision_warmup = std::nullopt;
   std::optional<std::string> audio_backend = std::nullopt;
   std::string sampler_backend = "";
   std::string model_path;

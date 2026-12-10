@@ -33,6 +33,11 @@ ABSL_FLAG(std::optional<std::string>, vision_backend, std::nullopt,
           "Backend to use for the vision model (cpu, gpu, or npu). If not "
           "specified, the vision backend will be chosen based on the main "
           "backend.");
+ABSL_FLAG(std::optional<bool>, vision_warmup, std::nullopt,
+          "If true, run a dummy inference when the vision executor is created "
+          "so the first image does not pay the NPU import and first-inference "
+          "cost. If not specified, it is enabled for the NPU vision backend "
+          "and disabled otherwise.");
 ABSL_FLAG(std::optional<std::string>, audio_backend, std::nullopt,
           "Backend to use for the audio model (cpu or gpu). If not specified, "
           "the audio backend will be chosen based on the main backend.");
