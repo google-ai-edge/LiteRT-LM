@@ -80,6 +80,12 @@ ABSL_FLAG(
     "Minimum input length for embedding execution. If greater than 0, "
     "text encoder signatures smaller than this capacity will be excluded.");
 ABSL_FLAG(
+    int, min_vision_tokens_per_image, 0,
+    "Smallest vision encoder signature to load, in vision tokens per image. "
+    "If greater than 0, vision signatures smaller than this are not loaded, "
+    "which saves memory. Set it equal to --visual_token_budget to load a "
+    "single vision signature. Must not exceed --visual_token_budget.");
+ABSL_FLAG(
     bool, lazy_load_multimodal_encoders, true,
     "Whether to compile the vision and audio encoders bundled in the model on "
     "their first use instead of at engine creation time. Text-only runs never "
@@ -119,6 +125,8 @@ absl::Status MainHelper(int argc, char** argv) {
   settings.benchmark_prefill_tokens =
       absl::GetFlag(FLAGS_benchmark_prefill_tokens);
   settings.visual_token_budget = absl::GetFlag(FLAGS_visual_token_budget);
+  settings.min_vision_tokens_per_image =
+      absl::GetFlag(FLAGS_min_vision_tokens_per_image);
   settings.report_peak_memory_footprint =
       absl::GetFlag(FLAGS_report_peak_memory_footprint);
   settings.num_cpu_threads = absl::GetFlag(FLAGS_num_cpu_threads);
