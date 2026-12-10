@@ -12,16 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "omni/speech2text/tinygemma_asr.h"
+
 #include <cstddef>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/flags/flag.h"  // from @com_google_absl
 #include "absl/log/absl_check.h"  // from @com_google_absl
+#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -29,6 +34,7 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/base/litert_lm_engine_runner.h"
 #include "omni/base/litert_runner.h"
 #include "omni/base/model_utils.h"
@@ -40,10 +46,20 @@
 #include "omni/speech2text/audio_source.h"
 #include "omni/speech2text/lm_engine_decoder.h"
 #include "runtime/components/model_resources.h"
+#include "runtime/engine/engine_settings.h"
+#include "runtime/executor/executor_settings_base.h"
+#include "runtime/executor/llm_executor_settings.h"
 #include "runtime/proto/speech2text_metadata.pb.h"
 #include "runtime/proto/speech2text_model_type.pb.h"
 #include "runtime/proto/speech2text_session_config.pb.h"
 #include "support/tokenizer/tokenizer.h"
+
+ABSL_FLAG(std::string, tinygemma_asr_gpu_precision, "",
+          "Optional GPU precision override for TinyGemma-ASR LLM "
+          "('', 'fp16', 'fp32').");
+ABSL_FLAG(std::string, tinygemma_asr_audio_backend, "",
+          "Optional backend override for TinyGemma-ASR audio encoder "
+          "('', 'cpu', 'gpu', 'npu').");
 
 namespace litert::omni::asr {
 namespace {
@@ -105,8 +121,7 @@ class TinyGemmaAsrSessionFactory : public AsrSessionFactory {
   TinyGemmaAsrSessionFactory(
       const OmniEngine::Settings& settings,
       const MessageLite* absl_nullable session_config,
-      const MessageLite* absl_nullable metadata,
-      ::litert::Environment env,
+      const MessageLite* absl_nullable metadata, ::litert::Environment env,
       std::shared_ptr<lm::ModelResources> absl_nullable lm_resources,
       std::unique_ptr<::litert::support::Tokenizer> absl_nonnull tokenizer,
       std::unique_ptr<LiteRtLmEngineRunner> absl_nonnull lm_engine_runner)
@@ -140,14 +155,115 @@ class TinyGemmaAsrSessionFactory : public AsrSessionFactory {
   std::unique_ptr<LiteRtLmEngineRunner> absl_nonnull lm_engine_runner_;
 };
 
+absl::StatusOr<lm::EngineSettings> BuildTinyGemmaAsrLmEngineSettings(
+    lm::ModelAssets model_assets, const OmniEngine::Settings& settings,
+    [[maybe_unused]] const lm::proto::Speech2TextMetadata* absl_nullable
+        metadata,
+    absl::string_view flag_gpu_precision,
+    absl::string_view flag_audio_backend) {
+  ModelOptions lm_options = ToLmModelOptions(settings);
+  lm::Backend audio_backend = lm_options.backend;
+  // tinygemma-asr's JAX USM Conformer audio encoder contains rank 5-6 ops
+  // unsupported by WebGPU, so keep the audio encoder on CPU while running the
+  // Gemma-3 LLM on GPU in FP32 by default (post-FFW RMSNorm activations reach
+  // ~4,179 so `x^2` overflows FP16 `65504`). GPU precision overrides follow
+  // precedence: CLI flag > `EffectiveGpuPrecision(settings)` > metadata proto >
+  // model default.
+  if (lm_options.backend == lm::Backend::GPU) {
+    audio_backend = lm::Backend::CPU;
+  }
+
+  std::optional<::litert::GpuOptions::Precision> metadata_gpu_precision;
+
+  ABSL_ASSIGN_OR_RETURN(
+      std::optional<::litert::GpuOptions::Precision> parsed_flag,
+      ParseGpuPrecision(flag_gpu_precision));
+  if (parsed_flag == ::litert::GpuOptions::Precision::kFp16WithFp32Accum) {
+    return absl::InvalidArgumentError(
+        "--tinygemma_asr_gpu_precision=fp16_32 is not supported by "
+        "LlmExecutor; use fp16 or fp32.");
+  }
+  if (!flag_audio_backend.empty()) {
+    ABSL_ASSIGN_OR_RETURN(audio_backend,
+                          lm::GetBackendFromString(flag_audio_backend));
+  }
+
+  const std::optional<::litert::GpuOptions::Precision> settings_gpu_precision =
+      EffectiveGpuPrecision(settings);
+  if (parsed_flag.has_value()) {
+    lm_options.gpu_precision = *parsed_flag;
+  } else if (settings_gpu_precision.has_value()) {
+    if (*settings_gpu_precision ==
+        ::litert::GpuOptions::Precision::kFp16WithFp32Accum) {
+      if (lm_options.backend == lm::Backend::GPU ||
+          audio_backend == lm::Backend::GPU) {
+        ABSL_LOG(WARNING)
+            << "TinyGemma-ASR LLM does not support fp16_32 (LlmExecutor only "
+               "supports fp16 or fp32); falling back to fp16.";
+      }
+      lm_options.gpu_precision = ::litert::GpuOptions::Precision::kFp16;
+    } else {
+      lm_options.gpu_precision = *settings_gpu_precision;
+    }
+  } else if (metadata_gpu_precision.has_value()) {
+    lm_options.gpu_precision = *metadata_gpu_precision;
+  } else if (lm_options.backend == lm::Backend::GPU ||
+             audio_backend == lm::Backend::GPU) {
+    lm_options.gpu_precision = ::litert::GpuOptions::Precision::kFp32;
+  }
+
+  ABSL_ASSIGN_OR_RETURN(auto engine_settings,
+                        lm::EngineSettings::CreateDefault(
+                            std::move(model_assets), lm_options.backend,
+                            /*vision_backend=*/std::nullopt,
+                            /*audio_backend=*/audio_backend));
+  if (lm_options.backend == lm::Backend::CPU && lm_options.num_threads > 0) {
+    lm::CpuConfig cpu_config;
+    cpu_config.number_of_threads = lm_options.num_threads;
+    engine_settings.GetMutableMainExecutorSettings().SetBackendConfig(
+        cpu_config);
+  }
+  if (audio_backend == lm::Backend::CPU && lm_options.num_threads > 0 &&
+      engine_settings.GetMutableAudioExecutorSettings().has_value()) {
+    engine_settings.GetMutableAudioExecutorSettings()->SetNumThreads(
+        lm_options.num_threads);
+  }
+  if (lm_options.backend == lm::Backend::GPU) {
+    engine_settings.GetMutableMainExecutorSettings().SetActivationDataType(
+        ResolveGpuActivationDataType(lm_options));
+  }
+  if (audio_backend == lm::Backend::GPU &&
+      engine_settings.GetMutableAudioExecutorSettings().has_value()) {
+    engine_settings.GetMutableAudioExecutorSettings()->SetActivationDataType(
+        ResolveGpuActivationDataType(lm_options));
+  }
+  if (!lm_options.cache_dir.empty()) {
+    engine_settings.GetMutableMainExecutorSettings().SetCacheDir(
+        lm_options.cache_dir);
+    if (engine_settings.GetMutableAudioExecutorSettings().has_value()) {
+      engine_settings.GetMutableAudioExecutorSettings()->SetCacheDir(
+          lm_options.cache_dir);
+    }
+  }
+  if (!lm_options.litert_dispatch_lib_dir.empty()) {
+    engine_settings.GetMutableMainExecutorSettings().SetLitertDispatchLibDir(
+        lm_options.litert_dispatch_lib_dir);
+    if (engine_settings.GetMutableAudioExecutorSettings().has_value()) {
+      engine_settings.GetMutableAudioExecutorSettings()
+          ->SetLitertDispatchLibDir(lm_options.litert_dispatch_lib_dir);
+    }
+  }
+  return engine_settings;
+}
+
 // Instantiates common objects shared among sessions, then returns the session
 // factory.
 absl::StatusOr<std::unique_ptr<OmniSessionFactory>>
 GetTinyGemmaAsrSessionFactory(
     absl::string_view model_name, const OmniEngine::Settings& settings,
     const MessageLite* absl_nullable session_config,
-    const MessageLite* absl_nullable metadata,
-    ::litert::Environment& env, ::litert::Options& /*options*/,
+    const MessageLite* absl_nullable metadata, ::litert::Environment& env,
+    ::litert::Options& /*options*/,
     std::shared_ptr<lm::ModelResources> absl_nullable lm_resources) {
   if (!absl::c_linear_search(kModelNames, model_name)) {
     return absl::InvalidArgumentError(
@@ -158,20 +274,24 @@ GetTinyGemmaAsrSessionFactory(
         "lm_resources must not be null (model_path: ", settings.model_path,
         ")."));
   }
-  ModelOptions lm_options = ToLmModelOptions(settings);
-  // tinygemma-asr's USM Conformer audio encoder requires FP32 precision on GPU
-  // to avoid FP16 numerical degradation.
-  lm_options.force_fp32_on_gpu = true;
-  ABSL_ASSIGN_OR_RETURN(
-      auto lm_engine_runner,
-      CreateLmEngineRunner(env, lm_options, settings.model_path));
-  ABSL_ASSIGN_OR_RETURN(
-      auto tokenizer,
-      CreateTokenizer(lm_resources.get(), settings.tokenizer_path));
   lm::proto::Speech2TextSessionConfig resolved_session_config =
       TinyGemmaAsrSessionFactory::ResolveSessionConfig(session_config);
   lm::proto::Speech2TextMetadata resolved_metadata =
       TinyGemmaAsrSessionFactory::ResolveMetadata(metadata);
+  ABSL_RETURN_IF_ERROR(CheckFileReadable(settings.model_path));
+  ABSL_ASSIGN_OR_RETURN(auto model_assets,
+                        lm::ModelAssets::Create(settings.model_path));
+  ABSL_ASSIGN_OR_RETURN(
+      auto engine_settings,
+      BuildTinyGemmaAsrLmEngineSettings(
+          std::move(model_assets), settings, &resolved_metadata,
+          absl::GetFlag(FLAGS_tinygemma_asr_gpu_precision),
+          absl::GetFlag(FLAGS_tinygemma_asr_audio_backend)));
+  ABSL_ASSIGN_OR_RETURN(auto lm_engine_runner,
+                        CreateLmEngineRunner(std::move(engine_settings)));
+  ABSL_ASSIGN_OR_RETURN(
+      auto tokenizer,
+      CreateTokenizer(lm_resources.get(), settings.tokenizer_path));
   return std::make_unique<TinyGemmaAsrSessionFactory>(
       settings, &resolved_session_config, &resolved_metadata, std::move(env),
       std::move(lm_resources), std::move(tokenizer),
@@ -191,4 +311,15 @@ GetTinyGemmaAsrSessionFactory(
 }();
 
 }  // namespace
+
+absl::StatusOr<lm::EngineSettings> BuildTinyGemmaAsrLmEngineSettingsForTesting(
+    lm::ModelAssets model_assets, const OmniEngine::Settings& settings,
+    const lm::proto::Speech2TextMetadata* absl_nullable metadata,
+    absl::string_view flag_gpu_precision,
+    absl::string_view flag_audio_backend) {
+  return BuildTinyGemmaAsrLmEngineSettings(std::move(model_assets), settings,
+                                           metadata, flag_gpu_precision,
+                                           flag_audio_backend);
+}
+
 }  // namespace litert::omni::asr

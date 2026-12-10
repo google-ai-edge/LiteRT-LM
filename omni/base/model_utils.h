@@ -37,6 +37,7 @@
 #include "omni/base/model_resources.h"
 #include "omni/omni_engine.h"
 #include "runtime/components/model_resources.h"
+#include "runtime/engine/engine_settings.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/llm_executor_io_types.h"
 #include "support/tokenizer/tokenizer.h"
@@ -344,6 +345,18 @@ absl::StatusOr<CompiledModel> CreateCompiledModelForStatefulRunner(
 absl::StatusOr<std::unique_ptr<LiteRtLmRunner>> CreateLmRunner(
     Environment& env, const ModelOptions& options,
     absl::string_view model_filename);
+
+// Creates a LiteRtLmEngineRunner backed by litert::lm::Engine from pre-built
+// `lm::EngineSettings`.
+//
+// args
+// - engine_settings: Configured `lm::EngineSettings` (its main executor
+//   `ModelAssets` must carry a readable file path or `ScopedFile`).
+//
+// returns
+// - Unique pointer to LiteRtLmEngineRunner on success, or error status.
+absl::StatusOr<std::unique_ptr<LiteRtLmEngineRunner>> CreateLmEngineRunner(
+    lm::EngineSettings engine_settings);
 
 // Creates a LiteRtLmEngineRunner backed by litert::lm::Engine.
 //

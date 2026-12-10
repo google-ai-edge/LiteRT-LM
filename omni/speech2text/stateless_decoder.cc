@@ -19,7 +19,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -42,8 +41,7 @@ constexpr absl::string_view kDecodeSignatureName = "decode";
 constexpr int kTokenIdInputIndex = -2;
 constexpr int kMaskInputIndex = -1;
 constexpr float kMaskedInFloatValue = 0.0f;
-constexpr float kMaskedOutFloatValue =
-    -0.7f * std::numeric_limits<float>::max();
+constexpr float kMaskedOutFloatValue = -1e4f;
 }  // namespace
 
 absl::StatusOr<std::unique_ptr<StatelessDecoder>> StatelessDecoder::Create(

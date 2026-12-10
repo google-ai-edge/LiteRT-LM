@@ -221,6 +221,7 @@ cc_test(
         "//omni/testing:test_bundle_utils",
         "//runtime/components:model_resources",
         "//runtime/core:engine_advanced_impl",  # buildcleaner: keep
+        "//runtime/engine:engine_settings",
         "//runtime/executor:executor_settings_base",
         "//runtime/proto:llm_metadata_cc_proto",
         "//runtime/proto:speech2text_metadata_cc_proto",
