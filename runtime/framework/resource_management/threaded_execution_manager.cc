@@ -196,17 +196,17 @@ absl::StatusOr<SessionId> ThreadedExecutionManager::RegisterNewSession(
       .stop_token_detector = std::move(stop_token_detector),
       .benchmark_info = std::move(benchmark_info),
   });
+  if (session_info->session_config.AudioModalityEnabled()) {
+    ABSL_RETURN_IF_ERROR(resource_manager_->TryLoadingAudioExecutor());
+  }
+  if (session_info->session_config.VisionModalityEnabled()) {
+    ABSL_RETURN_IF_ERROR(resource_manager_->TryLoadingVisionExecutor());
+  }
   {
     absl::MutexLock lock(session_and_task_lookup_mutex_);
     if (session_lookup_.contains(session_id)) {
       return absl::InvalidArgumentError(absl::StrCat(
           "Session ", session_id, " already exists in session list."));
-    }
-    if (session_info->session_config.AudioModalityEnabled()) {
-      ABSL_RETURN_IF_ERROR(resource_manager_->TryLoadingAudioExecutor());
-    }
-    if (session_info->session_config.VisionModalityEnabled()) {
-      ABSL_RETURN_IF_ERROR(resource_manager_->TryLoadingVisionExecutor());
     }
     session_lookup_.insert({session_id, std::move(session_info)});
     if (runtime_debugger_ != nullptr) {
@@ -217,35 +217,61 @@ absl::StatusOr<SessionId> ThreadedExecutionManager::RegisterNewSession(
 }
 
 absl::Status ThreadedExecutionManager::ReleaseSession(SessionId session_id) {
-  absl::MutexLock lock(session_and_task_lookup_mutex_);
-  if (!session_lookup_.contains(session_id)) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("Session ", session_id, " not found in session list."));
+  bool should_reset_audio = false;
+  bool should_reset_current_handler = false;
+  {
+    absl::MutexLock lock(session_and_task_lookup_mutex_);
+    const auto it = session_lookup_.find(session_id);
+    if (it == session_lookup_.end()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Session ", session_id, " not found in session list."));
+    }
+    if (it->second->is_released != nullptr) {
+      it->second->is_released->store(true, std::memory_order_release);
+    }
+    // If the session is the only session and it is audio modality enabled, we
+    // need to reset the audio executor, so the streaming audio executor would
+    // have a clean state for the next usage.
+    should_reset_audio =
+        it->second->session_config.AudioModalityEnabled() &&
+        session_lookup_.size() == 1;
+    absl::erase_if(task_lookup_, [session_id](const auto& kv) {
+      return kv.second.session_id == session_id;
+    });
+    if (runtime_debugger_ != nullptr) {
+      runtime_debugger_->UnregisterDebugSession(session_id);
+    }
+    session_lookup_.erase(it);
+    should_reset_current_handler = session_lookup_.empty();
   }
-  if (session_lookup_.at(session_id)->is_released != nullptr) {
-    session_lookup_.at(session_id)
-        ->is_released->store(true, std::memory_order_release);
+  // Release `session_and_task_lookup_mutex_` before calling into
+  // `resource_manager_` so lock acquisition always follows the order
+  // `ResourceManager` mutexes -> `session_and_task_lookup_mutex_` (matching
+  // streaming decode callbacks that may call back into
+  // `ThreadedExecutionManager` while `executor_mutex_` is held).
+  absl::Status audio_reset_status = absl::OkStatus();
+  if (should_reset_audio) {
+    auto audio_executor = resource_manager_->AcquireAudioExecutor();
+    if (audio_executor.ok()) {
+      bool is_empty = false;
+      {
+        absl::MutexLock lock(session_and_task_lookup_mutex_);
+        is_empty = session_lookup_.empty();
+      }
+      if (is_empty) {
+        (*audio_executor)->Reset().IgnoreError();
+      }
+    } else {
+      audio_reset_status = audio_executor.status();
+    }
   }
-  // If the session is the only session and it is audio modality enabled, we
-  // need to reset the audio executor, so the streaming audio executor would
-  // have a clean state for the next usage.
-  if (session_lookup_.at(session_id)->session_config.AudioModalityEnabled() &&
-      session_lookup_.size() == 1) {
-    ABSL_ASSIGN_OR_RETURN(auto audio_executor,
-                          resource_manager_->AcquireAudioExecutor());
-    audio_executor->Reset().IgnoreError();
+  if (should_reset_current_handler) {
+    resource_manager_->ResetCurrentHandlerIf([this]() {
+      absl::MutexLock lock(session_and_task_lookup_mutex_);
+      return session_lookup_.empty();
+    });
   }
-  absl::erase_if(task_lookup_, [session_id](const auto& kv) {
-    return kv.second.session_id == session_id;
-  });
-  if (runtime_debugger_ != nullptr) {
-    runtime_debugger_->UnregisterDebugSession(session_id);
-  }
-  session_lookup_.erase(session_id);
-  if (session_lookup_.empty()) {
-    resource_manager_->ResetCurrentHandler();
-  }
-  return absl::OkStatus();
+  return audio_reset_status;
 }
 
 absl::Status ThreadedExecutionManager::UpdateGpuEnableMetalResidencySet(
@@ -1152,12 +1178,14 @@ absl::Status ThreadedExecutionManager::AddPrefillTask(
       // Keep track of the last_prefill_token_id after prefill is done.
       auto processed_tokens = llm_executor.value()->GetProcessedTokens();
       if (!processed_tokens.ok()) {
+        llm_executor.value().reset();
         FinishTaskAndLogErrors(task_id, processed_tokens.status(),
                                std::move(callback));
         return;
       }
       auto current_step = llm_executor.value()->GetCurrentStep();
       if (!current_step.ok()) {
+        llm_executor.value().reset();
         FinishTaskAndLogErrors(task_id, current_step.status(),
                                std::move(callback));
         return;
@@ -1257,8 +1285,10 @@ absl::Status ThreadedExecutionManager::AddDecodeTask(
             CopyToTensorBuffer<int>(decoded_ids, {num_output_candidates, 1});
         if (!decoded_ids_buffer_or.HasValue()) {
           llm_executor.value().reset();
-          callback(
-              absl::InternalError(decoded_ids_buffer_or.Error().Message()));
+          FinishTaskAndLogErrors(
+              task_id,
+              absl::InternalError(decoded_ids_buffer_or.Error().Message()),
+              std::move(callback));
           return;
         }
         decoded_ids_buffer = std::move(decoded_ids_buffer_or.Value());

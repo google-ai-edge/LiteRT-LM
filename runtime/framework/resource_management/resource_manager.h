@@ -24,6 +24,7 @@
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/functional/function_ref.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
@@ -158,6 +159,17 @@ class ResourceManager {
 
   // Resets the LLM executor and clears the current context handler.
   void ResetCurrentHandler() ABSL_LOCKS_EXCLUDED(executor_mutex_);
+
+  // Acquires `executor_mutex_` and, if `should_reset()` returns true, resets
+  // the LLM executor and clears the current context handler.
+  //
+  // args:
+  // - should_reset: Predicate evaluated while holding `executor_mutex_` to
+  //   decide whether to perform the reset. It may acquire locks only if they
+  //   are ordered after `executor_mutex_`, and must not call back into
+  //   `ResourceManager`.
+  void ResetCurrentHandlerIf(absl::FunctionRef<bool()> should_reset)
+      ABSL_LOCKS_EXCLUDED(executor_mutex_);
 
   // Updates whether to enable Metal residency set on GPU at runtime.
   absl::Status UpdateGpuEnableMetalResidencySet(bool enable_metal_residency_set)

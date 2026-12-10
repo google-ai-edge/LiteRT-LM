@@ -3673,6 +3673,87 @@ TEST_P(ExecutionManagerTest,
   EXPECT_OK(execution_manager_->ReleaseSession(session_id));
 }
 
+TEST_P(ExecutionManagerTest,
+       CancelFromDecodeCallbackThenReleaseSessionDoesNotDeadlock) {
+  CreateExecutionManager(CreateDefaultFakeLlmExecutor());
+  ASSERT_OK_AND_ASSIGN(auto session_config, CreateDefaultSessionConfig());
+  ASSERT_OK_AND_ASSIGN(const SessionId session_id,
+                       execution_manager_->RegisterNewSession(session_config));
+
+  ASSERT_OK(AddPrefillAndDecodeTasks(session_id, /*with_decode=*/false));
+  ASSERT_OK(execution_manager_->WaitUntilSessionDone(session_id,
+                                                     absl::Seconds(3)));
+
+  ASSERT_OK_AND_ASSIGN(const TaskId decode_task_id,
+                       execution_manager_->GetNewTaskId());
+  std::atomic<bool> cancelled_from_callback{false};
+  ASSERT_OK(execution_manager_->AddDecodeTask(
+      session_id, decode_task_id,
+      /*dep_tasks=*/{}, RepetitionPenaltyConfig::Default(),
+      NoRepeatNgramConfig::Default(), SuppressTokensConfig::Default(),
+      /*constraint=*/nullptr,
+      /*cancelled=*/std::make_shared<std::atomic<bool>>(false),
+      [this, session_id,
+       &cancelled_from_callback](absl::StatusOr<Responses> responses) {
+        if (responses.ok() && !responses->GetTexts().empty() &&
+            !cancelled_from_callback.exchange(true,
+                                              std::memory_order_relaxed)) {
+          EXPECT_OK(execution_manager_->CancelAllTasksInSession(session_id));
+        }
+      }));
+
+  EXPECT_OK(
+      execution_manager_->WaitUntilDone(decode_task_id, absl::Seconds(3)));
+  EXPECT_TRUE(cancelled_from_callback.load(std::memory_order_relaxed));
+  EXPECT_OK(execution_manager_->ReleaseSession(session_id));
+}
+
+TEST_P(ExecutionManagerTest,
+       CancelFromDecodeCallbackThenReleaseAudioSessionDoesNotDeadlock) {
+  auto fake_llm_executor = CreateDefaultFakeLlmExecutor();
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create("test_model_path_audio"));
+  ASSERT_OK_AND_ASSIGN(
+      auto audio_settings,
+      AudioExecutorSettings::CreateDefault(
+          model_assets, 128, Backend::GPU_ARTISAN, Backend::GPU_ARTISAN));
+  CreateExecutionManager(
+      std::move(fake_llm_executor),
+      std::make_unique<AudioExecutorSettings>(std::move(audio_settings)),
+      std::make_unique<FakeAudioExecutor>());
+  ASSERT_OK_AND_ASSIGN(auto session_config, CreateDefaultSessionConfig());
+  session_config.SetAudioModalityEnabled(true);
+  ASSERT_OK_AND_ASSIGN(const SessionId session_id,
+                       execution_manager_->RegisterNewSession(session_config));
+
+  ASSERT_OK(AddPrefillAndDecodeTasks(session_id, /*with_decode=*/false));
+  ASSERT_OK(execution_manager_->WaitUntilSessionDone(session_id,
+                                                     absl::Seconds(3)));
+
+  ASSERT_OK_AND_ASSIGN(const TaskId decode_task_id,
+                       execution_manager_->GetNewTaskId());
+  std::atomic<bool> cancelled_from_callback{false};
+  ASSERT_OK(execution_manager_->AddDecodeTask(
+      session_id, decode_task_id,
+      /*dep_tasks=*/{}, RepetitionPenaltyConfig::Default(),
+      NoRepeatNgramConfig::Default(), SuppressTokensConfig::Default(),
+      /*constraint=*/nullptr,
+      /*cancelled=*/std::make_shared<std::atomic<bool>>(false),
+      [this, session_id,
+       &cancelled_from_callback](absl::StatusOr<Responses> responses) {
+        if (responses.ok() && !responses->GetTexts().empty() &&
+            !cancelled_from_callback.exchange(true,
+                                              std::memory_order_relaxed)) {
+          EXPECT_OK(execution_manager_->CancelAllTasksInSession(session_id));
+        }
+      }));
+
+  EXPECT_OK(
+      execution_manager_->WaitUntilDone(decode_task_id, absl::Seconds(3)));
+  EXPECT_TRUE(cancelled_from_callback.load(std::memory_order_relaxed));
+  EXPECT_OK(execution_manager_->ReleaseSession(session_id));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     ExecutionManagerTests, ExecutionManagerTest,
     ::testing::Values(ExecutionManagerType::kThreaded,

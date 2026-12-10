@@ -27,6 +27,7 @@
 
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/functional/function_ref.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -1032,7 +1033,15 @@ ResourceManager::GetVisionExecutorProperties() {
 }
 
 void ResourceManager::ResetCurrentHandler() {
+  ResetCurrentHandlerIf([] { return true; });
+}
+
+void ResourceManager::ResetCurrentHandlerIf(
+    absl::FunctionRef<bool()> should_reset) {
   absl::MutexLock lock(executor_mutex_);
+  if (!should_reset()) {
+    return;
+  }
   if (llm_executor_ != nullptr) {
     llm_executor_->Reset().IgnoreError();
   }

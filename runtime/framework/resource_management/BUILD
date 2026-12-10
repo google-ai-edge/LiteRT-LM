@@ -230,6 +230,7 @@ RESOURCE_MANAGER_DEPS = [
     "@com_google_absl//absl/base:core_headers",
     "@com_google_absl//absl/base:nullability",
     "@com_google_absl//absl/container:flat_hash_map",
+    "@com_google_absl//absl/functional:function_ref",
     "@com_google_absl//absl/log:absl_log",
     "@com_google_absl//absl/status",
     "@com_google_absl//absl/status:statusor",
