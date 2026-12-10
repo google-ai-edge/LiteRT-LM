@@ -86,7 +86,8 @@ class Engine(val engineConfig: EngineConfig) : AutoCloseable {
       handle =
         LiteRtLmJni.nativeCreateEngine(
           engineConfig.modelPath,
-          engineConfig.backend.name,
+          // convert the null value to "" to let the engine choose the backend.
+          engineConfig.backend?.name ?: "",
           // convert the null value to "" to avoid passing nullable object in JNI.
           engineConfig.visionBackend?.name ?: "",
           engineConfig.audioBackend?.name ?: "",

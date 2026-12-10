@@ -181,7 +181,9 @@ enum class ActivationDataType(val value: Int) {
  * Configuration for the LiteRT-LM engine.
  *
  * @property modelPath The file path to the LiteRT-LM model.
- * @property backend The backend to use for the engine.
+ * @property backend The backend to use for the engine. Defaults to `null`, which lets the engine
+ *   choose: CPU on Android and desktop. See [ModelInfo.supportedBackends] for the backends a model
+ *   supports.
  * @property visionBackend The backend to use for the vision executor. If null, vision executor will
  *   not be initialized.
  * @property audioBackend The backend to use for the audio executor. If null, audio executor will
@@ -209,7 +211,7 @@ data class EngineConfig
 @JvmOverloads
 constructor(
   val modelPath: String,
-  val backend: Backend = Backend.CPU(),
+  val backend: Backend? = null,
   val visionBackend: Backend? = null,
   val audioBackend: Backend? = null,
   val maxNumTokens: Int? = null,

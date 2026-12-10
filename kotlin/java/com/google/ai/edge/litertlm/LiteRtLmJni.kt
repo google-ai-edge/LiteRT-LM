@@ -27,7 +27,7 @@ internal object LiteRtLmJni {
    *
    * @param modelPath The path to the model file.
    * @param backend The backend to use for the engine. It should be the string of the corresponding
-   *   value in `litert::lm::Backend`.
+   *   value in `litert::lm::Backend`, or empty to let the engine choose its default.
    * @param visionBackend The backend to use for the vision executor. If empty, vision executor will
    *   not be initialized. It should be the string of the corresponding value in
    *   `litert::lm::Backend`.

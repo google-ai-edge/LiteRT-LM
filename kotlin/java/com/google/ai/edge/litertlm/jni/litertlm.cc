@@ -967,7 +967,10 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEngine)(
   std::string backend_str(backend_chars);
   env->ReleaseStringUTFChars(backend, backend_chars);
 
-  auto backend_enum = litert::lm::GetBackendFromString(backend_str);
+  // An empty main backend lets the engine choose its default.
+  absl::StatusOr<litert::lm::Backend> backend_enum =
+      backend_str.empty() ? litert::lm::Backend::UNSPECIFIED
+                          : litert::lm::GetBackendFromString(backend_str);
   if (!backend_enum.ok()) {
     ThrowLiteRtLmJniException(env, backend_enum.status().ToString());
     return 0;
@@ -2426,7 +2429,10 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEmbeddingEngine)(
   std::string backend_str(backend_chars);
   env->ReleaseStringUTFChars(backend, backend_chars);
 
-  auto backend_enum = litert::lm::GetBackendFromString(backend_str);
+  // An empty main backend lets the engine choose its default.
+  absl::StatusOr<litert::lm::Backend> backend_enum =
+      backend_str.empty() ? litert::lm::Backend::UNSPECIFIED
+                          : litert::lm::GetBackendFromString(backend_str);
   if (!backend_enum.ok()) {
     ThrowLiteRtLmJniException(env, backend_enum.status().ToString());
     return 0;
