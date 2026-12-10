@@ -24,7 +24,7 @@
  * They only use the CPU backend so that they can run without a GPU.
  */
 
-import {ActivationDataType, Backend, type BenchmarkInfo, Engine, LiteRtLm, loadLiteRtLm, unloadLiteRtLm} from '@litert-lm/core';
+import {ActivationDataType, Backend, type BenchmarkInfo, Engine, LiteRtLm, loadLiteRtLm, Responses, unloadLiteRtLm} from '@litert-lm/core';
 // Placeholder for internal dependency on trusted resource url
 
 const TEST_MODEL_PATH = '/testdata/test_lm.litertlm';
@@ -95,6 +95,7 @@ describe('@litert-lm/core package', () => {
         await session.runPrefill(['Hello']);
         const responses = await session.runDecode();
         try {
+          expect(responses).toBeInstanceOf(Responses);
           const texts = responses.getTexts();
           expect(texts.length).toBeGreaterThan(0);
           expect(texts[0].length).toBeGreaterThan(0);

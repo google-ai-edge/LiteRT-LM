@@ -121,7 +121,13 @@ export class Session {
   }
 }
 
-class Responses {
+/**
+ * Output texts returned by `Session.runDecode()`.
+ *
+ * Callers own the returned instance and must call `close()` when done to free
+ * its native (Wasm) resources.
+ */
+export class Responses {
   private isClosed = false;
 
   constructor(private readonly responses: WasmResponses) {}
