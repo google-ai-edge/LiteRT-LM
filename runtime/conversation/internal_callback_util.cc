@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -122,7 +123,8 @@ void SendCompleteMessage(
     const std::vector<Channel>& channels,
     const std::optional<std::string>& initial_open_channel_name,
     FinishReason finish_reason,
-    const std::optional<ExecutorStats>& executor_stats) {
+    const std::optional<ExecutorStats>& executor_stats,
+    const std::shared_ptr<bool>& failed) {
   // Send remaining un-flushed text at the end of generation.
   if (cursor < accumulated_response_text.size()) {
     if (!active_channel_name.empty()) {
@@ -133,6 +135,12 @@ void SendCompleteMessage(
       SendMessage(user_callback, accumulated_response_text.substr(cursor),
                   model_data_processor, processor_args);
     }
+  }
+
+  // An error already ended this turn for the user, possibly during the flush
+  // above: do not parse the complete text again or record it in the history.
+  if (*failed) {
+    return;
   }
 
   // Wrap the accumulated response text in a `Responses` object.
@@ -282,12 +290,13 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
   // chunk, and the caller can free its state on it. Decoding goes on after a
   // tool call fails to parse, and parsing the complete text at the end fails
   // again, so nothing is sent after the first error.
+  auto failed = std::make_shared<bool>(false);
   user_callback = [user_callback = std::move(user_callback),
-                   failed = false](absl::StatusOr<Message> message) mutable {
-    if (failed) {
+                   failed](absl::StatusOr<Message> message) mutable {
+    if (*failed) {
       return;
     }
-    failed = !message.ok();
+    *failed = !message.ok();
     user_callback(std::move(message));
   };
 
@@ -321,8 +330,8 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
           open_channel_name, return_error_on_max_tokens_reached,
           stream_tool_calls,
           tool_call_channel_name = std::string(tool_call_channel_name),
-          tool_call_stream_cursor =
-              size_t(0)](absl::StatusOr<Responses> responses) mutable {
+          tool_call_stream_cursor = size_t(0),
+          failed](absl::StatusOr<Responses> responses) mutable {
     if (!responses.ok()) {
       // If the error is due to cancellation, then we should trigger the cancel
       // callback for removing the last message from the history.
@@ -380,7 +389,7 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
                           responses->GetTaskState() == TaskState::kDone
                               ? FinishReason::kStop
                               : FinishReason::kMaxTokens,
-                          responses->GetExecutorStats());
+                          responses->GetExecutorStats(), failed);
       cursor = accumulated_response_text.size();
       return;
     }
