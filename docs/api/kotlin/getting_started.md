@@ -107,6 +107,8 @@ engine.initialize()
 engine.close()
 ```
 
+Omit `backend` to use the platform default: CPU on Android and desktop.
+
 On Android, to use the GPU backend, the app needs to request the depending
 native libraries explicitly by adding the following to your
 `AndroidManifest.xml` inside the `<application>` tag:
