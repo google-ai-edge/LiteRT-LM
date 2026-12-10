@@ -38,68 +38,14 @@ jobs:
     permissions:
       pull-requests: read
     uses: ./.github/workflows/check-pr-state.yml
-
-  # Skip provisioning scarce windows-x86-n2-16 runners on PRs that only touch
-  # paths not built or tested by this workflow (docs, Kotlin, Swift, JS,
-  # Python bindings/CLI, colabs, samples, agents). Fail-open to running Windows
-  # on push/workflow_dispatch or if changed files cannot be determined.
-  path-filter:
-    needs: gate
-    if: needs.gate.outputs.should_skip != 'true'
-    name: "Check Windows CI Paths"
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      run_windows: ${{ steps.filter.outputs.run_windows }}
-    steps:
-      - name: Check whether changed files affect Windows CI
-        id: filter
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$PR_NUMBER" ]; then
-            echo "Non-PR event ($EVENT_NAME); running Windows CI."
-            echo "run_windows=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if ! FILES=$(gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" --jq '.[] | .filename, (.previous_filename // empty)'); then
-            echo "Failed to list PR files; failing open and running Windows CI."
-            echo "run_windows=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if [ -z "$FILES" ]; then
-            echo "No changed files returned; failing open and running Windows CI."
-            echo "run_windows=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          # Paths never built or tested by ML-CI-Win (note: python/litert_lm_builder
-          # is intentionally NOT skipped because //runtime/testdata depends on it).
-          SKIP_RE='^(docs/|kotlin/|swift/|Package\.swift$|js/|python/litert_lm/|python/litert_lm_cli/|colabs/|samples/|agents/|LICENSE$|CODEOWNERS$|\.github/CODEOWNERS$|\.gitignore$)|\.md$'
-
-          while IFS= read -r file; do
-            [ -z "$file" ] && continue
-            if ! [[ "$file" =~ $SKIP_RE ]]; then
-              echo "Windows-relevant file changed: $file"
-              echo "run_windows=true" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done <<< "$FILES"
-
-          echo "All changed files are outside Windows CI scope; skipping Windows runners."
-          echo "run_windows=false" >> "$GITHUB_OUTPUT"
+    with:
+      # Paths never built or tested by ML-CI-Win (note: python/litert_lm_builder
+      # is intentionally NOT skipped because //runtime/testdata depends on it).
+      skip_regex: '^(docs/|kotlin/|swift/|Package\.swift$|js/|python/litert_lm/|python/litert_lm_cli/|colabs/|samples/|agents/|LICENSE$|CODEOWNERS$|\.github/CODEOWNERS$|\.gitignore$)|\.md$'
 
   presubmit-win-build:
-    needs: [gate, path-filter]
-    if: needs.gate.outputs.should_skip != 'true' && needs.path-filter.outputs.run_windows == 'true'
+    needs: gate
+    if: needs.gate.outputs.should_skip != 'true' && needs.gate.outputs.all_paths_skipped != 'true'
     name: "Presubmit-Win (Build)"
     runs-on: windows-x86-n2-16
     permissions:
@@ -346,8 +292,8 @@ jobs:
   # Cross-compiles LiteRT-LM for Windows ARM64 on the x86_64 runner and verifies
   # the resulting PE machine type (0xAA64).
   presubmit-arm64-build:
-    needs: [gate, path-filter]
-    if: needs.gate.outputs.should_skip != 'true' && needs.path-filter.outputs.run_windows == 'true'
+    needs: gate
+    if: needs.gate.outputs.should_skip != 'true' && needs.gate.outputs.all_paths_skipped != 'true'
     name: "Presubmit-Bazel-Windows-ARM64 (Build)"
     runs-on: windows-x86-n2-16
     timeout-minutes: 180
@@ -503,8 +449,8 @@ jobs:
   # (not "skipped"), so these emit "success" in seconds when path-filter skips
   # the Windows build jobs, and mirror the build job status otherwise.
   presubmit:
-    needs: [gate, path-filter, presubmit-win-build]
-    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.should_skip != 'true' && needs.path-filter.result == 'success' }}
+    needs: [gate, presubmit-win-build]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.should_skip != 'true' }}
     # This check is required by name in copy.bara.sky, so keep it exact.
     name: "Presubmit-Win"
     runs-on: ubuntu-latest
@@ -514,10 +460,10 @@ jobs:
       - name: Report Windows presubmit status
         shell: bash
         env:
-          RUN_WINDOWS: ${{ needs.path-filter.outputs.run_windows }}
+          PATH_SKIPPED: ${{ needs.gate.outputs.all_paths_skipped }}
           BUILD_RESULT: ${{ needs.presubmit-win-build.result }}
         run: |
-          if [ "$RUN_WINDOWS" = "false" ] && [ "$BUILD_RESULT" = "skipped" ]; then
+          if [ "$PATH_SKIPPED" = "true" ] && [ "$BUILD_RESULT" = "skipped" ]; then
             echo "Skipped Presubmit-Win (no Windows-relevant files changed)."
             exit 0
           fi
@@ -529,8 +475,8 @@ jobs:
           exit 1
 
   presubmit-arm64:
-    needs: [gate, path-filter, presubmit-arm64-build]
-    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.should_skip != 'true' && needs.path-filter.result == 'success' }}
+    needs: [gate, presubmit-arm64-build]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.should_skip != 'true' }}
     # This check is required by name in copy.bara.sky, so keep it exact.
     name: "Presubmit-Bazel-Windows-ARM64"
     runs-on: ubuntu-latest
@@ -540,10 +486,10 @@ jobs:
       - name: Report Windows ARM64 presubmit status
         shell: bash
         env:
-          RUN_WINDOWS: ${{ needs.path-filter.outputs.run_windows }}
+          PATH_SKIPPED: ${{ needs.gate.outputs.all_paths_skipped }}
           BUILD_RESULT: ${{ needs.presubmit-arm64-build.result }}
         run: |
-          if [ "$RUN_WINDOWS" = "false" ] && [ "$BUILD_RESULT" = "skipped" ]; then
+          if [ "$PATH_SKIPPED" = "true" ] && [ "$BUILD_RESULT" = "skipped" ]; then
             echo "Skipped Presubmit-Bazel-Windows-ARM64 (no Windows-relevant files changed)."
             exit 0
           fi

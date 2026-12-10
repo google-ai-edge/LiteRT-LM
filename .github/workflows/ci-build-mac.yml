@@ -42,11 +42,15 @@ jobs:
     permissions:
       pull-requests: read
     uses: ./.github/workflows/check-pr-state.yml
+    with:
+      # Paths never built or tested by CI-Mac (note: python/litert_lm_builder
+      # is intentionally NOT skipped because //runtime/testdata depends on it).
+      skip_regex: '^(docs/|kotlin/|swift/|Package\.swift$|js/|python/litert_lm/|python/litert_lm_cli/|colabs/|samples/|agents/|LICENSE$|CODEOWNERS$|\.github/CODEOWNERS$|\.gitignore$)|\.md$'
 
-  presubmit:
+  presubmit-build:
     needs: gate
-    if: needs.gate.outputs.should_skip != 'true'
-    name: "Presubmit-Mac"
+    if: needs.gate.outputs.should_skip != 'true' && needs.gate.outputs.all_paths_skipped != 'true'
+    name: "Presubmit-Mac (Build)"
     runs-on: macos-latest
     permissions:
       actions: write  # For gh cache delete.
@@ -283,3 +287,30 @@ jobs:
         if: github.ref_type == 'tag'
         run: |
           gh release upload ${GITHUB_REF_NAME} litert_lm_macos_arm64.tar.gz --clobber
+
+  # Lightweight required-check finalizer on ubuntu-latest so Copybara receives
+  # conclusion "success" (not "skipped") when path-filtering skips the Mac job.
+  presubmit:
+    needs: [gate, presubmit-build]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.should_skip != 'true' }}
+    # This check is required by name in copy.bara.sky, so keep it exact.
+    name: "Presubmit-Mac"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Report Mac presubmit status
+        env:
+          PATH_SKIPPED: ${{ needs.gate.outputs.all_paths_skipped }}
+          BUILD_RESULT: ${{ needs.presubmit-build.result }}
+        run: |
+          if [ "$PATH_SKIPPED" = "true" ] && [ "$BUILD_RESULT" = "skipped" ]; then
+            echo "Skipped Presubmit-Mac (no Mac-relevant files changed)."
+            exit 0
+          fi
+          if [ "$BUILD_RESULT" = "success" ]; then
+            echo "Presubmit-Mac (Build) succeeded."
+            exit 0
+          fi
+          echo "Presubmit-Mac (Build) finished with result: $BUILD_RESULT"
+          exit 1
