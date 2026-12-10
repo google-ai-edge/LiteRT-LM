@@ -59,10 +59,13 @@ target_link_libraries(runtime_util_data_stream
 # ==============================================================================
 # Tensor Buffer Util
 # ==============================================================================
-# Note: `webgpu_tensor_buffer_copy.cc` is intentionally omitted in CMake builds
-# (matching `top_k_webgpu_sampler.cc` and `default_static_gpu_accelerator`), as
-# the CMake build disables GPU by default and does not fetch Dawn or
-# `ml_drift/webgpu`; `tensor_buffer_util.cc` falls back to locked host copies.
+# Note: `webgpu_tensor_buffer_copy.cc` and `metal_tensor_buffer_copy.mm` are
+# intentionally omitted in CMake builds (matching `top_k_webgpu_sampler.cc`,
+# `top_k_metal_sampler.mm`, and `default_static_gpu_accelerator`), as the CMake
+# build disables GPU by default, does not fetch Dawn or `ml_drift/webgpu`, and
+# only packages `*.cc`/`*.h` sources; `tensor_buffer_util.cc` falls back to
+# locked host copies and `SupportsFastRollingStateCopy` reports false for Metal
+# buffers without a registered Metal region-copy handler.
 add_litertlm_library(runtime_util_tensor_buffer_util STATIC
   tensor_buffer_util.cc
 )

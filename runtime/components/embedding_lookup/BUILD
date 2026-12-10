@@ -71,6 +71,17 @@ cc_library(
 )
 
 cc_library(
+    name = "windowed_cast_embedder_test_util",
+    testonly = True,
+    srcs = ["windowed_cast_embedder_test_util.cc"],
+    hdrs = ["windowed_cast_embedder_test_util.h"],
+    deps = [
+        "@flatbuffers",
+        "@litert//tflite/schema:schema_fbs",
+    ],
+)
+
+cc_library(
     name = "embedding_lookup_multi_modal",
     srcs = ["embedding_lookup_multi_modal.cc"],
     hdrs = ["embedding_lookup_multi_modal.h"],

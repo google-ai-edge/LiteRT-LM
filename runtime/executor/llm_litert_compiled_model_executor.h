@@ -47,13 +47,13 @@
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/llm_executor_processed_tokens.h"
 #include "runtime/executor/llm_executor_settings.h"
-#include "runtime/executor/llm_litert_mtp_drafter.h"
 #include "runtime/executor/llm_litert_verifier.h"
 #include "runtime/executor/llm_processed_context.h"
 #include "runtime/executor/mtp_gating_policy.h"
 #include "runtime/executor/run_options.h"
 #include "runtime/executor/speculative_decoding_controller.h"
 #include "runtime/executor/speculative_decoding_mode.h"
+#include "runtime/executor/speculative_drafter.h"
 #include "runtime/executor/state_interface.h"
 #include "runtime/proto/executor_metadata.pb.h"
 
@@ -214,6 +214,12 @@ class LlmLiteRtCompiledModelExecutorBase : public LlmExecutor {
   // For testing only: Overrides the primed state so that tests can check that
   // non-speculative steps invalidate it.
   void set_mtp_primed_for_testing(bool primed) { mtp_primed_ = primed; }
+  // For testing only: Installs a custom `SpeculativeDrafter` implementation.
+  void SetSpeculativeDrafterForTesting(
+      std::unique_ptr<SpeculativeDrafter> drafter) {
+    mtp_drafter_ = std::move(drafter);
+    mtp_primed_ = false;
+  }
 
   // Returns the adaptive speculative decoding policy, or nullptr if no decode
   // step has used `SpeculativeDecodingMode::kAdaptive` gating yet.
@@ -622,8 +628,8 @@ class LlmLiteRtCompiledModelExecutorBase : public LlmExecutor {
   // GPU optimized single buffer cache
   bool gpu_optimized_single_buffer_cache_ = false;
 
-  // The MTP drafter model.
-  std::unique_ptr<LlmLiteRtMtpDrafter> mtp_drafter_;
+  // The speculative drafter model.
+  std::unique_ptr<SpeculativeDrafter> mtp_drafter_;
 
   // The executor metadata.
   const proto::ExecutorMetadata* executor_metadata_ = nullptr;
