@@ -86,7 +86,7 @@ describe('AutoToolChat', () => {
     }));
   });
 
-  it('calls a tool and streams the response (sendMessageStreaming)',
+  it('calls a tool and streams the response (sendMessageStream)',
      async () => {
        const executeSpy = jasmine.createSpy('execute').and.returnValue(
            Promise.resolve({temperature: 72, weather: 'sunny'}));
@@ -111,7 +111,7 @@ describe('AutoToolChat', () => {
          content: 'The weather in Seattle is sunny and 72 degrees.'
        });
 
-       const stream = conversation.sendMessageStreaming(
+       const stream = conversation.sendMessageStream(
            {role: 'user', content: 'What is the current weather in Seattle?'});
 
        const reader = stream.getReader();
@@ -128,6 +128,23 @@ describe('AutoToolChat', () => {
        expect(executeSpy).toHaveBeenCalledOnceWith(jasmine.objectContaining({
          location: 'Seattle'
        }));
+     });
+
+  it('delegates the deprecated sendMessageStreaming to sendMessageStream',
+     async () => {
+       const conversation = new AutoToolChat({engine});
+       engine.cachedConversation.queueResponse(
+           {role: 'assistant', content: 'hello'});
+       const streamSpy =
+           spyOn(conversation, 'sendMessageStream').and.callThrough();
+
+       const chunks: Message[] = [];
+       for await (const chunk of conversation.sendMessageStreaming('hi')) {
+         chunks.push(chunk);
+       }
+
+       expect(streamSpy).toHaveBeenCalledOnceWith('hi');
+       expect(chunks.map(chunk => chunk.content)).toEqual(['hello']);
      });
 
   it('stops and throws an error if recursion limit is exceeded', async () => {
@@ -183,14 +200,14 @@ describe('AutoToolChat', () => {
       expect(response.executor_stats as unknown).toEqual({module_name: 'LLM'});
     });
 
-    it('is streamed only for the last round (sendMessageStreaming)',
+    it('is streamed only for the last round (sendMessageStream)',
        async () => {
          const chat = new AutoToolChat({engine, tools});
          engine.cachedConversation.queueResponse(toolCallRound);
          engine.cachedConversation.queueResponse(lastRound);
 
          const chunks: Message[] = [];
-         for await (const chunk of chat.sendMessageStreaming('start')) {
+         for await (const chunk of chat.sendMessageStream('start')) {
            chunks.push(chunk);
          }
 
@@ -210,7 +227,7 @@ describe('AutoToolChat', () => {
 
       const chunks: Message[] = [];
       const collectChunks = async () => {
-        for await (const chunk of chat.sendMessageStreaming('start')) {
+        for await (const chunk of chat.sendMessageStream('start')) {
           chunks.push(chunk);
         }
       };
@@ -285,7 +302,7 @@ describe('AutoToolChat', () => {
            .toContain('Tool unknown_tool not found');
      });
 
-  it('notifies the model if a call specifies an unknown tool (sendMessageStreaming)',
+  it('notifies the model if a call specifies an unknown tool (sendMessageStream)',
      async () => {
        const tools = [{name: 'dummy_tool', execute: async () => ({})}];
        const conversation = new AutoToolChat({engine, tools});
@@ -299,7 +316,7 @@ describe('AutoToolChat', () => {
        engine.cachedConversation.queueResponse(
            {role: 'assistant', content: 'Oops, that streaming tool doesnt exist.'});
 
-       const stream = conversation.sendMessageStreaming('call unknown tool');
+       const stream = conversation.sendMessageStream('call unknown tool');
        const reader = stream.getReader();
 
        const chunks: Message[] = [];
@@ -712,7 +729,7 @@ describe('AutoToolChat', () => {
          conversation.cancel();
          await expectAsync(conversation.sendMessage('hello'))
              .toBeRejectedWithError('Conversation is closed.');
-         expect(() => conversation.sendMessageStreaming('hello'))
+         expect(() => conversation.sendMessageStream('hello'))
              .toThrowError('Conversation is closed.');
          await expectAsync(conversation.getHistory())
              .toBeRejectedWithError('Conversation is closed.');

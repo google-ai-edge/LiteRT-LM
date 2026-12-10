@@ -35,7 +35,7 @@ export class ConversationFake implements ChatInterface {
 
   /**
    * Enqueues a message that the fake will return on the next call to
-   * sendMessage or sendMessageStreaming. Can be called multiple times. Like
+   * sendMessage or sendMessageStream. Can be called multiple times. Like
    * `Conversation`, a stream yields a message with a `finish_reason` as two
    * elements: the message without it, then the end of the turn.
    */
@@ -62,8 +62,7 @@ export class ConversationFake implements ChatInterface {
     return newMessage;
   }
 
-  sendMessageStreaming(message: MessageLike):
-      ReadableStream<Message> {
+  sendMessageStream(message: MessageLike): ReadableStream<Message> {
     this.appendInput(message);
     return new ReadableStream<Message>({
       start: (controller) => {
@@ -81,6 +80,11 @@ export class ConversationFake implements ChatInterface {
         controller.close();
       }
     });
+  }
+
+  /** @deprecated Use {@link sendMessageStream} instead. */
+  sendMessageStreaming(message: MessageLike): ReadableStream<Message> {
+    return this.sendMessageStream(message);
   }
 
   getHistory(): Message[] {

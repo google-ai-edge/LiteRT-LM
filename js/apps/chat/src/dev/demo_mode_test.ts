@@ -85,7 +85,7 @@ describe('demo_mode', () => {
     const conv = await engine.createConversation({
       preface: {extra_context: {'enable_thinking': true}},
     });
-    const stream = conv.sendMessageStreaming('Explain WebGPU');
+    const stream = conv.sendMessageStream('Explain WebGPU');
     const reader = stream.getReader();
     let content = '';
     let thought = '';
@@ -100,6 +100,33 @@ describe('demo_mode', () => {
     expect(thought.length).toBeGreaterThan(0);
     expect(content).toContain('WebGPU');
   });
+
+  it('collects the streamed reply in sendMessage', async () => {
+    const engine = createDemoEngine(0);
+    const conv = await engine.createConversation();
+    const streamSpy = spyOn(conv, 'sendMessageStream').and.callThrough();
+
+    const reply = await conv.sendMessage('Explain WebGPU');
+
+    expect(streamSpy).toHaveBeenCalledOnceWith('Explain WebGPU');
+    expect(reply.role).toBe('assistant');
+    expect(reply.content).toContain('WebGPU');
+  });
+
+  it('delegates the deprecated sendMessageStreaming to sendMessageStream',
+     async () => {
+       const engine = createDemoEngine(0);
+       const conv = await engine.createConversation();
+       const streamSpy = spyOn(conv, 'sendMessageStream').and.callThrough();
+
+       let content = '';
+       for await (const chunk of conv.sendMessageStreaming('Explain WebGPU')) {
+         if (typeof chunk.content === 'string') content += chunk.content;
+       }
+
+       expect(streamSpy).toHaveBeenCalledOnceWith('Explain WebGPU');
+       expect(content).toContain('WebGPU');
+     });
 
   it('keeps ?demo=1 conversations and settings out of localStorage',
      async () => {

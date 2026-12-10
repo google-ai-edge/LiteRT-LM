@@ -79,7 +79,7 @@ export class Conversation implements ChatInterface {
    * exiting a `for await...of` loop early) calls `cancel()`, which leaves this
    * `Conversation` unusable afterwards (see `cancel()`).
    */
-  sendMessageStreaming(message: MessageLike): ReadableStream<Message> {
+  sendMessageStream(message: MessageLike): ReadableStream<Message> {
     if (this.isClosed) {
       throw new Error(CLOSED_MESSAGE);
     }
@@ -157,11 +157,19 @@ export class Conversation implements ChatInterface {
   }
 
   /**
+   * @deprecated Use {@link sendMessageStream} instead. This alias will be
+   *     removed in a future release.
+   */
+  sendMessageStreaming(message: MessageLike): ReadableStream<Message> {
+    return this.sendMessageStream(message);
+  }
+
+  /**
    * Sends a signal to cancel any current generation.
    *
    * Reusing a `Conversation` after cancelling an ongoing generation is not
    * supported: the underlying session is left in a cancelled state, and
-   * subsequent `sendMessage()` or `sendMessageStreaming()` calls will fail
+   * subsequent `sendMessage()` or `sendMessageStream()` calls will fail
    * with `Task cancelled`. Call `close()` to release resources and create a
    * new `Conversation` instead. To continue from prior turns without
    * re-prefilling if a turn is cancelled, call `clone()` before starting the

@@ -126,7 +126,7 @@ export class ConversationChat extends LitElement {
       });
 
       const message: Message = {role: 'user', content: prompt};
-      const stream = this.currentConversation.sendMessageStreaming(message);
+      const stream = this.currentConversation.sendMessageStream(message);
 
       const reader = stream.getReader();
       while (true) {

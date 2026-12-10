@@ -348,7 +348,7 @@ class DemoConversation implements ChatInterface {
   }
 
   async sendMessage(message: MessageLike): Promise<Message> {
-    const stream = this.sendMessageStreaming(message);
+    const stream = this.sendMessageStream(message);
     const reader = stream.getReader();
     let text = '';
     while (true) {
@@ -361,7 +361,7 @@ class DemoConversation implements ChatInterface {
     return {role: 'assistant', content: text};
   }
 
-  sendMessageStreaming(message: MessageLike): ReadableStream<Message> {
+  sendMessageStream(message: MessageLike): ReadableStream<Message> {
     this.cancelled = false;
     const isToolResultTurn = typeof message === 'object' && message !== null &&
         'role' in message && (message as Message).role === 'tool';
@@ -448,6 +448,11 @@ class DemoConversation implements ChatInterface {
         this.cancelled = true;
       },
     });
+  }
+
+  /** @deprecated Use {@link sendMessageStream} instead. */
+  sendMessageStreaming(message: MessageLike): ReadableStream<Message> {
+    return this.sendMessageStream(message);
   }
 
   cancel() {

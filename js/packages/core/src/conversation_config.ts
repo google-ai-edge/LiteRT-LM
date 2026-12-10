@@ -166,7 +166,7 @@ export declare interface Message {
   tool_calls?: ToolCall[];
   /**
    * Set only on the message that ends a turn: the response of `sendMessage`,
-   * or the last element of a `sendMessageStreaming` stream, which has no
+   * or the last element of a `sendMessageStream` stream, which has no
    * content. It's how callers detect the end of a turn:
    *
    * - 'stop': the model finished its response, or the response reached

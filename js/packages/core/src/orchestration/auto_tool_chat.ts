@@ -186,8 +186,7 @@ export class AutoToolChat implements ChatInterface {
    * Cancelling the returned stream calls `cancel()`, which leaves this
    * `AutoToolChat` unusable afterwards (see `cancel()`).
    */
-  sendMessageStreaming(message: MessageLike):
-      ReadableStream<Message> {
+  sendMessageStream(message: MessageLike): ReadableStream<Message> {
     if (this.isClosed) {
       throw new Error(CLOSED_MESSAGE);
     }
@@ -219,7 +218,7 @@ export class AutoToolChat implements ChatInterface {
 
           try {
             const conversation = await this.getConversation();
-            const stream = conversation.sendMessageStreaming(currentMessage);
+            const stream = conversation.sendMessageStream(currentMessage);
 
             for await (const chunk of stream) {
               if (isStreamCancelled || this.isCancelled) {
@@ -277,6 +276,14 @@ export class AutoToolChat implements ChatInterface {
         this.cancel();
       }
     });
+  }
+
+  /**
+   * @deprecated Use {@link sendMessageStream} instead. This alias will be
+   *     removed in a future release.
+   */
+  sendMessageStreaming(message: MessageLike): ReadableStream<Message> {
+    return this.sendMessageStream(message);
   }
 
   /**

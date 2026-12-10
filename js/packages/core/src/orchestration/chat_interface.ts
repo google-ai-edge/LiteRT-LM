@@ -29,8 +29,13 @@ export interface ChatInterface {
    * Cancelling the returned stream calls `cancel()`, which leaves the chat
    * unusable afterwards.
    */
-  sendMessageStreaming(message: MessageLike):
-      ReadableStream<Message>;
+  sendMessageStream(message: MessageLike): ReadableStream<Message>;
+  /**
+   * @deprecated Use {@link sendMessageStream} instead. This alias will be
+   *     removed in a future release. Implementations should delegate to
+   *     `sendMessageStream()`.
+   */
+  sendMessageStreaming(message: MessageLike): ReadableStream<Message>;
   /**
    * Cancels any ongoing generation.
    *

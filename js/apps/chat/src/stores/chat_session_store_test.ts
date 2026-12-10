@@ -244,7 +244,7 @@ describe('ChatSessionStore', () => {
     const image = chatSessionStore.createMedia('image', 'cat.png', imageBlob);
     const audio = chatSessionStore.createMedia('audio', 'meow.wav', audioBlob);
     const sendSpy =
-        spyOn(chatSessionStore.activeConversation!, 'sendMessageStreaming')
+        spyOn(chatSessionStore.activeConversation!, 'sendMessageStream')
             .and.callThrough();
 
     await chatSessionStore.sendMessage([
@@ -337,7 +337,7 @@ describe('ChatSessionStore', () => {
            'audio', 'meow.wav', new Blob([new Uint8Array([2])], {type: 'audio/wav'}));
        const loadSpy = spyOn(modelLoader, 'loadModelWeights');
        const sendSpy = spyOn(
-           chatSessionStore.activeConversation!, 'sendMessageStreaming');
+           chatSessionStore.activeConversation!, 'sendMessageStream');
 
        settingsStore.visionBackend = 'off';
        await chatSessionStore.sendMessage([
@@ -461,7 +461,7 @@ describe('ChatSessionStore', () => {
 
        // 1. Mid-thought cancellation: no answer text emitted yet.
        let thoughtPulls = 0;
-       spyOn(chatSessionStore.activeConversation!, 'sendMessageStreaming')
+       spyOn(chatSessionStore.activeConversation!, 'sendMessageStream')
            .and.callFake(() => new ReadableStream<Message>({
              async pull(controller) {
                thoughtPulls++;
@@ -488,7 +488,7 @@ describe('ChatSessionStore', () => {
 
        // 2. Mid-answer cancellation (activeConversation was rebuilt in finally).
        let answerPulls = 0;
-       spyOn(chatSessionStore.activeConversation!, 'sendMessageStreaming')
+       spyOn(chatSessionStore.activeConversation!, 'sendMessageStream')
            .and.callFake(() => new ReadableStream<Message>({
              async pull(controller) {
                answerPulls++;
@@ -516,7 +516,7 @@ describe('ChatSessionStore', () => {
   it('removes blank assistant turn when runtime error occurs before first token',
      async () => {
        await chatSessionStore.createConversationSession();
-       spyOn(chatSessionStore.activeConversation!, 'sendMessageStreaming')
+       spyOn(chatSessionStore.activeConversation!, 'sendMessageStream')
            .and.callFake(() => new ReadableStream<Message>({
              pull(controller) {
                controller.error(new Error('WebGPU device lost'));
@@ -576,12 +576,11 @@ describe('ChatSessionStore', () => {
         function: {name: 'run_javascript', arguments: {code: '21+21'}}
       }]
     });
-    const sendMessageStreaming =
-        converseFake.sendMessageStreaming.bind(converseFake);
+    const sendMessageStream = converseFake.sendMessageStream.bind(converseFake);
     let calls = 0;
-    spyOn(converseFake, 'sendMessageStreaming')
+    spyOn(converseFake, 'sendMessageStream')
         .and.callFake(message => calls++ === 0 ?
-                          sendMessageStreaming(message) :
+                          sendMessageStream(message) :
                           new ReadableStream<Message>({
                             pull(controller) {
                               controller.error(new Error('WebGPU device lost'));

@@ -53,7 +53,7 @@ Here is a sample REPL chat app built with the JavaScript API:
     el.value = ''; // Clear immediately
     out.append(`\n>>> ${text}\nAI: `);
 
-    for await (const chunk of chat.sendMessageStreaming(text)) {
+    for await (const chunk of chat.sendMessageStream(text)) {
       // The last chunk has no content, only how the turn ended.
       if (chunk.content) out.append(chunk.content[0].text);
     }
@@ -172,8 +172,9 @@ response = await conversation.sendMessage({role: 'user', content: '...'});
 #### Streaming Example
 
 ```ts
-// sendMessageStreaming returns a ReadableStream of response chunks
-const stream = conversation.sendMessageStreaming('Tell me a long story.');
+// sendMessageStream returns a ReadableStream of response chunks
+// (sendMessageStreaming is a deprecated alias that will be removed).
+const stream = conversation.sendMessageStream('Tell me a long story.');
 
 for await (const chunk of stream) {
   // Chunks are Records containing pieces of the response. The last one has no
@@ -232,8 +233,8 @@ for await (const chunk of stream) {
 
 **Note:** Reusing a `Conversation` after cancelling an ongoing generation is not
 supported. The underlying session is left in a cancelled state, and subsequent
-`sendMessage()` or `sendMessageStreaming()` calls on that `Conversation` will
-fail with `Task cancelled`. Call `await conversation.close()` and create a new
+`sendMessage()` or `sendMessageStream()` calls on that `Conversation` will fail
+with `Task cancelled`. Call `await conversation.close()` and create a new
 `Conversation` instead.
 
 To continue from previous turns without re-prefilling if a turn is cancelled,
@@ -245,7 +246,7 @@ let conversation = await engine.createConversation();
 const checkpoint = await conversation.clone();
 let stopped = false;
 try {
-  for await (const chunk of conversation.sendMessageStreaming('Tell me a long story.')) {
+  for await (const chunk of conversation.sendMessageStream('Tell me a long story.')) {
     if (shouldStop()) {
       stopped = true;
       break; // Cancels the stream and leaves `conversation` unusable

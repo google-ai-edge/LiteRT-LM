@@ -100,7 +100,7 @@ describe('Conversation', () => {
       content: [{type: 'image', data: blob}],
     })).toBeRejectedWithError('Conversation is closed.');
     expect(arrayBufferSpy).not.toHaveBeenCalled();
-    expect(() => conversation.sendMessageStreaming('hi'))
+    expect(() => conversation.sendMessageStream('hi'))
         .toThrowError('Conversation is closed.');
     await expectAsync(conversation.getHistory())
         .toBeRejectedWithError('Conversation is closed.');
@@ -139,7 +139,7 @@ describe('Conversation', () => {
     expect(mockWasmConversation.sendMessage).not.toHaveBeenCalled();
   });
 
-  it('errors sendMessageStreaming if closed while serializing a Blob',
+  it('errors sendMessageStream if closed while serializing a Blob',
      async () => {
        const conversation =
            new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
@@ -151,7 +151,7 @@ describe('Conversation', () => {
            }));
 
        const reader = conversation
-                          .sendMessageStreaming({
+                          .sendMessageStream({
                             role: 'user',
                             content: [{type: 'image', data: slowBlob}],
                           })
@@ -244,7 +244,7 @@ describe('Conversation', () => {
 
        const imageBytes = new Uint8Array([104, 105]);
        const imageBlob = new Blob([new Uint8Array([1, 2, 3])]);
-       const stream = conversation.sendMessageStreaming({
+       const stream = conversation.sendMessageStream({
          role: 'user',
          content: [
            {type: 'image', data: imageBytes},
@@ -286,7 +286,7 @@ describe('Conversation', () => {
           return Promise.resolve();
         });
 
-    const stream = conversation.sendMessageStreaming('hi');
+    const stream = conversation.sendMessageStream('hi');
     const reader = stream.getReader();
 
     await expectAsync(reader.read()).toBeRejectedWithError('Some WASM error');
@@ -304,7 +304,7 @@ describe('Conversation', () => {
 
        mockWasmConversation.sendMessageAsync.and.resolveTo(wasmError);
 
-       const reader = conversation.sendMessageStreaming('hi').getReader();
+       const reader = conversation.sendMessageStream('hi').getReader();
 
        await expectAsync(reader.read()).toBeRejectedWith(wasmError);
        expect(mockWasmEngine.waitUntilDone).not.toHaveBeenCalled();
@@ -330,7 +330,7 @@ describe('Conversation', () => {
           return Promise.resolve(wasmError);
         });
 
-    const reader = conversation.sendMessageStreaming('hi').getReader();
+    const reader = conversation.sendMessageStream('hi').getReader();
     await expectAsync(reader.read()).toBeRejectedWith(wasmError);
 
     // Start a subsequent turn so the conversation is busy.
@@ -346,7 +346,7 @@ describe('Conversation', () => {
       // A stale callback from the failed turn must not clear isBusy for the
       // active turn.
       capturedCallback(null, false, 'late error');
-      expect(() => conversation.sendMessageStreaming('overlapping'))
+      expect(() => conversation.sendMessageStream('overlapping'))
           .toThrowError(/Conversation is busy/);
     } finally {
       finishSecondSend();
@@ -410,7 +410,7 @@ describe('Conversation', () => {
         });
 
     const chunks: Message[] = [];
-    for await (const chunk of conversation.sendMessageStreaming('hi')) {
+    for await (const chunk of conversation.sendMessageStream('hi')) {
       chunks.push(chunk);
     }
 
@@ -424,6 +424,29 @@ describe('Conversation', () => {
     });
   });
 
+  it('delegates the deprecated sendMessageStreaming to sendMessageStream',
+     async () => {
+       const conversation =
+           new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
+       mockWasmConversation.sendMessageAsync.and.callFake(
+           (messageJson, blobs, callback) => {
+             callback(
+                 JSON.stringify({role: 'assistant', content: 'hello'}), false,
+                 null);
+             return Promise.resolve();
+           });
+       const streamSpy =
+           spyOn(conversation, 'sendMessageStream').and.callThrough();
+
+       const chunks: Message[] = [];
+       for await (const chunk of conversation.sendMessageStreaming('hi')) {
+         chunks.push(chunk);
+       }
+
+       expect(streamSpy).toHaveBeenCalledOnceWith('hi');
+       expect(chunks.map(chunk => chunk.content)).toEqual(['hello']);
+     });
+
   it('streams no end of turn for the legacy null final chunk', async () => {
     const conversation =
         new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
@@ -433,7 +456,7 @@ describe('Conversation', () => {
           return Promise.resolve();
         });
 
-    const reader = conversation.sendMessageStreaming('hi').getReader();
+    const reader = conversation.sendMessageStream('hi').getReader();
 
     expect((await reader.read()).done).toBeTrue();
   });
@@ -453,7 +476,7 @@ describe('Conversation', () => {
         });
 
     const chunks: Message[] = [];
-    for await (const chunk of conversation.sendMessageStreaming('hi')) {
+    for await (const chunk of conversation.sendMessageStream('hi')) {
       chunks.push(chunk);
     }
 
@@ -490,7 +513,7 @@ describe('Conversation', () => {
         });
 
     const chunks: Message[] = [];
-    for await (const chunk of conversation.sendMessageStreaming('hi')) {
+    for await (const chunk of conversation.sendMessageStream('hi')) {
       chunks.push(chunk);
     }
 
@@ -514,7 +537,7 @@ describe('Conversation', () => {
         });
 
     const chunks: Message[] = [];
-    for await (const chunk of conversation.sendMessageStreaming('hi')) {
+    for await (const chunk of conversation.sendMessageStream('hi')) {
       chunks.push(chunk);
     }
 
@@ -544,7 +567,7 @@ describe('Conversation', () => {
        mockWasmEngine.waitUntilDone.and.rejectWith(
            new Error('Execution failed'));
 
-       const reader = conversation.sendMessageStreaming('hi').getReader();
+       const reader = conversation.sendMessageStream('hi').getReader();
 
        await expectAsync(reader.read()).toBeRejectedWithError('Execution failed');
      });
@@ -574,7 +597,7 @@ describe('Conversation', () => {
          finishWait = resolve;
        }));
 
-       const reader = conversation.sendMessageStreaming('hi').getReader();
+       const reader = conversation.sendMessageStream('hi').getReader();
        const first = await reader.read();
        expect(first.done).toBeFalse();
        expect(first.value?.content).toBe('chunk1');
@@ -1119,7 +1142,7 @@ describe('Conversation', () => {
        120_000);
   });
 
-  describe('Conversation WASM sendMessageStreaming errors', () => {
+  describe('Conversation WASM sendMessageStream errors', () => {
     it('propagates C++ sendMessageAsync errors and keeps the conversation usable',
        async () => {
          if (!(await servesLiteRtLmFile(CPU_MODEL_PATH))) {
@@ -1141,7 +1164,7 @@ describe('Conversation', () => {
              // (returned via StatusToVal).
              const nonObjectMessage = [] as unknown as Message;
              await expectAsync(
-                 conv.sendMessageStreaming(nonObjectMessage).getReader().read())
+                 conv.sendMessageStream(nonObjectMessage).getReader().read())
                  .toBeRejectedWith(jasmine.objectContaining({
                    message: jasmine.stringMatching(/Message must be a JSON object/),
                    code: 'INVALID_ARGUMENT',
@@ -1154,7 +1177,7 @@ describe('Conversation', () => {
                content: [{type: 'image', blob_index: 99}],
              } as unknown as Message;
              await expectAsync(
-                 conv.sendMessageStreaming(badBlobMessage).getReader().read())
+                 conv.sendMessageStream(badBlobMessage).getReader().read())
                  .toBeRejectedWith(jasmine.objectContaining({
                    message: jasmine.stringMatching(/blob_index 99 is out of range/),
                    code: 'INVALID_ARGUMENT',

@@ -689,7 +689,7 @@ export class ChatSessionStore {
 
     try {
       const responseStream =
-          await this.activeConversation!.sendMessageStreaming(modelMessage);
+          await this.activeConversation!.sendMessageStream(modelMessage);
       const reader = responseStream.getReader();
 
       while (true) {
