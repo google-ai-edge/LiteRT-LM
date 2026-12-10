@@ -403,6 +403,10 @@ absl::Status MainHelper(int argc, char** argv) {
       absl::GetFlag(FLAGS_enable_npu_non_greedy_sampling);
   settings.enable_npu_debug_logging =
       absl::GetFlag(FLAGS_enable_npu_debug_logging);
+  settings.npu_dynamic_kv_cache_initial_size =
+      absl::GetFlag(FLAGS_npu_dynamic_kv_cache_initial_size);
+  settings.npu_dynamic_kv_cache_growth_step =
+      absl::GetFlag(FLAGS_npu_dynamic_kv_cache_growth_step);
   settings.disable_input_prompt_as_hint =
       absl::GetFlag(FLAGS_disable_input_prompt_as_hint);
   litert::lm::CustomBackendConfig custom_backend_config;

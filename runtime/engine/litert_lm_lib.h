@@ -199,6 +199,9 @@ struct LiteRtLmSettings {
   std::optional<bool> use_hw_ple_for_npu = std::nullopt;
   std::optional<bool> enable_npu_non_greedy_sampling = std::nullopt;
   bool enable_npu_debug_logging = false;
+  // NPU dynamic KV cache allocation. See NpuConfig for semantics.
+  int npu_dynamic_kv_cache_initial_size = 0;
+  int npu_dynamic_kv_cache_growth_step = 512;
   bool disable_input_prompt_as_hint = false;
   absl::flat_hash_map<std::string, std::string> custom_backend_options;
 };
