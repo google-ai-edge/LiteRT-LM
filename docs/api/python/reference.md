@@ -31,7 +31,6 @@ not in a release yet.
 *   [`AbstractSession`](#litert_lm.AbstractSession): Abstract base class for managing LiteRT-LM sessions.
 *   [`Backend`](#litert_lm.Backend): Hardware backends for LiteRT-LM.
     *   [`Backend.CPU`](#litert_lm.Backend.CPU): CPU hardware backend for LiteRT-LM.
-    *   [`Backend.CUSTOM`](#litert_lm.Backend.CUSTOM): Dynamically registered custom backend looked up by name in the registry.
     *   [`Backend.GPU`](#litert_lm.Backend.GPU): GPU hardware backend for LiteRT-LM.
     *   [`Backend.NPU`](#litert_lm.Backend.NPU): NPU hardware backend for LiteRT-LM.
 *   [`Benchmark`](#litert_lm.Benchmark): Benchmark wrapper for the LiteRT-LM C API.
@@ -2493,8 +2492,6 @@ Use the subclasses (CPU, GPU, NPU) to specify the backend and its options.
 ### Child Classes
 [`class CPU`](#litert_lm.Backend.CPU)
 
-[`class CUSTOM`](#litert_lm.Backend.CUSTOM)
-
 [`class GPU`](#litert_lm.Backend.GPU)
 
 [`class NPU`](#litert_lm.Backend.NPU)
@@ -2594,61 +2591,6 @@ thread_count
 </td>
 </tr>
 </table>
-
-<a id="litert_lm.Backend.CUSTOM"></a>
-
-## litert_lm.Backend.CUSTOM
-
-[View source on GitHub](https://github.com/google-ai-edge/LiteRT-LM/blob/main/python/litert_lm/interfaces.py)
-
-Dynamically registered custom backend looked up by name in the registry.
-
-Inherits From: [`Backend`](#litert_lm.Backend)
-
-<pre>
-<code>litert_lm.Backend.CUSTOM(
-    name: str
-)
-</code></pre>
-
-<table>
-<tr><th colspan="2"><h3>Attributes</h3></th></tr>
-
-<tr>
-<td>
-
-`name`<a id="litert_lm.Backend.CUSTOM.name"></a>
-
-</td>
-<td>
-
-Registered backend name (case-insensitive, e.g., 'tensor_api_cpu').
-
-</td>
-</tr>
-</table>
-
-### Methods
-
-<h4 id="litert_lm.Backend.CUSTOM.get_name"><code>get_name</code></h4>
-
-[View source](https://github.com/google-ai-edge/LiteRT-LM/blob/main/python/litert_lm/interfaces.py)
-
-<pre>
-<code>get_name() -> str
-</code></pre>
-
-Returns the string representation of the backend (e.g., 'cpu', 'gpu', 'npu').
-
-<h4 id="litert_lm.Backend.CUSTOM.__eq__"><code>__eq__</code></h4>
-
-<pre>
-<code>__eq__(
-    other
-)
-</code></pre>
-
-Return self==value.
 
 <a id="litert_lm.Backend.GPU"></a>
 

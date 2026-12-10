@@ -65,10 +65,8 @@ def main():
       "--backend",
       type=str,
       default="CPU",
-      help=(
-          "Backend to use (e.g., 'CPU', 'GPU', or any custom backend name"
-          " registered in ExecutorBackendRegistry)."
-      ),
+      choices=["CPU", "GPU"],
+      help="Backend to use (e.g., 'CPU', 'GPU').",
   )
 
   parser.add_argument(
