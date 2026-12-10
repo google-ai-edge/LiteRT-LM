@@ -765,6 +765,7 @@ target_link_libraries(runtime_executor_llm_litert_verifier
     LiteRTLM::Runtime::Executor::Litert::State
     LiteRTLM::Runtime::Util::ConvertTensorBuffer
     LiteRTLM::Runtime::Util::LoraUtil
+    LiteRTLM::Runtime::Util::TensorBufferUtil
     LITERTLM_DEPS
 )
 

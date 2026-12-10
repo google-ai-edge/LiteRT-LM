@@ -24,16 +24,19 @@
 
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/node_hash_map.h"  // from @com_google_absl
 #include "absl/functional/any_invocable.h"  // from @com_google_absl
 #include "absl/functional/function_ref.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_model_types.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "runtime/components/constrained_decoding/constrained_decoder.h"
 #include "runtime/components/constrained_decoding/constraint.h"
 #include "runtime/components/constrained_decoding/litert_logit_mask_runner.h"
@@ -270,6 +273,8 @@ class LlmLiteRtVerifier {
       const proto::ExecutorMetadata* executor_metadata = nullptr,
       PassRunner pass_runner = nullptr);
 
+  ~LlmLiteRtVerifier();
+
   // The key of the verify signature.
   absl::string_view signature_key() const { return signature_.Key(); }
 
@@ -296,7 +301,8 @@ class LlmLiteRtVerifier {
   // sure that position + W does not exceed the KV cache size, and must not
   // rely on these entries.
   absl::Status Run(int position, absl::Span<const int> ids,
-                   const LitertState::StateBuffers& state_buffers);
+                   const LitertState::StateBuffers& state_buffers,
+                   absl::Span<const int> preceding_tokens = {});
 
   // Applies `masks` to the logits of the last pass, one mask per row (a null
   // mask leaves its row as is), and returns the sampled token of every row of
@@ -332,7 +338,8 @@ class LlmLiteRtVerifier {
       const LitertState::StateBuffers& state_buffers,
       DraftConstraintStates* constraint_states,
       std::default_random_engine* absl_nullable rng,
-      std::optional<Lenience> lenience = std::nullopt);
+      std::optional<Lenience> lenience = std::nullopt,
+      absl::Span<const int> preceding_tokens = {});
 
   // Reconfigures the sampler to sample from `sampler_params` (typically the
   // session sampler's), recreating it if its top-k capacity is too small. On
@@ -344,10 +351,53 @@ class LlmLiteRtVerifier {
   // of the last pass. The KV cache outputs are not part of the verifier.
   absl::StatusOr<TensorBuffer*> GetOutputBuffer(absl::string_view name);
 
+  // Whether the signature emits per-row states (`kv_cache_vstep<t>_<suffix>`,
+  // the state `kv_cache_<suffix>` after rows 0..t). With them, `Verify()`
+  // rolls the GDN / PLE rolling states back to the last accepted row by
+  // copying the matching step buffer, so no decode replay is needed.
+  bool has_step_states() const { return !step_states_.empty(); }
+
+  // Validates that every `(name, buffer_type)` entry in `buffers` supports
+  // fast, layout-preserving rolling-state copies (host memory or on-device
+  // Metal buffers). Returns FailedPrecondition otherwise.
+  static absl::Status ValidateRollingStateBufferTypes(
+      absl::Span<const std::pair<absl::string_view, TensorBufferType>> buffers);
+
+  // Validates that all rolling state buffers copied by this verifier (per-row
+  // `kv_cache_vstep*` outputs, the state buffers they restore, and any
+  // non-host rolling-state inputs that require scratch copies under
+  // `kGpuOptimizedInplace`) use host memory or on-device Metal buffers.
+  // Models without rolling step states or non-host rolling inputs return OK.
+  absl::Status CheckRollingStateCopySupport() const;
+
+  // Number of real rows the last pass kept in the rolling states (set by
+  // `Verify()`), for drafters that need it.
+  int last_kept_rows() const { return last_kept_rows_; }
+
  private:
+  // A per-row rolling state output and the state it restores.
+  struct StepState {
+    int row = 0;
+    std::string output_name;
+    std::string state_name;
+  };
+
+  // Fills the GDN recurrent per-row state outputs with the states before the
+  // pass (the GPU blocks update them in place).
+  absl::Status PrefillRecurrentStepStates(
+      const LitertState::StateBuffers& state_buffers);
+
+  // Copies the rolling states after row `kept_rows - 1` into the state
+  // outputs of the last pass, unless the pass kept all `width_` rows.
+  absl::Status RollbackRollingStates(
+      int kept_rows, const LitertState::StateBuffers& state_buffers);
+
+  // Collects `step_states_` from the signature's outputs.
+  void InitStepStates();
   // Takes ownership of the objects that `Create()` built for the signature.
   LlmLiteRtVerifier(
-      const Environment& env, SimpleSignature signature, PassRunner pass_runner,
+      const Environment& env, CompiledModel& base_model,
+      SimpleSignature signature, PassRunner pass_runner,
       EmbeddingLookupManager* embedding_lookup,
       EmbeddingLookupManager* per_layer_embedding_lookup, int width,
       int vocab_size, int pad_token_id, ModelSignatures signatures,
@@ -376,16 +426,18 @@ class LlmLiteRtVerifier {
         output_buffers_(std::move(output_buffers)),
         active_input_buffers_(std::move(active_input_buffers)),
         active_output_buffers_(std::move(active_output_buffers)),
-        id_tensor_(std::move(id_tensor)) {}
+        id_tensor_(std::move(id_tensor)),
+        base_model_(&base_model) {}
 
   // Writes `ids` into the `tokens` input, padded with the pad token id.
   absl::Status FillTokens(absl::Span<const int> ids);
 
   // Looks up the embeddings of `ids` into the input `name` with `lookup`, and
-  // zeroes the padding rows.
+  // zeroes the padding rows. `preceding_tokens` supplies prefix history for
+  // windowed (n-gram) per-layer embedders.
   absl::Status FillEmbeddings(EmbeddingLookupManager& lookup,
-                              absl::string_view name,
-                              absl::Span<const int> ids);
+                              absl::string_view name, absl::Span<const int> ids,
+                              absl::Span<const int> preceding_tokens = {});
 
   // The LiteRT environment, used to recreate `sampler_`. Owned by the caller.
   const Environment& env_;
@@ -466,6 +518,26 @@ class LlmLiteRtVerifier {
 
   // The sampled token ids [1, W].
   TensorBuffer id_tensor_;
+
+  // Per-row rolling state outputs; empty if the signature has none.
+  std::vector<StepState> step_states_;
+
+  // See `last_kept_rows()`.
+  int last_kept_rows_ = 0;
+
+  // The base model, owned by the caller.
+  CompiledModel* base_model_ = nullptr;
+
+  // Time spent in the per-row state copies, for the destructor's log.
+  absl::Duration prefill_copy_time_;
+  absl::Duration rollback_copy_time_;
+  int64_t num_passes_ = 0;
+  int64_t num_rollbacks_ = 0;
+
+  // Copies of in-place states that the passes read, see
+  // `LitertState::StateBuffers::inputs_needing_copy`.
+  // Node map: `Run()` keeps pointers to its values across insertions.
+  absl::node_hash_map<absl::string_view, TensorBuffer> state_input_copies_;
 };
 
 // Verifies drafts of any length for the executor. Holds an `LlmLiteRtVerifier`

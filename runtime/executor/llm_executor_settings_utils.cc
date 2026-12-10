@@ -14,6 +14,8 @@
 
 #include "runtime/executor/llm_executor_settings_utils.h"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -24,10 +26,13 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/cc/litert_common.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
+#include "litert/cc/litert_model.h"  // from @litert
+#include "litert/cc/litert_model_types.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
 #include "litert/cc/options/litert_cpu_options.h"  // from @litert
 #include "litert/cc/options/litert_gpu_options.h"  // from @litert
@@ -50,6 +55,75 @@ namespace {
 constexpr int kDefaultNumThreadsToUpload = 2;
 constexpr int kDefaultNumThreadsToCompile = 1;
 constexpr int kDefaultNumStepsOfCommandBufferPreparations = 2;
+
+constexpr std::array<absl::string_view, 1> kVerifyStateTriggerPrefixes = {
+    "kv_cache_vstep",
+};
+constexpr std::array<absl::string_view, 3> kRollingStateBufferStoragePatterns =
+    {
+        "kv_cache_ple_c_",
+        "kv_cache_ple_ng_",
+        "kv_cache_vstep",
+};
+
+// Collects the subset of `kRollingStateBufferStoragePatterns` present in
+// `TF_LITE_PREFILL_DECODE` signatures, gated on the presence of a
+// `kVerifyStateTriggerPrefixes` output (`kv_cache_vstep*`). Existing models
+// (including non-speculative models that have `kv_cache_ple_c_*` /
+// `kv_cache_ple_ng_*` tensors without `kv_cache_vstep*`) therefore keep their
+// exact GPU program-cache fingerprint and storage layout.
+std::vector<absl::string_view> CollectRollingStateBufferStoragePatterns(
+    ModelResources* resources) {
+  if (resources == nullptr) {
+    return {};
+  }
+  auto model =
+      resources->GetTFLiteModel(proto::LlmMetadata::TF_LITE_PREFILL_DECODE);
+  if (!model.ok() || *model == nullptr) {
+    return {};
+  }
+  auto signatures = (*model)->GetSignatures();
+  if (!signatures.HasValue()) {
+    return {};
+  }
+  bool has_verify_trigger = false;
+  std::array<bool, kRollingStateBufferStoragePatterns.size()> matched{};
+  auto record_tensor = [&](absl::string_view name, bool is_output) {
+    if (is_output) {
+      for (absl::string_view trigger : kVerifyStateTriggerPrefixes) {
+        if (absl::StartsWith(name, trigger)) {
+          has_verify_trigger = true;
+          break;
+        }
+      }
+    }
+    for (size_t i = 0; i < kRollingStateBufferStoragePatterns.size(); ++i) {
+      if (!matched[i] &&
+          absl::StartsWith(name, kRollingStateBufferStoragePatterns[i])) {
+        matched[i] = true;
+      }
+    }
+  };
+  for (const SimpleSignature& sig : *signatures) {
+    for (absl::string_view name : sig.InputNames()) {
+      record_tensor(name, /*is_output=*/false);
+    }
+    for (absl::string_view name : sig.OutputNames()) {
+      record_tensor(name, /*is_output=*/true);
+    }
+  }
+  if (!has_verify_trigger) {
+    return {};
+  }
+  std::vector<absl::string_view> result;
+  result.reserve(kRollingStateBufferStoragePatterns.size());
+  for (size_t i = 0; i < kRollingStateBufferStoragePatterns.size(); ++i) {
+    if (matched[i]) {
+      result.push_back(kRollingStateBufferStoragePatterns[i]);
+    }
+  }
+  return result;
+}
 
 // Only YnnpackMode::kAuto uses it, in builds that have YNNPACK.
 #if defined(LITERT_HAS_YNNPACK)
@@ -209,7 +283,20 @@ absl::StatusOr<litert::Options> CreateCompilationOptions(
       gpu_compilation_options.AddBufferStorageTensorPattern("kv_cache_c_");
       gpu_compilation_options.AddBufferStorageTensorPattern("kv_cache_r_");
       if (single_kv_cache_buffer) {
+        // `"kv_cache_"` already covers all `kv_cache_*` sub-patterns.
         gpu_compilation_options.AddBufferStorageTensorPattern("kv_cache_");
+      } else {
+        // Rolling PLE states and per-row verify states (`kv_cache_vstep*`) are
+        // copied as whole buffers on draft rejection, so they need linear
+        // buffer storage when the model exports speculative verify step
+        // states. Gate on `kv_cache_vstep*` outputs and register only the
+        // patterns that actually appear in the model's signatures so existing
+        // models keep identical GPU program-cache fingerprints and layouts.
+        for (absl::string_view pattern :
+             CollectRollingStateBufferStoragePatterns(resources)) {
+          gpu_compilation_options.AddBufferStorageTensorPattern(
+              std::string(pattern).c_str());
+        }
       }
       gpu_compilation_options.AddBufferStorageTensorPattern("w_prime");
       gpu_compilation_options.AddBufferStorageTensorPattern("lora_");
