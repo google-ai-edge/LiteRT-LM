@@ -242,16 +242,16 @@ def _parse_huggingface_link(url: str) -> _HuggingFaceLink | None:
 _FULL_DOWNLOAD_THRESHOLD = 0.8
 
 
-def _format_dry_run_summary(
+def _format_import_plan(
     model_id: str,
     source: str,
     dest_path: str,
     action: str,
     size_bytes: int,
 ) -> str:
-  """Formats a dry-run preview when not diffing against an existing model."""
+  """Formats an import preview when not diffing against an existing model."""
   return (
-      "=== LiteRT-LM Import Dry Run ===\n"
+      "=== LiteRT-LM Import Plan ===\n"
       f"Model ID:    {model_id}\n"
       f"Source:      {source}\n"
       f"Destination: {dest_path}\n"
@@ -385,7 +385,7 @@ def _sync_error(
           litert-lm import https://example.com/model.litertlm my-model
 
           # Preview download size or differential update plan without downloading
-          litert-lm import https://example.com/model.litertlm my-model --dry-run
+          litert-lm import https://example.com/model.litertlm my-model --diff
 
           # Import from a HuggingFace repository
           litert-lm import --from-huggingface-repo org/repo model.litertlm my-model
@@ -395,7 +395,7 @@ def _sync_error(
 )
 @common.huggingface_options
 @click.option(
-    "--dry-run",
+    "--diff",
     is_flag=True,
     default=False,
     help=(
@@ -424,7 +424,7 @@ def _sync_error(
 def import_model(
     from_huggingface_repo: str | None,
     huggingface_token: str | None,
-    dry_run: bool,
+    diff: bool,
     force_full_download: bool,
     user_agent: str | None,
     model_file: str | None,
@@ -435,8 +435,8 @@ def import_model(
   Args:
     from_huggingface_repo: The HuggingFace repository ID.
     huggingface_token: HuggingFace API token.
-    dry_run: Whether to only print the import or sync plan without downloading
-      or modifying files.
+    diff: Whether to only print the import or sync plan without downloading or
+      modifying files.
     force_full_download: Whether to force a full download and delete any cached
       Hugging Face copy.
     user_agent: The user agent used to download experimental models (internal).
@@ -554,7 +554,7 @@ def import_model(
       and (
           force_full_download
           or model_obj.exists()
-          or (dry_run and not hf_cache_hit)
+          or (diff and not hf_cache_hit)
       )
   )
   if use_sync:
@@ -566,7 +566,7 @@ def import_model(
       fetcher = model_sync.create_range_fetcher(
           source, headers=hf_headers, ssl_context=ssl_context
       )
-      if dry_run:
+      if diff:
         with model_sync.plan_sync(local_base, fetcher, opts) as plan:
           if local_base is not None:
             click.echo(plan.summary())
@@ -577,7 +577,7 @@ def import_model(
                 else "FULL DOWNLOAD (no existing model)"
             )
             click.echo(
-                _format_dry_run_summary(
+                _format_import_plan(
                     effective_model_id,
                     source,
                     model_path,
@@ -647,10 +647,10 @@ def import_model(
           has_huggingface_token=huggingface_token is not None,
       ) from e
 
-  if dry_run:
+  if diff:
     if from_huggingface_repo:
       click.echo(
-          _format_dry_run_summary(
+          _format_import_plan(
               effective_model_id,
               hf_cache_path,
               model_path,
@@ -671,7 +671,7 @@ def import_model(
         else "LINK / COPY (no existing model)"
     )
     click.echo(
-        _format_dry_run_summary(
+        _format_import_plan(
             effective_model_id,
             os.path.abspath(resolved_file),
             model_path,

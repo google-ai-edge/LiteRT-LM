@@ -463,24 +463,24 @@ class ImportTest(parameterized.TestCase):
     self.assertEqual(result.exit_code, 2, msg=result.output)
     self.assertIn(expected_msg, result.output)
 
-  def test_import_dry_run_for_new_and_existing_models(self):
+  def test_import_diff_for_new_and_existing_models(self):
     v1_path, v2_path = self._create_model_versions()
     v1_len = os.path.getsize(v1_path)
     v2_len = os.path.getsize(v2_path)
 
     # Remote URL when no model is downloaded yet: shows file size, no download.
     result = self._import_url_from_file(
-        v2_path, ["--dry-run"], free_bytes=[]
+        v2_path, ["--diff"], free_bytes=[]
     )
     self.assertEqual(result.exit_code, 0, msg=result.output)
-    self.assertIn("=== LiteRT-LM Import Dry Run ===", result.output)
+    self.assertIn("=== LiteRT-LM Import Plan ===", result.output)
     self.assertIn("FULL DOWNLOAD (no existing model)", result.output)
     self.assertIn(f"{v2_len} bytes", result.output)
     self.assertFalse(os.path.exists(self.mock_model.model_path))
 
     # Local file when no model exists yet, and when one already exists.
     result = CliRunner().invoke(
-        import_cmd.import_model, [v1_path, "my-model", "--dry-run"]
+        import_cmd.import_model, [v1_path, "my-model", "--diff"]
     )
     self.assertEqual(result.exit_code, 0, msg=result.output)
     self.assertIn("LINK / COPY (no existing model)", result.output)
@@ -489,14 +489,14 @@ class ImportTest(parameterized.TestCase):
 
     missing_local = os.path.join(self.temp_dir.full_path, "missing.litertlm")
     result = CliRunner().invoke(
-        import_cmd.import_model, [missing_local, "my-model", "--dry-run"]
+        import_cmd.import_model, [missing_local, "my-model", "--diff"]
     )
     self.assertNotEqual(result.exit_code, 0)
     self.assertIn("Source file not found", result.output)
 
     result = CliRunner().invoke(
         import_cmd.import_model,
-        [self.temp_dir.full_path, "my-model", "--dry-run"],
+        [self.temp_dir.full_path, "my-model", "--diff"],
     )
     self.assertNotEqual(result.exit_code, 0)
     self.assertIn("is a directory", result.output)
@@ -504,25 +504,25 @@ class ImportTest(parameterized.TestCase):
     # Remote URL when an existing model is downloaded: shows delta required.
     shutil.copyfile(v1_path, self.mock_model.model_path)
     result = self._import_url_from_file(
-        v2_path, ["--dry-run"], free_bytes=[]
+        v2_path, ["--diff"], free_bytes=[]
     )
     self.assertEqual(result.exit_code, 0, msg=result.output)
     self.assertIn("DIFFERENTIAL SLICE UPDATE", result.output)
     self.assertIn("Bytes to Download:", result.output)
     self.assertEqual(os.path.getsize(self.mock_model.model_path), v1_len)
 
-    # Remote URL with --dry-run and --force-full-download on existing model.
+    # Remote URL with --diff and --force-full-download on existing model.
     result = self._import_url_from_file(
-        v2_path, ["--dry-run", "--force-full-download"], free_bytes=[]
+        v2_path, ["--diff", "--force-full-download"], free_bytes=[]
     )
     self.assertEqual(result.exit_code, 0, msg=result.output)
     self.assertIn("FULL DOWNLOAD (replaces existing model)", result.output)
     self.assertIn(f"{v2_len} bytes", result.output)
     self.assertEqual(os.path.getsize(self.mock_model.model_path), v1_len)
 
-    # Local file dry-run when an existing model is already present.
+    # Local file diff when an existing model is already present.
     result = CliRunner().invoke(
-        import_cmd.import_model, [v2_path, "my-model", "--dry-run"]
+        import_cmd.import_model, [v2_path, "my-model", "--diff"]
     )
     self.assertEqual(result.exit_code, 0, msg=result.output)
     self.assertIn("LINK / COPY (replaces existing model)", result.output)
@@ -570,7 +570,7 @@ class ImportTest(parameterized.TestCase):
     v1_len, v2_len = os.path.getsize(v1_path), len(v2_data)
 
     result = CliRunner().invoke(
-        import_cmd.import_model, [url, "my-model", "--dry-run"]
+        import_cmd.import_model, [url, "my-model", "--diff"]
     )
     self.assertEqual(result.exit_code, 0, msg=result.output)
     self.assertIn("FULL DOWNLOAD (no existing model)", result.output)
@@ -589,7 +589,7 @@ class ImportTest(parameterized.TestCase):
 
     shutil.copyfile(v1_path, self.mock_model.model_path)
     result = CliRunner().invoke(
-        import_cmd.import_model, [url, "my-model", "--dry-run"]
+        import_cmd.import_model, [url, "my-model", "--diff"]
     )
     self.assertEqual(result.exit_code, 0)
     self.assertIn("DIFFERENTIAL SLICE UPDATE", result.output)
@@ -619,7 +619,7 @@ class ImportTest(parameterized.TestCase):
 
     with mock.patch.object(import_cmd, "_FULL_DOWNLOAD_THRESHOLD", 0.1):
       result = self._import_url_from_file(
-          v2_path, ["--dry-run"], free_bytes=[]
+          v2_path, ["--diff"], free_bytes=[]
       )
       self.assertEqual(result.exit_code, 0, msg=result.output)
       self.assertIn("FULL DOWNLOAD", result.output)
@@ -736,7 +736,7 @@ class ImportTest(parameterized.TestCase):
 
     with self._patch_hf_cache(cache_path):
       res, _ = self._import_with_file_fetcher(
-          v2_path, [*hf_args, "--dry-run"], free_bytes=[]
+          v2_path, [*hf_args, "--diff"], free_bytes=[]
       )
       self.assertEqual(res.exit_code, 0, msg=res.output)
       self.assertIn("FULL DOWNLOAD (no existing model)", res.output)
@@ -745,7 +745,7 @@ class ImportTest(parameterized.TestCase):
     shutil.copyfile(v1_path, cache_path)
     with self._patch_hf_cache(cache_path):
       res, mock_cf = self._import_with_file_fetcher(
-          v2_path, [*hf_args, "--dry-run"], free_bytes=[]
+          v2_path, [*hf_args, "--diff"], free_bytes=[]
       )
       self.assertEqual(res.exit_code, 0, msg=res.output)
       self.assertIn("LINK / COPY (cached Hugging Face model)", res.output)
@@ -755,7 +755,7 @@ class ImportTest(parameterized.TestCase):
     os.link(cache_path, self.mock_model.model_path)
     with self._patch_hf_cache(cache_path):
       res, mock_cf = self._import_with_file_fetcher(
-          v2_path, [*hf_args, "--dry-run"], free_bytes=[]
+          v2_path, [*hf_args, "--diff"], free_bytes=[]
       )
       self.assertEqual(res.exit_code, 0, msg=res.output)
       self.assertIn("DIFFERENTIAL SLICE UPDATE", res.output)
@@ -815,21 +815,21 @@ class ImportTest(parameterized.TestCase):
   @parameterized.named_parameters(
       (
           "hf_404",
-          ["--from-huggingface-repo", "org/repo", "gemma4", "--dry-run"],
+          ["--from-huggingface-repo", "org/repo", "gemma4", "--diff"],
           RuntimeError("sync failed with status NOT_FOUND (5): HTTP Error 404"),
           "File 'gemma4' not found in Hugging Face repo 'org/repo'",
           None,
       ),
       (
           "url_404",
-          ["https://example.com/missing.litertlm", "my-model", "--dry-run"],
+          ["https://example.com/missing.litertlm", "my-model", "--diff"],
           RuntimeError("sync failed with status NOT_FOUND (5): HTTP Error 404"),
           "No model found at https://example.com/missing.litertlm",
           None,
       ),
       (
           "hf_401_no_token",
-          ["--from-huggingface-repo", "org/repo", "m.litertlm", "--dry-run"],
+          ["--from-huggingface-repo", "org/repo", "m.litertlm", "--diff"],
           RuntimeError(
               "sync failed with status UNAUTHENTICATED (16): HTTP 401"
           ),
@@ -844,7 +844,7 @@ class ImportTest(parameterized.TestCase):
               "--huggingface-token",
               "hf_secret",
               "m.litertlm",
-              "--dry-run",
+              "--diff",
           ],
           RuntimeError(
               "sync failed with status PERMISSION_DENIED (7): HTTP Error 403."
@@ -854,7 +854,7 @@ class ImportTest(parameterized.TestCase):
       ),
       (
           "hf_local_permission_denied",
-          ["--from-huggingface-repo", "org/repo", "m.litertlm", "--dry-run"],
+          ["--from-huggingface-repo", "org/repo", "m.litertlm", "--diff"],
           RuntimeError(
               "sync failed with status PERMISSION_DENIED (7): Cannot open file"
           ),
@@ -863,7 +863,7 @@ class ImportTest(parameterized.TestCase):
       ),
       (
           "data_loss",
-          ["https://example.com/model.litertlm", "my-model", "--dry-run"],
+          ["https://example.com/model.litertlm", "my-model", "--diff"],
           RuntimeError(
               "sync failed with status DATA_LOSS (15): DATA_LOSS: Bad SHA-256"
           ),
@@ -872,7 +872,7 @@ class ImportTest(parameterized.TestCase):
       ),
       (
           "os_error",
-          ["https://example.com/model.litertlm", "my-model", "--dry-run"],
+          ["https://example.com/model.litertlm", "my-model", "--diff"],
           OSError("Connection reset by peer"),
           "Error: Connection reset by peer",
           None,
@@ -882,7 +882,7 @@ class ImportTest(parameterized.TestCase):
           [
               "https://huggingface.co/org/repo/resolve/main/model.litertlm",
               "my-model",
-              "--dry-run",
+              "--diff",
           ],
           RuntimeError(
               "sync failed with status UNAUTHENTICATED (16): HTTP 401"
@@ -895,7 +895,7 @@ class ImportTest(parameterized.TestCase):
           [
               "https://huggingface.co/org/repo/resolve/main/missing.litertlm",
               "my-model",
-              "--dry-run",
+              "--diff",
           ],
           RuntimeError("sync failed with status NOT_FOUND (5): HTTP Error 404"),
           (
