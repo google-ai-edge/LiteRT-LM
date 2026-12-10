@@ -26,6 +26,7 @@
 ABSL_DECLARE_FLAG(std::string, minicpm_o_llm_gpu_precision);
 ABSL_DECLARE_FLAG(std::string, minicpm_o_vision_gpu_precision);
 ABSL_DECLARE_FLAG(std::string, minicpm_o_audio_gpu_precision);
+ABSL_DECLARE_FLAG(std::string, minicpm_o_tts_gpu_precision);
 ABSL_DECLARE_FLAG(std::string, minicpm_o_vocoder_gpu_precision);
 
 namespace litert::omni::any2any {

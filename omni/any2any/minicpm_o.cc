@@ -60,6 +60,9 @@ ABSL_FLAG(std::string, minicpm_o_vision_gpu_precision, "",
 ABSL_FLAG(std::string, minicpm_o_audio_gpu_precision, "",
           "Optional GPU precision override for MiniCPM-o audio_encoder "
           "('', 'fp16', 'fp16_32', 'fp32').");
+ABSL_FLAG(std::string, minicpm_o_tts_gpu_precision, "",
+          "Optional GPU precision override for MiniCPM-o tts_projector and "
+          "tts_decoder ('', 'fp16', 'fp16_32', 'fp32').");
 ABSL_FLAG(std::string, minicpm_o_vocoder_gpu_precision, "",
           "Optional GPU precision override for MiniCPM-o audio_vocoder "
           "('', 'fp16', 'fp16_32', 'fp32').");
@@ -129,6 +132,9 @@ absl::StatusOr<MiniCpmOModelConfig> ResolveMiniCpmOConfig(
   ABSL_RETURN_IF_ERROR(
       ApplyPrecisionFlag(absl::GetFlag(FLAGS_minicpm_o_audio_gpu_precision),
                          config.audio_gpu_precision));
+  ABSL_RETURN_IF_ERROR(
+      ApplyPrecisionFlag(absl::GetFlag(FLAGS_minicpm_o_tts_gpu_precision),
+                         config.tts_gpu_precision));
   ABSL_RETURN_IF_ERROR(
       ApplyPrecisionFlag(absl::GetFlag(FLAGS_minicpm_o_vocoder_gpu_precision),
                          config.vocoder_gpu_precision));

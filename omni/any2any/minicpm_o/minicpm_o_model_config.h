@@ -199,8 +199,8 @@ struct MiniCpmOModelConfig {
   // Optional backend override for the audio vocoder model.
   std::optional<lm::Backend> vocoder_backend;
   // If true, forces FP32 on GPU for all subgraphs unless overridden per
-  // component. By default, `llm_backbone` runs in FP16 and only
-  // `vision_encoder` defaults to FP32 in `InitMiniCpmOResources`.
+  // component. By default, `vision_encoder` and `audio_vocoder` default to FP32
+  // in `InitMiniCpmOResources` while other GPU subgraphs run in FP16.
   bool force_fp32_on_gpu = false;
   // Optional per-component GPU precision overrides.
   std::optional<GpuOptions::Precision> llm_gpu_precision;

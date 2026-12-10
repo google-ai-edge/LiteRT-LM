@@ -53,6 +53,18 @@
 ABSL_FLAG(std::string, qwen_omni_llm_gpu_precision, "",
           "Optional GPU precision override for Qwen-Omni llm_backbone "
           "('', 'fp16', 'fp32').");
+ABSL_FLAG(std::string, qwen_omni_vision_gpu_precision, "",
+          "Optional GPU precision override for Qwen-Omni vision_encoder "
+          "('', 'fp16', 'fp16_32', 'fp32').");
+ABSL_FLAG(std::string, qwen_omni_audio_gpu_precision, "",
+          "Optional GPU precision override for Qwen-Omni audio_encoder "
+          "('', 'fp16', 'fp16_32', 'fp32').");
+ABSL_FLAG(std::string, qwen_omni_tts_gpu_precision, "",
+          "Optional GPU precision override for Qwen-Omni tts_projector and "
+          "tts_decoder ('', 'fp16', 'fp16_32', 'fp32').");
+ABSL_FLAG(std::string, qwen_omni_vocoder_gpu_precision, "",
+          "Optional GPU precision override for Qwen-Omni audio_vocoder "
+          "('', 'fp16', 'fp16_32', 'fp32').");
 
 namespace litert::omni::any2any {
 namespace {
@@ -61,6 +73,16 @@ constexpr absl::string_view kModelNames[] = {
     "qwen2.5-omni-3b", "qwen2.5-omni", "qwen2_5_omni",
     "qwen-omni",       "qwen_omni",    "Qwen/Qwen2.5-Omni-3B",
 };
+
+absl::Status ApplyPrecisionFlag(absl::string_view flag_value,
+                                std::optional<GpuOptions::Precision>& target) {
+  ABSL_ASSIGN_OR_RETURN(std::optional<GpuOptions::Precision> parsed,
+                        ParseGpuPrecision(flag_value));
+  if (parsed.has_value()) {
+    target = *parsed;
+  }
+  return absl::OkStatus();
+}
 
 absl::StatusOr<QwenOmniModelConfig> ResolveQwenOmniConfig(
     const lm::proto::Any2AnyMetadata& resolved_metadata,
@@ -98,6 +120,18 @@ absl::StatusOr<QwenOmniModelConfig> ResolveQwenOmniConfig(
   if (llm_flag_precision.has_value()) {
     config.llm_gpu_precision = *llm_flag_precision;
   }
+  ABSL_RETURN_IF_ERROR(
+      ApplyPrecisionFlag(absl::GetFlag(FLAGS_qwen_omni_vision_gpu_precision),
+                         config.vision_gpu_precision));
+  ABSL_RETURN_IF_ERROR(
+      ApplyPrecisionFlag(absl::GetFlag(FLAGS_qwen_omni_audio_gpu_precision),
+                         config.audio_gpu_precision));
+  ABSL_RETURN_IF_ERROR(
+      ApplyPrecisionFlag(absl::GetFlag(FLAGS_qwen_omni_tts_gpu_precision),
+                         config.tts_gpu_precision));
+  ABSL_RETURN_IF_ERROR(
+      ApplyPrecisionFlag(absl::GetFlag(FLAGS_qwen_omni_vocoder_gpu_precision),
+                         config.vocoder_gpu_precision));
   return config;
 }
 

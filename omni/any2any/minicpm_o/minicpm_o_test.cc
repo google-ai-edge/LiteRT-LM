@@ -668,29 +668,53 @@ TEST(MiniCpmOModelConfigTest, DefaultsLlmToFp16AndVisionToFp32OnGpu) {
   EXPECT_EQ(config.llm_gpu_precision, std::nullopt);
   EXPECT_EQ(config.vision_gpu_precision, std::nullopt);
 
-  ASSERT_OK_AND_ASSIGN(const Any2AnyResourceOptions default_opts,
-                       BuildMiniCpmOResourceOptionsForTesting(config));
+  ASSERT_OK_AND_ASSIGN(
+      const Any2AnyResourceOptions default_opts,
+      BuildMiniCpmOResourceOptionsForTesting(config, lm::Backend::GPU));
   EXPECT_FALSE(default_opts.force_fp32_on_gpu);
+  EXPECT_THAT(default_opts.tts_backend, Optional(lm::Backend::GPU));
   EXPECT_EQ(default_opts.llm_gpu_precision, std::nullopt);
   EXPECT_THAT(default_opts.vision_gpu_precision,
               Optional(::litert::GpuOptions::Precision::kFp32));
+  EXPECT_THAT(default_opts.vocoder_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp32));
 
-  // Explicit override on vision_encoder beats default FP32 and force_fp32.
+  // Explicit `tts_backend` and CPU default backend are preserved.
+  {
+    MiniCpmOModelConfig cpu_cfg;
+    ASSERT_OK_AND_ASSIGN(
+        const Any2AnyResourceOptions cpu_opts,
+        BuildMiniCpmOResourceOptionsForTesting(cpu_cfg, lm::Backend::CPU));
+    EXPECT_THAT(cpu_opts.tts_backend, Optional(lm::Backend::CPU));
+
+    cpu_cfg.tts_backend = lm::Backend::CPU;
+    ASSERT_OK_AND_ASSIGN(
+        const Any2AnyResourceOptions pinned_opts,
+        BuildMiniCpmOResourceOptionsForTesting(cpu_cfg, lm::Backend::GPU));
+    EXPECT_THAT(pinned_opts.tts_backend, Optional(lm::Backend::CPU));
+  }
+
+  // Explicit overrides on vision_encoder and audio_vocoder beat default FP32
+  // and force_fp32.
   config.force_fp32_on_gpu = true;
   config.vision_gpu_precision = ::litert::GpuOptions::Precision::kFp16;
+  config.vocoder_gpu_precision = ::litert::GpuOptions::Precision::kFp16;
   config.llm_gpu_precision = ::litert::GpuOptions::Precision::kFp32;
-  ASSERT_OK_AND_ASSIGN(const Any2AnyResourceOptions overridden_opts,
-                       BuildMiniCpmOResourceOptionsForTesting(config));
+  ASSERT_OK_AND_ASSIGN(
+      const Any2AnyResourceOptions overridden_opts,
+      BuildMiniCpmOResourceOptionsForTesting(config, lm::Backend::GPU));
   EXPECT_TRUE(overridden_opts.force_fp32_on_gpu);
   EXPECT_THAT(overridden_opts.llm_gpu_precision,
               Optional(::litert::GpuOptions::Precision::kFp32));
   EXPECT_THAT(overridden_opts.vision_gpu_precision,
               Optional(::litert::GpuOptions::Precision::kFp16));
+  EXPECT_THAT(overridden_opts.vocoder_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp16));
 
   // Explicit fp16_32 for llm_backbone is rejected.
   config.llm_gpu_precision =
       ::litert::GpuOptions::Precision::kFp16WithFp32Accum;
-  EXPECT_THAT(BuildMiniCpmOResourceOptionsForTesting(config),
+  EXPECT_THAT(BuildMiniCpmOResourceOptionsForTesting(config, lm::Backend::GPU),
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 

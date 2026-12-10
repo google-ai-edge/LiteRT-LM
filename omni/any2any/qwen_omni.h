@@ -24,6 +24,10 @@
 #include "runtime/proto/any2any_metadata.pb.h"
 
 ABSL_DECLARE_FLAG(std::string, qwen_omni_llm_gpu_precision);
+ABSL_DECLARE_FLAG(std::string, qwen_omni_vision_gpu_precision);
+ABSL_DECLARE_FLAG(std::string, qwen_omni_audio_gpu_precision);
+ABSL_DECLARE_FLAG(std::string, qwen_omni_tts_gpu_precision);
+ABSL_DECLARE_FLAG(std::string, qwen_omni_vocoder_gpu_precision);
 
 namespace litert::omni::any2any {
 

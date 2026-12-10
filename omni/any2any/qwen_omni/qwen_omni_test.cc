@@ -644,32 +644,41 @@ TEST(QwenOmniTest,
 }
 
 TEST(QwenOmniFactoryTest,
-     BuildQwenOmniResourceOptionsDefaultsUnsupportedGpuSubgraphsToCpu) {
+     BuildQwenOmniResourceOptionsEnablesFullGpuAndRespectsOverrides) {
   QwenOmniModelConfig config;
   ASSERT_OK_AND_ASSIGN(
       const Any2AnyResourceOptions gpu_opts,
       BuildQwenOmniResourceOptionsForTesting(config, lm::Backend::GPU));
-  EXPECT_THAT(gpu_opts.vision_backend, Optional(lm::Backend::CPU));
-  EXPECT_THAT(gpu_opts.audio_encoder_backend, Optional(lm::Backend::CPU));
-  EXPECT_THAT(gpu_opts.tts_backend, Optional(lm::Backend::CPU));
-  EXPECT_THAT(gpu_opts.vocoder_backend, Optional(lm::Backend::CPU));
+  EXPECT_EQ(gpu_opts.vision_backend, std::nullopt);
+  EXPECT_EQ(gpu_opts.audio_encoder_backend, std::nullopt);
   EXPECT_EQ(gpu_opts.llm_backend, std::nullopt);
+  EXPECT_THAT(gpu_opts.tts_backend, Optional(lm::Backend::GPU));
+  EXPECT_EQ(gpu_opts.vocoder_backend, std::nullopt);
+  EXPECT_EQ(gpu_opts.llm_gpu_precision, std::nullopt);
+  EXPECT_THAT(gpu_opts.vision_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp32));
+  EXPECT_EQ(gpu_opts.audio_gpu_precision, std::nullopt);
+  EXPECT_EQ(gpu_opts.tts_gpu_precision, std::nullopt);
+  EXPECT_EQ(gpu_opts.vocoder_gpu_precision, std::nullopt);
 
-  // Explicit overrides on `config` are preserved even on GPU.
-  config.vision_backend = lm::Backend::GPU;
-  config.audio_encoder_backend = lm::Backend::GPU;
-  config.tts_backend = lm::Backend::GPU;
-  config.vocoder_backend = lm::Backend::GPU;
+  // Explicit per-component overrides on `config` are preserved on GPU.
+  config.vision_backend = lm::Backend::CPU;
+  config.audio_encoder_backend = lm::Backend::CPU;
+  config.tts_backend = lm::Backend::CPU;
+  config.vocoder_backend = lm::Backend::CPU;
   config.llm_gpu_precision = ::litert::GpuOptions::Precision::kFp16;
+  config.vision_gpu_precision = ::litert::GpuOptions::Precision::kFp16;
   ASSERT_OK_AND_ASSIGN(
       const Any2AnyResourceOptions gpu_override_opts,
       BuildQwenOmniResourceOptionsForTesting(config, lm::Backend::GPU));
-  EXPECT_THAT(gpu_override_opts.vision_backend, Optional(lm::Backend::GPU));
+  EXPECT_THAT(gpu_override_opts.vision_backend, Optional(lm::Backend::CPU));
   EXPECT_THAT(gpu_override_opts.audio_encoder_backend,
-              Optional(lm::Backend::GPU));
-  EXPECT_THAT(gpu_override_opts.tts_backend, Optional(lm::Backend::GPU));
-  EXPECT_THAT(gpu_override_opts.vocoder_backend, Optional(lm::Backend::GPU));
+              Optional(lm::Backend::CPU));
+  EXPECT_THAT(gpu_override_opts.tts_backend, Optional(lm::Backend::CPU));
+  EXPECT_THAT(gpu_override_opts.vocoder_backend, Optional(lm::Backend::CPU));
   EXPECT_THAT(gpu_override_opts.llm_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp16));
+  EXPECT_THAT(gpu_override_opts.vision_gpu_precision,
               Optional(::litert::GpuOptions::Precision::kFp16));
 
   // Explicit fp16_32 for llm_backbone is rejected.
@@ -678,14 +687,14 @@ TEST(QwenOmniFactoryTest,
   EXPECT_THAT(BuildQwenOmniResourceOptionsForTesting(config, lm::Backend::GPU),
               StatusIs(absl::StatusCode::kInvalidArgument));
 
-  // Non-GPU backends leave unset overrides untouched.
+  // CPU backend routes `tts_backend` to CPU and leaves other overrides unset.
   QwenOmniModelConfig default_config;
   ASSERT_OK_AND_ASSIGN(
       const Any2AnyResourceOptions cpu_opts,
       BuildQwenOmniResourceOptionsForTesting(default_config, lm::Backend::CPU));
   EXPECT_EQ(cpu_opts.vision_backend, std::nullopt);
   EXPECT_EQ(cpu_opts.audio_encoder_backend, std::nullopt);
-  EXPECT_EQ(cpu_opts.tts_backend, std::nullopt);
+  EXPECT_THAT(cpu_opts.tts_backend, Optional(lm::Backend::CPU));
   EXPECT_EQ(cpu_opts.vocoder_backend, std::nullopt);
 }
 

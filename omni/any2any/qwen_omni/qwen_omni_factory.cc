@@ -90,41 +90,22 @@ absl::StatusOr<Any2AnyResourceOptions> BuildQwenOmniResourceOptions(
         "llm_gpu_precision=fp16_32 is not supported by llm_backbone; use fp16 "
         "or fp32.");
   }
-  std::optional<lm::Backend> vision_backend = config.vision_backend;
-  std::optional<lm::Backend> audio_encoder_backend =
-      config.audio_encoder_backend;
-  std::optional<lm::Backend> tts_backend = config.tts_backend;
-  std::optional<lm::Backend> vocoder_backend = config.vocoder_backend;
-  if (backend == lm::Backend::GPU) {
-    // `vision_encoder` uses rank-8 reshape/transpose and `GATHER_ND`,
-    // `audio_encoder` uses `GATHER_ND`, `tts_decoder` uses rank-5 tensors, and
-    // `audio_vocoder` uses `BROADCAST_TO`/`SELECT_V2` — all unsupported on
-    // WebGPU. Fall back those four subgraphs to CPU when unset while keeping
-    // `llm_backbone` on GPU.
-    if (!vision_backend.has_value()) {
-      vision_backend = lm::Backend::CPU;
-    }
-    if (!audio_encoder_backend.has_value()) {
-      audio_encoder_backend = lm::Backend::CPU;
-    }
-    if (!tts_backend.has_value()) {
-      tts_backend = lm::Backend::CPU;
-    }
-    if (!vocoder_backend.has_value()) {
-      vocoder_backend = lm::Backend::CPU;
-    }
-  }
   return Any2AnyResourceOptions{
       .model_display_name = "Qwen-Omni",
       .generate_audio = config.generate_audio,
-      .vision_backend = vision_backend,
-      .audio_encoder_backend = audio_encoder_backend,
+      .vision_backend = config.vision_backend,
+      .audio_encoder_backend = config.audio_encoder_backend,
       .llm_backend = config.llm_backend,
-      .tts_backend = tts_backend,
-      .vocoder_backend = vocoder_backend,
+      .tts_backend = config.tts_backend.value_or(backend),
+      .vocoder_backend = config.vocoder_backend,
       .force_fp32_on_gpu = config.force_fp32_on_gpu,
       .llm_gpu_precision = config.llm_gpu_precision,
-      .vision_gpu_precision = config.vision_gpu_precision,
+      // Default `vision_encoder` to FP32 on GPU (Qwen2.5-ViT overflows in FP16
+      // and FP16-with-FP32-accum) while keeping the other five subgraphs in
+      // FP16; explicit precision overrides still take precedence.
+      .vision_gpu_precision = ResolveGpuPrecision(
+          config.vision_gpu_precision, /*default_override=*/std::nullopt,
+          config.force_fp32_on_gpu, GpuOptions::Precision::kFp32),
       .audio_gpu_precision = config.audio_gpu_precision,
       .tts_gpu_precision = config.tts_gpu_precision,
       .vocoder_gpu_precision = config.vocoder_gpu_precision,

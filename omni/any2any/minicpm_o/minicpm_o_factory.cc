@@ -82,7 +82,7 @@ absl::Status ApplyLlmPrecisionOverride(
 }
 
 absl::StatusOr<Any2AnyResourceOptions> BuildMiniCpmOResourceOptions(
-    const MiniCpmOModelConfig& config) {
+    const MiniCpmOModelConfig& config, lm::Backend backend) {
   if (config.llm_gpu_precision == GpuOptions::Precision::kFp16WithFp32Accum) {
     return absl::InvalidArgumentError(
         "llm_gpu_precision=fp16_32 is not supported by llm_backbone; use fp16 "
@@ -94,7 +94,7 @@ absl::StatusOr<Any2AnyResourceOptions> BuildMiniCpmOResourceOptions(
       .vision_backend = config.vision_backend,
       .audio_encoder_backend = config.audio_encoder_backend,
       .llm_backend = config.llm_backend,
-      .tts_backend = config.tts_backend,
+      .tts_backend = config.tts_backend.value_or(backend),
       .vocoder_backend = config.vocoder_backend,
       .force_fp32_on_gpu = config.force_fp32_on_gpu,
       .llm_gpu_precision = config.llm_gpu_precision,
@@ -107,7 +107,13 @@ absl::StatusOr<Any2AnyResourceOptions> BuildMiniCpmOResourceOptions(
           config.force_fp32_on_gpu, GpuOptions::Precision::kFp32),
       .audio_gpu_precision = config.audio_gpu_precision,
       .tts_gpu_precision = config.tts_gpu_precision,
-      .vocoder_gpu_precision = config.vocoder_gpu_precision,
+      // Default `audio_vocoder` (CosyVoice2 Flow + HiFT) to FP32 on GPU; FP16
+      // and FP16-with-FP32-accum severely degrade synthesized speech amplitude
+      // and intelligibility, while FP32 runs cleanly with explicit overrides
+      // still taking precedence.
+      .vocoder_gpu_precision = ResolveGpuPrecision(
+          config.vocoder_gpu_precision, /*default_override=*/std::nullopt,
+          config.force_fp32_on_gpu, GpuOptions::Precision::kFp32),
   };
 }
 
@@ -201,8 +207,8 @@ absl::Status PopulateMiniCpmOConfigFromProto(
 }
 
 absl::StatusOr<Any2AnyResourceOptions> BuildMiniCpmOResourceOptionsForTesting(
-    const MiniCpmOModelConfig& config) {
-  return BuildMiniCpmOResourceOptions(config);
+    const MiniCpmOModelConfig& config, lm::Backend backend) {
+  return BuildMiniCpmOResourceOptions(config, backend);
 }
 
 absl::Status InitMiniCpmOResources(
@@ -210,7 +216,7 @@ absl::Status InitMiniCpmOResources(
     absl::string_view cache_dir, lm::Backend backend, int num_threads,
     std::shared_ptr<Environment> absl_nonnull env, ModelResources& resources) {
   ABSL_ASSIGN_OR_RETURN(const Any2AnyResourceOptions resource_options,
-                        BuildMiniCpmOResourceOptions(config));
+                        BuildMiniCpmOResourceOptions(config, backend));
   ABSL_ASSIGN_OR_RETURN(
       ModelResources created,
       CreateAny2AnyResources(resource_options, model_path, cache_dir, backend,

@@ -54,11 +54,11 @@ void ApplySessionConfigToQwenOmniConfig(
     const lm::proto::Any2AnySessionConfig& session_config,
     QwenOmniModelConfig& config);
 
-// Builds `Any2AnyResourceOptions` for Qwen2.5-Omni. On GPU, subgraphs with
-// WebGPU-unsupported ops (`vision_encoder` rank-8/`GATHER_ND`, `audio_encoder`
-// `GATHER_ND`/2D batch layout, `tts_decoder` rank-5, and `audio_vocoder`
-// `BROADCAST_TO`/`SELECT_V2`) default to CPU unless explicitly overridden on
-// `config`, while `llm_backbone` stays on GPU. Rejects unsupported
+// Builds `Any2AnyResourceOptions` for Qwen2.5-Omni. All six subgraphs
+// (`vision_encoder`, `audio_encoder`, `llm_backbone`, `tts_projector`,
+// `tts_decoder`, and `audio_vocoder`) inherit `backend` unless explicitly
+// overridden on `config`, with `vision_encoder` defaulting to FP32 on GPU
+// unless explicitly overridden. Rejects unsupported
 // `llm_gpu_precision = kFp16WithFp32Accum`.
 absl::StatusOr<Any2AnyResourceOptions> BuildQwenOmniResourceOptionsForTesting(
     const QwenOmniModelConfig& config, lm::Backend backend);

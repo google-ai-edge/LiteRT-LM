@@ -39,11 +39,13 @@ namespace litert::omni::any2any {
 absl::Status PopulateMiniCpmOConfigFromProto(
     const lm::proto::Any2AnyMetadata& metadata, MiniCpmOModelConfig& config);
 
-// Builds `Any2AnyResourceOptions` for MiniCPM-o 4.5, defaulting
-// `vision_encoder` to FP32 on GPU unless explicitly overridden, and rejecting
-// unsupported `llm_gpu_precision = kFp16WithFp32Accum`.
+// Builds `Any2AnyResourceOptions` for MiniCPM-o 4.5, routing `tts_projector`
+// and `tts_decoder` to `backend` unless explicitly overridden, defaulting
+// `vision_encoder` and `audio_vocoder` to FP32 on GPU unless explicitly
+// overridden, and rejecting unsupported
+// `llm_gpu_precision = kFp16WithFp32Accum`.
 absl::StatusOr<Any2AnyResourceOptions> BuildMiniCpmOResourceOptionsForTesting(
-    const MiniCpmOModelConfig& config);
+    const MiniCpmOModelConfig& config, lm::Backend backend = lm::Backend::GPU);
 
 // Compiles and populates all MiniCPM-o 4.5 LiteRT models from a `.litertlm`
 // file into shared `ModelResources`.
