@@ -73,6 +73,18 @@ describe('Conversation', () => {
     expect(mockWasmConversation.delete).toHaveBeenCalledTimes(1);
   });
 
+  it('supports Symbol.asyncDispose when available', async () => {
+    if (!Symbol.asyncDispose) {
+      pending('Symbol.asyncDispose not supported');
+      return;
+    }
+    const conversation =
+        new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
+
+    await conversation[Symbol.asyncDispose]();
+    expect(mockWasmConversation.delete).toHaveBeenCalledTimes(1);
+  });
+
   it('rejects operations and no-ops cancel() after close()', async () => {
     const conversation =
         new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);

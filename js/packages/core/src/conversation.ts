@@ -15,6 +15,7 @@
  */
 
 import {AudioContentPart, ContentPart, ExecutorStats, ImageContentPart, Message, MessageLike} from './conversation_config.js';
+import {attachAsyncDispose} from './disposable.js';
 import {Mutex} from './mutex.js';
 import {ChatInterface} from './orchestration/chat_interface.js';
 import {JsonValue} from './types.js';
@@ -281,7 +282,15 @@ export class Conversation implements ChatInterface {
       this.conversation.delete();
     });
   }
+
+  /**
+   * Async disposal hook delegating to `close()`. Attached at runtime only when
+   * `Symbol.asyncDispose` is supported by the environment.
+   */
+  declare [Symbol.asyncDispose]: () => Promise<void>;
 }
+
+attachAsyncDispose(Conversation);
 
 interface SerializedMessage {
   json: string;

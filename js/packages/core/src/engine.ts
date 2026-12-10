@@ -17,6 +17,7 @@
 import {Cleanup} from './cleanup.js';
 import {Conversation, withoutEndOfTurnFields} from './conversation.js';
 import {ConversationConfig, Message, MessageLike, Preface} from './conversation_config.js';
+import {attachAsyncDispose} from './disposable.js';
 import {runExclusiveEngineCreation} from './engine_creation.js';
 import {EngineSettings, fillWasmEngineSettingsFromEngineSettings, ResolvedEngineSettings, wasmEngineSettingsToEngineSettings} from './engine_settings.js';
 import type {LiteRtLm} from './litertlm_web.js';
@@ -233,7 +234,15 @@ export class Engine {
       this.deleteCallback();
     });
   }
+
+  /**
+   * Async disposal hook delegating to `close()`. Attached at runtime only when
+   * `Symbol.asyncDispose` is supported by the environment.
+   */
+  declare [Symbol.asyncDispose]: () => Promise<void>;
 }
+
+attachAsyncDispose(Engine);
 
 function resolveConversationSessionConfig(config: ConversationConfig):
     SessionConfig {

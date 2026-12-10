@@ -43,4 +43,9 @@ export interface ChatInterface {
   getBenchmarkInfo(): Promise<BenchmarkInfo>;
   /** Closes the chat and releases its native resources. Idempotent. */
   close(): Promise<void>;
+  /**
+   * Async disposal hook delegating to `close()`. Present at runtime only when
+   * `Symbol.asyncDispose` is supported by the environment.
+   */
+  [Symbol.asyncDispose]?(): Promise<void>;
 }

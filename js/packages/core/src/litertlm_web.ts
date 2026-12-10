@@ -17,6 +17,7 @@
 import {createDefaultWebGpuDevice, WasmModule} from '@litertjs/utils';
 // Placeholder for internal dependency on trusted resource url
 
+import {attachDispose} from './disposable.js';
 import {getGlobalLiteRtLm, hasGlobalLiteRtLm} from './global_litertlm.js';
 import {LiteRtLmWasm} from './wasm_binding_types.js';
 
@@ -112,4 +113,12 @@ export class LiteRtLm {
   close(): void {
     // no op for now.
   }
+
+  /**
+   * Sync disposal hook delegating to `close()`. Attached at runtime only when
+   * `Symbol.dispose` is supported by the environment.
+   */
+  declare [Symbol.dispose]: () => void;
 }
+
+attachDispose(LiteRtLm);

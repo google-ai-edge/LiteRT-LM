@@ -16,6 +16,7 @@
 
 import {Cleanup} from './cleanup.js';
 import {ContentPart, SUPPORTED_AUDIO_MIME_TYPES, SUPPORTED_IMAGE_MIME_TYPES} from './conversation_config.js';
+import {attachAsyncDispose} from './disposable.js';
 import {EmbeddingEngineSettings, fillWasmEmbeddingEngineSettingsFromEmbeddingEngineSettings} from './embedding_engine_settings.js';
 import {runExclusiveEngineCreation} from './engine_creation.js';
 import type {LiteRtLm} from './litertlm_web.js';
@@ -290,4 +291,12 @@ export class EmbeddingEngine {
       this.deleteCallback();
     });
   }
+
+  /**
+   * Async disposal hook delegating to `close()`. Attached at runtime only when
+   * `Symbol.asyncDispose` is supported by the environment.
+   */
+  declare [Symbol.asyncDispose]: () => Promise<void>;
 }
+
+attachAsyncDispose(EmbeddingEngine);

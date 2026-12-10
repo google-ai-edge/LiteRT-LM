@@ -16,6 +16,7 @@
 
 import {Conversation} from '../conversation.js';
 import {ContentPart, ConversationConfig, FunctionTool, Message, MessageLike, Tool, ToolCall} from '../conversation_config.js';
+import {attachAsyncDispose} from '../disposable.js';
 import {Engine} from '../engine.js';
 import {JsonValue} from '../types.js';
 import {BenchmarkInfo} from '../wasm_binding_types.js';
@@ -325,6 +326,12 @@ export class AutoToolChat implements ChatInterface {
     }
   }
 
+  /**
+   * Async disposal hook delegating to `close()`. Attached at runtime only when
+   * `Symbol.asyncDispose` is supported by the environment.
+   */
+  declare [Symbol.asyncDispose]: () => Promise<void>;
+
   private async executeToolCalls(toolCalls: ToolCall[]):
       Promise<ContentPart[]> {
     this.currentBatch = new ToolCallBatch(
@@ -336,6 +343,8 @@ export class AutoToolChat implements ChatInterface {
     }
   }
 }
+
+attachAsyncDispose(AutoToolChat);
 
 class ToolCallBatch {
   private isCancelled = false;
