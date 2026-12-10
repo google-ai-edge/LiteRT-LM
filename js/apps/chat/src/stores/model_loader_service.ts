@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {ActivationDataType, Backend, Engine, type EngineSettings, getOrLoadGlobalLiteRtLm, GpuArtisanConfig, KvCacheType, type ModelInput, resolveModel, SpeculativeDecodingMode} from '@litert-lm/core';
+import {ActivationDataType, Backend, Engine, type EngineConfig, getOrLoadGlobalLiteRtLm, GpuArtisanConfig, KvCacheType, type ModelInput, resolveModel, SpeculativeDecodingMode} from '@litert-lm/core';
 
 import {teeStream} from '../tee_stream.js';
 
@@ -180,11 +180,11 @@ export function getUserEngineOptions(
 }
 
 /**
- * Builds the `EngineSettings` passed to `Engine.create()` for `settings`
+ * Builds the `EngineConfig` passed to `Engine.create()` for `settings`
  * (excluding the UI-only `benchmarkEnabled` telemetry flag).
  */
-export function buildUserEngineSettings(
-    model: ModelInput, settings: EngineOptionsInput): EngineSettings {
+export function buildUserEngineConfig(
+    model: ModelInput, settings: EngineOptionsInput): EngineConfig {
   const engineOpts = getUserEngineOptions(settings);
   return {
     model,
@@ -775,7 +775,7 @@ export class ModelLoaderService {
       this.updateStatus(`Compiling Model (${modelFilename})...`);
 
       this.engine = await this.createEngine({
-        ...buildUserEngineSettings(modelInput, settings),
+        ...buildUserEngineConfig(modelInput, settings),
         benchmarkEnabled: true,
       });
 

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {ActivationDataType, Backend, ConversationConfig, EngineSettings, GpuArtisanConfig, LiteRtLm, SamplerType, SpeculativeDecodingMode} from '@litert-lm/core';
+import {ActivationDataType, Backend, ConversationConfig, EngineConfig, GpuArtisanConfig, LiteRtLm, SamplerType, SpeculativeDecodingMode} from '@litert-lm/core';
 import {EngineFake} from '@litert-lm/core/testing';
 
 import {MemoryStorage} from '../dev/memory_storage.js';
@@ -170,12 +170,12 @@ function extractSnippetCallArg(code: string, callPrefix: string): unknown {
 const CORE_DEFAULT_MAX_NUM_IMAGES = 4;
 
 /**
- * Resolves `@litert-lm/core`'s effective `EngineSettings` (applying C++
+ * Resolves `@litert-lm/core`'s effective `EngineConfig` (applying C++
  * `CORE_DEFAULT_MAX_NUM_IMAGES` and `CORE_GPU_ARTISAN_DEFAULTS` on GPU text and
  * stripping `model` / `benchmarkEnabled`) so app options and snippet options
  * can be compared.
  */
-function normalizeEffectiveEngineOptions(raw: EngineSettings) {
+function normalizeEffectiveEngineOptions(raw: EngineConfig) {
   const isCpu = raw.backend === Backend.CPU;
   const exec = raw.mainExecutorSettings ?? {};
   const backendConfig: GpuArtisanConfig|undefined = isCpu ?
@@ -502,7 +502,7 @@ describe('buildModelCodeSnippet', () => {
          for (const variant of ['npm', 'html'] as const) {
            const code = buildModelCodeSnippet(settings, variant);
            const snippetEngineCall =
-               extractSnippetCallArg(code, 'Engine.create(') as EngineSettings |
+               extractSnippetCallArg(code, 'Engine.create(') as EngineConfig |
                undefined;
            const snippetConvCall =
                extractSnippetCallArg(code, 'engine.createConversation(') as
@@ -597,7 +597,7 @@ describe('buildModelCodeSnippet', () => {
        expect(moduleScript).not.toMatch(/<\/script|<!--/i);
        const htmlEngineCall =
            extractSnippetCallArg(moduleScript, 'Engine.create(') as
-           EngineSettings;
+           EngineConfig;
        const htmlConvCall =
            extractSnippetCallArg(moduleScript, 'engine.createConversation(') as
            ConversationConfig;
@@ -611,7 +611,7 @@ describe('buildModelCodeSnippet', () => {
        expect(npmCode).toContain('\\u003c/script>');
        expect(npmCode).toContain('\\u003c!--');
        const npmEngineCall =
-           extractSnippetCallArg(npmCode, 'Engine.create(') as EngineSettings;
+           extractSnippetCallArg(npmCode, 'Engine.create(') as EngineConfig;
        const npmConvCall =
            extractSnippetCallArg(npmCode, 'engine.createConversation(') as
            ConversationConfig;

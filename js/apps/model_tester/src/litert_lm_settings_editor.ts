@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {type AdvancedSettings, Backend, type CpuConfig, type EngineSettings, type GpuArtisanConfig, type GpuConfig, KvCacheType, SamplerType, type SessionConfig} from '@litert-lm/core';
+import {type AdvancedSettings, Backend, type CpuConfig, type EngineConfig, type GpuArtisanConfig, type GpuConfig, KvCacheType, SamplerType, type SessionConfig} from '@litert-lm/core';
 import {css, html, LitElement} from 'lit';
 import {customElement, property, state} from 'lit/decorators.js';
 
@@ -91,7 +91,7 @@ export class LitertLmSettingsEditor extends LitElement {
 
   // These are the settings that are currently loaded for the model.
   // They're used to determine whether a field has been changed.
-  @property({type: Object}) loadedSettings?: Partial<EngineSettings>;
+  @property({type: Object}) loadedSettings?: Partial<EngineConfig>;
   @property({type: Object}) loadedSessionConfig?: SessionConfig;
 
   private cpuConfig: CpuConfig = {
@@ -122,7 +122,7 @@ export class LitertLmSettingsEditor extends LitElement {
 
   @state()
   private editedSettings: Required<Pick<
-      EngineSettings, 'backend'|'mainExecutorSettings'|'benchmarkEnabled'>> = {
+      EngineConfig, 'backend'|'mainExecutorSettings'|'benchmarkEnabled'>> = {
     backend: Backend.GPU_ARTISAN,
     mainExecutorSettings: {
       maxNumTokens: 128,
@@ -179,7 +179,7 @@ export class LitertLmSettingsEditor extends LitElement {
     }
   }
 
-  getSettings(): Partial<EngineSettings> {
+  getSettings(): Partial<EngineConfig> {
     return structuredClone(this.editedSettings);
   }
 

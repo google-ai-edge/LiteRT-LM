@@ -25,9 +25,9 @@ export interface EmbeddingExecutorSettings {
 }
 
 /**
- * LiteRT-LM EmbeddingEngineSettings
+ * LiteRT-LM EmbeddingEngineConfig
  */
-export interface EmbeddingEngineSettings {
+export interface EmbeddingEngineConfig {
   /** The model: a URL, a `hf://` URI, a `ModelSource`, or the model's data. */
   model: ModelInput;
   /**
@@ -84,6 +84,9 @@ export interface EmbeddingEngineSettings {
   identifyGpuWithWebGl?: boolean;
 }
 
+/** @deprecated Use `EmbeddingEngineConfig` instead. */
+export type EmbeddingEngineSettings = EmbeddingEngineConfig;
+
 /**
  * Longest input the engine accepts when the caller does not say.
  *
@@ -94,11 +97,12 @@ export interface EmbeddingEngineSettings {
 const DEFAULT_MAX_INPUT_LENGTH = 1024;
 
 /**
- * Fills a WasmEmbeddingEngineSettings with the values from an EmbeddingEngineSettings.
+ * Fills a WasmEmbeddingEngineSettings with the values from an
+ * EmbeddingEngineConfig.
  */
-export function fillWasmEmbeddingEngineSettingsFromEmbeddingEngineSettings(
+export function fillWasmEmbeddingEngineSettingsFromEmbeddingEngineConfig(
     wasmSettings: WasmEmbeddingEngineSettings,
-    settings: EmbeddingEngineSettings,
+    settings: EmbeddingEngineConfig,
 ): void {
   const wasmExecutorSettings = wasmSettings.getMutableMainExecutorSettings();
   wasmExecutorSettings.setCacheDir(':nocache');

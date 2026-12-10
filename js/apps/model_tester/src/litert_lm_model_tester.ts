@@ -18,7 +18,7 @@ import './conversation_chat';
 import './session_chat';
 import './litert_lm_settings_editor';
 
-import {Engine, EngineSettings, loadLiteRtLm, type SessionConfig} from '@litert-lm/core';
+import {Engine, type EngineConfig, loadLiteRtLm, type SessionConfig} from '@litert-lm/core';
 import {css, html, LitElement} from 'lit';
 import {customElement, query, state} from 'lit/decorators.js';
 // Placeholder for internal dependency on trusted resource url
@@ -121,7 +121,7 @@ export class LitertLmModelTester extends LitElement {
   @state() private modelLoaded = false;
   @state() private activeTab: 'conversation'|'session' = 'conversation';
   @state() private statusMessage = 'Waiting for model...';
-  @state() private loadedSettings?: Partial<EngineSettings>;
+  @state() private loadedSettings?: Partial<EngineConfig>;
   @state() private loadedSessionConfig?: SessionConfig;
   @state() private selectedFile?: File;
 
@@ -169,7 +169,7 @@ export class LitertLmModelTester extends LitElement {
       }
 
       this.loadedSettings = this.settingsEditor.getSettings();
-      const settings: EngineSettings = {
+      const settings: EngineConfig = {
         ...this.loadedSettings,
         model: this.selectedFile.stream(),
       };

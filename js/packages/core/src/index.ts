@@ -25,13 +25,13 @@ export {ActivationDataType, Backend, type BenchmarkInfo, KvCacheType} from './wa
 export * from './speculative_decoding_config.js';
 export {type ModelInput, type ResolvedModel, type ResolvedModelInput, resolveModel, type ResolveModelOptions} from './model_input.js';
 export {type HuggingFaceModelRef, type HuggingFaceUri, type ModelSource, parseHuggingFaceUri, type ResolvedHuggingFaceModel, toHuggingFaceUri} from './model_cache/index.js';
-export * from './engine_settings.js';
+export * from './engine_config.js';
 export * from './engine.js';
 export * from './session.js';
 export {Conversation} from './conversation.js';
 export * from './session_config.js';
 export * from './conversation_config.js';
-export * from './embedding_engine_settings.js';
+export * from './embedding_engine_config.js';
 export * from './embedding_engine.js';
 
 export * as Wasm from './wasm_binding_types.js';

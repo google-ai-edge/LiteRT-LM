@@ -24,7 +24,7 @@
  * They only use the CPU backend so that they can run without a GPU.
  */
 
-import {ActivationDataType, Backend, type BenchmarkInfo, Engine, LiteRtLm, loadLiteRtLm, Responses, unloadLiteRtLm} from '@litert-lm/core';
+import {ActivationDataType, Backend, type BenchmarkInfo, type EmbeddingEngineConfig, type EmbeddingEngineSettings, Engine, type EngineConfig, type EngineSettings, LiteRtLm, loadLiteRtLm, type ResolvedEngineConfig, type ResolvedEngineSettings, Responses, unloadLiteRtLm} from '@litert-lm/core';
 // Placeholder for internal dependency on trusted resource url
 
 const TEST_MODEL_PATH = '/testdata/test_lm.litertlm';
@@ -67,13 +67,19 @@ describe('@litert-lm/core package', () => {
     let engine: Engine;
 
     beforeAll(async () => {
-      engine = await Engine.create({
+      const config: EngineConfig = {
         model: TEST_MODEL_PATH,
         backend: Backend.CPU,
         activationDataType: ActivationDataType.FLOAT32,
         maxNumTokens: 128,
         benchmarkEnabled: true,
-      });
+      };
+      // Deprecated aliases remain assignable to the renamed *Config types.
+      const legacyConfig: EngineSettings = config;
+      const embeddingConfig: EmbeddingEngineConfig = {model: TEST_MODEL_PATH};
+      const legacyEmbeddingConfig: EmbeddingEngineSettings = embeddingConfig;
+      expect(legacyEmbeddingConfig.model).toBe(TEST_MODEL_PATH);
+      engine = await Engine.create(legacyConfig);
     }, 300_000);
 
     afterAll(async () => {
@@ -82,7 +88,9 @@ describe('@litert-lm/core package', () => {
 
     it('creates an Engine with the requested settings', () => {
       expect(engine).toBeDefined();
-      expect(engine.settings.backend).toBe(Backend.CPU);
+      const resolved: ResolvedEngineConfig = engine.settings;
+      const legacyResolved: ResolvedEngineSettings = resolved;
+      expect(legacyResolved.backend).toBe(Backend.CPU);
       expect(engine.settings.activationDataType)
           .toBe(ActivationDataType.FLOAT32);
       expect(engine.settings.maxNumTokens).toBe(128);

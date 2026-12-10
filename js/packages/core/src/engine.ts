@@ -19,7 +19,7 @@ import {Conversation, withoutEndOfTurnFields} from './conversation.js';
 import {ConversationConfig, Message, MessageLike, Preface} from './conversation_config.js';
 import {attachAsyncDispose} from './disposable.js';
 import {runExclusiveEngineCreation} from './engine_creation.js';
-import {EngineSettings, fillWasmEngineSettingsFromEngineSettings, ResolvedEngineSettings, wasmEngineSettingsToEngineSettings} from './engine_settings.js';
+import {EngineConfig, fillWasmEngineSettingsFromEngineConfig, ResolvedEngineConfig, wasmEngineSettingsToEngineConfig} from './engine_config.js';
 import type {LiteRtLm} from './litertlm_web.js';
 import {getOrLoadGlobalLiteRtLm} from './load_litertlm.js';
 import {EngineModelInput, resolveModelInput} from './model_input.js';
@@ -35,7 +35,7 @@ const CLOSED_MESSAGE = 'Engine is closed.';
  * LiteRT-LM Engine
  */
 export class Engine {
-  readonly settings: ResolvedEngineSettings;
+  readonly settings: ResolvedEngineConfig;
   private isClosed = false;
   private mutexes = {
     executor: new Mutex(),
@@ -44,12 +44,12 @@ export class Engine {
   private constructor(
       private readonly wasm: LiteRtLmWasm,
       private readonly engine: WasmEngine,
-      modelSource: EngineSettings['model'],
+      modelSource: EngineConfig['model'],
       private readonly deleteCallback: () => void,
   ) {
     const wasmEngineSettings = engine.getEngineSettings();
     const settingsWithoutModel =
-        wasmEngineSettingsToEngineSettings(wasmEngineSettings, wasm);
+        wasmEngineSettingsToEngineConfig(wasmEngineSettings, wasm);
     this.settings = {
       ...settingsWithoutModel,
       model: modelSource,
@@ -57,19 +57,19 @@ export class Engine {
     wasmEngineSettings.delete();
   }
 
-  static async create(engineSettings: EngineSettings, inputPromptAsHint = ''):
+  static async create(engineConfig: EngineConfig, inputPromptAsHint = ''):
       Promise<Engine> {
     // Resolve a hf:// URI, which chooses the file before anything is
     // downloaded, outside the engine creation mutex: it makes network requests
     // but doesn't use Wasm, so it shouldn't hold up other engines.
     const [litertlm, model] = await Promise.all([
       getOrLoadGlobalLiteRtLm(),
-      resolveModelInput(engineSettings.model, engineSettings.backend),
+      resolveModelInput(engineConfig.model, engineConfig.backend),
     ]);
     return runExclusiveEngineCreation(
         litertlm.liteRtLmWasm,
         () => Engine.createExclusive(
-            litertlm, engineSettings, model, inputPromptAsHint));
+            litertlm, engineConfig, model, inputPromptAsHint));
   }
 
   /**
@@ -77,7 +77,7 @@ export class Engine {
    * mutex (see `runExclusiveEngineCreation`).
    */
   private static async createExclusive(
-      litertlm: LiteRtLm, engineSettings: EngineSettings,
+      litertlm: LiteRtLm, engineSettings: EngineConfig,
       model: EngineModelInput, inputPromptAsHint: string): Promise<Engine> {
     const wasm = litertlm.liteRtLmWasm;
     // Default to GPU if not specified.
@@ -122,7 +122,7 @@ export class Engine {
           wasmEngineSettings.getMutableMainExecutorSettings().getBackend().value;
       model.checkBackend(resolvedBackend);
 
-      fillWasmEngineSettingsFromEngineSettings(
+      fillWasmEngineSettingsFromEngineConfig(
           wasmEngineSettings, engineSettings, resolvedBackend, wasm);
       wasmEngineSettings.setParallelFileSectionLoading(false);
       wasmEngineSettings.setSingleThreadedExecution(true);

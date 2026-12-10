@@ -83,17 +83,17 @@ resources when the model is no longer needed.
 **Note:** Initializing the engine can take several seconds to load the model.
 
 ```ts
-import {Engine, EngineSettings} from '@litert-lm/core';
+import {Engine, EngineConfig} from '@litert-lm/core';
 
-const engineSettings = {
+const engineConfig = {
   // A URL, a hf:// URI, a ReadableStream, or a Blob
   model: 'url/path/to/model.litertlm',
 
   // You can configure context length and other settings here
   maxNumTokens: 8192,
-} satisfies EngineSettings;
+} satisfies EngineConfig;
 
-const engine = await Engine.create(engineSettings);
+const engine = await Engine.create(engineConfig);
 
 // ... Use the engine to create a conversation ...
 
@@ -195,7 +195,7 @@ the stream, which has no content. `finish_reason` is one of:
 *   `'stop'`: the model finished its response, or the response reached
     `SessionConfig.maxOutputTokens`.
 *   `'max_tokens'`: the conversation filled the engine's context window
-    (`EngineSettings.maxNumTokens`), which cut the response off.
+    (`EngineConfig.maxNumTokens`), which cut the response off.
 *   `'appended'`: the message was appended without a response.
 
 The final message also has an `executor_stats` property with statistics about

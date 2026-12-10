@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {type EmbeddingEngineSettings, fillWasmEmbeddingEngineSettingsFromEmbeddingEngineSettings, LiteRtLm, loadLiteRtLm, unloadLiteRtLm, type Wasm} from '@litert-lm/core';
+import {type EmbeddingEngineConfig, fillWasmEmbeddingEngineSettingsFromEmbeddingEngineConfig, LiteRtLm, loadLiteRtLm, unloadLiteRtLm, type Wasm} from '@litert-lm/core';
 // Placeholder for internal dependency on trusted resource url
 
 import {Cleanup} from './cleanup.js';
@@ -47,12 +47,12 @@ describe('EmbeddingEngineSettings', () => {
   });
 
   describe('input length bounds', () => {
-    function fill(settings: Partial<EmbeddingEngineSettings>):
+    function fill(settings: Partial<EmbeddingEngineConfig>):
         Wasm.EmbeddingEngineSettings {
       const wasmSettings = unwrapWasmResult(
           liteRtLm.liteRtLmWasm.EmbeddingEngineSettings.createDefault(
               modelAssets, liteRtLm.liteRtLmWasm.Backend.CPU));
-      fillWasmEmbeddingEngineSettingsFromEmbeddingEngineSettings(
+      fillWasmEmbeddingEngineSettingsFromEmbeddingEngineConfig(
           wasmSettings, {...settings, model: '/path/to/model'});
       return wasmSettings;
     }
@@ -80,12 +80,12 @@ describe('EmbeddingEngineSettings', () => {
   });
 
   describe('vision token bounds', () => {
-    function fill(settings: Partial<EmbeddingEngineSettings>):
+    function fill(settings: Partial<EmbeddingEngineConfig>):
         Wasm.EmbeddingEngineSettings {
       const wasmSettings = unwrapWasmResult(
           liteRtLm.liteRtLmWasm.EmbeddingEngineSettings.createDefault(
               modelAssets, liteRtLm.liteRtLmWasm.Backend.CPU));
-      fillWasmEmbeddingEngineSettingsFromEmbeddingEngineSettings(
+      fillWasmEmbeddingEngineSettingsFromEmbeddingEngineConfig(
           wasmSettings, {...settings, model: '/path/to/model'});
       return wasmSettings;
     }

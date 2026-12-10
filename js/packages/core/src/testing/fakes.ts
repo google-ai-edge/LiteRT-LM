@@ -18,7 +18,7 @@ import type {ChatInterface} from '../orchestration/chat_interface.js';
 import type {Conversation} from '../conversation.js';
 import type {ConversationConfig, Message, MessageLike} from '../conversation_config.js';
 import type {Engine} from '../engine.js';
-import type {EngineSettings} from '../engine_settings.js';
+import type {EngineConfig} from '../engine_config.js';
 import type {Session} from '../session.js';
 import type {SessionConfig} from '../session_config.js';
 import type {RecursiveRequired} from '../types.js';
@@ -148,17 +148,17 @@ export class SessionFake {
 
 /** Fake implementation of Engine for testing. */
 export class EngineFake {
-  readonly settings: RecursiveRequired<EngineSettings>;
+  readonly settings: RecursiveRequired<EngineConfig>;
   cachedSession = new SessionFake();
   cachedConversation = new ConversationFake();
 
-  constructor(settings: EngineSettings) {
-    this.settings = settings as RecursiveRequired<EngineSettings>;
+  constructor(settings: EngineConfig) {
+    this.settings = settings as RecursiveRequired<EngineConfig>;
   }
 
-  static async create(engineSettings: EngineSettings, inputPromptAsHint = ''):
+  static async create(engineConfig: EngineConfig, inputPromptAsHint = ''):
       Promise<Engine> {
-    return new EngineFake(engineSettings) as unknown as Engine;
+    return new EngineFake(engineConfig) as unknown as Engine;
   }
 
   async createSession(sessionConfig: SessionConfig = {}): Promise<Session> {

@@ -39,14 +39,14 @@ export interface GpuArtisanConfig extends
  * LiteRT-LM LlmExecutorSettings
  */
 export interface LlmExecutorSettings {
-  /** @deprecated Set `EngineSettings.maxNumTokens` instead. */
+  /** @deprecated Set `EngineConfig.maxNumTokens` instead. */
   maxNumTokens?: number;
   /**
    * Maximum number of images in a conversation (until the context is reset).
    * Required for vision input with `Backend.GPU_ARTISAN` models, which reserve
    * space for this many images' embeddings up front.
    *
-   * @deprecated Set `EngineSettings.maxNumImages` instead.
+   * @deprecated Set `EngineConfig.maxNumImages` instead.
    */
   maxNumImages?: number;
   backendConfig?: Partial<CpuConfig>|Partial<GpuConfig>|
@@ -56,9 +56,9 @@ export interface LlmExecutorSettings {
 }
 
 /**
- * LiteRT-LM EngineSettings
+ * LiteRT-LM EngineConfig
  */
-export interface EngineSettings {
+export interface EngineConfig {
   /** The model: a URL, a `hf://` URI, a `ModelSource`, or the model's data. */
   model: ModelInput;
   /**
@@ -163,19 +163,25 @@ export interface EngineSettings {
   identifyGpuWithWebGl?: boolean;
 }
 
-type OptionalEngineSettingsKeys =
+/** @deprecated Use `EngineConfig` instead. */
+export type EngineSettings = EngineConfig;
+
+type OptionalEngineConfigKeys =
     'activationDataType'|'kvCacheType'|'visionBackend'|
     'visionActivationDataType'|'maxVisionTokensPerImage'|
     'minVisionTokensPerImage'|'audioBackend'|'audioActivationDataType'|
     'speculativeDecodingConfig'|'identifyGpuWithWebGl';
 
 /**
- * EngineSettings with all defaults resolved. Fields that have no default
+ * EngineConfig with all defaults resolved. Fields that have no default
  * (e.g. vision settings when vision is disabled) remain optional.
  */
-export type ResolvedEngineSettings =
-    RecursiveRequired<Omit<EngineSettings, OptionalEngineSettingsKeys|'model'>>&
-    Pick<EngineSettings, OptionalEngineSettingsKeys|'model'>;
+export type ResolvedEngineConfig =
+    RecursiveRequired<Omit<EngineConfig, OptionalEngineConfigKeys|'model'>>&
+    Pick<EngineConfig, OptionalEngineConfigKeys|'model'>;
+
+/** @deprecated Use `ResolvedEngineConfig` instead. */
+export type ResolvedEngineSettings = ResolvedEngineConfig;
 
 function overlayDefined<T extends object>(base: T, overrides: Partial<T>): T {
   const result = {...base};
@@ -189,10 +195,10 @@ function overlayDefined<T extends object>(base: T, overrides: Partial<T>): T {
 }
 
 /**
- * Fills a WasmEngineSettings with the values from a EngineSettings.
+ * Fills a WasmEngineSettings with the values from an EngineConfig.
  */
-export function fillWasmEngineSettingsFromEngineSettings(
-    wasmEngineSettings: WasmEngineSettings, engineSettings: EngineSettings,
+export function fillWasmEngineSettingsFromEngineConfig(
+    wasmEngineSettings: WasmEngineSettings, engineSettings: EngineConfig,
     backend: Backend, wasm = getGlobalLiteRtLm().liteRtLmWasm): void {
   // This function only fills an existing WasmEngineSettings object because
   // constructing the WasmEngineSettings object requires loading the model file,
@@ -334,7 +340,7 @@ export function fillWasmEngineSettingsFromEngineSettings(
 }
 
 /**
- * Converts a WasmEngineSettings to a EngineSettings.
+ * Converts a WasmEngineSettings to a ResolvedEngineConfig.
  *
  * Fields are populated with the WASM object's values, which may be default
  * values if they were not set. Advanced settings that have not been set yet
@@ -343,10 +349,10 @@ export function fillWasmEngineSettingsFromEngineSettings(
  * The returned value omits the `model` field since its TS representation is a
  * URL or stream, which does not match what the WASM object holds.
  */
-export function wasmEngineSettingsToEngineSettings(
+export function wasmEngineSettingsToEngineConfig(
     wasmEngineSettings: WasmEngineSettings,
     wasm = getGlobalLiteRtLm().liteRtLmWasm):
-    Omit<ResolvedEngineSettings, 'model'> {
+    Omit<ResolvedEngineConfig, 'model'> {
   const wasmExecutorSettings =
       wasmEngineSettings.getMutableMainExecutorSettings();
 

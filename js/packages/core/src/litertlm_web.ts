@@ -44,8 +44,8 @@ let pendingDefaultWebGpuDeviceOptions: WebGpuDeviceOptions|undefined;
  * device immediately (later calls do nothing once the device exists). If called
  * before LiteRT-LM is loaded, `options` are saved and applied when LiteRT-LM
  * creates its default WebGPU device without triggering Wasm loading. You can
- * also pass `identifyGpuWithWebGl` directly on `EngineSettings`,
- * `EmbeddingEngineSettings`, or `LoadLiteRtLmOptions`.
+ * also pass `identifyGpuWithWebGl` directly on `EngineConfig`,
+ * `EmbeddingEngineConfig`, or `LoadLiteRtLmOptions`.
  */
 export async function setupDefaultWebGpuDevice(options?: WebGpuDeviceOptions) {
   if (hasGlobalLiteRtLm()) {
