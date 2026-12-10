@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -39,6 +40,7 @@
 #include "runtime/engine/engine_settings.h"
 #include "runtime/engine/io_types.h"
 #include "runtime/executor/executor_settings_base.h"
+#include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/proto/llm_model_type.pb.h"
 #include "runtime/util/litert_lm_loader.h"
 #include "runtime/util/scoped_file.h"
@@ -119,6 +121,17 @@ TEST(ConversationLiteTest,
   proto::LlmModelType generic_type;
   generic_type.mutable_generic_model();
   EXPECT_OK(CreateDataProcessorConfigFromLlmModelType(generic_type));
+
+  proto::TextContentConfig text_content_config;
+  text_content_config.set_start("<|message_model|><|content_text|>");
+  text_content_config.set_end("<|end_message|>");
+  EXPECT_OK(CreateDataProcessorConfigFromLlmModelType(
+      generic_type, /*tool_call_config=*/std::nullopt, /*channels=*/{},
+      text_content_config));
+  EXPECT_THAT(CreateDataProcessorConfigFromLlmModelType(
+                  gemma3_type, /*tool_call_config=*/std::nullopt,
+                  /*channels=*/{}, text_content_config),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 
   proto::LlmModelType qwen3_type;
   qwen3_type.mutable_qwen3();

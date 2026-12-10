@@ -164,7 +164,19 @@ absl::StatusOr<nlohmann::ordered_json> ParseTextAndToolCalls(
       if (syntax_type == SyntaxType::kPython) {
         tool_calls = ParsePythonExpression(code_block);
       } else if (syntax_type == SyntaxType::kJson) {
-        tool_calls = ParseJsonExpression(code_block);
+        absl::string_view json_payload = code_block;
+        if (!options.json_payload_marker.empty()) {
+          const size_t marker_pos =
+              json_payload.find(options.json_payload_marker);
+          if (marker_pos == absl::string_view::npos) {
+            text.clear();
+            code_block.clear();
+            continue;
+          }
+          json_payload = absl::StripAsciiWhitespace(json_payload.substr(
+              marker_pos + options.json_payload_marker.size()));
+        }
+        tool_calls = ParseJsonExpression(json_payload);
       } else if (syntax_type == SyntaxType::kFc) {
         // The FC grammar (antlr/AntlrFcLexer.g4) is compiled with a fixed set
         // of escape tokens and cannot take the model's token at runtime. So

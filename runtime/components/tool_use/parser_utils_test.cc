@@ -25,6 +25,7 @@ namespace litert::lm {
 namespace {
 
 using ::testing::status::IsOkAndHolds;
+using ::testing::status::StatusIs;
 
 TEST(ParserUtilsTest, GetSyntaxType) {
   EXPECT_EQ(GetSyntaxType("python"), SyntaxType::kPython);
@@ -1114,6 +1115,51 @@ TEST(ParserUtilsTest, ParseRegexMiniCpm5ToolCallAndCdata) {
           }
         ]
       })json")));
+}
+
+TEST(ParserUtilsTest, ParseJsonToolCallWithPayloadMarker) {
+  EXPECT_THAT(
+      ParseTextAndToolCalls(
+          "<|message_model|>get_weather<|content_invoke_tool_json|>"
+          R"({"name":"get_weather","args":{"city":"Tokyo"}}<|end_message|>)"
+          "<|message_model|>unknown_segment<|end_message|>"
+          "<|message_model|>get_time<|content_invoke_tool_json|>"
+          R"({"name":"get_time","args":{"tz":"JST"}}<|end_message|>)",
+          /*code_fence_start=*/"<|message_model|>",
+          /*code_fence_end=*/"<|end_message|>",
+          /*syntax_type=*/SyntaxType::kJson,
+          {.json_payload_marker = "<|content_invoke_tool_json|>"}),
+      IsOkAndHolds(nlohmann::ordered_json::parse(R"json({
+        "tool_calls": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": {"city": "Tokyo"}
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "arguments": {"tz": "JST"}
+            }
+          }
+        ]
+      })json")));
+}
+
+TEST(ParserUtilsTest, ParseJsonToolCallWithPayloadMarkerInvalidJson) {
+  EXPECT_THAT(
+      ParseTextAndToolCalls(
+          "<|message_model|>get_weather<|content_invoke_tool_json|>"
+          "{invalid json}<|end_message|>",
+          /*code_fence_start=*/"<|message_model|>",
+          /*code_fence_end=*/"<|end_message|>",
+          /*syntax_type=*/SyntaxType::kJson,
+          {.return_error_on_parse_failure = true,
+           .json_payload_marker = "<|content_invoke_tool_json|>"}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

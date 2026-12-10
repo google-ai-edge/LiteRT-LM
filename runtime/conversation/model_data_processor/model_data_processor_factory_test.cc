@@ -188,6 +188,66 @@ TEST_F(ModelDataProcessorFactoryTest, ToolCallConfigValidation) {
 }
 
 TEST_F(ModelDataProcessorFactoryTest,
+       CreateGenericModelDataProcessorWithJsonToolCallAndTextContentConfig) {
+  proto::LlmModelType llm_model_type;
+  llm_model_type.mutable_generic_model();
+
+  proto::ToolCallConfig tool_call_config;
+  tool_call_config.set_fence_start("<|message_model|>");
+  tool_call_config.set_fence_end("<|end_message|>");
+  tool_call_config.mutable_json_syntax()->set_payload_marker(
+      "<|content_invoke_tool_json|>");
+
+  proto::TextContentConfig text_content_config;
+  text_content_config.set_start("<|message_model|><|content_text|>");
+  text_content_config.set_end("<|end_message|>");
+
+  ASSERT_OK_AND_ASSIGN(
+      auto config,
+      CreateDataProcessorConfigFromLlmModelType(
+          llm_model_type, tool_call_config, /*channels=*/{},
+          text_content_config));
+  ASSERT_TRUE(std::holds_alternative<GenericDataProcessorConfig>(config));
+  const auto& generic_config = std::get<GenericDataProcessorConfig>(config);
+  ASSERT_TRUE(generic_config.tool_call_config.has_value());
+  EXPECT_EQ(generic_config.tool_call_config->json_syntax().payload_marker(),
+            "<|content_invoke_tool_json|>");
+  ASSERT_TRUE(generic_config.text_content_config.has_value());
+  EXPECT_EQ(generic_config.text_content_config->start(),
+            "<|message_model|><|content_text|>");
+  EXPECT_EQ(generic_config.text_content_config->end(), "<|end_message|>");
+
+  // Rejects text_content_config on non-generic_model.
+  proto::LlmModelType gemma3_model_type;
+  gemma3_model_type.mutable_gemma3();
+  EXPECT_THAT(
+      CreateDataProcessorConfigFromLlmModelType(
+          gemma3_model_type, /*tool_call_config=*/std::nullopt,
+          /*channels=*/{}, text_content_config),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Rejects invalid text_content_config on generic_model.
+  proto::TextContentConfig invalid_text_config;
+  invalid_text_config.set_start("<|message_model|><|content_text|>");
+  EXPECT_THAT(
+      CreateDataProcessorConfigFromLlmModelType(
+          llm_model_type, /*tool_call_config=*/std::nullopt,
+          /*channels=*/{}, invalid_text_config),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Rejects identical text_content_config.start and
+  // tool_call_config.fence_start.
+  proto::TextContentConfig colliding_text_config;
+  colliding_text_config.set_start("<|message_model|>");
+  colliding_text_config.set_end("<|end_message|>");
+  EXPECT_THAT(
+      CreateDataProcessorConfigFromLlmModelType(
+          llm_model_type, tool_call_config, /*channels=*/{},
+          colliding_text_config),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(ModelDataProcessorFactoryTest,
        CreateGenericModelDataProcessorMultimodal) {
   proto::LlmModelType llm_model_type;
   auto* generic_model = llm_model_type.mutable_generic_model();

@@ -52,11 +52,16 @@ void EnsureBuiltinProcessorsRegistered() {
 absl::StatusOr<DataProcessorConfig> CreateDataProcessorConfigFromLlmModelType(
     const proto::LlmModelType& model_type,
     const std::optional<proto::ToolCallConfig>& tool_call_config,
-    const std::vector<Channel>& channels) {
+    const std::vector<Channel>& channels,
+    const std::optional<proto::TextContentConfig>& text_content_config) {
   if (tool_call_config.has_value() && !model_type.has_generic_model() &&
       !model_type.has_qwen4()) {
     return absl::InvalidArgumentError(
         "tool_call_config is only supported for generic_model and qwen4.");
+  }
+  if (text_content_config.has_value() && !model_type.has_generic_model()) {
+    return absl::InvalidArgumentError(
+        "text_content_config is only supported for generic_model.");
   }
   switch (model_type.model_type_case()) {
     case proto::LlmModelType::kGemma3:
@@ -65,7 +70,8 @@ absl::StatusOr<DataProcessorConfig> CreateDataProcessorConfigFromLlmModelType(
     case proto::LlmModelType::kGemma4:
       return CreateGemma4DataProcessorConfig(model_type, channels);
     case proto::LlmModelType::kGenericModel:
-      return CreateGenericDataProcessorConfig(model_type, tool_call_config);
+      return CreateGenericDataProcessorConfig(model_type, tool_call_config,
+                                              text_content_config);
     case proto::LlmModelType::kQwen4:
     case proto::LlmModelType::kLfm2:
     case proto::LlmModelType::kMinicpm5:
