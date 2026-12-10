@@ -27,6 +27,7 @@
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
+#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/memory/memory.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
@@ -336,6 +337,7 @@ absl::StatusOr<std::unique_ptr<LitertState>> LitertState::CloneInternal(
       std::move(bank_2_state_buffers), allocation_policy_));
   copy->bank_1_is_input_ = bank_1_is_input_;
   copy->verified_gpu_inplace_signatures_ = verified_gpu_inplace_signatures_;
+  copy->inputs_needing_copy_ = inputs_needing_copy_;
 
   return copy;
 }
@@ -369,6 +371,7 @@ LitertState::CopyLocalOrRecurrentState() const {
       /*bank_2_state_buffers=*/std::nullopt, allocation_policy_));
   copy->bank_1_is_input_ = true;
   copy->verified_gpu_inplace_signatures_ = verified_gpu_inplace_signatures_;
+  copy->inputs_needing_copy_ = inputs_needing_copy_;
   return copy;
 }
 
@@ -394,6 +397,8 @@ absl::Status LitertState::RestoreLocalOrRecurrentState(
   }
   return absl::OkStatus();
 }
+
+bool LitertState::HasLocalOrRecurrentState() const { return !IsRewindable(); }
 
 absl::StatusOr<std::unique_ptr<LitertState>>
 LitertState::DeepCopyToHostMemoryForTesting() const {
@@ -531,8 +536,36 @@ absl::Status LitertState::Resize(CompiledModel& compiled_model,
   return absl::OkStatus();
 }
 
+absl::StatusOr<bool> LitertState::CheckSkippedGpuInplaceInputRequirement(
+    absl::string_view signature_name, absl::string_view input_name,
+    TensorBufferType supported_type, bool allow_inputs_needing_copy) {
+  if (supported_type == TensorBufferType::kHostMemory) {
+    return false;
+  }
+  if (!allow_inputs_needing_copy) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "Skipped kGpuOptimizedInplace input ", input_name, " in signature ",
+        signature_name, " requires non-host buffer type ",
+        static_cast<int>(supported_type),
+        ". Ensure in-place GPU composite ops are enabled."));
+  }
+  ABSL_VLOG(1) << "Signature " << signature_name
+               << " reads skipped in-place state " << input_name
+               << "; the caller binds a copy.";
+  return true;
+}
+
+absl::StatusOr<bool>
+LitertState::CheckSkippedGpuInplaceInputRequirementForTesting(
+    absl::string_view signature_name, absl::string_view input_name,
+    TensorBufferType supported_type, bool allow_inputs_needing_copy) {
+  return CheckSkippedGpuInplaceInputRequirement(
+      signature_name, input_name, supported_type, allow_inputs_needing_copy);
+}
+
 absl::StatusOr<LitertState::StateBuffers> LitertState::GetStateBuffers(
-    CompiledModel& compiled_model, absl::string_view signature_name) {
+    CompiledModel& compiled_model, absl::string_view signature_name,
+    bool allow_inputs_needing_copy) {
   LITERT_RETURN_IF_ERROR(SyncShapes(compiled_model, signature_name));
   auto* input_bank = &bank_1_state_buffers_;
   auto* output_bank = &bank_1_state_buffers_;
@@ -553,6 +586,7 @@ absl::StatusOr<LitertState::StateBuffers> LitertState::GetStateBuffers(
       should_skip_inputs &&
       !verified_gpu_inplace_signatures_.contains(signature_name);
   const bool is_prefill = absl::StartsWith(signature_name, "prefill");
+  std::vector<std::string> pending_inputs_needing_copy;
 
   for (const auto& [input_name, state_buffer] : *input_bank) {
     const bool is_local_kv_cache =
@@ -574,12 +608,14 @@ absl::StatusOr<LitertState::StateBuffers> LitertState::GetStateBuffers(
           LITERT_ASSIGN_OR_RETURN(auto supported_types,
                                   input_reqs->SupportedTypes());
           RET_CHECK(!supported_types.empty());
-          RET_CHECK(supported_types[0] == TensorBufferType::kHostMemory)
-              << "kGpuOptimizedInplace skipped binding input state tensor '"
-              << input_name << "' for signature '" << signature_name
-              << "', but the compiled model requires a device buffer (type "
-              << static_cast<int>(supported_types[0])
-              << "). Ensure in-place GPU composite ops are enabled.";
+          ABSL_ASSIGN_OR_RETURN(
+              bool needs_copy,
+              CheckSkippedGpuInplaceInputRequirement(
+                  signature_name, input_name, supported_types[0],
+                  allow_inputs_needing_copy));
+          if (needs_copy) {
+            pending_inputs_needing_copy.push_back(std::string(input_name));
+          }
         } else {
           absl::Status status = ErrorStatusBuilder(std::move(input_reqs));
           RET_CHECK(absl::IsNotFound(status)) << status;
@@ -591,12 +627,32 @@ absl::StatusOr<LitertState::StateBuffers> LitertState::GetStateBuffers(
     buffers.input_buffers.insert_or_assign(input_name, std::move(duplicated));
   }
   if (should_verify_skipped_inputs) {
+    if (!pending_inputs_needing_copy.empty()) {
+      std::sort(pending_inputs_needing_copy.begin(),
+                pending_inputs_needing_copy.end());
+      ABSL_VLOG(1) << "Signature " << signature_name << " reads "
+                   << pending_inputs_needing_copy.size()
+                   << " skipped in-place state input(s); the caller binds "
+                      "copies.";
+      inputs_needing_copy_.insert_or_assign(
+          std::string(signature_name), std::move(pending_inputs_needing_copy));
+    }
     verified_gpu_inplace_signatures_.insert(std::string(signature_name));
   }
 
   for (const auto& [input_name, state_buffer] : *output_bank) {
     LITERT_ASSIGN_OR_RETURN(auto duplicated, state_buffer.buffer.Duplicate());
     buffers.output_buffers.insert_or_assign(input_name, std::move(duplicated));
+  }
+  if (auto it = inputs_needing_copy_.find(signature_name);
+      it != inputs_needing_copy_.end() && !it->second.empty()) {
+    if (!allow_inputs_needing_copy) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "Signature ", signature_name,
+          " has skipped kGpuOptimizedInplace inputs requiring caller copies "
+          "but allow_inputs_needing_copy is false."));
+    }
+    buffers.inputs_needing_copy = it->second;
   }
   return buffers;
 }
