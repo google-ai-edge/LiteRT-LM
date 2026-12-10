@@ -208,6 +208,9 @@ bool IsQuantizedIntegerElementType(::litert::ElementType type) {
 }  // namespace
 
 LlmLiteRtNpuCompiledModelExecutor::~LlmLiteRtNpuCompiledModelExecutor() {
+  for (const auto& group : context_groups_) {
+    UnregisterConvStatePingPongBuffers(group, text_decoder_compiled_model_);
+  }
   ABSL_VLOG(1) << "LatencyStats: " << GetLatencyStats();
 }
 
@@ -2189,6 +2192,10 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::PrefillCommonPipeline(
         absl::ToInt64Microseconds(absl::Now() - start);
   }
 
+  if (!ActiveContextGroup().conv_ping_pong_pairs.empty()) {
+    LITERT_RETURN_IF_ERROR(SwapConvStateBuffers(ActiveContextGroup()));
+  }
+
   {
     auto start = absl::Now();
     LITERT_RETURN_IF_ERROR(main_cache_.RunPrefill(sigs.cache_update));
@@ -2276,6 +2283,10 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::DecodeInternal(
         absl::ToInt64Microseconds(absl::Now() - start);
     RET_CHECK(res) << "Failed to run text decoder model."
                    << res.Error().Message();
+  }
+
+  if (!ActiveContextGroup().conv_ping_pong_pairs.empty()) {
+    LITERT_RETURN_IF_ERROR(SwapConvStateBuffers(ActiveContextGroup()));
   }
 
   {
@@ -3935,6 +3946,14 @@ LlmLiteRtNpuCompiledModelExecutor::Create(
                       first_verify_aux_sigs.rope, first_prefill_in,
                       first_decode_in, first_verify_in));
 
+  if (cache_update_method == KVCacheUpdateMethod::kWH &&
+      context_groups.size() == 1 && !is_dynamic_model &&
+      !text_decoder_compiled_model.FindSignature(
+          context_groups[0].verify_signature)) {
+    LITERT_RETURN_IF_ERROR(EnableConvStatePingPong(
+        context_groups[0], &text_decoder_compiled_model));
+  }
+
   LITERT_ASSIGN_OR_RETURN(
       auto main_cache,
       NpuKVCache::Create(
@@ -3950,6 +3969,11 @@ LlmLiteRtNpuCompiledModelExecutor::Create(
           context_groups[0]
               .text_decoder_inference_context.verify_output_buffers,
           kv_quant_params, &context_groups[0].layout, kv_cache_init_value));
+
+  if (!context_groups.empty() &&
+      !context_groups[0].conv_ping_pong_pairs.empty()) {
+    main_cache.SetSkipConvStateCopy(true);
+  }
 
   // Initialize NpuEmbedder (encapsulating all PLE parsing and embedding lookup
   // manager).

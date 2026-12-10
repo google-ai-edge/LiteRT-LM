@@ -3595,5 +3595,120 @@ TEST_F(LlmLiteRtNpuDecodeStepTest,
               ElementsAre(1, 2, 3, 6, 7));
 }
 
+TEST_F(ExecutorUtilsTest, EnableConvStatePingPongSwapsInputAndOutputBuffers) {
+  NpuContextGroup group;
+  auto& ctx = group.text_decoder_inference_context;
+
+  std::vector<float> initial_cache = {1.0f, 2.0f, 3.0f, 4.0f};
+  std::vector<float> initial_slice = {5.0f, 6.0f, 7.0f, 8.0f};
+  std::vector<float> initial_prefill_slice = {9.0f, 10.0f, 11.0f, 12.0f};
+
+  TensorBuffer cache_buf = CreateTensorBufferWithDims(
+      initial_cache, ElementType::Float32, {1, 2, 2});
+  TensorBuffer decode_slice_buf = CreateTensorBufferWithDims(
+      initial_slice, ElementType::Float32, {1, 2, 2});
+  TensorBuffer prefill_slice_buf = CreateTensorBufferWithDims(
+      initial_prefill_slice, ElementType::Float32, {1, 2, 2});
+
+  const LiteRtTensorBuffer orig_cache_handle = cache_buf.Get();
+  const LiteRtTensorBuffer orig_slice_handle = decode_slice_buf.Get();
+
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer dec_in, cache_buf.Duplicate());
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer pre_in, cache_buf.Duplicate());
+  ctx.decode_input_buffers.emplace("kv_cache_c_0", std::move(dec_in));
+  ctx.prefill_input_buffers.emplace("kv_cache_c_0", std::move(pre_in));
+  group.input_kv_cache_buffers.emplace("kv_cache_c_0", std::move(cache_buf));
+  ctx.decode_output_buffers.emplace("kv_slice_c_0",
+                                    std::move(decode_slice_buf));
+  ctx.prefill_output_buffers.emplace("kv_slice_c_0",
+                                     std::move(prefill_slice_buf));
+
+  ASSERT_TRUE(EnableConvStatePingPong(group).ok());
+  ASSERT_EQ(group.conv_ping_pong_pairs.size(), 1);
+  // Prefill output should now alias decode output before any swap.
+  EXPECT_EQ(ctx.prefill_output_buffers.at("kv_slice_c_0").Get(),
+            orig_slice_handle);
+
+  // First swap: previous output becomes next input across all maps.
+  ASSERT_TRUE(SwapConvStateBuffers(group).ok());
+  EXPECT_EQ(group.input_kv_cache_buffers.at("kv_cache_c_0").Get(),
+            orig_slice_handle);
+  EXPECT_EQ(ctx.decode_input_buffers.at("kv_cache_c_0").Get(),
+            orig_slice_handle);
+  EXPECT_EQ(ctx.prefill_input_buffers.at("kv_cache_c_0").Get(),
+            orig_slice_handle);
+  EXPECT_EQ(ctx.decode_output_buffers.at("kv_slice_c_0").Get(),
+            orig_cache_handle);
+  EXPECT_EQ(ctx.prefill_output_buffers.at("kv_slice_c_0").Get(),
+            orig_cache_handle);
+
+  // Second swap: returns to original handle assignment.
+  ASSERT_TRUE(SwapConvStateBuffers(group).ok());
+  EXPECT_EQ(group.input_kv_cache_buffers.at("kv_cache_c_0").Get(),
+            orig_cache_handle);
+  EXPECT_EQ(ctx.decode_input_buffers.at("kv_cache_c_0").Get(),
+            orig_cache_handle);
+  EXPECT_EQ(ctx.prefill_input_buffers.at("kv_cache_c_0").Get(),
+            orig_cache_handle);
+  EXPECT_EQ(ctx.decode_output_buffers.at("kv_slice_c_0").Get(),
+            orig_slice_handle);
+  EXPECT_EQ(ctx.prefill_output_buffers.at("kv_slice_c_0").Get(),
+            orig_slice_handle);
+}
+
+TEST_F(ExecutorUtilsTest, EnableConvStatePingPongSkippedOnShapeMismatch) {
+  NpuContextGroup group;
+  auto& ctx = group.text_decoder_inference_context;
+
+  TensorBuffer cache_buf = CreateTensorBufferWithDims(
+      std::vector<float>(4, 0.0f), ElementType::Float32, {1, 2, 2});
+  TensorBuffer mismatched_slice = CreateTensorBufferWithDims(
+      std::vector<float>(6, 0.0f), ElementType::Float32, {1, 3, 2});
+
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer dec_in, cache_buf.Duplicate());
+  ctx.decode_input_buffers.emplace("kv_cache_c_0", std::move(dec_in));
+  group.input_kv_cache_buffers.emplace("kv_cache_c_0", std::move(cache_buf));
+  ctx.decode_output_buffers.emplace("kv_slice_c_0",
+                                    std::move(mismatched_slice));
+
+  ASSERT_TRUE(EnableConvStatePingPong(group).ok());
+  EXPECT_TRUE(group.conv_ping_pong_pairs.empty());
+}
+
+TEST_F(ExecutorUtilsTest, EnableConvStatePingPongRequiresAllConvLayers) {
+  NpuContextGroup group;
+  auto& ctx = group.text_decoder_inference_context;
+
+  // Layer 0 qualifies; layer 1 has a mismatched slice shape.
+  TensorBuffer cache0 = CreateTensorBufferWithDims(
+      std::vector<float>(4, 0.0f), ElementType::Float32, {1, 2, 2});
+  TensorBuffer slice0 = CreateTensorBufferWithDims(
+      std::vector<float>(4, 1.0f), ElementType::Float32, {1, 2, 2});
+  TensorBuffer prefill_slice0 = CreateTensorBufferWithDims(
+      std::vector<float>(4, 2.0f), ElementType::Float32, {1, 2, 2});
+  const LiteRtTensorBuffer orig_prefill_slice0_handle = prefill_slice0.Get();
+
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer dec_in0, cache0.Duplicate());
+  ctx.decode_input_buffers.emplace("kv_cache_c_0", std::move(dec_in0));
+  group.input_kv_cache_buffers.emplace("kv_cache_c_0", std::move(cache0));
+  ctx.decode_output_buffers.emplace("kv_slice_c_0", std::move(slice0));
+  ctx.prefill_output_buffers.emplace("kv_slice_c_0", std::move(prefill_slice0));
+
+  TensorBuffer cache1 = CreateTensorBufferWithDims(
+      std::vector<float>(4, 0.0f), ElementType::Float32, {1, 2, 2});
+  TensorBuffer mismatched_slice1 = CreateTensorBufferWithDims(
+      std::vector<float>(6, 0.0f), ElementType::Float32, {1, 3, 2});
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer dec_in1, cache1.Duplicate());
+  ctx.decode_input_buffers.emplace("kv_cache_c_1", std::move(dec_in1));
+  group.input_kv_cache_buffers.emplace("kv_cache_c_1", std::move(cache1));
+  ctx.decode_output_buffers.emplace("kv_slice_c_1",
+                                    std::move(mismatched_slice1));
+
+  ASSERT_TRUE(EnableConvStatePingPong(group).ok());
+  EXPECT_TRUE(group.conv_ping_pong_pairs.empty());
+  EXPECT_EQ(ctx.prefill_output_buffers.at("kv_slice_c_0").Get(),
+            orig_prefill_slice0_handle);
+}
+
 }  // namespace
 }  // namespace litert::lm
