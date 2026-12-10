@@ -102,14 +102,11 @@ class ResourceManager {
       ABSL_LOCKS_EXCLUDED(executor_mutex_)
           ABSL_LOCKS_EXCLUDED(audio_executor_mutex_);
 
-  // Clones the context handler.
-  // The cloned context handler will have the same shared processed context as
-  // the original context handler.
-  // The cloned context handler's runtime config and runtime state however will
-  // be copied from the original context handler, thus the values will initially
-  // be the same, but can be different afterward.
+  // Eagerly clones the context handler so the returned handler owns an
+  // independent copy of the processed context, runtime config, runtime state,
+  // and audio context.
   absl::StatusOr<std::unique_ptr<ContextHandler>> CloneContextHandler(
-      std::shared_ptr<const ContextHandler> llm_context_handler)
+      std::shared_ptr<ContextHandler> llm_context_handler)
       ABSL_LOCKS_EXCLUDED(executor_mutex_)
           ABSL_LOCKS_EXCLUDED(audio_executor_mutex_);
 

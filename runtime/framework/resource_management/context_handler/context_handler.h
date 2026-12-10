@@ -15,16 +15,11 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LM_FRAMEWORK_RESOURCE_MANAGEMENT_CONTEXT_HANDLER_CONTEXT_HANDLER_H_
 #define THIRD_PARTY_ODML_LITERT_LM_FRAMEWORK_RESOURCE_MANAGEMENT_CONTEXT_HANDLER_CONTEXT_HANDLER_H_
 
-#include <algorithm>
 #include <memory>
 #include <utility>
-#include <vector>
 
-#include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
-#include "absl/synchronization/mutex.h"  // from @com_google_absl
-#include "runtime/executor/llm_executor.h"
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/util/status_macros.h"
@@ -33,32 +28,30 @@ namespace litert::lm {
 
 class ContextHandler {
  public:
-  class SharedProcessedContext;
-
   // Creates a new ContextHandler from a provided LlmContext.
   static absl::StatusOr<std::unique_ptr<ContextHandler>> Create(
       std::unique_ptr<LlmContext> llm_context,
       std::unique_ptr<AudioContext> audio_context = nullptr);
 
-  // Wraps the shared processed context, runtime config, and runtime state into
-  // a ContextHandler.
-  static absl::StatusOr<std::unique_ptr<ContextHandler>> Bundle(
-      std::shared_ptr<SharedProcessedContext> shared_processed_context,
-      std::unique_ptr<RuntimeConfig> runtime_config,
-      std::unique_ptr<RuntimeState> runtime_state,
-      std::unique_ptr<AudioContext> audio_context = nullptr);
+  ~ContextHandler() = default;
 
-  ~ContextHandler();
+  // Returns true if the processed context is set.
+  bool HasProcessedContext() const { return processed_context_ != nullptr; }
 
-  // Assign and switch the shared processed context to point to a new one. This
-  // will also update the handlers vector in the previous and the new shared
-  // processed context.
-  absl::Status UpdateSharedProcessedContext(
-      std::shared_ptr<SharedProcessedContext> new_shared_processed_context);
+  // Sets the processed context.
+  absl::Status SetProcessedContext(
+      std::unique_ptr<ProcessedContext> processed_context) {
+    RET_CHECK(!HasProcessedContext())
+        << "The processed context is already set.";
+    processed_context_ = std::move(processed_context);
+    return absl::OkStatus();
+  }
 
-  // Returns the shared processed context.
-  std::shared_ptr<SharedProcessedContext> shared_processed_context() const {
-    return shared_processed_context_;
+  // Retrieves the processed context, the caller will take the ownership of the
+  // returned processed context and it will no longer be available in the
+  // ContextHandler.
+  absl::StatusOr<std::unique_ptr<ProcessedContext>> RetrieveProcessedContext() {
+    return std::move(processed_context_);
   }
 
   // Returns true if the runtime config is set.
@@ -128,14 +121,13 @@ class ContextHandler {
   }
 
  private:
-  ContextHandler(
-      std::shared_ptr<SharedProcessedContext> shared_processed_context,
-      std::unique_ptr<RuntimeConfig> runtime_config,
-      std::unique_ptr<RuntimeState> runtime_state,
-      std::unique_ptr<AudioContext> audio_context);
+  ContextHandler(std::unique_ptr<ProcessedContext> processed_context,
+                 std::unique_ptr<RuntimeConfig> runtime_config,
+                 std::unique_ptr<RuntimeState> runtime_state,
+                 std::unique_ptr<AudioContext> audio_context);
 
-  // The shared processed context.
-  std::shared_ptr<SharedProcessedContext> shared_processed_context_;
+  // The processed context.
+  std::unique_ptr<ProcessedContext> processed_context_;
 
   // The runtime config.
   std::unique_ptr<RuntimeConfig> runtime_config_;
@@ -145,78 +137,6 @@ class ContextHandler {
 
   // The audio context.
   std::unique_ptr<AudioContext> audio_context_;
-};
-
-// Holds the real ProcessedContext and handlers any operations on it.
-// ContextHandler will hold a reference to this to allow copy on write
-// behavior of ProcessedContext.
-class ContextHandler::SharedProcessedContext {
- public:
-  explicit SharedProcessedContext(
-      std::unique_ptr<ProcessedContext> processed_context)
-      : processed_context_(std::move(processed_context)) {}
-
-  // Adds a handler to this SharedProcessedContext.
-  void AddHandler(ContextHandler* handler) {
-    absl::MutexLock lock(&handlers_mutex_);
-    handlers_.push_back(handler);
-  }
-
-  // Removes a handler from this SharedProcessedContext.
-  void RemoveHandler(ContextHandler* handler) {
-    absl::MutexLock lock(&handlers_mutex_);
-    handlers_.erase(std::remove(handlers_.begin(), handlers_.end(), handler),
-                    handlers_.end());
-  }
-
-  // Returns the number of handlers sharing this processed context.
-  int NumHandlers() const ABSL_LOCKS_EXCLUDED(handlers_mutex_);
-
-  // Returns the number of tokens in the longest handler.
-  absl::StatusOr<int> LongestHandlerTimeStep(LlmExecutor& llm_executor) const;
-
-  // Returns true if more than one handler shares this context.
-  bool HasMultipleHandlers() const {
-    absl::MutexLock lock(&handlers_mutex_);
-    return handlers_.size() > 1;
-  }
-
-  // Returns true if the processed context is set.
-  bool HasProcessedContext() const { return processed_context_ != nullptr; }
-
-  // Sets the processed context.
-  absl::Status SetProcessedContext(
-      std::unique_ptr<ProcessedContext> processed_context) {
-    absl::MutexLock lock(&processed_context_mutex_);
-    RET_CHECK(!HasProcessedContext())
-        << "The processed context is already set.";
-    processed_context_ = std::move(processed_context);
-    return absl::OkStatus();
-  }
-
-  // Retrieves the processed context, the caller will take the ownership of the
-  // returned processed context and it will no longer be available in the
-  // SharedProcessedContext.
-  absl::StatusOr<std::unique_ptr<ProcessedContext>> RetrieveProcessedContext() {
-    absl::MutexLock lock(&processed_context_mutex_);
-    return std::move(processed_context_);
-  }
-
- private:
-  // Handlers can be removed outside of the runner lock, so lock them
-  // separately.
-  mutable absl::Mutex handlers_mutex_;
-
-  // A chain of `ContextHandler`s that share this
-  // `SharedProcessedContext`, where handlers[i] is copied from
-  // handlers[i-1].
-  std::vector<ContextHandler*> handlers_ ABSL_GUARDED_BY(handlers_mutex_);
-
-  // Protects the processed context.
-  mutable absl::Mutex processed_context_mutex_;
-
-  // The actual Processed Context.
-  std::unique_ptr<ProcessedContext> processed_context_;
 };
 
 }  // namespace litert::lm

@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Runs sessions that share a processed context, as a cloned session and its
-// origin do, on LlmLiteRtCompiledModelExecutorStatic with the checksum fake LM
-// test models (testdata/checksum_fake_lm*.tflite).
+// Runs cloned sessions and their origin on
+// LlmLiteRtCompiledModelExecutorStatic with the checksum fake LM test models
+// (testdata/checksum_fake_lm*.tflite).
 // The fake LM predicts, as the next token, a checksum of its context and of
 // the state that it keeps, so every decoded token checks the state that the
 // resource manager gave the session to run on.
@@ -251,7 +251,7 @@ class SharedContextFakeLmTest
     session->context.clear();
   }
 
-  // Makes `clone` a clone of `origin`, which shares its processed context.
+  // Makes `clone` a clone of `origin`, with its own cloned context.
   void Clone(const TestSession& origin, TestSession* clone) {
     ASSERT_OK_AND_ASSIGN(
         clone->handler, resource_manager_->CloneContextHandler(origin.handler));
@@ -378,24 +378,21 @@ TEST_P(SharedContextFakeLmTest, ASessionStartsOverNextToAClone) {
   ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(clone, 2));
 }
 
-// A session that is at the start already has nothing to clear, so going back
-// to the start makes no copy: the session stays on the context that it shares
-// with a clone.
+// Going back to the start on a step-0 session leaves its clone independent and
+// both sessions continue to decode accurately.
 TEST_P(SharedContextFakeLmTest,
        ASessionAtTheStartGoesBackToTheStartNextToAClone) {
   TestSession origin;
   ASSERT_NO_FATAL_FAILURE(CreateSession(&origin));
   TestSession clone;
   ASSERT_NO_FATAL_FAILURE(Clone(origin, &clone));
-  ASSERT_EQ(origin.handler->shared_processed_context(),
-            clone.handler->shared_processed_context());
 
   ASSERT_OK(GoBackToTheStart(origin));
 
-  EXPECT_EQ(origin.handler->shared_processed_context(),
-            clone.handler->shared_processed_context());
   ASSERT_OK(Prefill(origin, {2, 7, 1}));
   ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(origin, 3));
+  ASSERT_OK(Prefill(clone, {5, 3}));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(clone, 3));
 }
 
 // So does a reset.

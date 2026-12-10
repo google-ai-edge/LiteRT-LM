@@ -14,6 +14,7 @@
 
 #include "runtime/executor/litert/state.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -50,6 +51,7 @@
 namespace litert::lm {
 namespace {
 
+using ::testing::Each;
 using ::testing::status::StatusIs;
 
 constexpr char kTestStaticModelPath[] =
