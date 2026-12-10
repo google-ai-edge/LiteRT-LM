@@ -338,6 +338,23 @@ absl::StatusOr<ActivationDataType> GetActivationDataTypeFromString(
   }
 }
 
+absl::Status ExecutorSettingsBase::ApplyActivationPreference(
+    const std::string& preference) {
+  if (GetActivationDataType().has_value()) return absl::OkStatus();
+  if (absl::EqualsIgnoreCase(preference, "fp16_fp32_accum")) {
+    SetActivationDataType(ActivationDataType::FLOAT32);
+    fp16_fp32_accum_ = !IsMixedPrecisionEnabled();
+  } else {
+    ABSL_ASSIGN_OR_RETURN(auto type,
+                          GetActivationDataTypeFromString(preference));
+    SetActivationDataType(type);
+    if (absl::EqualsIgnoreCase(preference, "fp32_fp16")) {
+      SetEnableMixedPrecision(true);
+    }
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<std::optional<bool>> GetUseIrModelFromString(
     absl::string_view use_ir_model) {
   if (absl::EqualsIgnoreCase(use_ir_model, "enabled")) {

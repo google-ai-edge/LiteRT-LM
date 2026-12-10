@@ -16,6 +16,7 @@
 #define THIRD_PARTY_ODML_LITE_RT_LLM_EXECUTOR_LLM_EXECUTOR_SETTINGS_H_
 
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -39,7 +40,13 @@
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/executor/ynnpack_mode.h"
 
+namespace litert {
+class TensorBuffer;
+}  // namespace litert
+
 namespace litert::lm {
+
+class Sampler;
 
 // KV cache quantization type on global attention layers for supported models.
 enum class KvCacheType {
@@ -494,6 +501,18 @@ class LlmExecutorSettings : public ExecutorSettingsBase {
   // the backend config is not an NpuConfig.
   absl::Status ResolveNpuSettings(
       const proto::LlmNpuExecutorMetadata& metadata);
+
+  // Host tests can record sampler creation and inspect the buffers it will use.
+  using SamplerFactoryForTesting = std::function<std::unique_ptr<Sampler>(
+      ActivationDataType, const TensorBuffer&,
+      const absl::flat_hash_map<absl::string_view, TensorBuffer>&)>;
+  const SamplerFactoryForTesting& GetSamplerFactoryForTesting() const {
+    return sampler_factory_for_testing_;
+  }
+  void SetSamplerFactoryForTesting(SamplerFactoryForTesting factory) {
+    sampler_factory_for_testing_ = std::move(factory);
+  }
+
   Backend GetSamplerBackend() const { return sampler_backend_; }
   void SetSamplerBackend(Backend sampler_backend) {
     sampler_backend_ = sampler_backend;
@@ -584,6 +603,8 @@ class LlmExecutorSettings : public ExecutorSettingsBase {
   // to print the LlmExecutorSettings private member.
   friend std::ostream& operator<<(std::ostream& os,
                                   const LlmExecutorSettings& config);
+
+  SamplerFactoryForTesting sampler_factory_for_testing_;
 };
 std::ostream& operator<<(std::ostream& os, const LlmExecutorSettings& config);
 

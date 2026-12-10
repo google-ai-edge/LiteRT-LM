@@ -576,6 +576,8 @@ cc_test(
         ":llm_executor_settings",
         ":llm_executor_settings_utils",
         ":llm_litert_compiled_model_executor",
+        ":llm_litert_mtp_drafter",
+        ":llm_litert_verifier",
         ":run_options_test_util",
         ":speculative_decoding_mode",
         "@com_google_googletest//:gtest_main",
@@ -588,6 +590,7 @@ cc_test(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
+        "@flatbuffers//:runtime_cc",
         "@litert//litert/cc:litert_buffer_ref",
         "@litert//litert/cc:litert_common",
         "@litert//litert/cc:litert_compiled_model",
@@ -612,6 +615,7 @@ cc_test(
         "//runtime/util:litert_status_util",
         "//runtime/util:scoped_file",
         "//runtime/util:test_utils",
+        "@litert//tflite/schema:schema_fbs",
     ],
 )
 

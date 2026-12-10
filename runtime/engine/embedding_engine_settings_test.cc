@@ -252,6 +252,26 @@ TEST(EmbeddingEngineSettingsTest,
   EXPECT_TRUE(settings.GetMainExecutorSettings().IsMixedPrecisionEnabled());
 }
 
+TEST(EmbeddingEngineSettingsTest, Fp32AccumPerSectionAndCallerPrecedence) {
+  ASSERT_OK_AND_ASSIGN(auto assets,
+                       ModelAssets::Create("test_embedding.tflite"));
+  ASSERT_OK_AND_ASSIGN(auto settings,
+                       EmbeddingEngineSettings::CreateDefault(
+                           assets, Backend::GPU, Backend::GPU, Backend::CPU));
+  settings.GetMutableVisionExecutorSettings()->SetActivationDataType(
+      ActivationDataType::FLOAT32);
+  ASSERT_OK(settings.ResolveDefaults(nullptr, "fp16_fp32_accum",
+                                     "fp16_fp32_accum", "fp16_fp32_accum"));
+  EXPECT_EQ(settings.GetMainExecutorSettings().GetActivationDataType(),
+            ActivationDataType::FLOAT32);
+  EXPECT_TRUE(settings.GetMainExecutorSettings().UsesGpuFp16WithFp32Accum());
+  EXPECT_FALSE(
+      settings.GetVisionExecutorSettings()->UsesGpuFp16WithFp32Accum());
+  EXPECT_EQ(settings.GetAudioExecutorSettings()->GetActivationDataType(),
+            ActivationDataType::FLOAT32);
+  EXPECT_FALSE(settings.GetAudioExecutorSettings()->UsesGpuFp16WithFp32Accum());
+}
+
 TEST(EmbeddingEngineSettingsTest, ResolveDefaultsGpuFallbackToFloat16) {
   ASSERT_OK_AND_ASSIGN(auto model_assets,
                        ModelAssets::Create("test_embedding_model.tflite"));

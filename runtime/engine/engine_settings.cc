@@ -232,25 +232,15 @@ absl::Status ValidateBackendConstraint(
 //
 // If the prefer_activation_type is "fp32_fp16", we set the activation data
 // type to F32 and set the enable_mixed_precision to true.
+//
+// If the prefer_activation_type is "fp16_fp32_accum", we set the activation
+// data type to F32 and, unless mixed precision is enabled, ask the GPU for
+// fp16 with fp32 accumulation.
 absl::Status MaybeOverrideActivationType(
     ExecutorSettingsBase& executor_settings,
     const std::optional<std::string>& prefer_activation_type) {
-  if (executor_settings.GetActivationDataType().has_value() ||
-      !prefer_activation_type.has_value()) {
-    return absl::OkStatus();
-  }
-  if (prefer_activation_type.has_value()) {
-    ABSL_ASSIGN_OR_RETURN(
-        ActivationDataType activation_data_type,
-        GetActivationDataTypeFromString(prefer_activation_type.value()));
-    executor_settings.SetActivationDataType(activation_data_type);
-    if (prefer_activation_type.value() == "fp32_fp16") {
-      // For mixed precision, we need to set the activation data type to F32
-      // and set the enable_mixed_precision to true.
-      executor_settings.SetEnableMixedPrecision(true);
-    }
-  }
-  return absl::OkStatus();
+  if (!prefer_activation_type.has_value()) return absl::OkStatus();
+  return executor_settings.ApplyActivationPreference(*prefer_activation_type);
 }
 
 // Returns true if `cache_dir` names a real directory rather than being unset

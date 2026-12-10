@@ -444,6 +444,29 @@ class ExecutorSettingsBase {
   }
   void SetActivationDataType(const ActivationDataType& activation_data_type) {
     activation_data_type_ = activation_data_type;
+    fp16_fp32_accum_ = false;
+  }
+  // Applies a preferred activation type (see GetActivationDataTypeFromString,
+  // plus "fp16_fp32_accum"), unless an activation data type is already set.
+  // "fp32_fp16" sets FLOAT32 and enables mixed precision. "fp16_fp32_accum"
+  // sets FLOAT32 and, when mixed precision is not enabled, asks the GPU for
+  // fp16 with fp32 accumulation. Returns an error for an unknown preference.
+  absl::Status ApplyActivationPreference(const std::string& preference);
+  // Returns true when the GPU should run fp16 with fp32 accumulation: the
+  // backend is GPU, "fp16_fp32_accum" was applied, and mixed precision is not
+  // enabled.
+  bool UsesGpuFp16WithFp32Accum() const {
+    return backend_ == Backend::GPU && fp16_fp32_accum_ &&
+           !enable_mixed_precision_;
+  }
+  // Returns true when the GPU runs with fp16 buffers: the backend is GPU and
+  // the activation data type is FLOAT16 (also when it is unset), or
+  // UsesGpuFp16WithFp32Accum() is true.
+  bool UsesGpuFp16Buffers() const {
+    return backend_ == Backend::GPU &&
+           (activation_data_type_.value_or(ActivationDataType::FLOAT16) ==
+                ActivationDataType::FLOAT16 ||
+            UsesGpuFp16WithFp32Accum());
   }
 
   // Mixed precision APIs.
@@ -614,6 +637,7 @@ class ExecutorSettingsBase {
   // Optional setting to enable mixed precision. If true, it will override
   // activation data type to FP32 which underlying for mix precision.
   bool enable_mixed_precision_ = false;
+  bool fp16_fp32_accum_ = false;
 
 #if defined(LITERT_LM_APPLE_COREAI_ENABLED)
   // Optional Apple CoreAI compute unit for the NPU backend.

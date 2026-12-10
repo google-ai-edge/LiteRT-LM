@@ -202,14 +202,7 @@ absl::Status ResolveActivationDataType(
 
   // Precedence 2: prefer_activation_type from metadata / TOML.
   if (prefer_activation_type.has_value() && !prefer_activation_type->empty()) {
-    LITERT_ASSIGN_OR_RETURN(
-        ActivationDataType activation_data_type,
-        GetActivationDataTypeFromString(*prefer_activation_type));
-    executor_settings.SetActivationDataType(activation_data_type);
-    if (*prefer_activation_type == "fp32_fp16") {
-      executor_settings.SetEnableMixedPrecision(true);
-    }
-    return absl::OkStatus();
+    return executor_settings.ApplyActivationPreference(*prefer_activation_type);
   }
 
   // Precedence 3: Fallback to FLOAT16 if the backend is GPU.

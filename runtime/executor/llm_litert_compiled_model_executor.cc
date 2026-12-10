@@ -103,6 +103,12 @@ constexpr absl::string_view kPrefillSignatureRunner = "prefill";
 constexpr absl::string_view kDecodeSignatureRunner = "decode";
 constexpr int kDynamicDimValue = -1;
 
+std::optional<ActivationDataType> SamplerDataType(ElementType type) {
+  if (type == ElementType::Float16) return ActivationDataType::FLOAT16;
+  if (type == ElementType::Float32) return ActivationDataType::FLOAT32;
+  return std::nullopt;
+}
+
 void ClampMaxNumTokens(LlmExecutorSettings& executor_settings,
                        int model_max_num_tokens) {
   if (model_max_num_tokens > 0 &&
@@ -2024,7 +2030,11 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::InitializeSampler(
 
   // Use the provided activation data type if available, otherwise fallback to
   // the member variable.
-  auto data_type = logits_data_type.value_or(logits_data_type_);
+  if (!logits_data_type.has_value()) logits_data_type = logits_data_type_;
+  if (!logits_data_type.has_value()) {
+    return absl::InvalidArgumentError(
+        "Unsupported logits data type for sampler");
+  }
 
   ABSL_ASSIGN_OR_RETURN(auto vocab_size, GetVocabSize());
   ABSL_ASSIGN_OR_RETURN(auto sampler_backend,
@@ -2037,11 +2047,17 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::InitializeSampler(
       llm_context_->runtime_config().sampler_params);
 
   const int sampler_top_k = sampler_params.k();
-  ABSL_ASSIGN_OR_RETURN(
-      sampler_,
-      CreateExecutorSampler(executor_settings_.GetBackend(), sampler_backend,
-                            output_heads, std::move(sampler_params), env_,
-                            /*sequence_size=*/1, vocab_size, data_type));
+  if (executor_settings_.GetSamplerFactoryForTesting()) {
+    sampler_ = executor_settings_.GetSamplerFactoryForTesting()(
+        *logits_data_type, decode_output_buffers_.at(signatures_.output_logits),
+        decode_input_buffers_);
+  } else {
+    ABSL_ASSIGN_OR_RETURN(
+        sampler_, CreateExecutorSampler(
+                      executor_settings_.GetBackend(), sampler_backend,
+                      output_heads, std::move(sampler_params), env_,
+                      /*sequence_size=*/1, vocab_size, *logits_data_type));
+  }
   gpu_sampler_max_top_k_ = sampler_top_k;
 
   // The sampler can feed the sampled token straight into the next decode step
@@ -2186,12 +2202,8 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::SampleLogits(
     RandomState* absl_nullable random_state) {
   if (sampler_ == nullptr) {
     LITERT_ASSIGN_OR_RETURN(auto logits_tensor_type, logits.TensorType());
-    ActivationDataType logits_data_type;
-    if (logits_tensor_type.ElementType() == ElementType::Float16) {
-      logits_data_type = ActivationDataType::FLOAT16;
-    } else if (logits_tensor_type.ElementType() == ElementType::Float32) {
-      logits_data_type = ActivationDataType::FLOAT32;
-    } else {
+    auto logits_data_type = SamplerDataType(logits_tensor_type.ElementType());
+    if (!logits_data_type.has_value()) {
       return absl::InvalidArgumentError(
           absl::StrCat("Unsupported logits data type for sampler: ",
                        static_cast<int>(logits_tensor_type.ElementType())));
@@ -2596,12 +2608,6 @@ LlmLiteRtCompiledModelExecutorStatic::Create(
       lrt_env, resources, embedding_lookup, per_layer_embedding_lookup,
       executor_metadata));
   std::string cache_path = executor_settings.GetCacheDir();
-  auto activation_data_type = ActivationDataType::FLOAT16;
-  // TODO: b/433590109 - Some GPUs do not support FP16, so we need to check the
-  // capabilities of the GPU and set the activation data type accordingly.
-  if (executor_settings.GetActivationDataType().has_value()) {
-    activation_data_type = executor_settings.GetActivationDataType().value();
-  }
   const Backend backend = executor_settings.GetBackend();
   bool use_generic_npu_compiler_plugin = false;
   if (backend == Backend::NPU) {
@@ -2609,9 +2615,7 @@ LlmLiteRtCompiledModelExecutorStatic::Create(
     use_generic_npu_compiler_plugin =
         npu_config.ok() && npu_config->use_generic_litert_compiler_plugin;
   }
-  bool use_fp16_precision =
-      activation_data_type == ActivationDataType::FLOAT16 &&
-      backend == Backend::GPU;
+  const bool use_fp16_precision = executor_settings.UsesGpuFp16Buffers();
 
   std::string prefill_signature_key;
   const auto& selected = executor_settings.GetSelectedSignatures();
@@ -2685,7 +2689,7 @@ LlmLiteRtCompiledModelExecutorStatic::Create(
     // If we are using the GPU sampler and the model is compiled with FP16
     // precision, we force the output logits to be FP16 as the
     // GPU sampler supports FP16 inputs.
-    // If we use CPU sampler or the model is executed with FP32 / mixed
+    // If we use CPU sampler or the model is executed with FP32
     // precision, we will keep the logits in FP32
     auto sampler_backend = GetSamplerBackend(executor_settings);
 
@@ -2771,7 +2775,9 @@ LlmLiteRtCompiledModelExecutorStatic::Create(
       std::move(state), std::move(decode_state), std::move(prefill_runner_set),
       signatures, batch_size, std::move(cache_path),
       std::move(embedding_lookup), std::move(per_layer_embedding_lookup),
-      use_fp16_precision, activation_data_type, executor_metadata, resources));
+      use_fp16_precision,
+      SamplerDataType(output_logits_buffer_tensor_type.ElementType()),
+      executor_metadata, resources));
   ABSL_ASSIGN_OR_RETURN(
       executor->draft_verifier_,
       LlmLiteRtDraftVerifier::Create(
@@ -3125,6 +3131,10 @@ absl::StatusOr<std::unique_ptr<LlmLiteRtCompiledModelExecutorDynamic>>
 LlmLiteRtCompiledModelExecutorDynamic::Create(
     LlmExecutorSettings executor_settings, Environment& lrt_env,
     ModelResources& resources) {
+  if (executor_settings.UsesGpuFp16WithFp32Accum()) {
+    return absl::UnimplementedError(
+        "fp16_fp32_accum requires a static GPU LLM executor.");
+  }
   ABSL_ASSIGN_OR_RETURN(
       auto litert_model,
       resources.GetTFLiteModel(proto::LlmMetadata::TF_LITE_PREFILL_DECODE));
@@ -3153,6 +3163,10 @@ LlmLiteRtCompiledModelExecutorDynamic::Create(
     std::unique_ptr<EmbeddingLookupManager> embedding_lookup,
     std::unique_ptr<EmbeddingLookupManager> per_layer_embedding_lookup,
     std::unique_ptr<CompiledModel> compiled_mtp_drafter_model) {
+  if (executor_settings.UsesGpuFp16WithFp32Accum()) {
+    return absl::UnimplementedError(
+        "fp16_fp32_accum requires a static GPU LLM executor.");
+  }
   const proto::ExecutorMetadata* executor_metadata = nullptr;
   ABSL_RETURN_IF_ERROR(InitializeAuxiliaryExecutorComponents(
       lrt_env, resources, embedding_lookup, per_layer_embedding_lookup,
