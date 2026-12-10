@@ -396,6 +396,29 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "litert_environment_options_util",
+    hdrs = ["litert_environment_options_util.h"],
+    deps = [
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/strings:string_view",
+        "@litert//litert/cc:litert_environment_options",
+    ],
+)
+
+cc_test(
+    name = "litert_environment_options_util_test",
+    srcs = ["litert_environment_options_util_test.cc"],
+    deps = [
+        ":litert_environment_options_util",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_any",
+        "@litert//litert/cc:litert_api_types",
+        "@litert//litert/cc:litert_environment_options",
+    ],
+)
+
 # TODO: b/582556349 - Remove once LiteRT provides a TensorBuffer device copy API;
 # use that API from `:tensor_buffer_util` instead.
 cc_library(
@@ -403,6 +426,7 @@ cc_library(
     srcs = ["webgpu_tensor_buffer_copy.cc"],
     hdrs = ["webgpu_tensor_buffer_copy.h"],
     deps = [
+        ":litert_environment_options_util",
         ":tensor_buffer_util",
         "//runtime/components:webgpu_dawn_shared_lib",
         "@com_google_absl//absl/status",
@@ -421,7 +445,12 @@ cc_library(
         "@litert//litert/cc:litert_ranked_tensor_type",
         "@litert//litert/cc:litert_tensor_buffer",
         "@litert//litert/cc:litert_tensor_buffer_types",
-    ],
+    ] + select({
+        "@platforms//os:windows": [],
+        "//conditions:default": [
+            "@litert//ml_drift_delegate/delegate:webgpu_dawn_loader",
+        ],
+    }),
     alwayslink = 1,
 )
 

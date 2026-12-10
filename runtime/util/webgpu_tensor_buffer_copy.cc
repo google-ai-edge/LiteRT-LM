@@ -34,6 +34,10 @@
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
+#if !defined(_WIN32)
+#include "ml_drift_delegate/delegate/webgpu_dawn_loader.h"  // from @litert
+#include "runtime/util/litert_environment_options_util.h"
+#endif  // !defined(_WIN32)
 #include "runtime/util/tensor_buffer_util.h"
 
 namespace litert::lm {
@@ -131,6 +135,14 @@ absl::StatusOr<bool> CopyWebGpuTensorBuffer(const ::litert::Environment& env,
   if (raw_device == nullptr) {
     return false;
   }
+
+#if !defined(_WIN32)
+  if (!::litert::ml_drift::EnsureWebGpuDawnLoaded(
+           GetRuntimeLibraryDir(*env_options))
+           .ok()) {
+    return false;
+  }
+#endif  // !defined(_WIN32)
 
   auto dst_handle = dst.GetWebGpuBuffer();
   auto src_handle = src.GetWebGpuBuffer();

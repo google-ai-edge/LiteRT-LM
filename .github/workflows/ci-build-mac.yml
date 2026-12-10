@@ -145,12 +145,14 @@ jobs:
             -c opt \
             //runtime/engine:litert_lm_main
 
-      - name: Check if litert_lm_main does not link libLiteRt.dylib
+      - name: Check if litert_lm_main does not link libLiteRt.dylib or libwebgpu_dawn.dylib
         run: |
           ! otool -L bazel-bin/runtime/engine/litert_lm_main | grep libLiteRt.dylib
+          ! otool -L bazel-bin/runtime/engine/litert_lm_main | grep libwebgpu_dawn.dylib
 
       - name: Package litert_lm_main with the dylibs it loads.
         # litert_lm_main finds its @rpath dylibs beside it via @loader_path.
+        # libwebgpu_dawn.dylib is loaded dynamically at runtime via dlopen.
         run: |
           rm -rf litert_lm_macos_arm64
           mkdir litert_lm_macos_arm64
@@ -159,6 +161,7 @@ jobs:
                          awk '$1 ~ /^@rpath\// { sub(/^@rpath\//, "", $1); print $1 }'); do
             cp "prebuilt/macos_arm64/${dylib}" litert_lm_macos_arm64/
           done
+          cp "prebuilt/macos_arm64/libwebgpu_dawn.dylib" litert_lm_macos_arm64/
           tar -czvf litert_lm_macos_arm64.tar.gz -C litert_lm_macos_arm64 .
 
       - name: Check that the packaged litert_lm_main starts.
@@ -176,6 +179,7 @@ jobs:
             -c opt \
             --define=litert_runtime_link_mode=dynamic \
             //runtime/engine:litert_lm_main
+          ! otool -L bazel-bin/runtime/engine/litert_lm_main | grep libwebgpu_dawn.dylib
 
       - name: Run bazel test on MacOS.
         run: |
