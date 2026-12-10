@@ -842,11 +842,11 @@ EmbeddingEngineImpl::CreateStreamingWeights(EmbeddingEngineSettings settings) {
                                                     &decompressed_buffer));
 
 #ifdef ENABLE_HUGGINGFACE_TOKENIZER
-        std::string json_data(
-            reinterpret_cast<const char*>(decompressed_buffer.data()),
-            decompressed_buffer.size());
-        ABSL_ASSIGN_OR_RETURN(tokenizer,
-                              HuggingFaceTokenizer::CreateFromJson(json_data));
+        ABSL_ASSIGN_OR_RETURN(
+            tokenizer,
+            HuggingFaceTokenizer::CreateFromJson(absl::string_view(
+                reinterpret_cast<const char*>(decompressed_buffer.data()),
+                decompressed_buffer.size())));
         ABSL_LOG(INFO) << "HuggingFaceTokenizer created.";
 #else
         return absl::UnimplementedError(
