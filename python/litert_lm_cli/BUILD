@@ -292,6 +292,9 @@ py_wheel(
             "litert-lm = litert_lm_cli.main:main",
         ],
     },
+    # `pip install "litert-lm[intel]"` forwards the `intel` extra (the matching
+    # OpenVINO runtime) to litert-lm-api.
+    extra_requires_files = {":gen_intel_requires": "intel"},
     homepage = "https://github.com/google-ai-edge/LiteRT-LM",
     license = "Apache-2.0",
     platform = "any",
@@ -316,4 +319,13 @@ genrule(
         echo 'typing-extensions' >> $@
         echo 'questionary' >> $@
     """,
+)
+
+genrule(
+    name = "gen_intel_requires",
+    outs = ["intel_requires.txt"],
+    cmd = select({
+        "//python:dev_build": "echo 'litert-lm-api-nightly[intel]==" + VERSION + ".dev$(DEV_VERSION)' > $@",
+        "//conditions:default": "echo 'litert-lm-api[intel]==" + VERSION + "' > $@",
+    }),
 )

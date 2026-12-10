@@ -259,8 +259,10 @@ def _get_openvino_dispatch_lib_dir() -> str:
     import openvino as ov  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
   except ImportError as e:
     raise RuntimeError(
-        f"{_NPU_NOT_FOUND} Failed to import the 'openvino' package. Please"
-        " ensure 'openvino' is installed."
+        f"{_NPU_NOT_FOUND} Failed to import the 'openvino' package. Install"
+        " the OpenVINO version this package is built against with 'pip"
+        ' install "litert-lm-api[intel]"\' (or'
+        ' "litert-lm-api-nightly[intel]" for the nightly package).'
     ) from e
 
   available_devices = ov.Core().available_devices  # pyrefly: ignore[unbound-name]

@@ -14,6 +14,7 @@
 
 load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
+load("@litert//third_party/intel_openvino:openvino_version.bzl", "OPENVINO_PEP440_VERSION")
 load("@rules_python//python:packaging.bzl", "py_package", "py_wheel")
 load("//:version.bzl", "VERSION")
 load("@rules_python//python:defs.bzl", "py_library")
@@ -609,6 +610,18 @@ py_wheel(
         "//python:dev_build": "litert-lm-api-nightly",
         "//conditions:default": "litert-lm-api",
     }),
+    # `pip install "litert-lm-api[intel]"` installs the OpenVINO runtime that
+    # the bundled Intel OpenVINO dispatch library is built against. The
+    # version comes from the same @litert commit as that library. Only the
+    # win_amd64 wheel bundles the library, so the marker limits the
+    # requirement to Windows x64; on other platforms the extra installs
+    # nothing.
+    extra_requires = {
+        "intel": [
+            "openvino==" + OPENVINO_PEP440_VERSION +
+            "; sys_platform == 'win32' and platform_machine == 'AMD64'",
+        ],
+    },
     homepage = "https://github.com/google-ai-edge/LiteRT-LM",
     license = "Apache-2.0",
     platform = select({

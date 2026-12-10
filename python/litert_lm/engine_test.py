@@ -877,8 +877,9 @@ class EngineTest(LiteRtLmTestBase):
       with self.assertRaisesRegex(
           RuntimeError,
           "NVIDIA's dispatch library or driver was not found. Failed to"
-          " import the 'openvino' package. Please ensure 'openvino' is"
-          " installed.",
+          " import the 'openvino' package. Install the OpenVINO version this"
+          " package is built against with 'pip install"
+          r' "litert-lm-api\[intel\]"',
       ):
         litert_lm.Backend.NPU()
 

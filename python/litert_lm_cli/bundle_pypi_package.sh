@@ -217,6 +217,39 @@ for PY_VER in "3.11" "3.12" "3.13" "3.14"; do
   uv pip install --no-deps --no-index "${API_WHEELS_DIR}"/*.whl "${WHEEL_DIR}"/*.whl
   uv pip check
 
+  # The wheels are installed with --no-deps and `uv pip check` ignores extras,
+  # so check that the CLI wheel forwards its `intel` extra to the same
+  # litert-lm-api version it depends on.
+  "${PY_EXE}" - "${WHEEL_DIR}"/*.whl <<'EOF'
+import re
+import sys
+import zipfile
+
+for wheel in sys.argv[1:]:
+    with zipfile.ZipFile(wheel) as z:
+        metadata = next(
+            n for n in z.namelist() if n.endswith(".dist-info/METADATA")
+        )
+        lines = z.read(metadata).decode("utf-8").replace("'", '"').splitlines()
+    if "Provides-Extra: intel" not in lines:
+        sys.exit(f"{wheel}: missing 'Provides-Extra: intel'")
+    api = [
+        m
+        for m in (
+            re.fullmatch(r"Requires-Dist: (litert-lm-api(?:-nightly)?)==(\S+)", l)
+            for l in lines
+        )
+        if m
+    ]
+    if len(api) != 1:
+        sys.exit(f"{wheel}: expected one litert-lm-api requirement")
+    name, version = api[0].groups()
+    expected = f'Requires-Dist: {name}[intel]=={version}; extra == "intel"'
+    if expected not in lines:
+        sys.exit(f"{wheel}: missing '{expected}'")
+print("intel extra metadata OK")
+EOF
+
   cd "${TEST_VENV}"
 
   # Run CLI tests.
