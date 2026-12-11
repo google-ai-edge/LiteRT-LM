@@ -233,6 +233,7 @@ class EmbeddingEngine:
       min_input_length: int | None = None,
       max_input_length: int | None = None,
       vision_tokens_per_image: int | None = None,
+      min_vision_tokens_per_image: int | None = None,
       **kwargs: Any,
   ):
     del kwargs
@@ -244,6 +245,7 @@ class EmbeddingEngine:
     self._min_input_length = min_input_length
     self._max_input_length = max_input_length
     self._vision_tokens_per_image = vision_tokens_per_image
+    self._min_vision_tokens_per_image = min_vision_tokens_per_image
 
     self._lib = _get_lib()
     self._engine_ptr: int | None = None
@@ -327,6 +329,13 @@ class EmbeddingEngine:
             settings,
             self._vision_tokens_per_image,
         )
+      if self._min_vision_tokens_per_image is not None:
+        call_checked(
+            self._lib,
+            "litert_lm_embedding_engine_settings_set_min_vision_tokens_per_image",
+            settings,
+            self._min_vision_tokens_per_image,
+        )
 
       self._engine_ptr = create_checked(
           self._lib, "litert_lm_embedding_engine_create", settings
@@ -373,6 +382,18 @@ class EmbeddingEngine:
   def vision_tokens_per_image(self) -> int | None:
     """Returns the desired number of vision tokens per image, or None if unset."""
     return self._vision_tokens_per_image
+
+  @property
+  def min_vision_tokens_per_image(self) -> int | None:
+    """Returns the smallest vision signature to load, or None if unset.
+
+    Vision encoder signatures that produce fewer vision tokens per image than
+    this are not loaded, which saves memory. When unset (None), NPU loads only
+    the single signature for `vision_tokens_per_image`, while CPU and GPU load
+    every signature up to it. Set to 0 to load every signature up to
+    `vision_tokens_per_image`.
+    """
+    return self._min_vision_tokens_per_image
 
   def _check_alive(self) -> None:
     if self._engine_ptr is None:

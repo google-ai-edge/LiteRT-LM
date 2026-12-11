@@ -4488,6 +4488,7 @@ Manages the lifecycle of a LiteRT-LM Embedding Engine.
     min_input_length: (int | None) = None,
     max_input_length: (int | None) = None,
     vision_tokens_per_image: (int | None) = None,
+    min_vision_tokens_per_image: (int | None) = None,
     **kwargs
 )
 </code></pre>
@@ -4548,6 +4549,23 @@ Returns the maximum input sequence length in tokens, or None if unset.
 <td>
 
 Returns the minimum input sequence length in tokens, or None if unset.
+
+</td>
+</tr><tr>
+<td>
+
+`min_vision_tokens_per_image`<a id="litert_lm.EmbeddingEngine.min_vision_tokens_per_image"></a>
+
+</td>
+<td>
+
+Returns the smallest vision signature to load, or None if unset.
+
+Vision encoder signatures that produce fewer vision tokens per image than
+this are not loaded, which saves memory. When unset (None), NPU loads only
+the single signature for `vision_tokens_per_image`, while CPU and GPU load
+every signature up to it. Set to 0 to load every signature up to
+`vision_tokens_per_image`.
 
 </td>
 </tr><tr>

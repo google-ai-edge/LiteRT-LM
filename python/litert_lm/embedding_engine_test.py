@@ -220,6 +220,7 @@ class EmbeddingEngineTest(parameterized.TestCase):
       self.assertEqual(engine.min_input_length, 64)
       self.assertEqual(engine.max_input_length, 128)
       self.assertIsNone(engine.vision_tokens_per_image)
+      self.assertIsNone(engine.min_vision_tokens_per_image)
       response = engine.compute_embedding("'s")
       self.assertNotEmpty(response.embedding)
     finally:
@@ -230,6 +231,50 @@ class EmbeddingEngineTest(parameterized.TestCase):
           model_path=self.model_path,
           backend=litert_lm.Backend.CPU(),
           vision_tokens_per_image=280,
+      )
+
+  def test_min_vision_tokens_per_image(self):
+    lib = litert_lm._ffi._get_lib()
+    setter_name = (
+        "litert_lm_embedding_engine_settings_set_min_vision_tokens_per_image"
+    )
+    mock_set_min_vision_tokens = self.enter_context(
+        mock.patch.object(
+            lib,
+            setter_name,
+            autospec=True,
+            side_effect=getattr(lib, setter_name),
+        )
+    )
+
+    # By default the setter is not called, so the engine keeps its default.
+    with litert_lm.EmbeddingEngine(
+        model_path=self.model_path, backend=litert_lm.Backend.CPU()
+    ) as engine:
+      self.assertIsNone(engine.min_vision_tokens_per_image)
+    mock_set_min_vision_tokens.assert_not_called()
+
+    # The test model has no vision encoder, so the minimum has no effect.
+    with litert_lm.EmbeddingEngine(
+        model_path=self.model_path,
+        backend=litert_lm.Backend.CPU(),
+        min_vision_tokens_per_image=70,
+    ) as engine:
+      self.assertEqual(engine.min_vision_tokens_per_image, 70)
+      self.assertNotEmpty(engine.compute_embedding("'s").embedding)
+    mock_set_min_vision_tokens.assert_called_once_with(mock.ANY, 70)
+
+  def test_min_vision_tokens_per_image_above_vision_tokens_raises(self):
+    with self.assertRaisesRegex(
+        RuntimeError,
+        r"min_vision_tokens_per_image \(280\) cannot be greater than "
+        r"vision_tokens_per_image \(140\)",
+    ):
+      litert_lm.EmbeddingEngine(
+          model_path=self.model_path,
+          backend=litert_lm.Backend.CPU(),
+          vision_tokens_per_image=140,
+          min_vision_tokens_per_image=280,
       )
 
   def test_closed_raises_runtime_error(self):

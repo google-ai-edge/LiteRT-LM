@@ -1196,6 +1196,13 @@ def _setup_lib_signatures(lib):
       ctypes.c_void_p,
       ctypes.c_int,
   ]
+  lib.litert_lm_embedding_engine_settings_set_min_vision_tokens_per_image.restype = (
+      ctypes.c_int
+  )
+  lib.litert_lm_embedding_engine_settings_set_min_vision_tokens_per_image.argtypes = [
+      ctypes.c_void_p,
+      ctypes.c_int,
+  ]
 
   # Embedding Options
   lib.litert_lm_embedding_options_create.restype = ctypes.c_int
