@@ -122,8 +122,10 @@ object ExperimentalFlags {
    * Note: This flag is read only when a new [Engine] is created or [benchmark] is called. Changing
    * this value will not affect any existing [Engine], [Conversation], or [Session] instances.
    *
-   * This feature requires build-time flag "--define=litert_enable_ynnpack=true". The release
-   * version might not have it.
+   * The Android and JVM Maven releases include YNNPACK (Android via
+   * `com.google.ai.edge.litert:litert-ynnpack`) and enable it automatically for supported models
+   * when this flag is null. If a custom build does not include YNNPACK, setting this flag to true
+   * makes the engine fail to initialize.
    */
   var enableYnnpack: Boolean? = null
 
