@@ -122,6 +122,10 @@ absl::Status AppendToolRules(const nlohmann::ordered_json& tool,
                              const ToolFormatConfig& config,
                              std::vector<std::string>& tool_blocks);
 
+// Returns whether `token` can be emitted unquoted as an LLGuidance Lark special
+// token (`<...>` without nested `<`, `>`, or whitespace).
+bool IsLarkSpecialToken(absl::string_view token);
+
 // Returns `text` escaped so that a Lark regex (`/.../`) matches it literally,
 // e.g. "<|tool_call>" becomes "<\|tool_call>".
 std::string EscapeForLarkRegex(absl::string_view text);

@@ -29,7 +29,8 @@ enum class FuncallFormat {
   // Simplified JSON-based FC format.
   kFc,
   kPython,
-  // XML tag-based format (<function=name><parameter=k>v</parameter></function>).
+  // XML tag-based format
+  // (<function=name><parameter=k>v</parameter></function>).
   kXml,
 };
 

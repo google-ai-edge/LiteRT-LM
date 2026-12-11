@@ -14,12 +14,13 @@
 
 #include "runtime/components/constrained_decoding/llg_xml_tool_calls.h"
 
+#include <iterator>
 #include <string>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/ascii.h"  // from @com_google_absl
@@ -46,27 +47,10 @@ bool IsValidXmlName(absl::string_view name) {
   if (name.empty()) {
     return false;
   }
-  for (const char c : name) {
-    if (c == '<' || c == '>' || absl::ascii_iscntrl(c) ||
-        absl::ascii_isspace(c)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-// Returns whether `token` can be emitted unquoted as an LLGuidance Lark special
-// token (`<...>` without nested `<`, `>`, or whitespace).
-bool IsValidLarkSpecialToken(absl::string_view token) {
-  if (token.size() < 3 || token.front() != '<' || token.back() != '>') {
-    return false;
-  }
-  for (const char c : token.substr(1, token.size() - 2)) {
-    if (c == '<' || c == '>' || absl::ascii_isspace(c)) {
-      return false;
-    }
-  }
-  return true;
+  return absl::c_none_of(name, [](char c) {
+    return c == '<' || c == '>' || absl::ascii_iscntrl(c) ||
+           absl::ascii_isspace(c);
+  });
 }
 
 absl::StatusOr<std::string> GenerateJsonValueRule(
@@ -112,10 +96,10 @@ absl::StatusOr<std::string> GenerateJsonValueRule(
   }
 
   if (rule.empty()) {
-    absl::StatusOr<std::string> type_rule = AppendTypeOrUnionRules(
-        prop_schema, rule_prefix, GetJsonObjectConfig(),
-        /*map_key=*/"string",
-        /*fallback_rule=*/"json_value", tool_blocks);
+    absl::StatusOr<std::string> type_rule =
+        AppendTypeOrUnionRules(prop_schema, rule_prefix, GetJsonObjectConfig(),
+                               /*map_key=*/"string",
+                               /*fallback_rule=*/"json_value", tool_blocks);
     if (!type_rule.ok()) {
       return type_rule.status();
     }
@@ -135,9 +119,10 @@ absl::StatusOr<std::string> GenerateJsonValueRule(
   return rule;
 }
 
-// Generates the value rule for a top-level XML `<parameter=KEY>VALUE</parameter>`
-// body. Unlike nested JSON arrays/objects, top-level `string` parameters in
-// XML regex tool calls are raw unquoted text (e.g. `02139` or `Ceramic Mug`).
+// Generates the value rule for a top-level XML
+// `<parameter=KEY>VALUE</parameter>` body. Unlike nested JSON arrays/objects,
+// top-level `string` parameters in XML regex tool calls are raw unquoted text
+// (e.g. `02139` or `Ceramic Mug`).
 absl::StatusOr<std::string> GenerateXmlParamValueRule(
     const nlohmann::ordered_json& prop_schema, bool is_req,
     absl::string_view rule_prefix, absl::string_view fence_end_raw,
@@ -151,9 +136,9 @@ absl::StatusOr<std::string> GenerateXmlParamValueRule(
         if (absl::StrContains(s, "</parameter>") ||
             absl::StrContains(s, "</function>") ||
             (!fence_end_raw.empty() && absl::StrContains(s, fence_end_raw))) {
-          return absl::InvalidArgumentError(absl::StrCat(
-              "XML string enum cannot contain closing delimiter: ",
-              LarkStringLiteral(s)));
+          return absl::InvalidArgumentError(
+              absl::StrCat("XML string enum cannot contain closing delimiter: ",
+                           LarkStringLiteral(s)));
         }
         enum_vals.push_back(LarkStringLiteral(s));
       } else if (val.is_boolean() || val.is_number() || val.is_null()) {
@@ -236,7 +221,7 @@ absl::Status AppendXmlToolRules(const nlohmann::ordered_json& tool,
   const auto& schema = tool["parameters"];
   const bool has_properties =
       schema.contains("properties") && schema["properties"].is_object();
-  std::unordered_set<std::string> required_set;
+  absl::flat_hash_set<std::string> required_set;
   std::vector<std::string> required_props;
   std::vector<std::string> optional_props;
 
@@ -255,9 +240,8 @@ absl::Status AppendXmlToolRules(const nlohmann::ordered_json& tool,
   if (has_properties) {
     for (const auto& [prop_name, prop_schema] : schema["properties"].items()) {
       if (!IsValidXmlName(prop_name)) {
-        return absl::InvalidArgumentError(
-            absl::StrCat("Invalid XML parameter name: ",
-                         LarkStringLiteral(prop_name)));
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Invalid XML parameter name: ", LarkStringLiteral(prop_name)));
       }
       const bool is_req = required_set.contains(prop_name);
       const std::string sanitized_prop = SanitizeLarkRuleName(prop_name);
@@ -289,12 +273,13 @@ absl::Status AppendXmlToolRules(const nlohmann::ordered_json& tool,
     opt_rule = absl::StrCat(sanitized_tool, "-optional");
     std::vector<std::string> opt_alts;
     opt_alts.reserve(optional_props.size());
-    for (const std::string& opt : optional_props) {
-      opt_alts.push_back(absl::StrFormat("%s-opt-%s", sanitized_tool,
-                                         SanitizeLarkRuleName(opt)));
-    }
-    tool_blocks.push_back(absl::StrFormat(
-        "%s: (%s)", opt_rule, absl::StrJoin(opt_alts, " | ")));
+    absl::c_transform(optional_props, std::back_inserter(opt_alts),
+                      [&](const std::string& opt) {
+                        return absl::StrFormat("%s-opt-%s", sanitized_tool,
+                                               SanitizeLarkRuleName(opt));
+                      });
+    tool_blocks.push_back(
+        absl::StrFormat("%s: (%s)", opt_rule, absl::StrJoin(opt_alts, " | ")));
   }
 
   std::vector<std::string> seq;
@@ -343,9 +328,9 @@ WS: /[ \t\r\n]+/
                          forbidden_alts);
 }
 
-std::string GetXmlFunctionBlock(
-    const std::vector<std::string>& tool_call_cases,
-    absl::string_view xml_start, absl::string_view xml_end) {
+std::string GetXmlFunctionBlock(const std::vector<std::string>& tool_call_cases,
+                                absl::string_view xml_start,
+                                absl::string_view xml_end) {
   return absl::StrFormat(
       R"(xml_start (WS? xml_call)+ WS? xml_end
 xml_start: %s
@@ -365,14 +350,16 @@ absl::StatusOr<std::string> CreateLarkGrammarForXmlToolCalls(
   }
 
   const absl::string_view fence_start_raw =
-      options.code_fence_start.empty() ? kDefaultXmlFenceStart
-                                       : absl::string_view(options.code_fence_start);
+      options.code_fence_start.empty()
+          ? kDefaultXmlFenceStart
+          : absl::string_view(options.code_fence_start);
   const absl::string_view fence_end_raw =
-      options.code_fence_end.empty() ? kDefaultXmlFenceEnd
-                                     : absl::string_view(options.code_fence_end);
+      options.code_fence_end.empty()
+          ? kDefaultXmlFenceEnd
+          : absl::string_view(options.code_fence_end);
   if (options.use_special_token_fences &&
-      (!IsValidLarkSpecialToken(fence_start_raw) ||
-       !IsValidLarkSpecialToken(fence_end_raw))) {
+      (!IsLarkSpecialToken(fence_start_raw) ||
+       !IsLarkSpecialToken(fence_end_raw))) {
     return absl::InvalidArgumentError(
         "Special-token fences must be single <...> tokens without whitespace "
         "or nested angle brackets.");
@@ -419,9 +406,8 @@ absl::StatusOr<std::string> CreateLarkGrammarForXmlToolCalls(
     }
   } else {
     tool_call_cases.reserve(tool_names.size());
-    for (const auto& tool_name : tool_names) {
-      tool_call_cases.push_back(make_call_case(tool_name));
-    }
+    absl::c_transform(tool_names, std::back_inserter(tool_call_cases),
+                      make_call_case);
   }
 
   LlgConstraintsOptions text_only_opts = options;
@@ -447,7 +433,8 @@ absl::StatusOr<std::string> CreateLarkGrammarForXmlToolCalls(
             "No tools provided for FunctionCallsOnly mode.");
       }
       start_rule = absl::StrCat(
-          GetStartRule(options, "WS? (function_block (WS? function_block)*)? WS?"),
+          GetStartRule(options,
+                       "WS? (function_block (WS? function_block)*)? WS?"),
           "function_block: ",
           GetXmlFunctionBlock(tool_call_cases, xml_start_expr, xml_end_expr));
       break;
@@ -462,9 +449,9 @@ absl::StatusOr<std::string> CreateLarkGrammarForXmlToolCalls(
       }
       if (options.use_special_token_fences) {
         start_rule = absl::StrCat(
-            GetStartRule(options, "TEXT_CONTENT? (function_block TEXT_CONTENT?)*"),
-            "TEXT_CONTENT: /(.|\\n)+/\n",
-            "function_block: ",
+            GetStartRule(options,
+                         "TEXT_CONTENT? (function_block TEXT_CONTENT?)*"),
+            "TEXT_CONTENT: /(.|\\n)+/\n", "function_block: ",
             GetXmlFunctionBlock(tool_call_cases, xml_start_expr, xml_end_expr));
       } else {
         const std::string fence_regex = EscapeForLarkRegex(fence_start_raw);

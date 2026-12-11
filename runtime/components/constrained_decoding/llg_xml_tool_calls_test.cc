@@ -14,18 +14,16 @@
 
 #include "runtime/components/constrained_decoding/llg_xml_tool_calls.h"
 
+#include <gtest/gtest.h>
+
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
-#include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
-#include "absl/strings/escaping.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
@@ -121,8 +119,8 @@ class XmlTestTokenizer : public Tokenizer {
     std::vector<std::string> tokens(kVocabSize);
     for (int i = 0; i < kVocabSize; ++i) {
       auto it = id_to_piece_.find(i);
-      tokens[i] =
-          it != id_to_piece_.end() ? it->second : absl::StrCat("<unused_", i, ">");
+      tokens[i] = it != id_to_piece_.end() ? it->second
+                                           : absl::StrCat("<unused_", i, ">");
     }
     return tokens;
   }
@@ -161,8 +159,7 @@ class LlgXmlToolCallsTest : public testing::Test {
     auto grammar = CreateLarkGrammarForXmlToolCalls(tools, opts);
     EXPECT_TRUE(grammar.ok()) << grammar.status();
     if (!grammar.ok()) return nullptr;
-    auto& provider =
-        use_special_provider ? special_provider_ : plain_provider_;
+    auto& provider = use_special_provider ? special_provider_ : plain_provider_;
     auto c = provider->CreateConstraint(LlGuidanceConstraintArg{
         .constraint_type = LlgConstraintType::kLark,
         .constraint_string = *grammar,
@@ -244,39 +241,37 @@ TEST_F(LlgXmlToolCallsTest, AutoAllowsTextToolCallsParallelAndThinking) {
   ASSERT_NE(c, nullptr);
 
   EXPECT_TRUE(MatchesFull(*c, "The capital of France is Paris."));
-  EXPECT_TRUE(MatchesFull(
-      *c,
-      "<think>Need Tokyo weather.</think>\n"
-      "<tool_call>\n<function=get_weather>\n"
-      "<parameter=location>\nTokyo\n</parameter>\n"
-      "<parameter=unit>\ncelsius\n</parameter>\n"
-      "</function>\n</tool_call>"));
+  EXPECT_TRUE(MatchesFull(*c,
+                          "<think>Need Tokyo weather.</think>\n"
+                          "<tool_call>\n<function=get_weather>\n"
+                          "<parameter=location>\nTokyo\n</parameter>\n"
+                          "<parameter=unit>\ncelsius\n</parameter>\n"
+                          "</function>\n</tool_call>"));
   // Optional parameter before required parameter is also accepted.
-  EXPECT_TRUE(MatchesFull(
-      *c,
-      "<tool_call><function=get_weather>"
-      "<parameter=unit>fahrenheit</parameter>"
-      "<parameter=location>Boston</parameter>"
-      "</function></tool_call>"));
+  EXPECT_TRUE(MatchesFull(*c,
+                          "<tool_call><function=get_weather>"
+                          "<parameter=unit>fahrenheit</parameter>"
+                          "<parameter=location>Boston</parameter>"
+                          "</function></tool_call>"));
   // Parallel calls across two <tool_call> blocks.
-  EXPECT_TRUE(MatchesFull(
-      *c,
-      "<tool_call>\n<function=get_weather>\n<parameter=location>Paris</parameter>\n"
-      "</function>\n</tool_call>\n"
-      "<tool_call>\n<function=get_weather>\n<parameter=location>Tokyo</parameter>\n"
-      "</function>\n</tool_call>"));
+  EXPECT_TRUE(MatchesFull(*c,
+                          "<tool_call>\n<function=get_weather>\n<parameter="
+                          "location>Paris</parameter>\n"
+                          "</function>\n</tool_call>\n"
+                          "<tool_call>\n<function=get_weather>\n<parameter="
+                          "location>Tokyo</parameter>\n"
+                          "</function>\n</tool_call>"));
   // Invalid function name inside <tool_call> is rejected.
-  EXPECT_FALSE(MatchesFull(
-      *c,
-      "<tool_call><function=unknown_tool><parameter=x>1</parameter>"
-      "</function></tool_call>"));
+  EXPECT_FALSE(
+      MatchesFull(*c,
+                  "<tool_call><function=unknown_tool><parameter=x>1</parameter>"
+                  "</function></tool_call>"));
   // Invalid enum value is rejected.
-  EXPECT_FALSE(MatchesFull(
-      *c,
-      "<tool_call><function=get_weather>"
-      "<parameter=location>Tokyo</parameter>"
-      "<parameter=unit>kelvin</parameter>"
-      "</function></tool_call>"));
+  EXPECT_FALSE(MatchesFull(*c,
+                           "<tool_call><function=get_weather>"
+                           "<parameter=location>Tokyo</parameter>"
+                           "<parameter=unit>kelvin</parameter>"
+                           "</function></tool_call>"));
 }
 
 TEST_F(LlgXmlToolCallsTest, RequiredRejectsPlainTextAndEnforcesValidCall) {
@@ -287,12 +282,11 @@ TEST_F(LlgXmlToolCallsTest, RequiredRejectsPlainTextAndEnforcesValidCall) {
 
   EXPECT_FALSE(MatchesFull(*c, "The capital of France is Paris."));
   EXPECT_FALSE(MatchesFull(*c, "<think>Just thinking.</think>No tool call."));
-  EXPECT_TRUE(MatchesFull(
-      *c,
-      "<think>Calling weather.</think>\n"
-      "<tool_call>\n<function=get_weather>\n"
-      "<parameter=location>Seattle</parameter>\n"
-      "</function>\n</tool_call>"));
+  EXPECT_TRUE(MatchesFull(*c,
+                          "<think>Calling weather.</think>\n"
+                          "<tool_call>\n<function=get_weather>\n"
+                          "<parameter=location>Seattle</parameter>\n"
+                          "</function>\n</tool_call>"));
 }
 
 TEST_F(LlgXmlToolCallsTest, NoneRejectsToolCalls) {
@@ -315,52 +309,50 @@ TEST_F(LlgXmlToolCallsTest, EnforcesTypesLeadingZeroAndRejectsWrongCaseParam) {
   ASSERT_NE(c, nullptr);
 
   // Exact typed arguments including leading-zero postal_code string.
-  EXPECT_TRUE(MatchesFull(
-      *c,
-      "<tool_call>\n<function=create_order>\n"
-      "<parameter=item>\nCeramic Mug\n</parameter>\n"
-      "<parameter=quantity>\n3\n</parameter>\n"
-      "<parameter=price>\n19.5\n</parameter>\n"
-      "<parameter=express>\ntrue\n</parameter>\n"
-      "<parameter=tags>\n[\"gift\", \"fragile\"]\n</parameter>\n"
-      "<parameter=postal_code>\n02139\n</parameter>\n"
-      "</function>\n</tool_call>"));
+  EXPECT_TRUE(
+      MatchesFull(*c,
+                  "<tool_call>\n<function=create_order>\n"
+                  "<parameter=item>\nCeramic Mug\n</parameter>\n"
+                  "<parameter=quantity>\n3\n</parameter>\n"
+                  "<parameter=price>\n19.5\n</parameter>\n"
+                  "<parameter=express>\ntrue\n</parameter>\n"
+                  "<parameter=tags>\n[\"gift\", \"fragile\"]\n</parameter>\n"
+                  "<parameter=postal_code>\n02139\n</parameter>\n"
+                  "</function>\n</tool_call>"));
 
   // Wrong-case parameter name ("Tags" instead of "tags") must be rejected.
-  EXPECT_FALSE(MatchesFull(
-      *c,
-      "<tool_call>\n<function=create_order>\n"
-      "<parameter=item>Ceramic Mug</parameter>\n"
-      "<parameter=quantity>3</parameter>\n"
-      "<parameter=price>19.5</parameter>\n"
-      "<parameter=express>true</parameter>\n"
-      "<parameter=Tags>[\"gift\", \"fragile\"]</parameter>\n"
-      "<parameter=postal_code>02139</parameter>\n"
-      "</function>\n</tool_call>"));
+  EXPECT_FALSE(
+      MatchesFull(*c,
+                  "<tool_call>\n<function=create_order>\n"
+                  "<parameter=item>Ceramic Mug</parameter>\n"
+                  "<parameter=quantity>3</parameter>\n"
+                  "<parameter=price>19.5</parameter>\n"
+                  "<parameter=express>true</parameter>\n"
+                  "<parameter=Tags>[\"gift\", \"fragile\"]</parameter>\n"
+                  "<parameter=postal_code>02139</parameter>\n"
+                  "</function>\n</tool_call>"));
 
   // Float for integer parameter must be rejected.
-  EXPECT_FALSE(MatchesFull(
-      *c,
-      "<tool_call><function=create_order>"
-      "<parameter=item>Mug</parameter>"
-      "<parameter=quantity>3.5</parameter>"
-      "<parameter=price>19.5</parameter>"
-      "<parameter=express>true</parameter>"
-      "<parameter=tags>[\"gift\"]</parameter>"
-      "<parameter=postal_code>02139</parameter>"
-      "</function></tool_call>"));
+  EXPECT_FALSE(MatchesFull(*c,
+                           "<tool_call><function=create_order>"
+                           "<parameter=item>Mug</parameter>"
+                           "<parameter=quantity>3.5</parameter>"
+                           "<parameter=price>19.5</parameter>"
+                           "<parameter=express>true</parameter>"
+                           "<parameter=tags>[\"gift\"]</parameter>"
+                           "<parameter=postal_code>02139</parameter>"
+                           "</function></tool_call>"));
 
   // Non-boolean for boolean parameter must be rejected.
-  EXPECT_FALSE(MatchesFull(
-      *c,
-      "<tool_call><function=create_order>"
-      "<parameter=item>Mug</parameter>"
-      "<parameter=quantity>3</parameter>"
-      "<parameter=price>19.5</parameter>"
-      "<parameter=express>yes</parameter>"
-      "<parameter=tags>[\"gift\"]</parameter>"
-      "<parameter=postal_code>02139</parameter>"
-      "</function></tool_call>"));
+  EXPECT_FALSE(MatchesFull(*c,
+                           "<tool_call><function=create_order>"
+                           "<parameter=item>Mug</parameter>"
+                           "<parameter=quantity>3</parameter>"
+                           "<parameter=price>19.5</parameter>"
+                           "<parameter=express>yes</parameter>"
+                           "<parameter=tags>[\"gift\"]</parameter>"
+                           "<parameter=postal_code>02139</parameter>"
+                           "</function></tool_call>"));
 }
 
 TEST_F(LlgXmlToolCallsTest, AllowedFunctionNamesRestrictsTools) {
@@ -403,10 +395,10 @@ TEST_F(LlgXmlToolCallsTest, PlainTextFencesModeWorks) {
       *c,
       "Checking weather now.\n<tool_call><function=get_weather>"
       "<parameter=location>Paris</parameter></function></tool_call>"));
-  EXPECT_FALSE(MatchesFull(
-      *c,
-      "<tool_call><function=bad_fn><parameter=x>1</parameter>"
-      "</function></tool_call>"));
+  EXPECT_FALSE(
+      MatchesFull(*c,
+                  "<tool_call><function=bad_fn><parameter=x>1</parameter>"
+                  "</function></tool_call>"));
 }
 
 TEST_F(LlgXmlToolCallsTest, BlocksClosingDelimiterBreakoutInStringsAndEnums) {
@@ -415,16 +407,15 @@ TEST_F(LlgXmlToolCallsTest, BlocksClosingDelimiterBreakoutInStringsAndEnums) {
   ASSERT_NE(c, nullptr);
 
   // Closing XML delimiters must not appear inside a raw string parameter body.
-  EXPECT_FALSE(MatchesFull(
-      *c,
-      "<tool_call><function=get_weather>"
-      "<parameter=location>NYC</function>extra</parameter>"
-      "</function></tool_call>"));
-  EXPECT_FALSE(MatchesFull(
-      *c,
-      "<tool_call><function=get_weather>"
-      "<parameter=location>NYC</tool_call>extra</parameter>"
-      "</function></tool_call>"));
+  EXPECT_FALSE(MatchesFull(*c,
+                           "<tool_call><function=get_weather>"
+                           "<parameter=location>NYC</function>extra</parameter>"
+                           "</function></tool_call>"));
+  EXPECT_FALSE(
+      MatchesFull(*c,
+                  "<tool_call><function=get_weather>"
+                  "<parameter=location>NYC</tool_call>extra</parameter>"
+                  "</function></tool_call>"));
 
   // String enums containing </function> or fence_end must be rejected.
   nlohmann::ordered_json bad_enum_fn = nlohmann::ordered_json::parse(R"json([
@@ -458,19 +449,17 @@ TEST_F(LlgXmlToolCallsTest, BlocksClosingDelimiterBreakoutInStringsAndEnums) {
 TEST_F(LlgXmlToolCallsTest, RejectsInvalidSpecialTokenFences) {
   auto opts = SpecialOptions(LlgConstraintMode::kFunctionCallsRequired);
   opts.code_fence_start = "<tool_call> | /evil/";
-  EXPECT_EQ(
-      CreateLarkGrammarForXmlToolCalls(WeatherAndOrderTools(), opts)
-          .status()
-          .code(),
-      absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(CreateLarkGrammarForXmlToolCalls(WeatherAndOrderTools(), opts)
+                .status()
+                .code(),
+            absl::StatusCode::kInvalidArgument);
 
   opts.code_fence_start = "<tool_call>";
   opts.code_fence_end = "plain_end";
-  EXPECT_EQ(
-      CreateLarkGrammarForXmlToolCalls(WeatherAndOrderTools(), opts)
-          .status()
-          .code(),
-      absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(CreateLarkGrammarForXmlToolCalls(WeatherAndOrderTools(), opts)
+                .status()
+                .code(),
+            absl::StatusCode::kInvalidArgument);
 }
 
 }  // namespace

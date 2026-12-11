@@ -28,15 +28,15 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
-#include "nlohmann/json_fwd.hpp"  // from @nlohmann_json
 #include "nlohmann/json.hpp"  // from @nlohmann_json
+#include "nlohmann/json_fwd.hpp"  // from @nlohmann_json
 #include "runtime/components/constrained_decoding/constraint.h"
 #include "runtime/components/constrained_decoding/constraint_provider.h"
 #include "runtime/components/constrained_decoding/tool_choice.h"
 #if !defined(LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED)
-#include "absl/strings/ascii.h"  // from @com_google_absl
 #include "runtime/components/constrained_decoding/llg_constraint_config.h"
 #include "runtime/components/constrained_decoding/llg_constraint_provider.h"
+#include "runtime/components/constrained_decoding/llg_tool_call_utils.h"
 #include "runtime/components/constrained_decoding/llg_xml_tool_calls.h"
 #include "runtime/components/constrained_decoding/llguidance_schema_utils.h"
 #endif  // !LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED
@@ -137,18 +137,6 @@ bool MatchesXmlToolCallSyntax(const RE2* tool_call_re, const RE2* argument_re) {
 }
 
 #if !defined(LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED)
-bool IsLarkSpecialToken(absl::string_view token) {
-  if (token.size() < 3 || token.front() != '<' || token.back() != '>') {
-    return false;
-  }
-  for (const char c : token.substr(1, token.size() - 2)) {
-    if (c == '<' || c == '>' || absl::ascii_isspace(c)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 bool IsSingleLarkSpecialToken(const Tokenizer& tokenizer,
                               absl::string_view text) {
   if (!IsLarkSpecialToken(text)) {
@@ -178,11 +166,11 @@ absl::Status GenericDataProcessor::ValidateTextContentConfig(
 }
 
 absl::StatusOr<std::unique_ptr<ModelDataProcessor>>
-GenericDataProcessor::Create(GenericDataProcessorConfig config,
-                             std::optional<Preface> preface,
-                             const Tokenizer* tokenizer,
-                             const std::vector<std::vector<int>>& stop_token_ids,
-                             bool enable_constrained_decoding) {
+GenericDataProcessor::Create(
+    GenericDataProcessorConfig config, std::optional<Preface> preface,
+    const Tokenizer* tokenizer,
+    const std::vector<std::vector<int>>& stop_token_ids,
+    bool enable_constrained_decoding) {
   std::unique_ptr<ImagePreprocessor> image_preprocessor = nullptr;
   std::unique_ptr<AudioPreprocessor> audio_preprocessor = nullptr;
   std::unique_ptr<RE2> tool_call_re = nullptr;
@@ -240,11 +228,10 @@ GenericDataProcessor::Create(GenericDataProcessorConfig config,
     if (!const_cast<Tokenizer*>(tokenizer)->TokenToId(fallback_eos).ok()) {
       fallback_eos = "<eos>";
     }
-    ABSL_ASSIGN_OR_RETURN(
-        constraint_provider,
-        CreateLlgToolCallConstraintProvider(tokenizer, stop_token_ids,
-                                            fallback_eos,
-                                            std::move(special_tokens)));
+    ABSL_ASSIGN_OR_RETURN(constraint_provider,
+                          CreateLlgToolCallConstraintProvider(
+                              tokenizer, stop_token_ids, fallback_eos,
+                              std::move(special_tokens)));
 #endif  // LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED
   }
 
@@ -279,7 +266,8 @@ GenericDataProcessor::CreateConstraint(
   if (!tools.is_array()) {
     return absl::InvalidArgumentError("Tools must be an array.");
   }
-  if (constraint_provider_ == nullptr || !config_.tool_call_config.has_value() ||
+  if (constraint_provider_ == nullptr ||
+      !config_.tool_call_config.has_value() ||
       !config_.tool_call_config->has_regex_syntax() ||
       !MatchesXmlToolCallSyntax(tool_call_re_.get(), argument_re_.get())) {
     return nullptr;

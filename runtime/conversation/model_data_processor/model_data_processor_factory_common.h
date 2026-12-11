@@ -52,8 +52,7 @@ absl::StatusOr<DataProcessorConfig> CreateQwen4DataProcessorConfig(
 
 absl::StatusOr<DataProcessorConfig> CreateGenericDataProcessorConfig(
     const proto::LlmModelType& model_type,
-    const std::optional<proto::ToolCallConfig>& tool_call_config =
-        std::nullopt,
+    const std::optional<proto::ToolCallConfig>& tool_call_config = std::nullopt,
     const std::optional<proto::TextContentConfig>& text_content_config =
         std::nullopt,
     const std::vector<Channel>& channels = {});

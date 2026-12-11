@@ -14,17 +14,18 @@
 
 #include "runtime/conversation/model_data_processor/generic_data_processor.h"
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
 #include <optional>
 #include <string>
 #include <utility>
 #include <variant>
 #include <vector>
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
 #include "absl/strings/string_view.h"  // from @com_google_absl
-#include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "litert/cc/litert_layout.h"  // from @litert
+#include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "runtime/components/constrained_decoding/bitmap.h"
 #include "runtime/components/constrained_decoding/constraint.h"
 #include "runtime/components/constrained_decoding/tool_choice.h"
@@ -719,7 +720,8 @@ class SimpleXmlTokenizer : public ::litert::support::Tokenizer {
     std::vector<std::string> out(kVocabSize);
     for (int i = 0; i < kVocabSize; ++i) {
       auto it = id_to_piece_.find(i);
-      out[i] = it != id_to_piece_.end() ? it->second : "<u" + std::to_string(i) + ">";
+      out[i] = it != id_to_piece_.end() ? it->second
+                                        : "<u" + std::to_string(i) + ">";
     }
     return out;
   }
@@ -735,8 +737,8 @@ class SimpleXmlTokenizer : public ::litert::support::Tokenizer {
   std::unordered_map<int, std::string> id_to_piece_;
 };
 
-bool ConstraintAcceptsText(SimpleXmlTokenizer& tokenizer, Constraint& constraint,
-                           absl::string_view text) {
+bool ConstraintAcceptsText(SimpleXmlTokenizer& tokenizer,
+                           Constraint& constraint, absl::string_view text) {
   auto ids = tokenizer.TextToTokenIds(text);
   if (!ids.ok()) return false;
   auto state = constraint.Start();
@@ -823,9 +825,8 @@ TEST(GenericDataProcessorTest, CreateConstraintRegexXmlToolCalls) {
       "<parameter=postal_code>02139</parameter></function></tool_call>"));
 
   // None rejects tool calls.
-  ASSERT_OK_AND_ASSIGN(
-      auto none_c,
-      processor->CreateConstraint(tools, ToolChoice{ToolChoice::None{}}));
+  ASSERT_OK_AND_ASSIGN(auto none_c, processor->CreateConstraint(
+                                        tools, ToolChoice{ToolChoice::None{}}));
   ASSERT_NE(none_c, nullptr);
   EXPECT_TRUE(ConstraintAcceptsText(tokenizer, *none_c, "Plain answer."));
   EXPECT_FALSE(ConstraintAcceptsText(

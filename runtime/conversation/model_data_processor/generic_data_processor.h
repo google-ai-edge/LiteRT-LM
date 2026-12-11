@@ -26,6 +26,7 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "nlohmann/json_fwd.hpp"  // from @nlohmann_json
+#include "re2/re2.h"  // from @com_googlesource_code_re2
 #include "runtime/components/constrained_decoding/constraint.h"
 #include "runtime/components/constrained_decoding/constraint_provider.h"
 #include "runtime/components/constrained_decoding/tool_choice.h"
@@ -35,7 +36,6 @@
 #include "support/preprocessor/audio_preprocessor.h"
 #include "support/preprocessor/image_preprocessor.h"
 #include "support/util/io_types.h"
-#include "re2/re2.h"  // from @com_googlesource_code_re2
 
 namespace litert::lm {
 
@@ -119,7 +119,7 @@ class GenericDataProcessor
         constraint_provider_(std::move(constraint_provider)),
         use_special_token_fences_(use_special_token_fences),
         channel_start_token_(std::move(channel_start_token)),
-        channel_end_token_(std::move(channel_end_token)) {};
+        channel_end_token_(std::move(channel_end_token)) {}
 
   absl::StatusOr<std::vector<InputData>> ToInputDataVectorImpl(
       const std::string& rendered_template_prompt,
