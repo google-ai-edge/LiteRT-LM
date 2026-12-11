@@ -485,6 +485,9 @@ cc_test(
         "noios",
         "nomsan",
         "notsan",
+        # Throws delay-load SEH 0xc06d007e in SetUp() and hangs until timeout
+        # (1500s) on Windows CI runners.
+        "nowindows",
         "requires-mac-inputs:hard",
     ],
     # Links the static WebGPU accelerator, which does not register with

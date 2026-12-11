@@ -228,9 +228,8 @@ jobs:
           cp bazel-bin/runtime/engine/litert_lm_main.exe litert_lm_main.windows_x86_64.exe
           gh release upload $env:GITHUB_REF_NAME litert_lm_main.windows_x86_64.exe --clobber
 
-      # Compile all non-nowindows Windows targets and tests without
-      # continue-on-error so MSVC build/link regressions fail the job loudly
-      # instead of being masked by continue-on-error on test execution below.
+      # Compile all non-nowindows Windows targets (including non-test libraries
+      # and binaries not covered by --build_tests_only below).
       - name: Build bazel targets and tests on Windows
         run: |
           bazel --output_base="$env:BAZEL_OUTPUT_BASE" `
@@ -247,7 +246,6 @@ jobs:
             //c/...
 
       - name: Run bazel test on Windows
-        continue-on-error: true
         run: |
           bazel --output_base="$env:BAZEL_OUTPUT_BASE" `
             test --config=github_actions_bazel_cache --test_output=errors `
@@ -289,7 +287,6 @@ jobs:
       # Regression tests for the dynamically linked LiteRT runtime, where each DLL
       # has its own C runtime (e.g. file-backed model loading crashing with
       # 0xC0000409, https://github.com/google-ai-edge/LiteRT-LM/issues/4023).
-      # Unlike "Run bazel test on Windows", failures here fail the job.
       - name: Run bazel test on Windows with dynamic linking
         run: |
           bazel --output_base="$env:BAZEL_OUTPUT_BASE" `
