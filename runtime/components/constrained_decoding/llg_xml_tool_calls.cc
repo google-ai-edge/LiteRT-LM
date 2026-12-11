@@ -55,20 +55,6 @@ bool IsValidXmlName(absl::string_view name) {
   return true;
 }
 
-// Returns whether `token` can be emitted unquoted as an LLGuidance Lark special
-// token (`<...>` without nested `<`, `>`, or whitespace).
-bool IsValidLarkSpecialToken(absl::string_view token) {
-  if (token.size() < 3 || token.front() != '<' || token.back() != '>') {
-    return false;
-  }
-  for (const char c : token.substr(1, token.size() - 2)) {
-    if (c == '<' || c == '>' || absl::ascii_isspace(c)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 absl::StatusOr<std::string> GenerateJsonValueRule(
     const nlohmann::ordered_json& prop_schema, bool is_req,
     absl::string_view rule_prefix, std::vector<std::string>& tool_blocks);
@@ -371,8 +357,8 @@ absl::StatusOr<std::string> CreateLarkGrammarForXmlToolCalls(
       options.code_fence_end.empty() ? kDefaultXmlFenceEnd
                                      : absl::string_view(options.code_fence_end);
   if (options.use_special_token_fences &&
-      (!IsValidLarkSpecialToken(fence_start_raw) ||
-       !IsValidLarkSpecialToken(fence_end_raw))) {
+      (!IsLarkSpecialToken(fence_start_raw) ||
+       !IsLarkSpecialToken(fence_end_raw))) {
     return absl::InvalidArgumentError(
         "Special-token fences must be single <...> tokens without whitespace "
         "or nested angle brackets.");

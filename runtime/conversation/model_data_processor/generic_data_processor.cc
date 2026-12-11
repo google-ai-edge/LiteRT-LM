@@ -34,9 +34,9 @@
 #include "runtime/components/constrained_decoding/constraint_provider.h"
 #include "runtime/components/constrained_decoding/tool_choice.h"
 #if !defined(LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED)
-#include "absl/strings/ascii.h"  // from @com_google_absl
 #include "runtime/components/constrained_decoding/llg_constraint_config.h"
 #include "runtime/components/constrained_decoding/llg_constraint_provider.h"
+#include "runtime/components/constrained_decoding/llg_tool_call_utils.h"
 #include "runtime/components/constrained_decoding/llg_xml_tool_calls.h"
 #include "runtime/components/constrained_decoding/llguidance_schema_utils.h"
 #endif  // !LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED
@@ -137,18 +137,6 @@ bool MatchesXmlToolCallSyntax(const RE2* tool_call_re, const RE2* argument_re) {
 }
 
 #if !defined(LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED)
-bool IsLarkSpecialToken(absl::string_view token) {
-  if (token.size() < 3 || token.front() != '<' || token.back() != '>') {
-    return false;
-  }
-  for (const char c : token.substr(1, token.size() - 2)) {
-    if (c == '<' || c == '>' || absl::ascii_isspace(c)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 bool IsSingleLarkSpecialToken(const Tokenizer& tokenizer,
                               absl::string_view text) {
   if (!IsLarkSpecialToken(text)) {
