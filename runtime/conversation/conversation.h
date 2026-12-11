@@ -99,6 +99,12 @@ class ConversationConfig {
     return filter_channel_content_from_kv_cache_;
   }
 
+  // Returns whether to defer the end-of-turn callback until the post-turn
+  // channel-filter KV-cache refill finishes.
+  bool wait_for_channel_content_refill() const {
+    return wait_for_channel_content_refill_;
+  }
+
   // Returns whether to return an error status when a tool call fails to parse.
   bool return_error_on_parse_failure() const {
     return return_error_on_parse_failure_;
@@ -221,6 +227,22 @@ class ConversationConfig {
       return *this;
     }
 
+    // Sets whether to defer the end-of-turn callback until the post-turn
+    // channel-filter KV-cache refill finishes (only applies when
+    // `filter_channel_content_from_kv_cache` is true). Defaults to false so
+    // end-of-turn fires immediately while the refill runs in the background.
+    // Set to true so `GetTokenCount()` inside the end-of-turn callback observes
+    // the settled post-refill step; if the refill fails or is cancelled, the
+    // error status replaces the end-of-turn message in `SendMessageAsync()`
+    // (and fails synchronous `SendMessage()`), even though streamed chunks have
+    // already been emitted and the reply has already been committed to
+    // conversation history.
+    Builder& SetWaitForChannelContentRefill(
+        bool wait_for_channel_content_refill) {
+      wait_for_channel_content_refill_ = wait_for_channel_content_refill;
+      return *this;
+    }
+
     // Sets whether to return an error status when a tool call fails to parse.
     Builder& SetReturnErrorOnParseFailure(bool return_error_on_parse_failure) {
       return_error_on_parse_failure_ = return_error_on_parse_failure;
@@ -276,7 +298,8 @@ class ConversationConfig {
           engine, session_config_, preface_, overwrite_prompt_template_,
           overwrite_processor_config_, enable_constrained_decoding_,
           prefill_preface_on_init_, constraint_provider_config_, channels_,
-          filter_channel_content_from_kv_cache_, return_error_on_parse_failure_,
+          filter_channel_content_from_kv_cache_,
+          wait_for_channel_content_refill_, return_error_on_parse_failure_,
           return_error_on_max_tokens_reached_, thinking_config_,
           stream_tool_calls_, stream_tool_calls_channel_name_,
           enable_rewinding_);
@@ -299,6 +322,7 @@ class ConversationConfig {
     std::optional<ConstraintProviderConfig> constraint_provider_config_;
     std::optional<std::vector<Channel>> channels_ = std::nullopt;
     bool filter_channel_content_from_kv_cache_ = true;
+    bool wait_for_channel_content_refill_ = false;
     bool return_error_on_parse_failure_ = true;
     bool return_error_on_max_tokens_reached_ = false;
     std::optional<ThinkingConfig> thinking_config_ = std::nullopt;
@@ -351,6 +375,7 @@ class ConversationConfig {
           std::nullopt,
       std::optional<std::vector<Channel>> channels = std::nullopt,
       bool filter_channel_content_from_kv_cache = false,
+      bool wait_for_channel_content_refill = false,
       bool return_error_on_parse_failure = true,
       bool return_error_on_max_tokens_reached = false,
       std::optional<ThinkingConfig> thinking_config = std::nullopt,
@@ -367,6 +392,7 @@ class ConversationConfig {
           std::nullopt,
       std::vector<Channel> channels = {},
       bool filter_channel_content_from_kv_cache = false,
+      bool wait_for_channel_content_refill = false,
       bool return_error_on_parse_failure = true,
       bool return_error_on_max_tokens_reached = false,
       std::optional<ThinkingConfig> thinking_config = std::nullopt,
@@ -383,6 +409,7 @@ class ConversationConfig {
         channels_(std::move(channels)),
         filter_channel_content_from_kv_cache_(
             filter_channel_content_from_kv_cache),
+        wait_for_channel_content_refill_(wait_for_channel_content_refill),
         return_error_on_parse_failure_(return_error_on_parse_failure),
         return_error_on_max_tokens_reached_(return_error_on_max_tokens_reached),
         thinking_config_(thinking_config),
@@ -399,6 +426,7 @@ class ConversationConfig {
   std::optional<ConstraintProviderConfig> constraint_provider_config_;
   std::vector<Channel> channels_;
   bool filter_channel_content_from_kv_cache_;
+  bool wait_for_channel_content_refill_;
   bool return_error_on_parse_failure_;
   bool return_error_on_max_tokens_reached_;
   std::optional<ThinkingConfig> thinking_config_;
@@ -678,10 +706,11 @@ class Conversation {
 
   // Returns the number of tokens in the conversation KV Cache (prefill +
   // decode). This call does not wait for in-flight session tasks and is safe
-  // to call from within `SendMessageAsync` callbacks. Note that when channel
-  // content filtering is enabled, a background KV-cache refill may still be
-  // running after the turn completes; call `WaitUntilDone()` first (from a
-  // non-callback thread) to observe the settled token count.
+  // to call from within `SendMessageAsync` callbacks. When channel content
+  // filtering is enabled, either call `WaitUntilDone()` from a non-callback
+  // thread before reading the token count, or configure
+  // `ConversationConfig::Builder::SetWaitForChannelContentRefill(true)` to
+  // observe the post-refill count inside the end-of-turn callback.
   absl::StatusOr<int> GetTokenCount() const;
 
   // Returns the number of tokens the given messages would consume if added
