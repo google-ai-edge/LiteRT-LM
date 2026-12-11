@@ -248,12 +248,17 @@ export class Conversation implements ChatInterface {
     });
   }
 
+  /**
+   * Returns benchmark metrics for this conversation.
+   *
+   * Requires `EngineConfig.benchmarkEnabled` to be `true`; rejects otherwise.
+   */
   async getBenchmarkInfo(): Promise<BenchmarkInfo> {
     return this.mutexes.executor.acquireAndRun(() => {
       if (this.isClosed) {
         throw new Error(CLOSED_MESSAGE);
       }
-      return this.conversation.getBenchmarkInfo();
+      return unwrapWasmResult(this.conversation.getBenchmarkInfo());
     });
   }
 

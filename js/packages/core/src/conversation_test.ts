@@ -212,6 +212,16 @@ describe('Conversation', () => {
            .toBeRejectedWithError('Conversation is closed.');
      });
 
+  it('rejects getBenchmarkInfo when Wasm returns an error', async () => {
+    const conversation =
+        new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
+    const benchmarkErr = new Error('Benchmark is not enabled.');
+    mockWasmConversation.getBenchmarkInfo.and.returnValue(benchmarkErr);
+
+    await expectAsync(conversation.getBenchmarkInfo())
+        .toBeRejectedWith(benchmarkErr);
+  });
+
   it('forwards the visual token budget', async () => {
     const conversation = new Conversation(
         mockWasmConversation, mockWasmEngine, mockMutexes,

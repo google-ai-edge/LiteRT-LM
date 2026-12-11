@@ -45,6 +45,11 @@ export interface ChatInterface {
   cancel(): void;
   getHistory(): Message[]|Promise<Message[]>;
   getTokenCount(): Promise<number>;
+  /**
+   * Returns benchmark metrics for this chat.
+   *
+   * Requires `EngineConfig.benchmarkEnabled` to be `true`; rejects otherwise.
+   */
   getBenchmarkInfo(): Promise<BenchmarkInfo>;
   /** Closes the chat and releases its native resources. Idempotent. */
   close(): Promise<void>;

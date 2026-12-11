@@ -241,6 +241,7 @@ export declare interface EngineSettings extends Deletable {
   setParallelFileSectionLoading(parallelFileSectionLoading: boolean): void;
   getSingleThreadedExecution(): boolean;
   setSingleThreadedExecution(singleThreadedExecution: boolean): void;
+  isBenchmarkEnabled(): boolean;
   enableBenchmark(): void;
   getSpeculativeDecodingConfig(): SpeculativeDecodingConfig;
   setSpeculativeDecodingConfig(config: SpeculativeDecodingConfig): void;
@@ -614,7 +615,7 @@ export declare interface Conversation extends Deletable {
       messageJson: string, blobs: Uint8Array[],
       extraContextJson: string): WasmResult<string>;
   renderPrefaceIntoString(extraContextJson: string): WasmResult<string>;
-  getBenchmarkInfo(): BenchmarkInfo;
+  getBenchmarkInfo(): WasmResult<BenchmarkInfo>;
   cancelProcess(): void;
   clone(): WasmResult<Conversation>;
 }

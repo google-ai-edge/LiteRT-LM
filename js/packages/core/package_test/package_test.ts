@@ -91,6 +91,7 @@ describe('@litert-lm/core package', () => {
       const resolved: ResolvedEngineConfig = engine.settings;
       const legacyResolved: ResolvedEngineSettings = resolved;
       expect(legacyResolved.backend).toBe(Backend.CPU);
+      expect(engine.settings.benchmarkEnabled).toBeTrue();
       expect(engine.settings.activationDataType)
           .toBe(ActivationDataType.FLOAT32);
       expect(engine.settings.maxNumTokens).toBe(128);
@@ -145,6 +146,29 @@ describe('@litert-lm/core package', () => {
            await conversation.close();
          }
        });
+
+    it('rejects getBenchmarkInfo when benchmarking is not enabled',
+       async () => {
+         const noBenchmarkEngine = await Engine.create({
+           model: TEST_MODEL_PATH,
+           backend: Backend.CPU,
+           activationDataType: ActivationDataType.FLOAT32,
+           maxNumTokens: 128,
+         });
+         try {
+           expect(noBenchmarkEngine.settings.benchmarkEnabled).toBeFalse();
+           const conversation = await noBenchmarkEngine.createConversation();
+           try {
+             await expectAsync(conversation.getBenchmarkInfo())
+                 .toBeRejectedWithError(/Benchmark is not enabled/);
+           } finally {
+             await conversation.close();
+           }
+         } finally {
+           await noBenchmarkEngine.close();
+         }
+       },
+       300_000);
 
     it('renders preface and messages into strings without mutating history',
        async () => {

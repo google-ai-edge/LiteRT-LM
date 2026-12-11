@@ -687,4 +687,36 @@ describe('EngineSettings', () => {
         .toThrowError(/lenience must be in \[0, 1\]/);
     wasmSettings.delete();
   });
+
+  it('resolves benchmarkEnabled from wasm EngineSettings', async () => {
+    const wasmDefault = unwrapWasmResult(
+        await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
+            modelAssets, liteRtLm.liteRtLmWasm.Backend.CPU));
+    try {
+      fillWasmEngineSettingsFromEngineConfig(
+          wasmDefault, {model: '/path/to/model', backend: Backend.CPU},
+          Backend.CPU, liteRtLm.liteRtLmWasm);
+      expect(wasmEngineSettingsToEngineConfig(wasmDefault).benchmarkEnabled)
+          .toBeFalse();
+    } finally {
+      wasmDefault.delete();
+    }
+
+    const wasmEnabled = unwrapWasmResult(
+        await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
+            modelAssets, liteRtLm.liteRtLmWasm.Backend.CPU));
+    try {
+      fillWasmEngineSettingsFromEngineConfig(
+          wasmEnabled, {
+            model: '/path/to/model',
+            backend: Backend.CPU,
+            benchmarkEnabled: true,
+          },
+          Backend.CPU, liteRtLm.liteRtLmWasm);
+      expect(wasmEngineSettingsToEngineConfig(wasmEnabled).benchmarkEnabled)
+          .toBeTrue();
+    } finally {
+      wasmEnabled.delete();
+    }
+  });
 });

@@ -407,7 +407,7 @@ export function wasmEngineSettingsToEngineConfig(
       advancedSettings: wasmExecutorSettings.getAdvancedSettings() ??
           wasm.createDefaultAdvancedSettings(),
     },
-    benchmarkEnabled: false,
+    benchmarkEnabled: wasmEngineSettings.isBenchmarkEnabled(),
     speculativeDecodingConfig: wasmSpeculativeDecodingConfigToConfig(
         wasmEngineSettings.getSpeculativeDecodingConfig()),
   };

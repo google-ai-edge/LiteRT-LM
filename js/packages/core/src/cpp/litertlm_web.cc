@@ -517,6 +517,8 @@ EMSCRIPTEN_BINDINGS(litertlm_web) {
                 &litert::lm::EngineSettings::GetSingleThreadedExecution)
       .function("setSingleThreadedExecution",
                 &litert::lm::EngineSettings::SetSingleThreadedExecution)
+      .function("isBenchmarkEnabled",
+                &litert::lm::EngineSettings::IsBenchmarkEnabled)
       .function("enableBenchmark",
                 optional_override([](litert::lm::EngineSettings& settings) {
                   settings.GetMutableBenchmarkParams();
@@ -1012,50 +1014,50 @@ EMSCRIPTEN_BINDINGS(litertlm_web) {
                   std::move(optional_args));
             }());
           }))
-      .function("getBenchmarkInfo",
-                optional_override([](litert::lm::Conversation& conversation) {
-                  auto info_or = conversation.GetBenchmarkInfo();
-                  JsBenchmarkInfo js_info;
-                  if (!info_or.ok()) return js_info;
-
-                  auto& info = *info_or;
-                  int totalPrefillTurns = info.GetTotalPrefillTurns();
-                  if (totalPrefillTurns > 0) {
-                    js_info.lastPrefillTokensPerSecond =
-                        info.GetPrefillTokensPerSec(totalPrefillTurns - 1);
-                    auto prefill_turn =
-                        info.GetPrefillTurn(totalPrefillTurns - 1);
-                    if (prefill_turn.ok())
-                      js_info.lastPrefillTokenCount = prefill_turn->num_tokens;
-                  }
-                  int totalDecodeTurns = info.GetTotalDecodeTurns();
-                  if (totalDecodeTurns > 0) {
-                    js_info.lastDecodeTokensPerSecond =
-                        info.GetDecodeTokensPerSec(totalDecodeTurns - 1);
-                    auto decode_turn = info.GetDecodeTurn(totalDecodeTurns - 1);
-                    if (decode_turn.ok())
-                      js_info.lastDecodeTokenCount = decode_turn->num_tokens;
-                  }
-                  js_info.initTimeInSecond =
-                      absl::ToDoubleSeconds(info.GetTotalInitTime());
-                  js_info.timeToFirstTokenInSecond = info.GetTimeToFirstToken();
-                  js_info.initToFirstTokenTimeInSecond =
-                      absl::ToDoubleSeconds(info.GetInitToFirstTokenTime());
-                  js_info.maxNumTokens = info.GetMaxNumTokens();
-                  if (info.GetExecutorStats().has_value()) {
-                    const auto& stats = *info.GetExecutorStats();
-                    js_info.mtpRounds = static_cast<int>(stats.mtp_rounds());
-                    js_info.mtpDraftedTokens =
-                        static_cast<int>(stats.mtp_num_draft_tokens());
-                    js_info.mtpAcceptedTokens =
-                        static_cast<int>(stats.mtp_num_accepted_tokens());
-                    js_info.mtpEmittedTokens =
-                        static_cast<int>(stats.mtp_emitted_tokens());
-                    js_info.plainDecodeSteps =
-                        static_cast<int>(stats.plain_steps());
-                  }
-                  return js_info;
-                }))
+      .function(
+          "getBenchmarkInfo",
+          optional_override([](litert::lm::Conversation& conversation) {
+            return StatusOrToVal([&]() -> absl::StatusOr<JsBenchmarkInfo> {
+              ABSL_ASSIGN_OR_RETURN(auto info, conversation.GetBenchmarkInfo());
+              JsBenchmarkInfo js_info;
+              int totalPrefillTurns = info.GetTotalPrefillTurns();
+              if (totalPrefillTurns > 0) {
+                js_info.lastPrefillTokensPerSecond =
+                    info.GetPrefillTokensPerSec(totalPrefillTurns - 1);
+                auto prefill_turn =
+                    info.GetPrefillTurn(totalPrefillTurns - 1);
+                if (prefill_turn.ok())
+                  js_info.lastPrefillTokenCount = prefill_turn->num_tokens;
+              }
+              int totalDecodeTurns = info.GetTotalDecodeTurns();
+              if (totalDecodeTurns > 0) {
+                js_info.lastDecodeTokensPerSecond =
+                    info.GetDecodeTokensPerSec(totalDecodeTurns - 1);
+                auto decode_turn = info.GetDecodeTurn(totalDecodeTurns - 1);
+                if (decode_turn.ok())
+                  js_info.lastDecodeTokenCount = decode_turn->num_tokens;
+              }
+              js_info.initTimeInSecond =
+                  absl::ToDoubleSeconds(info.GetTotalInitTime());
+              js_info.timeToFirstTokenInSecond = info.GetTimeToFirstToken();
+              js_info.initToFirstTokenTimeInSecond =
+                  absl::ToDoubleSeconds(info.GetInitToFirstTokenTime());
+              js_info.maxNumTokens = info.GetMaxNumTokens();
+              if (info.GetExecutorStats().has_value()) {
+                const auto& stats = *info.GetExecutorStats();
+                js_info.mtpRounds = static_cast<int>(stats.mtp_rounds());
+                js_info.mtpDraftedTokens =
+                    static_cast<int>(stats.mtp_num_draft_tokens());
+                js_info.mtpAcceptedTokens =
+                    static_cast<int>(stats.mtp_num_accepted_tokens());
+                js_info.mtpEmittedTokens =
+                    static_cast<int>(stats.mtp_emitted_tokens());
+                js_info.plainDecodeSteps =
+                    static_cast<int>(stats.plain_steps());
+              }
+              return js_info;
+            }());
+          }))
       .function("cancelProcess", &litert::lm::Conversation::CancelProcess)
       .function("clone",
                 optional_override([](litert::lm::Conversation& conversation) {
