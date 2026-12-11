@@ -137,6 +137,13 @@ class ModelDataProcessor {
   // Returns the end of tool call blocks.
   virtual absl::string_view CodeFenceEnd() const { return ""; }
 
+  // Optional start/end delimiters wrapping normal text content segments in the
+  // model's raw output (e.g. `<|message_model|><|content_text|>` and
+  // `<|end_message|>`). When both are non-empty, streaming strips these
+  // delimiters and emits the inner text as normal content.
+  virtual absl::string_view TextContentStart() const { return ""; }
+  virtual absl::string_view TextContentEnd() const { return ""; }
+
   // Clones the state of the other model data processor.
   virtual absl::Status CloneState(const ModelDataProcessor& other) = 0;
 

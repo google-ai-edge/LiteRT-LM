@@ -380,6 +380,7 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
   friend class LlmLiteRtNpuCloneContextTest;
   friend class LlmLiteRtNpuCompiledModelExecutorTest;
   friend class LlmLiteRtNpuInferenceContextTest;
+  friend class LlmLiteRtNpuDecodeStepTest;
   friend class LlmLiteRtNpuRunDrafterLoopTest;
   friend class LlmLiteRtNpuWarmupTest;
 

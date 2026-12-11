@@ -19,6 +19,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -39,6 +40,7 @@
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/litert_runner.h"
 #include "omni/base/mock_litert_runner.h"
@@ -280,7 +282,7 @@ TEST(Flux2ModelConfigTest, PopulateFlux2ConfigFromProtoPopulatesFields) {
   params->add_latent_bn_shift(0.75f);
 
   Flux2ModelConfig config;
-  PopulateFlux2ConfigFromProto(bonsai_proto, config);
+  EXPECT_OK(PopulateFlux2ConfigFromProto(bonsai_proto, config));
   EXPECT_EQ(config.seq_len, 128);
   EXPECT_EQ(config.img_size, 256);
   EXPECT_EQ(config.packed_ch, 128);
@@ -293,13 +295,13 @@ TEST(Flux2ModelConfigTest, PopulateFlux2ConfigFromProtoPopulatesFields) {
   *klein_proto.mutable_flux2_params() = *params;
   klein_proto.mutable_flux2_params()->set_default_steps(8);
   Flux2ModelConfig klein_config;
-  PopulateFlux2ConfigFromProto(klein_proto, klein_config);
+  EXPECT_OK(PopulateFlux2ConfigFromProto(klein_proto, klein_config));
   EXPECT_EQ(klein_config.steps, 8);
   EXPECT_THAT(klein_config.latent_bn_scale, ElementsAre(1.25f, 2.25f));
 
   // Empty proto leaves existing fields unchanged.
   lm::proto::BonsaiFlux2 empty_proto;
-  PopulateFlux2ConfigFromProto(empty_proto, klein_config);
+  EXPECT_OK(PopulateFlux2ConfigFromProto(empty_proto, klein_config));
   EXPECT_EQ(klein_config.seq_len, 128);
   EXPECT_EQ(klein_config.img_size, 256);
   EXPECT_EQ(klein_config.steps, 8);
@@ -313,7 +315,7 @@ TEST(Flux2ModelConfigTest, PopulateFlux2ConfigFromProtoPopulatesFields) {
   bad_params->set_packed_ch(2048);
   bad_params->set_prompt_dim(100000);
   bad_params->set_default_steps(2000);
-  PopulateFlux2ConfigFromProto(oversized_proto, klein_config);
+  EXPECT_OK(PopulateFlux2ConfigFromProto(oversized_proto, klein_config));
   EXPECT_EQ(klein_config.seq_len, 128);
   EXPECT_EQ(klein_config.img_size, 256);
   EXPECT_EQ(klein_config.packed_ch, 128);
@@ -1132,6 +1134,16 @@ TEST(Flux2MathTest, BuildCausalPaddingAttentionMaskAndRotaryEmbeds) {
     EXPECT_FLOAT_EQ((*mask_4d)[base + 7], 0.0f);
     EXPECT_FLOAT_EQ((*mask_4d)[base + 8], kNegInf);
   }
+  // Default `neg_inf` uses FP16-safe -1e4f.
+  ASSERT_OK_AND_ASSIGN(
+      auto default_mask,
+      BuildCausalPaddingAttentionMask(/*seq_len=*/3, /*active_len=*/2,
+                                      /*num_heads=*/1));
+  ASSERT_EQ(default_mask.size(), 9);
+  EXPECT_FLOAT_EQ(default_mask[0], 0.0f);
+  EXPECT_FLOAT_EQ(default_mask[1], -1e4f);
+  EXPECT_FLOAT_EQ(default_mask[2], -2e4f);
+  EXPECT_FLOAT_EQ(default_mask[8], -1e4f);
   EXPECT_THAT(BuildCausalPaddingAttentionMask(/*seq_len=*/0, /*active_len=*/1,
                                               /*num_heads=*/2),
               StatusIs(absl::StatusCode::kInvalidArgument));
@@ -1191,9 +1203,8 @@ TEST(Flux2MathTest, BuildCausalPaddingAttentionMaskAndRotaryEmbeds) {
     EXPECT_FLOAT_EQ(flux_rope->first[d], 1.0f);
     EXPECT_FLOAT_EQ(flux_rope->second[d], 0.0f);
   }
-  EXPECT_THAT(
-      BuildFlux2RotaryPosEmbed(joint_ids, /*num_tokens=*/0, axes_dim),
-      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(BuildFlux2RotaryPosEmbed(joint_ids, /*num_tokens=*/0, axes_dim),
+              StatusIs(absl::StatusCode::kInvalidArgument));
   const std::vector<int> bad_axes = {4, 4, 4};
   EXPECT_THAT(BuildFlux2RotaryPosEmbed(joint_ids, /*num_tokens=*/4, bad_axes),
               StatusIs(absl::StatusCode::kInvalidArgument));
@@ -1242,9 +1253,9 @@ TEST_F(Flux2StagesTest, EndToEndKleinStagesWithMockRunners) {
          {ElementType::Float32, {1, config.seq_len, kQwenHeadDim}, 4}},
         {{ElementType::Float32, {1, config.seq_len, kHiddenDim}, 4}});
     EXPECT_CALL(*runner, Run(absl::string_view(""), _, _))
-        .WillOnce([i, &config](
-                      absl::string_view, absl::Span<const TensorBuffer> inputs,
-                      absl::Span<const TensorBuffer> outputs) {
+        .WillOnce([i, &config](absl::string_view,
+                               absl::Span<const TensorBuffer> inputs,
+                               absl::Span<const TensorBuffer> outputs) {
           EXPECT_EQ(inputs.size(), 4);
           EXPECT_EQ(outputs.size(), 1);
           std::vector<float> tap_vals(config.seq_len * kHiddenDim,
@@ -1349,11 +1360,10 @@ TEST_F(Flux2StagesTest, EndToEndKleinStagesWithMockRunners) {
 
   int final_calls = 0;
   auto final_runner = std::make_unique<MockLiteRtRunner>();
-  ExpectBuffers(
-      *final_runner,
-      {{ElementType::Float32, {1, kJointTokens, kDitHiddenDim}, 4},
-       {ElementType::Float32, {1, kDitHiddenDim}, 4}},
-      {{ElementType::Float32, {1, 1, config.packed_ch}, 4}});
+  ExpectBuffers(*final_runner,
+                {{ElementType::Float32, {1, kJointTokens, kDitHiddenDim}, 4},
+                 {ElementType::Float32, {1, kDitHiddenDim}, 4}},
+                {{ElementType::Float32, {1, 1, config.packed_ch}, 4}});
   EXPECT_CALL(*final_runner, Run(absl::string_view(""), _, _))
       .WillRepeatedly([&](absl::string_view, absl::Span<const TensorBuffer>,
                           absl::Span<const TensorBuffer> outputs) {
@@ -1365,8 +1375,8 @@ TEST_F(Flux2StagesTest, EndToEndKleinStagesWithMockRunners) {
       });
   dit_runners.final_stage = std::move(final_runner);
 
-  auto denoiser_stage = KleinDenoiserStage::Create(
-      textenc_stage->get(), config, std::move(dit_runners));
+  auto denoiser_stage = KleinDenoiserStage::Create(textenc_stage->get(), config,
+                                                   std::move(dit_runners));
   ASSERT_OK(denoiser_stage);
 
   // 3. Flux2VaeDecoderStage
@@ -1400,6 +1410,149 @@ TEST_F(Flux2StagesTest, EndToEndKleinStagesWithMockRunners) {
   EXPECT_EQ(img.height, 16);
   EXPECT_EQ(img.channels, 3);
   EXPECT_EQ(img.rgb_data[0], 128);
+}
+
+TEST(Flux2FactoryTest, DefaultsTextEncAndVaeToFp16AndDitToFp32) {
+  Flux2ModelConfig config;
+  ASSERT_OK_AND_ASSIGN(const Flux2ResolvedGpuPrecisions defaults,
+                       ResolveFlux2GpuPrecisionsForTesting(config));
+  EXPECT_EQ(defaults.textenc, GpuOptions::Precision::kFp16);
+  EXPECT_EQ(defaults.dit, GpuOptions::Precision::kFp32);
+  EXPECT_EQ(defaults.vae, GpuOptions::Precision::kFp16);
+
+  // Embedded `.litertlm` metadata supplies stage defaults when unset.
+  lm::proto::Text2ImageMetadata bonsai_meta;
+  auto* bonsai_params = bonsai_meta.mutable_image_gen_model_type()
+                            ->mutable_bonsai_flux2()
+                            ->mutable_flux2_params();
+  bonsai_params->set_textenc_gpu_precision("fp32");
+  bonsai_params->set_dit_gpu_precision("fp16_32");
+  bonsai_params->set_vae_gpu_precision("fp32");
+  ASSERT_OK_AND_ASSIGN(
+      const Flux2ResolvedGpuPrecisions embedded_bonsai,
+      ResolveFlux2GpuPrecisionsForTesting(config, &bonsai_meta));
+  EXPECT_EQ(embedded_bonsai.textenc, GpuOptions::Precision::kFp32);
+  EXPECT_EQ(embedded_bonsai.dit, GpuOptions::Precision::kFp16WithFp32Accum);
+  EXPECT_EQ(embedded_bonsai.vae, GpuOptions::Precision::kFp32);
+
+  // `Flux2Klein` embedded metadata is also supported.
+  lm::proto::Text2ImageMetadata klein_meta;
+  klein_meta.mutable_image_gen_model_type()
+      ->mutable_flux2_klein()
+      ->mutable_flux2_params()
+      ->set_vae_gpu_precision("fp32");
+  ASSERT_OK_AND_ASSIGN(
+      const Flux2ResolvedGpuPrecisions embedded_klein,
+      ResolveFlux2GpuPrecisionsForTesting(config, &klein_meta));
+  EXPECT_EQ(embedded_klein.textenc, GpuOptions::Precision::kFp16);
+  EXPECT_EQ(embedded_klein.dit, GpuOptions::Precision::kFp32);
+  EXPECT_EQ(embedded_klein.vae, GpuOptions::Precision::kFp32);
+
+  // Generic `gpu_precision` beats embedded metadata and hardcoded defaults.
+  config.gpu_precision = GpuOptions::Precision::kFp16WithFp32Accum;
+  ASSERT_OK_AND_ASSIGN(
+      const Flux2ResolvedGpuPrecisions generic_overridden,
+      ResolveFlux2GpuPrecisionsForTesting(config, &bonsai_meta));
+  EXPECT_EQ(generic_overridden.textenc,
+            GpuOptions::Precision::kFp16WithFp32Accum);
+  EXPECT_EQ(generic_overridden.dit, GpuOptions::Precision::kFp16WithFp32Accum);
+  EXPECT_EQ(generic_overridden.vae, GpuOptions::Precision::kFp16WithFp32Accum);
+
+  // Per-stage overrides take highest precedence.
+  config.textenc_gpu_precision = GpuOptions::Precision::kFp32;
+  config.dit_gpu_precision = GpuOptions::Precision::kFp16;
+  config.vae_gpu_precision = GpuOptions::Precision::kFp32;
+  ASSERT_OK_AND_ASSIGN(
+      const Flux2ResolvedGpuPrecisions stage_overridden,
+      ResolveFlux2GpuPrecisionsForTesting(config, &bonsai_meta));
+  EXPECT_EQ(stage_overridden.textenc, GpuOptions::Precision::kFp32);
+  EXPECT_EQ(stage_overridden.dit, GpuOptions::Precision::kFp16);
+  EXPECT_EQ(stage_overridden.vae, GpuOptions::Precision::kFp32);
+
+  // When `embedded_metadata` is omitted (e.g., session factories using
+  // OmniRegistry's merged metadata), cleared fields fall back to hardcoded
+  // defaults rather than re-reading raw embedded metadata.
+  ASSERT_OK_AND_ASSIGN(
+      const Flux2ResolvedGpuPrecisions cleared_resolved,
+      ResolveFlux2GpuPrecisionsForTesting(Flux2ModelConfig{}));
+  EXPECT_EQ(cleared_resolved.textenc, GpuOptions::Precision::kFp16);
+  EXPECT_EQ(cleared_resolved.dit, GpuOptions::Precision::kFp32);
+  EXPECT_EQ(cleared_resolved.vae, GpuOptions::Precision::kFp16);
+
+  // Invalid precision inside embedded metadata surfaces InvalidArgumentError
+  // when embedded precision defaults are consulted.
+  bonsai_params->set_dit_gpu_precision("bad_precision");
+  EXPECT_THAT(ResolveFlux2GpuPrecisionsForTesting(Flux2ModelConfig{},
+                                                  &bonsai_meta),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(Flux2ModelConfigTest,
+     PopulateFlux2ArchConfigIgnoresUnrecognizedEmbeddedGpuPrecision) {
+  lm::proto::BonsaiFlux2 bonsai;
+  auto* bonsai_params = bonsai.mutable_flux2_params();
+  bonsai_params->set_img_size(256);
+  bonsai_params->set_default_steps(6);
+  bonsai_params->set_textenc_gpu_precision("unrecognized_precision");
+  bonsai_params->set_dit_gpu_precision("unrecognized_precision");
+  bonsai_params->set_vae_gpu_precision("unrecognized_precision");
+
+  Flux2ModelConfig bonsai_cfg;
+  bonsai_cfg.dit_gpu_precision = GpuOptions::Precision::kFp16;
+  PopulateFlux2ArchConfigFromProto(bonsai, bonsai_cfg);
+  EXPECT_FALSE(bonsai_cfg.is_klein);
+  EXPECT_EQ(bonsai_cfg.img_size, 256);
+  EXPECT_EQ(bonsai_cfg.steps, 6);
+  EXPECT_EQ(bonsai_cfg.textenc_gpu_precision, std::nullopt);
+  EXPECT_EQ(bonsai_cfg.dit_gpu_precision, GpuOptions::Precision::kFp16);
+  EXPECT_EQ(bonsai_cfg.vae_gpu_precision, std::nullopt);
+
+  lm::proto::Flux2Klein klein;
+  klein.set_text_embed_table_key("klein_embed.bin");
+  klein.mutable_flux2_params()->set_img_size(512);
+  klein.mutable_flux2_params()->set_vae_gpu_precision("unrecognized_precision");
+  Flux2ModelConfig klein_cfg;
+  klein_cfg.vae_gpu_precision = GpuOptions::Precision::kFp32;
+  PopulateFlux2ArchConfigFromProto(klein, klein_cfg);
+  EXPECT_TRUE(klein_cfg.is_klein);
+  EXPECT_EQ(klein_cfg.img_size, 512);
+  EXPECT_EQ(klein_cfg.text_embed_table_key, "klein_embed.bin");
+  EXPECT_EQ(klein_cfg.vae_gpu_precision, GpuOptions::Precision::kFp32);
+}
+
+TEST(Flux2ModelConfigTest, PopulateFlux2ConfigFromProtoParsesGpuPrecision) {
+  lm::proto::BonsaiFlux2 bonsai;
+  auto* params = bonsai.mutable_flux2_params();
+  params->set_img_size(256);
+  params->set_default_steps(6);
+  params->set_textenc_gpu_precision("fp32");
+  params->set_dit_gpu_precision("fp16_32");
+  params->set_vae_gpu_precision("");
+
+  Flux2ModelConfig config;
+  config.vae_gpu_precision = GpuOptions::Precision::kFp32;
+  EXPECT_OK(PopulateFlux2ConfigFromProto(bonsai, config));
+  EXPECT_FALSE(config.is_klein);
+  EXPECT_EQ(config.img_size, 256);
+  EXPECT_EQ(config.steps, 6);
+  EXPECT_EQ(config.textenc_gpu_precision, GpuOptions::Precision::kFp32);
+  EXPECT_EQ(config.dit_gpu_precision,
+            GpuOptions::Precision::kFp16WithFp32Accum);
+  // Empty proto field preserves existing override.
+  EXPECT_EQ(config.vae_gpu_precision, GpuOptions::Precision::kFp32);
+
+  lm::proto::Flux2Klein klein;
+  klein.set_text_embed_table_key("custom_embed.bin");
+  klein.mutable_flux2_params()->set_vae_gpu_precision("fp16");
+  Flux2ModelConfig klein_cfg;
+  EXPECT_OK(PopulateFlux2ConfigFromProto(klein, klein_cfg));
+  EXPECT_TRUE(klein_cfg.is_klein);
+  EXPECT_EQ(klein_cfg.text_embed_table_key, "custom_embed.bin");
+  EXPECT_EQ(klein_cfg.vae_gpu_precision, GpuOptions::Precision::kFp16);
+
+  params->set_dit_gpu_precision("invalid_precision");
+  EXPECT_THAT(PopulateFlux2ConfigFromProto(bonsai, config),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

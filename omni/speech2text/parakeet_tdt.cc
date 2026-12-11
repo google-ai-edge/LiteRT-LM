@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "omni/speech2text/parakeet_tdt.h"
+
 #include <cstdint>
 #include <iterator>
 #include <memory>
@@ -22,6 +24,7 @@
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/flags/flag.h"  // from @com_google_absl
 #include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
@@ -59,6 +62,10 @@
 #include "runtime/proto/speech2text_model_type.pb.h"
 #include "support/tokenizer/tokenizer.h"
 #include "tflite/delegates/xnnpack/xnnpack_delegate.h"  // from @litert
+
+ABSL_FLAG(std::string, parakeet_tdt_gpu_precision, "",
+          "Optional GPU precision override for Parakeet TDT "
+          "('', 'fp16', 'fp16_32', 'fp32').");
 
 namespace litert::omni::asr {
 namespace {
@@ -243,6 +250,40 @@ class ParakeetTdtSessionFactory : public AsrSessionFactory {
   decoder_compiled_model_;
 };
 
+absl::Status ConfigureParakeetTdtGpuOptions(
+    const OmniEngine::Settings& settings, ::litert::Options& options,
+    const lm::proto::Speech2TextMetadata* absl_nullable metadata,
+    absl::string_view flag_gpu_precision) {
+  ::litert::GpuOptions::Precision default_precision =
+      ::litert::GpuOptions::Precision::kFp16;
+  if (metadata != nullptr && metadata->asr_model_type().has_parakeet() &&
+      metadata->asr_model_type().parakeet().has_gpu_precision()) {
+    ABSL_ASSIGN_OR_RETURN(
+        std::optional<::litert::GpuOptions::Precision> parsed_meta,
+        ParseGpuPrecision(
+            metadata->asr_model_type().parakeet().gpu_precision()));
+    if (parsed_meta.has_value()) {
+      default_precision = *parsed_meta;
+    }
+  }
+  ABSL_ASSIGN_OR_RETURN(
+      std::optional<::litert::GpuOptions::Precision> parsed_flag,
+      ParseGpuPrecision(flag_gpu_precision));
+
+  // Default to pure FP16 on GPU, with precedence: flag >
+  // `EffectiveGpuPrecision(settings)` > metadata > default.
+  if (settings.backend == OmniEngine::Settings::Backend::kGpu) {
+    auto gpu_options = options.GetGpuOptions();
+    if (gpu_options.HasValue()) {
+      ABSL_RETURN_IF_ERROR(SetGpuPrecisionAndUpdateCacheKey(
+          *gpu_options,
+          ResolveGpuPrecision(parsed_flag, EffectiveGpuPrecision(settings),
+                              /*force_fp32_on_gpu=*/false, default_precision)));
+    }
+  }
+  return absl::OkStatus();
+}
+
 // Instantiates common objects shared among sessions, then returns the session
 // factory.
 absl::StatusOr<std::unique_ptr<OmniSessionFactory>>
@@ -261,6 +302,11 @@ GetParakeetTdtSessionFactory(
         "lm_resources must not be null (model_path: ", settings.model_path,
         ")."));
   }
+  lm::proto::Speech2TextMetadata resolved_metadata =
+      ParakeetTdtSessionFactory::ResolveMetadata(metadata);
+  ABSL_RETURN_IF_ERROR(ConfigureParakeetTdtGpuOptions(
+      settings, options, &resolved_metadata,
+      absl::GetFlag(FLAGS_parakeet_tdt_gpu_precision)));
   std::unique_ptr<::litert::CompiledModel> decoder_compiled_model;
   if (settings.backend == OmniEngine::Settings::Backend::kGpu) {
     LITERT_ASSIGN_OR_RETURN(auto& gpu_options,
@@ -311,8 +357,6 @@ GetParakeetTdtSessionFactory(
   ABSL_ASSIGN_OR_RETURN(
       auto tokenizer,
       CreateTokenizer(lm_resources.get(), settings.tokenizer_path));
-  lm::proto::Speech2TextMetadata resolved_metadata =
-      ParakeetTdtSessionFactory::ResolveMetadata(metadata);
   return std::make_unique<ParakeetTdtSessionFactory>(
       settings, session_config, &resolved_metadata, std::move(env),
       std::move(lm_resources), std::move(tokenizer), std::move(compiled_model),
@@ -332,4 +376,13 @@ GetParakeetTdtSessionFactory(
 }();
 
 }  // namespace
+
+absl::Status ConfigureParakeetTdtGpuOptionsForTesting(
+    const OmniEngine::Settings& settings, ::litert::Options& options,
+    const lm::proto::Speech2TextMetadata* absl_nullable metadata,
+    absl::string_view flag_gpu_precision) {
+  return ConfigureParakeetTdtGpuOptions(settings, options, metadata,
+                                        flag_gpu_precision);
+}
+
 }  // namespace litert::omni::asr

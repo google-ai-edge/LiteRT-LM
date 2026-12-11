@@ -30,6 +30,10 @@ message Flux2Params {
   optional int32 default_steps = 5;
   repeated float latent_bn_scale = 6;
   repeated float latent_bn_shift = 7;
+  // Optional per-stage GPU precision overrides ("fp16", "fp16_32", "fp32").
+  optional string textenc_gpu_precision = 8;
+  optional string dit_gpu_precision = 9;
+  optional string vae_gpu_precision = 10;
 }
 
 // Bonsai-FLUX.2: 3-graph monolithic FLUX.2-klein-4B (text encoder, DiT, VAE).

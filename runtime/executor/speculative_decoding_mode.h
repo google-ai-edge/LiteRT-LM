@@ -27,10 +27,12 @@ namespace litert::lm {
 enum class SpeculativeDecodingMode {
   // Never speculate.
   kOff = 0,
-  // Speculate on every decode step (loads the drafter lazily if needed).
+  // Speculate on every decode step. Backends that support lazy loading load
+  // the drafter on demand; others (e.g. GPU_ARTISAN) initialize it at engine
+  // creation when enabled in `EngineSettings`.
   kOn = 1,
   // Speculate only while it is measured to be faster than plain decoding
-  // (loads the drafter lazily if needed). Backends that do not support
+  // (same drafter-loading semantics as kOn). Backends that do not support
   // adaptive gating speculate on every step, like kOn.
   kAdaptive = 2,
 };
@@ -77,8 +79,8 @@ struct SpeculativeDecodingConfig {
   //   c = 1 accepts every drafted token that the constraints allow.
   // Applies to speculative decode steps and to the verification of a caller's
   // draft (`DecodeConfig::SetDraftTokenIds()`); the adaptive gating policy
-  // never changes it. The NPU executor does not support lenience: it logs a
-  // warning and stays exact.
+  // never changes it. The NPU and GPU_ARTISAN executors do not support
+  // lenience: they log a warning and stay exact.
   std::optional<float> lenience;
 
   bool operator==(const SpeculativeDecodingConfig&) const = default;

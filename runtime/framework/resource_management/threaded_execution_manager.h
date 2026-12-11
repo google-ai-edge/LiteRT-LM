@@ -132,6 +132,9 @@ class ThreadedExecutionManager : public ExecutionManager {
   absl::Status CancelAllTasksInSession(SessionId session_id) override
       ABSL_LOCKS_EXCLUDED(session_and_task_lookup_mutex_);
 
+  bool HasActiveTasks(SessionId session_id) const override
+      ABSL_LOCKS_EXCLUDED(session_and_task_lookup_mutex_);
+
   // Returns the session info with the given session ID.
   // Returns:
   // - The session info.
@@ -241,23 +244,30 @@ class ThreadedExecutionManager : public ExecutionManager {
   // - The current step of the session.
   absl::StatusOr<int> GetCurrentStep(const SessionInfo& session_info) override;
 
-  // Sets the current step of the session to the target step.
-  // - session_info: The session info of the session.
+  // Sets the current step of the session to the target step, and makes the
+  // last token of the context at that step the token that the next decode
+  // starts from.
+  // - session_id: The ID of the session.
   // - target_step: The step to set the executor's current step to.
   // Returns:
   // - OK if the current step is set successfully.
-  // - INVALID_ARGUMENT if the target step is greater than the current step.
-  absl::Status SetCurrentStep(const SessionInfo& session_info,
-                              int target_step) override;
+  // - INVALID_ARGUMENT if the session ID is not found, or if the target step
+  //   is greater than the current step.
+  absl::Status SetCurrentStep(SessionId session_id, int target_step) override
+      ABSL_LOCKS_EXCLUDED(session_and_task_lookup_mutex_, rewind_mutex_);
 
   // Saves the processed context of the session.
   absl::StatusOr<std::unique_ptr<ProcessedContext>> SaveContext(
       const SessionInfo& session_info) override;
 
-  // Restores the processed context of the session.
+  // Restores the processed context of the session, and makes its last token
+  // at the executor's step the token that the next decode starts from. The
+  // caller sets that step first; see `ExecutionManager::RestoreContext()`.
+  // Returns INVALID_ARGUMENT if the session ID is not found.
   absl::Status RestoreContext(
-      const SessionInfo& session_info,
-      std::unique_ptr<ProcessedContext> processed_context) override;
+      SessionId session_id,
+      std::unique_ptr<ProcessedContext> processed_context) override
+      ABSL_LOCKS_EXCLUDED(session_and_task_lookup_mutex_, rewind_mutex_);
 
   // Returns the audio executor properties.
   absl::StatusOr<AudioExecutorProperties> GetAudioExecutorProperties()
@@ -392,6 +402,11 @@ class ThreadedExecutionManager : public ExecutionManager {
       const std::vector<InputData>& preprocessed_contents,
       std::optional<BenchmarkInfo>& benchmark_info);
 
+  // Returns the info of the session, for the operations that change it.
+  // Returns INVALID_ARGUMENT if the session ID is not found.
+  absl::StatusOr<std::shared_ptr<SessionInfo>> GetMutableSessionInfo(
+      SessionId session_id) ABSL_LOCKS_EXCLUDED(session_and_task_lookup_mutex_);
+
   // The session ID.
   std::atomic<SessionId> next_session_id_ = 0;
 
@@ -399,7 +414,7 @@ class ThreadedExecutionManager : public ExecutionManager {
   std::atomic<TaskId> next_task_id_ = 0;
 
   // The mutex for protecting the session and task lookup.
-  absl::Mutex session_and_task_lookup_mutex_;
+  mutable absl::Mutex session_and_task_lookup_mutex_;
   // The session lookup map.
   // The key is the session ID.
   // The value is the session states.
@@ -420,6 +435,15 @@ class ThreadedExecutionManager : public ExecutionManager {
       ABSL_GUARDED_BY(session_and_task_lookup_mutex_) = {};
   bool active_callback_waiting_for_execution_
       ABSL_GUARDED_BY(session_and_task_lookup_mutex_) = false;
+  // Keeps a rewind (`SetCurrentStep()`, `RestoreContext()`) and a clone from
+  // interleaving. A rewind runs on its caller's thread and changes two things
+  // of a session: its context and its `last_prefill_token_id`. A clone runs on
+  // the execution thread and reads both. Without this mutex, a clone could get
+  // the context from before a rewind and the token from after it, and its
+  // first decode would start from the wrong token.
+  // Lock order: acquired before the executor lock and before
+  // `session_and_task_lookup_mutex_`.
+  absl::Mutex rewind_mutex_;
   // Incremented on every prefill chunk, multimodal encode, decode step, and
   // task end state. Restarts the stall timeout of WaitUntilSessionDone. Atomic
   // rather than guarded by `session_and_task_lookup_mutex_`, because prefill

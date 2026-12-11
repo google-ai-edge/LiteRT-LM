@@ -16,7 +16,7 @@
 
 import {BlobDataStreamWrapper} from './blob_data_stream_wrapper.js';
 import {Cleanup} from './cleanup.js';
-import {resolveModelUrl} from './model-cache/model_source.js';
+import {resolveModelUrl} from './model_cache/model_source.js';
 import {ResolvedModel} from './model_input.js';
 import {ReadableStreamDataStreamWrapper} from './readable_stream_data_stream_wrapper.js';
 import {LiteRtLmWasm, ModelAssets, unwrapWasmResult} from './wasm_binding_types.js';

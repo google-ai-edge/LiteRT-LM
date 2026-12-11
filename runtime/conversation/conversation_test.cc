@@ -377,6 +377,48 @@ TEST(ConversationConfigTest, CreateWithBuilder) {
   EXPECT_OK(Conversation::Create(*engine, config));
 }
 
+TEST(ConversationConfigTest, RejectsInvalidJsonPrefaceFields) {
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create(GetTestdataPath(kTestLlmPath)));
+  ASSERT_OK_AND_ASSIGN(auto engine_settings, EngineSettings::CreateDefault(
+                                                 model_assets, Backend::CPU));
+  engine_settings.GetMutableMainExecutorSettings().SetCacheDir(":nocache");
+  engine_settings.GetMutableMainExecutorSettings().SetMaxNumTokens(10);
+  ASSERT_OK_AND_ASSIGN(auto engine,
+                       EngineFactory::CreateDefault(engine_settings));
+
+  // Two pairs of braces construct a JSON object instead of an array of message
+  // objects.
+  EXPECT_THAT(
+      ConversationConfig::Builder()
+          .SetPreface(JsonPreface{
+              .messages = {{"role", "system"}, {"content", "Be concise."}}})
+          .Build(*engine),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("JsonPreface.messages")));
+
+  EXPECT_THAT(ConversationConfig::Builder()
+                  .SetPreface(JsonPreface{
+                      .messages = nlohmann::ordered_json::array({"bad"})})
+                  .Build(*engine),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("JsonPreface.messages")));
+
+  EXPECT_THAT(ConversationConfig::Builder()
+                  .SetPreface(JsonPreface{
+                      .tools = nlohmann::ordered_json::object({{"a", 1}})})
+                  .Build(*engine),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("JsonPreface.tools")));
+
+  EXPECT_THAT(ConversationConfig::Builder()
+                  .SetPreface(JsonPreface{
+                      .extra_context = nlohmann::ordered_json::array({"bad"})})
+                  .Build(*engine),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("JsonPreface.extra_context")));
+}
+
 TEST(ConversationConfigTest, FilterChannelContentFromKvCache) {
   ASSERT_OK_AND_ASSIGN(auto model_assets,
                        ModelAssets::Create(GetTestdataPath(kTestLlmPath)));
@@ -597,9 +639,11 @@ class ConversationTest : public testing::TestWithParam<ConversationTestParams> {
   }
 
   std::unique_ptr<MockSession> CreateMockSession() {
-    auto mock_session = std::make_unique<MockSession>();
+    auto mock_session = std::make_unique<testing::NiceMock<MockSession>>();
     EXPECT_CALL(*mock_session, GetSessionConfig())
         .WillRepeatedly(testing::ReturnRef(session_config_));
+    ON_CALL(*mock_session, WaitUntilDone())
+        .WillByDefault(Return(absl::OkStatus()));
     return mock_session;
   }
 
@@ -1168,6 +1212,13 @@ TEST_P(ConversationTest, SendMessageNotFittingInContextFails) {
                        conversation->GetTokenCount());
   EXPECT_EQ(tokens_after_second_turn, tokens_after_first_turn);
   EXPECT_THAT(conversation->GetHistory(), testing::SizeIs(2));
+
+  // The rejected message must not keep the next message from running.
+  ASSERT_OK(
+      conversation
+          ->SendMessage(user_message, OptionalArgs{.max_output_tokens = 2})
+          .status());
+  EXPECT_THAT(conversation->GetHistory(), testing::SizeIs(4));
 }
 
 TEST_P(ConversationTest, SendMessageGemma3Template) {
@@ -1244,6 +1295,7 @@ TEST_P(ConversationTest, SendSingleMessage) {
 
   ASSERT_OK_AND_ASSIGN(const Message response,
                        conversation->SendMessage(user_message));
+  testing::Mock::VerifyAndClearExpectations(mock_session_ptr);
 
   Message assistant_message = nlohmann::ordered_json::parse(R"({
     "role": "assistant",
@@ -1301,6 +1353,7 @@ TEST_P(ConversationTest, SendMessageReturnsTheEndOfTurnFields) {
 
   ASSERT_OK_AND_ASSIGN(const Message response,
                        conversation->SendMessage(user_message));
+  testing::Mock::VerifyAndClearExpectations(mock_session_ptr);
 
   EXPECT_EQ(response[kFinishReasonKey], "stop");
   EXPECT_EQ(response[kExecutorStatsKey], ExecutorStatsToJson(stats));
@@ -1432,6 +1485,7 @@ TEST_P(ConversationTest, SendMessageWithPrefaceAndImage) {
 
   ASSERT_OK_AND_ASSIGN(const Message response,
                        conversation->SendMessage(user_message));
+  testing::Mock::VerifyAndClearExpectations(mock_session_ptr);
 }
 
 TEST_P(ConversationTest, SendSingleMessageWithExtraContext) {
@@ -2141,6 +2195,7 @@ TEST_P(ConversationTest, SendMessageWithParserErrorSoftError) {
   EXPECT_CALL(*mock_session_ptr, WaitUntilDone())
       .WillOnce(Return(absl::OkStatus()));
   auto response = conversation->SendMessage(user_message);
+  testing::Mock::VerifyAndClearExpectations(mock_session_ptr);
   ASSERT_OK(response);
   EXPECT_TRUE(response->contains("content"));
   EXPECT_TRUE((*response)["content"][0].contains("error"));
@@ -2155,6 +2210,7 @@ TEST_P(ConversationTest, WaitUntilDoneForwardsToSession) {
   EXPECT_CALL(session, WaitUntilDone()).WillOnce(Return(absl::OkStatus()));
 
   EXPECT_OK(mock_conv.conversation->WaitUntilDone());
+  testing::Mock::VerifyAndClearExpectations(&session);
 }
 
 TEST_P(ConversationTest, WaitUntilDonePropagatesSessionError) {
@@ -2169,6 +2225,7 @@ TEST_P(ConversationTest, WaitUntilDonePropagatesSessionError) {
   EXPECT_THAT(
       mock_conv.conversation->WaitUntilDone(),
       StatusIs(absl::StatusCode::kInternal, HasSubstr("session failed")));
+  testing::Mock::VerifyAndClearExpectations(&session);
 }
 
 TEST_P(ConversationTest, SendMessageArrayFails) {
@@ -2835,6 +2892,7 @@ TEST_P(ConversationTest,
 
   Message user_message = {{"role", "user"}, {"content", "How are you?"}};
   ASSERT_OK(conversation->SendMessage(user_message));
+  testing::Mock::VerifyAndClearExpectations(mock_session_ptr);
 }
 
 TEST_P(ConversationTest,
@@ -3708,6 +3766,7 @@ TEST_P(ConversationTest, SendMessageAsyncWithChannelContentFiltering) {
   ASSERT_OK_AND_ASSIGN(int token_count, conversation->GetTokenCount());
   EXPECT_EQ(token_count, 42);
   EXPECT_OK(conversation->GetBenchmarkInfo());
+  testing::Mock::VerifyAndClearExpectations(mock_session_ptr);
 }
 
 // Verifies that if scheduling the post-decode KV-cache refill task fails
@@ -6879,6 +6938,232 @@ TEST(ConversationAsyncLifecycleTest,
         }
       }));
   EXPECT_TRUE(conv2_done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+}
+
+TEST_P(ConversationTest, SendMessageTimeoutCancelsAndAvoidsStackUseAfterFree) {
+  auto mock_session = CreateMockSession();
+  MockSession* mock_session_ptr = mock_session.get();
+  auto mock_engine = CreateMockEngine(std::move(mock_session));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto conversation_config,
+      ConversationConfig::Builder()
+          .SetSessionConfig(session_config_)
+          .SetOverwritePromptTemplate(PromptTemplate(kTestJinjaPromptTemplate))
+          .Build(*mock_engine));
+  ASSERT_OK_AND_ASSIGN(auto conversation,
+                       Conversation::Create(*mock_engine, conversation_config));
+
+  absl::AnyInvocable<void(absl::StatusOr<Responses>)> stored_prefill_callback;
+  EXPECT_CALL(*mock_session_ptr, RunPrefillAsync(testing::_, testing::_))
+      .WillOnce([&](const std::vector<InputData>& contents,
+                    absl::AnyInvocable<void(absl::StatusOr<Responses>)> cb) {
+        stored_prefill_callback = std::move(cb);
+        return nullptr;
+      });
+  EXPECT_CALL(*mock_session_ptr, WaitUntilDone())
+      .WillOnce(Return(absl::DeadlineExceededError("Session stalled")));
+  EXPECT_CALL(*mock_session_ptr, CancelProcess()).Times(2);
+
+  Message user_message = {{"role", "user"}, {"content", "Hello"}};
+  EXPECT_THAT(conversation->SendMessage(user_message),
+              StatusIs(absl::StatusCode::kDeadlineExceeded));
+
+  // SendMessage's stack frame has returned. Delivering the late callback must
+  // not touch destroyed stack state.
+  ASSERT_TRUE(stored_prefill_callback != nullptr);
+  stored_prefill_callback(Responses(TaskState::kCancelled));
+  EXPECT_TRUE(conversation->GetHistory().empty());
+}
+
+TEST_P(ConversationTest,
+       DestroyWhileDecodeInFlightWithChannelFilteringDoesNotCrash) {
+  class DrainOnDestroyMockSession : public MockSession {
+   public:
+    ~DrainOnDestroyMockSession() override { FirePendingDecodeIfAny(); }
+
+    void FirePendingDecodeIfAny() {
+      if (pending_decode_callback_) {
+        auto cb = std::move(pending_decode_callback_);
+        cb(Responses(TaskState::kProcessing,
+                     {"<|channel>thought\nhmm<channel|>Beijing"}));
+        cb(Responses(TaskState::kDone));
+      }
+    }
+
+    absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+        pending_decode_callback_;
+  };
+
+  auto mock_session =
+      std::make_unique<testing::NiceMock<DrainOnDestroyMockSession>>();
+  DrainOnDestroyMockSession* mock_session_ptr = mock_session.get();
+  EXPECT_CALL(*mock_session_ptr, GetSessionConfig())
+      .WillRepeatedly(testing::ReturnRef(session_config_));
+  auto mock_engine = CreateMockEngine(std::move(mock_session));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto conversation_config,
+      ConversationConfig::Builder()
+          .SetSessionConfig(session_config_)
+          .SetOverwritePromptTemplate(PromptTemplate(kTestJinjaPromptTemplate))
+          .SetChannels({litert::lm::Channel{
+              .channel_name = "thought",
+              .start = "<|channel>thought\n",
+              .end = "<channel|>",
+          }})
+          .SetFilterChannelContentFromKvCache(true)
+          .SetEnableRewinding(true)
+          .Build(*mock_engine));
+  ASSERT_OK_AND_ASSIGN(auto conversation,
+                       Conversation::Create(*mock_engine, conversation_config));
+
+  EXPECT_CALL(*mock_session_ptr, SaveCheckpoint(testing::_))
+      .WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(*mock_session_ptr, RewindToCheckpoint(testing::_))
+      .WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(*mock_session_ptr, RunPrefillAsync(testing::_, testing::_))
+      .WillOnce([](const std::vector<InputData>& contents,
+                   absl::AnyInvocable<void(absl::StatusOr<Responses>)> cb) {
+        cb(Responses(TaskState::kDone));
+        return nullptr;
+      })
+      .WillOnce([](const std::vector<InputData>& contents,
+                   absl::AnyInvocable<void(absl::StatusOr<Responses>)> cb) {
+        cb(Responses(TaskState::kDone));
+        return nullptr;
+      });
+  EXPECT_CALL(*mock_session_ptr, RunDecodeAsync(testing::_, testing::_))
+      .WillOnce([mock_session_ptr](
+                    absl::AnyInvocable<void(absl::StatusOr<Responses>)> cb,
+                    const DecodeConfig&) {
+        mock_session_ptr->pending_decode_callback_ = std::move(cb);
+        return nullptr;
+      });
+  EXPECT_CALL(*mock_session_ptr, WaitUntilDone())
+      .WillRepeatedly([mock_session_ptr]() {
+        mock_session_ptr->FirePendingDecodeIfAny();
+        return absl::OkStatus();
+      });
+
+  bool saw_end_of_turn = false;
+  EXPECT_OK(conversation->SendMessageAsync(
+      Message{{"role", "user"}, {"content", "How about China?"}},
+      [&saw_end_of_turn](absl::StatusOr<Message> message) {
+        EXPECT_OK(message);
+        if (message.ok() && IsEndOfTurnMessage(*message)) {
+          saw_end_of_turn = true;
+        }
+      }));
+
+  // Destroying while decode is still in flight must wait and allow the
+  // completion callback (including checkpoint rewind and KV-cache refill) to
+  // finish while `session_` is still alive and non-null.
+  conversation.reset();
+  EXPECT_TRUE(saw_end_of_turn);
+}
+
+TEST_P(ConversationTest, DestroyCancelsWhenWaitUntilDoneFails) {
+  auto mock_session = CreateMockSession();
+  MockSession* mock_session_ptr = mock_session.get();
+  auto mock_engine = CreateMockEngine(std::move(mock_session));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto conversation_config,
+      ConversationConfig::Builder()
+          .SetSessionConfig(session_config_)
+          .SetOverwritePromptTemplate(PromptTemplate(kTestJinjaPromptTemplate))
+          .Build(*mock_engine));
+  ASSERT_OK_AND_ASSIGN(auto conversation,
+                       Conversation::Create(*mock_engine, conversation_config));
+
+  EXPECT_CALL(*mock_session_ptr, WaitUntilDone())
+      .WillOnce(Return(absl::DeadlineExceededError("Session stalled")));
+  EXPECT_CALL(*mock_session_ptr, CancelProcess()).Times(1);
+
+  conversation.reset();
+}
+
+TEST_P(ConversationTest, DestroyAfterWaitTimeoutSkipsSecondWaitAndCancels) {
+  // Case 1: WaitUntilDone times out -> ~Conversation skips WaitUntilDone and
+  // cancels directly.
+  {
+    auto mock_session = CreateMockSession();
+    MockSession* mock_session_ptr = mock_session.get();
+    auto mock_engine = CreateMockEngine(std::move(mock_session));
+
+    ASSERT_OK_AND_ASSIGN(auto conversation_config,
+                         ConversationConfig::Builder()
+                             .SetSessionConfig(session_config_)
+                             .SetOverwritePromptTemplate(
+                                 PromptTemplate(kTestJinjaPromptTemplate))
+                             .Build(*mock_engine));
+    ASSERT_OK_AND_ASSIGN(
+        auto conversation,
+        Conversation::Create(*mock_engine, conversation_config));
+
+    EXPECT_CALL(*mock_session_ptr, WaitUntilDone())
+        .WillOnce(Return(absl::DeadlineExceededError("Session stalled")));
+    EXPECT_CALL(*mock_session_ptr, CancelProcess()).Times(1);
+
+    EXPECT_THAT(conversation->WaitUntilDone(),
+                StatusIs(absl::StatusCode::kDeadlineExceeded));
+    conversation.reset();
+  }
+
+  // Case 2: A later WaitUntilDone succeeds -> ~Conversation waits normally.
+  {
+    auto mock_session = CreateMockSession();
+    MockSession* mock_session_ptr = mock_session.get();
+    auto mock_engine = CreateMockEngine(std::move(mock_session));
+
+    ASSERT_OK_AND_ASSIGN(auto conversation_config,
+                         ConversationConfig::Builder()
+                             .SetSessionConfig(session_config_)
+                             .SetOverwritePromptTemplate(
+                                 PromptTemplate(kTestJinjaPromptTemplate))
+                             .Build(*mock_engine));
+    ASSERT_OK_AND_ASSIGN(
+        auto conversation,
+        Conversation::Create(*mock_engine, conversation_config));
+
+    EXPECT_CALL(*mock_session_ptr, WaitUntilDone())
+        .WillOnce(Return(absl::DeadlineExceededError("Session stalled")))
+        .WillOnce(Return(absl::OkStatus()))
+        .WillOnce(Return(absl::OkStatus()));
+    EXPECT_CALL(*mock_session_ptr, CancelProcess()).Times(0);
+
+    EXPECT_THAT(conversation->WaitUntilDone(),
+                StatusIs(absl::StatusCode::kDeadlineExceeded));
+    EXPECT_OK(conversation->WaitUntilDone());
+    conversation.reset();
+  }
+}
+
+TEST_P(ConversationTest,
+       CreatePrefacePrefillTimeoutSkipsSecondWaitInDestructor) {
+  auto mock_session = CreateMockSession();
+  MockSession* mock_session_ptr = mock_session.get();
+  auto mock_engine = CreateMockEngine(std::move(mock_session));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto conversation_config,
+      ConversationConfig::Builder()
+          .SetSessionConfig(session_config_)
+          .SetOverwritePromptTemplate(PromptTemplate(kTestJinjaPromptTemplate))
+          .SetPreface(JsonPreface{
+              .messages = {{{"role", "system"},
+                            {"content", "You are a helpful assistant."}}}})
+          .SetPrefillPrefaceOnInit(true)
+          .Build(*mock_engine));
+
+  EXPECT_CALL(*mock_session_ptr, RunPrefill(testing::_))
+      .WillOnce(Return(absl::DeadlineExceededError("Preface prefill stalled")));
+  EXPECT_CALL(*mock_session_ptr, WaitUntilDone()).Times(0);
+  EXPECT_CALL(*mock_session_ptr, CancelProcess()).Times(1);
+
+  EXPECT_THAT(Conversation::Create(*mock_engine, conversation_config),
+              StatusIs(absl::StatusCode::kDeadlineExceeded));
 }
 
 }  // namespace

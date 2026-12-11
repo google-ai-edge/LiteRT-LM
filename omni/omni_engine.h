@@ -16,11 +16,14 @@
 #define THIRD_PARTY_ODML_LITERT_LM_OMNI_OMNI_ENGINE_H_
 
 #include <memory>
+#include <optional>
 #include <string>
 
+#include "absl/base/attributes.h"  // from @com_google_absl
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/omni_session.h"
 
 namespace litert::omni {
@@ -58,8 +61,13 @@ struct OmniEngineSettings {
   //     otherwise model creation fails with `PermissionDeniedError`.
   std::string cache_dir;
   int num_threads = 4;
-  // If true, forces FP32 precision on GPU instead of the default FP16.
+  // Deprecated: use `gpu_precision` instead.
+  // TODO(b/568027544): Remove once external callers migrate.
+  ABSL_DEPRECATED("Use gpu_precision instead.")
   bool force_fp32_on_gpu = false;
+  // Optional explicit GPU precision override. When set, takes precedence over
+  // model-specific default GPU precision (and deprecated `force_fp32_on_gpu`).
+  std::optional<::litert::GpuOptions::Precision> gpu_precision;
 
   // Optional per-model asset paths and download URLs.
   std::string model_path;
@@ -68,8 +76,11 @@ struct OmniEngineSettings {
   std::string tokenizer_path;
   std::string tokenizer_remote_url;
   // Directory containing LiteRT NPU dispatch and compiler plugin libraries.
-  // If empty when `backend == Backend::kNpu`, defaults to the parent directory
-  // of the resolved `model_path`.
+  // If empty when `backend == Backend::kNpu`, on Android shared libraries
+  // (e.g. an APK's extracted `nativeLibraryDir` with
+  // `android:extractNativeLibs="true"`) prefers the containing `.so` directory
+  // when it holds a `libLiteRtDispatch_*.so` file, and otherwise defaults to
+  // the parent directory of the resolved `model_path`.
   std::string litert_dispatch_lib_dir;
 };
 

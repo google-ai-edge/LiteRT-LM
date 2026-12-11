@@ -49,21 +49,6 @@
 #include "runtime/util/scoped_file.h"
 
 namespace litert::omni::any2any {
-namespace {
-
-ModelOptions MakeModelOptions(absl::string_view model_path,
-                              absl::string_view cache_dir, lm::Backend backend,
-                              int num_threads, bool force_fp32_on_gpu) {
-  return ModelOptions{
-      .model_dir = std::string(model_path),
-      .cache_dir = std::string(cache_dir),
-      .backend = backend,
-      .num_threads = num_threads,
-      .force_fp32_on_gpu = force_fp32_on_gpu,
-  };
-}
-
-}  // namespace
 
 BackboneLmModelResources::BackboneLmModelResources(
     std::shared_ptr<lm::ModelResources> absl_nonnull inner)
@@ -244,8 +229,7 @@ CreateBackboneLmRunner(
     executor_settings.SetBackendConfig(cpu_config);
   } else if (options.backend == lm::Backend::GPU) {
     executor_settings.SetActivationDataType(
-        options.force_fp32_on_gpu ? lm::ActivationDataType::FLOAT32
-                                  : lm::ActivationDataType::FLOAT16);
+        ResolveGpuActivationDataType(options));
   }
   if (!options.cache_dir.empty()) {
     executor_settings.SetCacheDir(options.cache_dir);
@@ -310,13 +294,13 @@ absl::StatusOr<ModelResources> CreateAny2AnyResources(
                        options.force_fp32_on_gpu);
   const ModelOptions vision_options = MakeModelOptions(
       model_path, cache_dir, options.vision_backend.value_or(backend),
-      num_threads, options.force_fp32_on_gpu);
+      num_threads, options.force_fp32_on_gpu, options.vision_gpu_precision);
   const ModelOptions audio_enc_options = MakeModelOptions(
       model_path, cache_dir, options.audio_encoder_backend.value_or(backend),
-      num_threads, options.force_fp32_on_gpu);
+      num_threads, options.force_fp32_on_gpu, options.audio_gpu_precision);
   const ModelOptions llm_options = MakeModelOptions(
       model_path, cache_dir, options.llm_backend.value_or(backend), num_threads,
-      options.force_fp32_on_gpu);
+      options.force_fp32_on_gpu, options.llm_gpu_precision);
 
   auto compile_and_add =
       [&](lm::proto::Any2AnyMetadata::TfLiteModelType section_type,
@@ -351,10 +335,10 @@ absl::StatusOr<ModelResources> CreateAny2AnyResources(
   if (options.generate_audio) {
     const ModelOptions tts_options = MakeModelOptions(
         model_path, cache_dir, options.tts_backend.value_or(lm::Backend::CPU),
-        num_threads, options.force_fp32_on_gpu);
+        num_threads, options.force_fp32_on_gpu, options.tts_gpu_precision);
     const ModelOptions vocoder_options = MakeModelOptions(
         model_path, cache_dir, options.vocoder_backend.value_or(backend),
-        num_threads, options.force_fp32_on_gpu);
+        num_threads, options.force_fp32_on_gpu, options.vocoder_gpu_precision);
     ABSL_RETURN_IF_ERROR(
         compile_and_add(lm::proto::Any2AnyMetadata::TF_LITE_TTS_PROJECTOR,
                         "tts_projector", tts_options, /*required=*/true));

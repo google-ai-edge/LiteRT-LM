@@ -226,13 +226,14 @@ class EmbeddingEngine:
   def __init__(
       self,
       model_path: str,
-      backend: interfaces.Backend = interfaces.Backend.CPU(),
+      backend: interfaces.Backend | None = None,
       vision_backend: interfaces.Backend | None = None,
       audio_backend: interfaces.Backend | None = None,
       cache_dir: str | None = None,
       min_input_length: int | None = None,
       max_input_length: int | None = None,
       vision_tokens_per_image: int | None = None,
+      min_vision_tokens_per_image: int | None = None,
       **kwargs: Any,
   ):
     del kwargs
@@ -244,6 +245,7 @@ class EmbeddingEngine:
     self._min_input_length = min_input_length
     self._max_input_length = max_input_length
     self._vision_tokens_per_image = vision_tokens_per_image
+    self._min_vision_tokens_per_image = min_vision_tokens_per_image
 
     self._lib = _get_lib()
     self._engine_ptr: int | None = None
@@ -252,7 +254,8 @@ class EmbeddingEngine:
         self._lib,
         "litert_lm_embedding_engine_settings_create",
         self._model_path,
-        self._backend.get_name(),
+        # None lets the engine choose its default backend.
+        (self._backend.get_name() if self._backend is not None else None),
         (self._vision_backend.get_name() if self._vision_backend else None),
         (self._audio_backend.get_name() if self._audio_backend else None),
     )
@@ -326,6 +329,13 @@ class EmbeddingEngine:
             settings,
             self._vision_tokens_per_image,
         )
+      if self._min_vision_tokens_per_image is not None:
+        call_checked(
+            self._lib,
+            "litert_lm_embedding_engine_settings_set_min_vision_tokens_per_image",
+            settings,
+            self._min_vision_tokens_per_image,
+        )
 
       self._engine_ptr = create_checked(
           self._lib, "litert_lm_embedding_engine_create", settings
@@ -335,22 +345,27 @@ class EmbeddingEngine:
 
   @property
   def model_path(self) -> str:
+    """Returns the path of the model file."""
     return self._model_path
 
   @property
-  def backend(self) -> interfaces.Backend:
+  def backend(self) -> interfaces.Backend | None:
+    """The main backend, or None if the engine chooses it (CPU on desktop)."""
     return self._backend
 
   @property
   def vision_backend(self) -> interfaces.Backend | None:
+    """Returns the hardware backend used for vision encoding, if any."""
     return self._vision_backend
 
   @property
   def audio_backend(self) -> interfaces.Backend | None:
+    """Returns the hardware backend used for audio encoding, if any."""
     return self._audio_backend
 
   @property
   def cache_dir(self) -> str | None:
+    """Returns the directory for compiled model artifacts, or None if unset."""
     return self._cache_dir
 
   @property
@@ -367,6 +382,18 @@ class EmbeddingEngine:
   def vision_tokens_per_image(self) -> int | None:
     """Returns the desired number of vision tokens per image, or None if unset."""
     return self._vision_tokens_per_image
+
+  @property
+  def min_vision_tokens_per_image(self) -> int | None:
+    """Returns the smallest vision signature to load, or None if unset.
+
+    Vision encoder signatures that produce fewer vision tokens per image than
+    this are not loaded, which saves memory. When unset (None), NPU loads only
+    the single signature for `vision_tokens_per_image`, while CPU and GPU load
+    every signature up to it. Set to 0 to load every signature up to
+    `vision_tokens_per_image`.
+    """
+    return self._min_vision_tokens_per_image
 
   def _check_alive(self) -> None:
     if self._engine_ptr is None:
@@ -509,9 +536,11 @@ class EmbeddingEngine:
       self._engine_ptr = None
 
   def __enter__(self) -> EmbeddingEngine:
+    """Returns the engine, to use it as a context manager."""
     return self
 
   def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    """Closes the engine."""
     self.close()
 
   def __del__(self) -> None:

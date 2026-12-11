@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {CPU_TEXT_WASM_WARNING_BYTES, CPU_TEXT_WASM_WARNING_LABEL, DEFAULT_EXPERIMENTAL_CONFIG, EXPERIMENTAL_SETTING_KEYS, findModel, formatCpuTextWasmLimitLabel, getCpuTextMemoryWarning, getExperimentalNote, getMediaUiCopy, getModalityConfigs, getNonDefaultBackendSummary, isGpuOnlyTextModel, migrateModelPath, MODELS, parseModelSizeBytes, selectCustomModel, SettingsStore} from './settings_store.js';
+import {CPU_TEXT_WASM_WARNING_BYTES, CPU_TEXT_WASM_WARNING_LABEL, DEFAULT_EXPERIMENTAL_CONFIG, EXPERIMENTAL_SETTING_KEYS, findModel, formatCpuTextWasmLimitLabel, getCpuTextMemoryWarning, getMediaUiCopy, getModalityConfigs, getNonDefaultBackendSummary, isGpuOnlyTextModel, migrateModelPath, MODELS, parseModelSizeBytes, PartialSettingsSchema, selectCustomModel, SettingsStore} from './settings_store.js';
 
 describe('SettingsStore', () => {
   let mockCallbackCount = 0;
@@ -453,81 +453,6 @@ describe('SettingsStore', () => {
            .toBeNull();
      });
 
-  it('returns the experimental panel note for every model and backend branch',
-     () => {
-       const store = new SettingsStore(mockUpdateCallback);
-       store.customModels = [
-         {
-           name: 'Large Standard',
-           filename: 'large.litertlm',
-           path: 'https://example.com/large.litertlm',
-           size: '2.40 GB',
-         },
-         {
-           name: 'Small Standard',
-           filename: 'small.litertlm',
-           path: 'https://example.com/small.litertlm',
-           size: '0.95 GB',
-         },
-       ];
-
-       // 1. WebGPU-only (-gpu.litertlm) model
-       expect(getExperimentalNote(store)).toEqual({
-         text:
-             'This model\'s text is WebGPU-only (-gpu.litertlm). Use a standard .litertlm for CPU.',
-         warning: false,
-       });
-
-       // 2. All-GPU standard .litertlm default note
-       store.selectedModelPath = 'https://example.com/small.litertlm';
-       expect(getExperimentalNote(store)).toEqual({
-         text:
-             'Experimental overrides. Set Vision or Audio to Off to skip loading weights.',
-         warning: false,
-       });
-
-       // 2b. Vision or Audio turned off while Text stays on GPU
-       store.visionBackend = 'off';
-       expect(getExperimentalNote(store)).toEqual({
-         text:
-             'Off modalities skip weight loading to save memory. GPU defaults: Text FP16, Vision/Audio FP32.',
-         warning: false,
-       });
-
-       // 3. Vision or Audio on CPU while Text stays on GPU
-       store.visionBackend = 'cpu';
-       expect(getExperimentalNote(store)).toEqual({
-         text:
-             'CPU modalities run in WASM (FP32). GPU defaults: Text FP16, Vision/Audio FP32.',
-         warning: false,
-       });
-
-       // 4. Text on CPU with known size below threshold
-       store.visionBackend = 'gpu';
-       store.textBackend = 'cpu';
-       expect(getExperimentalNote(store)).toEqual({
-         text:
-             'Text CPU runs in WASM (FP32; ~1.5 GB practical WASM memory limit).',
-         warning: false,
-       });
-
-       // 5. Text on CPU with unknown model size
-       store.selectedModelPath = 'https://example.com/unlisted.litertlm';
-       expect(getExperimentalNote(store)).toEqual({
-         text:
-             'Text CPU runs in WASM (FP32). May not fit in WASM memory (~1.5 GB practical limit); loading may fail.',
-         warning: false,
-       });
-
-       // 6. Text on CPU with known or cached size at/above threshold
-       store.selectedModelPath = 'https://example.com/large.litertlm';
-       expect(getExperimentalNote(store)).toEqual({
-         text:
-             '2.40 GB may not fit in WASM memory (~1.5 GB practical limit); loading may fail.',
-         warning: true,
-       });
-     });
-
   it('falls back to DEFAULT_EXPERIMENTAL_CONFIG when optional modality fields are omitted',
      () => {
        expect(getModalityConfigs({
@@ -603,5 +528,102 @@ describe('SettingsStore', () => {
        }));
        expect(getMediaUiCopy(false, false).heroCapabilitiesSentence)
            .not.toContain('Attach');
+     });
+
+  it('salvages valid customModels, localDirModels, and scalar settings when another field fails validation',
+     () => {
+       spyOn(console, 'warn');
+       const uploaded = {
+         name: 'my-uploaded',
+         filename: 'my-uploaded.litertlm',
+         path: 'https://local-model/my-uploaded.litertlm',
+         size: '6.91 GB',
+       };
+       const localDir = {
+         name: 'my-local-dir',
+         filename: 'my-local-dir.litertlm',
+         path: 'local-dir://my-local-dir.litertlm',
+         size: '2.10 GB',
+       };
+       window.localStorage.setItem(
+           'litertlm-chat-settings', JSON.stringify({
+             selectedModelPath: uploaded.path,
+             temperature: 0.4,
+             useAutosizedRingbuffers: false,
+             disabledTools: ['run_javascript'],
+             topK: -5,
+             visionBackend: 'unsupported-future-mode',
+             customModels: [uploaded, {invalidEntry: true}],
+             localDirModels: [localDir, {bad: 123}],
+           }));
+
+       const store = new SettingsStore(mockUpdateCallback);
+
+       expect(store.customModels).toEqual([uploaded]);
+       expect(store.localDirModels).toEqual([localDir]);
+       expect(store.selectedModelPath).toBe(uploaded.path);
+       expect(store.temperature).toBe(0.4);
+       expect(store.useAutosizedRingbuffers).toBeFalse();
+       expect(store.disabledTools).toEqual(['run_javascript']);
+       expect(store.topK).toBe(64);
+       expect(store.visionBackend).toBe('gpu');
+     });
+
+  it('matches and deduplicates URL-encoded and unencoded local-model paths',
+     () => {
+       const store = new SettingsStore(mockUpdateCallback);
+       const rawModel = {
+         name: 'my model',
+         filename: 'my model.litertlm',
+         path: 'https://local-model/my model.litertlm',
+         size: '1.20 GB',
+       };
+       const encodedModel = {
+         ...rawModel,
+         path: 'https://local-model/my%20model.litertlm',
+       };
+
+       selectCustomModel(store, rawModel);
+       selectCustomModel(store, encodedModel);
+
+       expect(store.customModels).toEqual([rawModel]);
+       expect(findModel(store, encodedModel.path)).toEqual(rawModel);
+     });
+
+  it('PartialSettingsSchema does not inject defaults for omitted keys while loadSettings defaults legacy partial JSON',
+     () => {
+       const parsed = PartialSettingsSchema.safeParse({audioBackend: 'off'});
+       expect(parsed.success).toBeTrue();
+       if (parsed.success) {
+         expect(parsed.data).toEqual({audioBackend: 'off'});
+         expect(Object.keys(parsed.data)).toEqual(['audioBackend']);
+       }
+
+       // Legacy/partial JSON in localStorage still fills all omitted fields
+       // from SettingsStore defaults.
+       window.localStorage.setItem(
+           'litertlm-chat-settings', JSON.stringify({
+             selectedModelPath: 'https://example.com/custom.litertlm',
+             temperature: 0.5,
+           }));
+       const store = new SettingsStore(mockUpdateCallback);
+       expect(store.selectedModelPath)
+           .toBe('https://example.com/custom.litertlm');
+       expect(store.temperature).toBe(0.5);
+       expect(store.textBackend).toBe(DEFAULT_EXPERIMENTAL_CONFIG.textBackend);
+       expect(store.visionBackend)
+           .toBe(DEFAULT_EXPERIMENTAL_CONFIG.visionBackend);
+       expect(store.audioBackend)
+           .toBe(DEFAULT_EXPERIMENTAL_CONFIG.audioBackend);
+       expect(store.textPrecision)
+           .toBe(DEFAULT_EXPERIMENTAL_CONFIG.textPrecision);
+       expect(store.visionPrecision)
+           .toBe(DEFAULT_EXPERIMENTAL_CONFIG.visionPrecision);
+       expect(store.audioPrecision)
+           .toBe(DEFAULT_EXPERIMENTAL_CONFIG.audioPrecision);
+       expect(store.useAutosizedRingbuffers)
+           .toBe(DEFAULT_EXPERIMENTAL_CONFIG.useAutosizedRingbuffers);
+       expect(store.customModels).toEqual([]);
+       expect(store.localDirModels).toEqual([]);
      });
 });

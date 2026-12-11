@@ -21,6 +21,8 @@
 #include <vector>
 
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/proto/image_gen_model_type.pb.h"
 
@@ -67,6 +69,16 @@ struct Flux2ModelConfig {
   std::optional<lm::Backend> dit_backend;
   std::optional<lm::Backend> vae_backend;
 
+  // Optional generic GPU precision override applied when a per-stage override
+  // is unset.
+  std::optional<GpuOptions::Precision> gpu_precision;
+
+  // Optional per-stage GPU precision overrides. When unset, `textenc` and `vae`
+  // default to FP16 on GPU while `dit` defaults to FP32.
+  std::optional<GpuOptions::Precision> textenc_gpu_precision;
+  std::optional<GpuOptions::Precision> dit_gpu_precision;
+  std::optional<GpuOptions::Precision> vae_gpu_precision;
+
   // Per-packed-channel BatchNorm affine parameters (128 elements each) applied
   // before 2x2 unpatchify and VAE decoding.
   std::vector<float> latent_bn_scale = DefaultFlux2LatentBnScale();
@@ -79,14 +91,35 @@ struct Flux2ModelConfig {
 // maximum limits).
 absl::Status ValidateFlux2ModelConfig(const Flux2ModelConfig& config);
 
-// Populates `config` from `Flux2Params` / `BonsaiFlux2` / `Flux2Klein` protobuf
-// messages stored in `Text2ImageMetadata` inside a `.litertlm` container.
-void PopulateFlux2ConfigFromProto(const lm::proto::Flux2Params& params,
-                                  Flux2ModelConfig& config);
-void PopulateFlux2ConfigFromProto(const lm::proto::BonsaiFlux2& proto,
-                                  Flux2ModelConfig& config);
-void PopulateFlux2ConfigFromProto(const lm::proto::Flux2Klein& proto,
-                                  Flux2ModelConfig& config);
+// Parsed optional per-stage GPU precision overrides from `Flux2Params`.
+struct Flux2GpuPrecisionOverrides {
+  std::optional<GpuOptions::Precision> textenc;
+  std::optional<GpuOptions::Precision> dit;
+  std::optional<GpuOptions::Precision> vae;
+};
+
+// Populates architectural parameters (excluding GPU precision overrides) into
+// `config` from `Flux2Params` / `BonsaiFlux2` / `Flux2Klein` protobuf messages.
+void PopulateFlux2ArchConfigFromProto(const lm::proto::Flux2Params& params,
+                                      Flux2ModelConfig& config);
+void PopulateFlux2ArchConfigFromProto(const lm::proto::BonsaiFlux2& proto,
+                                      Flux2ModelConfig& config);
+void PopulateFlux2ArchConfigFromProto(const lm::proto::Flux2Klein& proto,
+                                      Flux2ModelConfig& config);
+
+// Parses optional per-stage GPU precision overrides from `params`.
+absl::StatusOr<Flux2GpuPrecisionOverrides> ParseFlux2GpuPrecisionsFromProto(
+    const lm::proto::Flux2Params& params);
+
+// Populates both architectural parameters and GPU precision overrides into
+// `config` from `Flux2Params` / `BonsaiFlux2` / `Flux2Klein` protobuf messages
+// stored in `Text2ImageMetadata` inside a `.litertlm` container.
+absl::Status PopulateFlux2ConfigFromProto(const lm::proto::Flux2Params& params,
+                                          Flux2ModelConfig& config);
+absl::Status PopulateFlux2ConfigFromProto(const lm::proto::BonsaiFlux2& proto,
+                                          Flux2ModelConfig& config);
+absl::Status PopulateFlux2ConfigFromProto(const lm::proto::Flux2Klein& proto,
+                                          Flux2ModelConfig& config);
 
 }  // namespace litert::omni::text2image
 

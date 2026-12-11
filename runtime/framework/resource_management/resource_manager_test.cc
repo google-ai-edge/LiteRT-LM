@@ -406,6 +406,102 @@ TEST(ResourceManagerTest, SwitchesBackToClonesWithTheirOwnLocalState) {
   EXPECT_EQ(counts.cloned_contexts, 0);
 }
 
+TEST(ResourceManagerTest, SkipsContextSaveWhenSwitchingFromReleasedHandler) {
+  ContextSwitchCounts counts;
+  ASSERT_OK_AND_ASSIGN(
+      auto resource_manager,
+      ResourceManager::Create(
+          /*model_resources=*/nullptr,
+          std::make_unique<ContextSwitchFakeLlmExecutor>(&counts),
+          /*vision_executor_settings=*/nullptr,
+          /*audio_executor_settings=*/nullptr, /*litert_env=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<ContextHandler> outgoing,
+      resource_manager->CreateContextHandler(SessionConfig::CreateDefault()));
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<ContextHandler> incoming,
+      resource_manager->CreateContextHandler(SessionConfig::CreateDefault()));
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto executor,
+        resource_manager->AcquireExecutorWithContextHandler(outgoing));
+    ASSERT_OK(executor->SetCurrentStep(3));
+  }
+  outgoing.reset();
+
+  ASSERT_OK(resource_manager->AcquireExecutorWithContextHandler(incoming));
+
+  EXPECT_EQ(counts.cloned_contexts, 0);
+  EXPECT_EQ(counts.restored_contexts, 2);
+}
+
+TEST(ResourceManagerTest, SavesContextWhenSwitchingFromLiveHandler) {
+  ContextSwitchCounts counts;
+  ASSERT_OK_AND_ASSIGN(
+      auto resource_manager,
+      ResourceManager::Create(
+          /*model_resources=*/nullptr,
+          std::make_unique<ContextSwitchFakeLlmExecutor>(&counts),
+          /*vision_executor_settings=*/nullptr,
+          /*audio_executor_settings=*/nullptr, /*litert_env=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<ContextHandler> outgoing,
+      resource_manager->CreateContextHandler(SessionConfig::CreateDefault()));
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<ContextHandler> incoming,
+      resource_manager->CreateContextHandler(SessionConfig::CreateDefault()));
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto executor,
+        resource_manager->AcquireExecutorWithContextHandler(outgoing));
+    ASSERT_OK(executor->SetCurrentStep(3));
+  }
+
+  ASSERT_OK(resource_manager->AcquireExecutorWithContextHandler(incoming));
+  EXPECT_EQ(counts.cloned_contexts, 1);
+  ASSERT_OK_AND_ASSIGN(
+      auto executor,
+      resource_manager->AcquireExecutorWithContextHandler(outgoing));
+  EXPECT_THAT(executor->GetCurrentStep(), IsOkAndHolds(3));
+  // The incoming handler was still live at step 0 when we switched back.
+  EXPECT_EQ(counts.cloned_contexts, 2);
+}
+
+TEST(ResourceManagerTest, SavesContextOfReleasedHandlerWithLiveClone) {
+  ContextSwitchCounts counts;
+  ASSERT_OK_AND_ASSIGN(
+      auto resource_manager,
+      ResourceManager::Create(
+          /*model_resources=*/nullptr,
+          std::make_unique<ContextSwitchFakeLlmExecutor>(&counts),
+          /*vision_executor_settings=*/nullptr,
+          /*audio_executor_settings=*/nullptr, /*litert_env=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<ContextHandler> outgoing,
+      resource_manager->CreateContextHandler(SessionConfig::CreateDefault()));
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<ContextHandler> incoming,
+      resource_manager->CreateContextHandler(SessionConfig::CreateDefault()));
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto executor,
+        resource_manager->AcquireExecutorWithContextHandler(outgoing));
+    ASSERT_OK(executor->SetCurrentStep(3));
+  }
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<ContextHandler> clone,
+                       resource_manager->CloneContextHandler(outgoing));
+  outgoing.reset();
+
+  ASSERT_OK(resource_manager->AcquireExecutorWithContextHandler(incoming));
+
+  EXPECT_EQ(counts.cloned_contexts, 1);
+  EXPECT_TRUE(clone->shared_processed_context()->HasProcessedContext());
+  ASSERT_OK_AND_ASSIGN(
+      auto executor,
+      resource_manager->AcquireExecutorWithContextHandler(clone));
+  EXPECT_THAT(executor->GetCurrentStep(), IsOkAndHolds(3));
+}
+
 absl::StatusOr<ExecutorInputs> MakeTextInputs(absl::Span<const int> tokens) {
   auto buffer = CopyToTensorBuffer<int>(
       tokens, {1, static_cast<int>(tokens.size())});

@@ -202,13 +202,41 @@ message ToolCallConfig {
     optional string escape_tag = 1;
   }
 
+  // JSON syntax for tool calls (parsed via `ParseJsonExpression`).
+  //
+  // Accepts either a single JSON object `{"name": ..., "arguments": {...}}`
+  // (or `"args"`), or a JSON array of such objects.
+  //
+  // When a model places a variable header before the JSON payload inside the
+  // fenced block (for example `<|message_model|>{name}<|content_invoke_tool_json|>{...}<|end_message|>`),
+  // set `payload_marker` to `"<|content_invoke_tool_json|>"` so everything up
+  // to and including the marker is stripped before JSON parsing.
+  message JsonSyntax {
+    // Optional literal marker inside a fenced block that precedes the JSON
+    // payload. Everything up to and including the first occurrence of this
+    // marker is stripped before JSON parsing. If unset, the entire fenced block
+    // is parsed as JSON.
+    optional string payload_marker = 1;
+  }
+
   // The syntax configuration used to parse tool calls inside a fenced block.
   oneof syntax_config {
     // Regex-based extraction for XML/tag tool call formats.
     RegexSyntax regex_syntax = 3;
     // FC syntax used by Gemma models.
     FcSyntax fc_syntax = 4;
+    // JSON syntax for tool call formats.
+    JsonSyntax json_syntax = 5;
   }
+}
+
+// Configuration for unwrapping assistant text segments delimited by control
+// tokens (e.g., `<|message_model|><|content_text|>...<|end_message|>`).
+message TextContentConfig {
+  // Literal delimiter that opens an assistant text segment. Required.
+  optional string start = 1;
+  // Literal delimiter that closes an assistant text segment. Required.
+  optional string end = 2;
 }
 
 // Parameters for Large Language Models (LLM).
@@ -313,6 +341,12 @@ message LlmMetadata {
   optional string min_runtime_version = 14;
 
   // Configuration for parsing tool/function calls from model outputs.
-  // Currently only supported when `llm_model_type` is `generic_model`.
+  // Currently only supported when `llm_model_type` is `generic_model` or
+  // `qwen4`.
   optional ToolCallConfig tool_call_config = 15;
+
+  // Configuration for unwrapping assistant text segments delimited by control
+  // tokens (e.g., `<|message_model|><|content_text|>...<|end_message|>`).
+  // Currently only supported when `llm_model_type` is `generic_model`.
+  optional TextContentConfig text_content_config = 16;
 }

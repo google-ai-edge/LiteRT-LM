@@ -38,11 +38,15 @@ jobs:
     permissions:
       pull-requests: read
     uses: ./.github/workflows/check-pr-state.yml
+    with:
+      # Paths never built or tested by ML-CI-Win (note: python/litert_lm_builder
+      # is intentionally NOT skipped because //runtime/testdata depends on it).
+      skip_regex: '^(docs/|kotlin/|swift/|Package\.swift$|js/|python/litert_lm/|python/litert_lm_cli/|colabs/|samples/|agents/|LICENSE$|CODEOWNERS$|\.github/CODEOWNERS$|\.gitignore$)|\.md$'
 
-  presubmit:
+  presubmit-win-build:
     needs: gate
-    if: needs.gate.outputs.should_skip != 'true'
-    name: "Presubmit-Win"
+    if: needs.gate.outputs.should_skip != 'true' && needs.gate.outputs.all_paths_skipped != 'true'
+    name: "Presubmit-Win (Build)"
     runs-on: windows-x86-n2-16
     permissions:
       id-token: write     # Required to get the OIDC token for WIF
@@ -215,6 +219,7 @@ jobs:
             --action_env=TEMP="$env:TEMP" `
             -- `
             //runtime/engine:litert_lm_main `
+            //c:litert-lm `
             -//kotlin/...
 
       - name: Update litert_lm_main prebuilt for Windows if new version tag is pushed
@@ -223,13 +228,30 @@ jobs:
           cp bazel-bin/runtime/engine/litert_lm_main.exe litert_lm_main.windows_x86_64.exe
           gh release upload $env:GITHUB_REF_NAME litert_lm_main.windows_x86_64.exe --clobber
 
+      # Compile all non-nowindows Windows targets (including non-test libraries
+      # and binaries not covered by --build_tests_only below).
+      - name: Build bazel targets and tests on Windows
+        run: |
+          bazel --output_base="$env:BAZEL_OUTPUT_BASE" `
+            build --config=github_actions_bazel_cache `
+            --config=windows_x86_64 `
+            --deleted_packages=swift `
+            --build_tag_filters='-nowindows' `
+            --action_env=TMP="$env:TMP" `
+            --action_env=TEMP="$env:TEMP" `
+            -- `
+            //runtime/... `
+            //schema/... `
+            //support/... `
+            //c/...
+
       - name: Run bazel test on Windows
-        continue-on-error: true
         run: |
           bazel --output_base="$env:BAZEL_OUTPUT_BASE" `
             test --config=github_actions_bazel_cache --test_output=errors `
             --config=windows_x86_64 `
             --deleted_packages=swift `
+            --build_tests_only `
             --test_timeout=300,1500,5400,18000 `
             --test_tag_filters='-nowindows' `
             --action_env=TMP="$env:TMP" `
@@ -265,7 +287,6 @@ jobs:
       # Regression tests for the dynamically linked LiteRT runtime, where each DLL
       # has its own C runtime (e.g. file-backed model loading crashing with
       # 0xC0000409, https://github.com/google-ai-edge/LiteRT-LM/issues/4023).
-      # Unlike "Run bazel test on Windows", failures here fail the job.
       - name: Run bazel test on Windows with dynamic linking
         run: |
           bazel --output_base="$env:BAZEL_OUTPUT_BASE" `
@@ -287,11 +308,10 @@ jobs:
 
   # Cross-compiles LiteRT-LM for Windows ARM64 on the x86_64 runner and verifies
   # the resulting PE machine type (0xAA64).
-  presubmit-arm64:
+  presubmit-arm64-build:
     needs: gate
-    if: needs.gate.outputs.should_skip != 'true'
-    # This check is required by name, so keep the name unique across workflows.
-    name: "Presubmit-Bazel-Windows-ARM64"
+    if: needs.gate.outputs.should_skip != 'true' && needs.gate.outputs.all_paths_skipped != 'true'
+    name: "Presubmit-Bazel-Windows-ARM64 (Build)"
     runs-on: windows-x86-n2-16
     timeout-minutes: 180
     permissions:
@@ -440,3 +460,59 @@ jobs:
             }
             Write-Host "Verified ARM64 PE (0xAA64): $rel"
           }
+
+  # Lightweight required-check finalizers on ubuntu-latest. Copybara's
+  # feedback_github_to_critique requires conclusion "success" or "neutral"
+  # (not "skipped"), so these emit "success" in seconds when path-filter skips
+  # the Windows build jobs, and mirror the build job status otherwise.
+  presubmit:
+    needs: [gate, presubmit-win-build]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.should_skip != 'true' }}
+    # This check is required by name in copy.bara.sky, so keep it exact.
+    name: "Presubmit-Win"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Report Windows presubmit status
+        shell: bash
+        env:
+          PATH_SKIPPED: ${{ needs.gate.outputs.all_paths_skipped }}
+          BUILD_RESULT: ${{ needs.presubmit-win-build.result }}
+        run: |
+          if [ "$PATH_SKIPPED" = "true" ] && [ "$BUILD_RESULT" = "skipped" ]; then
+            echo "Skipped Presubmit-Win (no Windows-relevant files changed)."
+            exit 0
+          fi
+          if [ "$BUILD_RESULT" = "success" ]; then
+            echo "Presubmit-Win (Build) succeeded."
+            exit 0
+          fi
+          echo "Presubmit-Win (Build) finished with result: $BUILD_RESULT"
+          exit 1
+
+  presubmit-arm64:
+    needs: [gate, presubmit-arm64-build]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.should_skip != 'true' }}
+    # This check is required by name in copy.bara.sky, so keep it exact.
+    name: "Presubmit-Bazel-Windows-ARM64"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Report Windows ARM64 presubmit status
+        shell: bash
+        env:
+          PATH_SKIPPED: ${{ needs.gate.outputs.all_paths_skipped }}
+          BUILD_RESULT: ${{ needs.presubmit-arm64-build.result }}
+        run: |
+          if [ "$PATH_SKIPPED" = "true" ] && [ "$BUILD_RESULT" = "skipped" ]; then
+            echo "Skipped Presubmit-Bazel-Windows-ARM64 (no Windows-relevant files changed)."
+            exit 0
+          fi
+          if [ "$BUILD_RESULT" = "success" ]; then
+            echo "Presubmit-Bazel-Windows-ARM64 (Build) succeeded."
+            exit 0
+          fi
+          echo "Presubmit-Bazel-Windows-ARM64 (Build) finished with result: $BUILD_RESULT"
+          exit 1

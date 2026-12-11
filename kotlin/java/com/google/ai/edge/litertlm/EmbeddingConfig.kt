@@ -19,7 +19,8 @@ package com.google.ai.edge.litertlm
  * Configuration for the LiteRT-LM [EmbeddingEngine].
  *
  * @property modelPath The file path to the `.litertlm` embedding model bundle.
- * @property backend The execution backend for the main text encoder (CPU, GPU, NPU).
+ * @property backend The execution backend for the main text encoder (CPU, GPU, NPU). Defaults to
+ *   `null`, which lets the engine choose: CPU on Android and desktop.
  * @property visionBackend The execution backend for the vision encoder (if model is multimodal).
  * @property audioBackend The execution backend for the audio encoder (if model is multimodal).
  * @property cacheDir Directory for compiled model artifacts and caching.
@@ -31,7 +32,7 @@ data class EmbeddingEngineConfig
 @JvmOverloads
 constructor(
   val modelPath: String? = null,
-  val backend: Backend = Backend.CPU(),
+  val backend: Backend? = null,
   val visionBackend: Backend? = null,
   val audioBackend: Backend? = null,
   val cacheDir: String? = null,

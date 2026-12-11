@@ -455,24 +455,26 @@ describe('litert-sidebar', () => {
       await toggleSettingsPage('experimental');
     });
 
-    it('only blocks CPU text for -gpu.litertlm and shows a non-blocking warning for large models',
+    it('only blocks CPU text for -gpu.litertlm and renders #experimental-note only for CPU memory warnings',
        async () => {
          const textBackend = element.shadowRoot!.querySelector<HTMLSelectElement>(
              '#text-backend')!;
-         const note =
-             element.shadowRoot!.querySelector<HTMLElement>('#experimental-note')!;
+         const textPrecision =
+             element.shadowRoot!.querySelector<HTMLSelectElement>(
+                 '#text-precision')!;
          expect(textBackend.disabled).toBeTrue();
          expect(textBackend.value).toBe('gpu');
          expect(textBackend.getAttribute('title')).toContain('-gpu.litertlm');
+         expect(textBackend.getAttribute('aria-describedby')).toBeNull();
+         expect(textPrecision.getAttribute('aria-describedby')).toBeNull();
          expect(Array.from(textBackend.options).map(o => o.value))
              .toEqual(['gpu', 'cpu']);
-         expect(note.textContent?.trim())
-             .toBe(
-                 'This model\'s text is WebGPU-only (-gpu.litertlm). Use a standard .litertlm for CPU.');
-         expect(note.classList.contains('warning')).toBeFalse();
+         expect(element.shadowRoot!.querySelector('#experimental-note'))
+             .toBeNull();
 
-         // Large standard .litertlm (2.40 GB): NEVER disabled; shows non-blocking
-         // WASM memory warning when CPU text is selected.
+         // Large standard .litertlm (2.40 GB): NEVER disabled; shows tooltip
+         // on GPU without a card, and renders #experimental-note when CPU text
+         // is selected.
          mockSettings.customModels = [{
            name: 'Large Standard',
            filename: 'gemma-3-4b-it.litertlm',
@@ -487,6 +489,9 @@ describe('litert-sidebar', () => {
          expect(textBackend.disabled).toBeFalse();
          expect(textBackend.getAttribute('title'))
              .toContain('2.40 GB may not fit in WASM memory');
+         expect(textBackend.getAttribute('aria-describedby')).toBeNull();
+         expect(element.shadowRoot!.querySelector('#experimental-note'))
+             .toBeNull();
 
          textBackend.value = 'cpu';
          textBackend.dispatchEvent(new Event('change'));
@@ -496,18 +501,20 @@ describe('litert-sidebar', () => {
          element.requestUpdate();
          await element.updateComplete;
          expect(textBackend.disabled).toBeFalse();
-         expect(note.classList.contains('warning')).toBeTrue();
+         const note =
+             element.shadowRoot!.querySelector<HTMLElement>('#experimental-note')!;
+         expect(note).toBeTruthy();
          expect(note.textContent?.trim())
              .toBe(
                  '2.40 GB may not fit in WASM memory (~1.5 GB practical limit); loading may fail.');
-
-         const textPrecision =
-             element.shadowRoot!.querySelector<HTMLSelectElement>(
-                 '#text-precision')!;
+         expect(textBackend.getAttribute('aria-describedby'))
+             .toBe('experimental-note');
+         expect(textPrecision.getAttribute('aria-describedby')).toBeNull();
          expect(textPrecision.disabled).toBeTrue();
          expect(textPrecision.value).toBe('fp32');
 
-         // Unknown-size standard .litertlm: non-warning note noting loading may fail.
+         // Unknown-size standard .litertlm on CPU: no card, no dangling
+         // aria-describedby.
          mockSettings.customModels = [{
            name: 'Unknown Size Standard',
            filename: 'custom-unlisted.litertlm',
@@ -520,12 +527,12 @@ describe('litert-sidebar', () => {
          await element.updateComplete;
 
          expect(textBackend.disabled).toBeFalse();
-         expect(note.classList.contains('warning')).toBeFalse();
-         expect(note.textContent?.trim())
-             .toBe(
-                 'Text CPU runs in WASM (FP32). May not fit in WASM memory (~1.5 GB practical limit); loading may fail.');
+         expect(element.shadowRoot!.querySelector('#experimental-note'))
+             .toBeNull();
+         expect(textBackend.getAttribute('aria-describedby')).toBeNull();
 
-         // Small standard .litertlm (0.95 GB): no warning class.
+         // Small standard .litertlm (0.95 GB) on CPU: no card, no dangling
+         // aria-describedby.
          mockSettings.customModels = [{
            name: 'Small Standard',
            filename: 'gemma-3-1b-it.litertlm',
@@ -538,10 +545,9 @@ describe('litert-sidebar', () => {
          await element.updateComplete;
 
          expect(textBackend.disabled).toBeFalse();
-         expect(note.classList.contains('warning')).toBeFalse();
-         expect(note.textContent?.trim())
-             .toBe(
-                 'Text CPU runs in WASM (FP32; ~1.5 GB practical WASM memory limit).');
+         expect(element.shadowRoot!.querySelector('#experimental-note'))
+             .toBeNull();
+         expect(textBackend.getAttribute('aria-describedby')).toBeNull();
        });
 
     it('updates vision/audio backends and activation precision and resets experimental group',
@@ -587,6 +593,51 @@ describe('litert-sidebar', () => {
          await Promise.resolve();
          expect(mockSettings.resetDefaults)
              .toHaveBeenCalledWith('experimental');
+       });
+
+    it('allows disabling both Vision and Audio without clobbering other settings',
+       async () => {
+         const customModel = {
+           name: 'Custom Model',
+           filename: 'custom.litertlm',
+           path: 'https://example.com/custom.litertlm',
+           size: '1.20 GB',
+         };
+         const localModel = {
+           name: 'Local Model',
+           filename: 'local.litertlm',
+           path: 'local-dir://local.litertlm',
+           size: '0.80 GB',
+         };
+         mockSettings.customModels = [customModel];
+         mockSettings.localDirModels = [localModel];
+         mockSettings.useAutosizedRingbuffers = false;
+         element.requestUpdate();
+         await element.updateComplete;
+
+         const visionBackend =
+             element.shadowRoot!.querySelector<HTMLSelectElement>(
+                 '#vision-backend')!;
+         const audioBackend =
+             element.shadowRoot!.querySelector<HTMLSelectElement>(
+                 '#audio-backend')!;
+
+         visionBackend.value = 'off';
+         visionBackend.dispatchEvent(new Event('change'));
+         element.requestUpdate();
+         await element.updateComplete;
+         expect(mockSettings.visionBackend).toBe('off');
+
+         audioBackend.value = 'off';
+         audioBackend.dispatchEvent(new Event('change'));
+         element.requestUpdate();
+         await element.updateComplete;
+
+         expect(mockSettings.visionBackend).toBe('off');
+         expect(mockSettings.audioBackend).toBe('off');
+         expect(mockSettings.useAutosizedRingbuffers).toBeFalse();
+         expect(mockSettings.customModels).toEqual([customModel]);
+         expect(mockSettings.localDirModels).toEqual([localModel]);
        });
 
     it('surfaces non-default backend badge in Runtime card only when a modality uses CPU',

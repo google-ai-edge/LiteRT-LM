@@ -18,15 +18,18 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/status/status.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "runtime/components/prompt_template.h"
 #include "runtime/conversation/io_types.h"
 #include "runtime/conversation/model_data_processor/gemma3_data_processor.h"
-#include "runtime/util/test_utils.h"  // NOLINT
+#include "runtime/util/test_utils.h"  // IWYU pragma: keep
 
 namespace litert::lm {
 namespace {
 
+using ::testing::HasSubstr;
+using ::testing::status::StatusIs;
 using json = nlohmann::ordered_json;
 
 TEST(PromptUtilsTest, StripBlobsFromTemplateInput_Messages) {
@@ -96,6 +99,68 @@ TEST(PromptUtilsTest, RenderSingleTurnTemplate_DummyUserMessageNormalized) {
                        /*current_is_appending_message=*/false,
                        /*append_message=*/false));
   EXPECT_EQ(result.text, "system:[text:System prompt]|user:|");
+}
+
+TEST(PromptUtilsTest,
+     FillPrefaceForPromptTemplateInputRejectsNonArrayMessages) {
+  ASSERT_OK_AND_ASSIGN(auto processor, Gemma3DataProcessor::Create());
+  // Two pairs of braces construct a JSON object rather than an array of
+  // message objects; this must fail loudly instead of silently dropping the
+  // preface.
+  Preface preface =
+      JsonPreface{.messages = {{"role", "system"}, {"content", "Be concise."}}};
+  PromptTemplateInput tmpl_input;
+  EXPECT_THAT(
+      FillPrefaceForPromptTemplateInput(preface, processor.get(), tmpl_input),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("JsonPreface.messages")));
+}
+
+TEST(PromptUtilsTest,
+     FillPrefaceForPromptTemplateInputRejectsNonObjectMessageElement) {
+  ASSERT_OK_AND_ASSIGN(auto processor, Gemma3DataProcessor::Create());
+  Preface preface = JsonPreface{.messages = json::array({"not an object"})};
+  PromptTemplateInput tmpl_input;
+  EXPECT_THAT(
+      FillPrefaceForPromptTemplateInput(preface, processor.get(), tmpl_input),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("JsonPreface.messages")));
+}
+
+TEST(PromptUtilsTest, FillPrefaceForPromptTemplateInputRejectsNonArrayTools) {
+  ASSERT_OK_AND_ASSIGN(auto processor, Gemma3DataProcessor::Create());
+  Preface preface = JsonPreface{.tools = json::object({{"name", "tool"}})};
+  PromptTemplateInput tmpl_input;
+  EXPECT_THAT(
+      FillPrefaceForPromptTemplateInput(preface, processor.get(), tmpl_input),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("JsonPreface.tools")));
+}
+
+TEST(PromptUtilsTest,
+     FillPrefaceForPromptTemplateInputRejectsNonObjectExtraContext) {
+  ASSERT_OK_AND_ASSIGN(auto processor, Gemma3DataProcessor::Create());
+  Preface preface = JsonPreface{.extra_context = json::array({"bad"})};
+  PromptTemplateInput tmpl_input;
+  EXPECT_THAT(
+      FillPrefaceForPromptTemplateInput(preface, processor.get(), tmpl_input),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("JsonPreface.extra_context")));
+}
+
+TEST(PromptUtilsTest, FillPrefaceForPromptTemplateInputAcceptsValidPreface) {
+  ASSERT_OK_AND_ASSIGN(auto processor, Gemma3DataProcessor::Create());
+  Preface preface = JsonPreface{
+      .messages =
+          json::array({{{"role", "system"}, {"content", "Be concise."}}}),
+      .tools = json::array(),
+      .extra_context = json::object({{"enable_thinking", false}})};
+  PromptTemplateInput tmpl_input;
+  ASSERT_OK(
+      FillPrefaceForPromptTemplateInput(preface, processor.get(), tmpl_input));
+  ASSERT_EQ(tmpl_input.messages.size(), 1);
+  EXPECT_EQ(tmpl_input.messages[0]["role"], "system");
+  EXPECT_EQ(tmpl_input.extra_context["enable_thinking"], false);
 }
 
 }  // namespace

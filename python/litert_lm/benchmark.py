@@ -18,6 +18,7 @@ import dataclasses
 import threading
 
 from . import interfaces
+from ._experimental_flags import ExperimentalFlags
 from ._ffi import _get_lib
 from ._ffi import call_checked
 from ._ffi import create_checked
@@ -48,6 +49,9 @@ class Benchmark(interfaces.AbstractBenchmark):
     # stacklevel=4 skips this method and the dataclass-generated `__init__`.
     warn_enable_speculative_decoding_deprecated(
         self.enable_speculative_decoding, stacklevel=4
+    )
+    self._gpu_enable_metal_residency_set = (
+        ExperimentalFlags.gpu_enable_metal_residency_set
     )
 
   def __enter__(self) -> "Benchmark":
@@ -198,6 +202,13 @@ class Benchmark(interfaces.AbstractBenchmark):
               "litert_lm_engine_settings_set_enable_ynnpack",
               settings,
               self.enable_ynnpack,
+          )
+        if self._gpu_enable_metal_residency_set is not None:
+          call_checked(
+              lib,
+              "litert_lm_engine_settings_set_gpu_enable_metal_residency_set",
+              settings,
+              self._gpu_enable_metal_residency_set,
           )
 
         self._engine_ptr = create_checked(

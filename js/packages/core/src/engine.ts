@@ -15,10 +15,11 @@
  */
 
 import {Cleanup} from './cleanup.js';
-import {Conversation, withoutEndOfTurnFields} from './conversation.js';
-import {ConversationConfig, Message, MessageLike, Preface} from './conversation_config.js';
+import {Conversation, ConversationToolOptions, withoutEndOfTurnFields} from './conversation.js';
+import {ConversationConfig, FunctionTool, Message, MessageLike, Preface} from './conversation_config.js';
+import {attachAsyncDispose} from './disposable.js';
 import {runExclusiveEngineCreation} from './engine_creation.js';
-import {EngineSettings, fillWasmEngineSettingsFromEngineSettings, ResolvedEngineSettings, wasmEngineSettingsToEngineSettings} from './engine_settings.js';
+import {EngineConfig, fillWasmEngineSettingsFromEngineConfig, ResolvedEngineConfig, wasmEngineSettingsToEngineConfig} from './engine_config.js';
 import type {LiteRtLm} from './litertlm_web.js';
 import {getOrLoadGlobalLiteRtLm} from './load_litertlm.js';
 import {EngineModelInput, resolveModelInput} from './model_input.js';
@@ -26,6 +27,7 @@ import {Mutex} from './mutex.js';
 import {Session} from './session.js';
 import {SessionConfig, sessionConfigToWasmSessionConfig} from './session_config.js';
 import {createStreamingModelAssets} from './stream_utils.js';
+import {normalizeTools} from './tool_calling.js';
 import {Backend, Conversation as WasmConversation, ConversationConfig as WasmConversationConfig, Engine as WasmEngine, LiteRtLmWasm, SessionConfig as WasmSessionConfig, unwrapWasmResult, WasmResult} from './wasm_binding_types.js';
 
 const CLOSED_MESSAGE = 'Engine is closed.';
@@ -34,7 +36,7 @@ const CLOSED_MESSAGE = 'Engine is closed.';
  * LiteRT-LM Engine
  */
 export class Engine {
-  readonly settings: ResolvedEngineSettings;
+  readonly settings: ResolvedEngineConfig;
   private isClosed = false;
   private mutexes = {
     executor: new Mutex(),
@@ -43,12 +45,12 @@ export class Engine {
   private constructor(
       private readonly wasm: LiteRtLmWasm,
       private readonly engine: WasmEngine,
-      modelSource: EngineSettings['model'],
+      modelSource: EngineConfig['model'],
       private readonly deleteCallback: () => void,
   ) {
     const wasmEngineSettings = engine.getEngineSettings();
     const settingsWithoutModel =
-        wasmEngineSettingsToEngineSettings(wasmEngineSettings, wasm);
+        wasmEngineSettingsToEngineConfig(wasmEngineSettings, wasm);
     this.settings = {
       ...settingsWithoutModel,
       model: modelSource,
@@ -56,19 +58,19 @@ export class Engine {
     wasmEngineSettings.delete();
   }
 
-  static async create(engineSettings: EngineSettings, inputPromptAsHint = ''):
+  static async create(engineConfig: EngineConfig, inputPromptAsHint = ''):
       Promise<Engine> {
     // Resolve a hf:// URI, which chooses the file before anything is
     // downloaded, outside the engine creation mutex: it makes network requests
     // but doesn't use Wasm, so it shouldn't hold up other engines.
     const [litertlm, model] = await Promise.all([
       getOrLoadGlobalLiteRtLm(),
-      resolveModelInput(engineSettings.model, engineSettings.backend),
+      resolveModelInput(engineConfig.model, engineConfig.backend),
     ]);
     return runExclusiveEngineCreation(
         litertlm.liteRtLmWasm,
         () => Engine.createExclusive(
-            litertlm, engineSettings, model, inputPromptAsHint));
+            litertlm, engineConfig, model, inputPromptAsHint));
   }
 
   /**
@@ -76,14 +78,14 @@ export class Engine {
    * mutex (see `runExclusiveEngineCreation`).
    */
   private static async createExclusive(
-      litertlm: LiteRtLm, engineSettings: EngineSettings,
+      litertlm: LiteRtLm, engineSettings: EngineConfig,
       model: EngineModelInput, inputPromptAsHint: string): Promise<Engine> {
     const wasm = litertlm.liteRtLmWasm;
     // Default to GPU if not specified.
     const backend = engineSettings.backend ?? Backend.GPU;
     engineSettings = {...engineSettings, backend};
 
-    const samplerBackend = engineSettings.mainExecutorSettings?.samplerBackend;
+    const samplerBackend = engineSettings.samplerBackend;
     const visionBackend = engineSettings.visionBackend;
     const audioBackend = engineSettings.audioBackend;
     if (backend === Backend.GPU || backend === Backend.GPU_ARTISAN ||
@@ -121,7 +123,7 @@ export class Engine {
           wasmEngineSettings.getMutableMainExecutorSettings().getBackend().value;
       model.checkBackend(resolvedBackend);
 
-      fillWasmEngineSettingsFromEngineSettings(
+      fillWasmEngineSettingsFromEngineConfig(
           wasmEngineSettings, engineSettings, resolvedBackend, wasm);
       wasmEngineSettings.setParallelFileSectionLoading(false);
       wasmEngineSettings.setSingleThreadedExecution(true);
@@ -190,10 +192,14 @@ export class Engine {
       }
       let wasmConfigResult: WasmResult<WasmConversationConfig>;
       let wasmSessionConfig: WasmSessionConfig|undefined;
+      let toolOptions: ConversationToolOptions|undefined;
 
       if (config) {
         const resolvedSessionConfig = resolveConversationSessionConfig(config);
-        const preface = resolveConversationPreface(config);
+        const resolvedTools = resolveConversationTools(config);
+        toolOptions = resolvedTools.toolOptions;
+        const preface =
+            resolveConversationPreface(config, resolvedTools.declarations);
         wasmSessionConfig = sessionConfigToWasmSessionConfig(
             this.withDefaultModalities(resolvedSessionConfig), this.wasm);
         const prefaceJson = preface ? JSON.stringify(preface) : '';
@@ -221,7 +227,7 @@ export class Engine {
 
       return new Conversation(
           wasmConversation, this.engine, this.mutexes,
-          this.settings.maxVisionTokensPerImage ?? 0);
+          this.settings.maxVisionTokensPerImage ?? 0, toolOptions);
     });
   }
 
@@ -233,7 +239,15 @@ export class Engine {
       this.deleteCallback();
     });
   }
+
+  /**
+   * Async disposal hook delegating to `close()`. Attached at runtime only when
+   * `Symbol.asyncDispose` is supported by the environment.
+   */
+  declare [Symbol.asyncDispose]: () => Promise<void>;
 }
+
+attachAsyncDispose(Engine);
 
 function resolveConversationSessionConfig(config: ConversationConfig):
     SessionConfig {
@@ -257,8 +271,41 @@ function toSystemMessage(systemMessage: MessageLike): Message {
   return {...withoutEndOfTurnFields(systemMessage), role: 'system'};
 }
 
-function resolveConversationPreface(config: ConversationConfig):
-    Preface|undefined {
+function resolveConversationTools(config: ConversationConfig): {
+  declarations: FunctionTool[]|undefined;
+  toolOptions: ConversationToolOptions|undefined;
+} {
+  if (config.tools !== undefined && config.preface?.tools !== undefined) {
+    throw new Error(
+        'Provide either ConversationConfig.tools or ' +
+        'ConversationConfig.preface.tools, not both.');
+  }
+  if (config.tools === undefined && config.preface?.tools !== undefined &&
+      config.automaticToolCalling === true) {
+    throw new Error(
+        'ConversationConfig.automaticToolCalling requires tools to be ' +
+        'provided via ConversationConfig.tools, not ' +
+        'ConversationConfig.preface.tools.');
+  }
+  if (config.tools === undefined) {
+    return {declarations: undefined, toolOptions: undefined};
+  }
+  const automaticToolCalling = config.automaticToolCalling ?? true;
+  const {declarations, executableTools} =
+      normalizeTools(config.tools, automaticToolCalling);
+  return {
+    declarations: declarations.length > 0 ? declarations : undefined,
+    toolOptions: automaticToolCalling ? {
+      tools: executableTools,
+      automaticToolCalling: true,
+    } :
+                                        undefined,
+  };
+}
+
+function resolveConversationPreface(
+    config: ConversationConfig,
+    toolDeclarations?: FunctionTool[]): Preface|undefined {
   if (config.initialMessages !== undefined &&
       config.preface?.messages !== undefined) {
     throw new Error(
@@ -283,12 +330,14 @@ function resolveConversationPreface(config: ConversationConfig):
                          [systemMessage]) :
       cleanedMessages;
 
-  if (!config.preface && messages === undefined) {
+  if (!config.preface && messages === undefined &&
+      toolDeclarations === undefined) {
     return undefined;
   }
   return {
     ...config.preface,
     ...(messages !== undefined ? {messages} : {}),
+    ...(toolDeclarations !== undefined ? {tools: toolDeclarations} : {}),
   };
 }
 

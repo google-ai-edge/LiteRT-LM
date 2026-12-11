@@ -529,17 +529,15 @@ absl::StatusOr<std::unique_ptr<LlmLiteRtVerifier>> LlmLiteRtVerifier::Create(
     EmbeddingLookupManager* embedding_lookup,
     EmbeddingLookupManager* per_layer_embedding_lookup,
     const proto::ExecutorMetadata* executor_metadata, PassRunner pass_runner) {
-  const ActivationDataType activation_data_type =
-      executor_settings.GetActivationDataType().value_or(
-          ActivationDataType::FLOAT16);
   const Backend backend = executor_settings.GetBackend();
   // The sampler factory has no NPU sampler; GetSamplerBackend() falls back to
   // the CPU sampler there unless a sampler backend is configured explicitly.
   ABSL_ASSIGN_OR_RETURN(const Backend sampler_backend,
                         GetSamplerBackend(executor_settings));
-  const bool use_fp16_precision =
-      backend == Backend::GPU &&
-      activation_data_type == ActivationDataType::FLOAT16;
+  // Like the static executor, keep the logits in fp32 unless a GPU sampler
+  // reads them: the GPU writes fp32 logits when the sampler runs on the CPU.
+  const bool use_fp16_precision = executor_settings.UsesGpuFp16Buffers() &&
+                                  sampler_backend == Backend::GPU;
 
   LITERT_ASSIGN_OR_RETURN(SimpleSignature signature,
                           base_model.FindSignature(signature_key));
@@ -626,10 +624,16 @@ absl::StatusOr<std::unique_ptr<LlmLiteRtVerifier>> LlmLiteRtVerifier::Create(
 
   // On NVIDIA's TensorRT-RTX backend (Backend::NPU) the argmax runs on the
   // device next to the logits; elsewhere this is CreateSampler().
-  ABSL_ASSIGN_OR_RETURN(
-      auto sampler, CreateMtpGreedySampler(
-                        backend, /*batch_size=*/1, GreedySamplerParams(), env,
-                        /*sequence_size=*/width, vocab_size, logits_data_type));
+  std::unique_ptr<Sampler> sampler;
+  if (executor_settings.GetSamplerFactoryForTesting()) {
+    sampler = executor_settings.GetSamplerFactoryForTesting()(
+        logits_data_type, logits->second, input_buffers);
+  } else {
+    ABSL_ASSIGN_OR_RETURN(
+        sampler, CreateMtpGreedySampler(
+                     backend, /*batch_size=*/1, GreedySamplerParams(), env,
+                     /*sequence_size=*/width, vocab_size, logits_data_type));
+  }
   LITERT_ASSIGN_OR_RETURN(auto id_tensor,
                           CreateTensorBuffer<int32_t>({1, width}));
   if (signatures.input_tokens.empty()) {
@@ -683,12 +687,16 @@ absl::StatusOr<std::unique_ptr<LlmLiteRtVerifier>> LlmLiteRtVerifier::Create(
       return absl::OkStatus();
     };
   }
+  auto attn_params = GetAttentionMaskParams(executor_metadata);
+  // Give the fp16-safe mask value only with fp16 with fp32 accumulation; the
+  // mask value for every other activation type stays as it was.
+  attn_params.use_fp16_mask_value =
+      executor_settings.UsesGpuFp16WithFp32Accum();
   return absl::WrapUnique(new LlmLiteRtVerifier(
       env, std::move(signature), std::move(pass_runner), embedding_lookup,
       per_layer_embedding_lookup, width, vocab_size, pad_token_id,
-      std::move(signatures), GetAttentionMaskParams(executor_metadata),
-      logits_data_type, sampler_backend, std::move(sampler),
-      std::move(mask_runner), std::move(output_buffers),
+      std::move(signatures), attn_params, logits_data_type, sampler_backend,
+      std::move(sampler), std::move(mask_runner), std::move(output_buffers),
       std::move(active_input_buffers), std::move(active_output_buffers),
       std::move(id_tensor)));
 }
@@ -722,14 +730,14 @@ absl::Status LlmLiteRtVerifier::Run(
   if (signatures_.input_attn_mask.has_value()) {
     auto& mask_buf = active_input_buffers_[*signatures_.input_attn_mask];
     ABSL_RETURN_IF_ERROR(InitializeAndFillAttentionMask(
-        mask_buf, /*is_f16=*/false,
+        mask_buf, attn_params_.use_fp16_mask_value,
         /*start_timestep=*/position,
         /*steps=*/num_tokens, attn_params_.global_type));
   }
   if (signatures_.input_attn_mask_local.has_value()) {
     auto& mask_buf = active_input_buffers_[*signatures_.input_attn_mask_local];
     ABSL_RETURN_IF_ERROR(InitializeAndFillAttentionMask(
-        mask_buf, /*is_f16=*/false,
+        mask_buf, attn_params_.use_fp16_mask_value,
         /*start_timestep=*/position,
         /*steps=*/num_tokens, attn_params_.local_type,
         /*token_ids=*/std::nullopt, attn_params_.sliding_window_size,

@@ -43,6 +43,15 @@ const files = [
 ];
 
 const destDir = path.resolve(__dirname, '../wasm');
+
+// The model cache's Wasm module is imported by the TypeScript sources, so it
+// goes next to its type declarations rather than in wasm/.
+const modelCacheWasmFile = 'model_cache_wasm.js';
+const modelCacheWasmUrl = `https://cdn.jsdelivr.net/npm/@litert-lm/core@` +
+    `${version}/dist/model_cache/cpp/${modelCacheWasmFile}`;
+const modelCacheWasmDestDir =
+    path.resolve(__dirname, '../src/model_cache/cpp');
+
 if (!fs.existsSync(destDir)) {
   fs.mkdirSync(destDir, { recursive: true });
 }
@@ -93,6 +102,12 @@ const req = https.request(checkUrl, { method: 'HEAD' }, (res) => {
     console.log(`[Prebuild] Downloading ${file} from CDN...`);
     downloadFile(url, destPath, file);
   }
+
+  console.log(`[Prebuild] Downloading ${modelCacheWasmFile} from CDN...`);
+  downloadFile(
+      modelCacheWasmUrl,
+      path.resolve(modelCacheWasmDestDir, modelCacheWasmFile),
+      modelCacheWasmFile);
 });
 
 req.on('error', (err) => {

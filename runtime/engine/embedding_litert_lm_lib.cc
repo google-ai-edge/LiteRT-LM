@@ -330,8 +330,9 @@ absl::Status SetEmbeddingFlag(EmbeddingLiteRtLmSettings* settings,
   } else if (name == "num_warmup" || name == "num_iterations" ||
              name == "min_input_length" || name == "max_input_length" ||
              name == "benchmark_prefill_tokens" ||
-             name == "visual_token_budget" || name == "num_cpu_threads" ||
-             name == "output_size") {
+             name == "visual_token_budget" ||
+             name == "min_vision_tokens_per_image" ||
+             name == "num_cpu_threads" || name == "output_size") {
     int parsed = 0;
     if (!absl::SimpleAtoi(value, &parsed)) {
       return absl::InvalidArgumentError(
@@ -349,6 +350,8 @@ absl::Status SetEmbeddingFlag(EmbeddingLiteRtLmSettings* settings,
       settings->benchmark_prefill_tokens = parsed;
     } else if (name == "visual_token_budget") {
       settings->visual_token_budget = parsed;
+    } else if (name == "min_vision_tokens_per_image") {
+      settings->min_vision_tokens_per_image = parsed;
     } else if (name == "output_size") {
       settings->output_size = parsed;
     } else {
@@ -514,6 +517,12 @@ absl::Status RunEmbedding(const EmbeddingLiteRtLmSettings& run_settings,
   const int visual_token_budget = run_settings.visual_token_budget;
   if (visual_token_budget > 0) {
     settings.SetVisionTokensPerImage(visual_token_budget);
+  }
+
+  const int min_vision_tokens_per_image =
+      run_settings.min_vision_tokens_per_image;
+  if (min_vision_tokens_per_image >= 0) {
+    settings.SetMinVisionTokensPerImage(min_vision_tokens_per_image);
   }
 
   const int max_input_length = run_settings.max_input_length;

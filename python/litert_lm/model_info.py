@@ -78,7 +78,14 @@ from . import interfaces
 
 @dataclasses.dataclass(frozen=True)
 class SupportedModalities:
-  """Modalities supported by the model."""
+  """Modalities supported by the model.
+
+  Attributes:
+    text: Whether the model accepts text input.
+    vision: Whether the model accepts image input.
+    audio: Whether the model accepts audio input.
+    video: Whether the model accepts video input.
+  """
 
   text: bool
   vision: bool
@@ -266,9 +273,11 @@ class ModelInfo:
       self._handle = None
 
   def __enter__(self) -> ModelInfo:
+    """Returns the model info, to use it as a context manager."""
     return self
 
   def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+    """Closes the model info loader."""
     self.close()
 
   def __del__(self) -> None:

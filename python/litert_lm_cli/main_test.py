@@ -354,26 +354,44 @@ class MainTest(absltest.TestCase):
     )
     mock_engine = mock_engine_cls.return_value
     mock_engine.__enter__.return_value = mock_engine
+    residency_at_creation = []
+    mock_engine_cls.side_effect = lambda *args, **kwargs: (
+        residency_at_creation.append(
+            litert_lm.ExperimentalFlags.gpu_enable_metal_residency_set
+        ),
+        unittest.mock.DEFAULT,
+    )[1]
 
     cfg_json = (
         '{"models": {"my-model": {"head_chunked_attention_mib": 512,'
-        ' "kv_cache_type": "INT8"}}}'
+        ' "kv_cache_type": "INT8", "gpu_enable_metal_residency_set": true}}}'
     )
     runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("cfg.json", "w", encoding="utf-8") as f:
         f.write(cfg_json)
 
-      for extra_flags, expected_mib, expected_kv_cache_type in (
-          ([], 512, litert_lm.KvCacheType.INT8),
+      for (
+          extra_flags,
+          expected_mib,
+          expected_kv_cache_type,
+          expected_residency_set,
+      ) in (
+          ([], 512, litert_lm.KvCacheType.INT8, True),
           (
-              ["--head-chunked-attention-mib=0", "--kv-cache-type=DEFAULT"],
+              [
+                  "--head-chunked-attention-mib=0",
+                  "--kv-cache-type=DEFAULT",
+                  "--gpu-enable-metal-residency-set=false",
+              ],
               0,
               litert_lm.KvCacheType.DEFAULT,
+              False,
           ),
       ):
         with self.subTest(extra_flags=extra_flags):
           mock_engine_cls.reset_mock()
+          residency_at_creation.clear()
           common.config._clear_cache()  # pylint: disable=protected-access
           args = [
               "run",
@@ -396,6 +414,11 @@ class MainTest(absltest.TestCase):
           self.assertEqual(
               engine_kwargs["kv_cache_type"], expected_kv_cache_type
           )
+          # The flag is set only while the Engine is created.
+          self.assertEqual(residency_at_creation, [expected_residency_set])
+          self.assertIsNone(
+              litert_lm.ExperimentalFlags.gpu_enable_metal_residency_set
+          )
 
   def test_benchmark_gpu_artisan_flags_and_config_forwarding(self):
     self._setup_mock_model(is_gpu_artisan=True)
@@ -412,29 +435,44 @@ class MainTest(absltest.TestCase):
         last_decode_token_count=10,
         last_decode_tokens_per_second=50.0,
     )
+    residency_at_creation = []
+    mock_benchmark_cls.side_effect = lambda *args, **kwargs: (
+        residency_at_creation.append(
+            litert_lm.ExperimentalFlags.gpu_enable_metal_residency_set
+        ),
+        unittest.mock.DEFAULT,
+    )[1]
 
     cfg_json = (
         '{"models": {"my-model": {"head_chunked_attention_mib": 256,'
-        ' "kv_cache_type": "INT8"}}}'
+        ' "kv_cache_type": "INT8", "gpu_enable_metal_residency_set": true}}}'
     )
     runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("cfg.json", "w", encoding="utf-8") as f:
         f.write(cfg_json)
 
-      for extra_flags, expected_mib, expected_kv_cache_type in (
-          ([], 256, litert_lm.KvCacheType.INT8),
+      for (
+          extra_flags,
+          expected_mib,
+          expected_kv_cache_type,
+          expected_residency_set,
+      ) in (
+          ([], 256, litert_lm.KvCacheType.INT8, True),
           (
               [
                   "--head-chunked-attention-mib=-1",
                   "--kv-cache-type=default",
+                  "--gpu-enable-metal-residency-set=false",
               ],
               -1,
               litert_lm.KvCacheType.DEFAULT,
+              False,
           ),
       ):
         with self.subTest(extra_flags=extra_flags):
           mock_benchmark_cls.reset_mock()
+          residency_at_creation.clear()
           common.config._clear_cache()  # pylint: disable=protected-access
           args = [
               "benchmark",
@@ -456,6 +494,11 @@ class MainTest(absltest.TestCase):
           )
           self.assertEqual(
               benchmark_kwargs["kv_cache_type"], expected_kv_cache_type
+          )
+          # The flag is set only while the Benchmark is created.
+          self.assertEqual(residency_at_creation, [expected_residency_set])
+          self.assertIsNone(
+              litert_lm.ExperimentalFlags.gpu_enable_metal_residency_set
           )
 
   def test_kv_cache_type_int8_warns_and_continues_on_non_artisan_model(self):

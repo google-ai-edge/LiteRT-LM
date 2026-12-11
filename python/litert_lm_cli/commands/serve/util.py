@@ -27,6 +27,7 @@ import click
 import litert_lm
 from litert_lm_cli import common
 from litert_lm_cli import model
+
 try:
   # PyPI: litert-lm-builder bundles the protos under its own package.
   from litert_lm_builder.runtime.proto import llm_metadata_pb2
@@ -290,26 +291,32 @@ def get_or_initialize_server_engine(
       None, m, "head_chunked_attention_mib"
   )
   kv_cache_type = model.resolve_kv_cache_type(None, m, resolved_backend)
+  gpu_enable_metal_residency_set = model.resolve_config_option(
+      None, m, "gpu_enable_metal_residency_set"
+  )
 
   click.echo(
       click.style(f"Initializing engine for model: {m.model_path}", fg="cyan")
   )
-  engine = litert_lm.Engine(
-      m.model_path,
-      backend=resolved_backend,  # pyrefly: ignore[bad-argument-type]
-      max_num_tokens=resolved_max_num_tokens,
-      vision_backend=vision_backend,
-      audio_backend=audio_backend,
-      cache_dir=cache_dir_val,
-      speculative_decoding_config=model.speculative_decoding_config_from_mode(
-          speculative_decoding
-      ),
-      activation_data_type=activation_data_type,
-      enable_benchmark=True,
-      use_ringbuffers_local_attention=True,
-      head_chunked_attention_mib=head_chunked_attention_mib,
-      kv_cache_type=kv_cache_type,
-  )
+  with model.gpu_enable_metal_residency_set_override(
+      gpu_enable_metal_residency_set
+  ):
+    engine = litert_lm.Engine(
+        m.model_path,
+        backend=resolved_backend,  # pyrefly: ignore[bad-argument-type]
+        max_num_tokens=resolved_max_num_tokens,
+        vision_backend=vision_backend,
+        audio_backend=audio_backend,
+        cache_dir=cache_dir_val,
+        speculative_decoding_config=model.speculative_decoding_config_from_mode(
+            speculative_decoding
+        ),
+        activation_data_type=activation_data_type,
+        enable_benchmark=True,
+        use_ringbuffers_local_attention=True,
+        head_chunked_attention_mib=head_chunked_attention_mib,
+        kv_cache_type=kv_cache_type,
+    )
   engine.__enter__()
   server.litert_lm_engine = engine
   server.model_id = model_id
@@ -429,6 +436,43 @@ def get_or_initialize_server_embedding_engine(
   return engine
 
 
+def _normalize_cache_message(msg: Any) -> Any:
+  """Normalizes an assistant message for conversation cache key comparison.
+
+  OpenAI clients commonly strip leading/trailing whitespace from assistant
+  content (such as newlines emitted between a thinking block and a tool call),
+  and translate empty assistant text as `""` while the server saves `None`.
+  Normalizing assistant messages prevents those formatting differences from
+  invalidating the cached conversation KV state.
+
+  Args:
+    msg: A translated conversation message dictionary (or non-dict passthrough).
+
+  Returns:
+    A normalized copy of `msg` for assistant messages, or `msg` unchanged for
+    other roles and non-dict inputs.
+  """
+  if not isinstance(msg, dict) or msg.get("role") != "assistant":
+    return msg
+  normalized = dict(msg)
+  content = normalized.get("content")
+  if isinstance(content, str):
+    content = content.strip()
+  if normalized.get("tool_calls"):
+    if content:
+      normalized["content"] = content
+    else:
+      normalized.pop("content", None)
+  elif content is None or isinstance(content, str):
+    normalized["content"] = content or ""
+  return normalized
+
+
+def _normalize_cache_messages(messages: list[Any]) -> list[Any]:
+  """Normalizes a list of conversation messages for cache key comparison."""
+  return [_normalize_cache_message(m) for m in messages]
+
+
 @contextlib.contextmanager
 def get_or_create_server_conversation(
     server: Any,
@@ -469,7 +513,7 @@ def get_or_create_server_conversation(
   """
   cache_server = server if isinstance(server, LiteRTLMServer) else None
   cache_key = (
-      context_messages,
+      _normalize_cache_messages(context_messages),
       tools,
       sampler_config,
       thinking_config,
@@ -526,7 +570,9 @@ def get_or_create_server_conversation(
     if cache_server is not None:
       if saved_assistant[0] is not None:
         cache_server.conversation_cache_key = (
-            [*context_messages, prompt, saved_assistant[0]],
+            _normalize_cache_messages(
+                [*context_messages, prompt, saved_assistant[0]]
+            ),
             tools,
             sampler_config,
             thinking_config,

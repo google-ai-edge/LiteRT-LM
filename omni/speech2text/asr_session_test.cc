@@ -14,7 +14,10 @@
 
 #include "omni/speech2text/asr_session.h"
 
+#include <filesystem>  // NOLINT: Required for temp test file.
+#include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -22,15 +25,20 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/base/log_severity.h"  // from @com_google_absl
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/log/scoped_mock_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/synchronization/notification.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/litert_common.h"  // from @litert
+#include "litert/c/options/litert_gpu_options.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/stage.h"
 #include "omni/multi_staged_session.h"
@@ -41,11 +49,18 @@
 #include "omni/speech2text/audio_source.h"
 #include "omni/speech2text/detokenizer.h"
 #include "omni/speech2text/levenshtein_text_merger.h"
+#include "omni/speech2text/moonshine.h"
+#include "omni/speech2text/parakeet_ctc.h"
+#include "omni/speech2text/parakeet_tdt.h"
 #include "omni/speech2text/speech_recognizer.h"
+#include "omni/speech2text/tinygemma_asr.h"
 #include "omni/speech2text/whisper.h"
 #include "runtime/components/model_resources.h"
+#include "runtime/engine/engine_settings.h"
+#include "runtime/executor/executor_settings_base.h"
 #include "runtime/framework/threadpool.h"
 #include "runtime/proto/speech2text_metadata.pb.h"
+#include "runtime/proto/speech2text_model_type.pb.h"
 #include "runtime/proto/speech2text_session_config.pb.h"
 #include "support/tokenizer/tokenizer.h"
 #include "support/util/test_utils.h"  // IWYU pragma: keep
@@ -67,7 +82,9 @@ class AsrSessionTest : public ::testing::Test {
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::testing::_;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 using ::testing::IsSupersetOf;
 
 TEST_F(AsrSessionTest, AllDefaultModelsAreRegistered) {
@@ -823,6 +840,488 @@ TEST_F(AsrSessionTest, WarmStartIsDisabledForLevenshteinTextMerger) {
   ASSERT_OK_AND_ASSIGN(OmniSession::Output out, session->ProcessNext());
   ASSERT_TRUE(std::holds_alternative<TextOutput>(out));
   EXPECT_EQ(std::get<TextOutput>(out).unconfirmed_text, "w_1 w_2");
+}
+
+TEST_F(AsrSessionTest,
+       ParakeetCtcDefaultsToFp16AndMoonshineDefaultsToFp16Fp32Accum) {
+  auto make_gpu_fp16_options = []() -> ::litert::Options {
+    auto opts = ::litert::Options::Create();
+    EXPECT_TRUE(opts.HasValue());
+    auto gpu_opts = opts->GetOptions<::litert::GpuOptions>();
+    EXPECT_TRUE(gpu_opts.HasValue());
+    EXPECT_TRUE(gpu_opts->SetPrecision(::litert::GpuOptions::Precision::kFp16)
+                    .HasValue());
+    return std::move(*opts);
+  };
+  auto read_precision = [](::litert::Options& opts) {
+    auto gpu_opts = opts.GetGpuOptions();
+    EXPECT_TRUE(gpu_opts.HasValue());
+    LiteRtDelegatePrecision precision = kLiteRtDelegatePrecisionDefault;
+    EXPECT_EQ(LrtGetGpuAcceleratorCompilationOptionsPrecision(&precision,
+                                                              gpu_opts->Get()),
+              kLiteRtStatusOk);
+    return precision;
+  };
+
+  OmniEngine::Settings gpu_settings;
+  gpu_settings.backend = OmniEngine::Settings::Backend::kGpu;
+
+  OmniEngine::Settings cpu_settings;
+  cpu_settings.backend = OmniEngine::Settings::Backend::kCpu;
+
+  ::litert::Options parakeet_gpu_opts = make_gpu_fp16_options();
+  EXPECT_OK(ConfigureParakeetCtcGpuOptionsForTesting(gpu_settings,
+                                                     parakeet_gpu_opts));
+  EXPECT_EQ(read_precision(parakeet_gpu_opts), kLiteRtDelegatePrecisionFp16);
+
+  OmniEngine::Settings gpu_fp32_settings = gpu_settings;
+  gpu_fp32_settings.gpu_precision = ::litert::GpuOptions::Precision::kFp32;
+  ::litert::Options parakeet_fp32_opts = make_gpu_fp16_options();
+  EXPECT_OK(ConfigureParakeetCtcGpuOptionsForTesting(gpu_fp32_settings,
+                                                     parakeet_fp32_opts));
+  EXPECT_EQ(read_precision(parakeet_fp32_opts), kLiteRtDelegatePrecisionFp32);
+
+  ::litert::Options parakeet_cpu_opts = make_gpu_fp16_options();
+  EXPECT_OK(ConfigureParakeetCtcGpuOptionsForTesting(cpu_settings,
+                                                     parakeet_cpu_opts));
+  EXPECT_EQ(read_precision(parakeet_cpu_opts), kLiteRtDelegatePrecisionFp16);
+
+  ::litert::Options moonshine_gpu_opts = make_gpu_fp16_options();
+  EXPECT_OK(
+      ConfigureMoonshineGpuOptionsForTesting(gpu_settings, moonshine_gpu_opts));
+  EXPECT_EQ(read_precision(moonshine_gpu_opts),
+            kLiteRtDelegatePrecisionFp16WithFp32Accum);
+
+  ::litert::Options moonshine_cpu_opts = make_gpu_fp16_options();
+  EXPECT_OK(
+      ConfigureMoonshineGpuOptionsForTesting(cpu_settings, moonshine_cpu_opts));
+  EXPECT_EQ(read_precision(moonshine_cpu_opts), kLiteRtDelegatePrecisionFp16);
+
+  // Explicit `gpu_precision` overrides the default on GPU.
+  OmniEngine::Settings gpu_fp16_accum_settings = gpu_settings;
+  gpu_fp16_accum_settings.gpu_precision =
+      ::litert::GpuOptions::Precision::kFp16WithFp32Accum;
+  ::litert::Options parakeet_override_opts = make_gpu_fp16_options();
+  EXPECT_OK(ConfigureParakeetCtcGpuOptionsForTesting(gpu_fp16_accum_settings,
+                                                     parakeet_override_opts));
+  EXPECT_EQ(read_precision(parakeet_override_opts),
+            kLiteRtDelegatePrecisionFp16WithFp32Accum);
+
+  OmniEngine::Settings gpu_fp16_settings = gpu_settings;
+  gpu_fp16_settings.gpu_precision = ::litert::GpuOptions::Precision::kFp16;
+  ::litert::Options moonshine_override_opts = make_gpu_fp16_options();
+  EXPECT_OK(ConfigureMoonshineGpuOptionsForTesting(gpu_fp16_settings,
+                                                   moonshine_override_opts));
+  EXPECT_EQ(read_precision(moonshine_override_opts),
+            kLiteRtDelegatePrecisionFp16);
+
+  // Precedence: flag > `EffectiveGpuPrecision(settings)` > metadata > default.
+  lm::proto::Speech2TextMetadata parakeet_meta;
+  parakeet_meta.mutable_asr_model_type()->mutable_parakeet()->set_gpu_precision(
+      "fp32");
+  // Metadata overrides the model default when `settings` has no override.
+  ::litert::Options parakeet_meta_opts = make_gpu_fp16_options();
+  EXPECT_OK(ConfigureParakeetCtcGpuOptionsForTesting(
+      gpu_settings, parakeet_meta_opts, &parakeet_meta));
+  EXPECT_EQ(read_precision(parakeet_meta_opts), kLiteRtDelegatePrecisionFp32);
+
+  // Runtime `EffectiveGpuPrecision(settings)` overrides embedded metadata.
+  ::litert::Options parakeet_settings_opts = make_gpu_fp16_options();
+  EXPECT_OK(ConfigureParakeetCtcGpuOptionsForTesting(
+      gpu_fp16_accum_settings, parakeet_settings_opts, &parakeet_meta));
+  EXPECT_EQ(read_precision(parakeet_settings_opts),
+            kLiteRtDelegatePrecisionFp16WithFp32Accum);
+
+  // CLI flag overrides both `EffectiveGpuPrecision(settings)` and metadata.
+  ::litert::Options parakeet_flag_opts = make_gpu_fp16_options();
+  EXPECT_OK(ConfigureParakeetCtcGpuOptionsForTesting(
+      gpu_fp16_accum_settings, parakeet_flag_opts, &parakeet_meta,
+      /*flag_gpu_precision=*/"fp16"));
+  EXPECT_EQ(read_precision(parakeet_flag_opts), kLiteRtDelegatePrecisionFp16);
+
+  EXPECT_THAT(
+      ConfigureParakeetCtcGpuOptionsForTesting(gpu_settings, parakeet_flag_opts,
+                                               nullptr, "bad_precision"),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  lm::proto::Speech2TextMetadata bad_parakeet_meta;
+  bad_parakeet_meta.mutable_asr_model_type()
+      ->mutable_parakeet()
+      ->set_gpu_precision("bad_precision");
+  EXPECT_THAT(ConfigureParakeetCtcGpuOptionsForTesting(
+                  gpu_settings, parakeet_flag_opts, &bad_parakeet_meta),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  lm::proto::Speech2TextMetadata moonshine_meta;
+  moonshine_meta.mutable_asr_model_type()
+      ->mutable_moonshine()
+      ->set_gpu_precision("fp32");
+  // Metadata overrides the model default when `settings` has no override.
+  ::litert::Options moonshine_meta_opts = make_gpu_fp16_options();
+  EXPECT_OK(ConfigureMoonshineGpuOptionsForTesting(
+      gpu_settings, moonshine_meta_opts, &moonshine_meta));
+  EXPECT_EQ(read_precision(moonshine_meta_opts), kLiteRtDelegatePrecisionFp32);
+
+  // Runtime `EffectiveGpuPrecision(settings)` overrides embedded metadata.
+  ::litert::Options moonshine_settings_opts = make_gpu_fp16_options();
+  EXPECT_OK(ConfigureMoonshineGpuOptionsForTesting(
+      gpu_fp16_settings, moonshine_settings_opts, &moonshine_meta));
+  EXPECT_EQ(read_precision(moonshine_settings_opts),
+            kLiteRtDelegatePrecisionFp16);
+
+  // Legacy deprecated `settings.force_fp32_on_gpu` also overrides metadata.
+  {
+    OmniEngine::Settings legacy_fp32_settings = gpu_settings;
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    legacy_fp32_settings.force_fp32_on_gpu = true;
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    lm::proto::Speech2TextMetadata moonshine_fp16_meta;
+    moonshine_fp16_meta.mutable_asr_model_type()
+        ->mutable_moonshine()
+        ->set_gpu_precision("fp16");
+    ::litert::Options legacy_opts = make_gpu_fp16_options();
+    EXPECT_OK(ConfigureMoonshineGpuOptionsForTesting(
+        legacy_fp32_settings, legacy_opts, &moonshine_fp16_meta));
+    EXPECT_EQ(read_precision(legacy_opts), kLiteRtDelegatePrecisionFp32);
+  }
+
+  // CLI flag overrides both `EffectiveGpuPrecision(settings)` and metadata.
+  ::litert::Options moonshine_flag_opts = make_gpu_fp16_options();
+  EXPECT_OK(ConfigureMoonshineGpuOptionsForTesting(
+      gpu_fp16_settings, moonshine_flag_opts, &moonshine_meta,
+      /*flag_gpu_precision=*/"fp32"));
+  EXPECT_EQ(read_precision(moonshine_flag_opts), kLiteRtDelegatePrecisionFp32);
+
+  EXPECT_THAT(
+      ConfigureMoonshineGpuOptionsForTesting(gpu_settings, moonshine_flag_opts,
+                                             nullptr, "bad_precision"),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  lm::proto::Speech2TextMetadata bad_moonshine_meta;
+  bad_moonshine_meta.mutable_asr_model_type()
+      ->mutable_moonshine()
+      ->set_gpu_precision("bad_precision");
+  EXPECT_THAT(ConfigureMoonshineGpuOptionsForTesting(
+                  gpu_settings, moonshine_flag_opts, &bad_moonshine_meta),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(AsrSessionTest, ParakeetTdtGpuPrecisionPrecedence) {
+  auto make_gpu_fp16_options = []() -> ::litert::Options {
+    auto opts = ::litert::Options::Create();
+    EXPECT_TRUE(opts.HasValue());
+    auto gpu_opts = opts->GetOptions<::litert::GpuOptions>();
+    EXPECT_TRUE(gpu_opts.HasValue());
+    EXPECT_TRUE(gpu_opts->SetPrecision(::litert::GpuOptions::Precision::kFp16)
+                    .HasValue());
+    return std::move(*opts);
+  };
+  auto read_precision = [](::litert::Options& opts) {
+    auto gpu_opts = opts.GetGpuOptions();
+    EXPECT_TRUE(gpu_opts.HasValue());
+    LiteRtDelegatePrecision precision = kLiteRtDelegatePrecisionDefault;
+    EXPECT_EQ(LrtGetGpuAcceleratorCompilationOptionsPrecision(&precision,
+                                                              gpu_opts->Get()),
+              kLiteRtStatusOk);
+    return precision;
+  };
+
+  OmniEngine::Settings gpu_settings;
+  gpu_settings.backend = OmniEngine::Settings::Backend::kGpu;
+
+  OmniEngine::Settings cpu_settings;
+  cpu_settings.backend = OmniEngine::Settings::Backend::kCpu;
+
+  // Defaults to pure FP16 on GPU.
+  ::litert::Options default_opts = make_gpu_fp16_options();
+  EXPECT_OK(ConfigureParakeetTdtGpuOptionsForTesting(gpu_settings,
+                                                     default_opts));
+  EXPECT_EQ(read_precision(default_opts), kLiteRtDelegatePrecisionFp16);
+
+  // CPU backend leaves GPU options untouched.
+  ::litert::Options cpu_opts = make_gpu_fp16_options();
+  EXPECT_OK(ConfigureParakeetTdtGpuOptionsForTesting(cpu_settings, cpu_opts,
+                                                     nullptr, "fp32"));
+  EXPECT_EQ(read_precision(cpu_opts), kLiteRtDelegatePrecisionFp16);
+
+  // Metadata overrides the default when settings and flag are unset.
+  lm::proto::Speech2TextMetadata parakeet_meta;
+  parakeet_meta.mutable_asr_model_type()->mutable_parakeet()->set_gpu_precision(
+      "fp32");
+  ::litert::Options meta_opts = make_gpu_fp16_options();
+  EXPECT_OK(ConfigureParakeetTdtGpuOptionsForTesting(gpu_settings, meta_opts,
+                                                     &parakeet_meta));
+  EXPECT_EQ(read_precision(meta_opts), kLiteRtDelegatePrecisionFp32);
+
+  // Runtime `EffectiveGpuPrecision(settings)` overrides metadata.
+  OmniEngine::Settings gpu_fp16_accum_settings = gpu_settings;
+  gpu_fp16_accum_settings.gpu_precision =
+      ::litert::GpuOptions::Precision::kFp16WithFp32Accum;
+  ::litert::Options settings_opts = make_gpu_fp16_options();
+  EXPECT_OK(ConfigureParakeetTdtGpuOptionsForTesting(
+      gpu_fp16_accum_settings, settings_opts, &parakeet_meta));
+  EXPECT_EQ(read_precision(settings_opts),
+            kLiteRtDelegatePrecisionFp16WithFp32Accum);
+
+  // Legacy deprecated `settings.force_fp32_on_gpu` also overrides metadata.
+  {
+    OmniEngine::Settings legacy_fp32_settings = gpu_settings;
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    legacy_fp32_settings.force_fp32_on_gpu = true;
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    lm::proto::Speech2TextMetadata parakeet_fp16_meta;
+    parakeet_fp16_meta.mutable_asr_model_type()
+        ->mutable_parakeet()
+        ->set_gpu_precision("fp16");
+    ::litert::Options legacy_opts = make_gpu_fp16_options();
+    EXPECT_OK(ConfigureParakeetTdtGpuOptionsForTesting(
+        legacy_fp32_settings, legacy_opts, &parakeet_fp16_meta));
+    EXPECT_EQ(read_precision(legacy_opts), kLiteRtDelegatePrecisionFp32);
+  }
+
+  // CLI flag overrides both `EffectiveGpuPrecision(settings)` and metadata.
+  ::litert::Options flag_opts = make_gpu_fp16_options();
+  EXPECT_OK(ConfigureParakeetTdtGpuOptionsForTesting(
+      gpu_fp16_accum_settings, flag_opts, &parakeet_meta,
+      /*flag_gpu_precision=*/"fp16"));
+  EXPECT_EQ(read_precision(flag_opts), kLiteRtDelegatePrecisionFp16);
+
+  // Invalid flag or metadata precision returns InvalidArgumentError.
+  EXPECT_THAT(
+      ConfigureParakeetTdtGpuOptionsForTesting(gpu_settings, flag_opts, nullptr,
+                                               "bad_precision"),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  lm::proto::Speech2TextMetadata bad_meta;
+  bad_meta.mutable_asr_model_type()->mutable_parakeet()->set_gpu_precision(
+      "bad_precision");
+  EXPECT_THAT(ConfigureParakeetTdtGpuOptionsForTesting(gpu_settings, flag_opts,
+                                                       &bad_meta),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(AsrSessionTest, TinyGemmaAsrDefaultsAudioBackendToCpuOnGpu) {
+  const std::filesystem::path model_path =
+      std::filesystem::path(::testing::TempDir()) / "dummy_tinygemma.litertlm";
+  {
+    std::ofstream out(model_path);
+    out << "dummy";
+  }
+
+  OmniEngine::Settings gpu_settings;
+  gpu_settings.backend = OmniEngine::Settings::Backend::kGpu;
+  gpu_settings.num_threads = 6;
+  gpu_settings.cache_dir = ":nocache";
+  gpu_settings.litert_dispatch_lib_dir = "/tmp/dispatch";
+  {
+    ASSERT_OK_AND_ASSIGN(auto assets,
+                         lm::ModelAssets::Create(model_path.string()));
+    ASSERT_OK_AND_ASSIGN(
+        const lm::EngineSettings engine_settings,
+        BuildTinyGemmaAsrLmEngineSettingsForTesting(std::move(assets),
+                                                    gpu_settings));
+    EXPECT_EQ(engine_settings.GetMainExecutorSettings().GetBackend(),
+              lm::Backend::GPU);
+    EXPECT_EQ(engine_settings.GetMainExecutorSettings().GetActivationDataType(),
+              lm::ActivationDataType::FLOAT32);
+    EXPECT_EQ(
+        engine_settings.GetMainExecutorSettings().GetLitertDispatchLibDir(),
+        "/tmp/dispatch");
+    ASSERT_TRUE(engine_settings.GetAudioExecutorSettings().has_value());
+    EXPECT_EQ(engine_settings.GetAudioExecutorSettings()->GetBackend(),
+              lm::Backend::CPU);
+    EXPECT_EQ(engine_settings.GetAudioExecutorSettings()->GetNumThreads(), 6);
+    EXPECT_EQ(
+        engine_settings.GetAudioExecutorSettings()->GetLitertDispatchLibDir(),
+        "/tmp/dispatch");
+  }
+
+  // Precedence: CLI flag > `EffectiveGpuPrecision(settings)` > metadata >
+  // model defaults.
+
+  gpu_settings.gpu_precision = ::litert::GpuOptions::Precision::kFp16;
+  {
+    ASSERT_OK_AND_ASSIGN(auto assets,
+                         lm::ModelAssets::Create(model_path.string()));
+    ASSERT_OK_AND_ASSIGN(
+        const lm::EngineSettings engine_settings,
+        BuildTinyGemmaAsrLmEngineSettingsForTesting(std::move(assets),
+                                                    gpu_settings));
+    EXPECT_EQ(engine_settings.GetMainExecutorSettings().GetActivationDataType(),
+              lm::ActivationDataType::FLOAT16);
+    ASSERT_TRUE(engine_settings.GetAudioExecutorSettings().has_value());
+    EXPECT_EQ(engine_settings.GetAudioExecutorSettings()->GetBackend(),
+              lm::Backend::CPU);
+  }
+
+  // Inherited `--gpu_precision=fp16_32` (without metadata) warns and falls
+  // back to `fp16` on TinyGemma-ASR's LlmExecutor.
+  gpu_settings.gpu_precision =
+      ::litert::GpuOptions::Precision::kFp16WithFp32Accum;
+  {
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, HasSubstr("fp16_32")))
+        .Times(1);
+    log.StartCapturingLogs();
+    ASSERT_OK_AND_ASSIGN(auto assets,
+                         lm::ModelAssets::Create(model_path.string()));
+    ASSERT_OK_AND_ASSIGN(
+        const lm::EngineSettings engine_settings,
+        BuildTinyGemmaAsrLmEngineSettingsForTesting(std::move(assets),
+                                                    gpu_settings));
+    EXPECT_EQ(engine_settings.GetMainExecutorSettings().GetActivationDataType(),
+              lm::ActivationDataType::FLOAT16);
+    ASSERT_TRUE(engine_settings.GetAudioExecutorSettings().has_value());
+    EXPECT_EQ(engine_settings.GetAudioExecutorSettings()->GetBackend(),
+              lm::Backend::CPU);
+  }
+
+  // Explicit CLI override suppresses the `fp16_32` fallback warning.
+  {
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, HasSubstr("fp16_32")))
+        .Times(0);
+    log.StartCapturingLogs();
+    ASSERT_OK_AND_ASSIGN(auto assets,
+                         lm::ModelAssets::Create(model_path.string()));
+    ASSERT_OK_AND_ASSIGN(
+        const lm::EngineSettings engine_settings,
+        BuildTinyGemmaAsrLmEngineSettingsForTesting(
+            std::move(assets), gpu_settings, nullptr,
+            /*flag_gpu_precision=*/"fp32"));
+    EXPECT_EQ(engine_settings.GetMainExecutorSettings().GetActivationDataType(),
+              lm::ActivationDataType::FLOAT32);
+  }
+
+  gpu_settings.gpu_precision = ::litert::GpuOptions::Precision::kFp16;
+
+  {
+    ASSERT_OK_AND_ASSIGN(auto assets,
+                         lm::ModelAssets::Create(model_path.string()));
+    EXPECT_THAT(BuildTinyGemmaAsrLmEngineSettingsForTesting(
+                    std::move(assets), gpu_settings, nullptr, "fp16_32"),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    ASSERT_OK_AND_ASSIGN(auto assets,
+                         lm::ModelAssets::Create(model_path.string()));
+    EXPECT_THAT(BuildTinyGemmaAsrLmEngineSettingsForTesting(
+                    std::move(assets), gpu_settings, nullptr, "bad_precision"),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    ASSERT_OK_AND_ASSIGN(auto assets,
+                         lm::ModelAssets::Create(model_path.string()));
+    EXPECT_THAT(
+        BuildTinyGemmaAsrLmEngineSettingsForTesting(
+            std::move(assets), gpu_settings, nullptr, "", "bad_backend"),
+        StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  OmniEngine::Settings cpu_settings;
+  cpu_settings.backend = OmniEngine::Settings::Backend::kCpu;
+  cpu_settings.num_threads = 6;
+  cpu_settings.cache_dir = ":nocache";
+  {
+    ASSERT_OK_AND_ASSIGN(auto assets,
+                         lm::ModelAssets::Create(model_path.string()));
+    ASSERT_OK_AND_ASSIGN(
+        const lm::EngineSettings engine_settings,
+        BuildTinyGemmaAsrLmEngineSettingsForTesting(std::move(assets),
+                                                    cpu_settings));
+    EXPECT_EQ(engine_settings.GetMainExecutorSettings().GetBackend(),
+              lm::Backend::CPU);
+    ASSERT_TRUE(engine_settings.GetAudioExecutorSettings().has_value());
+    EXPECT_EQ(engine_settings.GetAudioExecutorSettings()->GetBackend(),
+              lm::Backend::CPU);
+    EXPECT_EQ(engine_settings.GetAudioExecutorSettings()->GetNumThreads(), 6);
+  }
+
+  // CPU main + CPU audio emits no `fp16_32` warning even if `gpu_precision` is
+  // `fp16_32`.
+  {
+    OmniEngine::Settings cpu_fp16_32_settings = cpu_settings;
+    cpu_fp16_32_settings.gpu_precision =
+        ::litert::GpuOptions::Precision::kFp16WithFp32Accum;
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, HasSubstr("fp16_32")))
+        .Times(0);
+    log.StartCapturingLogs();
+    ASSERT_OK_AND_ASSIGN(auto assets,
+                         lm::ModelAssets::Create(model_path.string()));
+    ASSERT_OK_AND_ASSIGN(
+        const lm::EngineSettings engine_settings,
+        BuildTinyGemmaAsrLmEngineSettingsForTesting(std::move(assets),
+                                                    cpu_fp16_32_settings));
+    EXPECT_EQ(engine_settings.GetMainExecutorSettings().GetBackend(),
+              lm::Backend::CPU);
+    ASSERT_TRUE(engine_settings.GetAudioExecutorSettings().has_value());
+    EXPECT_EQ(engine_settings.GetAudioExecutorSettings()->GetBackend(),
+              lm::Backend::CPU);
+  }
+
+  // CPU main + GPU audio defaults audio executor to FLOAT32 when precision is
+  // unset.
+  {
+    ASSERT_OK_AND_ASSIGN(auto assets,
+                         lm::ModelAssets::Create(model_path.string()));
+    ASSERT_OK_AND_ASSIGN(
+        const lm::EngineSettings engine_settings,
+        BuildTinyGemmaAsrLmEngineSettingsForTesting(
+            std::move(assets), cpu_settings, nullptr,
+            /*flag_gpu_precision=*/"", /*flag_audio_backend=*/"gpu"));
+    EXPECT_EQ(engine_settings.GetMainExecutorSettings().GetBackend(),
+              lm::Backend::CPU);
+    ASSERT_TRUE(engine_settings.GetAudioExecutorSettings().has_value());
+    EXPECT_EQ(engine_settings.GetAudioExecutorSettings()->GetBackend(),
+              lm::Backend::GPU);
+    EXPECT_EQ(
+        engine_settings.GetAudioExecutorSettings()->GetActivationDataType(),
+        lm::ActivationDataType::FLOAT32);
+  }
+
+  // CPU main + GPU audio warns and falls back to FLOAT16 on `fp16_32`.
+  {
+    OmniEngine::Settings cpu_fp16_32_settings = cpu_settings;
+    cpu_fp16_32_settings.gpu_precision =
+        ::litert::GpuOptions::Precision::kFp16WithFp32Accum;
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, HasSubstr("fp16_32")))
+        .Times(1);
+    log.StartCapturingLogs();
+    ASSERT_OK_AND_ASSIGN(auto assets,
+                         lm::ModelAssets::Create(model_path.string()));
+    ASSERT_OK_AND_ASSIGN(
+        const lm::EngineSettings engine_settings,
+        BuildTinyGemmaAsrLmEngineSettingsForTesting(
+            std::move(assets), cpu_fp16_32_settings, nullptr,
+            /*flag_gpu_precision=*/"", /*flag_audio_backend=*/"gpu"));
+    ASSERT_TRUE(engine_settings.GetAudioExecutorSettings().has_value());
+    EXPECT_EQ(engine_settings.GetAudioExecutorSettings()->GetBackend(),
+              lm::Backend::GPU);
+    EXPECT_EQ(
+        engine_settings.GetAudioExecutorSettings()->GetActivationDataType(),
+        lm::ActivationDataType::FLOAT16);
+  }
+
+  std::filesystem::remove(model_path);
 }
 
 }  // namespace

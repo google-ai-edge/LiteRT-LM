@@ -24,9 +24,9 @@
       "default": "./dist/testing/index.js"
     },
     "./model-cache": {
-      "types": "./dist/model-cache/index.d.ts",
-      "import": "./dist/model-cache/index.js",
-      "default": "./dist/model-cache/index.js"
+      "types": "./dist/model_cache/index.d.ts",
+      "import": "./dist/model_cache/index.js",
+      "default": "./dist/model_cache/index.js"
     },
     "./package.json": "./package.json"
   },
@@ -39,7 +39,7 @@
   "license": "Apache-2.0",
   "scripts": {
     "prebuild": "node scripts/download-wasm.js",
-    "build": "tsc",
+    "build": "tsc && node scripts/copy-model-cache-wasm.mjs",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "test": "node scripts/browser-tests.mjs unit",

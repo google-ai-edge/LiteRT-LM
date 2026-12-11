@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LM_RUNTIME_CONVERSATION_CONVERSATION_H_
 #define THIRD_PARTY_ODML_LITERT_LM_RUNTIME_CONVERSATION_CONVERSATION_H_
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
@@ -541,6 +542,10 @@ struct OptionalArgs {
 //
 class Conversation {
  public:
+  // Waits for any in-flight session tasks and callbacks to finish while
+  // `session_` and all Conversation members remain alive.
+  ~Conversation();
+
   // Creates a Conversation instance from the the Engine and ConversationConfig.
   // Args:
   // - `engine`: The Engine instance to be used for creating the Conversation.
@@ -559,6 +564,11 @@ class Conversation {
   //   `executor_stats` of the end-of-turn message (see `end_of_turn.h`). The
   //   history keeps the message without them. When appending a message
   //   without a response, the end-of-turn message itself.
+  // - RESOURCE_EXHAUSTED if the input of the message does not fit in the space
+  //   left in the context window; the message is then removed from the history
+  //   and the conversation can still be used for a message that fits.
+  // If waiting for completion fails (for example, on stall timeout), active
+  // tasks in the session are cancelled (see `CancelProcess()`).
   absl::StatusOr<Message> SendMessage(
       const Message& message, OptionalArgs optional_args = OptionalArgs());
 
@@ -594,7 +604,15 @@ class Conversation {
   // enabled: work queued by the asynchronous APIs above only makes progress
   // while a caller drives it. With multi-threaded execution this simply blocks
   // until the pending work completes.
-  absl::Status WaitUntilDone() { return session_->WaitUntilDone(); }
+  absl::Status WaitUntilDone() {
+    absl::Status status = session_->WaitUntilDone();
+    if (absl::IsDeadlineExceeded(status)) {
+      wait_timed_out_.store(true, std::memory_order_release);
+    } else if (status.ok()) {
+      wait_timed_out_.store(false, std::memory_order_release);
+    }
+    return status;
+  }
 
   // Scores the target text after the prefill process is done. This function
   // will run the decode process (with the existing context history) by feeding
@@ -876,11 +894,6 @@ class Conversation {
       std::vector<std::unique_ptr<Engine::Session::TaskController>>>
       task_controllers_ ABSL_GUARDED_BY(task_controllers_mutex_);
 
-  // Declare the session after model_data_processor_ and other members it
-  // depends on so that the session is destroyed before them. This is to avoid
-  // memory corruption and null-pointer deference issues.
-  std::unique_ptr<Engine::Session> session_;
-
   // The index of the message you have to rewind to in order to remove channel
   // content from the KV cache. nullopt means no rewind is needed.
   std::optional<int> checkpoint_message_index_ ABSL_GUARDED_BY(history_mutex_) =
@@ -889,6 +902,14 @@ class Conversation {
   // Whether the saved channel content checkpoint was taken after prefilling the
   // user turn (including the generation prompt).
   bool checkpoint_after_user_prefill_ ABSL_GUARDED_BY(history_mutex_) = false;
+
+  // Set when WaitUntilDone() times out so ~Conversation() cancels without
+  // waiting a second Engine::kDefaultTimeout.
+  std::atomic<bool> wait_timed_out_{false};
+
+  // Declare the session last so it is destroyed before any members referenced
+  // by session tasks or callbacks.
+  std::unique_ptr<Engine::Session> session_;
 };
 }  // namespace litert::lm
 

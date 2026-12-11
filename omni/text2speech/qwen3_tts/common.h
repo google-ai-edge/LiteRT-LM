@@ -46,7 +46,10 @@ inline constexpr absl::string_view kMtpHeadPrefix = "head_";
 inline constexpr int kFrameChunkSize = 75;
 inline constexpr int kVocoderOverlapContext = 25;
 inline constexpr int kAudioSampleRateHz = 24000;
-inline constexpr float kNegInf = -1e9f;
+// Intentionally FP16-safe (within [-65504, 65504]); do not change to -1e9f or
+// -std::numeric_limits<float>::infinity(). Shared by the MTP attention mask
+// and CPU logit suppression (`PickToken` checks `logits[i] <= kNegInf / 2`).
+inline constexpr float kNegInf = -1e4f;
 inline constexpr absl::string_view kPromptTemplate =
     "<|im_start|>assistant\n%s<|im_end|>\n<|im_start|>assistant\n";
 }  // namespace qwen3_tts

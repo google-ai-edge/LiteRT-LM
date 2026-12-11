@@ -62,6 +62,14 @@ struct ParserOptions {
   // "<escape>" inside each fenced block before parsing. Ignored for other
   // syntax types.
   std::string fc_escape_tag = "";
+
+  // For `SyntaxType::kJson`: an optional literal marker inside a fenced block
+  // that immediately precedes the JSON payload (e.g.,
+  // "<|content_invoke_tool_json|>"). Everything up to and including the first
+  // occurrence of this marker is stripped before JSON parsing; fenced blocks
+  // that do not contain this marker are skipped. Ignored for other syntax
+  // types.
+  std::string json_payload_marker = "";
 };
 
 // Parses a string into text and tool calls.

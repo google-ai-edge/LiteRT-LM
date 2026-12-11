@@ -48,6 +48,14 @@ TEST(EmbeddingLiteRtLmLibTest, SetEmbeddingFlagSuccess) {
   EXPECT_TRUE(SetEmbeddingFlag(&settings, "visual_token_budget", "70").ok());
   EXPECT_EQ(settings.visual_token_budget, 70);
 
+  EXPECT_EQ(settings.min_vision_tokens_per_image, -1);
+  EXPECT_TRUE(
+      SetEmbeddingFlag(&settings, "min_vision_tokens_per_image", "0").ok());
+  EXPECT_EQ(settings.min_vision_tokens_per_image, 0);
+  EXPECT_TRUE(
+      SetEmbeddingFlag(&settings, "min_vision_tokens_per_image", "70").ok());
+  EXPECT_EQ(settings.min_vision_tokens_per_image, 70);
+
   EXPECT_TRUE(SetEmbeddingFlag(&settings, "output_size", "256").ok());
   EXPECT_EQ(settings.output_size, 256);
 
@@ -103,6 +111,8 @@ TEST(EmbeddingLiteRtLmLibTest, SetEmbeddingFlagInvalidInteger) {
   EmbeddingLiteRtLmSettings settings;
   EXPECT_FALSE(
       SetEmbeddingFlag(&settings, "visual_token_budget", "invalid").ok());
+  EXPECT_FALSE(
+      SetEmbeddingFlag(&settings, "min_vision_tokens_per_image", "all").ok());
   EXPECT_FALSE(SetEmbeddingFlag(&settings, "num_iterations", "abc").ok());
   EXPECT_FALSE(SetEmbeddingFlag(&settings, "output_size", "big").ok());
 }

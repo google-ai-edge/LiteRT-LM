@@ -13,15 +13,12 @@
 # limitations under the License.
 
 load("@custom_pip_deps//:requirements.bzl", "requirement")
+load("@rules_python//python:defs.bzl", "py_library")
 load("@rules_python//python:defs.bzl", "py_test")
-load(
-    "@org_tensorflow//tensorflow:pytype.default.bzl",
-    "pytype_strict_library",
-)
 
 package(default_visibility = ["//visibility:public"])
 
-pytype_strict_library(
+py_library(
     name = "convert",
     srcs = ["convert.py"],
     imports = [".."],
@@ -33,7 +30,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "list",
     srcs = ["list.py"],
     imports = [".."],
@@ -44,7 +41,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "import",
     srcs = ["import.py"],
     imports = [".."],
@@ -59,7 +56,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "describe",
     srcs = ["describe.py"],
     imports = [".."],
@@ -74,7 +71,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "delete",
     srcs = ["delete.py"],
     imports = [".."],
@@ -85,7 +82,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "rename",
     srcs = ["rename.py"],
     imports = [".."],
@@ -96,7 +93,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "pack",
     srcs = ["pack.py"],
     imports = [".."],
@@ -108,7 +105,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "unpack",
     srcs = ["unpack.py"],
     imports = [".."],
@@ -120,7 +117,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "benchmark",
     srcs = ["benchmark.py"],
     imports = [".."],
@@ -137,7 +134,7 @@ pytype_strict_library(
     }),
 )
 
-pytype_strict_library(
+py_library(
     name = "run",
     srcs = ["run.py"],
     imports = [".."],

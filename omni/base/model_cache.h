@@ -63,16 +63,28 @@ absl::Status ConfigureCpuModelCache(absl::string_view model_name,
                                     ::litert::CpuOptions& cpu_options);
 
 // Enables GPU program and weight serialization under `cache.dir` with
-// `cache.key` and deletes stale caches of the same model. No-op when caching
-// is disabled.
+// `cache.key` (plus a precision suffix `_fp16` / `_fp16_32` / `_fp32` derived
+// from the precision currently configured on `gpu_options`, so distinct
+// precisions never collide in ML Drift's weight/program caches) and deletes
+// stale caches from older versions of the same model file while keeping other
+// precision variants of the current model file intact. No-op when caching is
+// disabled.
 //
-// Stale caches are files named `<model_name>_<mtime>_<size><suffix>` whose id
-// differs from the current one, i.e. built from an older version of the model
-// file. Requiring a well-formed `<digits>_<digits>` id keeps caches of other
-// models whose names merely start with `<model_name>_` untouched.
+// Stale caches are files named `<model_name>_<mtime>_<size>[_<prec>]<suffix>`
+// whose `<mtime>_<size>` id differs from the current one, i.e. built from an
+// older version of the model file. Requiring a well-formed `<digits>_<digits>`
+// id keeps caches of other models whose names merely start with `<model_name>_`
+// untouched.
 absl::Status ConfigureGpuModelCache(absl::string_view model_name,
                                     const ModelCacheConfig& cache,
                                     ::litert::GpuOptions& gpu_options);
+
+// Updates `gpu_options`'s precision and keeps its model cache key (if
+// previously configured by `ConfigureGpuModelCache`) in sync with the new
+// precision suffix so different precisions never collide on disk.
+absl::Status SetGpuPrecisionAndUpdateCacheKey(
+    ::litert::GpuOptions& gpu_options,
+    ::litert::GpuOptions::Precision precision);
 
 }  // namespace litert::omni
 

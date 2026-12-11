@@ -271,6 +271,21 @@ litert_lm_embedding_engine_settings_set_vision_tokens_per_image(
   return kLiteRtLmStatusOk;
 }
 
+LiteRtLmStatusCode
+litert_lm_embedding_engine_settings_set_min_vision_tokens_per_image(
+    LiteRtLmEmbeddingEngineSettings* settings,
+    int min_vision_tokens_per_image) {
+  if (!IsValidEmbeddingEngineSettings(settings)) {
+    return kLiteRtLmStatusInvalidArgument;
+  }
+  if (min_vision_tokens_per_image >= 0) {
+    settings->settings->SetMinVisionTokensPerImage(min_vision_tokens_per_image);
+  } else {
+    settings->settings->SetMinVisionTokensPerImage(std::nullopt);
+  }
+  return kLiteRtLmStatusOk;
+}
+
 LiteRtLmStatusCode litert_lm_embedding_engine_settings_set_activation_data_type(
     LiteRtLmEmbeddingEngineSettings* settings,
     LiteRtLmActivationDataType activation_data_type) {

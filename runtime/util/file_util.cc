@@ -14,20 +14,22 @@
 
 #include "runtime/util/file_util.h"
 
+#include <algorithm>
 #include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>  // NOLINT: Required for file metadata retrieval.
 #include <string>
 #include <system_error>  // NOLINT: Required for file metadata retrieval.
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "runtime/util/scoped_file.h"
 
 #if defined(_WIN32)
 #include <Windows.h>
 #include <io.h>
-
-#include <cstdint>
 #else
 #include <sys/stat.h>
 #include <unistd.h>
@@ -143,6 +145,21 @@ absl::string_view Dirname(absl::string_view path) {
   return SplitPath(path).first;
 }
 
+absl::string_view StripTrailingPathSeparators(absl::string_view path) {
+#if defined(_WIN32)
+  const auto is_sep = [](char c) { return c == '/' || c == '\\'; };
+  const size_t min_len =
+      (path.size() >= 3 && path[1] == ':' && is_sep(path[2])) ? 3 : 1;
+#else
+  const auto is_sep = [](char c) { return c == kPathSeparator; };
+  const size_t min_len = 1;
+#endif
+  while (path.size() > min_len && is_sep(path.back())) {
+    path.remove_suffix(1);
+  }
+  return path;
+}
+
 absl::StatusOr<std::string> GetFileCacheIdentifier(absl::string_view path) {
   static auto* cached_identifiers =
       new std::unordered_map<std::string, std::string>();
@@ -200,6 +217,90 @@ absl::StatusOr<std::string> GetFileCacheIdentifier(
   return absl::StrCat(info.st_mtime, "_", info.st_size);
 }
 #endif
+
+absl::StatusOr<std::string> GetDirectoryCacheIdentifier(
+    absl::string_view dir_path) {
+  const absl::string_view clean_path = StripTrailingPathSeparators(dir_path);
+  if (clean_path.empty()) {
+    return absl::InvalidArgumentError("Directory path must not be empty.");
+  }
+  std::error_code ec;
+  std::filesystem::path root{std::string(clean_path)};
+  if (!std::filesystem::exists(root, ec) || ec) {
+    return absl::NotFoundError(
+        absl::StrCat("Directory does not exist: ", clean_path));
+  }
+  if (!std::filesystem::is_directory(root, ec) || ec) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Path is not a directory: ", clean_path));
+  }
+
+  std::vector<std::pair<std::string, std::string>> file_entries;
+  std::filesystem::directory_iterator it(root, ec);
+  if (ec) {
+    return absl::InternalError(absl::StrCat(
+        "Failed to iterate directory ", clean_path, ": ", ec.message()));
+  }
+  std::filesystem::directory_iterator end;
+  auto is_cache_artifact = [](absl::string_view name) {
+    return absl::EndsWith(name, ".xnwc") || absl::EndsWith(name, ".mdwc") ||
+           absl::EndsWith(name, ".xnnpack_cache") ||
+           absl::EndsWith(name, ".clcache") ||
+           absl::EndsWith(name, "_mldrift_program_cache.bin") ||
+           absl::EndsWith(name, ".spm.cache");
+  };
+  while (it != end && !ec) {
+    const std::filesystem::directory_entry& entry = *it;
+    std::error_code status_ec;
+    if (entry.is_regular_file(status_ec) && !status_ec) {
+      const std::string filename = entry.path().filename().string();
+      if (!is_cache_artifact(filename)) {
+        std::filesystem::path target_path = entry.path();
+#if defined(_WIN32)
+        // `GetFileAttributesExW` reads symlink reparse point attributes (size 0
+        // and link mtime) instead of the target blob's metadata; resolve
+        // symlinks so Hugging Face Hub snapshot directories hash target files.
+        std::error_code sym_ec;
+        if (std::filesystem::is_symlink(target_path, sym_ec) && !sym_ec) {
+          std::error_code canon_ec;
+          std::filesystem::path resolved =
+              std::filesystem::canonical(target_path, canon_ec);
+          if (!canon_ec) {
+            target_path = std::move(resolved);
+          }
+        }
+#endif
+        absl::StatusOr<std::string> file_id =
+            ComputeFileCacheIdentifier(target_path.string());
+        if (file_id.ok()) {
+          file_entries.emplace_back(filename, *std::move(file_id));
+        }
+      }
+    }
+    it.increment(ec);
+  }
+  if (ec) {
+    return absl::InternalError(absl::StrCat(
+        "Directory iteration failed for ", clean_path, ": ", ec.message()));
+  }
+
+  std::sort(file_entries.begin(), file_entries.end());
+  uint64_t hash = 14695981039346656037ULL;
+  auto mix = [&hash](absl::string_view bytes) {
+    for (const unsigned char c : bytes) {
+      hash ^= static_cast<uint64_t>(c);
+      hash *= 1099511628211ULL;
+    }
+  };
+  for (const auto& [name, file_id] : file_entries) {
+    mix(name);
+    mix("\x1f");
+    mix(file_id);
+    mix("\n");
+  }
+  return absl::StrCat("dir_", file_entries.size(), "_",
+                      absl::Hex(hash, absl::kZeroPad16));
+}
 
 bool FileExists(absl::string_view path) {
   std::error_code ec;

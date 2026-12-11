@@ -183,6 +183,8 @@ class SessionInterface {
   // text, in the order of `target_text`. Each score is the log likelihood of
   // the target text given the prefilled context: the sum of the log
   // probabilities of its tokens.
+  // If waiting for completion fails (for example, on stall timeout), active
+  // tasks in the session are cancelled (see `CancelProcess()`).
   virtual absl::StatusOr<Responses> RunTextScoring(
       const std::vector<absl::string_view>& target_text,
       bool store_token_lengths) = 0;
@@ -207,7 +209,9 @@ class SessionInterface {
   // multiple chunks and call this function multiple times.
   //
   // This is a blocking call and the function will return when the prefill
-  // process is done.
+  // process is done. If waiting for completion fails (for example, on stall
+  // timeout), active tasks in the session are cancelled (see
+  // `CancelProcess()`).
   virtual absl::Status RunPrefill(const std::vector<InputData>& contents) = 0;
 
   // This is a not blocking call and the function will return right away. The
@@ -234,7 +238,9 @@ class SessionInterface {
   // Starts the decoding process for the model to predict the response based
   // on the input prompt/query added after using RunPrefill* functions.
   // This is a blocking call and the function will return when the decoding
-  // process is done.
+  // process is done. If waiting for completion fails (for example, on stall
+  // timeout), active tasks in the session are cancelled (see
+  // `CancelProcess()`).
   virtual absl::StatusOr<Responses> RunDecode() = 0;
 
   // Same as above, but with a custom decode config.
@@ -286,7 +292,8 @@ class SessionInterface {
   // Clones the session.
   // The cloned session have all the settings and context
   // of the original session up to the point that the clone function is
-  // called.
+  // called. If waiting for completion fails (for example, on stall timeout),
+  // active tasks in the cloned session are cancelled (see `CancelProcess()`).
   // - callback: Callback to when the streamed results.
   //
   // Example usage:

@@ -45,6 +45,7 @@ CHECK_OK(model_assets);
 auto engine_settings = EngineSettings::CreateDefault(
     model_assets,
     /*backend=*/litert::lm::Backend::CPU);
+// Omit `backend` to use the platform default: CPU, or GPU on Web.
 
 // 2. Create the main Engine object.
 absl::StatusOr<std::unique_ptr<Engine>> engine = Engine::CreateEngine(engine_settings);
@@ -401,10 +402,12 @@ thinking mode.
 
 ```cpp
 Preface preface = JsonPreface({
-  .messages = {
+  .messages = nlohmann::ordered_json::array({
+    {
       {"role", "system"},
-      {"content", {"You are a model that can do function calling."}}
-    },
+      {"content", "You are a model that can do function calling."}
+    }
+  }),
   .tools = {
     {
       {"name", "get_weather"},
@@ -436,7 +439,7 @@ Preface preface = JsonPreface({
     }
   },
   .extra_context = {
-    {"enable_thinking": false}
+    {"enable_thinking", false}
   }
 });
 ```

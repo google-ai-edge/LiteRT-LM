@@ -204,6 +204,7 @@ def run_interactive(
     kv_cache_type: litert_lm.KvCacheType | str | None = None,
     gpu_decode_steps_per_sync: int | None = None,
     enable_ynnpack: bool | None = None,
+    gpu_enable_metal_residency_set: bool | None = None,
 ) -> None:
   """Runs the model interactively or with a single prompt."""
   if not model_obj.exists():
@@ -252,6 +253,11 @@ def run_interactive(
       activation_data_type_val = activation_data_type_opt
     enable_ynnpack = model.resolve_config_option(
         enable_ynnpack, model_obj, "enable_ynnpack"
+    )
+    gpu_enable_metal_residency_set = model.resolve_config_option(
+        gpu_enable_metal_residency_set,
+        model_obj,
+        "gpu_enable_metal_residency_set",
     )
     head_chunked_attention_mib = model.resolve_config_option(
         head_chunked_attention_mib, model_obj, "head_chunked_attention_mib"
@@ -317,21 +323,24 @@ def run_interactive(
       ringbuffers_local_attention = model.resolve_ringbuffers_local_attention(
           ringbuffers_local_attention, model_obj
       )
-      engine_cm = litert_lm.Engine(
-          model_obj.model_path,
-          backend=backend_val,  # pyrefly: ignore[bad-argument-type]
-          speculative_decoding_config=speculative_decoding_config,
-          max_num_tokens=max_num_tokens,
-          max_num_images=max_num_images,
-          vision_backend=vision_backend_val,
-          audio_backend=audio_backend_val,
-          cache_dir=cache_dir_val,
-          activation_data_type=activation_data_type_val,
-          use_ringbuffers_local_attention=ringbuffers_local_attention,
-          head_chunked_attention_mib=head_chunked_attention_mib,
-          kv_cache_type=kv_cache_type_val,
-          enable_ynnpack=enable_ynnpack,
-      )
+      with model.gpu_enable_metal_residency_set_override(
+          gpu_enable_metal_residency_set
+      ):
+        engine_cm = litert_lm.Engine(
+            model_obj.model_path,
+            backend=backend_val,  # pyrefly: ignore[bad-argument-type]
+            speculative_decoding_config=speculative_decoding_config,
+            max_num_tokens=max_num_tokens,
+            max_num_images=max_num_images,
+            vision_backend=vision_backend_val,
+            audio_backend=audio_backend_val,
+            cache_dir=cache_dir_val,
+            activation_data_type=activation_data_type_val,
+            use_ringbuffers_local_attention=ringbuffers_local_attention,
+            head_chunked_attention_mib=head_chunked_attention_mib,
+            kv_cache_type=kv_cache_type_val,
+            enable_ynnpack=enable_ynnpack,
+        )
 
     with engine_cm as engine:
       if no_template:
@@ -529,7 +538,7 @@ def run_interactive(
 )
 @click.option(
     "--vision-backend",
-    type=click.Choice(["cpu", "gpu"], case_sensitive=False),
+    type=click.Choice(["cpu", "gpu", "npu"], case_sensitive=False),
     default=None,
     help=(
         "The backend to use for vision encoding. If not set, use the model's"
@@ -538,7 +547,7 @@ def run_interactive(
 )
 @click.option(
     "--audio-backend",
-    type=click.Choice(["cpu", "gpu"], case_sensitive=False),
+    type=click.Choice(["cpu", "gpu", "npu"], case_sensitive=False),
     default=None,
     help=(
         "The backend to use for audio encoding. If not set, use the model's"
@@ -622,6 +631,7 @@ def run(
     kv_cache_type: litert_lm.KvCacheType | str | None = None,
     gpu_decode_steps_per_sync: int | None = None,
     enable_ynnpack: bool | None = None,
+    gpu_enable_metal_residency_set: bool | None = None,
 ) -> None:
   r"""Runs a LiteRT-LM model interactively or with a single prompt.
 
@@ -669,6 +679,8 @@ def run(
       backend. Only applied to supported GPU models. Otherwise, ignored.
     enable_ynnpack: Whether to delegate supported CPU operations to YNNPACK
       before XNNPACK.
+    gpu_enable_metal_residency_set: Whether to use a Metal residency set for
+      the GPU backend on macOS. Ignored on other platforms and backends.
   """
   if attachment and no_template:
     click.echo(
@@ -777,6 +789,7 @@ def run(
       kv_cache_type=kv_cache_type,
       gpu_decode_steps_per_sync=gpu_decode_steps_per_sync,
       enable_ynnpack=enable_ynnpack,
+      gpu_enable_metal_residency_set=gpu_enable_metal_residency_set,
   )
 
 

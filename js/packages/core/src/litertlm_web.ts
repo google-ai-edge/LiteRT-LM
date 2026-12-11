@@ -17,6 +17,7 @@
 import {createDefaultWebGpuDevice, WasmModule} from '@litertjs/utils';
 // Placeholder for internal dependency on trusted resource url
 
+import {attachDispose} from './disposable.js';
 import {getGlobalLiteRtLm, hasGlobalLiteRtLm} from './global_litertlm.js';
 import {LiteRtLmWasm} from './wasm_binding_types.js';
 
@@ -43,8 +44,8 @@ let pendingDefaultWebGpuDeviceOptions: WebGpuDeviceOptions|undefined;
  * device immediately (later calls do nothing once the device exists). If called
  * before LiteRT-LM is loaded, `options` are saved and applied when LiteRT-LM
  * creates its default WebGPU device without triggering Wasm loading. You can
- * also pass `identifyGpuWithWebGl` directly on `EngineSettings`,
- * `EmbeddingEngineSettings`, or `LoadLiteRtLmOptions`.
+ * also pass `identifyGpuWithWebGl` directly on `EngineConfig`,
+ * `EmbeddingEngineConfig`, or `LoadLiteRtLmOptions`.
  */
 export async function setupDefaultWebGpuDevice(options?: WebGpuDeviceOptions) {
   if (hasGlobalLiteRtLm()) {
@@ -112,4 +113,12 @@ export class LiteRtLm {
   close(): void {
     // no op for now.
   }
+
+  /**
+   * Sync disposal hook delegating to `close()`. Attached at runtime only when
+   * `Symbol.dispose` is supported by the environment.
+   */
+  declare [Symbol.dispose]: () => void;
 }
+
+attachDispose(LiteRtLm);

@@ -12,21 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "omni/text2image/flux2_klein.h"
+
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/flags/flag.h"  // from @com_google_absl
 #include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/model_resources.h"
 #include "omni/base/model_utils.h"
@@ -40,6 +46,16 @@
 #include "runtime/proto/image_gen_model_type.pb.h"
 #include "runtime/proto/text2image_metadata.pb.h"
 
+ABSL_FLAG(std::string, flux2_klein_textenc_gpu_precision, "",
+          "Optional GPU precision override for FLUX.2-klein text encoder "
+          "('', 'fp16', 'fp16_32', 'fp32').");
+ABSL_FLAG(std::string, flux2_klein_dit_gpu_precision, "",
+          "Optional GPU precision override for FLUX.2-klein DiT denoiser "
+          "('', 'fp16', 'fp16_32', 'fp32').");
+ABSL_FLAG(std::string, flux2_klein_vae_gpu_precision, "",
+          "Optional GPU precision override for FLUX.2-klein VAE decoder "
+          "('', 'fp16', 'fp16_32', 'fp32').");
+
 namespace litert::omni::text2image {
 namespace {
 
@@ -49,6 +65,16 @@ constexpr absl::string_view kModelNames[] = {
     "flux.2-klein-4b",
 };
 
+absl::Status ApplyPrecisionFlag(absl::string_view flag_value,
+                                std::optional<GpuOptions::Precision>& target) {
+  ABSL_ASSIGN_OR_RETURN(std::optional<GpuOptions::Precision> parsed,
+                        ParseGpuPrecision(flag_value));
+  if (parsed.has_value()) {
+    target = *parsed;
+  }
+  return absl::OkStatus();
+}
+
 lm::proto::Text2ImageMetadata ResolveMetadata(
     const MessageLite* absl_nullable metadata) {
   lm::proto::Text2ImageMetadata resolved;
@@ -57,6 +83,35 @@ lm::proto::Text2ImageMetadata ResolveMetadata(
   }
   resolved.mutable_image_gen_model_type()->mutable_flux2_klein();
   return resolved;
+}
+
+absl::StatusOr<Flux2ModelConfig> ResolveFlux2KleinConfig(
+    const lm::proto::Text2ImageMetadata& resolved_metadata,
+    const OmniEngine::Settings& settings) {
+  Flux2ModelConfig config;
+  config.is_klein = true;
+  // Precedence: CLI flag > `EffectiveGpuPrecision(settings)` > merged
+  // metadata proto > model default (textenc=fp16, vae=fp16, dit=fp32).
+  ABSL_RETURN_IF_ERROR(PopulateFlux2ConfigFromProto(
+      resolved_metadata.image_gen_model_type().flux2_klein(), config));
+  if (const std::optional<GpuOptions::Precision> settings_precision =
+          EffectiveGpuPrecision(settings);
+      settings_precision.has_value()) {
+    config.gpu_precision = *settings_precision;
+    config.textenc_gpu_precision.reset();
+    config.dit_gpu_precision.reset();
+    config.vae_gpu_precision.reset();
+  }
+  ABSL_RETURN_IF_ERROR(ApplyPrecisionFlag(
+      absl::GetFlag(FLAGS_flux2_klein_textenc_gpu_precision),
+      config.textenc_gpu_precision));
+  ABSL_RETURN_IF_ERROR(
+      ApplyPrecisionFlag(absl::GetFlag(FLAGS_flux2_klein_dit_gpu_precision),
+                         config.dit_gpu_precision));
+  ABSL_RETURN_IF_ERROR(
+      ApplyPrecisionFlag(absl::GetFlag(FLAGS_flux2_klein_vae_gpu_precision),
+                         config.vae_gpu_precision));
+  return config;
 }
 
 absl::StatusOr<std::unique_ptr<OmniSessionFactory>> GetFlux2KleinSessionFactory(
@@ -70,10 +125,9 @@ absl::StatusOr<std::unique_ptr<OmniSessionFactory>> GetFlux2KleinSessionFactory(
         absl::StrCat("Unexpected model_name: ", model_name));
   }
   lm::proto::Text2ImageMetadata resolved_metadata = ResolveMetadata(metadata);
-  Flux2ModelConfig config;
-  config.is_klein = true;
-  PopulateFlux2ConfigFromProto(
-      resolved_metadata.image_gen_model_type().flux2_klein(), config);
+  ABSL_ASSIGN_OR_RETURN(
+      Flux2ModelConfig config,
+      ResolveFlux2KleinConfig(resolved_metadata, settings));
 
   auto shared_env = std::make_shared<Environment>(std::move(env));
   auto resources = std::make_shared<ModelResources>(shared_env);
@@ -91,7 +145,8 @@ absl::StatusOr<std::unique_ptr<OmniSessionFactory>> GetFlux2KleinSessionFactory(
   const int num_threads = settings.num_threads > 0 ? settings.num_threads : 4;
   LITERT_RETURN_IF_ERROR(InitFlux2Resources(
       config, settings.model_path, settings.cache_dir,
-      ToLmBackend(settings.backend), num_threads, *shared_env, *resources));
+      ToLmBackend(settings.backend), num_threads, *shared_env, *resources,
+      /*use_embedded_precision_defaults=*/false));
 
   LeasedText2ImageSessionOptions lease_options{
       .model_display_name = "FLUX.2-klein",
@@ -122,4 +177,11 @@ absl::StatusOr<std::unique_ptr<OmniSessionFactory>> GetFlux2KleinSessionFactory(
 }();
 
 }  // namespace
+
+absl::StatusOr<Flux2ModelConfig> ResolveFlux2KleinConfigForTesting(
+    const lm::proto::Text2ImageMetadata& metadata,
+    const OmniEngine::Settings& settings) {
+  return ResolveFlux2KleinConfig(ResolveMetadata(&metadata), settings);
+}
+
 }  // namespace litert::omni::text2image

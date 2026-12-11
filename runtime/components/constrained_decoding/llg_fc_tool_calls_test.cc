@@ -564,6 +564,58 @@ TEST_F(LlgFcToolCallsTest, EmptyTools_TextAndOrFunctionCalls_Lark) {
                 "Text with <|tool_call>call:some_tool{}<tool_call|>");
 }
 
+// Without tools, the model may write what it may write as text when it has
+// tools, e.g. nothing. The kTextOnly rules don't apply: LLGuidance computes
+// their masks by walking the whole vocabulary, which made every decode step
+// after the end of a turn take milliseconds.
+TEST_F(LlgFcToolCallsTest, EmptyToolsTextAndOrFunctionCallsIsNotTextOnly) {
+  nlohmann::ordered_json tools = nlohmann::ordered_json::array();
+  LlgConstraintsOptions options =
+      GetDefaultFcOptions(LlgConstraintMode::kTextAndOrFunctionCalls);
+  options.channel_start = "<|channel>";
+  options.channel_end = "<channel|>";
+
+  ASSERT_OK_AND_ASSIGN(std::string grammar,
+                       CreateLarkGrammarForFcToolCalls(tools, options));
+  EXPECT_THAT(grammar, testing::Not(testing::HasSubstr("FORBIDDEN_CALL")));
+  EXPECT_THAT(grammar, testing::Not(testing::HasSubstr("SAFE_TEXT")));
+
+  auto constraint = CreateConstraint(tools, options);
+  ASSERT_NE(constraint, nullptr);
+  for (absl::string_view answer : {
+           "",
+           "\n",
+           "It is sunny.",
+           "\n\n\nIt is sunny.",
+           "<|channel>thought\nDone.<channel|>",
+           "<|channel>thought\nDone.<channel|>It is sunny.",
+       }) {
+    AssertAccepts(*constraint, answer);
+  }
+  for (absl::string_view answer : {
+           "<|tool_call>call:some_tool{}<tool_call|>",
+           "It is sunny.<|tool_call>call:some_tool{}<tool_call|>",
+           "It is sunny.<|channel>thought\nDone.<channel|>",
+       }) {
+    AssertRejects(*constraint, answer);
+  }
+
+  // As with tools, only the fence token is excluded, not the fence written
+  // with ordinary tokens. kTextOnly excludes that too.
+  std::vector<int> ids;
+  for (absl::string_view piece :
+       {"Sure ", "<", "|", "tool", "_", "call", ">"}) {
+    ASSERT_OK_AND_ASSIGN(TokenIds piece_ids, tokenizer_->TextToTokenIds(piece));
+    ids.insert(ids.end(), piece_ids.begin(), piece_ids.end());
+  }
+  auto state = constraint->Start();
+  for (int id : ids) {
+    ASSERT_OK_AND_ASSIGN(auto bitmap, constraint->ComputeBitmap(*state));
+    ASSERT_TRUE(bitmap->Get(id));
+    ASSERT_OK_AND_ASSIGN(state, constraint->ComputeNext(*state, id));
+  }
+}
+
 TEST_F(LlgFcToolCallsTest, EmptyTools_FunctionCallsOnly_Lark) {
   nlohmann::ordered_json tools = nlohmann::ordered_json::array();
   auto res = CreateLarkGrammarForFcToolCalls(

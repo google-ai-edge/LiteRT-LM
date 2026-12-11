@@ -16,6 +16,8 @@ set(LITERTLM_PROTOBUF_CONFIG_PATH "${LITERTLM_PROTOBUF_PACKAGE_DIR}/protobuf_con
 include("${LITERTLM_PROTOBUF_CONFIG_PATH}")
 include("${LITERTLM_ABSL_CONFIG_PATH}")
 
+set(LITERTLM_PROTOBUF_EXTERNAL_DONE ${LITERTLM_PROTOBUF_STAMP_DIR}/protobuf_external-done CACHE INTERNAL "")
+
 setup_external_install_structure("${LITERTLM_PROTOBUF_INSTALL_PREFIX}")
 
 set(LITERTLM_PROTOBUF_TAG "v36.1" CACHE STRING "Protobuf git tag")
@@ -28,7 +30,7 @@ if(MSVC)
 endif()
 
 include(ExternalProject)
-if(NOT EXISTS "${LITERTLM_PROTOBUF_CONFIG_CMAKE_FILE}")
+if(NOT EXISTS "${LITERTLM_PROTOBUF_EXTERNAL_DONE}")
   message(STATUS "Protobuf not found. Configuring external build...")
   ExternalProject_Add(
     protobuf_external

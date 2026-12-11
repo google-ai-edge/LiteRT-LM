@@ -33,7 +33,6 @@
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/flags/flag.h"  // from @com_google_absl
-#include "absl/flags/reflection.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -41,6 +40,7 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/model_utils.h"
 #include "omni/omni_engine.h"
@@ -976,14 +976,12 @@ TEST(OmniRunnerLibTest, Any2AnyForwardsMultimodalInputsConfigAndProtectsMedia) {
 }
 
 TEST(OmniRunnerFlagsTest, BuildsOptionsAndRunsFromFlags) {
-  absl::FlagSaver saver;
-
   EXPECT_TRUE(BuildOmniRunnerOptionsFromFlags().language.empty());
 
   absl::SetFlag(&FLAGS_model_name, "flag-model");
   absl::SetFlag(&FLAGS_model_path, "/tmp/flag.litertlm");
   absl::SetFlag(&FLAGS_backend, "gpu");
-  absl::SetFlag(&FLAGS_force_fp32_on_gpu, true);
+  absl::SetFlag(&FLAGS_gpu_precision, "fp32");
   absl::SetFlag(&FLAGS_num_threads, 6);
   absl::SetFlag(&FLAGS_cache_dir, ":nocache");
   absl::SetFlag(&FLAGS_litert_dispatch_lib_dir, "/tmp/dispatch");
@@ -1013,7 +1011,7 @@ TEST(OmniRunnerFlagsTest, BuildsOptionsAndRunsFromFlags) {
   EXPECT_EQ(opts.model_name, "flag-model");
   EXPECT_EQ(opts.model_path, "/tmp/flag.litertlm");
   EXPECT_EQ(opts.backend, "gpu");
-  EXPECT_TRUE(opts.force_fp32_on_gpu);
+  EXPECT_EQ(opts.gpu_precision, "fp32");
   EXPECT_EQ(opts.num_threads, 6);
   EXPECT_EQ(opts.cache_dir, ":nocache");
   EXPECT_EQ(opts.litert_dispatch_lib_dir, "/tmp/dispatch");
@@ -1060,6 +1058,7 @@ TEST(OmniRunnerFlagsTest, BuildsOptionsAndRunsFromFlags) {
   absl::SetFlag(&FLAGS_model_name, "runner-flags-ok-model");
   absl::SetFlag(&FLAGS_model_path, "");
   absl::SetFlag(&FLAGS_backend, "cpu");
+  absl::SetFlag(&FLAGS_gpu_precision, "fp32");
   absl::SetFlag(&FLAGS_text, "hello");
   absl::SetFlag(&FLAGS_output_path, "");
   absl::SetFlag(&FLAGS_generate_audio, false);
@@ -1068,7 +1067,19 @@ TEST(OmniRunnerFlagsTest, BuildsOptionsAndRunsFromFlags) {
   err.str("");
   EXPECT_EQ(RunOmniRunnerFromFlags(out, err), 0);
   EXPECT_TRUE(err.str().empty());
+  EXPECT_EQ(captured.settings.gpu_precision,
+            ::litert::GpuOptions::Precision::kFp32);
+
+  // Invalid --gpu_precision fails fast with exit code 1.
+  absl::SetFlag(&FLAGS_gpu_precision, "fp8");
+  out.str("");
+  err.str("");
+  EXPECT_EQ(RunOmniRunnerFromFlags(out, err), 1);
+  EXPECT_THAT(err.str(), HasSubstr("ERROR:"));
+
+  absl::SetFlag(&FLAGS_gpu_precision, "");
   EXPECT_EQ(RunOmniRunnerFromFlags(), 0);
+  EXPECT_EQ(captured.settings.gpu_precision, std::nullopt);
 }
 
 }  // namespace

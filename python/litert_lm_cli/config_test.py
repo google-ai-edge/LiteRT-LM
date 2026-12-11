@@ -86,7 +86,7 @@ class ConfigTest(parameterized.TestCase):
         ' "cache": "memory", "max_num_tokens": 1024, "temperature": 0.7,'
         ' "top_p": 0.9, "top_k": 40, "seed": 12345,'
         ' "gpu_decode_steps_per_sync": 4, "head_chunked_attention_mib": 512,'
-        ' "kv_cache_type": "INT8",'
+        ' "kv_cache_type": "INT8", "gpu_enable_metal_residency_set": true,'
         ' "speculative_decoding": true,'
         ' "thinking": true, "thinking_budget": 5, "activation_data_type":'
         ' "fp16"}}'
@@ -106,6 +106,7 @@ class ConfigTest(parameterized.TestCase):
                 gpu_decode_steps_per_sync=4,
                 head_chunked_attention_mib=512,
                 kv_cache_type="INT8",
+                gpu_enable_metal_residency_set=True,
                 speculative_decoding=True,
                 thinking=True,
                 thinking_budget=5,
@@ -214,6 +215,14 @@ class ConfigTest(parameterized.TestCase):
           "gpu_decode_steps_per_sync_invalid",
           '{"default": {"gpu_decode_steps_per_sync": 0}}',
           "default.gpu_decode_steps_per_sync: 0 is less than the minimum of 1",
+      ),
+      (
+          "gpu_enable_metal_residency_set_not_bool",
+          '{"default": {"gpu_enable_metal_residency_set": "true"}}',
+          (
+              "default.gpu_enable_metal_residency_set: 'true' is not of type"
+              " 'boolean'"
+          ),
       ),
       (
           "head_chunked_attention_mib_not_int",
@@ -346,9 +355,11 @@ class ConfigTest(parameterized.TestCase):
   def test_get_model_config_with_fallback_new_fields(self):
     self._write_config(
         '{"default": {"audio_backend": "cpu", "temperature": 0.7,'
-        ' "head_chunked_attention_mib": 512, "kv_cache_type": "INT8"},'
+        ' "head_chunked_attention_mib": 512, "kv_cache_type": "INT8",'
+        ' "gpu_enable_metal_residency_set": true},'
         ' "models": {"m1": {"vision_backend": "gpu", "temperature": 0.2,'
-        ' "head_chunked_attention_mib": 0, "kv_cache_type": "DEFAULT"},'
+        ' "head_chunked_attention_mib": 0, "kv_cache_type": "DEFAULT",'
+        ' "gpu_enable_metal_residency_set": false},'
         ' "m2": {"vision_backend": "cpu"}}}'
     )
     result = config.get_model_config("m1")
@@ -357,10 +368,13 @@ class ConfigTest(parameterized.TestCase):
     self.assertEqual(result.temperature, 0.2)
     self.assertEqual(result.head_chunked_attention_mib, 0)
     self.assertEqual(result.kv_cache_type, "DEFAULT")
+    # A per-model `false` overrides `default`'s `true`.
+    self.assertIs(result.gpu_enable_metal_residency_set, False)
 
     fallback_result = config.get_model_config("m2")
     self.assertEqual(fallback_result.head_chunked_attention_mib, 512)
     self.assertEqual(fallback_result.kv_cache_type, "INT8")
+    self.assertIs(fallback_result.gpu_enable_metal_residency_set, True)
 
   def test_get_config_unknown_key_ignored(self):
     self._write_config(
@@ -396,6 +410,7 @@ class ConfigTest(parameterized.TestCase):
                   "gpu_decode_steps_per_sync": 4,
                   "head_chunked_attention_mib": -1,
                   "kv_cache_type": "DEFAULT",
+                  "gpu_enable_metal_residency_set": True,
                   "speculative_decoding": True,
                   "thinking": True,
                   "thinking_budget": 5,
@@ -406,6 +421,7 @@ class ConfigTest(parameterized.TestCase):
                       "cache": "disk",
                       "head_chunked_attention_mib": 0,
                       "kv_cache_type": "int8",
+                      "gpu_enable_metal_residency_set": False,
                   },
               },
           },
@@ -449,6 +465,14 @@ class ConfigTest(parameterized.TestCase):
       (
           "invalid_kv_cache_type_enum",
           {"default": {"kv_cache_type": "fp8"}},
+      ),
+      (
+          "invalid_gpu_enable_metal_residency_set_str",
+          {"default": {"gpu_enable_metal_residency_set": "true"}},
+      ),
+      (
+          "invalid_gpu_enable_metal_residency_set_int",
+          {"models": {"m1": {"gpu_enable_metal_residency_set": 1}}},
       ),
       (
           "invalid_speculative_mode",

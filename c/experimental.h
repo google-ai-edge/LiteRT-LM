@@ -116,16 +116,17 @@ LiteRtLmStatusCode litert_lm_experimental_engine_settings_set_gpu_use_ir_model(
 // scores across query-head chunks to reduce peak intermediate score buffer
 // size.
 //
-// Negative values (e.g. -1, the default) disable head-chunked attention, 0
-// enables it with the default target size (768 MiB), and positive values enable
-// it with the specified per-chunk target size in MiB.
+// Negative values (e.g. -1) disable head-chunked attention, 0 (the default)
+// autosizes up to 768 MiB based on available GPU memory (using 768 MiB when
+// GPU memory is unknown), and positive values enable it with the specified
+// per-chunk target size in MiB.
 //
 // Note: This setting is currently only supported by the GPU Artisan backend.
 // On other backends, this call has no effect and returns kLiteRtLmStatusOk.
 //
 // @param settings The engine settings.
 // @param head_chunked_attention_mib Target chunk size in MiB (< 0 disables,
-//   0 uses the 768 MiB default, > 0 sets the target in MiB).
+//   0 autosizes to available GPU memory [default], > 0 sets the target in MiB).
 // @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
 //   `settings` is NULL. If the main backend is not the Artisan GPU backend,
 //   this call has no effect and returns kLiteRtLmStatusOk.

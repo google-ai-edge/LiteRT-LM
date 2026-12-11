@@ -242,7 +242,8 @@ absl::StatusOr<DataProcessorConfig> CreateQwen4DataProcessorConfig(
 
 absl::StatusOr<DataProcessorConfig> CreateGenericDataProcessorConfig(
     const proto::LlmModelType& model_type,
-    const std::optional<proto::ToolCallConfig>& tool_call_config) {
+    const std::optional<proto::ToolCallConfig>& tool_call_config,
+    const std::optional<proto::TextContentConfig>& text_content_config) {
   if (!model_type.has_generic_model()) {
     return absl::InvalidArgumentError(
         "GenericModel LlmModelType is required to create "
@@ -253,6 +254,17 @@ absl::StatusOr<DataProcessorConfig> CreateGenericDataProcessorConfig(
     ABSL_RETURN_IF_ERROR(
         GenericDataProcessor::ValidateToolCallConfig(*tool_call_config));
     config.tool_call_config = tool_call_config;
+  }
+  if (text_content_config.has_value()) {
+    ABSL_RETURN_IF_ERROR(
+        GenericDataProcessor::ValidateTextContentConfig(*text_content_config));
+    if (tool_call_config.has_value() &&
+        text_content_config->start() == tool_call_config->fence_start()) {
+      return absl::InvalidArgumentError(
+          "text_content_config.start and tool_call_config.fence_start must not "
+          "be equal.");
+    }
+    config.text_content_config = text_content_config;
   }
   proto::GenericModel generic_model = model_type.generic_model();
 

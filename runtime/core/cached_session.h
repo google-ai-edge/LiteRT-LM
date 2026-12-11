@@ -73,8 +73,8 @@ class CachedSession {
 
   CachedSession(const CachedSession&) = delete;
   CachedSession& operator=(const CachedSession&) = delete;
-  CachedSession(CachedSession&&) = default;
-  CachedSession& operator=(CachedSession&&) = default;
+  CachedSession(CachedSession&&) = delete;
+  CachedSession& operator=(CachedSession&&) = delete;
 
   // Expects the *full* prompt. Matches input tokens and images/audio against
   // the cache, rewinds the inner session, and prefills the difference.
@@ -169,12 +169,16 @@ class CachedSession {
   const PrefixCache& GetPrefixCache() const { return prefix_cache_; }
 
  private:
-  std::unique_ptr<SessionInterface> session_;
   litert::support::Tokenizer* tokenizer_;  // Not owned.
   std::optional<VisionExecutorProperties> vision_properties_;
   std::optional<AudioExecutorProperties> audio_properties_;
   PrefixCache prefix_cache_;
   bool insert_bos_token_id_ = false;
+
+  // Declare `session_` last so it is destroyed (and drains in-flight tasks)
+  // before `prefix_cache_` and `tokenizer_`, which in-flight callbacks
+  // reference.
+  std::unique_ptr<SessionInterface> session_;
 };
 
 }  // namespace litert::lm

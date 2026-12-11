@@ -33,8 +33,11 @@
 #include "runtime/conversation/model_data_processor/config_registry.h"
 #include "runtime/conversation/model_data_processor/gemma3_data_processor.h"
 #include "runtime/conversation/model_data_processor/gemma3_data_processor_config.h"
+#include "runtime/conversation/model_data_processor/generic_data_processor.h"
+#include "runtime/conversation/model_data_processor/generic_data_processor_config.h"
 #include "runtime/engine/io_types.h"
 #include "runtime/executor/executor_stats.h"
+#include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/util/status_macros.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 
@@ -630,6 +633,25 @@ TEST_F(InternalCallbackTest, InvalidFunctionCall) {
   EXPECT_THAT(status_, StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST_F(InternalCallbackTest, NothingIsSentAfterAnError) {
+  int num_calls = 0;
+  auto callback =
+      CreateInternalCallback(*model_data_processor_, processor_args_, channels_,
+                             [&](absl::StatusOr<Message> message) {
+                               ++num_calls;
+                               status_ = message.status();
+                             });
+
+  callback(Responses(TaskState::kProcessing, {"```tool_code\n"}));
+  callback(Responses(TaskState::kProcessing, {"not a function call"}));
+  callback(Responses(TaskState::kProcessing, {"\n```"}));
+  callback(Responses(TaskState::kProcessing, {"more text"}));
+  callback(Responses(TaskState::kDone));
+
+  EXPECT_EQ(num_calls, 1);
+  EXPECT_THAT(status_, StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 // Verifies that when the system flushes the `complete_message` (e.g. used for
 // capturing history during `async=true` queries), tool call blocks aren't
 // accidentally stripped out as raw channels before the message formatter can
@@ -883,6 +905,75 @@ TEST_F(InternalCallbackChannelTest, CustomReasoningChannelName) {
   EXPECT_EQ(final_message["reasoning_content"], "I am thinking");
 }
 
+// A tool call that fails to parse while streaming ends the turn with an error.
+// Removing the thought channel from the complete text leaves an unclosed code
+// fence that parses as plain text, so the complete message must not be
+// recorded, and nothing more reaches the user callback.
+TEST_F(InternalCallbackChannelTest, NoCompleteMessageAfterAnError) {
+  int num_calls = 0;
+  bool complete_called = false;
+  auto callback = CreateInternalCallback(
+      *model_data_processor_, processor_args_, channels_,
+      [&](absl::StatusOr<Message> message) {
+        ++num_calls;
+        status_ = message.status();
+      },
+      /*cancel_callback=*/nullptr,
+      [&](const Message& message) { complete_called = true; });
+
+  callback(Responses(TaskState::kProcessing, {"```tool_code\n"}));
+  callback(Responses(TaskState::kProcessing, {"not a function call"}));
+  callback(Responses(TaskState::kProcessing, {"<|channel>thought\nfoo"}));
+  callback(Responses(TaskState::kProcessing, {"\n```"}));
+  callback(Responses(TaskState::kDone));
+
+  EXPECT_EQ(num_calls, 1);
+  EXPECT_THAT(status_, StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_FALSE(complete_called);
+}
+
+// The first parse error can also come from the final flush in
+// `SendCompleteMessage`: the check after the flush must see it and skip the
+// complete message. To get there, the code fence end is a regex that the
+// streaming scan, which looks for the literal text, never finds. The tool call
+// stays buffered until the turn is done, and the flush is the first place it
+// is parsed.
+TEST_F(InternalCallbackChannelTest, NoCompleteMessageAfterAnErrorInFinalFlush) {
+  Gemma3DataProcessorConfig config;
+  config.escape_fence_strings = false;
+  config.code_fence_end = "\n`{3}";
+  JsonPreface preface{.tools = nlohmann::ordered_json::parse(R"json([{
+                "name": "tool_name",
+                "parameters": { "properties": { "x": { "type": "integer" } } }
+              }])json")};
+  ASSERT_OK_AND_ASSIGN(auto processor,
+                       Gemma3DataProcessor::Create(config, preface));
+
+  int num_calls = 0;
+  bool complete_called = false;
+  auto callback = CreateInternalCallback(
+      *processor, processor_args_, channels_,
+      [&](absl::StatusOr<Message> message) {
+        ++num_calls;
+        status_ = message.status();
+      },
+      /*cancel_callback=*/nullptr,
+      [&](const Message& message) { complete_called = true; });
+
+  callback(Responses(TaskState::kProcessing, {"```tool_code\n"}));
+  callback(Responses(TaskState::kProcessing, {"not a function call"}));
+  callback(Responses(TaskState::kProcessing, {"<|channel>thought\nfoo"}));
+  callback(Responses(TaskState::kProcessing, {"\n```"}));
+  // Nothing was sent to the user callback while streaming.
+  EXPECT_EQ(num_calls, 0);
+
+  callback(Responses(TaskState::kDone));
+
+  EXPECT_EQ(num_calls, 1);
+  EXPECT_THAT(status_, StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_FALSE(complete_called);
+}
+
 TEST_F(InternalCallbackTest, MaxNumTokensReachedReturnsError) {
   auto user_callback = CreateUserMessageCallback(output_, done_, status_);
   bool cancel_called = false;
@@ -1004,6 +1095,339 @@ TEST_F(InternalCallbackTest, WhitespaceOnlyTextChunkIsPreserved) {
                                    TextMessage("Hello")));
   EXPECT_TRUE(done_);
   EXPECT_OK(status_);
+}
+
+TEST_F(InternalCallbackTest,
+       GenericTextContentConfigStreamsThoughtTextAndToolCallsCleanly) {
+  JsonPreface preface;
+  preface.tools = nlohmann::ordered_json::parse(R"json([{
+    "type": "function",
+    "function": {
+      "name": "get_weather",
+      "description": "Get weather.",
+      "parameters": {
+        "type": "object",
+        "properties": {"location": {"type": "string"}},
+        "required": ["location"]
+      }
+    }
+  }])json");
+  GenericDataProcessorConfig config;
+  config.tool_call_config.emplace();
+  config.tool_call_config->set_fence_start("<|message_model|>");
+  config.tool_call_config->set_fence_end("<|end_message|>");
+  config.tool_call_config->mutable_json_syntax()->set_payload_marker(
+      "<|content_invoke_tool_json|>");
+  config.text_content_config.emplace();
+  config.text_content_config->set_start("<|message_model|><|content_text|>");
+  config.text_content_config->set_end("<|end_message|>");
+  ASSERT_OK_AND_ASSIGN(auto processor,
+                       GenericDataProcessor::Create(config, preface));
+  std::vector<Channel> custom_channels = {
+      {"thought", "<|message_model|><|content_thinking|>", "<|end_message|>",
+       /*is_reasoning_channel=*/true}};
+
+  Message final_message;
+  bool complete_called = false;
+  auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+  auto callback = CreateInternalCallback(
+      *processor, GenericDataProcessorArguments(), custom_channels,
+      std::move(user_callback), /*cancel_callback=*/nullptr,
+      [&](const Message& msg) {
+        final_message = msg;
+        complete_called = true;
+      });
+
+  // Stream a thinking segment, then a text segment with split delimiters, then
+  // two parallel tool calls.
+  const std::vector<std::string> chunks = {
+      "<|message_model|>",
+      "<|content_thinking|>",
+      "Need ",
+      "weather.",
+      "<|end_message|>",
+      "<|message_model|>",
+      "<|content_",
+      "text|>",
+      "Checking ",
+      "now.<|end_",
+      "message|>",
+      "<|message_model|>",
+      "get_weather",
+      "<|content_invoke_tool_json|>",
+      R"({"name":"get_weather","args":{"location":"London"}})",
+      "<|end_message|>",
+      "<|message_model|>get_weather<|content_invoke_tool_json|>",
+      R"({"name":"get_weather","args":{"location":"Paris"}}<|end_message|>)",
+  };
+  for (const std::string& chunk : chunks) {
+    callback(Responses(TaskState::kProcessing, {chunk}));
+  }
+  callback(Responses(TaskState::kDone));
+
+  EXPECT_TRUE(done_);
+  EXPECT_OK(status_);
+  EXPECT_TRUE(complete_called);
+  EXPECT_THAT(
+      output_,
+      ElementsAre(
+          ChannelMessage("Need ", "thought"),
+          ChannelMessage("weather.", "thought"),
+          TextMessage("Checking "),
+          TextMessage("now."),
+          Message::parse(R"json({
+            "role": "assistant",
+            "tool_calls": [{
+              "type": "function",
+              "function": {"name": "get_weather", "arguments": {"location": "London"}}
+            }]
+          })json"),
+          Message::parse(R"json({
+            "role": "assistant",
+            "tool_calls": [{
+              "type": "function",
+              "function": {"name": "get_weather", "arguments": {"location": "Paris"}}
+            }]
+          })json")));
+  EXPECT_EQ(final_message, Message::parse(R"json({
+    "role": "assistant",
+    "content": [{"type": "text", "text": "Checking now."}],
+    "tool_calls": [
+      {
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": {"location": "London"}}
+      },
+      {
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": {"location": "Paris"}}
+      }
+    ],
+    "channels": {"thought": "Need weather."},
+    "reasoning_content": "Need weather."
+  })json"));
+}
+
+TEST_F(InternalCallbackTest,
+       GenericTextContentConfigHandlesTruncatedTextSegmentOnDone) {
+  GenericDataProcessorConfig config;
+  config.text_content_config.emplace();
+  config.text_content_config->set_start("<|message_model|><|content_text|>");
+  config.text_content_config->set_end("<|end_message|>");
+  ASSERT_OK_AND_ASSIGN(auto processor, GenericDataProcessor::Create(config));
+  Message final_message;
+  auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+  auto callback = CreateInternalCallback(
+      *processor, GenericDataProcessorArguments(), /*custom_channels=*/{},
+      std::move(user_callback), /*cancel_callback=*/nullptr,
+      [&](const Message& msg) { final_message = msg; });
+
+  callback(
+      Responses(TaskState::kProcessing, {"<|message_model|><|content_text|>"}));
+  callback(Responses(TaskState::kProcessing, {"Partial answer"}));
+  callback(Responses(TaskState::kDone));
+
+  EXPECT_TRUE(done_);
+  EXPECT_OK(status_);
+  EXPECT_THAT(output_, ElementsAre(TextMessage("Partial answer")));
+  EXPECT_EQ(final_message, Message::parse(R"json({
+    "role": "assistant",
+    "content": [{"type": "text", "text": "Partial answer"}]
+  })json"));
+}
+
+TEST_F(InternalCallbackTest,
+       GenericTextContentConfigPreservesNestedDelimitersVerbatim) {
+  JsonPreface preface;
+  preface.tools = nlohmann::ordered_json::parse(R"json([{
+    "type": "function",
+    "function": {"name": "echo"}
+  }])json");
+  GenericDataProcessorConfig config;
+  config.text_content_config.emplace();
+  config.text_content_config->set_start("<text>");
+  config.text_content_config->set_end("</text>");
+  config.tool_call_config.emplace();
+  config.tool_call_config->set_fence_start("<tool_call>");
+  config.tool_call_config->set_fence_end("</tool_call>");
+  config.tool_call_config->mutable_json_syntax();
+  ASSERT_OK_AND_ASSIGN(auto processor,
+                       GenericDataProcessor::Create(config, preface));
+
+  Message final_message;
+  auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+  auto callback = CreateInternalCallback(
+      *processor, GenericDataProcessorArguments(), /*custom_channels=*/{},
+      std::move(user_callback), /*cancel_callback=*/nullptr,
+      [&](const Message& msg) { final_message = msg; });
+
+  // Inside `<text>...</text>`, nested `<text>` and
+  // `<tool_call>{bad}</tool_call>` must stream verbatim without stripping
+  // `<text>` or triggering tool-call JSON parse errors, matching
+  // `final_message`.
+  callback(Responses(TaskState::kProcessing, {"<text>Keep <text> and "}));
+  callback(Responses(TaskState::kProcessing,
+                     {"<tool_call>{not json}</tool_call></text>"}));
+  callback(Responses(TaskState::kDone));
+
+  EXPECT_TRUE(done_);
+  EXPECT_OK(status_);
+  EXPECT_THAT(output_,
+              ElementsAre(TextMessage("Keep <text> and "),
+                          TextMessage("<tool_call>{not json}</tool_call>")));
+  EXPECT_EQ(final_message, Message::parse(R"json({
+    "role": "assistant",
+    "content": [{
+      "type": "text",
+      "text": "Keep <text> and <tool_call>{not json}</tool_call>"
+    }]
+  })json"));
+}
+
+TEST_F(InternalCallbackTest,
+       GenericTextContentConfigTruncatedTailPreservesNestedDelimiters) {
+  JsonPreface preface;
+  preface.tools = nlohmann::ordered_json::parse(R"json([{
+    "type": "function",
+    "function": {"name": "echo"}
+  }])json");
+  GenericDataProcessorConfig config;
+  config.text_content_config.emplace();
+  config.text_content_config->set_start("<text>");
+  config.text_content_config->set_end("</text>");
+  config.tool_call_config.emplace();
+  config.tool_call_config->set_fence_start("<tool_call>");
+  config.tool_call_config->set_fence_end("</tool_call>");
+  config.tool_call_config->mutable_json_syntax();
+  ASSERT_OK_AND_ASSIGN(auto processor,
+                       GenericDataProcessor::Create(config, preface));
+
+  Message final_message;
+  auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+  auto callback = CreateInternalCallback(
+      *processor, GenericDataProcessorArguments(), /*custom_channels=*/{},
+      std::move(user_callback), /*cancel_callback=*/nullptr,
+      [&](const Message& msg) { final_message = msg; });
+
+  // Hold back tail with a partial `</text>` overlap (`</te`), then end stream
+  // so `SendCompleteMessage` flushes the remaining unclosed text verbatim.
+  callback(Responses(TaskState::kProcessing,
+                     {"<text>Tail <tool_call>{bad}</tool_call></te"}));
+  callback(Responses(TaskState::kDone));
+
+  EXPECT_TRUE(done_);
+  EXPECT_OK(status_);
+  EXPECT_THAT(output_,
+              ElementsAre(TextMessage("Tail <tool_call>{bad}</tool_call>"),
+                          TextMessage("</te")));
+  EXPECT_EQ(final_message, Message::parse(R"json({
+    "role": "assistant",
+    "content": [{
+      "type": "text",
+      "text": "Tail <tool_call>{bad}</tool_call></te"
+    }]
+  })json"));
+}
+
+TEST_F(InternalCallbackTest,
+       GenericTextContentConfigHandlesCrossChannelNestingWithSharedPrefix) {
+  JsonPreface preface;
+  preface.tools = nlohmann::ordered_json::parse(R"json([{
+    "type": "function",
+    "function": {
+      "name": "echo",
+      "parameters": {
+        "type": "object",
+        "properties": {"msg": {"type": "string"}}
+      }
+    }
+  }])json");
+  GenericDataProcessorConfig config;
+  config.tool_call_config.emplace();
+  config.tool_call_config->set_fence_start("<|message_model|>");
+  config.tool_call_config->set_fence_end("<|end_message|>");
+  config.tool_call_config->mutable_json_syntax()->set_payload_marker(
+      "<|content_invoke_tool_json|>");
+  config.text_content_config.emplace();
+  config.text_content_config->set_start("<|message_model|><|content_text|>");
+  config.text_content_config->set_end("<|end_message|>");
+  ASSERT_OK_AND_ASSIGN(auto processor,
+                       GenericDataProcessor::Create(config, preface));
+  std::vector<Channel> custom_channels = {
+      {"thought", "<|message_model|><|content_thinking|>", "<|end_message|>",
+       /*is_reasoning_channel=*/true}};
+
+  Message final_message;
+  auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+  auto callback = CreateInternalCallback(
+      *processor, GenericDataProcessorArguments(), custom_channels,
+      std::move(user_callback), /*cancel_callback=*/nullptr,
+      [&](const Message& msg) { final_message = msg; });
+
+  // 1. Thought channel containing nested text and tool-call openers stays
+  //    inside `thought`.
+  // 2. Text segment containing nested text and tool-call openers stays
+  //    verbatim in `content`.
+  // 3. Tool call whose JSON string argument contains a nested text opener
+  //    parses cleanly without splitting the tool block.
+  const std::vector<std::string> chunks = {
+      "<|message_model|><|content_thinking|>",
+      "Plan: mention <|message_model|><|content_text|> and "
+      "<|content_invoke_tool_json|>",
+      "<|end_message|>",
+      "<|message_model|><|content_text|>",
+      "Literal <|message_model|><|content_text|> and "
+      "<|message_model|>echo<|content_invoke_tool_json|>{bad}",
+      "<|end_message|>",
+      "<|message_model|>echo<|content_invoke_tool_json|>",
+      R"({"name":"echo","args":{"msg":"nested <|message_model|><|content_text|> ok"}})",
+      "<|end_message|>",
+  };
+  for (const std::string& chunk : chunks) {
+    callback(Responses(TaskState::kProcessing, {chunk}));
+  }
+  callback(Responses(TaskState::kDone));
+
+  EXPECT_TRUE(done_);
+  EXPECT_OK(status_);
+  EXPECT_THAT(
+      output_,
+      ElementsAre(
+          ChannelMessage("Plan: mention <|message_model|><|content_text|> and "
+                         "<|content_invoke_tool_json|>",
+                         "thought"),
+          TextMessage(
+              "Literal <|message_model|><|content_text|> and "
+              "<|message_model|>echo<|content_invoke_tool_json|>{bad}"),
+          Message::parse(R"json({
+            "role": "assistant",
+            "tool_calls": [{
+              "type": "function",
+              "function": {
+                "name": "echo",
+                "arguments": {
+                  "msg": "nested <|message_model|><|content_text|> ok"
+                }
+              }
+            }]
+          })json")));
+  EXPECT_EQ(final_message, Message::parse(R"json({
+    "role": "assistant",
+    "content": [{
+      "type": "text",
+      "text": "Literal <|message_model|><|content_text|> and <|message_model|>echo<|content_invoke_tool_json|>{bad}"
+    }],
+    "tool_calls": [{
+      "type": "function",
+      "function": {
+        "name": "echo",
+        "arguments": {"msg": "nested <|message_model|><|content_text|> ok"}
+      }
+    }],
+    "channels": {
+      "thought": "Plan: mention <|message_model|><|content_text|> and <|content_invoke_tool_json|>"
+    },
+    "reasoning_content": "Plan: mention <|message_model|><|content_text|> and <|content_invoke_tool_json|>"
+  })json"));
 }
 
 }  // namespace

@@ -70,8 +70,9 @@ public actor Engine {
       throw LiteRTLMError.engine(.alreadyInitialized)
     }
 
-    // Convert the enums to strings for passing to the native library.
-    let backendStr = engineConfig.backend.rawValue
+    // Convert the enums to strings for passing to the native library. A `nil` backend is passed as
+    // NULL, which lets the engine choose its default backend.
+    let backendStr = engineConfig.backend?.rawValue
     let visionBackendStr = engineConfig.visionBackend?.rawValue
     let audioBackendStr = engineConfig.audioBackend?.rawValue
 

@@ -28,15 +28,14 @@ using Message = nlohmann::ordered_json;
 std::ostream& operator<<(std::ostream& os, const Message& message);
 
 struct JsonPreface {
-  // The messages in the preface. The messages provided the initial background
-  // for the conversation. For example, the messages can be the conversation
-  // history, prompt engineering instructions, few-shot examples, etc.
+  // Initial messages (e.g., system prompt or few-shot history). Must be null or
+  // a JSON array of message objects.
   nlohmann::ordered_json messages;
-  // The tools able to be used by the model in the conversation.
+  // Tool declarations available in the conversation. Must be null or a JSON
+  // array.
   nlohmann::ordered_json tools;
-  // The extra context that is not part of the messages or tools. This is can be
-  // extended by the model to support other features. For example, configurable
-  // template rendering or other model-specific features.
+  // Additional template context (e.g., model-specific flags). Must be null or a
+  // JSON object.
   nlohmann::ordered_json extra_context;
 };
 

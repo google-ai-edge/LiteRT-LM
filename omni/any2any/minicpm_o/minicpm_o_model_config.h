@@ -19,6 +19,7 @@
 #include <optional>
 #include <string>
 
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "runtime/executor/executor_settings_base.h"
 
 namespace litert::omni::any2any {
@@ -197,8 +198,16 @@ struct MiniCpmOModelConfig {
   std::optional<lm::Backend> tts_backend;
   // Optional backend override for the audio vocoder model.
   std::optional<lm::Backend> vocoder_backend;
-  // Whether to force float32 precision on GPU instead of float16.
+  // If true, forces FP32 on GPU for all subgraphs unless overridden per
+  // component. By default, `vision_encoder` and `audio_vocoder` default to FP32
+  // in `InitMiniCpmOResources` while other GPU subgraphs run in FP16.
   bool force_fp32_on_gpu = false;
+  // Optional per-component GPU precision overrides.
+  std::optional<GpuOptions::Precision> llm_gpu_precision;
+  std::optional<GpuOptions::Precision> vision_gpu_precision;
+  std::optional<GpuOptions::Precision> audio_gpu_precision;
+  std::optional<GpuOptions::Precision> tts_gpu_precision;
+  std::optional<GpuOptions::Precision> vocoder_gpu_precision;
 };
 
 }  // namespace litert::omni::any2any

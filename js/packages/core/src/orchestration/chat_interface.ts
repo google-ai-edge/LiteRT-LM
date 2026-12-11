@@ -29,8 +29,13 @@ export interface ChatInterface {
    * Cancelling the returned stream calls `cancel()`, which leaves the chat
    * unusable afterwards.
    */
-  sendMessageStreaming(message: MessageLike):
-      ReadableStream<Message>;
+  sendMessageStream(message: MessageLike): ReadableStream<Message>;
+  /**
+   * @deprecated Use {@link sendMessageStream} instead. This alias will be
+   *     removed in a future release. Implementations should delegate to
+   *     `sendMessageStream()`.
+   */
+  sendMessageStreaming(message: MessageLike): ReadableStream<Message>;
   /**
    * Cancels any ongoing generation.
    *
@@ -40,7 +45,17 @@ export interface ChatInterface {
   cancel(): void;
   getHistory(): Message[]|Promise<Message[]>;
   getTokenCount(): Promise<number>;
+  /**
+   * Returns benchmark metrics for this chat.
+   *
+   * Requires `EngineConfig.benchmarkEnabled` to be `true`; rejects otherwise.
+   */
   getBenchmarkInfo(): Promise<BenchmarkInfo>;
   /** Closes the chat and releases its native resources. Idempotent. */
   close(): Promise<void>;
+  /**
+   * Async disposal hook delegating to `close()`. Present at runtime only when
+   * `Symbol.asyncDispose` is supported by the environment.
+   */
+  [Symbol.asyncDispose]?(): Promise<void>;
 }

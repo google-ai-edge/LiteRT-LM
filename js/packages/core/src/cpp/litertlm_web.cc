@@ -275,7 +275,7 @@ static absl::Status AttachBlobsToSingleMessage(nlohmann::ordered_json& message,
 // Parses `json` without aborting on invalid input. This build has no C++
 // exception support, so nlohmann::json's throwing parse would abort.
 static absl::StatusOr<nlohmann::ordered_json> ParseJson(
-    const std::string& json, absl::string_view description) {
+    absl::string_view json, absl::string_view description) {
   auto parsed = nlohmann::ordered_json::parse(json, /*cb=*/nullptr,
                                               /*allow_exceptions=*/false);
   if (parsed.is_discarded()) {
@@ -293,6 +293,21 @@ static absl::StatusOr<nlohmann::ordered_json> ParseMessageJsonWithBlobs(
   }
   ABSL_RETURN_IF_ERROR(AttachBlobsToSingleMessage(message, blobs_val));
   return message;
+}
+
+static absl::StatusOr<litert::lm::OptionalArgs> ParseExtraContextOptionalArgs(
+    absl::string_view extra_context_json) {
+  litert::lm::OptionalArgs optional_args;
+  if (extra_context_json.empty()) {
+    return optional_args;
+  }
+  ABSL_ASSIGN_OR_RETURN(nlohmann::ordered_json extra_context,
+                        ParseJson(extra_context_json, "Extra context"));
+  if (!extra_context.is_object()) {
+    return absl::InvalidArgumentError("Extra context must be a JSON object.");
+  }
+  optional_args.extra_context = std::move(extra_context);
+  return optional_args;
 }
 
 static absl::StatusOr<std::vector<litert::lm::InputData>> ParseInputData(
@@ -502,6 +517,8 @@ EMSCRIPTEN_BINDINGS(litertlm_web) {
                 &litert::lm::EngineSettings::GetSingleThreadedExecution)
       .function("setSingleThreadedExecution",
                 &litert::lm::EngineSettings::SetSingleThreadedExecution)
+      .function("isBenchmarkEnabled",
+                &litert::lm::EngineSettings::IsBenchmarkEnabled)
       .function("enableBenchmark",
                 optional_override([](litert::lm::EngineSettings& settings) {
                   settings.GetMutableBenchmarkParams();
@@ -933,7 +950,7 @@ EMSCRIPTEN_BINDINGS(litertlm_web) {
                 [callback](absl::StatusOr<litert::lm::Message> result) mutable {
                   if (!result.ok()) {
                     callback(emscripten::val::null(), true,
-                             std::string(result.status().message()));
+                             StatusToJsError(result.status()));
                     return;
                   }
                   if (litert::lm::IsEndOfTurnMessage(*result)) {
@@ -968,50 +985,79 @@ EMSCRIPTEN_BINDINGS(litertlm_web) {
           optional_override([](const litert::lm::Conversation& conversation) {
             return StatusOrToVal(conversation.GetTokenCount());
           }))
-      .function("getBenchmarkInfo",
-                optional_override([](litert::lm::Conversation& conversation) {
-                  auto info_or = conversation.GetBenchmarkInfo();
-                  JsBenchmarkInfo js_info;
-                  if (!info_or.ok()) return js_info;
-
-                  auto& info = *info_or;
-                  int totalPrefillTurns = info.GetTotalPrefillTurns();
-                  if (totalPrefillTurns > 0) {
-                    js_info.lastPrefillTokensPerSecond =
-                        info.GetPrefillTokensPerSec(totalPrefillTurns - 1);
-                    auto prefill_turn =
-                        info.GetPrefillTurn(totalPrefillTurns - 1);
-                    if (prefill_turn.ok())
-                      js_info.lastPrefillTokenCount = prefill_turn->num_tokens;
-                  }
-                  int totalDecodeTurns = info.GetTotalDecodeTurns();
-                  if (totalDecodeTurns > 0) {
-                    js_info.lastDecodeTokensPerSecond =
-                        info.GetDecodeTokensPerSec(totalDecodeTurns - 1);
-                    auto decode_turn = info.GetDecodeTurn(totalDecodeTurns - 1);
-                    if (decode_turn.ok())
-                      js_info.lastDecodeTokenCount = decode_turn->num_tokens;
-                  }
-                  js_info.initTimeInSecond =
-                      absl::ToDoubleSeconds(info.GetTotalInitTime());
-                  js_info.timeToFirstTokenInSecond = info.GetTimeToFirstToken();
-                  js_info.initToFirstTokenTimeInSecond =
-                      absl::ToDoubleSeconds(info.GetInitToFirstTokenTime());
-                  js_info.maxNumTokens = info.GetMaxNumTokens();
-                  if (info.GetExecutorStats().has_value()) {
-                    const auto& stats = *info.GetExecutorStats();
-                    js_info.mtpRounds = static_cast<int>(stats.mtp_rounds());
-                    js_info.mtpDraftedTokens =
-                        static_cast<int>(stats.mtp_num_draft_tokens());
-                    js_info.mtpAcceptedTokens =
-                        static_cast<int>(stats.mtp_num_accepted_tokens());
-                    js_info.mtpEmittedTokens =
-                        static_cast<int>(stats.mtp_emitted_tokens());
-                    js_info.plainDecodeSteps =
-                        static_cast<int>(stats.plain_steps());
-                  }
-                  return js_info;
-                }))
+      .function(
+          "renderMessageIntoString",
+          optional_override([](litert::lm::Conversation& conversation,
+                               std::string message_json,
+                               emscripten::val blobs_val,
+                               std::string extra_context_json) {
+            return StatusOrToVal([&]() -> absl::StatusOr<std::string> {
+              ABSL_ASSIGN_OR_RETURN(
+                  nlohmann::ordered_json message,
+                  ParseMessageJsonWithBlobs(message_json, blobs_val));
+              ABSL_ASSIGN_OR_RETURN(
+                  litert::lm::OptionalArgs optional_args,
+                  ParseExtraContextOptionalArgs(extra_context_json));
+              return conversation.RenderMessageIntoString(
+                  message, std::move(optional_args));
+            }());
+          }))
+      .function(
+          "renderPrefaceIntoString",
+          optional_override([](litert::lm::Conversation& conversation,
+                               std::string extra_context_json) {
+            return StatusOrToVal([&]() -> absl::StatusOr<std::string> {
+              ABSL_ASSIGN_OR_RETURN(
+                  litert::lm::OptionalArgs optional_args,
+                  ParseExtraContextOptionalArgs(extra_context_json));
+              return conversation.RenderPrefaceIntoString(
+                  std::move(optional_args));
+            }());
+          }))
+      .function(
+          "getBenchmarkInfo",
+          optional_override([](litert::lm::Conversation& conversation) {
+            return StatusOrToVal([&]() -> absl::StatusOr<JsBenchmarkInfo> {
+              ABSL_ASSIGN_OR_RETURN(auto info, conversation.GetBenchmarkInfo());
+              JsBenchmarkInfo js_info;
+              int totalPrefillTurns = info.GetTotalPrefillTurns();
+              if (totalPrefillTurns > 0) {
+                js_info.lastPrefillTokensPerSecond =
+                    info.GetPrefillTokensPerSec(totalPrefillTurns - 1);
+                auto prefill_turn =
+                    info.GetPrefillTurn(totalPrefillTurns - 1);
+                if (prefill_turn.ok())
+                  js_info.lastPrefillTokenCount = prefill_turn->num_tokens;
+              }
+              int totalDecodeTurns = info.GetTotalDecodeTurns();
+              if (totalDecodeTurns > 0) {
+                js_info.lastDecodeTokensPerSecond =
+                    info.GetDecodeTokensPerSec(totalDecodeTurns - 1);
+                auto decode_turn = info.GetDecodeTurn(totalDecodeTurns - 1);
+                if (decode_turn.ok())
+                  js_info.lastDecodeTokenCount = decode_turn->num_tokens;
+              }
+              js_info.initTimeInSecond =
+                  absl::ToDoubleSeconds(info.GetTotalInitTime());
+              js_info.timeToFirstTokenInSecond = info.GetTimeToFirstToken();
+              js_info.initToFirstTokenTimeInSecond =
+                  absl::ToDoubleSeconds(info.GetInitToFirstTokenTime());
+              js_info.maxNumTokens = info.GetMaxNumTokens();
+              if (info.GetExecutorStats().has_value()) {
+                const auto& stats = *info.GetExecutorStats();
+                js_info.mtpRounds = static_cast<int>(stats.mtp_rounds());
+                js_info.mtpDraftedTokens =
+                    static_cast<int>(stats.mtp_num_draft_tokens());
+                js_info.mtpAcceptedTokens =
+                    static_cast<int>(stats.mtp_num_accepted_tokens());
+                js_info.mtpEmittedTokens =
+                    static_cast<int>(stats.mtp_emitted_tokens());
+                js_info.plainDecodeSteps =
+                    static_cast<int>(stats.plain_steps());
+              }
+              return js_info;
+            }());
+          }))
       .function("cancelProcess", &litert::lm::Conversation::CancelProcess)
       .function("clone",
                 optional_override([](litert::lm::Conversation& conversation) {

@@ -68,7 +68,9 @@ struct LitertlmHeader {
   // Default constructor
   LitertlmHeader() = default;
 
-  // Constructor that takes ownership of the buffer.
+  // Constructor that takes ownership of the buffer. The buffer must hold a
+  // LiteRTLMMetaData FlatBuffer that is already verified, as it is not
+  // verified here. ReadHeaderFromLiteRTLM() verifies the header that it reads.
   explicit LitertlmHeader(std::unique_ptr<uint8_t[]> buffer_);
 
   // Disable copy constructor and assignment operator to prevent incorrect
@@ -81,13 +83,19 @@ struct LitertlmHeader {
   LitertlmHeader(LitertlmHeader&& other) noexcept;
   LitertlmHeader& operator=(LitertlmHeader&& other) noexcept;
 
-  // reset function
+  // reset function. Like the constructor, it does not verify the buffer.
   void reset(std::unique_ptr<uint8_t[]> buffer_);
 
   ~LitertlmHeader() {
     // No need to delete, unique_ptr handles it.
   }
 };
+
+// The ReadHeaderFromLiteRTLM() overloads below verify the header's FlatBuffer
+// before they return it. On success, the accessors of `header->metadata` do
+// not read outside the header buffer, and
+// `header->metadata->section_metadata()` is not null. A header that fails the
+// verification gives an InvalidArgumentError.
 
 // Reads the LiteRTLM file header starting at `data`. It is assumed
 // that this function can read up to `length` bytes starting at `data`.

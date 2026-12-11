@@ -53,11 +53,7 @@ class LitertLmModelRunner(LM):
     self.max_num_tokens = max_num_tokens
 
     # Default all modalities to the main backend if not specified.
-    backend_upper = backend.upper()
-    if backend_upper in _BACKEND_MAP:
-      self.backend = _BACKEND_MAP[backend_upper]
-    else:
-      self.backend = litert_lm.Backend.CUSTOM(backend)
+    self.backend = _BACKEND_MAP.get(backend.upper(), litert_lm.Backend.CPU())
 
     # Extract optional specialized backends if present in kwargs.
     self.vision_backend = None

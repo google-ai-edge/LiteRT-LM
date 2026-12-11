@@ -242,8 +242,12 @@ TEST(EmbeddingEngineCTest, CreateSettingsWithMinMaxInputLengthAndVisionTokens) {
   EXPECT_EQ(litert_lm_embedding_engine_settings_set_vision_tokens_per_image(
                 settings.get(), 280),
             kLiteRtLmStatusOk);
-  // Passing a negative value unsets min_input_length; non-positive unsets
-  // max_input_length and vision_tokens_per_image.
+  EXPECT_EQ(litert_lm_embedding_engine_settings_set_min_vision_tokens_per_image(
+                settings.get(), 140),
+            kLiteRtLmStatusOk);
+  // Passing a negative value unsets min_input_length and
+  // min_vision_tokens_per_image; non-positive unsets max_input_length and
+  // vision_tokens_per_image.
   EXPECT_EQ(litert_lm_embedding_engine_settings_set_min_input_length(
                 settings.get(), -1),
             kLiteRtLmStatusOk);
@@ -253,6 +257,68 @@ TEST(EmbeddingEngineCTest, CreateSettingsWithMinMaxInputLengthAndVisionTokens) {
   EXPECT_EQ(litert_lm_embedding_engine_settings_set_vision_tokens_per_image(
                 settings.get(), -1),
             kLiteRtLmStatusOk);
+  EXPECT_EQ(litert_lm_embedding_engine_settings_set_min_vision_tokens_per_image(
+                settings.get(), -1),
+            kLiteRtLmStatusOk);
+}
+
+TEST(EmbeddingEngineCTest, CreateEngineWithMinVisionTokensPerImageSucceeds) {
+  SettingsPtr settings = CreateSettings();
+  ASSERT_NE(settings, nullptr);
+  // The test model has no vision encoder, so the minimum is accepted and has
+  // no effect.
+  EXPECT_EQ(litert_lm_embedding_engine_settings_set_min_vision_tokens_per_image(
+                settings.get(), 70),
+            kLiteRtLmStatusOk);
+  EnginePtr engine = CreateEngine(settings.get());
+  EXPECT_NE(engine, nullptr);
+}
+
+TEST(EmbeddingEngineCTest, NegativeMinVisionTokensPerImageUnsetsTheMinimum) {
+  // With a vision backend, the vision token settings are checked even though
+  // the test model has no vision encoder.
+  LiteRtLmEmbeddingEngineSettings* raw_settings = nullptr;
+  ASSERT_EQ(litert_lm_embedding_engine_settings_create(
+                kTestEmbeddingModelPath, "cpu", /*vision_backend_str=*/"cpu",
+                nullptr, &raw_settings),
+            kLiteRtLmStatusOk);
+  SettingsPtr settings(raw_settings,
+                       &litert_lm_embedding_engine_settings_delete);
+  ASSERT_NE(settings, nullptr);
+  EXPECT_EQ(litert_lm_embedding_engine_settings_set_vision_tokens_per_image(
+                settings.get(), 140),
+            kLiteRtLmStatusOk);
+  // A minimum above the vision tokens per image would fail engine creation.
+  EXPECT_EQ(litert_lm_embedding_engine_settings_set_min_vision_tokens_per_image(
+                settings.get(), 280),
+            kLiteRtLmStatusOk);
+  EXPECT_EQ(litert_lm_embedding_engine_settings_set_min_vision_tokens_per_image(
+                settings.get(), -1),
+            kLiteRtLmStatusOk);
+  EnginePtr engine = CreateEngine(settings.get());
+  EXPECT_NE(engine, nullptr);
+}
+
+TEST(EmbeddingEngineCTest,
+     CreateEngineWithMinVisionTokensExceedingVisionTokensFails) {
+  SettingsPtr settings = CreateSettings();
+  ASSERT_NE(settings, nullptr);
+  EXPECT_EQ(litert_lm_embedding_engine_settings_set_vision_tokens_per_image(
+                settings.get(), 140),
+            kLiteRtLmStatusOk);
+  EXPECT_EQ(litert_lm_embedding_engine_settings_set_min_vision_tokens_per_image(
+                settings.get(), 280),
+            kLiteRtLmStatusOk);
+
+  litert_lm_clear_last_error();
+  int dummy = 0;
+  auto* engine = reinterpret_cast<LiteRtLmEmbeddingEngine*>(&dummy);
+  EXPECT_EQ(litert_lm_embedding_engine_create(settings.get(), &engine),
+            kLiteRtLmStatusInvalidArgument);
+  EXPECT_THAT(litert_lm_get_last_error_message(),
+              HasSubstr("min_vision_tokens_per_image (280) cannot be greater "
+                        "than vision_tokens_per_image (140)"));
+  EXPECT_EQ(engine, nullptr);
 }
 
 TEST(EmbeddingEngineCTest, CreateSettingsWithNumThreads) {
@@ -762,6 +828,11 @@ TEST(EmbeddingEngineCStatusTest, SettingsSettersReturnStatus) {
            [](S* s) {
              return litert_lm_embedding_engine_settings_set_vision_tokens_per_image(  // NOLINT
                  s, 280);
+           }},
+          {"set_min_vision_tokens_per_image",
+           [](S* s) {
+             return litert_lm_embedding_engine_settings_set_min_vision_tokens_per_image(  // NOLINT
+                 s, 140);
            }},
           {"set_activation_data_type",
            [](S* s) {

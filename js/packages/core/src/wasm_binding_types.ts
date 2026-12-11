@@ -16,6 +16,7 @@
 
 import {WasmModule} from '@litertjs/utils';
 
+import {StatusCode, wrapWasmError} from './errors.js';
 import {ReadableStreamDataStreamWrapper, ReadableStreamDataStreamWrapperInterface} from './readable_stream_data_stream_wrapper.js';
 
 export {ReadableStreamDataStreamWrapper};
@@ -106,19 +107,27 @@ export declare interface Deletable {
 }
 
 /**
- * The result of a Wasm binding that can fail: either the value or an `Error`.
+ * An `Error` returned by a Wasm binding, carrying an optional `StatusCode`.
+ */
+export interface WasmError extends Error {
+  readonly code?: StatusCode;
+}
+
+/**
+ * The result of a Wasm binding that can fail: either the value or a `WasmError`.
  *
  * Bindings return errors instead of throwing them because throwing from C++
  * leaks memory and Wasm stack. Use `unwrapWasmResult` to get the value.
  */
-export type WasmResult<T> = T|Error;
+export type WasmResult<T> = T|WasmError;
 
 /**
- * Returns the value of a `WasmResult`, or throws its error.
+ * Returns the value of a `WasmResult`, or throws its error (wrapped as a
+ * `LiteRtLmError` when it carries a `StatusCode`).
  */
 export function unwrapWasmResult<T>(result: WasmResult<T>): T {
   if (result instanceof Error) {
-    throw result;
+    throw wrapWasmError(result);
   }
   return result;
 }
@@ -241,6 +250,7 @@ export declare interface EngineSettings extends Deletable {
   setParallelFileSectionLoading(parallelFileSectionLoading: boolean): void;
   getSingleThreadedExecution(): boolean;
   setSingleThreadedExecution(singleThreadedExecution: boolean): void;
+  isBenchmarkEnabled(): boolean;
   enableBenchmark(): void;
   getSpeculativeDecodingConfig(): SpeculativeDecodingConfig;
   setSpeculativeDecodingConfig(config: SpeculativeDecodingConfig): void;
@@ -314,8 +324,9 @@ export declare interface GpuArtisanConfig {
 
   // Target size in MiB for splitting multi-token GQA prefill attention scores
   // across query-head chunks to reduce peak intermediate score buffer size.
-  // Negative values disable chunking, 0 uses the default target (768 MiB), and
-  // positive values specify the per-chunk target size in MiB.
+  // Negative values disable chunking, 0 (default) autosizes up to 768 MiB based
+  // on available GPU memory (using 768 MiB when unknown), and positive values
+  // specify an explicit per-chunk target in MiB.
   head_chunked_attention_mib: number;
 
   // KV cache quantization type on global attention layers for supported models
@@ -605,11 +616,16 @@ export declare interface Conversation extends Deletable {
   sendMessageAsync(
       messageJson: string, blobs: Uint8Array[],
       callback:
-          (chunk: string|null, isDone: boolean, error: string|null) => void,
+          (chunk: string|null, isDone: boolean,
+           error: WasmError|null) => void,
       visualTokenBudget: number): Promise<WasmResult<void>>;
   getHistory(): string;
   getTokenCount(): WasmResult<number>;
-  getBenchmarkInfo(): BenchmarkInfo;
+  renderMessageIntoString(
+      messageJson: string, blobs: Uint8Array[],
+      extraContextJson: string): WasmResult<string>;
+  renderPrefaceIntoString(extraContextJson: string): WasmResult<string>;
+  getBenchmarkInfo(): WasmResult<BenchmarkInfo>;
   cancelProcess(): void;
   clone(): WasmResult<Conversation>;
 }

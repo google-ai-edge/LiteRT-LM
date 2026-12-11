@@ -74,6 +74,10 @@
           "minimum": 1,
           "$comment": "Added in version 0.15.0"
         },
+        "gpu_enable_metal_residency_set": {
+          "type": "boolean",
+          "$comment": "Added in version 0.21.0"
+        },
         "head_chunked_attention_mib": {
           "type": "integer",
           "$comment": "Added in version 0.20.0"

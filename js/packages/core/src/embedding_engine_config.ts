@@ -18,16 +18,9 @@ import {ModelInput} from './model_input.js';
 import {Backend, EmbeddingEngineSettings as WasmEmbeddingEngineSettings} from './wasm_binding_types.js';
 
 /**
- * LiteRT-LM EmbeddingExecutorSettings
+ * LiteRT-LM EmbeddingEngineConfig
  */
-export interface EmbeddingExecutorSettings {
-  numThreads?: number;
-}
-
-/**
- * LiteRT-LM EmbeddingEngineSettings
- */
-export interface EmbeddingEngineSettings {
+export interface EmbeddingEngineConfig {
   /** The model: a URL, a `hf://` URI, a `ModelSource`, or the model's data. */
   model: ModelInput;
   /**
@@ -75,7 +68,8 @@ export interface EmbeddingEngineSettings {
    * costs a lot of memory and can exceed the 4GB wasm32 limit.
    */
   minVisionTokensPerImage?: number;
-  mainExecutorSettings?: EmbeddingExecutorSettings;
+  /** Number of CPU threads used by the main embedding executor. */
+  numThreads?: number;
   /**
    * Whether to briefly create a WebGL context to identify the GPU when creating
    * the default WebGPU device (for example on Apple Silicon Macs in Chrome).
@@ -83,6 +77,9 @@ export interface EmbeddingEngineSettings {
    */
   identifyGpuWithWebGl?: boolean;
 }
+
+/** @deprecated Use `EmbeddingEngineConfig` instead. */
+export type EmbeddingEngineSettings = EmbeddingEngineConfig;
 
 /**
  * Longest input the engine accepts when the caller does not say.
@@ -94,12 +91,22 @@ export interface EmbeddingEngineSettings {
 const DEFAULT_MAX_INPUT_LENGTH = 1024;
 
 /**
- * Fills a WasmEmbeddingEngineSettings with the values from an EmbeddingEngineSettings.
+ * Fills a WasmEmbeddingEngineSettings with the values from an
+ * EmbeddingEngineConfig.
  */
-export function fillWasmEmbeddingEngineSettingsFromEmbeddingEngineSettings(
+export function fillWasmEmbeddingEngineSettingsFromEmbeddingEngineConfig(
     wasmSettings: WasmEmbeddingEngineSettings,
-    settings: EmbeddingEngineSettings,
+    settings: EmbeddingEngineConfig,
 ): void {
+  if ('mainExecutorSettings' in settings &&
+      (settings as {mainExecutorSettings?: unknown}).mainExecutorSettings !==
+          undefined) {
+    console.warn(
+        'EmbeddingEngineConfig.mainExecutorSettings has been removed and is ' +
+        'ignored. Pass numThreads as a top-level field on ' +
+        'EmbeddingEngineConfig instead.');
+  }
+
   const wasmExecutorSettings = wasmSettings.getMutableMainExecutorSettings();
   wasmExecutorSettings.setCacheDir(':nocache');
 
@@ -115,10 +122,7 @@ export function fillWasmEmbeddingEngineSettingsFromEmbeddingEngineSettings(
     wasmSettings.setMinVisionTokensPerImage(settings.minVisionTokensPerImage);
   }
 
-  if (settings.mainExecutorSettings) {
-    const mainExecutorSettings = settings.mainExecutorSettings;
-    if (mainExecutorSettings.numThreads !== undefined) {
-      wasmExecutorSettings.setNumThreads(mainExecutorSettings.numThreads);
-    }
+  if (settings.numThreads !== undefined) {
+    wasmExecutorSettings.setNumThreads(settings.numThreads);
   }
 }

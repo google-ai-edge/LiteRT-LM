@@ -25,6 +25,8 @@
 #include <gtest/gtest.h>
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/cleanup/cleanup.h"  // from @com_google_absl
+#include "absl/flags/flag.h"  // from @com_google_absl
+#include "absl/flags/reflection.h"  // from @com_google_absl
 #include "absl/functional/any_invocable.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
@@ -33,6 +35,7 @@
 #include "absl/synchronization/notification.h"  // from @com_google_absl
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/model_resources.h"
 #include "omni/base/stage.h"
@@ -40,6 +43,10 @@
 #include "omni/omni_engine.h"
 #include "omni/omni_registry.h"
 #include "omni/omni_session.h"
+#include "omni/text2image/bonsai_flux2.h"
+#include "omni/text2image/flux2/flux2_factory.h"
+#include "omni/text2image/flux2/flux2_model_config.h"
+#include "omni/text2image/flux2_klein.h"
 #include "omni/text2image/image_decoder.h"
 #include "omni/text2image/prompt_source.h"
 #include "runtime/components/model_resources.h"
@@ -770,6 +777,157 @@ TEST_F(Text2ImageSessionTest, LeasedFactoryRejectsInvalidStageGraph) {
       });
   EXPECT_THAT(null_stage_factory.Create(std::make_unique<PushInputSource>()),
               StatusIs(absl::StatusCode::kInternal, HasSubstr("null")));
+}
+
+TEST(Text2ImageConfigResolutionTest,
+     BonsaiFlux2PrecisionPrecedenceAndValidation) {
+  lm::proto::Text2ImageMetadata meta;
+  auto* params = meta.mutable_image_gen_model_type()
+                     ->mutable_bonsai_flux2()
+                     ->mutable_flux2_params();
+  params->set_textenc_gpu_precision("fp32");
+  params->set_dit_gpu_precision("fp16");
+  params->set_vae_gpu_precision("fp32");
+
+  // Merged metadata applies when runtime settings and CLI flags are unset.
+  {
+    ASSERT_OK_AND_ASSIGN(
+        Flux2ModelConfig cfg,
+        ResolveBonsaiFlux2ConfigForTesting(meta, OmniEngine::Settings{}));
+    EXPECT_FALSE(cfg.is_klein);
+    ASSERT_OK_AND_ASSIGN(Flux2ResolvedGpuPrecisions resolved,
+                         ResolveFlux2GpuPrecisionsForTesting(cfg));
+    EXPECT_EQ(resolved.textenc, GpuOptions::Precision::kFp32);
+    EXPECT_EQ(resolved.dit, GpuOptions::Precision::kFp16);
+    EXPECT_EQ(resolved.vae, GpuOptions::Precision::kFp32);
+  }
+
+  // Generic "flux2" factory preserves a `Flux2Klein` oneof branch and its
+  // embedded GPU precision overrides instead of clobbering it with
+  // `bonsai_flux2`.
+  {
+    lm::proto::Text2ImageMetadata klein_meta;
+    auto* klein =
+        klein_meta.mutable_image_gen_model_type()->mutable_flux2_klein();
+    klein->set_text_embed_table_key("klein_embed.bin");
+    auto* klein_params = klein->mutable_flux2_params();
+    klein_params->set_img_size(256);
+    klein_params->set_textenc_gpu_precision("fp32");
+    klein_params->set_dit_gpu_precision("fp16_32");
+    klein_params->set_vae_gpu_precision("fp32");
+    ASSERT_OK_AND_ASSIGN(
+        Flux2ModelConfig cfg,
+        ResolveBonsaiFlux2ConfigForTesting(klein_meta, OmniEngine::Settings{}));
+    EXPECT_TRUE(cfg.is_klein);
+    EXPECT_EQ(cfg.img_size, 256);
+    EXPECT_EQ(cfg.text_embed_table_key, "klein_embed.bin");
+    ASSERT_OK_AND_ASSIGN(Flux2ResolvedGpuPrecisions resolved,
+                         ResolveFlux2GpuPrecisionsForTesting(cfg));
+    EXPECT_EQ(resolved.textenc, GpuOptions::Precision::kFp32);
+    EXPECT_EQ(resolved.dit, GpuOptions::Precision::kFp16WithFp32Accum);
+    EXPECT_EQ(resolved.vae, GpuOptions::Precision::kFp32);
+  }
+
+  // Runtime `settings.gpu_precision` overrides embedded metadata.
+  {
+    OmniEngine::Settings settings;
+    settings.gpu_precision = GpuOptions::Precision::kFp16WithFp32Accum;
+    ASSERT_OK_AND_ASSIGN(Flux2ModelConfig cfg,
+                         ResolveBonsaiFlux2ConfigForTesting(meta, settings));
+    ASSERT_OK_AND_ASSIGN(Flux2ResolvedGpuPrecisions resolved,
+                         ResolveFlux2GpuPrecisionsForTesting(cfg));
+    EXPECT_EQ(resolved.textenc, GpuOptions::Precision::kFp16WithFp32Accum);
+    EXPECT_EQ(resolved.dit, GpuOptions::Precision::kFp16WithFp32Accum);
+    EXPECT_EQ(resolved.vae, GpuOptions::Precision::kFp16WithFp32Accum);
+  }
+
+  // Per-stage CLI flags override runtime `settings.gpu_precision`.
+  {
+    absl::FlagSaver inner_saver;
+    absl::SetFlag(&FLAGS_bonsai_flux2_textenc_gpu_precision, "fp16");
+    absl::SetFlag(&FLAGS_bonsai_flux2_dit_gpu_precision, "fp32");
+    absl::SetFlag(&FLAGS_bonsai_flux2_vae_gpu_precision, "fp16");
+    OmniEngine::Settings settings;
+    settings.gpu_precision = GpuOptions::Precision::kFp16WithFp32Accum;
+    ASSERT_OK_AND_ASSIGN(Flux2ModelConfig cfg,
+                         ResolveBonsaiFlux2ConfigForTesting(meta, settings));
+    ASSERT_OK_AND_ASSIGN(Flux2ResolvedGpuPrecisions resolved,
+                         ResolveFlux2GpuPrecisionsForTesting(cfg));
+    EXPECT_EQ(resolved.textenc, GpuOptions::Precision::kFp16);
+    EXPECT_EQ(resolved.dit, GpuOptions::Precision::kFp32);
+    EXPECT_EQ(resolved.vae, GpuOptions::Precision::kFp16);
+  }
+
+  // Invalid CLI flag value fails with InvalidArgumentError.
+  {
+    absl::FlagSaver inner_saver;
+    absl::SetFlag(&FLAGS_bonsai_flux2_dit_gpu_precision, "invalid");
+    EXPECT_THAT(
+        ResolveBonsaiFlux2ConfigForTesting(meta, OmniEngine::Settings{}),
+        StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
+TEST(Text2ImageConfigResolutionTest,
+     Flux2KleinPrecisionPrecedenceAndValidation) {
+  lm::proto::Text2ImageMetadata meta;
+  auto* params = meta.mutable_image_gen_model_type()
+                     ->mutable_flux2_klein()
+                     ->mutable_flux2_params();
+  params->set_textenc_gpu_precision("fp32");
+  params->set_dit_gpu_precision("fp16");
+  params->set_vae_gpu_precision("fp32");
+
+  // Runtime `settings.force_fp32_on_gpu` overrides embedded metadata.
+  {
+    OmniEngine::Settings settings;
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    settings.force_fp32_on_gpu = true;
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    ASSERT_OK_AND_ASSIGN(Flux2ModelConfig cfg,
+                         ResolveFlux2KleinConfigForTesting(meta, settings));
+    EXPECT_TRUE(cfg.is_klein);
+    ASSERT_OK_AND_ASSIGN(Flux2ResolvedGpuPrecisions resolved,
+                         ResolveFlux2GpuPrecisionsForTesting(cfg));
+    EXPECT_EQ(resolved.textenc, GpuOptions::Precision::kFp32);
+    EXPECT_EQ(resolved.dit, GpuOptions::Precision::kFp32);
+    EXPECT_EQ(resolved.vae, GpuOptions::Precision::kFp32);
+  }
+
+  // Per-stage CLI flags override runtime `settings.gpu_precision`.
+  {
+    absl::FlagSaver inner_saver;
+    absl::SetFlag(&FLAGS_flux2_klein_textenc_gpu_precision, "fp16");
+    absl::SetFlag(&FLAGS_flux2_klein_dit_gpu_precision, "fp16_32");
+    absl::SetFlag(&FLAGS_flux2_klein_vae_gpu_precision, "fp16");
+    OmniEngine::Settings settings;
+    settings.gpu_precision = GpuOptions::Precision::kFp32;
+    ASSERT_OK_AND_ASSIGN(Flux2ModelConfig cfg,
+                         ResolveFlux2KleinConfigForTesting(meta, settings));
+    ASSERT_OK_AND_ASSIGN(Flux2ResolvedGpuPrecisions resolved,
+                         ResolveFlux2GpuPrecisionsForTesting(cfg));
+    EXPECT_EQ(resolved.textenc, GpuOptions::Precision::kFp16);
+    EXPECT_EQ(resolved.dit, GpuOptions::Precision::kFp16WithFp32Accum);
+    EXPECT_EQ(resolved.vae, GpuOptions::Precision::kFp16);
+  }
+
+  // Invalid CLI flag value fails with InvalidArgumentError.
+  {
+    absl::FlagSaver inner_saver;
+    absl::SetFlag(&FLAGS_flux2_klein_vae_gpu_precision, "invalid");
+    EXPECT_THAT(ResolveFlux2KleinConfigForTesting(meta, OmniEngine::Settings{}),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
 }
 
 }  // namespace

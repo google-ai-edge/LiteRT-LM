@@ -1151,11 +1151,11 @@ absl::Status SetCommonGpuOptions(
       executor_settings.GetActivationDataType().has_value()
           ? executor_settings.GetActivationDataType().value()
           : fallback_activation_data_type.value_or(ActivationDataType::FLOAT32);
-  // Mixed precision setting overrides the activation data type setting. The
-  // underlying delegate uses fp32 precision to represent mixed precision, so we
-  // set it to fp32 here.
-  if (executor_settings.IsMixedPrecisionEnabled() ||
-      activation_type == ActivationDataType::FLOAT32) {
+  if (executor_settings.IsMixedPrecisionEnabled()) {
+    gpu_options.SetPrecision(GpuOptions::Precision::kFp32);
+  } else if (executor_settings.UsesGpuFp16WithFp32Accum()) {
+    gpu_options.SetPrecision(GpuOptions::Precision::kFp16WithFp32Accum);
+  } else if (activation_type == ActivationDataType::FLOAT32) {
     gpu_options.SetPrecision(GpuOptions::Precision::kFp32);
   } else {
     // For FLOAT16, INT16, and INT8 activation data types, calculation
@@ -1559,6 +1559,14 @@ absl::StatusOr<ExternalWeightResources> GetExternalWeightResources(
       }
       continue;
     }
+    if (section_offset->second <= section_offset->first) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Model ", model_type_str,
+                       " has an empty or invalid TFLiteWeights "
+                       "section for external buffer group '",
+                       group_name, "': [", section_offset->first, ", ",
+                       section_offset->second, ")."));
+    }
     external_weights.sections[group_name] = {
         section_offset->first, section_offset->second - section_offset->first};
   }
@@ -1590,8 +1598,8 @@ absl::Status SetExternalWeightOptions(ModelResources& resources,
                  << ", group " << group_name << ": offset " << section.offset
                  << ", length " << section.length;
   }
-  compilation_options.SetExternalWeightScopedFile(*external_weights.scoped_file,
-                                                  external_weights.sections);
+  LITERT_RETURN_IF_ERROR(compilation_options.SetExternalWeightScopedFile(
+      *external_weights.scoped_file, external_weights.sections));
   return absl::OkStatus();
 }
 

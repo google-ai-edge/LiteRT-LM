@@ -27,7 +27,7 @@ internal object LiteRtLmJni {
    *
    * @param modelPath The path to the model file.
    * @param backend The backend to use for the engine. It should be the string of the corresponding
-   *   value in `litert::lm::Backend`.
+   *   value in `litert::lm::Backend`, or empty to let the engine choose its default.
    * @param visionBackend The backend to use for the vision executor. If empty, vision executor will
    *   not be initialized. It should be the string of the corresponding value in
    *   `litert::lm::Backend`.
@@ -228,6 +228,41 @@ internal object LiteRtLmJni {
    * @throws LiteRtLmJniException if the stream can't be started.
    */
   external fun nativeRunDecodeAsync(sessionPointer: Long, callback: JniInferenceCallback)
+
+  /**
+   * Scores the target texts given the input data added by the prefill steps.
+   *
+   * @param sessionPointer A pointer to the native session instance.
+   * @param targets The target texts to score.
+   * @param storeTokenLengths Whether to return the number of tokens of each target text.
+   * @return The scores of the target texts, in the order of [targets].
+   * @throws LiteRtLmJniException if the underlying native method fails.
+   */
+  @Suppress("KotlinArray") // JNI receives the targets as a Java String[].
+  external fun nativeRunTextScoring(
+    sessionPointer: Long,
+    targets: Array<String>,
+    storeTokenLengths: Boolean,
+  ): TextScoringResult
+
+  /**
+   * The result of [nativeRunTextScoring], with one element per target text in each array.
+   *
+   * <p>Keep the data types simple (arrays) to avoid constructing complex JVM objects in the native
+   * layer.
+   *
+   * @property scores The log likelihood of each target text.
+   * @property tokenLengths The number of tokens of each target text, or null if they were not
+   *   requested.
+   * @property tokenScores The log likelihood of each token of each target text, or null if the
+   *   runtime didn't report them.
+   */
+  @Suppress("KotlinArray") // Built by JNI from native arrays; Session converts them to lists.
+  class TextScoringResult(
+    val scores: FloatArray,
+    val tokenLengths: IntArray?,
+    val tokenScores: Array<FloatArray>?,
+  )
 
   /**
    * Gets the benchmark info for the session.

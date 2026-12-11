@@ -32,8 +32,6 @@ describe('AutoToolChat', () => {
 
   it('throws if tools are provided via ConversationConfig.preface',
      async () => {
-       const tools = [{name: 'dummy_tool', execute: async () => ({})}];
-
        expect(() => {
          return new AutoToolChat({
            engine,
@@ -44,6 +42,34 @@ describe('AutoToolChat', () => {
        })
            .toThrowError(
                /Do not provide tools via ConversationConfig.preface.tools/);
+     });
+
+  it('throws if tools are provided via ConversationConfig.tools', () => {
+    expect(() => {
+      return new AutoToolChat({
+        engine,
+        config: {
+          tools: [{name: 'dummy_tool', execute: async () => ({})}],
+        },
+      });
+    }).toThrowError(/Do not provide tools via ConversationConfig.tools/);
+  });
+
+  it('disables Conversation automaticToolCalling when creating the underlying conversation',
+     async () => {
+       const createSpy = spyOn(engine, 'createConversation').and.callThrough();
+       const tools: ToolWithImplementation[] = [{
+         name: 'dummy_tool',
+         execute: async () => ({ok: true}),
+       }];
+       const chat = new AutoToolChat({engine, tools});
+
+       await chat.sendMessage('hello');
+
+       expect(createSpy).toHaveBeenCalledWith(jasmine.objectContaining({
+         automaticToolCalling: false,
+         tools: [{type: 'function', function: {name: 'dummy_tool'}}],
+       }));
      });
 
   it('calls a tool and loops back into the model (sendMessage)', async () => {
@@ -86,7 +112,7 @@ describe('AutoToolChat', () => {
     }));
   });
 
-  it('calls a tool and streams the response (sendMessageStreaming)',
+  it('calls a tool and streams the response (sendMessageStream)',
      async () => {
        const executeSpy = jasmine.createSpy('execute').and.returnValue(
            Promise.resolve({temperature: 72, weather: 'sunny'}));
@@ -111,7 +137,7 @@ describe('AutoToolChat', () => {
          content: 'The weather in Seattle is sunny and 72 degrees.'
        });
 
-       const stream = conversation.sendMessageStreaming(
+       const stream = conversation.sendMessageStream(
            {role: 'user', content: 'What is the current weather in Seattle?'});
 
        const reader = stream.getReader();
@@ -128,6 +154,23 @@ describe('AutoToolChat', () => {
        expect(executeSpy).toHaveBeenCalledOnceWith(jasmine.objectContaining({
          location: 'Seattle'
        }));
+     });
+
+  it('delegates the deprecated sendMessageStreaming to sendMessageStream',
+     async () => {
+       const conversation = new AutoToolChat({engine});
+       engine.cachedConversation.queueResponse(
+           {role: 'assistant', content: 'hello'});
+       const streamSpy =
+           spyOn(conversation, 'sendMessageStream').and.callThrough();
+
+       const chunks: Message[] = [];
+       for await (const chunk of conversation.sendMessageStreaming('hi')) {
+         chunks.push(chunk);
+       }
+
+       expect(streamSpy).toHaveBeenCalledOnceWith('hi');
+       expect(chunks.map(chunk => chunk.content)).toEqual(['hello']);
      });
 
   it('stops and throws an error if recursion limit is exceeded', async () => {
@@ -183,14 +226,14 @@ describe('AutoToolChat', () => {
       expect(response.executor_stats as unknown).toEqual({module_name: 'LLM'});
     });
 
-    it('is streamed only for the last round (sendMessageStreaming)',
+    it('is streamed only for the last round (sendMessageStream)',
        async () => {
          const chat = new AutoToolChat({engine, tools});
          engine.cachedConversation.queueResponse(toolCallRound);
          engine.cachedConversation.queueResponse(lastRound);
 
          const chunks: Message[] = [];
-         for await (const chunk of chat.sendMessageStreaming('start')) {
+         for await (const chunk of chat.sendMessageStream('start')) {
            chunks.push(chunk);
          }
 
@@ -210,7 +253,7 @@ describe('AutoToolChat', () => {
 
       const chunks: Message[] = [];
       const collectChunks = async () => {
-        for await (const chunk of chat.sendMessageStreaming('start')) {
+        for await (const chunk of chat.sendMessageStream('start')) {
           chunks.push(chunk);
         }
       };
@@ -285,7 +328,7 @@ describe('AutoToolChat', () => {
            .toContain('Tool unknown_tool not found');
      });
 
-  it('notifies the model if a call specifies an unknown tool (sendMessageStreaming)',
+  it('notifies the model if a call specifies an unknown tool (sendMessageStream)',
      async () => {
        const tools = [{name: 'dummy_tool', execute: async () => ({})}];
        const conversation = new AutoToolChat({engine, tools});
@@ -299,7 +342,7 @@ describe('AutoToolChat', () => {
        engine.cachedConversation.queueResponse(
            {role: 'assistant', content: 'Oops, that streaming tool doesnt exist.'});
 
-       const stream = conversation.sendMessageStreaming('call unknown tool');
+       const stream = conversation.sendMessageStream('call unknown tool');
        const reader = stream.getReader();
 
        const chunks: Message[] = [];
@@ -712,7 +755,7 @@ describe('AutoToolChat', () => {
          conversation.cancel();
          await expectAsync(conversation.sendMessage('hello'))
              .toBeRejectedWithError('Conversation is closed.');
-         expect(() => conversation.sendMessageStreaming('hello'))
+         expect(() => conversation.sendMessageStream('hello'))
              .toThrowError('Conversation is closed.');
          await expectAsync(conversation.getHistory())
              .toBeRejectedWithError('Conversation is closed.');
@@ -741,6 +784,38 @@ describe('AutoToolChat', () => {
          await expectAsync(sendPromise)
              .toBeRejectedWithError('Conversation is closed.');
          expect(closeSpy).toHaveBeenCalledTimes(1);
+       });
+
+    it('strips empty preface.tools and config.tools before creating conversation',
+       async () => {
+         const createSpy =
+             spyOn(engine, 'createConversation').and.callThrough();
+         const chatWithTools = new AutoToolChat({
+           engine,
+           config: {preface: {tools: [], extra_context: {a: 1}}},
+           tools: [{name: 't1', execute: async () => ({ok: true})}],
+         });
+         engine.cachedConversation.queueResponse(
+             {role: 'assistant', content: 'hi'});
+         await chatWithTools.sendMessage('hello');
+         const firstConfig = createSpy.calls.mostRecent().args[0];
+         expect(firstConfig?.preface?.tools).toBeUndefined();
+         expect(firstConfig?.preface?.extra_context as unknown).toEqual({a: 1});
+         expect(firstConfig?.tools?.length).toBe(1);
+         expect(firstConfig?.automaticToolCalling).toBeFalse();
+
+         const chatNoTools = new AutoToolChat({
+           engine,
+           config: {tools: [], preface: {tools: []}},
+           tools: [],
+         });
+         engine.cachedConversation.queueResponse(
+             {role: 'assistant', content: 'hi2'});
+         await chatNoTools.sendMessage('hello');
+         const secondConfig = createSpy.calls.mostRecent().args[0];
+         expect(secondConfig?.preface?.tools).toBeUndefined();
+         expect(secondConfig?.tools).toBeUndefined();
+         expect(secondConfig?.automaticToolCalling).toBeFalse();
        });
   });
 });

@@ -268,8 +268,8 @@ export class LitertCodeDialog extends LitElement {
         overscroll-behavior: contain;
         scrollbar-width: thin;
         scrollbar-color: var(--border-strong, #364156) transparent;
-        background-color: var(--code-bg, #080b10);
-        color: var(--hljs-fg, #e2e8f0);
+        background-color: var(--code-bg, light-dark(#f1f5f9, #080b10));
+        color: var(--hljs-fg, light-dark(#1f2328, #e2e8f0));
         font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
         font-size: 0.8rem;
         line-height: 1.55;

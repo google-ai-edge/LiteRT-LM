@@ -36,3 +36,14 @@ class ExperimentalFlags:
   # Note: Read only when a new Engine is created. Changing this value does not
   # affect existing Engine, Conversation, or Session instances.
   enable_debugger: bool | None = None
+
+  # Whether the Metal GPU backend on Apple platforms (macOS 15+ / iOS 18+) uses
+  # an `MTLResidencySet` to keep model weights and other GPU allocations (e.g.
+  # the KV cache) resident in GPU memory, so the OS does not evict and re-read
+  # them between inference steps. This can speed up GPU inference but increases
+  # memory pressure on other applications. Ignored on other platforms and
+  # backends. If None, uses the native engine's default (off).
+  #
+  # Note: Read only when a new Engine or Benchmark is created. Changing this
+  # value does not affect existing Engine, Conversation, or Session instances.
+  gpu_enable_metal_residency_set: bool | None = None

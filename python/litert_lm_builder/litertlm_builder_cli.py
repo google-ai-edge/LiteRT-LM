@@ -330,8 +330,11 @@ def _add_tflite_model_parser(subparsers) -> None:
       type=str,
       required=False,
       default=None,
-      choices=["fp16", "fp32", "fp32_fp16"],
-      help="The preferred activation type for the tflite model.",
+      choices=["fp16", "fp32", "fp32_fp16", "fp16_fp32_accum"],
+      help=(
+          "The preferred activation type for the tflite model. "
+          "fp16_fp32_accum requests FP16 with FP32 accumulation on GPU."
+      ),
   )
   _add_metadata_arguments(tflite_model_parser)
 

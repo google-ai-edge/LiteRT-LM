@@ -80,6 +80,33 @@ for PY_VER in "3.11" "3.12" "3.13" "3.14"; do
   echo "Installing the freshly built wheel..."
   uv pip install --no-deps --no-index "${WHEEL_DIR}"/*.whl
 
+  # The wheel is installed with --no-deps, so check the `intel` extra in its
+  # metadata directly: it must pin openvino, on Windows x64 only.
+  "${PY_EXE}" - "${WHEEL_DIR}"/*.whl <<'EOF'
+import re
+import sys
+import zipfile
+
+for wheel in sys.argv[1:]:
+    with zipfile.ZipFile(wheel) as z:
+        metadata = next(
+            n for n in z.namelist() if n.endswith(".dist-info/METADATA")
+        )
+        lines = z.read(metadata).decode("utf-8").replace("'", '"').splitlines()
+    if "Provides-Extra: intel" not in lines:
+        sys.exit(f"{wheel}: missing 'Provides-Extra: intel'")
+    reqs = [l for l in lines if l.startswith("Requires-Dist: openvino")]
+    if (
+        len(reqs) != 1
+        or not re.match(r"Requires-Dist: openvino==\d+(\.\d+)+;", reqs[0])
+        or 'sys_platform == "win32"' not in reqs[0]
+        or 'platform_machine == "AMD64"' not in reqs[0]
+        or 'extra == "intel"' not in reqs[0]
+    ):
+        sys.exit(f"{wheel}: unexpected openvino requirement: {reqs}")
+print("intel extra metadata OK")
+EOF
+
   # CRITICAL: We move your Current Working Directory into the isolated venv folder before running!
   # This entirely prevents the classic Python sys.path gotcha where Python accidentally imports your
   # uncompiled ./python/litert_lm Source Code instead of the actual built wheel we just installed.

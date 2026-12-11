@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -63,10 +64,12 @@
 #include "runtime/executor/executor_stats.h"
 #include "runtime/executor/llm_executor.h"
 #include "runtime/executor/llm_executor_io_types.h"
+#include "runtime/executor/llm_executor_processed_tokens.h"
 #include "runtime/executor/vision/vision_executor.h"
 #include "runtime/executor/vision/vision_executor_settings.h"
 #include "runtime/framework/resource_management/execution_manager.h"
 #include "runtime/framework/resource_management/resource_manager.h"
+#include "runtime/framework/thread_options.h"
 #include "runtime/framework/threadpool.h"
 #include "runtime/util/convert_tensor_buffer.h"
 #include "runtime/util/executor_data_util.h"
@@ -77,6 +80,12 @@
 namespace litert::lm {
 namespace {
 
+// The execution thread runs the model. YNNPACK puts buffers of up to 64 KiB on
+// the stack and can nest many of them, which overflows the 512 KiB default
+// stack of a secondary thread on Apple platforms. Unused stack pages take no
+// memory.
+constexpr size_t kExecutionThreadStackSize = 1024 * 1024;
+
 struct ActiveCallbackContext {
   const ThreadedExecutionManager* runner = nullptr;
   const std::vector<TaskId>* task_ids = nullptr;
@@ -86,6 +95,37 @@ struct ActiveCallbackContext {
 // Tracks the callback closure currently executing on this thread so re-entrant
 // WaitUntilDone / WaitUntilSessionDone calls do not self-deadlock.
 thread_local ActiveCallbackContext active_callback_context;
+
+// Makes the last token of the context that `executor` holds the token that the
+// next decode of the session starts from. After a prefill, that is the last
+// token of the prefill; after a rewind, it is the last token that remains.
+// That token can be one that a decode sampled: a decode ends with its last
+// sampled token as the pending input token of the executor.
+// An external sampler takes this token from the session, not from the
+// executor, so it has to follow every change of the context.
+absl::Status UpdateLastPrefillTokenId(LlmExecutor& executor,
+                                      SessionInfo& session_info) {
+  ABSL_ASSIGN_OR_RETURN(const int current_step, executor.GetCurrentStep());
+  if (current_step <= 0) {
+    // An empty context has no token to start from, like a new session.
+    session_info.last_prefill_token_id = 0;
+    return absl::OkStatus();
+  }
+  ABSL_ASSIGN_OR_RETURN(const ProcessedTokens* processed_tokens,
+                        executor.GetProcessedTokens());
+  const std::vector<int> token_ids =
+      processed_tokens->GetTokenAtStep(current_step - 1);
+  if (token_ids.empty()) {
+    return absl::InternalError(
+        absl::StrCat("The executor is at step ", current_step,
+                     ", but it holds no token for the step before it."));
+  }
+  // A decode step holds one token per output candidate. The session continues
+  // from the first candidate, like the compiled model executor when it
+  // prefills after a decode.
+  session_info.last_prefill_token_id = token_ids[0];
+  return absl::OkStatus();
+}
 
 }  // namespace
 
@@ -98,9 +138,10 @@ ThreadedExecutionManager::ThreadedExecutionManager(
       resource_manager_(std::move(resource_manager)),
       litert_env_(litert_env),
       runtime_debugger_(std::move(runtime_debugger)) {
-  execution_thread_pool_ =
-      std::make_unique<ThreadPool>(/*name_prefix=*/"execution_thread_pool",
-                                   /*max_num_threads=*/1);
+  execution_thread_pool_ = std::make_unique<ThreadPool>(
+      /*name_prefix=*/"execution_thread_pool",
+      /*max_num_threads=*/1,
+      ThreadOptions().set_stack_size(kExecutionThreadStackSize));
   callback_thread_pool_ =
       std::make_unique<ThreadPool>(/*name_prefix=*/"callback_thread_pool",
                                    /*max_num_threads=*/1);
@@ -187,17 +228,17 @@ absl::StatusOr<SessionId> ThreadedExecutionManager::RegisterNewSession(
       .stop_token_detector = std::move(stop_token_detector),
       .benchmark_info = std::move(benchmark_info),
   });
+  if (session_info->session_config.AudioModalityEnabled()) {
+    ABSL_RETURN_IF_ERROR(resource_manager_->TryLoadingAudioExecutor());
+  }
+  if (session_info->session_config.VisionModalityEnabled()) {
+    ABSL_RETURN_IF_ERROR(resource_manager_->TryLoadingVisionExecutor());
+  }
   {
     absl::MutexLock lock(session_and_task_lookup_mutex_);
     if (session_lookup_.contains(session_id)) {
       return absl::InvalidArgumentError(absl::StrCat(
           "Session ", session_id, " already exists in session list."));
-    }
-    if (session_info->session_config.AudioModalityEnabled()) {
-      ABSL_RETURN_IF_ERROR(resource_manager_->TryLoadingAudioExecutor());
-    }
-    if (session_info->session_config.VisionModalityEnabled()) {
-      ABSL_RETURN_IF_ERROR(resource_manager_->TryLoadingVisionExecutor());
     }
     session_lookup_.insert({session_id, std::move(session_info)});
     if (runtime_debugger_ != nullptr) {
@@ -208,31 +249,61 @@ absl::StatusOr<SessionId> ThreadedExecutionManager::RegisterNewSession(
 }
 
 absl::Status ThreadedExecutionManager::ReleaseSession(SessionId session_id) {
-  absl::MutexLock lock(session_and_task_lookup_mutex_);
-  if (!session_lookup_.contains(session_id)) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("Session ", session_id, " not found in session list."));
+  bool should_reset_audio = false;
+  bool should_reset_current_handler = false;
+  {
+    absl::MutexLock lock(session_and_task_lookup_mutex_);
+    const auto it = session_lookup_.find(session_id);
+    if (it == session_lookup_.end()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Session ", session_id, " not found in session list."));
+    }
+    if (it->second->is_released != nullptr) {
+      it->second->is_released->store(true, std::memory_order_release);
+    }
+    // If the session is the only session and it is audio modality enabled, we
+    // need to reset the audio executor, so the streaming audio executor would
+    // have a clean state for the next usage.
+    should_reset_audio =
+        it->second->session_config.AudioModalityEnabled() &&
+        session_lookup_.size() == 1;
+    absl::erase_if(task_lookup_, [session_id](const auto& kv) {
+      return kv.second.session_id == session_id;
+    });
+    if (runtime_debugger_ != nullptr) {
+      runtime_debugger_->UnregisterDebugSession(session_id);
+    }
+    session_lookup_.erase(it);
+    should_reset_current_handler = session_lookup_.empty();
   }
-  // If the session is the only session and it is audio modality enabled, we
-  // need to reset the audio executor, so the streaming audio executor would
-  // have a clean state for the next usage.
-  if (session_lookup_.at(session_id)->session_config.AudioModalityEnabled() &&
-      session_lookup_.size() == 1) {
-    ABSL_ASSIGN_OR_RETURN(auto audio_executor,
-                          resource_manager_->AcquireAudioExecutor());
-    audio_executor->Reset().IgnoreError();
+  // Release `session_and_task_lookup_mutex_` before calling into
+  // `resource_manager_` so lock acquisition always follows the order
+  // `ResourceManager` mutexes -> `session_and_task_lookup_mutex_` (matching
+  // streaming decode callbacks that may call back into
+  // `ThreadedExecutionManager` while `executor_mutex_` is held).
+  absl::Status audio_reset_status = absl::OkStatus();
+  if (should_reset_audio) {
+    auto audio_executor = resource_manager_->AcquireAudioExecutor();
+    if (audio_executor.ok()) {
+      bool is_empty = false;
+      {
+        absl::MutexLock lock(session_and_task_lookup_mutex_);
+        is_empty = session_lookup_.empty();
+      }
+      if (is_empty) {
+        (*audio_executor)->Reset().IgnoreError();
+      }
+    } else {
+      audio_reset_status = audio_executor.status();
+    }
   }
-  absl::erase_if(task_lookup_, [session_id](const auto& kv) {
-    return kv.second.session_id == session_id;
-  });
-  if (runtime_debugger_ != nullptr) {
-    runtime_debugger_->UnregisterDebugSession(session_id);
+  if (should_reset_current_handler) {
+    resource_manager_->ResetCurrentHandlerIf([this]() {
+      absl::MutexLock lock(session_and_task_lookup_mutex_);
+      return session_lookup_.empty();
+    });
   }
-  session_lookup_.erase(session_id);
-  if (session_lookup_.empty()) {
-    resource_manager_->ResetCurrentHandler();
-  }
-  return absl::OkStatus();
+  return audio_reset_status;
 }
 
 absl::Status ThreadedExecutionManager::UpdateGpuEnableMetalResidencySet(
@@ -252,6 +323,29 @@ absl::Status ThreadedExecutionManager::CancelAllTasksInSession(
     task_lookup_.at(task_id).cancelled->store(true);
   }
   return absl::OkStatus();
+}
+
+bool ThreadedExecutionManager::HasActiveTasks(SessionId session_id) const {
+  const int current_callback_count =
+      (active_callback_context.runner == this &&
+       active_callback_context.session_ids != nullptr)
+          ? static_cast<int>(std::count(
+                active_callback_context.session_ids->begin(),
+                active_callback_context.session_ids->end(), session_id))
+          : 0;
+  absl::MutexLock lock(session_and_task_lookup_mutex_);
+  auto it = session_lookup_.find(session_id);
+  if (it == session_lookup_.end()) {
+    return false;
+  }
+  if (!it->second->active_tasks.empty()) {
+    return true;
+  }
+  auto cb_it = pending_callback_sessions_.find(session_id);
+  if (cb_it == pending_callback_sessions_.end()) {
+    return false;
+  }
+  return cb_it->second > current_callback_count;
 }
 
 absl::StatusOr<std::shared_ptr<const SessionInfo>>
@@ -1112,24 +1206,10 @@ absl::Status ThreadedExecutionManager::AddPrefillTask(
 
     if (cancelled != nullptr && cancelled->load()) {
       responses = Responses(TaskState::kCancelled);
-    } else {
-      // Keep track of the last_prefill_token_id after prefill is done.
-      auto processed_tokens = llm_executor.value()->GetProcessedTokens();
-      if (!processed_tokens.ok()) {
-        FinishTaskAndLogErrors(task_id, processed_tokens.status(),
-                               std::move(callback));
-        return;
-      }
-      auto current_step = llm_executor.value()->GetCurrentStep();
-      if (!current_step.ok()) {
-        FinishTaskAndLogErrors(task_id, current_step.status(),
-                               std::move(callback));
-        return;
-      }
-      session_info->last_prefill_token_id =
-          processed_tokens.value()
-              ->GetTokenAtStep(current_step.value() - 1)
-              .at(0);
+    } else if (absl::Status status = UpdateLastPrefillTokenId(
+                   *llm_executor.value(), *session_info);
+               !status.ok()) {
+      responses = std::move(status);
     }
 
     llm_executor.value().reset();
@@ -1221,8 +1301,10 @@ absl::Status ThreadedExecutionManager::AddDecodeTask(
             CopyToTensorBuffer<int>(decoded_ids, {num_output_candidates, 1});
         if (!decoded_ids_buffer_or.HasValue()) {
           llm_executor.value().reset();
-          callback(
-              absl::InternalError(decoded_ids_buffer_or.Error().Message()));
+          FinishTaskAndLogErrors(
+              task_id,
+              absl::InternalError(decoded_ids_buffer_or.Error().Message()),
+              std::move(callback));
           return;
         }
         decoded_ids_buffer = std::move(decoded_ids_buffer_or.Value());
@@ -1236,11 +1318,24 @@ absl::Status ThreadedExecutionManager::AddDecodeTask(
     // the two snapshots holds this turn's steps only.
     const std::optional<ExecutorStats> stats_before_decode =
         llm_executor.value()->GetCumulativeExecutorStats();
-    // Records each decode step as progress for WaitUntilSessionDone.
+    // Records each decode step as progress for WaitUntilSessionDone and skips
+    // streaming callbacks once the task is cancelled or the session is
+    // released. Uses the atomic `is_released` flag rather than locking
+    // `session_and_task_lookup_mutex_` because the executor mutex is held here.
     absl::AnyInvocable<void(absl::StatusOr<Responses>)> decode_callback;
     if (callback != nullptr) {
-      decode_callback = [this, &callback](absl::StatusOr<Responses> responses) {
+      std::shared_ptr<std::atomic<bool>> session_released =
+          session_info->is_released;
+      decode_callback = [this, session_released = std::move(session_released),
+                         &cancelled,
+                         &callback](absl::StatusOr<Responses> responses) {
         RecordProgress();
+        if ((cancelled != nullptr &&
+             cancelled->load(std::memory_order_acquire)) ||
+            (session_released != nullptr &&
+             session_released->load(std::memory_order_acquire))) {
+          return;
+        }
         callback(std::move(responses));
       };
     }
@@ -1327,6 +1422,10 @@ absl::Status ThreadedExecutionManager::AddCloneSessionTask(
         original_session_info = session_lookup_.at(session_id);
       }
 
+      // A rewind of the session runs on its caller's thread. `rewind_mutex_`
+      // keeps it out until the clone has both the context and the token that
+      // a decode of that context starts from.
+      absl::MutexLock rewind_lock(rewind_mutex_);
       auto cloned_context_handler_or = resource_manager_->CloneContextHandler(
           original_session_info->context_handler);
       if (!cloned_context_handler_or.ok()) {
@@ -1484,17 +1583,21 @@ absl::StatusOr<int> ThreadedExecutionManager::GetCurrentStep(
   return llm_executor->GetCurrentStep();
 }
 
-absl::Status ThreadedExecutionManager::SetCurrentStep(
-    const SessionInfo& session_info, int target_step) {
+absl::Status ThreadedExecutionManager::SetCurrentStep(SessionId session_id,
+                                                      int target_step) {
+  ABSL_ASSIGN_OR_RETURN(const std::shared_ptr<SessionInfo> session_info,
+                        GetMutableSessionInfo(session_id));
+  absl::MutexLock rewind_lock(rewind_mutex_);
   ABSL_ASSIGN_OR_RETURN(auto llm_executor,
                         resource_manager_->AcquireExecutorWithContextHandler(
-                            session_info.context_handler));
+                            session_info->context_handler));
   ABSL_ASSIGN_OR_RETURN(int current_step, llm_executor->GetCurrentStep());
   if (target_step > current_step) {
     return absl::InvalidArgumentError(absl::StrCat(
         "Target step is greater than the current step: ", current_step));
   }
-  return llm_executor->SetCurrentStep(target_step);
+  ABSL_RETURN_IF_ERROR(llm_executor->SetCurrentStep(target_step));
+  return UpdateLastPrefillTokenId(*llm_executor, *session_info);
 }
 
 absl::StatusOr<std::unique_ptr<ProcessedContext>>
@@ -1506,12 +1609,27 @@ ThreadedExecutionManager::SaveContext(const SessionInfo& session_info) {
 }
 
 absl::Status ThreadedExecutionManager::RestoreContext(
-    const SessionInfo& session_info,
-    std::unique_ptr<ProcessedContext> processed_context) {
+    SessionId session_id, std::unique_ptr<ProcessedContext> processed_context) {
+  ABSL_ASSIGN_OR_RETURN(const std::shared_ptr<SessionInfo> session_info,
+                        GetMutableSessionInfo(session_id));
+  absl::MutexLock rewind_lock(rewind_mutex_);
   ABSL_ASSIGN_OR_RETURN(auto llm_executor,
                         resource_manager_->AcquireExecutorWithContextHandler(
-                            session_info.context_handler));
-  return llm_executor->RestoreContext(std::move(processed_context));
+                            session_info->context_handler));
+  ABSL_RETURN_IF_ERROR(
+      llm_executor->RestoreContext(std::move(processed_context)));
+  return UpdateLastPrefillTokenId(*llm_executor, *session_info);
+}
+
+absl::StatusOr<std::shared_ptr<SessionInfo>>
+ThreadedExecutionManager::GetMutableSessionInfo(SessionId session_id) {
+  absl::MutexLock lock(session_and_task_lookup_mutex_);
+  auto it = session_lookup_.find(session_id);
+  if (it == session_lookup_.end()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Session ", session_id, " not found in session list."));
+  }
+  return it->second;
 }
 
 absl::StatusOr<AudioExecutorProperties>

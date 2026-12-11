@@ -31,7 +31,8 @@ struct OmniRunnerOptions {
   std::string model_name;
   std::string model_path;
   std::string backend = "cpu";
-  bool force_fp32_on_gpu = false;
+  // Optional GPU precision override ("", "fp16", "fp16_32", "fp32").
+  std::string gpu_precision;
   int num_threads = 4;
   std::string cache_dir = "/tmp/omni_cache";
   std::string litert_dispatch_lib_dir;

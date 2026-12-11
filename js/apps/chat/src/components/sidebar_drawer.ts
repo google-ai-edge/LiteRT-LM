@@ -19,7 +19,7 @@ import {customElement, property, state} from 'lit/decorators.js';
 
 import {LlmChatStateController} from '../state_controller.js';
 import {getModelKey} from '../stores/model_loader_service.js';
-import {DEFAULT_EXPERIMENTAL_CONFIG, getCpuTextMemoryWarning, getExperimentalNote, getModalityConfigs, getNonDefaultBackendSummary, isGpuOnlyTextModel, Modality, MODALITIES, PartialSettingsSchema, Settings, SettingsGroup} from '../stores/settings_store.js';
+import {DEFAULT_EXPERIMENTAL_CONFIG, getCpuTextMemoryWarning, getModalityConfigs, getNonDefaultBackendSummary, isGpuOnlyTextModel, Modality, MODALITIES, PartialSettingsSchema, Settings, SettingsGroup} from '../stores/settings_store.js';
 import {CHAT_TOOLS} from '../stores/tools.js';
 import {sharedStyles} from '../styles/shared_styles.js';
 
@@ -668,23 +668,16 @@ export class LitertSidebar extends LitElement {
       }
 
       .experimental-note {
-        min-height: 36px;
         box-sizing: border-box;
-        padding: 5px 8px;
+        padding: 6px 8px;
         border-radius: 7px;
-        background-color: var(--bg-card, #171c26);
-        border: 1px solid var(--border, #262f40);
+        background-color: color-mix(in srgb, var(--warning, #fbbf24) 10%, var(--bg-card, #171c26));
+        border: 1px solid color-mix(in srgb, var(--warning, #fbbf24) 45%, var(--border, #262f40));
+        color: var(--warning-text, #fbbf24);
         font-size: 0.66rem;
-        line-height: 1.32;
-        color: var(--text-muted, #94a3b8);
+        line-height: 1.35;
         display: flex;
         align-items: center;
-      }
-
-      .experimental-note.warning {
-        background-color: color-mix(in srgb, var(--warning, #fbbf24) 10%, var(--bg-card, #171c26));
-        border-color: color-mix(in srgb, var(--warning, #fbbf24) 45%, var(--border, #262f40));
-        color: var(--warning-text, #fbbf24);
       }
 
       /* Compact Runtime Status Footer */
@@ -857,12 +850,9 @@ export class LitertSidebar extends LitElement {
         }
 
         .experimental-note {
-          height: 30px;
-          min-height: 30px;
-          max-height: 30px;
-          padding: 3px 8px;
+          padding: 4px 8px;
           font-size: 0.64rem;
-          line-height: 1.25;
+          line-height: 1.28;
         }
 
         .toggle-row {
@@ -1006,11 +996,8 @@ export class LitertSidebar extends LitElement {
         }
 
         .experimental-note {
-          height: 42px;
-          min-height: 42px;
-          max-height: 42px;
-          font-size: 0.61rem;
-          line-height: 1.2;
+          font-size: 0.62rem;
+          line-height: 1.24;
         }
 
         .sidebar-status-footer {
@@ -1294,7 +1281,14 @@ export class LitertSidebar extends LitElement {
   private updateSettings(changes: Record<string, unknown>) {
     const parseResult = PartialSettingsSchema.safeParse(changes);
     if (parseResult.success) {
-      Object.assign(this.state.settings, parseResult.data);
+      const parsed = parseResult.data as Record<string, unknown>;
+      const applied: Record<string, unknown> = {};
+      for (const key of Object.keys(changes)) {
+        if (Object.prototype.hasOwnProperty.call(parsed, key)) {
+          applied[key] = parsed[key];
+        }
+      }
+      Object.assign(this.state.settings, applied);
       this.state.settings.saveSettings();
     } else {
       console.warn('[LiteRT-LM] Invalid settings input:', parseResult.error);
@@ -1581,8 +1575,8 @@ export class LitertSidebar extends LitElement {
         getModelKey(settings.selectedModelPath));
     const cpuMemoryWarning = getCpuTextMemoryWarning(
         settings.selectedModelPath, settings, cachedSizeBytes);
-    const experimentalNote = getExperimentalNote(settings, cachedSizeBytes);
     const useCpuText = configs.text.backend === 'cpu';
+    const experimentalWarning = useCpuText ? cpuMemoryWarning : null;
     const ringBuffersEnabled = settings.useAutosizedRingbuffers ??
         DEFAULT_EXPERIMENTAL_CONFIG.useAutosizedRingbuffers;
     const ringBuffersTitle = useCpuText ?
@@ -1617,7 +1611,8 @@ export class LitertSidebar extends LitElement {
               ?disabled=${backendLocked}
               title=${backendTitle}
               aria-describedby=${
-          modality === 'text' ? 'experimental-note' : nothing}
+          modality === 'text' && experimentalWarning ? 'experimental-note' :
+                                                       nothing}
               @change=${(e: Event) =>
           this.handleSettingInput(e, `${modality}Backend`)}
             >
@@ -1633,8 +1628,6 @@ export class LitertSidebar extends LitElement {
               title=${
           isOff ? offPrecisionReason :
                   (onCpu ? cpuPrecisionReason : nothing)}
-              aria-describedby=${
-          modality === 'text' || onCpu || isOff ? 'experimental-note' : nothing}
               @change=${(e: Event) =>
           this.handleSettingInput(e, `${modality}Precision`)}
             >
@@ -1696,12 +1689,11 @@ export class LitertSidebar extends LitElement {
           />
         </label>
 
-        <div
-          id="experimental-note"
-          class="experimental-note ${experimentalNote.warning ? 'warning' : ''}"
-        >
-          <span>${experimentalNote.text}</span>
-        </div>
+        ${experimentalWarning ? html`
+          <div id="experimental-note" class="experimental-note">
+            <span>${experimentalWarning}</span>
+          </div>
+        ` : nothing}
 
         <div class="tuning-footer">
           <span class="setting-hint">Reloads model on next message</span>

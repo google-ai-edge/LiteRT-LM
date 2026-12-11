@@ -240,6 +240,26 @@ LiteRtLmStatusCode
 litert_lm_embedding_engine_settings_set_vision_tokens_per_image(
     LiteRtLmEmbeddingEngineSettings* settings, int vision_tokens_per_image);
 
+// Sets the smallest vision encoder signature to load (in vision tokens per
+// image) in Embedding Engine Settings. Vision signatures smaller than this are
+// not loaded, which saves memory. When unset, NPU and Web load a single vision
+// signature matching the vision tokens per image, while CPU and GPU load every
+// signature up to it. Pass 0 to load every signature up to the vision tokens
+// per image.
+//
+// @param settings The embedding engine settings.
+// @param min_vision_tokens_per_image The minimum vision tokens per image.
+//   Engine creation fails if it exceeds the vision tokens per image. Passing a
+//   negative value unsets the option (restoring the engine default).
+// @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
+//   `settings` is NULL.
+//
+// Added in version 1.2.0.
+LITERT_LM_C_API_EXPORT
+LiteRtLmStatusCode
+litert_lm_embedding_engine_settings_set_min_vision_tokens_per_image(
+    LiteRtLmEmbeddingEngineSettings* settings, int min_vision_tokens_per_image);
+
 // Sets the activation data type for the embedding engine settings.
 //
 // @param settings The embedding engine settings.

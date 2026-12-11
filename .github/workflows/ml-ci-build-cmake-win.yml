@@ -21,11 +21,25 @@
 name: "ML-CI-Win-CMake"
 on:
   push:
-    tags:
-    - v*.*.*
+    branches:
+    - main
+    paths:
+    - 'CMakeLists.txt'
+    - 'CMakePresets.json'
+    - 'cmake/**'
+    - '**/CMakeLists.txt'
+    - '.github/workflows/ml-ci-build-cmake-win.yml'
   pull_request:
     branches:
     - main
+    paths:
+    - 'CMakeLists.txt'
+    - 'CMakePresets.json'
+    - 'cmake/**'
+    - '**/CMakeLists.txt'
+    - '.github/workflows/ml-ci-build-cmake-win.yml'
+  schedule:
+    - cron: "0 11 * * *"  # Run daily at 3am PST (11am UTC) to catch regressions and refresh caches.
   workflow_dispatch:  # Manual trigger
 
 defaults:
@@ -48,7 +62,6 @@ jobs:
   presubmit:
     needs: gate
     if: needs.gate.outputs.should_skip != 'true'
-    # This check is required by name, so keep the name unique across workflows.
     name: "Presubmit-CMake-Windows-ARM64"
     runs-on: windows-x86-n2-16
     timeout-minutes: 150
@@ -197,8 +210,51 @@ jobs:
           }
           Add-Content -Path $env:GITHUB_ENV -Value "VS_INSTALL_PATH=$vsPath" -Encoding ASCII
 
+      - name: Cache x64 host tools (protoc and flatc)
+        id: host-tools-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            C:/t/x64/ext/protobuf/install/bin
+            C:/t/x64/ext/flatbuffers/install/bin
+          key: cmake-win-arm64-host-tools-v1-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/modules/**', 'cmake/packages/absl/**', 'cmake/packages/gtest/**', 'cmake/packages/protobuf/**', 'cmake/packages/flatbuffers/**') }}
+
+      - name: Cache prebuilt ARM64 ExternalProject dependencies
+        id: arm64-deps-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            C:/t/a64/xt/abseil-cpp/install
+            C:/t/a64/xt/abseil-cpp/src/absl_external
+            C:/t/a64/xt/abseil-cpp/src/absl_external-stamp
+            C:/t/a64/xt/googletest/install
+            C:/t/a64/xt/googletest/src/gtest_external-stamp
+            C:/t/a64/xt/protobuf/install
+            C:/t/a64/xt/protobuf/src/protobuf_external
+            C:/t/a64/xt/protobuf/src/protobuf_external-stamp
+            C:/t/a64/xt/flatbuffers/install
+            C:/t/a64/xt/flatbuffers/src/flatbuffers_external
+            C:/t/a64/xt/flatbuffers/src/flatbuffers_external-stamp
+          key: cmake-win-arm64-deps-v1-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/modules/**', 'cmake/toolchains/litertlm_windows_arm64.toolchain.cmake', 'cmake/packages/absl/**', 'cmake/packages/gtest/**', 'cmake/packages/protobuf/**', 'cmake/packages/flatbuffers/**') }}
+
       - name: Build host tools (x64 protoc and flatc)
         run: |
+          $hostTools = @(
+            "$env:X64_BUILD_DIR/ext/protobuf/install/bin/protoc.exe",
+            "$env:X64_BUILD_DIR/ext/flatbuffers/install/bin/flatc.exe"
+          )
+          $allCached = $true
+          foreach ($tool in $hostTools) {
+            if (-not (Test-Path -LiteralPath $tool)) {
+              $allCached = $false
+              break
+            }
+          }
+          if ($allCached) {
+            Write-Host "Using cached x64 host tools (protoc.exe and flatc.exe)."
+            exit 0
+          }
+
           $vcvars = Join-Path $env:VS_INSTALL_PATH "VC\Auxiliary\Build\vcvarsall.bat"
           $script = Join-Path $env:TEMP "build_host_tools.cmd"
           Set-Content -LiteralPath $script -Encoding ASCII -Value @(
@@ -212,8 +268,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Building the x64 host tools failed with exit code $LASTEXITCODE"
           }
-          foreach ($tool in @("$env:X64_BUILD_DIR/ext/protobuf/install/bin/protoc.exe",
-                              "$env:X64_BUILD_DIR/ext/flatbuffers/install/bin/flatc.exe")) {
+          foreach ($tool in $hostTools) {
             if (-not (Test-Path -LiteralPath $tool)) { throw "Host tool missing: $tool" }
           }
 

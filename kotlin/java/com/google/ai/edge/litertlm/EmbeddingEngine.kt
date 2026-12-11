@@ -67,7 +67,7 @@ class EmbeddingEngine(val config: EmbeddingEngineConfig) : AutoCloseable {
         LiteRtLmJni.nativeCreateEmbeddingEngine(
           config.modelFd ?: -1,
           config.modelPath ?: "",
-          config.backend.name,
+          config.backend?.name ?: "",
           config.visionBackend?.name ?: "",
           config.audioBackend?.name ?: "",
           config.cacheDir ?: "",

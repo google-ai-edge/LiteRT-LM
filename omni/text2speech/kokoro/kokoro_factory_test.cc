@@ -35,6 +35,7 @@
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/model_resources.h"
 #include "omni/base/stage.h"
@@ -139,6 +140,7 @@ class FakeSections : public lm::ModelResources {
 TEST(KokoroFactoryTest, InitKokoroResourcesFailsWithNonexistentModels) {
   KokoroModelConfig config;
   EXPECT_FALSE(config.force_fp32_on_gpu);
+  EXPECT_EQ(config.gpu_precision, std::nullopt);
   config.acoustic_file = "nonexistent_acoustic.tflite";
   config.vocoder_file = "nonexistent_vocoder.tflite";
 
@@ -151,6 +153,22 @@ TEST(KokoroFactoryTest, InitKokoroResourcesFailsWithNonexistentModels) {
       InitKokoroResources(config, "/tmp/invalid_path", "", lm::Backend::CPU, 1,
                           *shared_env, resources);
   EXPECT_FALSE(status.ok());
+
+  const std::optional<::litert::GpuOptions::Precision> precisions[] = {
+      std::nullopt,
+      ::litert::GpuOptions::Precision::kFp16,
+      ::litert::GpuOptions::Precision::kFp16WithFp32Accum,
+      ::litert::GpuOptions::Precision::kFp32,
+  };
+  for (const std::optional<::litert::GpuOptions::Precision> precision :
+       precisions) {
+    config.gpu_precision = precision;
+    auto gpu_status =
+        InitKokoroResources(config, "/tmp/invalid_path", "", lm::Backend::GPU,
+                            1, *shared_env, resources);
+    EXPECT_FALSE(gpu_status.ok());
+  }
+  config.gpu_precision.reset();
 
   for (bool force_fp32_on_gpu : {false, true}) {
     config.force_fp32_on_gpu = force_fp32_on_gpu;

@@ -14,10 +14,16 @@
 
 #include "omni/text2image/flux2/flux2_model_config.h"
 
+#include <optional>
 #include <vector>
 
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
+#include "omni/base/model_utils.h"
 #include "runtime/proto/image_gen_model_type.pb.h"
 
 namespace litert::omni::text2image {
@@ -30,6 +36,17 @@ constexpr int kMaxFlux2ImgSize = 4096;
 constexpr int kMaxFlux2PackedChannels = 1024;
 constexpr int kMaxFlux2PromptDim = 65536;
 constexpr int kMaxFlux2Steps = 1000;
+
+absl::Status ApplyPrecisionOverride(
+    absl::string_view precision_str,
+    std::optional<GpuOptions::Precision>& target) {
+  ABSL_ASSIGN_OR_RETURN(std::optional<GpuOptions::Precision> parsed,
+                        ParseGpuPrecision(precision_str));
+  if (parsed.has_value()) {
+    target = *parsed;
+  }
+  return absl::OkStatus();
+}
 
 }  // namespace
 
@@ -141,8 +158,8 @@ absl::Status ValidateFlux2ModelConfig(const Flux2ModelConfig& config) {
   return absl::OkStatus();
 }
 
-void PopulateFlux2ConfigFromProto(const lm::proto::Flux2Params& params,
-                                  Flux2ModelConfig& config) {
+void PopulateFlux2ArchConfigFromProto(const lm::proto::Flux2Params& params,
+                                      Flux2ModelConfig& config) {
   if (params.has_seq_len() && params.seq_len() > 0 &&
       params.seq_len() <= kMaxFlux2SeqLen) {
     config.seq_len = params.seq_len();
@@ -173,20 +190,71 @@ void PopulateFlux2ConfigFromProto(const lm::proto::Flux2Params& params,
   }
 }
 
-void PopulateFlux2ConfigFromProto(const lm::proto::BonsaiFlux2& proto,
-                                  Flux2ModelConfig& config) {
+void PopulateFlux2ArchConfigFromProto(const lm::proto::BonsaiFlux2& proto,
+                                      Flux2ModelConfig& config) {
   config.is_klein = false;
-  PopulateFlux2ConfigFromProto(proto.flux2_params(), config);
+  PopulateFlux2ArchConfigFromProto(proto.flux2_params(), config);
 }
 
-void PopulateFlux2ConfigFromProto(const lm::proto::Flux2Klein& proto,
-                                  Flux2ModelConfig& config) {
+void PopulateFlux2ArchConfigFromProto(const lm::proto::Flux2Klein& proto,
+                                      Flux2ModelConfig& config) {
   config.is_klein = true;
-  PopulateFlux2ConfigFromProto(proto.flux2_params(), config);
+  PopulateFlux2ArchConfigFromProto(proto.flux2_params(), config);
   if (proto.has_text_embed_table_key() &&
       !proto.text_embed_table_key().empty()) {
     config.text_embed_table_key = proto.text_embed_table_key();
   }
+}
+
+absl::StatusOr<Flux2GpuPrecisionOverrides> ParseFlux2GpuPrecisionsFromProto(
+    const lm::proto::Flux2Params& params) {
+  Flux2GpuPrecisionOverrides overrides;
+  if (params.has_textenc_gpu_precision()) {
+    ABSL_RETURN_IF_ERROR(ApplyPrecisionOverride(params.textenc_gpu_precision(),
+                                                overrides.textenc));
+  }
+  if (params.has_dit_gpu_precision()) {
+    ABSL_RETURN_IF_ERROR(
+        ApplyPrecisionOverride(params.dit_gpu_precision(), overrides.dit));
+  }
+  if (params.has_vae_gpu_precision()) {
+    ABSL_RETURN_IF_ERROR(
+        ApplyPrecisionOverride(params.vae_gpu_precision(), overrides.vae));
+  }
+  return overrides;
+}
+
+absl::Status PopulateFlux2ConfigFromProto(const lm::proto::Flux2Params& params,
+                                          Flux2ModelConfig& config) {
+  PopulateFlux2ArchConfigFromProto(params, config);
+  ABSL_ASSIGN_OR_RETURN(const Flux2GpuPrecisionOverrides overrides,
+                        ParseFlux2GpuPrecisionsFromProto(params));
+  if (overrides.textenc.has_value()) {
+    config.textenc_gpu_precision = overrides.textenc;
+  }
+  if (overrides.dit.has_value()) {
+    config.dit_gpu_precision = overrides.dit;
+  }
+  if (overrides.vae.has_value()) {
+    config.vae_gpu_precision = overrides.vae;
+  }
+  return absl::OkStatus();
+}
+
+absl::Status PopulateFlux2ConfigFromProto(const lm::proto::BonsaiFlux2& proto,
+                                          Flux2ModelConfig& config) {
+  config.is_klein = false;
+  return PopulateFlux2ConfigFromProto(proto.flux2_params(), config);
+}
+
+absl::Status PopulateFlux2ConfigFromProto(const lm::proto::Flux2Klein& proto,
+                                          Flux2ModelConfig& config) {
+  config.is_klein = true;
+  if (proto.has_text_embed_table_key() &&
+      !proto.text_embed_table_key().empty()) {
+    config.text_embed_table_key = proto.text_embed_table_key();
+  }
+  return PopulateFlux2ConfigFromProto(proto.flux2_params(), config);
 }
 
 }  // namespace litert::omni::text2image

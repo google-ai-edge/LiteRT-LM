@@ -16,7 +16,8 @@
 
 import {Cleanup} from './cleanup.js';
 import {ContentPart, SUPPORTED_AUDIO_MIME_TYPES, SUPPORTED_IMAGE_MIME_TYPES} from './conversation_config.js';
-import {EmbeddingEngineSettings, fillWasmEmbeddingEngineSettingsFromEmbeddingEngineSettings} from './embedding_engine_settings.js';
+import {attachAsyncDispose} from './disposable.js';
+import {EmbeddingEngineConfig, fillWasmEmbeddingEngineSettingsFromEmbeddingEngineConfig} from './embedding_engine_config.js';
 import {runExclusiveEngineCreation} from './engine_creation.js';
 import type {LiteRtLm} from './litertlm_web.js';
 import {getOrLoadGlobalLiteRtLm} from './load_litertlm.js';
@@ -130,19 +131,19 @@ const CLOSED_MESSAGE = 'EmbeddingEngine is closed.';
  * LiteRT-LM Embedding Engine
  */
 export class EmbeddingEngine {
-  readonly settings: EmbeddingEngineSettings;
+  readonly settings: EmbeddingEngineConfig;
   private isClosed = false;
   private readonly mutex = new Mutex();
 
   private constructor(
       private readonly engine: WasmEmbeddingEngine,
-      settings: EmbeddingEngineSettings,
+      settings: EmbeddingEngineConfig,
       private readonly deleteCallback: () => void,
   ) {
     this.settings = settings;
   }
 
-  static async create(settings: EmbeddingEngineSettings):
+  static async create(settings: EmbeddingEngineConfig):
       Promise<EmbeddingEngine> {
     // Resolve a hf:// URI, which chooses the file before anything is
     // downloaded, outside the engine creation mutex: it makes network requests
@@ -161,7 +162,7 @@ export class EmbeddingEngine {
    * creation mutex (see `runExclusiveEngineCreation`).
    */
   private static async createExclusive(
-      litertlm: LiteRtLm, settings: EmbeddingEngineSettings,
+      litertlm: LiteRtLm, settings: EmbeddingEngineConfig,
       model: EngineModelInput): Promise<EmbeddingEngine> {
     const wasm = litertlm.liteRtLmWasm;
     const backend = settings.backend ?? Backend.GPU;
@@ -202,7 +203,7 @@ export class EmbeddingEngine {
       // Report the backend the engine uses, like `Engine.settings` does.
       settings = {...settings, backend: resolvedBackend};
 
-      fillWasmEmbeddingEngineSettingsFromEmbeddingEngineSettings(
+      fillWasmEmbeddingEngineSettingsFromEmbeddingEngineConfig(
           wasmSettings, settings);
 
       engine = unwrapWasmResult(
@@ -290,4 +291,12 @@ export class EmbeddingEngine {
       this.deleteCallback();
     });
   }
+
+  /**
+   * Async disposal hook delegating to `close()`. Attached at runtime only when
+   * `Symbol.asyncDispose` is supported by the environment.
+   */
+  declare [Symbol.asyncDispose]: () => Promise<void>;
 }
+
+attachAsyncDispose(EmbeddingEngine);

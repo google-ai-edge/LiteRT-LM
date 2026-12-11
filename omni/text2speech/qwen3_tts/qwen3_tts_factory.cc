@@ -213,8 +213,7 @@ absl::StatusOr<std::unique_ptr<LiteRtLmRunner>> CreateTalkerLmRunner(
   }
   if (options.backend == lm::Backend::GPU) {
     executor_settings.SetActivationDataType(
-        options.force_fp32_on_gpu ? lm::ActivationDataType::FLOAT32
-                                  : lm::ActivationDataType::FLOAT16);
+        ResolveGpuActivationDataType(options));
   }
   if (!options.cache_dir.empty()) {
     executor_settings.SetCacheDir(options.cache_dir);
@@ -242,6 +241,7 @@ absl::Status InitQwen3TtsResources(const Qwen3TtsModelConfig& config,
   model_options.backend = backend;
   model_options.num_threads = num_threads;
   model_options.force_fp32_on_gpu = config.force_fp32_on_gpu;
+  model_options.gpu_precision = config.gpu_precision;
 
   // Only the 28-layer Talker LM runs on GPU when backend == GPU.
   // Embedding lookup tables, the single-shot text projection MLP, the 16-step

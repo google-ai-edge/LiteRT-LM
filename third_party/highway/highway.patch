@@ -1,0 +1,16 @@
+diff --git a/BUILD b/BUILD
+--- a/BUILD
++++ b/BUILD
+@@ -118,11 +118,7 @@ COPTS = select({
+     ],
+ })
+ 
+-DEFINES = select({
+-    ":compiler_msvc": ["HWY_SHARED_DEFINE"],
+-    ":compiler_clangcl": ["HWY_SHARED_DEFINE"],
+-    "//conditions:default": [],
+-})
++DEFINES = []
+ 
+ # Unused on Bazel builds, where this is not defined/known; Copybara replaces
+ # usages with an empty list.

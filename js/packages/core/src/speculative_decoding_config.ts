@@ -23,7 +23,7 @@ export {SpeculativeDecodingMode};
  * Speculative decoding (e.g. Multi-Token Prediction (MTP)) options.
  *
  * The engine holds the default configuration
- * (`EngineSettings.speculativeDecodingConfig`), and each session can override
+ * (`EngineConfig.speculativeDecodingConfig`), and each session can override
  * it (`SessionConfig.speculativeDecodingConfig`). Every field is optional: a
  * field left unset in the session inherits the engine's value, and a field left
  * unset in the engine uses the runtime default.

@@ -1003,8 +1003,10 @@ TEST_F(LlmLiteRtNpuCompiledModelExecutorTest,
   EXPECT_THAT(logits_type->Layout().Dimensions(),
               ElementsAre(1, 1, kVocabSize));
 
+  // DecodeLogits doesn't add a pending token, so the step equals the processed
+  // token count ({1, 3}).
   ASSERT_OK_AND_ASSIGN(int step, executor->GetCurrentStep());
-  EXPECT_EQ(step, 3);
+  EXPECT_EQ(step, 2);
   ASSERT_OK_AND_ASSIGN(const ProcessedTokens* pt,
                        executor->GetProcessedTokens());
   EXPECT_THAT(pt->GetCopyOfTokens(), ElementsAre(ElementsAre(1, 3)));

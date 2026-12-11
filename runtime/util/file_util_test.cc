@@ -14,8 +14,10 @@
 
 #include "runtime/util/file_util.h"
 
+#include <filesystem>  // NOLINT: Required for temporary directory test setup.
 #include <fstream>
 #include <string>
+#include <system_error>  // NOLINT: Required for non-throwing filesystem calls.
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -224,6 +226,80 @@ TEST(FileUtilTest, IsDirectoryWritable) {
   ofs << "data";
   ofs.close();
   EXPECT_FALSE(IsDirectoryWritable(temp_file));
+}
+
+TEST(FileUtilTest, StripTrailingPathSeparators) {
+  EXPECT_EQ(StripTrailingPathSeparators(""), "");
+  EXPECT_EQ(StripTrailingPathSeparators("/"), "/");
+  EXPECT_EQ(StripTrailingPathSeparators("///"), "/");
+  EXPECT_EQ(StripTrailingPathSeparators("/a/b/"), "/a/b");
+  EXPECT_EQ(StripTrailingPathSeparators("/a/b///"), "/a/b");
+  EXPECT_EQ(StripTrailingPathSeparators("/a/b"), "/a/b");
+  EXPECT_EQ(StripTrailingPathSeparators("a/"), "a");
+  EXPECT_EQ(StripTrailingPathSeparators("./"), ".");
+  EXPECT_EQ(StripTrailingPathSeparators("."), ".");
+#if defined(_WIN32)
+  EXPECT_EQ(StripTrailingPathSeparators("C:\\"), "C:\\");
+  EXPECT_EQ(StripTrailingPathSeparators("C:\\\\"), "C:\\");
+  EXPECT_EQ(StripTrailingPathSeparators("C:\\a\\b\\"), "C:\\a\\b");
+#endif
+}
+
+TEST(FileUtilTest, GetDirectoryCacheIdentifier) {
+  EXPECT_FALSE(GetDirectoryCacheIdentifier("").ok());
+  EXPECT_FALSE(GetDirectoryCacheIdentifier("non_existent_dir_12345").ok());
+
+  const std::filesystem::path dir =
+      std::filesystem::path(testing::TempDir()) / "dir_cache_id_test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  ASSERT_TRUE(std::filesystem::create_directories(dir, ec));
+
+  const std::filesystem::path file1 = dir / "config.json";
+  {
+    std::ofstream ofs(file1);
+    ofs << R"({"model_type": "test"})";
+  }
+  EXPECT_FALSE(GetDirectoryCacheIdentifier(file1.string()).ok());
+
+  ASSERT_OK_AND_ASSIGN(std::string id1,
+                       GetDirectoryCacheIdentifier(dir.string()));
+  ASSERT_OK_AND_ASSIGN(
+      std::string id1_trailing,
+      GetDirectoryCacheIdentifier(absl::StrCat(dir.string(), "/")));
+  EXPECT_EQ(id1, id1_trailing);
+  EXPECT_THAT(id1, testing::StartsWith("dir_1_"));
+
+  // Cache artifacts placed inside the directory are ignored so they never
+  // cause self-invalidation loops.
+  {
+    std::ofstream ofs(dir / "stale.q4_0.xnwc");
+    ofs << "cache";
+  }
+  ASSERT_OK_AND_ASSIGN(std::string id1_with_cache,
+                       GetDirectoryCacheIdentifier(dir.string()));
+  EXPECT_EQ(id1, id1_with_cache);
+
+  // Adding a second file changes the directory cache identifier.
+  {
+    std::ofstream ofs(dir / "model.safetensors");
+    ofs << "weights";
+  }
+  ASSERT_OK_AND_ASSIGN(std::string id2,
+                       GetDirectoryCacheIdentifier(dir.string()));
+  EXPECT_NE(id1, id2);
+  EXPECT_THAT(id2, testing::StartsWith("dir_2_"));
+
+  // Modifying file contents/size changes the directory cache identifier.
+  {
+    std::ofstream ofs(dir / "model.safetensors");
+    ofs << "updated_weights_longer";
+  }
+  ASSERT_OK_AND_ASSIGN(std::string id3,
+                       GetDirectoryCacheIdentifier(dir.string()));
+  EXPECT_NE(id2, id3);
+
+  std::filesystem::remove_all(dir, ec);
 }
 
 }  // namespace

@@ -803,7 +803,9 @@ TEST_F(LlmLiteRtNpuSaveContextTest, RuntimeStateSwitchThenDecode) {
   ASSERT_OK(PrefillIds(*executor, *env_, {4, 5}));
   ASSERT_OK(executor->UpdateRuntimeState(source_state));
   ASSERT_OK(executor->DecodeLogits(ExecutorInputs()).status());
-  EXPECT_THAT(executor->GetCurrentStep(), IsOkAndHolds(4));
+  // DecodeLogits decodes the pending input token without adding a new one, so
+  // the step stays at the processed token count (3), as after a prefill.
+  EXPECT_THAT(executor->GetCurrentStep(), IsOkAndHolds(3));
 }
 
 // With a ring buffer, the runtime state holds a copy of the ring buffers, so
