@@ -106,4 +106,35 @@ describe('EmbeddingEngineSettings', () => {
       wasmSettings.delete();
     });
   });
+
+  it('passes top-level numThreads to the main executor settings', () => {
+    const wasmSettings = unwrapWasmResult(
+        liteRtLm.liteRtLmWasm.EmbeddingEngineSettings.createDefault(
+            modelAssets, liteRtLm.liteRtLmWasm.Backend.CPU));
+    try {
+      fillWasmEmbeddingEngineSettingsFromEmbeddingEngineConfig(
+          wasmSettings, {model: '/path/to/model', numThreads: 2});
+      expect(wasmSettings.getMutableMainExecutorSettings().getNumThreads())
+          .toBe(2);
+    } finally {
+      wasmSettings.delete();
+    }
+  });
+
+  it('warns when deprecated mainExecutorSettings is passed', () => {
+    const warnSpy = spyOn(console, 'warn');
+    const wasmSettings = unwrapWasmResult(
+        liteRtLm.liteRtLmWasm.EmbeddingEngineSettings.createDefault(
+            modelAssets, liteRtLm.liteRtLmWasm.Backend.CPU));
+    try {
+      fillWasmEmbeddingEngineSettingsFromEmbeddingEngineConfig(wasmSettings, {
+        model: '/path/to/model',
+        mainExecutorSettings: {numThreads: 2},
+      } as unknown as EmbeddingEngineConfig);
+      expect(warnSpy).toHaveBeenCalledWith(
+          jasmine.stringMatching(/mainExecutorSettings has been removed/));
+    } finally {
+      wasmSettings.delete();
+    }
+  });
 });

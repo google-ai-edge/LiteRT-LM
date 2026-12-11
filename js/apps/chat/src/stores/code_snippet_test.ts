@@ -177,24 +177,21 @@ const CORE_DEFAULT_MAX_NUM_IMAGES = 4;
  */
 function normalizeEffectiveEngineOptions(raw: EngineConfig) {
   const isCpu = raw.backend === Backend.CPU;
-  const exec = raw.mainExecutorSettings ?? {};
   const backendConfig: GpuArtisanConfig|undefined = isCpu ?
       undefined :
       {
         ...CORE_GPU_ARTISAN_DEFAULTS,
         supported_lora_ranks: [...CORE_GPU_ARTISAN_DEFAULTS.supported_lora_ranks],
-        ...(exec.backendConfig as Partial<GpuArtisanConfig> | undefined),
+        ...(raw.backendConfig as Partial<GpuArtisanConfig> | undefined),
       };
   return {
     backend: raw.backend,
     activationDataType: raw.activationDataType,
-    mainExecutorSettings: {
-      maxNumTokens: exec.maxNumTokens,
-      maxNumImages:
-          isCpu ? exec.maxNumImages :
-                  (exec.maxNumImages ?? CORE_DEFAULT_MAX_NUM_IMAGES),
-      backendConfig,
-    },
+    maxNumTokens: raw.maxNumTokens,
+    maxNumImages:
+        isCpu ? raw.maxNumImages :
+                (raw.maxNumImages ?? CORE_DEFAULT_MAX_NUM_IMAGES),
+    backendConfig,
     visionBackend: raw.visionBackend,
     visionActivationDataType: raw.visionActivationDataType,
     audioBackend: raw.audioBackend,
@@ -256,10 +253,10 @@ describe('buildModelCodeSnippet', () => {
     expect(code).toContain(`model: '${MODELS[0]!.path}',`);
     expect(code).toContain('maxNumTokens: 4096,');
     expect(code).toContain(
-        '// Reserves space for up to 8 images\n    maxNumImages: 8,');
+        '// Reserves space for up to 8 images\n  maxNumImages: 8,');
     expect(code).toContain('num_decode_steps_per_sync: 3,');
     expect(code).toContain(
-        '// Saves GPU memory on long contexts\n      use_autosized_ringbuffers: true,');
+        '// Saves GPU memory on long contexts\n    use_autosized_ringbuffers: true,');
     // backendConfig fields equal to CORE_GPU_ARTISAN_DEFAULTS are omitted:
     expect(code).not.toContain('wait_for_weight_uploads:');
     expect(code).not.toContain('max_top_k:');
@@ -299,7 +296,7 @@ describe('buildModelCodeSnippet', () => {
        expect(code).not.toContain('visionBackend');
        expect(code).not.toContain('audioBackend');
        expect(code).toContain(
-           '// Disables image cache allocation (defaults to 4)\n    maxNumImages: 0,');
+           '// Disables image cache allocation (defaults to 4)\n  maxNumImages: 0,');
        expect(code).not.toContain('use_autosized_ringbuffers');
        expect(code).not.toContain('wait_for_weight_uploads');
        expect(code).toContain('num_decode_steps_per_sync: 3,');

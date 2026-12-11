@@ -18,13 +18,6 @@ import {ModelInput} from './model_input.js';
 import {Backend, EmbeddingEngineSettings as WasmEmbeddingEngineSettings} from './wasm_binding_types.js';
 
 /**
- * LiteRT-LM EmbeddingExecutorSettings
- */
-export interface EmbeddingExecutorSettings {
-  numThreads?: number;
-}
-
-/**
  * LiteRT-LM EmbeddingEngineConfig
  */
 export interface EmbeddingEngineConfig {
@@ -75,7 +68,8 @@ export interface EmbeddingEngineConfig {
    * costs a lot of memory and can exceed the 4GB wasm32 limit.
    */
   minVisionTokensPerImage?: number;
-  mainExecutorSettings?: EmbeddingExecutorSettings;
+  /** Number of CPU threads used by the main embedding executor. */
+  numThreads?: number;
   /**
    * Whether to briefly create a WebGL context to identify the GPU when creating
    * the default WebGPU device (for example on Apple Silicon Macs in Chrome).
@@ -104,6 +98,15 @@ export function fillWasmEmbeddingEngineSettingsFromEmbeddingEngineConfig(
     wasmSettings: WasmEmbeddingEngineSettings,
     settings: EmbeddingEngineConfig,
 ): void {
+  if ('mainExecutorSettings' in settings &&
+      (settings as {mainExecutorSettings?: unknown}).mainExecutorSettings !==
+          undefined) {
+    console.warn(
+        'EmbeddingEngineConfig.mainExecutorSettings has been removed and is ' +
+        'ignored. Pass numThreads as a top-level field on ' +
+        'EmbeddingEngineConfig instead.');
+  }
+
   const wasmExecutorSettings = wasmSettings.getMutableMainExecutorSettings();
   wasmExecutorSettings.setCacheDir(':nocache');
 
@@ -119,10 +122,7 @@ export function fillWasmEmbeddingEngineSettingsFromEmbeddingEngineConfig(
     wasmSettings.setMinVisionTokensPerImage(settings.minVisionTokensPerImage);
   }
 
-  if (settings.mainExecutorSettings) {
-    const mainExecutorSettings = settings.mainExecutorSettings;
-    if (mainExecutorSettings.numThreads !== undefined) {
-      wasmExecutorSettings.setNumThreads(mainExecutorSettings.numThreads);
-    }
+  if (settings.numThreads !== undefined) {
+    wasmExecutorSettings.setNumThreads(settings.numThreads);
   }
 }

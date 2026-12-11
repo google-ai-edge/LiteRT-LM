@@ -116,15 +116,15 @@ function formatBackendConfigLines(config: GpuArtisanConfig): string[] {
       continue;
     }
     if (key === 'use_autosized_ringbuffers' && val === true) {
-      fieldLines.push('      // Saves GPU memory on long contexts');
+      fieldLines.push('    // Saves GPU memory on long contexts');
     }
     const valExpr = Array.isArray(val) ? `[${val.join(', ')}]` : String(val);
-    fieldLines.push(`      ${key}: ${valExpr},`);
+    fieldLines.push(`    ${key}: ${valExpr},`);
   }
   if (fieldLines.length === 0) {
     return [];
   }
-  return ['    backendConfig: {', ...fieldLines, '    },'];
+  return ['  backendConfig: {', ...fieldLines, '  },'];
 }
 
 function resolveModelSourceSnippet(settings: CodeSnippetSettings): {
@@ -194,20 +194,17 @@ function buildCoreSnippetParts(settings: CodeSnippetSettings): CoreSnippetParts 
         `  activationDataType: ${activationExpr(engineOpts.activationDataType)},`);
   }
 
-  const executorLines: string[] = [
-    `    maxNumTokens: ${engineOpts.maxNumTokens},`,
-  ];
+  engineLines.push(`  maxNumTokens: ${engineOpts.maxNumTokens},`);
   if (engineOpts.maxNumImages !== undefined) {
     const comment = engineOpts.maxNumImages > 0 ?
-        `    // Reserves space for up to ${engineOpts.maxNumImages} images` :
-        '    // Disables image cache allocation (defaults to 4)';
-    executorLines.push(comment);
-    executorLines.push(`    maxNumImages: ${engineOpts.maxNumImages},`);
+        `  // Reserves space for up to ${engineOpts.maxNumImages} images` :
+        '  // Disables image cache allocation (defaults to 4)';
+    engineLines.push(comment);
+    engineLines.push(`  maxNumImages: ${engineOpts.maxNumImages},`);
   }
   if (engineOpts.backendConfig !== undefined) {
-    executorLines.push(...formatBackendConfigLines(engineOpts.backendConfig));
+    engineLines.push(...formatBackendConfigLines(engineOpts.backendConfig));
   }
-  engineLines.push('  mainExecutorSettings: {', ...executorLines, '  },');
 
   if (engineOpts.visionBackend !== undefined) {
     imports.add('Backend');

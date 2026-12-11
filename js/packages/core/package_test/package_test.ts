@@ -95,7 +95,6 @@ describe('@litert-lm/core package', () => {
       expect(engine.settings.activationDataType)
           .toBe(ActivationDataType.FLOAT32);
       expect(engine.settings.maxNumTokens).toBe(128);
-      expect(engine.settings.mainExecutorSettings.maxNumTokens).toBe(128);
     });
 
     it('runs prefill and decode in a Session', async () => {

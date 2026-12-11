@@ -84,7 +84,7 @@ export class Engine {
     const backend = engineSettings.backend ?? Backend.GPU;
     engineSettings = {...engineSettings, backend};
 
-    const samplerBackend = engineSettings.mainExecutorSettings?.samplerBackend;
+    const samplerBackend = engineSettings.samplerBackend;
     const visionBackend = engineSettings.visionBackend;
     const audioBackend = engineSettings.audioBackend;
     if (backend === Backend.GPU || backend === Backend.GPU_ARTISAN ||

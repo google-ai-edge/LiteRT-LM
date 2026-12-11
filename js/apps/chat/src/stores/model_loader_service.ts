@@ -193,19 +193,17 @@ export function buildUserEngineConfig(
     ...(engineOpts.activationDataType !== undefined ?
             {activationDataType: engineOpts.activationDataType} :
             {}),
-    mainExecutorSettings: {
-      maxNumTokens: engineOpts.maxNumTokens,
-      // Artisan (GPU_ARTISAN) models reserve GPU memory up front for this many
-      // images' embeddings per conversation (C++ defaults max_num_images to 4
-      // even when visionBackend is unset). Pass 0 when Vision is off on GPU
-      // text to skip that allocation, and omit when text runs on CPU.
-      ...(engineOpts.maxNumImages !== undefined ?
-              {maxNumImages: engineOpts.maxNumImages} :
-              {}),
-      ...(engineOpts.backendConfig !== undefined ?
-              {backendConfig: engineOpts.backendConfig} :
-              {}),
-    },
+    maxNumTokens: engineOpts.maxNumTokens,
+    // Artisan (GPU_ARTISAN) models reserve GPU memory up front for this many
+    // images' embeddings per conversation (C++ defaults max_num_images to 4
+    // even when visionBackend is unset). Pass 0 when Vision is off on GPU
+    // text to skip that allocation, and omit when text runs on CPU.
+    ...(engineOpts.maxNumImages !== undefined ?
+            {maxNumImages: engineOpts.maxNumImages} :
+            {}),
+    ...(engineOpts.backendConfig !== undefined ?
+            {backendConfig: engineOpts.backendConfig} :
+            {}),
     ...(engineOpts.visionBackend !== undefined ?
             {visionBackend: engineOpts.visionBackend} :
             {}),

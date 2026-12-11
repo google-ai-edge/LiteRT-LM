@@ -1114,9 +1114,8 @@ describe('ModelLoaderService', () => {
          await modelLoader.loadModelWeights(
              settingsStore.modelSettings, async () => {});
 
-         expect((createEngine.calls.mostRecent()
-                     .args[0]
-                     .mainExecutorSettings?.backendConfig as GpuArtisanConfig)
+         expect((createEngine.calls.mostRecent().args[0].backendConfig as
+                 GpuArtisanConfig)
                     .max_top_k)
              .toBe(64);
          expect(modelLoader.needsModelReload(settingsStore.modelSettings))
@@ -1130,9 +1129,8 @@ describe('ModelLoaderService', () => {
 
          await modelLoader.loadModelWeights(
              settingsStore.modelSettings, async () => {});
-         expect((createEngine.calls.mostRecent()
-                     .args[0]
-                     .mainExecutorSettings?.backendConfig as GpuArtisanConfig)
+         expect((createEngine.calls.mostRecent().args[0].backendConfig as
+                 GpuArtisanConfig)
                     .max_top_k)
              .toBe(96);
          expect(modelLoader.needsModelReload(settingsStore.modelSettings))
@@ -1247,8 +1245,8 @@ describe('ModelLoaderService', () => {
          callArgs = createEngine.calls.mostRecent().args[0];
          expect(callArgs.backend).toBe(Backend.CPU);
          expect(callArgs.activationDataType).toBeUndefined();
-         expect(callArgs.mainExecutorSettings?.maxNumImages).toBeUndefined();
-         expect(callArgs.mainExecutorSettings?.backendConfig).toBeUndefined();
+         expect(callArgs.maxNumImages).toBeUndefined();
+         expect(callArgs.backendConfig).toBeUndefined();
 
          // -gpu.litertlm models coerce textBackend back to GPU (backend omitted).
          settingsStore.selectedModelPath =
@@ -1256,7 +1254,7 @@ describe('ModelLoaderService', () => {
          await load();
          callArgs = createEngine.calls.mostRecent().args[0];
          expect(callArgs.backend).toBeUndefined();
-         expect(callArgs.mainExecutorSettings?.maxNumImages).toBe(8);
+         expect(callArgs.maxNumImages).toBe(8);
 
          // Turning Vision off on GPU text omits visionBackend and
          // visionActivationDataType, sets maxNumImages to 0 (overriding core's
@@ -1269,7 +1267,7 @@ describe('ModelLoaderService', () => {
          callArgs = createEngine.calls.mostRecent().args[0];
          expect(callArgs.visionBackend).toBeUndefined();
          expect(callArgs.visionActivationDataType).toBeUndefined();
-         expect(callArgs.mainExecutorSettings?.maxNumImages).toBe(0);
+         expect(callArgs.maxNumImages).toBe(0);
          expect(callArgs.audioBackend).toBe(Backend.GPU);
 
          settingsStore.audioBackend = 'off';
@@ -1286,8 +1284,7 @@ describe('ModelLoaderService', () => {
 
          // Toggling useAutosizedRingbuffers updates backendConfig and triggers
          // needsModelReload.
-         expect((callArgs.mainExecutorSettings?.backendConfig as
-                 GpuArtisanConfig | undefined)
+         expect((callArgs.backendConfig as GpuArtisanConfig | undefined)
                     ?.use_autosized_ringbuffers)
              .toBeTrue();
          settingsStore.useAutosizedRingbuffers = false;
@@ -1295,7 +1292,7 @@ describe('ModelLoaderService', () => {
              .toBeTrue();
          await load();
          callArgs = createEngine.calls.mostRecent().args[0];
-         expect(callArgs.mainExecutorSettings?.backendConfig).toEqual({
+         expect(callArgs.backendConfig).toEqual({
            ...CORE_GPU_ARTISAN_DEFAULTS,
            num_decode_steps_per_sync: 3,
            use_autosized_ringbuffers: false,

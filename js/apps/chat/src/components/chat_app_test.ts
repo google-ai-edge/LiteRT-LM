@@ -823,7 +823,7 @@ describe('litert-lm-chat-app', () => {
        expect(preText).toContain('audioBackend: Backend.GPU');
        expect(preText).not.toContain('visionBackend');
        expect(preText).toContain(
-           '// Disables image cache allocation (defaults to 4)\n    maxNumImages: 0,');
+           '// Disables image cache allocation (defaults to 4)\n  maxNumImages: 0,');
 
        // Live settings updates reflect immediately while dialog is open.
        mockSettings.temperature = 0.25;

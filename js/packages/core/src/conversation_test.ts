@@ -780,11 +780,9 @@ describe('Conversation', () => {
           backend,
           visionBackend: options.visionBackend,
           audioBackend: options.audioBackend,
-          mainExecutorSettings: {
-            backendConfig: {
-              use_autosized_ringbuffers:
-                  options.useAutosizedRingbuffers ?? false,
-            },
+          backendConfig: {
+            use_autosized_ringbuffers:
+                options.useAutosizedRingbuffers ?? false,
           },
         },
         mutexes: mockMutexes,
@@ -1107,7 +1105,7 @@ describe('Conversation', () => {
          const cpuEngine = await Engine.create({
            model: CPU_MODEL_PATH,
            backend: Backend.CPU,
-           mainExecutorSettings: {maxNumTokens: 128},
+           maxNumTokens: 128,
          });
          try {
            const internalEngine =
@@ -1172,11 +1170,9 @@ describe('Conversation', () => {
            ] as const) {
              const gpuEngine = await Engine.create({
                model: GPU_ARTISAN_MODEL_PATH,
-               mainExecutorSettings: {
-                 maxNumTokens: 128,
-                 backendConfig: {
-                   use_autosized_ringbuffers: useAutosizedRingbuffers,
-                 },
+               maxNumTokens: 128,
+               backendConfig: {
+                 use_autosized_ringbuffers: useAutosizedRingbuffers,
                },
              });
              try {
@@ -1222,7 +1218,7 @@ describe('Conversation', () => {
          const cpuEngine = await Engine.create({
            model: CPU_MODEL_PATH,
            backend: Backend.CPU,
-           mainExecutorSettings: {maxNumTokens: 128},
+           maxNumTokens: 128,
          });
          try {
            const conv = await cpuEngine.createConversation();
