@@ -19,6 +19,8 @@
 #include <optional>
 #include <string>
 
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
+
 namespace litert::omni::tts {
 
 // Model-specific configuration settings for Qwen3-TTS.
@@ -31,7 +33,11 @@ struct Qwen3TtsModelConfig {
   float temperature = 0.9f;
   float repetition_penalty = 1.05f;
   int mtp_threads = 2;
+  // Deprecated: prefer `gpu_precision`.
   bool force_fp32_on_gpu = false;
+  // Optional explicit GPU precision override. When set, takes precedence over
+  // `force_fp32_on_gpu`.
+  std::optional<::litert::GpuOptions::Precision> gpu_precision;
   std::optional<uint64_t> seed = 1;
 
   std::string talker_file = "talker_int4.tflite";

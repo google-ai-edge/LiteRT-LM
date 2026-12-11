@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -25,6 +26,7 @@
 #include "absl/functional/any_invocable.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "nlohmann/json_fwd.hpp"  // from @nlohmann_json
@@ -109,6 +111,21 @@ void SendMessageToChannel(
   user_callback(std::move(message));
 }
 
+// Sends already-unwrapped plain assistant text directly to the user callback
+// without re-parsing text or tool-call delimiters inside it.
+void SendPlainTextMessage(
+    absl::AnyInvocable<void(absl::StatusOr<Message>)>& user_callback,
+    absl::string_view text) {
+  if (text.empty()) {
+    return;
+  }
+  Message message;
+  message["role"] = "assistant";
+  message["content"] = nlohmann::ordered_json::array(
+      {{{"type", "text"}, {"text", std::string(text)}}});
+  user_callback(std::move(message));
+}
+
 // Sends remaining un-flushed text at the end of generation, invokes
 // `complete_message_callback` on the final message, and then ends the turn
 // with the end-of-turn message for `finish_reason` and `executor_stats`.
@@ -118,21 +135,31 @@ void SendCompleteMessage(
     const ModelDataProcessor& model_data_processor,
     DataProcessorArguments processor_args, int cursor,
     absl::AnyInvocable<void(Message)>& complete_message_callback,
-    const std::string& active_channel_name,
+    const std::string& active_channel_name, bool flush_as_plain_text,
     const std::vector<Channel>& channels,
     const std::optional<std::string>& initial_open_channel_name,
     FinishReason finish_reason,
-    const std::optional<ExecutorStats>& executor_stats) {
+    const std::optional<ExecutorStats>& executor_stats,
+    const std::shared_ptr<bool>& failed) {
   // Send remaining un-flushed text at the end of generation.
   if (cursor < accumulated_response_text.size()) {
     if (!active_channel_name.empty()) {
       SendMessageToChannel(user_callback,
                            accumulated_response_text.substr(cursor),
                            active_channel_name, channels);
+    } else if (flush_as_plain_text) {
+      SendPlainTextMessage(user_callback,
+                           accumulated_response_text.substr(cursor));
     } else {
       SendMessage(user_callback, accumulated_response_text.substr(cursor),
                   model_data_processor, processor_args);
     }
+  }
+
+  // An error already ended this turn for the user, possibly during the flush
+  // above: do not parse the complete text again or record it in the history.
+  if (*failed) {
+    return;
   }
 
   // Wrap the accumulated response text in a `Responses` object.
@@ -169,60 +196,102 @@ void SendCompleteMessage(
   user_callback(CreateEndOfTurnMessage(finish_reason, executor_stats));
 }
 
+enum class StreamChannelKind {
+  kToolCall,
+  kTextContent,
+  kCustomChannel,
+};
+
+struct StreamChannel {
+  StreamChannelKind kind;
+  Channel channel;
+};
+
 // Returns the complete list of channels the parser should search for, including
-// any tool call code blocks (treated as a special channel with no target
-// message field) and custom channels passed in by the user config.
-std::vector<Channel> GetChannels(const ModelDataProcessor& model_data_processor,
-                                 const std::vector<Channel>& custom_channels) {
-  std::vector<Channel> channels;
+// any tool call code blocks, optional text-segment wrappers, and custom
+// channels passed in by the user config.
+std::vector<StreamChannel> GetStreamChannels(
+    const ModelDataProcessor& model_data_processor,
+    const std::vector<Channel>& custom_channels) {
+  std::vector<StreamChannel> channels;
   // Add the tool call channel if the code fence start is not empty.
   if (!model_data_processor.CodeFenceStart().empty()) {
-    channels.push_back({"", std::string(model_data_processor.CodeFenceStart()),
-                        std::string(model_data_processor.CodeFenceEnd())});
+    channels.push_back(
+        {StreamChannelKind::kToolCall,
+         {"", std::string(model_data_processor.CodeFenceStart()),
+          std::string(model_data_processor.CodeFenceEnd())}});
+  }
+  // Add the text-content wrapper channel if configured by the processor.
+  if (!model_data_processor.TextContentStart().empty() &&
+      !model_data_processor.TextContentEnd().empty()) {
+    channels.push_back(
+        {StreamChannelKind::kTextContent,
+         {"", std::string(model_data_processor.TextContentStart()),
+          std::string(model_data_processor.TextContentEnd())}});
   }
   // Add the custom channels.
   for (const auto& channel : custom_channels) {
     if (!channel.start.empty()) {
-      channels.push_back(channel);
+      channels.push_back({StreamChannelKind::kCustomChannel, channel});
     }
   }
   return channels;
 }
 
 // Searches the provided text string starting at `cursor` for the earliest
-// matching channel start delimiter out of the possible channels provided.
+// matching channel start delimiter out of the possible channels provided,
+// breaking ties at the same position in favor of the longest start delimiter.
 //
 // Returns a pointer to the matching channel and mutates `best_start_pos` to
 // store its index in the accumulated response text.
 //
 // Returns nullptr if no channel start delimiter is found.
-const Channel* FindNextChannelStart(
-    const std::vector<Channel>& possible_channels, absl::string_view text,
+const StreamChannel* FindNextChannelStart(
+    const std::vector<StreamChannel>& possible_channels, absl::string_view text,
     size_t cursor, size_t& best_start_pos) {
   best_start_pos = std::string::npos;
-  const Channel* best_match = nullptr;
+  const StreamChannel* best_match = nullptr;
 
-  for (const auto& channel : possible_channels) {
-    size_t start_pos = text.find(channel.start, cursor);
+  for (const auto& sc : possible_channels) {
+    size_t start_pos = text.find(sc.channel.start, cursor);
     if (start_pos != std::string::npos) {
-      if (best_start_pos == std::string::npos || start_pos < best_start_pos) {
+      if (best_match == nullptr || start_pos < best_start_pos ||
+          (start_pos == best_start_pos &&
+           sc.channel.start.size() > best_match->channel.start.size())) {
         best_start_pos = start_pos;
-        best_match = &channel;
+        best_match = &sc;
       }
     }
   }
   return best_match;
 }
 
+// Returns true if the suffix of `text` starting at `start_pos` could still
+// extend into a strictly longer channel start delimiter than `matched_len`
+// once additional tokens arrive.
+bool CouldMatchLongerChannelStart(
+    const std::vector<StreamChannel>& possible_channels, absl::string_view text,
+    size_t start_pos, size_t matched_len) {
+  const absl::string_view tail = text.substr(start_pos);
+  for (const auto& sc : possible_channels) {
+    if (sc.channel.start.size() > matched_len &&
+        tail.size() < sc.channel.start.size() &&
+        absl::StartsWith(sc.channel.start, tail)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Checks if the end of the un-parsed string might potentially be the first part
 // of any channel start delimiter. Returns the maximum character substring
 // overlap length between the end of the response string and the start of any
 // active channels.
-size_t FindMaxOverlap(const std::vector<Channel>& channels,
+size_t FindMaxOverlap(const std::vector<StreamChannel>& channels,
                       absl::string_view text) {
   size_t max_overlap = 0;
-  for (const auto& channel : channels) {
-    size_t overlap = SuffixPrefixOverlap(text, channel.start);
+  for (const auto& sc : channels) {
+    size_t overlap = SuffixPrefixOverlap(text, sc.channel.start);
     if (overlap > max_overlap) {
       max_overlap = overlap;
     }
@@ -276,18 +345,36 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
     const std::optional<std::string>& open_channel_name,
     bool return_error_on_max_tokens_reached, bool stream_tool_calls,
     absl::string_view tool_call_channel_name) {
-  auto channels = GetChannels(model_data_processor, custom_channels);
+  auto stream_channels =
+      GetStreamChannels(model_data_processor, custom_channels);
+
+  // An error ends the stream for the user: the C API reports it as the final
+  // chunk, and the caller can free its state on it. Decoding goes on after a
+  // tool call fails to parse, and parsing the complete text at the end fails
+  // again, so nothing is sent after the first error.
+  auto failed = std::make_shared<bool>(false);
+  user_callback = [user_callback = std::move(user_callback),
+                   failed](absl::StatusOr<Message> message) mutable {
+    if (*failed) {
+      return;
+    }
+    *failed = !message.ok();
+    user_callback(std::move(message));
+  };
 
   bool initial_inside_channel = false;
+  StreamChannelKind initial_active_channel_kind =
+      StreamChannelKind::kCustomChannel;
   std::string initial_active_channel_end;
   std::string initial_active_channel_name;
 
   if (open_channel_name.has_value()) {
     auto open_channel_it = std::find_if(
-        channels.begin(), channels.end(), [&](const auto& channel) {
+        custom_channels.begin(), custom_channels.end(),
+        [&](const auto& channel) {
           return channel.channel_name == *open_channel_name;
         });
-    if (open_channel_it != channels.end()) {
+    if (open_channel_it != custom_channels.end()) {
       initial_inside_channel = true;
       initial_active_channel_end = open_channel_it->end;
       initial_active_channel_name = open_channel_it->channel_name;
@@ -299,8 +386,9 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
           cancel_callback = std::move(cancel_callback),
           complete_message_callback = std::move(complete_message_callback),
           accumulated_response_text = std::string(), cursor = size_t(0),
-          channels = std::move(channels),
-          inside_channel = initial_inside_channel,
+          stream_channels = std::move(stream_channels),
+          channels = custom_channels, inside_channel = initial_inside_channel,
+          active_channel_kind = initial_active_channel_kind,
           active_channel_end = std::move(initial_active_channel_end),
           active_channel_start_pos = size_t(0),
           active_channel_start_size = size_t(0),
@@ -308,8 +396,8 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
           open_channel_name, return_error_on_max_tokens_reached,
           stream_tool_calls,
           tool_call_channel_name = std::string(tool_call_channel_name),
-          tool_call_stream_cursor =
-              size_t(0)](absl::StatusOr<Responses> responses) mutable {
+          tool_call_stream_cursor = size_t(0),
+          failed](absl::StatusOr<Responses> responses) mutable {
     if (!responses.ok()) {
       // If the error is due to cancellation, then we should trigger the cancel
       // callback for removing the last message from the history.
@@ -359,15 +447,20 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
     if (responses->GetTaskState() == TaskState::kDone ||
         (!return_error_on_max_tokens_reached &&
          responses->GetTaskState() == TaskState::kMaxNumTokensReached)) {
-      SendCompleteMessage(user_callback, accumulated_response_text,
-                          model_data_processor, processor_args, cursor,
-                          complete_message_callback,
-                          inside_channel ? active_channel_name : "", channels,
-                          open_channel_name,
-                          responses->GetTaskState() == TaskState::kDone
-                              ? FinishReason::kStop
-                              : FinishReason::kMaxTokens,
-                          responses->GetExecutorStats());
+      SendCompleteMessage(
+          user_callback, accumulated_response_text, model_data_processor,
+          processor_args, cursor, complete_message_callback,
+          (inside_channel &&
+           active_channel_kind == StreamChannelKind::kCustomChannel)
+              ? active_channel_name
+              : "",
+          /*flush_as_plain_text=*/inside_channel &&
+              active_channel_kind == StreamChannelKind::kTextContent,
+          channels, open_channel_name,
+          responses->GetTaskState() == TaskState::kDone
+              ? FinishReason::kStop
+              : FinishReason::kMaxTokens,
+          responses->GetExecutorStats(), failed);
       cursor = accumulated_response_text.size();
       return;
     }
@@ -389,10 +482,26 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
       while (cursor < accumulated_response_text.size()) {
         if (!inside_channel) {
           size_t channel_start_pos;
-          const Channel* next_channel = FindNextChannelStart(
-              channels, accumulated_response_text, cursor, channel_start_pos);
+          const StreamChannel* next_channel =
+              FindNextChannelStart(stream_channels, accumulated_response_text,
+                                   cursor, channel_start_pos);
 
           if (next_channel != nullptr) {
+            // If this match could still extend into a strictly longer channel
+            // start delimiter as more tokens arrive (for example,
+            // `<|message_model|>` before `<|content_text|>` or
+            // `<|content_thinking|>`), flush any text before it and wait.
+            if (CouldMatchLongerChannelStart(
+                    stream_channels, accumulated_response_text,
+                    channel_start_pos, next_channel->channel.start.size())) {
+              SendMessage(user_callback,
+                          absl::string_view(accumulated_response_text)
+                              .substr(cursor, channel_start_pos - cursor),
+                          model_data_processor, processor_args);
+              cursor = channel_start_pos;
+              break;
+            }
+
             // A channel start delimiter was found.
             // The text from the cursor up to the channel start is normal text
             // and can be sent to the user callback.
@@ -404,21 +513,20 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
             // Move cursor up to channel start.
             cursor = channel_start_pos;
             inside_channel = true;
-            active_channel_end = next_channel->end;
+            active_channel_kind = next_channel->kind;
+            active_channel_end = next_channel->channel.end;
             active_channel_start_pos = channel_start_pos;
-            active_channel_start_size = next_channel->start.size();
-            active_channel_name = next_channel->channel_name;
+            active_channel_start_size = next_channel->channel.start.size();
+            active_channel_name = next_channel->channel.channel_name;
 
-            if (active_channel_name.empty()) {
+            if (active_channel_kind == StreamChannelKind::kToolCall) {
               tool_call_stream_cursor =
-                  channel_start_pos + next_channel->start.size();
-            }
-
-            // For custom channels, move the cursor past the start delimiter so
-            // that it is not included in the resulting streamed content.
-            // For tool calls (empty message field), we leave the cursor alone
-            // to buffer the complete block including delimiters.
-            if (!active_channel_name.empty()) {
+                  channel_start_pos + next_channel->channel.start.size();
+            } else {
+              // For custom channels and text-content wrappers, advance past the
+              // start delimiter so it is not included in streamed content.
+              // For tool calls, keep `cursor` at the start delimiter to buffer
+              // the complete block including delimiters.
               cursor += active_channel_start_size;
             }
           } else {
@@ -426,7 +534,7 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
             // if there's a partial match of any channel start at the very end
             // of the string.
             size_t max_overlap = FindMaxOverlap(
-                channels,
+                stream_channels,
                 absl::string_view(accumulated_response_text).substr(cursor));
 
             if (max_overlap > 0) {
@@ -468,12 +576,18 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
 
           if (end_pos != std::string::npos) {
             // A channel end delimiter was found.
-            if (!active_channel_name.empty()) {
+            if (active_channel_kind == StreamChannelKind::kCustomChannel) {
               // Flush the active stream channel.
               SendMessageToChannel(user_callback,
                                    absl::string_view(accumulated_response_text)
                                        .substr(cursor, end_pos - cursor),
                                    active_channel_name, channels);
+            } else if (active_channel_kind == StreamChannelKind::kTextContent) {
+              // Flush unwrapped text content verbatim without re-parsing inner
+              // delimiters or including the end delimiter.
+              SendPlainTextMessage(user_callback,
+                                   absl::string_view(accumulated_response_text)
+                                       .substr(cursor, end_pos - cursor));
             } else {
               if (stream_tool_calls && end_pos > tool_call_stream_cursor) {
                 SendMessageToChannel(user_callback,
@@ -497,12 +611,26 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
           } else {
             // We're inside a channel or tool call but the end has not been
             // found.
-            if (!active_channel_name.empty()) {
+            if (active_channel_kind == StreamChannelKind::kCustomChannel) {
               // If we're inside a channel, stream the text, but stop before
               // any potential partial match of the channel's end delimiter.
               StreamActiveChannel(user_callback, accumulated_response_text,
                                   search_start, cursor, active_channel_end,
                                   active_channel_name, channels);
+            } else if (active_channel_kind == StreamChannelKind::kTextContent) {
+              // Stream unwrapped text content, holding back any potential
+              // partial match of the text-segment end delimiter.
+              size_t overlap = SuffixPrefixOverlap(
+                  absl::string_view(accumulated_response_text)
+                      .substr(search_start),
+                  active_channel_end);
+              size_t safe_end = accumulated_response_text.size() - overlap;
+              if (safe_end > cursor) {
+                SendPlainTextMessage(
+                    user_callback, absl::string_view(accumulated_response_text)
+                                       .substr(cursor, safe_end - cursor));
+                cursor = safe_end;
+              }
             } else if (stream_tool_calls) {
               size_t overlap = SuffixPrefixOverlap(
                   accumulated_response_text.substr(search_start),

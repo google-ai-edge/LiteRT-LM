@@ -3941,8 +3941,11 @@ TEST(EmbeddingEngineImplTest,
 // Creates an engine on a vision encoder with 70, 140 and 280 token signatures,
 // and returns the lengths of the selected vision signatures.
 absl::StatusOr<std::vector<int>> CreateAndGetSelectedVisionSignatureLengths(
-    int vision_tokens_per_image, std::optional<int> min_vision_tokens_per_image,
-    bool lazy_load_multimodal_encoders = false) {
+    std::optional<int> vision_tokens_per_image,
+    std::optional<int> min_vision_tokens_per_image,
+    bool lazy_load_multimodal_encoders = false,
+    Backend vision_backend = Backend::CPU,
+    std::optional<proto::EmbeddingMetadata> metadata = std::nullopt) {
   const std::string& model_path = (std::filesystem::path(::testing::SrcDir()) /
                                    std::string(kTestEmbeddingModelPath))
                                       .string();
@@ -3966,7 +3969,10 @@ absl::StatusOr<std::vector<int>> CreateAndGetSelectedVisionSignatureLengths(
 
   LITERT_ASSIGN_OR_RETURN(auto settings, EmbeddingEngineSettings::CreateDefault(
                                              model_assets, Backend::CPU,
-                                             Backend::CPU, std::nullopt));
+                                             vision_backend, std::nullopt));
+  if (metadata.has_value()) {
+    settings.GetMutableEmbeddingMetadata() = *metadata;
+  }
   settings.SetVisionTokensPerImage(vision_tokens_per_image);
   settings.SetMinVisionTokensPerImage(min_vision_tokens_per_image);
   settings.SetLazyLoadMultimodalEncoders(lazy_load_multimodal_encoders);
@@ -3994,6 +4000,78 @@ TEST(EmbeddingEngineImplTest,
                            /*vision_tokens_per_image=*/280,
                            /*min_vision_tokens_per_image=*/std::nullopt));
   EXPECT_THAT(signature_lengths, ElementsAre(70, 140, 280));
+}
+
+TEST(EmbeddingEngineImplTest,
+     CreateOnGpuWithoutMinVisionTokensLoadsAllSmallerVisionSignatures) {
+  ASSERT_OK_AND_ASSIGN(std::vector<int> signature_lengths,
+                       CreateAndGetSelectedVisionSignatureLengths(
+                           /*vision_tokens_per_image=*/280,
+                           /*min_vision_tokens_per_image=*/std::nullopt,
+                           /*lazy_load_multimodal_encoders=*/true,
+                           Backend::GPU));
+  EXPECT_THAT(signature_lengths, ElementsAre(70, 140, 280));
+}
+
+TEST(EmbeddingEngineImplTest,
+     CreateOnNpuWithoutMinVisionTokensLoadsSingleSignature) {
+  ASSERT_OK_AND_ASSIGN(std::vector<int> signature_lengths,
+                       CreateAndGetSelectedVisionSignatureLengths(
+                           /*vision_tokens_per_image=*/280,
+                           /*min_vision_tokens_per_image=*/std::nullopt,
+                           /*lazy_load_multimodal_encoders=*/true,
+                           Backend::NPU));
+  EXPECT_THAT(signature_lengths, ElementsAre(280));
+
+  // A budget between signature capacities selects only the smallest signature
+  // that fits it.
+  ASSERT_OK_AND_ASSIGN(std::vector<int> intermediate_lengths,
+                       CreateAndGetSelectedVisionSignatureLengths(
+                           /*vision_tokens_per_image=*/100,
+                           /*min_vision_tokens_per_image=*/std::nullopt,
+                           /*lazy_load_multimodal_encoders=*/true,
+                           Backend::NPU));
+  EXPECT_THAT(intermediate_lengths, ElementsAre(140));
+}
+
+TEST(EmbeddingEngineImplTest,
+     CreateOnNpuWithZeroMinVisionTokensLoadsAllSmallerSignatures) {
+  ASSERT_OK_AND_ASSIGN(std::vector<int> signature_lengths,
+                       CreateAndGetSelectedVisionSignatureLengths(
+                           /*vision_tokens_per_image=*/280,
+                           /*min_vision_tokens_per_image=*/0,
+                           /*lazy_load_multimodal_encoders=*/true,
+                           Backend::NPU));
+  EXPECT_THAT(signature_lengths, ElementsAre(70, 140, 280));
+}
+
+TEST(EmbeddingEngineImplTest,
+     CreateOnNpuWithExplicitMinVisionTokensRespectsOverride) {
+  ASSERT_OK_AND_ASSIGN(std::vector<int> signature_lengths,
+                       CreateAndGetSelectedVisionSignatureLengths(
+                           /*vision_tokens_per_image=*/280,
+                           /*min_vision_tokens_per_image=*/140,
+                           /*lazy_load_multimodal_encoders=*/true,
+                           Backend::NPU));
+  EXPECT_THAT(signature_lengths, ElementsAre(140, 280));
+}
+
+TEST(EmbeddingEngineImplTest,
+     CreateOnNpuWithMetadataVisionTokensLoadsSingleSignature) {
+  // 2520 patches with a 3x3 pooling kernel gives 280 vision tokens per image.
+  proto::EmbeddingMetadata metadata;
+  auto* gemma_v2 =
+      metadata.mutable_embedding_model_type()->mutable_embedding_gemma_v2();
+  gemma_v2->set_max_num_patches(2520);
+  gemma_v2->set_pooling_kernel_size(3);
+
+  ASSERT_OK_AND_ASSIGN(std::vector<int> signature_lengths,
+                       CreateAndGetSelectedVisionSignatureLengths(
+                           /*vision_tokens_per_image=*/std::nullopt,
+                           /*min_vision_tokens_per_image=*/std::nullopt,
+                           /*lazy_load_multimodal_encoders=*/true, Backend::NPU,
+                           metadata));
+  EXPECT_THAT(signature_lengths, ElementsAre(280));
 }
 
 TEST(EmbeddingEngineImplTest,

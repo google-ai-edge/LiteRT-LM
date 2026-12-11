@@ -27,6 +27,7 @@
 
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/functional/function_ref.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -412,6 +413,7 @@ class LockedLlmExecutor : public LlmExecutor {
 
   absl::Status RestoreContext(
       std::unique_ptr<LlmContext> llm_context) override {
+    ABSL_RETURN_IF_ERROR(CopyContextIfShared());
     return llm_executor_->RestoreContext(std::move(llm_context));
   }
 
@@ -422,6 +424,7 @@ class LockedLlmExecutor : public LlmExecutor {
 
   absl::Status RestoreContext(
       std::unique_ptr<ProcessedContext> processed_context) override {
+    ABSL_RETURN_IF_ERROR(CopyContextIfShared());
     return llm_executor_->RestoreContext(std::move(processed_context));
   }
 
@@ -456,6 +459,13 @@ class LockedLlmExecutor : public LlmExecutor {
   }
 
   absl::Status SetCurrentStep(int new_step) override {
+    ABSL_ASSIGN_OR_RETURN(int current_step, llm_executor_->GetCurrentStep());
+    if (new_step < current_step) {
+      // A rewind diverges from a shared context, so the handler gets its own
+      // copy first. This does not depend on when the executor's rewind
+      // changes the context.
+      ABSL_RETURN_IF_ERROR(CopyContextIfShared());
+    }
     return llm_executor_->SetCurrentStep(new_step);
   }
 
@@ -488,7 +498,10 @@ class LockedLlmExecutor : public LlmExecutor {
     return llm_executor_->VerifyDraft(draft_token_ids, decode_params);
   }
 
-  absl::Status Reset() override { return llm_executor_->Reset(); }
+  absl::Status Reset() override {
+    ABSL_RETURN_IF_ERROR(CopyContextIfShared());
+    return llm_executor_->Reset();
+  }
 
   absl::StatusOr<int> GetVocabSize() override {
     return llm_executor_->GetVocabSize();
@@ -534,6 +547,19 @@ class LockedLlmExecutor : public LlmExecutor {
     // TODO: b/418002952 - Consider setting the current step within Decode
     // rather than relying on the caller.
     return llm_executor_->SetCurrentStep(current_step);
+  }
+
+  // Enforces that handlers sharing a context never change it for each other.
+  // Called before the current handler rewinds, resets or restores its context:
+  // the other handlers keep the shared context as it is, and the current
+  // handler goes on with its own copy.
+  absl::Status CopyContextIfShared() {
+    if (current_handler_ == nullptr ||
+        !current_handler_->shared_processed_context()->HasMultipleHandlers()) {
+      return absl::OkStatus();
+    }
+    return SaveProcessedContextAndSeparateLoadedHandler(current_handler_,
+                                                        llm_executor_);
   }
 
   // The current context handler;
@@ -812,6 +838,12 @@ ResourceManager::AcquireExecutorWithContextHandler(
                                                current_handler_);
   }
 
+  // A released handler needs no snapshot once the manager is its only
+  // owner and no other handler shares its processed context.
+  const bool discard_current_handler =
+      current_handler_ != nullptr && current_handler_.use_count() == 1 &&
+      current_handler_->shared_processed_context()->NumHandlers() == 1;
+
   // If both handler are sharing the same processed context, save the
   // runtime config and runtime state back to the current handler. Then
   // update the executor with the new handler.
@@ -835,10 +867,9 @@ ResourceManager::AcquireExecutorWithContextHandler(
         llm_executor_->UpdateRuntimeConfig(*new_runtime_config));
     ABSL_RETURN_IF_ERROR(llm_executor_->UpdateRuntimeState(*new_runtime_state));
   } else {
-    // If the new handler is not sharing the same processed context with the
-    // current handler, clone the processed context to the new handler. Then
-    // restore the executor with the new LlmContext.
-    if (current_handler_ != nullptr) {
+    // Save the outgoing context if it can still be used, then restore the
+    // incoming context.
+    if (current_handler_ != nullptr && !discard_current_handler) {
       ABSL_ASSIGN_OR_RETURN(auto current_llm_context,
                             llm_executor_->CloneContext());
       ABSL_ASSIGN_OR_RETURN(auto current_runtime_config,
@@ -870,9 +901,9 @@ ResourceManager::AcquireExecutorWithContextHandler(
     ABSL_RETURN_IF_ERROR(llm_executor_->RestoreContext(std::move(llm_context)));
   }
 
-  // If the current handler has an audio context, update it from audio
-  // executor and save it back to the current handler.
-  if (current_handler_ != nullptr && current_handler_->HasAudioContext()) {
+  // Save the outgoing audio context if its handler is still needed.
+  if (current_handler_ != nullptr && !discard_current_handler &&
+      current_handler_->HasAudioContext()) {
     ABSL_ASSIGN_OR_RETURN(auto audio_executor, AcquireAudioExecutor());
     ABSL_ASSIGN_OR_RETURN(auto current_audio_context,
                           audio_executor->CloneContext());
@@ -1002,7 +1033,15 @@ ResourceManager::GetVisionExecutorProperties() {
 }
 
 void ResourceManager::ResetCurrentHandler() {
+  ResetCurrentHandlerIf([] { return true; });
+}
+
+void ResourceManager::ResetCurrentHandlerIf(
+    absl::FunctionRef<bool()> should_reset) {
   absl::MutexLock lock(executor_mutex_);
+  if (!should_reset()) {
+    return;
+  }
   if (llm_executor_ != nullptr) {
     llm_executor_->Reset().IgnoreError();
   }

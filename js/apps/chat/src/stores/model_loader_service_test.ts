@@ -17,8 +17,8 @@
 import {ActivationDataType, Backend, Engine, getOrLoadGlobalLiteRtLm, GpuArtisanConfig, LiteRtLm, ResolvedModelInput, resolveModel, SpeculativeDecodingMode} from '@litert-lm/core';
 import {EngineFake} from '@litert-lm/core/testing';
 
-import {buildGpuBackendConfig, CORE_GPU_ARTISAN_DEFAULTS, formatModelLoadError, getModelKey, ModelLoaderService, suppressKnownWasmWarnings} from './model_loader_service.js';
-import {SettingsStore} from './settings_store.js';
+import {buildGpuBackendConfig, CORE_GPU_ARTISAN_DEFAULTS, formatModelLoadError, inferBuiltInHfBackendSlot, inferCustomModelFromCacheKey, ModelLoaderService, suppressKnownWasmWarnings} from './model_loader_service.js';
+import {getModelKey, SettingsStore} from './settings_store.js';
 
 /** Returns a fake cache that has a 3-byte model. */
 function fakeCache(): Cache {
@@ -328,6 +328,143 @@ describe('ModelLoaderService', () => {
     expect(latestStatus).toBe('Model download cancelled by user.');
   });
 
+  it('aborts orphaned fetch on engine failure, suppresses cache-abort quota error, and blocks stale progress from overwriting a retry',
+     async () => {
+       const modelUrl = 'https://example.com/flaky-model.litertlm';
+       settingsStore.selectedModelPath = modelUrl;
+       const modelKey = getModelKey(modelUrl);
+
+       const statuses: string[] = [];
+       let engineAttempt = 0;
+       let resolveSecondEngine!: () => void;
+       const secondEngineReady = new Promise<void>(resolve => {
+         resolveSecondEngine = resolve;
+       });
+
+       let firstStreamController!:
+           ReadableStreamDefaultController<Uint8Array>;
+       let secondStreamController!:
+           ReadableStreamDefaultController<Uint8Array>;
+       let firstFetchSignal!: AbortSignal;
+       let rejectFirstCachePut!: (reason?: unknown) => void;
+       let firstCacheReader!: ReadableStreamDefaultReader<Uint8Array>;
+
+       const mockCache = {
+         match: jasmine.createSpy('match').and.resolveTo(undefined),
+         put: jasmine.createSpy('put').and.callFake(
+             (_url: string, res: Response) => {
+               if (!firstCacheReader) {
+                 firstCacheReader = res.body!.getReader();
+                 return new Promise<void>((_resolve, reject) => {
+                   rejectFirstCachePut = reject;
+                 });
+               }
+               return Promise.resolve();
+             }),
+       };
+       spyOn(window.caches, 'open').and.resolveTo(mockCache as unknown as Cache);
+
+       let fetchAttempt = 0;
+       spyOn(window, 'fetch').and.callFake(
+           async (_input: RequestInfo|URL, init?: RequestInit) => {
+             fetchAttempt++;
+             if (fetchAttempt === 1) {
+               firstFetchSignal = init!.signal!;
+               const body = new ReadableStream<Uint8Array>({
+                 start(controller) {
+                   firstStreamController = controller;
+                 },
+               });
+               return {
+                 ok: true,
+                 headers: new Headers({'content-length': '100'}),
+                 body,
+               } as unknown as Response;
+             }
+             const body = new ReadableStream<Uint8Array>({
+               start(controller) {
+                 secondStreamController = controller;
+               },
+             });
+             return {
+               ok: true,
+               headers: new Headers({'content-length': '100'}),
+               body,
+             } as unknown as Response;
+           });
+
+       const flakyCreateEngine: typeof Engine.create = async (opts) => {
+         engineAttempt++;
+         const reader = (opts.model as ReadableStream<Uint8Array>).getReader();
+         if (engineAttempt === 1) {
+           // Consume first 10 bytes (10%) then fail mid-download.
+           await reader.read();
+           reader.releaseLock();
+           throw new Error('WASM OOM mid-download');
+         }
+         // Second load: read 12 bytes (12%) and wait while stale load #1 emits
+         // chunks to prove load #1 cannot clobber load #2 progress.
+         await reader.read();
+         await secondEngineReady;
+         reader.releaseLock();
+         return await EngineFake.create(opts);
+       };
+
+       modelLoader = new ModelLoaderService(
+           () => {}, (msg: string) => {
+             statuses.push(msg);
+           }, undefined, flakyCreateEngine, fakeLoadWasm);
+       spyOn(console, 'error');
+       spyOn(console, 'log');
+
+       // Start load #1 and emit 10 bytes (10%).
+       const load1 = modelLoader.loadModelWeights(
+           settingsStore.modelSettings, async () => {});
+       await new Promise(resolve => setTimeout(resolve, 0));
+       firstStreamController.enqueue(new Uint8Array(10));
+       await load1;
+
+       // (a) AbortController from load #1 must be aborted on catch.
+       expect(firstFetchSignal.aborted).toBeTrue();
+       expect(modelLoader.isModelLoading).toBeFalse();
+       expect(modelLoader.downloadAbortController).toBeNull();
+       expect(modelLoader.downloadProgresses.has(modelKey)).toBeFalse();
+
+       // (b) When the orphaned cache.put rejects after abort, no spurious
+       // "Disk quota exceeded" status is emitted.
+       rejectFirstCachePut(new DOMException('Aborted', 'AbortError'));
+       await new Promise(resolve => setTimeout(resolve, 0));
+       expect(statuses.some(s => s.includes('Disk quota exceeded'))).toBeFalse();
+
+       // (c) Stale chunks read by load #1's cacheStream while idle AND while
+       // load #2 is running must NOT overwrite load #2's progress.
+       firstStreamController.enqueue(new Uint8Array(70));
+       await firstCacheReader.read();
+       await firstCacheReader.read();
+       expect(modelLoader.downloadProgresses.has(modelKey)).toBeFalse();
+
+       // Start load #2 and emit 12 bytes (12%).
+       const load2 = modelLoader.loadModelWeights(
+           settingsStore.modelSettings, async () => {});
+       await new Promise(resolve => setTimeout(resolve, 0));
+       secondStreamController.enqueue(new Uint8Array(12));
+       await new Promise(resolve => setTimeout(resolve, 0));
+       expect(modelLoader.downloadProgresses.get(modelKey)).toBe(12);
+
+       // Load #1 emits another stale chunk (10 more bytes -> would have been
+       // 90% on load #1); load #2 must stay cleanly at 12%.
+       firstStreamController.enqueue(new Uint8Array(10));
+       await firstCacheReader.read();
+       expect(modelLoader.downloadProgresses.get(modelKey)).toBe(12);
+
+       resolveSecondEngine();
+       secondStreamController.close();
+       firstStreamController.close();
+       await load2;
+       expect(modelLoader.engine).not.toBeNull();
+       expect(modelLoader.isModelLoading).toBeFalse();
+     });
+
   describe('with hf:// models', () => {
     const HF_URI = 'hf://litert-community/gemma-4-E2B-it-litert-lm';
     const OLD_URL =
@@ -481,7 +618,194 @@ describe('ModelLoaderService', () => {
               jasmine.objectContaining({url: oldDefault}));
       expect(modelLoader.cachedModels.size).toBe(0);
     });
+
+    it('restores built-in hf:// cache mappings when localStorage URL map is missing and prunes superseded revisions',
+       async () => {
+         // 1. Missing localStorage map: cached built-in resolve URL maps back
+         // to its hf:// URI instead of becoming an unmapped orphan.
+         window.localStorage.removeItem('litertlm-hf-model-urls');
+         mockCache.keys.and.resolveTo([new Request(NEW_URL)]);
+         mockCache.match.and.callFake(async () => modelResponse());
+
+         await modelLoader.updateCacheSize();
+
+         expect(modelLoader.cachedModels).toEqual(new Map([[HF_URI, 3]]));
+         const restoredHfUrls = JSON.parse(
+                                    window.localStorage.getItem(
+                                        'litertlm-hf-model-urls') ??
+                                    '{}') as Record<string, string>;
+         expect(restoredHfUrls[HF_URI]).toBe(NEW_URL);
+
+         // 2. Both OLD_URL and NEW_URL in cache while NEW_URL is active:
+         // OLD_URL is pruned unless explicitly pinned as a custom model.
+         mockCache.delete.calls.reset();
+         mockCache.keys.and.resolveTo(
+             [new Request(OLD_URL), new Request(NEW_URL)]);
+
+         await modelLoader.updateCacheSize();
+
+         expect(mockCache.delete)
+             .toHaveBeenCalledOnceWith(
+                 jasmine.objectContaining({url: OLD_URL}));
+         expect(modelLoader.cachedModels).toEqual(new Map([[HF_URI, 3]]));
+
+         // 3. When OLD_URL is explicitly pinned in customModels, keep it.
+         mockCache.delete.calls.reset();
+         modelLoader.isPinnedCustomUrl = (url: string) => url === OLD_URL;
+         mockCache.keys.and.resolveTo(
+             [new Request(OLD_URL), new Request(NEW_URL)]);
+
+         await modelLoader.updateCacheSize();
+
+         expect(mockCache.delete).not.toHaveBeenCalled();
+         expect(modelLoader.cachedModels).toEqual(new Map([
+           [OLD_URL, 3],
+           [HF_URI, 3],
+         ]));
+       });
+
+    it('keeps both revisions and recovers the newest cached revision when localStorage URL map is empty',
+       async () => {
+         window.localStorage.removeItem('litertlm-hf-model-urls');
+         mockCache.keys.and.resolveTo(
+             [new Request(OLD_URL), new Request(NEW_URL)]);
+         mockCache.match.and.callFake(async () => modelResponse());
+
+         await modelLoader.updateCacheSize();
+
+         expect(mockCache.delete).not.toHaveBeenCalled();
+         const restoredHfUrls = JSON.parse(
+                                    window.localStorage.getItem(
+                                        'litertlm-hf-model-urls') ??
+                                    '{}') as Record<string, string>;
+         expect(restoredHfUrls[HF_URI]).toBe(NEW_URL);
+         expect(modelLoader.cachedModels).toEqual(new Map([[HF_URI, 6]]));
+       });
+
+    it('classifies built-in hf:// GPU vs CPU backend slots based on the built-in filename',
+       async () => {
+         expect(inferBuiltInHfBackendSlot(
+                    'gemma-4-E2B-it-gpu.litertlm',
+                    'gemma-4-E2B-it-gpu.litertlm'))
+             .toBe('gpu');
+         expect(inferBuiltInHfBackendSlot(
+                    'gemma-4-E2B-it-gpu.litertlm', 'gemma-4-E2B-it.litertlm'))
+             .toBe('cpu');
+         expect(inferBuiltInHfBackendSlot(
+                    'gemma-3-1b-it.litertlm', 'gemma-3-1b-it.litertlm'))
+             .toBe('gpu');
+
+         const cpuUrl =
+             'https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/new/gemma-4-E2B-it.litertlm';
+         window.localStorage.removeItem('litertlm-hf-model-urls');
+         mockCache.keys.and.resolveTo([new Request(cpuUrl)]);
+         mockCache.match.and.callFake(async () => modelResponse());
+
+         await modelLoader.updateCacheSize();
+
+         const restoredHfUrls = JSON.parse(
+                                    window.localStorage.getItem(
+                                        'litertlm-hf-model-urls') ??
+                                    '{}') as Record<string, string>;
+         expect(restoredHfUrls[`${HF_URI}#backend=cpu`]).toBe(cpuUrl);
+         expect(restoredHfUrls[HF_URI]).toBeUndefined();
+         expect(modelLoader.cachedModels).toEqual(new Map([[HF_URI, 3]]));
+       });
+
+    it('still updates hf:// metadata, prunes previousUrl, and refreshes cache size when cache.put resolves after engine failure',
+       async () => {
+         window.localStorage.setItem(
+             'litertlm-hf-model-urls', JSON.stringify({[HF_URI]: OLD_URL}));
+
+         let fetchSignal!: AbortSignal;
+         spyOn(window, 'fetch')
+             .and.callFake(
+                 async (_input: RequestInfo|URL, init?: RequestInit) => {
+                   fetchSignal = init!.signal!;
+                   return modelResponse();
+                 });
+
+         let resolveCachePut!: () => void;
+         mockCache.put.and.callFake(
+             () => new Promise<void>(resolve => {
+               resolveCachePut = resolve;
+             }));
+
+         const failingCreateEngine: typeof Engine.create = async (opts) => {
+           const reader = (opts.model as ReadableStream<Uint8Array>).getReader();
+           while (!(await reader.read()).done) {
+             // Drain body to simulate streaming finishing before compile fails.
+           }
+           reader.releaseLock();
+           throw new Error('GPU shader compilation failed');
+         };
+         modelLoader = new ModelLoaderService(
+             () => {}, () => {}, undefined, failingCreateEngine, fakeLoadWasm,
+             fakeResolve);
+         const updateCacheSizeSpy =
+             spyOn(modelLoader, 'updateCacheSize').and.resolveTo();
+         spyOn(console, 'error');
+
+         await modelLoader.loadModelWeights(
+             settingsStore.modelSettings, async () => {});
+
+         expect(fetchSignal.aborted).toBeTrue();
+         expect(modelLoader.engine).toBeNull();
+
+         // cache.put completes after loadModelWeights aborted its controller:
+         // the new weights are on disk, so URL map, old-file cleanup, and cache
+         // size refresh must still run.
+         resolveCachePut();
+         await flush();
+
+         const storedHfUrls = JSON.parse(
+                                  window.localStorage.getItem(
+                                      'litertlm-hf-model-urls') ??
+                                  '{}') as Record<string, string>;
+         expect(storedHfUrls[HF_URI]).toBe(NEW_URL);
+         expect(mockCache.delete).toHaveBeenCalledOnceWith(OLD_URL);
+         expect(updateCacheSizeSpy).toHaveBeenCalledTimes(1);
+       });
   });
+
+  it('encodes special characters in uploaded filenames and infers display metadata from cache keys',
+     async () => {
+       const mockCache = {
+         put: jasmine.createSpy().and.resolveTo(undefined),
+       };
+       spyOn(window.caches, 'open').and.resolveTo(mockCache as unknown as Cache);
+       spyOn(modelLoader, 'updateCacheSize').and.resolveTo();
+
+       const file = new File(
+           ['weights'], 'my model #1?.litertlm',
+           {type: 'application/octet-stream'});
+       const imported = await modelLoader.importCustomModel(file);
+
+       expect(imported.path)
+           .toBe('https://local-model/my%20model%20%231%3F.litertlm');
+       expect(imported.filename).toBe('my model #1?.litertlm');
+       expect(imported.name).toBe('my model #1?');
+       expect(mockCache.put)
+           .toHaveBeenCalledOnceWith(imported.path, jasmine.any(Response));
+
+       expect(inferCustomModelFromCacheKey(imported.path, 6_910_000_000))
+           .toEqual({
+             name: 'my model #1?',
+             filename: 'my model #1?.litertlm',
+             path: imported.path,
+             size: '6.91 GB',
+           });
+       expect(inferCustomModelFromCacheKey(
+                  'https://huggingface.co/litert-community/SmolLM3-3B/resolve/c0ffee/SmolLM3-3B.litertlm',
+                  2_500_000_000))
+           .toEqual({
+             name: 'SmolLM3-3B',
+             filename: 'SmolLM3-3B.litertlm',
+             path:
+                 'https://huggingface.co/litert-community/SmolLM3-3B/resolve/c0ffee/SmolLM3-3B.litertlm',
+             size: '2.50 GB',
+           });
+     });
 
   it('imports custom model correctly', async () => {
     const mockCache = {
@@ -496,7 +820,7 @@ describe('ModelLoaderService', () => {
     expect(customModel.path).toBe('https://local-model/custom-model.litertlm');
     expect(customModel.name).toBe('custom-model');
     expect(customModel.filename).toBe('custom-model.litertlm');
-    expect(customModel.size).toBe('0.00 GB');
+    expect(customModel.size).toBe('10 B');
     expect(window.caches.open).toHaveBeenCalledWith('litertlm-models');
     expect(mockCache.put).toHaveBeenCalled();
     expect(modelLoader.updateCacheSize).toHaveBeenCalled();
@@ -790,9 +1114,8 @@ describe('ModelLoaderService', () => {
          await modelLoader.loadModelWeights(
              settingsStore.modelSettings, async () => {});
 
-         expect((createEngine.calls.mostRecent()
-                     .args[0]
-                     .mainExecutorSettings?.backendConfig as GpuArtisanConfig)
+         expect((createEngine.calls.mostRecent().args[0].backendConfig as
+                 GpuArtisanConfig)
                     .max_top_k)
              .toBe(64);
          expect(modelLoader.needsModelReload(settingsStore.modelSettings))
@@ -806,9 +1129,8 @@ describe('ModelLoaderService', () => {
 
          await modelLoader.loadModelWeights(
              settingsStore.modelSettings, async () => {});
-         expect((createEngine.calls.mostRecent()
-                     .args[0]
-                     .mainExecutorSettings?.backendConfig as GpuArtisanConfig)
+         expect((createEngine.calls.mostRecent().args[0].backendConfig as
+                 GpuArtisanConfig)
                     .max_top_k)
              .toBe(96);
          expect(modelLoader.needsModelReload(settingsStore.modelSettings))
@@ -923,8 +1245,8 @@ describe('ModelLoaderService', () => {
          callArgs = createEngine.calls.mostRecent().args[0];
          expect(callArgs.backend).toBe(Backend.CPU);
          expect(callArgs.activationDataType).toBeUndefined();
-         expect(callArgs.mainExecutorSettings?.maxNumImages).toBeUndefined();
-         expect(callArgs.mainExecutorSettings?.backendConfig).toBeUndefined();
+         expect(callArgs.maxNumImages).toBeUndefined();
+         expect(callArgs.backendConfig).toBeUndefined();
 
          // -gpu.litertlm models coerce textBackend back to GPU (backend omitted).
          settingsStore.selectedModelPath =
@@ -932,7 +1254,7 @@ describe('ModelLoaderService', () => {
          await load();
          callArgs = createEngine.calls.mostRecent().args[0];
          expect(callArgs.backend).toBeUndefined();
-         expect(callArgs.mainExecutorSettings?.maxNumImages).toBe(8);
+         expect(callArgs.maxNumImages).toBe(8);
 
          // Turning Vision off on GPU text omits visionBackend and
          // visionActivationDataType, sets maxNumImages to 0 (overriding core's
@@ -945,7 +1267,7 @@ describe('ModelLoaderService', () => {
          callArgs = createEngine.calls.mostRecent().args[0];
          expect(callArgs.visionBackend).toBeUndefined();
          expect(callArgs.visionActivationDataType).toBeUndefined();
-         expect(callArgs.mainExecutorSettings?.maxNumImages).toBe(0);
+         expect(callArgs.maxNumImages).toBe(0);
          expect(callArgs.audioBackend).toBe(Backend.GPU);
 
          settingsStore.audioBackend = 'off';
@@ -962,8 +1284,7 @@ describe('ModelLoaderService', () => {
 
          // Toggling useAutosizedRingbuffers updates backendConfig and triggers
          // needsModelReload.
-         expect((callArgs.mainExecutorSettings?.backendConfig as
-                 GpuArtisanConfig | undefined)
+         expect((callArgs.backendConfig as GpuArtisanConfig | undefined)
                     ?.use_autosized_ringbuffers)
              .toBeTrue();
          settingsStore.useAutosizedRingbuffers = false;
@@ -971,7 +1292,7 @@ describe('ModelLoaderService', () => {
              .toBeTrue();
          await load();
          callArgs = createEngine.calls.mostRecent().args[0];
-         expect(callArgs.mainExecutorSettings?.backendConfig).toEqual({
+         expect(callArgs.backendConfig).toEqual({
            ...CORE_GPU_ARTISAN_DEFAULTS,
            num_decode_steps_per_sync: 3,
            use_autosized_ringbuffers: false,

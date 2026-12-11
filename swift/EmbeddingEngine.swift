@@ -64,7 +64,8 @@ public actor EmbeddingEngine {
       throw LiteRTLMError.embeddingEngine(.alreadyInitialized)
     }
 
-    let backendStr = config.backend.rawValue
+    // A `nil` backend is passed as NULL, which lets the engine choose its default backend.
+    let backendStr = config.backend?.rawValue
     let visionBackendStr = config.visionBackend?.rawValue
     let audioBackendStr = config.audioBackend?.rawValue
 

@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-import {setCacheEnvironmentForTesting} from './model-cache/environment.js';
-import {HuggingFaceFile, ResolvedHuggingFaceModel} from './model-cache/index.js';
+import {setCacheEnvironmentForTesting} from './model_cache/environment.js';
+import {HuggingFaceFile, ResolvedHuggingFaceModel} from './model_cache/index.js';
 import {checkModelBackend, resolveModel, resolveModelInput, selectModelFile} from './model_input.js';
 import {Backend} from './wasm_binding_types.js';
 

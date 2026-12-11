@@ -229,9 +229,9 @@ absl::Status ConfigureLiteRtOptions(absl::string_view model_name,
     accelerators |= static_cast<uint32_t>(::litert::HwAccelerators::kGpu);
     LITERT_ASSIGN_OR_RETURN(auto& gpu_options,
                             options.GetOptions<::litert::GpuOptions>());
-    gpu_options.SetPrecision(settings.force_fp32_on_gpu
-                                 ? ::litert::GpuOptions::Precision::kFp32
-                                 : ::litert::GpuOptions::Precision::kFp16);
+    LITERT_RETURN_IF_ERROR(gpu_options.SetPrecision(
+        EffectiveGpuPrecision(settings).value_or(
+            ::litert::GpuOptions::Precision::kFp16)));
     gpu_options.EnableInfiniteFloatCapping(true);
     gpu_options.EnableConstantTensorSharing(true);
     gpu_options.EnableAllowSrcQuantizedFcConvOps(true);
@@ -602,12 +602,13 @@ OmniRegistry::CreateSessionFactory(
   std::string library_dir;
   std::vector<EnvironmentOptions::Option> env_options;
   if (resolved_settings.backend == OmniEngine::Settings::Backend::kNpu) {
-    library_dir = !resolved_settings.litert_dispatch_lib_dir.empty()
-                      ? resolved_settings.litert_dispatch_lib_dir
-                      : std::filesystem::path(resolved_settings.model_path)
-                            .parent_path()
-                            .string();
+    library_dir =
+        ResolveNpuDispatchLibraryDir(resolved_settings.litert_dispatch_lib_dir,
+                                     resolved_settings.model_path);
     if (!library_dir.empty()) {
+      if (resolved_settings.litert_dispatch_lib_dir.empty()) {
+        resolved_settings.litert_dispatch_lib_dir = library_dir;
+      }
       env_options.push_back(
           {EnvironmentOptions::Tag::kDispatchLibraryDir, library_dir.c_str()});
       env_options.push_back({EnvironmentOptions::Tag::kCompilerPluginLibraryDir,

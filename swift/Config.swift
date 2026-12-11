@@ -63,8 +63,9 @@ public enum ActivationDataType: Int32, Equatable, Hashable, Sendable {
 public struct EngineConfig: Hashable, Sendable {
   /// The file path to the LiteRT-LM model.
   public let modelPath: String
-  /// The backend to use for the engine.
-  public let backend: Backend
+  /// The backend to use for the engine. If `nil`, the engine chooses its default backend: CPU on
+  /// iOS and macOS. Use `ModelInfo.supportedBackends(for:)` to see the backends a model supports.
+  public let backend: Backend?
   /// The backend to use for the vision executor. If `nil`, vision executor will
   /// not be initialized.
   public let visionBackend: Backend?
@@ -96,7 +97,8 @@ public struct EngineConfig: Hashable, Sendable {
 
   /// - Parameters:
   ///   - modelPath: The file path to the LiteRT-LM model.
-  ///   - backend: The backend to use for the engine.
+  ///   - backend: The backend to use for the engine. Defaults to `nil`, which lets the engine
+  ///     choose: CPU on iOS and macOS.
   ///   - visionBackend: The backend to use for the vision executor. If `nil`, vision executor
   ///     will not be initialized.
   ///   - audioBackend: The backend to use for the audio executor. If `nil`, audio executor will
@@ -116,7 +118,7 @@ public struct EngineConfig: Hashable, Sendable {
   ///     engine's conversations. If `nil`, uses the runtime defaults (mode `.off`).
   /// - Throws: `LiteRTLMError` if `maxNumTokens` is less than or equal to 0.
   public init(
-    modelPath: String, backend: Backend = .cpu(), visionBackend: Backend? = nil,
+    modelPath: String, backend: Backend? = nil, visionBackend: Backend? = nil,
     audioBackend: Backend? = nil,
     maxNumTokens: Int? = nil,
     cacheDir: String? = nil,

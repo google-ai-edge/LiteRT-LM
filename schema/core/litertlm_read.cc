@@ -14,6 +14,7 @@
 
 #include "schema/core/litertlm_read.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -27,12 +28,15 @@
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "flatbuffers/base.h"  // from @flatbuffers
+#include "flatbuffers/verifier.h"  // from @flatbuffers
 #include "runtime/util/memory_mapped_file.h"
 #include "runtime/util/scoped_file.h"
 #include "runtime/util/status_macros.h"  // NOLINT
@@ -157,14 +161,49 @@ absl::Status ReadHeaderFromLiteRTLM(std::istream& litertlm_stream,
   }
   uint64_t header_size =
       header_end_offset - static_cast<uint64_t>(current_position);
+  // The header size comes from the file, so bound it before any memory is
+  // allocated for it. The headers that the builders write are a few KiB.
+  // flatbuffers::Verifier also requires a buffer smaller than
+  // FLATBUFFERS_MAX_BUFFER_SIZE, the largest size that a FlatBuffer can have.
+  constexpr uint64_t kMaxHeaderSize = uint64_t{64} * 1024 * 1024;
+  static_assert(kMaxHeaderSize < FLATBUFFERS_MAX_BUFFER_SIZE);
+  if (header_size > kMaxHeaderSize) {
+    return absl::InvalidArgumentError(
+        "Invalid header end offset: the header is too large.");
+  }
 
-  // 3. Read the header data into a buffer.
+  // 3. Read the header data in chunks, so that a file that is shorter than the
+  // header it declares fails before memory for the declared size is allocated.
+  constexpr uint64_t kReadChunkSize = 64 * 1024;
+  std::vector<uint8_t> header_bytes;
+  while (header_bytes.size() < header_size) {
+    const size_t read_size = static_cast<size_t>(
+        std::min(header_size - header_bytes.size(), kReadChunkSize));
+    const size_t read_offset = header_bytes.size();
+    header_bytes.resize(read_offset + read_size);
+    litertlm_stream.read(
+        reinterpret_cast<char*>(header_bytes.data() + read_offset), read_size);
+    if (!litertlm_stream) {
+      return absl::InternalError("Failed to read header data.");
+    }
+  }
   auto header_buffer = std::make_unique<uint8_t[]>(header_size);
+  absl::c_copy(header_bytes, header_buffer.get());
 
-  litertlm_stream.read(reinterpret_cast<char*>(header_buffer.get()),
-                       header_size);
-  if (!litertlm_stream) {
-    return absl::InternalError("Failed to read header data.");
+  // 4. Verify the header. Its bytes come from the file, so no accessor may
+  // follow an offset in them before the verifier has checked that the offset
+  // stays inside the buffer.
+  flatbuffers::Verifier verifier(header_buffer.get(), header_size,
+                                 flatbuffers::Verifier::Options{});
+  if (!VerifyLiteRTLMMetaDataBuffer(verifier)) {
+    return absl::InvalidArgumentError(
+        "Invalid LiteRT-LM header: the metadata FlatBuffer is corrupt.");
+  }
+  // The schema does not require `section_metadata`, so the verifier accepts a
+  // header without it, but the readers of the header dereference it.
+  if (GetLiteRTLMMetaData(header_buffer.get())->section_metadata() == nullptr) {
+    return absl::InvalidArgumentError(
+        "Invalid LiteRT-LM header: the section metadata is missing.");
   }
 
   header->reset(std::move(header_buffer));

@@ -272,10 +272,10 @@ build:release_cpu_linux --repo_env=TF_SYSROOT="/dt9"
 build:linux_arm64 --copt="-mtune=generic" --copt="-march=armv8-a" --copt="-O3"
 build:linux_arm64 --define=litert_enable_ynnpack=true
 
-# Build YNNPACK into the CPU backend on Linux, macOS and iOS. The engine then
-# uses YNNPACK for the models that --enable_ynnpack=auto, the default, selects.
-# Android and Windows builds keep XNNPACK only. Windows stays off because
-# slinky, which YNNPACK depends on, does not compile with MSVC yet.
+# Build YNNPACK into the CPU backend on Linux, macOS, iOS and Android. The
+# engine then uses YNNPACK for the models that --enable_ynnpack=auto, the
+# default, selects. Windows stays off because slinky, which YNNPACK depends on,
+# does not compile with MSVC yet.
 #
 # `build:linux` and `build:macos` apply by host OS. iOS and Android builds pass
 # --config=ios_* or --config=android_*, so `build:ios` and `build:android` come
@@ -283,7 +283,7 @@ build:linux_arm64 --define=litert_enable_ynnpack=true
 build:linux --define=litert_enable_ynnpack=true
 build:macos --define=litert_enable_ynnpack=true
 build:ios --define=litert_enable_ynnpack=true
-build:android --define=litert_enable_ynnpack=false
+build:android --define=litert_enable_ynnpack=true
 
 # On Windows, `__cplusplus` is wrongly defined without this switch
 # See https://devblogs.microsoft.com/cppblog/msvc-now-correctly-reports-__cplusplus/
@@ -430,13 +430,15 @@ build:windows_x86_64 --copt=/arch:AVX2
 
 # Windows ARM64 (native or cross-compiled from x86_64) with MSVC.
 # --cpu is needed by deps that select on it (e.g. XNNPACK); cl.exe lacks
-# ACLE support for XNNPACK's fp16-vector and SME kernels.
+# ACLE support for XNNPACK's fp16-vector and SME kernels, and YNNPACK's SME
+# kernels also fail to compile on Windows ARM64.
 build:windows_arm64 --cpu=arm64_windows
 build:windows_arm64 --platforms=@litert//platforms:windows_arm64
 build:windows_arm64 --extra_toolchains=@local_config_cc//:cc-toolchain-arm64_windows
 build:windows_arm64 --define=xnn_enable_arm_fp16_vector=false
 build:windows_arm64 --define=xnn_enable_arm_sme=false
 build:windows_arm64 --define=xnn_enable_arm_sme2=false
+build:windows_arm64 --define=ynn_enable_arm64_sme=false
 
 # Enable all targets in XLA
 build:cpu_cross --define=with_cross_compiler_support=true

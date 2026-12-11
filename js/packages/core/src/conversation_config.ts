@@ -56,6 +56,38 @@ export declare interface FunctionTool {
 export type Tool = FunctionDeclaration|FunctionTool;
 
 /**
+ * Function that executes a tool call and returns a JSON-serializable result.
+ */
+export type ToolExecute = (args: Record<string, JsonValue>) =>
+    JsonValue|Promise<JsonValue>;
+
+/**
+ * A tool with an `execute` function implementation.
+ */
+export type ToolWithImplementation = Tool&{execute: ToolExecute};
+
+/**
+ * A WebMCP tool declaration.
+ */
+export interface WebMcpTool {
+  name: string;
+  description?: string;
+  inputSchema?: {
+    type?: string;
+    properties?: Record<string, JsonValue>;
+    required?: string[];
+    [key: string]: JsonValue|undefined;
+  };
+  execute?: ToolExecute;
+  [key: string]: unknown;
+}
+
+/**
+ * Any tool definition accepted by `ConversationConfig.tools`.
+ */
+export type ConversationTool = Tool|ToolWithImplementation|WebMcpTool;
+
+/**
  * Any support content part in a message.
  */
 export type ContentPart = TextContentPart|ImageContentPart|AudioContentPart|
@@ -166,13 +198,13 @@ export declare interface Message {
   tool_calls?: ToolCall[];
   /**
    * Set only on the message that ends a turn: the response of `sendMessage`,
-   * or the last element of a `sendMessageStreaming` stream, which has no
+   * or the last element of a `sendMessageStream` stream, which has no
    * content. It's how callers detect the end of a turn:
    *
    * - 'stop': the model finished its response, or the response reached
    *   `SessionConfig.maxOutputTokens`.
    * - 'max_tokens': the conversation filled the engine's context window
-   *   (`EngineSettings.maxNumTokens`), which cut the response off.
+   *   (`EngineConfig.maxNumTokens`), which cut the response off.
    * - 'appended': the message was appended without a response.
    */
   finish_reason?: 'stop'|'max_tokens'|'appended';
@@ -244,6 +276,21 @@ export declare interface ConversationConfig {
    * `sessionConfig.samplerParams`. If unset, uses the model's default sampler.
    */
   samplerConfig?: SamplerParameters;
+  /**
+   * Tools available to the model in this conversation. Each entry may be a
+   * `ToolWithImplementation` or `WebMcpTool` with an `execute` function, or—
+   * when `automaticToolCalling` is `false`—a declaration-only `Tool`. Cannot
+   * be combined with `preface.tools`.
+   */
+  tools?: ConversationTool[];
+  /**
+   * Whether `Conversation` automatically executes tool calls returned by the
+   * model and feeds the results back until the model produces a final
+   * response. Defaults to `true` when `tools` is provided. Set to `false` to
+   * receive `tool_calls` directly on returned or streamed messages and handle
+   * execution yourself (see `AutoToolChat` for an example wrapper).
+   */
+  automaticToolCalling?: boolean;
   sessionConfig?: SessionConfig;
   preface?: Preface;
   /** Whether constrained decoding is enabled. Defaults to `false`. */

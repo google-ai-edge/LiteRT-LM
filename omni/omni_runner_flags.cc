@@ -33,8 +33,9 @@ ABSL_FLAG(std::string, model_path, "",
           "Path to a .litertlm model package or model directory.");
 ABSL_FLAG(std::string, backend, "cpu",
           "Hardware backend accelerator: cpu, gpu, or npu.");
-ABSL_FLAG(bool, force_fp32_on_gpu, false,
-          "If true, forces FP32 precision on GPU instead of FP16.");
+ABSL_FLAG(std::string, gpu_precision, "",
+          "Optional GPU precision override: '', 'fp16', 'fp16_32', "
+          "or 'fp32'. When set, overrides model defaults.");
 ABSL_FLAG(int, num_threads, 4, "Number of CPU threads for LiteRT inference.");
 ABSL_FLAG(std::string, cache_dir, "/tmp/omni_cache",
           "Cache directory for downloaded models and compiled backend caches.");
@@ -113,7 +114,7 @@ OmniRunnerOptions BuildOmniRunnerOptionsFromFlags() {
   options.model_name = absl::GetFlag(FLAGS_model_name);
   options.model_path = absl::GetFlag(FLAGS_model_path);
   options.backend = absl::GetFlag(FLAGS_backend);
-  options.force_fp32_on_gpu = absl::GetFlag(FLAGS_force_fp32_on_gpu);
+  options.gpu_precision = absl::GetFlag(FLAGS_gpu_precision);
   options.num_threads = absl::GetFlag(FLAGS_num_threads);
   options.cache_dir = absl::GetFlag(FLAGS_cache_dir);
   options.litert_dispatch_lib_dir =

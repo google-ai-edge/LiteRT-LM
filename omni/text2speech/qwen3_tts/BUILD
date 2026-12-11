@@ -22,6 +22,7 @@ licenses(["notice"])
 cc_library(
     name = "qwen3_tts_model_config",
     hdrs = ["qwen3_tts_model_config.h"],
+    deps = ["@litert//litert/cc/options:litert_gpu_options"],
 )
 
 cc_library(

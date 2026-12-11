@@ -42,11 +42,15 @@ jobs:
     permissions:
       pull-requests: read
     uses: ./.github/workflows/check-pr-state.yml
+    with:
+      # Paths never built or tested by CI-Mac (note: python/litert_lm_builder
+      # is intentionally NOT skipped because //runtime/testdata depends on it).
+      skip_regex: '^(docs/|kotlin/|swift/|Package\.swift$|js/|python/litert_lm/|python/litert_lm_cli/|colabs/|samples/|agents/|LICENSE$|CODEOWNERS$|\.github/CODEOWNERS$|\.gitignore$)|\.md$'
 
-  presubmit:
+  presubmit-build:
     needs: gate
-    if: needs.gate.outputs.should_skip != 'true'
-    name: "Presubmit-Mac"
+    if: needs.gate.outputs.should_skip != 'true' && needs.gate.outputs.all_paths_skipped != 'true'
+    name: "Presubmit-Mac (Build)"
     runs-on: macos-latest
     permissions:
       actions: write  # For gh cache delete.
@@ -141,12 +145,14 @@ jobs:
             -c opt \
             //runtime/engine:litert_lm_main
 
-      - name: Check if litert_lm_main does not link libLiteRt.dylib
+      - name: Check if litert_lm_main does not link libLiteRt.dylib or libwebgpu_dawn.dylib
         run: |
           ! otool -L bazel-bin/runtime/engine/litert_lm_main | grep libLiteRt.dylib
+          ! otool -L bazel-bin/runtime/engine/litert_lm_main | grep libwebgpu_dawn.dylib
 
       - name: Package litert_lm_main with the dylibs it loads.
         # litert_lm_main finds its @rpath dylibs beside it via @loader_path.
+        # libwebgpu_dawn.dylib is loaded dynamically at runtime via dlopen.
         run: |
           rm -rf litert_lm_macos_arm64
           mkdir litert_lm_macos_arm64
@@ -155,6 +161,7 @@ jobs:
                          awk '$1 ~ /^@rpath\// { sub(/^@rpath\//, "", $1); print $1 }'); do
             cp "prebuilt/macos_arm64/${dylib}" litert_lm_macos_arm64/
           done
+          cp "prebuilt/macos_arm64/libwebgpu_dawn.dylib" litert_lm_macos_arm64/
           tar -czvf litert_lm_macos_arm64.tar.gz -C litert_lm_macos_arm64 .
 
       - name: Check that the packaged litert_lm_main starts.
@@ -164,11 +171,6 @@ jobs:
           tar -xzf litert_lm_macos_arm64.tar.gz -C "${RUNNER_TEMP}/litert_lm_macos_arm64"
           "${RUNNER_TEMP}/litert_lm_macos_arm64/litert_lm_main" --version
 
-      - name: Update litert_lm_main prebuilt for MacOS if new version tag is pushed.
-        if: github.ref_type == 'tag'
-        run: |
-          gh release upload ${GITHUB_REF_NAME} litert_lm_macos_arm64.tar.gz --clobber
-
       - name: Run bazel build on MacOS with dynamic linking.
         run: |
           bazel build --disk_cache=~/.cache/bazel \
@@ -177,6 +179,7 @@ jobs:
             -c opt \
             --define=litert_runtime_link_mode=dynamic \
             //runtime/engine:litert_lm_main
+          ! otool -L bazel-bin/runtime/engine/litert_lm_main | grep libwebgpu_dawn.dylib
 
       - name: Run bazel test on MacOS.
         run: |
@@ -233,3 +236,85 @@ jobs:
         with:
           path: ~/.cache/bazel
           key: ${{ steps.cache-keys.outputs.CACHE_KEY }}
+
+      # Run after cache save and before release upload so GPU smoke checks don't
+      # block PRs or bloat the presubmit cache, while gating tag uploads and
+      # catching OSS WORKSPACE dependency skew on both WebGPU and Metal.
+      - name: Run GPU smoke tests (WebGPU and Metal)
+        if: >-
+          github.event_name == 'schedule' ||
+          github.event_name == 'workflow_dispatch' ||
+          github.ref_type == 'tag'
+        run: |
+          failed=""
+          for accel in webgpu metal; do
+            echo "=== Building and testing GPU backend: ${accel} ==="
+            # The webgpu pass builds the default configuration, without the
+            # flag. That is the configuration of the release build above, so
+            # its cache is reused and the released binary is tested. It links
+            # the WebGPU accelerator, which is the macOS default, but it is not
+            # the same build as gpu_accelerator=webgpu, which also defines
+            # LITERT_USE_WEBGPU_ACCELERATOR.
+            accel_flag=""
+            if [ "${accel}" != "webgpu" ]; then
+              accel_flag="--//runtime/executor:gpu_accelerator=${accel}"
+            fi
+            if ! bazel build --disk_cache=~/.cache/bazel \
+              --repository_cache=~/.cache/bazel/repo \
+              --config=macos_arm64 \
+              -c opt \
+              ${accel_flag} \
+              //runtime/engine:litert_lm_main \
+              //c:litert-lm; then
+              echo "ERROR: Bazel build failed for GPU backend: ${accel}"
+              failed="${failed} ${accel}"
+              continue
+            fi
+            if [ -f "${MODEL_PATH}" ]; then
+              if ! pytest tools/pytest/ --backend=gpu --model-path="${MODEL_PATH}" --build-system=bazel; then
+                echo "ERROR: GPU pytest failed for backend: ${accel}"
+                failed="${failed} ${accel}"
+              fi
+            else
+              # This step gates the release upload, so a missing model must fail
+              # it: otherwise the GPU backends would be released untested.
+              echo "ERROR: Cannot run ${accel} GPU pytest because ${MODEL_PATH} is not downloaded."
+              failed="${failed} ${accel}"
+            fi
+          done
+          if [ -n "${failed}" ]; then
+            echo "GPU smoke tests failed for backend(s):${failed}"
+            exit 1
+          fi
+
+      - name: Update litert_lm_main prebuilt for MacOS if new version tag is pushed.
+        if: github.ref_type == 'tag'
+        run: |
+          gh release upload ${GITHUB_REF_NAME} litert_lm_macos_arm64.tar.gz --clobber
+
+  # Lightweight required-check finalizer on ubuntu-latest so Copybara receives
+  # conclusion "success" (not "skipped") when path-filtering skips the Mac job.
+  presubmit:
+    needs: [gate, presubmit-build]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.should_skip != 'true' }}
+    # This check is required by name in copy.bara.sky, so keep it exact.
+    name: "Presubmit-Mac"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Report Mac presubmit status
+        env:
+          PATH_SKIPPED: ${{ needs.gate.outputs.all_paths_skipped }}
+          BUILD_RESULT: ${{ needs.presubmit-build.result }}
+        run: |
+          if [ "$PATH_SKIPPED" = "true" ] && [ "$BUILD_RESULT" = "skipped" ]; then
+            echo "Skipped Presubmit-Mac (no Mac-relevant files changed)."
+            exit 0
+          fi
+          if [ "$BUILD_RESULT" = "success" ]; then
+            echo "Presubmit-Mac (Build) succeeded."
+            exit 0
+          fi
+          echo "Presubmit-Mac (Build) finished with result: $BUILD_RESULT"
+          exit 1

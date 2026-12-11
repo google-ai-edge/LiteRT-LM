@@ -124,4 +124,56 @@ describe('LlmChatStateController', () => {
            .toHaveBeenCalledWith(
                '[LiteRT-LM] Failed to close engine:', engineError);
      });
+
+  it('restores uploaded local-model entries from cachedModels only after updateCacheSize',
+     async () => {
+       let triggerLoaderUpdate = () => {};
+       devHooks.createModelLoader = (onUpdate, updateStatus, localDirService) => {
+         triggerLoaderUpdate = onUpdate;
+         return new ModelLoaderService(onUpdate, updateStatus, localDirService);
+       };
+       controller = createController();
+       expect(controller.settings.customModels).toEqual([]);
+
+       const uploadedUrl = 'https://local-model/uploaded%20gemma.litertlm';
+       controller.modelLoader.cachedModels.set(uploadedUrl, 6_910_000_000);
+       // Routine UI updates (e.g. download progress ticks) must not run
+       // cache-to-settings sync.
+       triggerLoaderUpdate();
+       expect(controller.settings.customModels).toEqual([]);
+
+       const win = window as unknown as Record<string, unknown>;
+       const addedCachesStub = !win['caches'];
+       if (addedCachesStub) {
+         win['caches'] = {open: async () => {}};
+       }
+       const mockCache = {
+         keys: jasmine.createSpy().and.resolveTo([new Request(uploadedUrl)]),
+         match: jasmine.createSpy().and.resolveTo({
+           headers: new Headers({'content-length': '6910000000'}),
+         }),
+         delete: jasmine.createSpy().and.resolveTo(true),
+       };
+       spyOn(window.caches, 'open').and.resolveTo(mockCache as unknown as Cache);
+
+       try {
+         await controller.modelLoader.updateCacheSize();
+       } finally {
+         if (addedCachesStub) {
+           delete win['caches'];
+         }
+       }
+
+       expect(controller.settings.customModels).toEqual([{
+         name: 'uploaded gemma',
+         filename: 'uploaded gemma.litertlm',
+         path: uploadedUrl,
+         size: '6.91 GB',
+       }]);
+       const persisted = JSON.parse(
+                             window.localStorage.getItem(
+                                 'litertlm-chat-settings') ??
+                             '{}') as {customModels?: unknown};
+       expect(persisted.customModels).toEqual(controller.settings.customModels);
+     });
 });

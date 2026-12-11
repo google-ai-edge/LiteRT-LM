@@ -30,6 +30,7 @@
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/base/litert_lm_runner.h"
 #include "omni/base/model_resources.h"
 #include "omni/base/model_utils.h"
@@ -134,8 +135,16 @@ struct Any2AnyResourceOptions {
   std::optional<lm::Backend> llm_backend;
   std::optional<lm::Backend> tts_backend;
   std::optional<lm::Backend> vocoder_backend;
+  // Deprecated: prefer per-component `*_gpu_precision` fields.
   // Whether to force float32 precision on GPU instead of float16.
   bool force_fp32_on_gpu = false;
+  // Optional per-component GPU precision overrides. When set, take precedence
+  // over `force_fp32_on_gpu`.
+  std::optional<GpuOptions::Precision> llm_gpu_precision;
+  std::optional<GpuOptions::Precision> vision_gpu_precision;
+  std::optional<GpuOptions::Precision> audio_gpu_precision;
+  std::optional<GpuOptions::Precision> tts_gpu_precision;
+  std::optional<GpuOptions::Precision> vocoder_gpu_precision;
 };
 
 // Creates a `LiteRtLmRunner` for the Any2Any LLM backbone section from

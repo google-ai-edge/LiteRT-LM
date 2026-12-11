@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {ActivationDataType, Backend, fillWasmEngineSettingsFromEngineSettings, type GpuArtisanConfig, KvCacheType, LiteRtLm, loadLiteRtLm, SpeculativeDecodingMode, unloadLiteRtLm, type Wasm, wasmEngineSettingsToEngineSettings} from '@litert-lm/core';
+import {ActivationDataType, Backend, fillWasmEngineSettingsFromEngineConfig, type GpuArtisanConfig, KvCacheType, LiteRtLm, loadLiteRtLm, SpeculativeDecodingMode, unloadLiteRtLm, type Wasm, wasmEngineSettingsToEngineConfig} from '@litert-lm/core';
 // Placeholder for internal dependency on trusted resource url
 
 import {Cleanup} from './cleanup.js';
@@ -48,23 +48,20 @@ describe('EngineSettings', () => {
 
   async function resolveWith(
       wasmBackend: Wasm.EmscriptenEnumElement<Backend>, backend: Backend,
-      mainExecutorSettings?:
-          Parameters<typeof fillWasmEngineSettingsFromEngineSettings>[
-            1
-          ]['mainExecutorSettings']) {
+      overrides?: Partial<
+          Parameters<typeof fillWasmEngineSettingsFromEngineConfig>[1]>) {
     const wasmSettings = unwrapWasmResult(
         await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
             modelAssets, wasmBackend));
     try {
-      fillWasmEngineSettingsFromEngineSettings(
+      fillWasmEngineSettingsFromEngineConfig(
           wasmSettings, {
             model: '/path/to/model',
             backend,
-            ...(mainExecutorSettings !== undefined ? {mainExecutorSettings} :
-                                                     {}),
+            ...overrides,
           },
           backend, liteRtLm.liteRtLmWasm);
-      return wasmEngineSettingsToEngineSettings(
+      return wasmEngineSettingsToEngineConfig(
           wasmSettings, liteRtLm.liteRtLmWasm);
     } finally {
       wasmSettings.delete();
@@ -74,28 +71,28 @@ describe('EngineSettings', () => {
   it('produces identical CPU backendConfig defaults when omitted, empty, or partial',
      async () => {
        const wasmCpu = liteRtLm.liteRtLmWasm.Backend.CPU;
-       const omittedMain = await resolveWith(wasmCpu, Backend.CPU);
-       const omittedBackendConfig = await resolveWith(wasmCpu, Backend.CPU, {});
+       const omitted = await resolveWith(wasmCpu, Backend.CPU);
+       const emptyOverrides = await resolveWith(wasmCpu, Backend.CPU, {});
        const emptyBackendConfig =
            await resolveWith(wasmCpu, Backend.CPU, {backendConfig: {}});
        const undefinedFieldConfig = await resolveWith(wasmCpu, Backend.CPU, {
          backendConfig: {number_of_threads: undefined},
        });
 
-       expect(omittedMain.mainExecutorSettings.backendConfig).toEqual({
+       expect(omitted.backendConfig).toEqual({
          kv_increment_size: 16,
          prefill_chunk_size: -1,
          number_of_threads: 4,
        });
-       expect(omittedBackendConfig).toEqual(omittedMain);
-       expect(emptyBackendConfig).toEqual(omittedMain);
-       expect(undefinedFieldConfig).toEqual(omittedMain);
+       expect(emptyOverrides).toEqual(omitted);
+       expect(emptyBackendConfig).toEqual(omitted);
+       expect(undefinedFieldConfig).toEqual(omitted);
 
        const partial = await resolveWith(wasmCpu, Backend.CPU, {
          backendConfig: {number_of_threads: 2},
        });
-       expect(partial.mainExecutorSettings.backendConfig).toEqual({
-         ...omittedMain.mainExecutorSettings.backendConfig,
+       expect(partial.backendConfig).toEqual({
+         ...omitted.backendConfig,
          number_of_threads: 2,
        });
      });
@@ -103,27 +100,27 @@ describe('EngineSettings', () => {
   it('produces identical GPU backendConfig defaults when omitted, empty, or partial',
      async () => {
        const wasmGpu = liteRtLm.liteRtLmWasm.Backend.GPU;
-       const omittedMain = await resolveWith(wasmGpu, Backend.GPU);
-       const omittedBackendConfig = await resolveWith(wasmGpu, Backend.GPU, {});
+       const omitted = await resolveWith(wasmGpu, Backend.GPU);
+       const emptyOverrides = await resolveWith(wasmGpu, Backend.GPU, {});
        const emptyBackendConfig =
            await resolveWith(wasmGpu, Backend.GPU, {backendConfig: {}});
        const undefinedFieldConfig = await resolveWith(wasmGpu, Backend.GPU, {
          backendConfig: {max_top_k: undefined},
        });
 
-       expect(omittedMain.mainExecutorSettings.backendConfig).toEqual({
+       expect(omitted.backendConfig).toEqual({
          max_top_k: 64,
          external_tensor_mode: false,
        });
-       expect(omittedBackendConfig).toEqual(omittedMain);
-       expect(emptyBackendConfig).toEqual(omittedMain);
-       expect(undefinedFieldConfig).toEqual(omittedMain);
+       expect(emptyOverrides).toEqual(omitted);
+       expect(emptyBackendConfig).toEqual(omitted);
+       expect(undefinedFieldConfig).toEqual(omitted);
 
        const partial = await resolveWith(wasmGpu, Backend.GPU, {
          backendConfig: {max_top_k: 3},
        });
-       expect(partial.mainExecutorSettings.backendConfig).toEqual({
-         ...omittedMain.mainExecutorSettings.backendConfig,
+       expect(partial.backendConfig).toEqual({
+         ...omitted.backendConfig,
          max_top_k: 3,
        });
      });
@@ -131,9 +128,8 @@ describe('EngineSettings', () => {
   it('produces identical GPU_ARTISAN backendConfig defaults when omitted, empty, or partial',
      async () => {
        const wasmGpuArtisan = liteRtLm.liteRtLmWasm.Backend.GPU_ARTISAN;
-       const omittedMain =
-           await resolveWith(wasmGpuArtisan, Backend.GPU_ARTISAN);
-       const omittedBackendConfig =
+       const omitted = await resolveWith(wasmGpuArtisan, Backend.GPU_ARTISAN);
+       const emptyOverrides =
            await resolveWith(wasmGpuArtisan, Backend.GPU_ARTISAN, {});
        const emptyBackendConfig = await resolveWith(
            wasmGpuArtisan, Backend.GPU_ARTISAN, {backendConfig: {}});
@@ -148,7 +144,7 @@ describe('EngineSettings', () => {
              },
            });
 
-       expect(omittedMain.mainExecutorSettings.backendConfig).toEqual({
+       expect(omitted.backendConfig).toEqual({
          num_output_candidates: 1,
          wait_for_weight_uploads: false,
          num_decode_steps_per_sync: 1,
@@ -159,19 +155,19 @@ describe('EngineSettings', () => {
          enable_external_embeddings: false,
          use_submodel: false,
          use_autosized_ringbuffers: false,
-         head_chunked_attention_mib: -1,
+         head_chunked_attention_mib: 0,
          kv_cache_type: KvCacheType.DEFAULT,
        });
-       expect(omittedBackendConfig).toEqual(omittedMain);
-       expect(emptyBackendConfig).toEqual(omittedMain);
-       expect(undefinedFieldConfig).toEqual(omittedMain);
+       expect(emptyOverrides).toEqual(omitted);
+       expect(emptyBackendConfig).toEqual(omitted);
+       expect(undefinedFieldConfig).toEqual(omitted);
 
        const partialTopK =
            await resolveWith(wasmGpuArtisan, Backend.GPU_ARTISAN, {
              backendConfig: {max_top_k: 5},
            });
-       expect(partialTopK.mainExecutorSettings.backendConfig).toEqual({
-         ...omittedMain.mainExecutorSettings.backendConfig,
+       expect(partialTopK.backendConfig).toEqual({
+         ...omitted.backendConfig,
          max_top_k: 5,
        });
 
@@ -182,12 +178,11 @@ describe('EngineSettings', () => {
                use_autosized_ringbuffers: true,
              },
            });
-       expect(partialLoraAndRingbuffers.mainExecutorSettings.backendConfig)
-           .toEqual({
-             ...omittedMain.mainExecutorSettings.backendConfig,
-             supported_lora_ranks: [4, 8],
-             use_autosized_ringbuffers: true,
-           });
+       expect(partialLoraAndRingbuffers.backendConfig).toEqual({
+         ...omitted.backendConfig,
+         supported_lora_ranks: [4, 8],
+         use_autosized_ringbuffers: true,
+       });
      });
 
   it('propagates VectorUint32 allocation errors without double-deleting base supported_lora_ranks',
@@ -207,13 +202,11 @@ describe('EngineSettings', () => {
 
        try {
          expect(
-             () => fillWasmEngineSettingsFromEngineSettings(
+             () => fillWasmEngineSettingsFromEngineConfig(
                  wasmSettings, {
                    model: '/path/to/model',
                    backend: Backend.GPU_ARTISAN,
-                   mainExecutorSettings: {
-                     backendConfig: {supported_lora_ranks: [4, 8]},
-                   },
+                   backendConfig: {supported_lora_ranks: [4, 8]},
                  },
                  Backend.GPU_ARTISAN, throwingWasm))
              .toThrow(allocError);
@@ -227,18 +220,16 @@ describe('EngineSettings', () => {
       const wasmSettings = unwrapWasmResult(
           await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
               modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU_ARTISAN));
-      fillWasmEngineSettingsFromEngineSettings(
+      fillWasmEngineSettingsFromEngineConfig(
           wasmSettings, {
             model: '/path/to/model',
             backend: Backend.GPU_ARTISAN,
-            mainExecutorSettings: {
-              backendConfig: {head_chunked_attention_mib: value},
-            },
+            backendConfig: {head_chunked_attention_mib: value},
           },
           Backend.GPU_ARTISAN, liteRtLm.liteRtLmWasm);
       const gpuArtisanConfig =
-          wasmEngineSettingsToEngineSettings(wasmSettings)
-              .mainExecutorSettings.backendConfig as GpuArtisanConfig;
+          wasmEngineSettingsToEngineConfig(wasmSettings).backendConfig as
+          GpuArtisanConfig;
       expect(gpuArtisanConfig.head_chunked_attention_mib).toBe(value);
       wasmSettings.delete();
     }
@@ -249,25 +240,23 @@ describe('EngineSettings', () => {
       const wasmSettings = unwrapWasmResult(
           await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
               modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU_ARTISAN));
-      fillWasmEngineSettingsFromEngineSettings(
+      fillWasmEngineSettingsFromEngineConfig(
           wasmSettings, {
             model: '/path/to/model',
             backend: Backend.GPU_ARTISAN,
-            mainExecutorSettings: {
-              backendConfig: {kv_cache_type: value},
-            },
+            backendConfig: {kv_cache_type: value},
           },
           Backend.GPU_ARTISAN, liteRtLm.liteRtLmWasm);
       const gpuArtisanConfig =
-          wasmEngineSettingsToEngineSettings(wasmSettings)
-              .mainExecutorSettings.backendConfig as GpuArtisanConfig;
+          wasmEngineSettingsToEngineConfig(wasmSettings).backendConfig as
+          GpuArtisanConfig;
       expect(gpuArtisanConfig.kv_cache_type).toBe(value);
       wasmSettings.delete();
 
       const wasmTopLevel = unwrapWasmResult(
           await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
               modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU_ARTISAN));
-      fillWasmEngineSettingsFromEngineSettings(
+      fillWasmEngineSettingsFromEngineConfig(
           wasmTopLevel, {
             model: '/path/to/model',
             backend: Backend.GPU_ARTISAN,
@@ -275,8 +264,8 @@ describe('EngineSettings', () => {
           },
           Backend.GPU_ARTISAN, liteRtLm.liteRtLmWasm);
       const topLevelConfig =
-          wasmEngineSettingsToEngineSettings(wasmTopLevel)
-              .mainExecutorSettings.backendConfig as GpuArtisanConfig;
+          wasmEngineSettingsToEngineConfig(wasmTopLevel).backendConfig as
+          GpuArtisanConfig;
       expect(topLevelConfig.kv_cache_type).toBe(value);
       wasmTopLevel.delete();
     }
@@ -293,7 +282,7 @@ describe('EngineSettings', () => {
              await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
                  modelAssets, wasmBackend));
          warnSpy.calls.reset();
-         fillWasmEngineSettingsFromEngineSettings(
+         fillWasmEngineSettingsFromEngineConfig(
              wasmSettings, {
                model: '/path/to/model',
                backend,
@@ -305,7 +294,7 @@ describe('EngineSettings', () => {
              .toContain('INT8 KV cache is not supported for this model');
 
          warnSpy.calls.reset();
-         fillWasmEngineSettingsFromEngineSettings(
+         fillWasmEngineSettingsFromEngineConfig(
              wasmSettings, {
                model: '/path/to/model',
                backend,
@@ -317,128 +306,50 @@ describe('EngineSettings', () => {
        }
      });
 
-  it('round-trips maxNumTokens from top-level and mainExecutorSettings',
-     async () => {
-       const wasmTopLevel = unwrapWasmResult(
-           await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
-               modelAssets, liteRtLm.liteRtLmWasm.Backend.CPU));
-       try {
-         fillWasmEngineSettingsFromEngineSettings(
-             wasmTopLevel, {
-               model: '/path/to/model',
-               backend: Backend.CPU,
-               maxNumTokens: 256,
-             },
-             Backend.CPU, liteRtLm.liteRtLmWasm);
-         const resolved = wasmEngineSettingsToEngineSettings(wasmTopLevel);
-         expect(resolved.maxNumTokens).toBe(256);
-         expect(resolved.mainExecutorSettings.maxNumTokens).toBe(256);
-       } finally {
-         wasmTopLevel.delete();
-       }
+  it('round-trips top-level maxNumTokens', async () => {
+    const wasmSettings = unwrapWasmResult(
+        await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
+            modelAssets, liteRtLm.liteRtLmWasm.Backend.CPU));
+    try {
+      fillWasmEngineSettingsFromEngineConfig(
+          wasmSettings, {
+            model: '/path/to/model',
+            backend: Backend.CPU,
+            maxNumTokens: 256,
+          },
+          Backend.CPU, liteRtLm.liteRtLmWasm);
+      const resolved = wasmEngineSettingsToEngineConfig(wasmSettings);
+      expect(resolved.maxNumTokens).toBe(256);
+    } finally {
+      wasmSettings.delete();
+    }
+  });
 
-       const wasmNested = unwrapWasmResult(
-           await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
-               modelAssets, liteRtLm.liteRtLmWasm.Backend.CPU));
-       try {
-         fillWasmEngineSettingsFromEngineSettings(
-             wasmNested, {
-               model: '/path/to/model',
-               backend: Backend.CPU,
-               mainExecutorSettings: {maxNumTokens: 512},
-             },
-             Backend.CPU, liteRtLm.liteRtLmWasm);
-         const resolved = wasmEngineSettingsToEngineSettings(wasmNested);
-         expect(resolved.maxNumTokens).toBe(512);
-         expect(resolved.mainExecutorSettings.maxNumTokens).toBe(512);
-       } finally {
-         wasmNested.delete();
-       }
-
-       const wasmBoth = unwrapWasmResult(
-           await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
-               modelAssets, liteRtLm.liteRtLmWasm.Backend.CPU));
-       try {
-         fillWasmEngineSettingsFromEngineSettings(
-             wasmBoth, {
-               model: '/path/to/model',
-               backend: Backend.CPU,
-               maxNumTokens: 1024,
-               mainExecutorSettings: {maxNumTokens: 512},
-             },
-             Backend.CPU, liteRtLm.liteRtLmWasm);
-         const resolved = wasmEngineSettingsToEngineSettings(wasmBoth);
-         expect(resolved.maxNumTokens).toBe(1024);
-         expect(resolved.mainExecutorSettings.maxNumTokens).toBe(1024);
-       } finally {
-         wasmBoth.delete();
-       }
-     });
-
-  it('round-trips maxNumImages from top-level and mainExecutorSettings',
-     async () => {
-       const wasmTopLevel = unwrapWasmResult(
-           await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
-               modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU_ARTISAN));
-       try {
-         fillWasmEngineSettingsFromEngineSettings(
-             wasmTopLevel, {
-               model: '/path/to/model',
-               backend: Backend.GPU_ARTISAN,
-               maxNumImages: 5,
-             },
-             Backend.GPU_ARTISAN, liteRtLm.liteRtLmWasm);
-         const resolved = wasmEngineSettingsToEngineSettings(wasmTopLevel);
-         expect(resolved.maxNumImages).toBe(5);
-         expect(resolved.mainExecutorSettings.maxNumImages).toBe(5);
-       } finally {
-         wasmTopLevel.delete();
-       }
-
-       const wasmSettings = unwrapWasmResult(
-           await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
-               modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU_ARTISAN));
-       try {
-         fillWasmEngineSettingsFromEngineSettings(
-             wasmSettings, {
-               model: '/path/to/model',
-               backend: Backend.GPU_ARTISAN,
-               mainExecutorSettings: {maxNumImages: 3},
-             },
-             Backend.GPU_ARTISAN, liteRtLm.liteRtLmWasm);
-         const resolved = wasmEngineSettingsToEngineSettings(wasmSettings);
-         expect(resolved.maxNumImages).toBe(3);
-         expect(resolved.mainExecutorSettings.maxNumImages).toBe(3);
-       } finally {
-         wasmSettings.delete();
-       }
-
-       const wasmBoth = unwrapWasmResult(
-           await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
-               modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU_ARTISAN));
-       try {
-         fillWasmEngineSettingsFromEngineSettings(
-             wasmBoth, {
-               model: '/path/to/model',
-               backend: Backend.GPU_ARTISAN,
-               maxNumImages: 7,
-               mainExecutorSettings: {maxNumImages: 3},
-             },
-             Backend.GPU_ARTISAN, liteRtLm.liteRtLmWasm);
-         const resolved = wasmEngineSettingsToEngineSettings(wasmBoth);
-         expect(resolved.maxNumImages).toBe(7);
-         expect(resolved.mainExecutorSettings.maxNumImages).toBe(7);
-       } finally {
-         wasmBoth.delete();
-       }
-     });
+  it('round-trips top-level maxNumImages', async () => {
+    const wasmSettings = unwrapWasmResult(
+        await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
+            modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU_ARTISAN));
+    try {
+      fillWasmEngineSettingsFromEngineConfig(
+          wasmSettings, {
+            model: '/path/to/model',
+            backend: Backend.GPU_ARTISAN,
+            maxNumImages: 5,
+          },
+          Backend.GPU_ARTISAN, liteRtLm.liteRtLmWasm);
+      const resolved = wasmEngineSettingsToEngineConfig(wasmSettings);
+      expect(resolved.maxNumImages).toBe(5);
+    } finally {
+      wasmSettings.delete();
+    }
+  });
 
   it('round-trips multimodal vision settings', async () => {
     const wasmSettings = unwrapWasmResult(
         await liteRtLm.liteRtLmWasm.EngineSettings.createDefaultMultimodal(
             modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU,
             liteRtLm.liteRtLmWasm.Backend.CPU, undefined));
-    fillWasmEngineSettingsFromEngineSettings(
+    fillWasmEngineSettingsFromEngineConfig(
         wasmSettings, {
           model: '/path/to/model',
           backend: Backend.GPU,
@@ -447,7 +358,7 @@ describe('EngineSettings', () => {
           minVisionTokensPerImage: 140,
         },
         Backend.GPU, liteRtLm.liteRtLmWasm);
-    const resolved = wasmEngineSettingsToEngineSettings(wasmSettings);
+    const resolved = wasmEngineSettingsToEngineConfig(wasmSettings);
     expect(resolved.visionBackend).toBe(Backend.CPU);
     expect(resolved.maxVisionTokensPerImage).toBe(280);
     expect(resolved.minVisionTokensPerImage).toBe(140);
@@ -459,14 +370,14 @@ describe('EngineSettings', () => {
         await liteRtLm.liteRtLmWasm.EngineSettings.createDefaultMultimodal(
             modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU, undefined,
             liteRtLm.liteRtLmWasm.Backend.CPU));
-    fillWasmEngineSettingsFromEngineSettings(
+    fillWasmEngineSettingsFromEngineConfig(
         wasmSettings, {
           model: '/path/to/model',
           backend: Backend.GPU,
           audioBackend: Backend.CPU,
         },
         Backend.GPU, liteRtLm.liteRtLmWasm);
-    const resolved = wasmEngineSettingsToEngineSettings(wasmSettings);
+    const resolved = wasmEngineSettingsToEngineConfig(wasmSettings);
     expect(resolved.audioBackend).toBe(Backend.CPU);
     expect(resolved.visionBackend).toBeUndefined();
     wasmSettings.delete();
@@ -477,7 +388,7 @@ describe('EngineSettings', () => {
        const wasmSettings = unwrapWasmResult(
            await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
                modelAssets, liteRtLm.liteRtLmWasm.Backend.CPU));
-       const resolved = wasmEngineSettingsToEngineSettings(wasmSettings);
+       const resolved = wasmEngineSettingsToEngineConfig(wasmSettings);
        expect(resolved.visionBackend).toBeUndefined();
        expect(resolved.audioBackend).toBeUndefined();
        wasmSettings.delete();
@@ -489,7 +400,7 @@ describe('EngineSettings', () => {
             modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU,
             liteRtLm.liteRtLmWasm.Backend.GPU,
             liteRtLm.liteRtLmWasm.Backend.GPU));
-    fillWasmEngineSettingsFromEngineSettings(
+    fillWasmEngineSettingsFromEngineConfig(
         wasmSettings, {
           model: '/path/to/model',
           backend: Backend.GPU,
@@ -497,7 +408,7 @@ describe('EngineSettings', () => {
           audioBackend: Backend.GPU,
         },
         Backend.GPU, liteRtLm.liteRtLmWasm);
-    const resolved = wasmEngineSettingsToEngineSettings(wasmSettings);
+    const resolved = wasmEngineSettingsToEngineConfig(wasmSettings);
     expect(resolved.activationDataType).toBeUndefined();
     expect(resolved.visionActivationDataType).toBeUndefined();
     expect(resolved.audioActivationDataType).toBeUndefined();
@@ -520,14 +431,14 @@ describe('EngineSettings', () => {
       const wasmSettings = unwrapWasmResult(
           await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
               modelAssets, wasmBackend));
-      fillWasmEngineSettingsFromEngineSettings(
+      fillWasmEngineSettingsFromEngineConfig(
           wasmSettings, {
             model: '/path/to/model',
             backend,
             activationDataType,
           },
           backend, liteRtLm.liteRtLmWasm);
-      expect(wasmEngineSettingsToEngineSettings(wasmSettings)
+      expect(wasmEngineSettingsToEngineConfig(wasmSettings)
                  .activationDataType)
           .toBe(activationDataType);
       wasmSettings.delete();
@@ -541,7 +452,7 @@ describe('EngineSettings', () => {
                modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU,
                liteRtLm.liteRtLmWasm.Backend.GPU,
                liteRtLm.liteRtLmWasm.Backend.GPU));
-       fillWasmEngineSettingsFromEngineSettings(
+       fillWasmEngineSettingsFromEngineConfig(
            wasmSettings, {
              model: '/path/to/model',
              backend: Backend.GPU,
@@ -552,7 +463,7 @@ describe('EngineSettings', () => {
              audioActivationDataType: ActivationDataType.FLOAT32,
            },
            Backend.GPU, liteRtLm.liteRtLmWasm);
-       const resolved = wasmEngineSettingsToEngineSettings(wasmSettings);
+       const resolved = wasmEngineSettingsToEngineConfig(wasmSettings);
        expect(resolved.activationDataType).toBe(ActivationDataType.FLOAT32);
        expect(resolved.visionActivationDataType)
            .toBe(ActivationDataType.FLOAT16);
@@ -566,7 +477,7 @@ describe('EngineSettings', () => {
        const wasmSettings = unwrapWasmResult(
            await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
                modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU));
-       fillWasmEngineSettingsFromEngineSettings(
+       fillWasmEngineSettingsFromEngineConfig(
            wasmSettings, {
              model: '/path/to/model',
              backend: Backend.GPU,
@@ -574,7 +485,7 @@ describe('EngineSettings', () => {
              audioActivationDataType: ActivationDataType.FLOAT32,
            },
            Backend.GPU, liteRtLm.liteRtLmWasm);
-       const resolved = wasmEngineSettingsToEngineSettings(wasmSettings);
+       const resolved = wasmEngineSettingsToEngineConfig(wasmSettings);
        expect(resolved.visionBackend).toBeUndefined();
        expect(resolved.visionActivationDataType).toBeUndefined();
        expect(resolved.audioBackend).toBeUndefined();
@@ -586,12 +497,12 @@ describe('EngineSettings', () => {
     const wasmSettings = unwrapWasmResult(
         await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
             modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU));
-    fillWasmEngineSettingsFromEngineSettings(
+    fillWasmEngineSettingsFromEngineConfig(
         wasmSettings, {model: '/path/to/model', backend: Backend.GPU},
         Backend.GPU, liteRtLm.liteRtLmWasm);
     expect(wasmSettings.getSpeculativeDecodingConfig())
         .toEqual({mode: undefined, lenience: undefined});
-    expect(wasmEngineSettingsToEngineSettings(wasmSettings)
+    expect(wasmEngineSettingsToEngineConfig(wasmSettings)
                .speculativeDecodingConfig)
         .toEqual({});
     wasmSettings.delete();
@@ -606,22 +517,20 @@ describe('EngineSettings', () => {
     const defaultAdvanced =
         liteRtLm.liteRtLmWasm.createDefaultAdvancedSettings();
     expect(
-        wasmEngineSettingsToEngineSettings(wasmSettings, liteRtLm.liteRtLmWasm)
-            .mainExecutorSettings.advancedSettings)
+        wasmEngineSettingsToEngineConfig(wasmSettings, liteRtLm.liteRtLmWasm)
+            .advancedSettings)
         .toEqual(defaultAdvanced);
 
-    fillWasmEngineSettingsFromEngineSettings(
+    fillWasmEngineSettingsFromEngineConfig(
         wasmSettings, {
           model: '/path/to/model',
           backend: Backend.GPU,
-          mainExecutorSettings: {
-            advancedSettings: {num_threads_to_upload: undefined},
-          },
+          advancedSettings: {num_threads_to_upload: undefined},
         },
         Backend.GPU, liteRtLm.liteRtLmWasm);
     expect(
-        wasmEngineSettingsToEngineSettings(wasmSettings, liteRtLm.liteRtLmWasm)
-            .mainExecutorSettings.advancedSettings)
+        wasmEngineSettingsToEngineConfig(wasmSettings, liteRtLm.liteRtLmWasm)
+            .advancedSettings)
         .toEqual(defaultAdvanced);
     wasmSettings.delete();
   });
@@ -630,7 +539,7 @@ describe('EngineSettings', () => {
     const wasmSettings = unwrapWasmResult(
         await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
             modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU));
-    fillWasmEngineSettingsFromEngineSettings(
+    fillWasmEngineSettingsFromEngineConfig(
         wasmSettings, {
           model: '/path/to/model',
           backend: Backend.GPU,
@@ -642,7 +551,7 @@ describe('EngineSettings', () => {
         Backend.GPU, liteRtLm.liteRtLmWasm);
     expect(wasmSettings.getSpeculativeDecodingConfig().mode)
         .toBe(liteRtLm.liteRtLmWasm.SpeculativeDecodingMode.ADAPTIVE);
-    expect(wasmEngineSettingsToEngineSettings(wasmSettings)
+    expect(wasmEngineSettingsToEngineConfig(wasmSettings)
                .speculativeDecodingConfig)
         .toEqual({mode: SpeculativeDecodingMode.ADAPTIVE, lenience: 0.5});
     wasmSettings.delete();
@@ -653,22 +562,18 @@ describe('EngineSettings', () => {
        const wasmSettings = unwrapWasmResult(
            await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
                modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU));
-       fillWasmEngineSettingsFromEngineSettings(
+       fillWasmEngineSettingsFromEngineConfig(
            wasmSettings, {
              model: '/path/to/model',
              backend: Backend.GPU,
              speculativeDecodingConfig: {mode: SpeculativeDecodingMode.ON},
-             mainExecutorSettings: {
-               advancedSettings: {num_threads_to_upload: 2},
-             },
+             advancedSettings: {num_threads_to_upload: 2},
            },
            Backend.GPU, liteRtLm.liteRtLmWasm);
-       const resolved = wasmEngineSettingsToEngineSettings(wasmSettings);
+       const resolved = wasmEngineSettingsToEngineConfig(wasmSettings);
        expect(resolved.speculativeDecodingConfig)
            .toEqual({mode: SpeculativeDecodingMode.ON});
-       expect(resolved.mainExecutorSettings.advancedSettings
-                  .num_threads_to_upload)
-           .toBe(2);
+       expect(resolved.advancedSettings.num_threads_to_upload).toBe(2);
        wasmSettings.delete();
      });
 
@@ -677,7 +582,7 @@ describe('EngineSettings', () => {
         await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
             modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU));
     expect(
-        () => fillWasmEngineSettingsFromEngineSettings(
+        () => fillWasmEngineSettingsFromEngineConfig(
             wasmSettings, {
               model: '/path/to/model',
               backend: Backend.GPU,
@@ -686,5 +591,61 @@ describe('EngineSettings', () => {
             Backend.GPU, liteRtLm.liteRtLmWasm))
         .toThrowError(/lenience must be in \[0, 1\]/);
     wasmSettings.delete();
+  });
+
+  it('resolves benchmarkEnabled from wasm EngineSettings', async () => {
+    const wasmDefault = unwrapWasmResult(
+        await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
+            modelAssets, liteRtLm.liteRtLmWasm.Backend.CPU));
+    try {
+      fillWasmEngineSettingsFromEngineConfig(
+          wasmDefault, {model: '/path/to/model', backend: Backend.CPU},
+          Backend.CPU, liteRtLm.liteRtLmWasm);
+      expect(wasmEngineSettingsToEngineConfig(wasmDefault).benchmarkEnabled)
+          .toBeFalse();
+    } finally {
+      wasmDefault.delete();
+    }
+
+    const wasmEnabled = unwrapWasmResult(
+        await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
+            modelAssets, liteRtLm.liteRtLmWasm.Backend.CPU));
+    try {
+      fillWasmEngineSettingsFromEngineConfig(
+          wasmEnabled, {
+            model: '/path/to/model',
+            backend: Backend.CPU,
+            benchmarkEnabled: true,
+          },
+          Backend.CPU, liteRtLm.liteRtLmWasm);
+      expect(wasmEngineSettingsToEngineConfig(wasmEnabled).benchmarkEnabled)
+          .toBeTrue();
+    } finally {
+      wasmEnabled.delete();
+    }
+  });
+
+  it('round-trips top-level samplerBackend', async () => {
+    const wasmGpu = liteRtLm.liteRtLmWasm.Backend.GPU;
+    const resolvedCpu = await resolveWith(wasmGpu, Backend.GPU, {
+      samplerBackend: Backend.CPU,
+    });
+    expect(resolvedCpu.samplerBackend).toBe(Backend.CPU);
+
+    const resolvedGpu = await resolveWith(wasmGpu, Backend.GPU, {
+      samplerBackend: Backend.GPU,
+    });
+    expect(resolvedGpu.samplerBackend).toBe(Backend.GPU);
+  });
+
+  it('warns when deprecated mainExecutorSettings is passed', async () => {
+    const warnSpy = spyOn(console, 'warn');
+    await resolveWith(
+        liteRtLm.liteRtLmWasm.Backend.CPU, Backend.CPU,
+        {mainExecutorSettings: {maxNumTokens: 256}} as
+            unknown as Partial<
+                Parameters<typeof fillWasmEngineSettingsFromEngineConfig>[1]>);
+    expect(warnSpy).toHaveBeenCalledWith(
+        jasmine.stringMatching(/mainExecutorSettings has been removed/));
   });
 });

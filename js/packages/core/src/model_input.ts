@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {HuggingFaceFile, ModelSource, parseHuggingFaceUri, ResolvedHuggingFaceModel, resolveHuggingFaceModel, ResolveHuggingFaceModelOptions, toHuggingFaceUri} from './model-cache/index.js';
+import {HuggingFaceFile, ModelSource, parseHuggingFaceUri, ResolvedHuggingFaceModel, resolveHuggingFaceModel, ResolveHuggingFaceModelOptions, toHuggingFaceUri} from './model_cache/index.js';
 import {Backend} from './wasm_binding_types.js';
 
 /**

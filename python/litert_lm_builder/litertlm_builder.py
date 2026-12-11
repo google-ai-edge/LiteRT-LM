@@ -1480,7 +1480,8 @@ class LitertLmFileBuilder:
       backend_constraint: The backend constraint for the tflite model.
       prefer_activation_type: The preferred activation type for the tflite
         model. - fp16/float16 for float16 activation. - fp32/float32 for float32
-        activation. - fp32_fp16 for mixed activation.
+        activation. - fp32_fp16 for mixed activation. - fp16_fp32_accum for
+        FP16 with FP32 accumulation on GPU and FP32 elsewhere.
       additional_metadata: Additional metadata to add to the tflite model.
 
     Returns:

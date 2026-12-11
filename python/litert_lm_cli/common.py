@@ -283,9 +283,10 @@ def common_inference_options(f):
       help=(
           "Target size in MiB for splitting prefill attention scores across"
           " query-head chunks on supported GPU models. Negative values disable"
-          " chunking, 0 uses the default target (768 MiB), and positive values"
-          " set the target size in MiB. Note: This option is experimental and"
-          " may change or be removed."
+          " chunking, 0 (default) autosizes up to 768 MiB based on available"
+          " GPU memory (using 768 MiB when unknown), and positive values set"
+          " the target size in MiB. Note: This option is experimental and may"
+          " change or be removed."
       ),
   )(f)
   f = click.option(
@@ -310,6 +311,22 @@ def common_inference_options(f):
       callback=parse_bool_opt,
       hidden=True,
       help="Delegate supported CPU operations to YNNPACK before XNNPACK.",
+  )(f)
+  f = click.option(
+      "--gpu-enable-metal-residency-set",
+      is_flag=False,
+      flag_value="true",
+      type=click.Choice(["true", "false"], case_sensitive=False),
+      default=None,
+      callback=parse_bool_opt,
+      hidden=True,
+      help=(
+          "Whether to use a Metal residency set for the GPU backend on macOS,"
+          " keeping model weights and the KV cache resident in GPU memory. Can"
+          " speed up GPU inference but increases memory pressure on other"
+          " apps. Ignored on other platforms and backends. Note: This option"
+          " is experimental and may change or be removed."
+      ),
   )(f)
   return f
 
@@ -349,13 +366,23 @@ def stream_download(
 
   Returns:
     The path to the temporary file where the response body was written.
+
+  Raises:
+    urllib.error.URLError: If `length` is known and the response body ends
+      before `length` bytes.
   """
   download_dir.mkdir(parents=True, exist_ok=True)
   tmp_file = tempfile.NamedTemporaryFile(dir=download_dir, delete=False)
   tmp_file_path = pathlib.Path(tmp_file.name)
   try:
     with tmp_file:
+      # click needs an iterable when the length is unknown. Typed as Any so
+      # that the bar's items, the progress strings, are not checked as bytes.
+      chunks: collections.abc.Iterator[Any] = iter(
+          lambda: response.read(_DOWNLOAD_CHUNK_SIZE), b""
+      )
       with click.progressbar(
+          chunks,
           length=length,
           show_pos=False,
           show_percent=False,
@@ -365,10 +392,16 @@ def stream_download(
           width=20,
       ) as bar:
         current_pos = 0
-        for chunk in iter(lambda: response.read(_DOWNLOAD_CHUNK_SIZE), b""):
+        for chunk in chunks:
           tmp_file.write(chunk)
           current_pos += len(chunk)
           bar.update(len(chunk), current_item=format_progress(current_pos))
+    # http.client's read(amt) returns b"" instead of raising IncompleteRead
+    # when the connection closes before the whole body has arrived.
+    if length is not None and current_pos < length:
+      raise urllib.error.URLError(
+          f"retrieval incomplete: got only {current_pos} out of {length} bytes"
+      )
   except Exception:
     try:
       tmp_file_path.unlink(missing_ok=True)

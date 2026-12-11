@@ -67,7 +67,7 @@ absl::StatusOr<std::vector<float>> LookupFp16TokenEmbeddings(
 // `[1, num_heads, seq_len, seq_len]` where entry `(q, k)` is
 // `(k > q ? neg_inf : 0.0f) + (k >= active_len ? neg_inf : 0.0f)`.
 absl::StatusOr<std::vector<float>> BuildCausalPaddingAttentionMask(
-    int seq_len, int active_len, int num_heads, float neg_inf = -1e9f);
+    int seq_len, int active_len, int num_heads, float neg_inf = -1e4f);
 
 // Computes 1D Qwen3 rotary positional embeddings `(cos, sin)` of shape
 // `[1, seq_len, head_dim]` where `emb = concat(freqs, freqs, dim=-1)`.

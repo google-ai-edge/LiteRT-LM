@@ -12,15 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "omni/any2any/qwen_omni.h"
+
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/flags/flag.h"  // from @com_google_absl
 #include "absl/log/absl_check.h"  // from @com_google_absl
+#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -29,6 +34,7 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/any2any/any2any_session.h"
 #include "omni/any2any/qwen_omni/qwen_omni_factory.h"
 #include "omni/any2any/qwen_omni/qwen_omni_model_config.h"
@@ -44,6 +50,22 @@
 #include "runtime/proto/any2any_model_type.pb.h"
 #include "runtime/proto/any2any_session_config.pb.h"
 
+ABSL_FLAG(std::string, qwen_omni_llm_gpu_precision, "",
+          "Optional GPU precision override for Qwen-Omni llm_backbone "
+          "('', 'fp16', 'fp32').");
+ABSL_FLAG(std::string, qwen_omni_vision_gpu_precision, "",
+          "Optional GPU precision override for Qwen-Omni vision_encoder "
+          "('', 'fp16', 'fp16_32', 'fp32').");
+ABSL_FLAG(std::string, qwen_omni_audio_gpu_precision, "",
+          "Optional GPU precision override for Qwen-Omni audio_encoder "
+          "('', 'fp16', 'fp16_32', 'fp32').");
+ABSL_FLAG(std::string, qwen_omni_tts_gpu_precision, "",
+          "Optional GPU precision override for Qwen-Omni tts_projector and "
+          "tts_decoder ('', 'fp16', 'fp16_32', 'fp32').");
+ABSL_FLAG(std::string, qwen_omni_vocoder_gpu_precision, "",
+          "Optional GPU precision override for Qwen-Omni audio_vocoder "
+          "('', 'fp16', 'fp16_32', 'fp32').");
+
 namespace litert::omni::any2any {
 namespace {
 
@@ -51,6 +73,67 @@ constexpr absl::string_view kModelNames[] = {
     "qwen2.5-omni-3b", "qwen2.5-omni", "qwen2_5_omni",
     "qwen-omni",       "qwen_omni",    "Qwen/Qwen2.5-Omni-3B",
 };
+
+absl::Status ApplyPrecisionFlag(absl::string_view flag_value,
+                                std::optional<GpuOptions::Precision>& target) {
+  ABSL_ASSIGN_OR_RETURN(std::optional<GpuOptions::Precision> parsed,
+                        ParseGpuPrecision(flag_value));
+  if (parsed.has_value()) {
+    target = *parsed;
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<QwenOmniModelConfig> ResolveQwenOmniConfig(
+    const lm::proto::Any2AnyMetadata& resolved_metadata,
+    const OmniEngine::Settings& settings) {
+  QwenOmniModelConfig config;
+  // Precedence: CLI flag > `EffectiveGpuPrecision(settings)` > embedded
+  // metadata > model default.
+  ABSL_RETURN_IF_ERROR(
+      PopulateQwenOmniConfigFromProto(resolved_metadata, config));
+  ABSL_ASSIGN_OR_RETURN(
+      std::optional<GpuOptions::Precision> llm_flag_precision,
+      ParseGpuPrecision(absl::GetFlag(FLAGS_qwen_omni_llm_gpu_precision)));
+  if (llm_flag_precision == GpuOptions::Precision::kFp16WithFp32Accum) {
+    return absl::InvalidArgumentError(
+        "--qwen_omni_llm_gpu_precision=fp16_32 is not supported by "
+        "llm_backbone; use fp16 or fp32.");
+  }
+  if (const std::optional<GpuOptions::Precision> settings_gpu_precision =
+          EffectiveGpuPrecision(settings);
+      settings_gpu_precision.has_value()) {
+    if (!llm_flag_precision.has_value() &&
+        *settings_gpu_precision == GpuOptions::Precision::kFp16WithFp32Accum) {
+      ABSL_LOG(WARNING)
+          << "Qwen-Omni llm_backbone does not support fp16_32 (LlmExecutor "
+             "only supports fp16 or fp32); falling back to fp16.";
+      config.llm_gpu_precision = GpuOptions::Precision::kFp16;
+    } else if (!llm_flag_precision.has_value()) {
+      config.llm_gpu_precision = *settings_gpu_precision;
+    }
+    config.vision_gpu_precision = *settings_gpu_precision;
+    config.audio_gpu_precision = *settings_gpu_precision;
+    config.tts_gpu_precision = *settings_gpu_precision;
+    config.vocoder_gpu_precision = *settings_gpu_precision;
+  }
+  if (llm_flag_precision.has_value()) {
+    config.llm_gpu_precision = *llm_flag_precision;
+  }
+  ABSL_RETURN_IF_ERROR(
+      ApplyPrecisionFlag(absl::GetFlag(FLAGS_qwen_omni_vision_gpu_precision),
+                         config.vision_gpu_precision));
+  ABSL_RETURN_IF_ERROR(
+      ApplyPrecisionFlag(absl::GetFlag(FLAGS_qwen_omni_audio_gpu_precision),
+                         config.audio_gpu_precision));
+  ABSL_RETURN_IF_ERROR(
+      ApplyPrecisionFlag(absl::GetFlag(FLAGS_qwen_omni_tts_gpu_precision),
+                         config.tts_gpu_precision));
+  ABSL_RETURN_IF_ERROR(
+      ApplyPrecisionFlag(absl::GetFlag(FLAGS_qwen_omni_vocoder_gpu_precision),
+                         config.vocoder_gpu_precision));
+  return config;
+}
 
 absl::StatusOr<std::unique_ptr<OmniSessionFactory>> GetQwenOmniSessionFactory(
     absl::string_view model_name, const OmniEngine::Settings& settings,
@@ -71,9 +154,8 @@ absl::StatusOr<std::unique_ptr<OmniSessionFactory>> GetQwenOmniSessionFactory(
   lm::proto::Any2AnyMetadata resolved_metadata =
       ResolveAny2AnyMetadata(metadata);
   resolved_metadata.mutable_any2any_model_type()->mutable_qwen_omni();
-  QwenOmniModelConfig config;
-  config.force_fp32_on_gpu = settings.force_fp32_on_gpu;
-  PopulateQwenOmniConfigFromProto(resolved_metadata, config);
+  ABSL_ASSIGN_OR_RETURN(QwenOmniModelConfig config,
+                        ResolveQwenOmniConfig(resolved_metadata, settings));
   if (session_config != nullptr) {
     lm::proto::Any2AnySessionConfig init_session_cfg;
     init_session_cfg.CheckTypeAndMergeFrom(*session_config);
@@ -135,4 +217,11 @@ absl::StatusOr<std::unique_ptr<OmniSessionFactory>> GetQwenOmniSessionFactory(
 }();
 
 }  // namespace
+
+absl::StatusOr<QwenOmniModelConfig> ResolveQwenOmniConfigForTesting(
+    const lm::proto::Any2AnyMetadata& metadata,
+    const OmniEngine::Settings& settings) {
+  return ResolveQwenOmniConfig(metadata, settings);
+}
+
 }  // namespace litert::omni::any2any

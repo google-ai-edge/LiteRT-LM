@@ -93,6 +93,56 @@ TEST(StatelessDecoderTest, CreateSuccessfully) {
   EXPECT_NE(decoder, nullptr);
 }
 
+TEST(StatelessDecoderTest, CreateWritesFp16SafeCausalMask) {
+  MockLiteRtRunner mock_runner;
+  constexpr size_t kSeqLen = 4;
+  EXPECT_CALL(mock_runner, CreateInputBuffers(_))
+      .WillOnce([](absl::string_view) {
+        std::vector<::litert::TensorBuffer> buffers;
+        buffers.push_back(CreateTestTensorBuffer(16, sizeof(float)));
+        buffers.push_back(CreateTestTensorBuffer(kSeqLen, sizeof(int32_t)));
+        buffers.push_back(
+            CreateTestTensorBuffer(kSeqLen * kSeqLen, sizeof(float)));
+        return buffers;
+      });
+  EXPECT_CALL(mock_runner, CreateOutputBuffers(_))
+      .WillOnce([](absl::string_view) {
+        std::vector<::litert::TensorBuffer> buffers;
+        buffers.push_back(CreateTestTensorBuffer(20, sizeof(float)));
+        return buffers;
+      });
+
+  std::vector<float> captured_mask;
+  EXPECT_CALL(mock_runner, Run("decode", _, _))
+      .WillRepeatedly([&captured_mask](
+                          absl::string_view,
+                          absl::Span<const ::litert::TensorBuffer> inputs,
+                          absl::Span<const ::litert::TensorBuffer> outputs)
+                          -> absl::Status {
+        if (captured_mask.empty()) {
+          captured_mask.resize(kSeqLen * kSeqLen);
+          auto res = const_cast<::litert::TensorBuffer&>(inputs[2])
+                         .Read<float>(absl::MakeSpan(captured_mask));
+          if (!res) return absl::InternalError("Read failed");
+        }
+        return absl::OkStatus();
+      });
+
+  ASSERT_OK_AND_ASSIGN(auto decoder, StatelessDecoder::Create(&mock_runner));
+  std::vector<::litert::TensorBuffer> encoder_outputs;
+  encoder_outputs.push_back(CreateTestTensorBuffer(16, sizeof(float)));
+  ASSERT_OK(decoder->Decode(encoder_outputs));
+
+  ASSERT_EQ(captured_mask.size(), kSeqLen * kSeqLen);
+  for (size_t r = 0; r < kSeqLen; ++r) {
+    for (size_t c = 0; c < kSeqLen; ++c) {
+      const float expected = (c <= r) ? 0.0f : -1e4f;
+      EXPECT_FLOAT_EQ(captured_mask[r * kSeqLen + c], expected)
+          << "Mismatch at (" << r << ", " << c << ")";
+    }
+  }
+}
+
 TEST(StatelessDecoderTest, DecodeFailsWhenRunnerRunFails) {
   MockLiteRtRunner mock_runner;
   EXPECT_CALL(mock_runner, CreateInputBuffers(_))

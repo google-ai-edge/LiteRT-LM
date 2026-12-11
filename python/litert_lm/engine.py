@@ -61,9 +61,7 @@ class Engine(interfaces.AbstractEngine):
   def __init__(
       self,
       model_path: str,
-      backend: (
-          interfaces.Backend | type[interfaces.Backend]
-      ) = interfaces.Backend.CPU(),
+      backend: interfaces.Backend | type[interfaces.Backend] | None = None,
       max_num_tokens: int | None = None,
       max_num_images: int | None = None,
       cache_dir: str | None = None,
@@ -120,6 +118,9 @@ class Engine(interfaces.AbstractEngine):
     )
 
     self._enable_debugger = ExperimentalFlags.enable_debugger
+    self._gpu_enable_metal_residency_set = (
+        ExperimentalFlags.gpu_enable_metal_residency_set
+    )
     self._lib = _get_lib()
     self._engine_ptr = None
 
@@ -127,7 +128,8 @@ class Engine(interfaces.AbstractEngine):
         self._lib,
         "litert_lm_engine_settings_create",
         self.model_path,
-        self.backend.get_name(),
+        # None lets the engine choose its default backend.
+        (self.backend.get_name() if self.backend is not None else None),
         (self.vision_backend.get_name() if self.vision_backend else None),
         (self.audio_backend.get_name() if self.audio_backend else None),
     )
@@ -149,15 +151,30 @@ class Engine(interfaces.AbstractEngine):
     if enable_benchmark:
       call_checked(lib, "litert_lm_engine_settings_enable_benchmark", settings)
 
-    if (
-        isinstance(self.backend, interfaces.Backend.NPU)
-        and self.backend.litert_dispatch_lib_dir
-    ):
+    # The engine creates one LiteRT environment for the main, vision and audio
+    # executors. If any of them uses the NPU, the environment loads the
+    # dispatch library from the main executor settings' directory (see
+    # `PopulateNpuOptions` in runtime/util/litert_util.cc). So forward the
+    # directory of the NPU backend(s), e.g. for `--backend=gpu
+    # --vision-backend=npu`, and reject different directories, which one
+    # engine cannot load.
+    npu_dispatch_lib_dirs = {
+        b.litert_dispatch_lib_dir
+        for b in (self.backend, self.vision_backend, self.audio_backend)
+        if isinstance(b, interfaces.Backend.NPU) and b.litert_dispatch_lib_dir
+    }
+    if len(npu_dispatch_lib_dirs) > 1:
+      raise ValueError(
+          "The NPU backends of an engine must use the same"
+          " litert_dispatch_lib_dir, got"
+          f" {sorted(npu_dispatch_lib_dirs)}."
+      )
+    if npu_dispatch_lib_dirs:
       call_checked(
           lib,
           "litert_lm_engine_settings_set_litert_dispatch_lib_dir",
           settings,
-          self.backend.litert_dispatch_lib_dir,
+          npu_dispatch_lib_dirs.pop(),
       )
 
     if self.selected_signatures is not None:
@@ -276,6 +293,13 @@ class Engine(interfaces.AbstractEngine):
           settings,
           self.enable_ynnpack,
       )
+    if self._gpu_enable_metal_residency_set is not None:
+      call_checked(
+          lib,
+          "litert_lm_engine_settings_set_gpu_enable_metal_residency_set",
+          settings,
+          self._gpu_enable_metal_residency_set,
+      )
     if self._enable_debugger is not None:
       call_checked(
           lib,
@@ -325,6 +349,7 @@ class Engine(interfaces.AbstractEngine):
         )
 
   def close(self):
+    """Deletes the native engine. Calling it again has no effect."""
     if hasattr(self, "_engine_ptr") and self._engine_ptr and self._lib:
       try:
         self._lib.litert_lm_engine_delete(self._engine_ptr)

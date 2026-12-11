@@ -53,7 +53,7 @@ Here is a sample REPL chat app built with the JavaScript API:
     el.value = ''; // Clear immediately
     out.append(`\n>>> ${text}\nAI: `);
 
-    for await (const chunk of chat.sendMessageStreaming(text)) {
+    for await (const chunk of chat.sendMessageStream(text)) {
       // The last chunk has no content, only how the turn ended.
       if (chunk.content) out.append(chunk.content[0].text);
     }
@@ -83,17 +83,17 @@ resources when the model is no longer needed.
 **Note:** Initializing the engine can take several seconds to load the model.
 
 ```ts
-import {Engine, EngineSettings} from '@litert-lm/core';
+import {Engine, EngineConfig} from '@litert-lm/core';
 
-const engineSettings = {
+const engineConfig = {
   // A URL, a hf:// URI, a ReadableStream, or a Blob
   model: 'url/path/to/model.litertlm',
 
   // You can configure context length and other settings here
   maxNumTokens: 8192,
-} satisfies EngineSettings;
+} satisfies EngineConfig;
 
-const engine = await Engine.create(engineSettings);
+const engine = await Engine.create(engineConfig);
 
 // ... Use the engine to create a conversation ...
 
@@ -172,8 +172,9 @@ response = await conversation.sendMessage({role: 'user', content: '...'});
 #### Streaming Example
 
 ```ts
-// sendMessageStreaming returns a ReadableStream of response chunks
-const stream = conversation.sendMessageStreaming('Tell me a long story.');
+// sendMessageStream returns a ReadableStream of response chunks
+// (sendMessageStreaming is a deprecated alias that will be removed).
+const stream = conversation.sendMessageStream('Tell me a long story.');
 
 for await (const chunk of stream) {
   // Chunks are Records containing pieces of the response. The last one has no
@@ -195,13 +196,14 @@ the stream, which has no content. `finish_reason` is one of:
 *   `'stop'`: the model finished its response, or the response reached
     `SessionConfig.maxOutputTokens`.
 *   `'max_tokens'`: the conversation filled the engine's context window
-    (`EngineSettings.maxNumTokens`), which cut the response off.
+    (`EngineConfig.maxNumTokens`), which cut the response off.
 *   `'appended'`: the message was appended without a response.
 
 The final message also has an `executor_stats` property with statistics about
 the run (such as speculative decoding rounds and accepted draft tokens), or
 `null` when none are available. Failed or cancelled turns do not emit an
-end-of-turn message. With `AutoToolChat`, only the last round emits one.
+end-of-turn message. When automatic tool calling runs multiple rounds, only the
+last round emits one.
 
 ```ts
 const response = await conversation.sendMessage('What is the capital of France?');
@@ -232,8 +234,8 @@ for await (const chunk of stream) {
 
 **Note:** Reusing a `Conversation` after cancelling an ongoing generation is not
 supported. The underlying session is left in a cancelled state, and subsequent
-`sendMessage()` or `sendMessageStreaming()` calls on that `Conversation` will
-fail with `Task cancelled`. Call `await conversation.close()` and create a new
+`sendMessage()` or `sendMessageStream()` calls on that `Conversation` will fail
+with `Task cancelled`. Call `await conversation.close()` and create a new
 `Conversation` instead.
 
 To continue from previous turns without re-prefilling if a turn is cancelled,
@@ -245,7 +247,7 @@ let conversation = await engine.createConversation();
 const checkpoint = await conversation.clone();
 let stopped = false;
 try {
-  for await (const chunk of conversation.sendMessageStreaming('Tell me a long story.')) {
+  for await (const chunk of conversation.sendMessageStream('Tell me a long story.')) {
     if (shouldStop()) {
       stopped = true;
       break; // Cancels the stream and leaves `conversation` unusable
@@ -266,3 +268,59 @@ try {
 
 Alternatively, create a new conversation with the prior turns in
 `initialMessages` (this re-prefills them).
+
+### Tool Calling
+
+`Conversation` supports automatic tool calling out of the box. Pass tools with
+an `execute` implementation in `ConversationConfig.tools`, and `sendMessage()`
+and `sendMessageStream()` will automatically execute tool calls in parallel
+and feed the results back to the model until it produces a final response:
+
+```ts
+import {ToolWithImplementation} from '@litert-lm/core';
+
+const weatherTool: ToolWithImplementation = {
+  name: 'get_current_weather',
+  description: 'Gets the current weather for a city.',
+  parameters: {
+    type: 'object',
+    properties: {
+      city: {type: 'string', description: 'The city name.'},
+    },
+    required: ['city'],
+  },
+  execute: async ({city}) => ({city, temperature: 72, condition: 'sunny'}),
+};
+
+const conversation = await engine.createConversation({
+  tools: [weatherTool],
+});
+
+const response = await conversation.sendMessage('What is the weather in Seattle?');
+console.log(response.content);
+```
+
+#### Customizing or Extending Tool Calling
+
+By default, `automaticToolCalling` is `true` when `tools` are provided. If you
+want to approve tool calls, run tools asynchronously, fork conversations with
+`clone()`, or otherwise customize the tool-calling loop, set
+`automaticToolCalling: false` so `Conversation` returns `tool_calls` directly
+without executing them:
+
+```ts
+const conversation = await engine.createConversation({
+  tools: [weatherTool],
+  automaticToolCalling: false,
+});
+
+const response = await conversation.sendMessage('What is the weather in Seattle?');
+if (response.tool_calls?.length) {
+  // Execute tools yourself and send back `{role: 'tool', content: [...]}`.
+}
+```
+
+**Tip:** See
+[`AutoToolChat`](https://github.com/google-ai-edge/LiteRT-LM/blob/main/js/packages/core/src/orchestration/auto_tool_chat.ts)
+as an example wrapper that disables `automaticToolCalling` and implements a
+custom tool-calling loop on top of `Conversation`.

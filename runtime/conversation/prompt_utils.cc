@@ -16,6 +16,7 @@
 
 #include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -51,31 +52,57 @@ void StripBlobs(nlohmann::ordered_json& json) {
 
 }  // namespace
 
+absl::Status ValidatePreface(const Preface& preface) {
+  if (!std::holds_alternative<JsonPreface>(preface)) {
+    return absl::InvalidArgumentError("Only JsonPreface is supported for now.");
+  }
+  const auto& json_preface = std::get<JsonPreface>(preface);
+  if (!json_preface.messages.is_null()) {
+    if (!json_preface.messages.is_array()) {
+      return absl::InvalidArgumentError(
+          "JsonPreface.messages must be a JSON array of message objects.");
+    }
+    for (const auto& message : json_preface.messages) {
+      if (!message.is_object()) {
+        return absl::InvalidArgumentError(
+            "Each element in JsonPreface.messages must be a JSON object.");
+      }
+    }
+  }
+  if (!json_preface.tools.is_null() && !json_preface.tools.is_array()) {
+    return absl::InvalidArgumentError(
+        "JsonPreface.tools must be a JSON array.");
+  }
+  if (!json_preface.extra_context.is_null() &&
+      !json_preface.extra_context.is_object()) {
+    return absl::InvalidArgumentError(
+        "JsonPreface.extra_context must be a JSON object.");
+  }
+  return absl::OkStatus();
+}
+
 absl::Status FillPrefaceForPromptTemplateInput(
     const Preface& preface, const ModelDataProcessor* model_data_processor,
     PromptTemplateInput& tmpl_input) {
-  if (std::holds_alternative<JsonPreface>(preface)) {
-    auto json_preface = std::get<JsonPreface>(preface);
+  ABSL_RETURN_IF_ERROR(ValidatePreface(preface));
+  const auto& json_preface = std::get<JsonPreface>(preface);
 
-    if (json_preface.messages.is_array()) {
-      for (auto& message : json_preface.messages) {
-        ABSL_ASSIGN_OR_RETURN(
-            nlohmann::ordered_json message_tmpl_input,
-            model_data_processor->MessageToTemplateInput(message));
-        tmpl_input.messages.push_back(message_tmpl_input);
-      }
+  if (json_preface.messages.is_array()) {
+    for (const auto& message : json_preface.messages) {
+      ABSL_ASSIGN_OR_RETURN(
+          nlohmann::ordered_json message_tmpl_input,
+          model_data_processor->MessageToTemplateInput(message));
+      tmpl_input.messages.push_back(std::move(message_tmpl_input));
     }
-
-    if (json_preface.tools.is_null()) {
-      tmpl_input.tools = nullptr;
-    } else {
-      ABSL_ASSIGN_OR_RETURN(tmpl_input.tools, model_data_processor->FormatTools(
-                                                  json_preface.tools));
-    }
-    tmpl_input.extra_context = json_preface.extra_context;
-  } else {
-    return absl::UnimplementedError("Preface type is not supported yet");
   }
+
+  if (json_preface.tools.is_null()) {
+    tmpl_input.tools = nullptr;
+  } else {
+    ABSL_ASSIGN_OR_RETURN(tmpl_input.tools, model_data_processor->FormatTools(
+                                                json_preface.tools));
+  }
+  tmpl_input.extra_context = json_preface.extra_context;
   return absl::OkStatus();
 }
 

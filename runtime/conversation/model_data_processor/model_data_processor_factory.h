@@ -44,14 +44,16 @@ absl::StatusOr<std::unique_ptr<ModelDataProcessor>> CreateModelDataProcessor(
     bool enable_constrained_decoding = false);
 
 // Creates data processor config from the given LlmModelType, optional
-// ToolCallConfig and response channels, e.g. from the model metadata. The
-// DataProcessorConfig has default values if the corresponding fields are not
-// set in the LlmModelType.
+// ToolCallConfig, response channels, and optional TextContentConfig, e.g. from
+// the model metadata. The DataProcessorConfig has default values if the
+// corresponding fields are not set in the LlmModelType.
 absl::StatusOr<DataProcessorConfig> CreateDataProcessorConfigFromLlmModelType(
     const proto::LlmModelType& llm_model_type,
     const std::optional<proto::ToolCallConfig>& tool_call_config =
         std::nullopt,
-    const std::vector<Channel>& channels = {});
+    const std::vector<Channel>& channels = {},
+    const std::optional<proto::TextContentConfig>& text_content_config =
+        std::nullopt);
 
 absl::Status ValidateVisualTokenBudget(const DataProcessorArguments& args,
                                        int max_vision_tokens_per_image);

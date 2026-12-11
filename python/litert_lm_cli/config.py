@@ -38,6 +38,7 @@ KEY_SEED = "seed"
 KEY_GPU_DECODE_STEPS_PER_SYNC = "gpu_decode_steps_per_sync"
 KEY_HEAD_CHUNKED_ATTENTION_MIB = "head_chunked_attention_mib"
 KEY_KV_CACHE_TYPE = "kv_cache_type"
+KEY_GPU_ENABLE_METAL_RESIDENCY_SET = "gpu_enable_metal_residency_set"
 KEY_SPECULATIVE_DECODING = "speculative_decoding"
 KEY_THINKING = "thinking"
 KEY_THINKING_BUDGET = "thinking_budget"
@@ -61,6 +62,7 @@ class ModelConfig:
   gpu_decode_steps_per_sync: int | None = None
   head_chunked_attention_mib: int | None = None
   kv_cache_type: str | None = None
+  gpu_enable_metal_residency_set: bool | None = None
   # "on", "off" or "adaptive"; booleans are deprecated (True is "on").
   speculative_decoding: bool | str | None = None
   thinking: bool | None = None
@@ -95,6 +97,8 @@ class ModelConfig:
       self.head_chunked_attention_mib = other.head_chunked_attention_mib
     if other.kv_cache_type is not None:
       self.kv_cache_type = other.kv_cache_type
+    if other.gpu_enable_metal_residency_set is not None:
+      self.gpu_enable_metal_residency_set = other.gpu_enable_metal_residency_set
     if other.speculative_decoding is not None:
       self.speculative_decoding = other.speculative_decoding
     if other.thinking is not None:
@@ -182,6 +186,9 @@ def _parse_model_config(data: dict[str, Any]) -> ModelConfig:
       gpu_decode_steps_per_sync=data.get(KEY_GPU_DECODE_STEPS_PER_SYNC),
       head_chunked_attention_mib=data.get(KEY_HEAD_CHUNKED_ATTENTION_MIB),
       kv_cache_type=data.get(KEY_KV_CACHE_TYPE),
+      gpu_enable_metal_residency_set=data.get(
+          KEY_GPU_ENABLE_METAL_RESIDENCY_SET
+      ),
       speculative_decoding=data.get(KEY_SPECULATIVE_DECODING),
       thinking=data.get(KEY_THINKING),
       thinking_budget=data.get(KEY_THINKING_BUDGET),

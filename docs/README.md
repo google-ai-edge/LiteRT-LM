@@ -26,6 +26,7 @@ Here you will find detailed information about the LiteRT-LM APIs.
     *   [Kotlin API](./api/kotlin/getting_started.md)
 *   **Python API**
     *   [Python API](https://ai.google.dev/edge/litert-lm/python)
+    *   [Python API Reference](./api/python/reference.md)
 
 ## Reporting Issues
 

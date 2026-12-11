@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {createWasmLib} from '@litertjs/utils';
+import {createWasmLib, type FileLocator} from '@litertjs/utils';
 
 import {LiteRtLm} from './litertlm_web.js';
 import {appendPathSegment, pathToString, UrlPath} from './url_path_utils.js';
@@ -30,6 +30,53 @@ const WASM_JS_COMPAT_ASYNCIFY_FILE_NAME =
  * Options for loading LiteRT-LM's Wasm module.
  **/
 export interface LoadOptions {}
+
+/**
+ * Creates an Emscripten `FileLocator` that resolves Wasm assets (such as the
+ * `.wasm` binary) relative to the directory containing `jsFilePath`.
+ *
+ * Without an explicit `locateFile`, Emscripten defaults to `scriptDirectory`,
+ * which in a Web Worker is derived from `self.location.href` (the worker
+ * script's URL) rather than the loaded Wasm loader script's URL.
+ */
+export function createWasmFileLocator(
+    jsFilePath: string,
+    baseUrl: string|null = getDefaultBaseUrl() ?? null): FileLocator {
+  let directoryUrl: URL|undefined;
+  try {
+    const resolvedJsFileUrl =
+        baseUrl ? new URL(jsFilePath, baseUrl) : new URL(jsFilePath);
+    directoryUrl = new URL('.', resolvedJsFileUrl);
+  } catch {
+    // Fall back to string manipulation when `jsFilePath` cannot be resolved to
+    // a hierarchical URL (for example, a relative path with no base URL or a
+    // `blob:` base URL).
+  }
+
+  if (directoryUrl) {
+    const base = directoryUrl;
+    return {
+      locateFile: (filename: string) => new URL(filename, base).href,
+    };
+  }
+
+  const pathWithoutQueryOrHash = jsFilePath.split(/[?#]/, 1)[0];
+  const lastSlash = pathWithoutQueryOrHash.lastIndexOf('/');
+  const directoryPrefix =
+      lastSlash >= 0 ? pathWithoutQueryOrHash.slice(0, lastSlash + 1) : '';
+  return {
+    locateFile: (filename: string) => `${directoryPrefix}${filename}`,
+  };
+}
+
+/**
+ * Returns the base URL used to resolve relative resource paths in the current
+ * browsing context.
+ */
+function getDefaultBaseUrl(): string|undefined {
+  return (typeof document !== 'undefined' && document.baseURI) ||
+      globalThis.location?.href;
+}
 
 /**
  * Load the LiteRtLm library with WASM from the given URL. Does not set the
@@ -57,5 +104,8 @@ export async function load(
     jsFilePath = appendPathSegment(path, fileName);
   }
 
-  return createWasmLib(LiteRtLm, jsFilePath);
+  const fileLocator = createWasmFileLocator(pathToString(jsFilePath));
+  return createWasmLib(
+      LiteRtLm, jsFilePath, /* assetLoaderScript= */ null,
+      /* glCanvas= */ null, fileLocator);
 }

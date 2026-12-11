@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@org_tensorflow//tensorflow:pytype.default.bzl", "pytype_strict_binary", "pytype_strict_library")
-load("@rules_python//python:defs.bzl", "py_test")
-load("@flatbuffers//:build_defs.bzl", "flatbuffer_py_library")
-
+load("@custom_pip_deps//:requirements.bzl", "requirement")
 load("@rules_python//python:packaging.bzl", "py_package", "py_wheel")
 load("//:version.bzl", "VERSION")
-load("@custom_pip_deps//:requirements.bzl", "requirement")
+load("@rules_python//python:defs.bzl", "py_binary")
+load("@rules_python//python:defs.bzl", "py_library")
+load("@rules_python//python:defs.bzl", "py_test")
+load("@flatbuffers//:build_defs.bzl", "flatbuffer_py_library")
 
 package(
     default_hdrs_check = "strict",
@@ -39,7 +39,7 @@ flatbuffer_py_library(
     srcs = ["@org_tensorflow//tensorflow/compiler/mlir/lite/schema:schema.fbs"],
 )
 
-pytype_strict_library(
+py_library(
     name = "externalize_tflite_flatbuffer",
     srcs = ["externalize_tflite_flatbuffer.py"],
     deps = [
@@ -62,13 +62,13 @@ py_test(
     deps = [
         ":externalize_tflite_flatbuffer",
         ":tflite_schema_py",
-        "@absl_py//absl/testing:absltest",
         "@flatbuffers//:runtime_py",
+        "@absl_py//absl/testing:absltest",
         requirement("numpy"),
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "litertlm_core",
     srcs = ["litertlm_core.py"],
     deps = [
@@ -93,7 +93,7 @@ py_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "litertlm_peek",
     srcs = ["litertlm_peek.py"],
     deps = [
@@ -110,7 +110,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "litertlm_peek_main",
     srcs = ["litertlm_peek_main.py"],
     tags = [
@@ -126,8 +126,8 @@ pytype_strict_binary(
 py_test(
     name = "litertlm_peek_test",
     srcs = ["litertlm_peek_test.py"],
-    imports = [".."],
     data = ["//schema:testdata"],
+    imports = [".."],
     main = "litertlm_peek_test.py",
     deps = [
         ":litertlm_builder",
@@ -137,15 +137,15 @@ py_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "litertlm_builder",
     srcs = ["litertlm_builder.py"],
     visibility = ["//visibility:public"],
     deps = [
+        ":externalize_tflite_flatbuffer",
         ":litertlm_core",
         ":litertlm_header_schema_py",
         ":litertlm_peek",
-        ":externalize_tflite_flatbuffer",
         "@flatbuffers//:runtime_py",
         "//runtime/proto:any2any_metadata_py_pb2",
         "//runtime/proto:embedding_metadata_py_pb2",
@@ -186,7 +186,7 @@ py_test(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "litertlm_builder_cli",
     srcs = ["litertlm_builder_cli.py"],
     imports = [".."],
@@ -204,11 +204,11 @@ pytype_strict_binary(
 py_test(
     name = "litertlm_builder_cli_test",
     srcs = ["litertlm_builder_cli_test.py"],
-    imports = [".."],
     data = [
-        "//runtime/testdata:test_lm.litertlm",
         ":litertlm_builder_cli",
+        "//runtime/testdata:test_lm.litertlm",
     ],
+    imports = [".."],
     deps = [
         ":litertlm_core",
         ":litertlm_peek",
@@ -224,7 +224,7 @@ version = select({
     "//conditions:default": VERSION,
 })
 
-pytype_strict_library(
+py_library(
     name = "litert_lm_builder",
     srcs = ["__init__.py"],
     visibility = ["//visibility:public"],
@@ -316,31 +316,31 @@ py_package(
 py_wheel(
     name = "wheel",
     abi = "none",
-    distribution = select({
-        "//python:dev_build": "litert-lm-builder-nightly",
-        "//conditions:default": "litert-lm-builder",
-    }),
-    platform = "any",
-    python_tag = "py3",
-    python_requires = ">=3.11",
-    summary = "Python tools for building and inspecting LiteRT-LM file formats",
-    description_file = "README.md",
-    license = "Apache-2.0",
-    homepage = "https://github.com/google-ai-edge/LiteRT-LM",
     classifiers = [
         "Programming Language :: Python :: 3",
         "License :: OSI Approved :: Apache Software License",
         "Operating System :: OS Independent",
     ],
-    strip_path_prefixes = ["python/litert_lm_builder/shaded"],
-    version = version,
+    description_file = "README.md",
+    distribution = select({
+        "//python:dev_build": "litert-lm-builder-nightly",
+        "//conditions:default": "litert-lm-builder",
+    }),
     entry_points = {
         "console_scripts": [
             "litert-lm-builder = litert_lm_builder.litertlm_builder_cli:run",
             "litert-lm-peek = litert_lm_builder.litertlm_peek_main:run",
         ],
     },
+    homepage = "https://github.com/google-ai-edge/LiteRT-LM",
+    license = "Apache-2.0",
+    platform = "any",
+    python_requires = ">=3.11",
+    python_tag = "py3",
     requires_file = ":gen_requires",
+    strip_path_prefixes = ["python/litert_lm_builder/shaded"],
+    summary = "Python tools for building and inspecting LiteRT-LM file formats",
+    version = version,
     deps = [":package"],
 )
 

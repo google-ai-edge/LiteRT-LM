@@ -116,6 +116,25 @@ TEST(LlmExecutorConfigTest, GetDefaultBackend) {
 #endif  // defined(__EMSCRIPTEN__)
 }
 
+TEST(LlmExecutorConfigTest, LoadsSingleVisionSignatureByDefault) {
+#if defined(__EMSCRIPTEN__)
+  EXPECT_TRUE(LoadsSingleVisionSignatureByDefault(Backend::CPU));
+  EXPECT_TRUE(LoadsSingleVisionSignatureByDefault(Backend::GPU));
+  EXPECT_TRUE(LoadsSingleVisionSignatureByDefault(Backend::NPU));
+  EXPECT_TRUE(LoadsSingleVisionSignatureByDefault(Backend::UNSPECIFIED));
+#else
+  EXPECT_FALSE(LoadsSingleVisionSignatureByDefault(Backend::CPU));
+  EXPECT_FALSE(LoadsSingleVisionSignatureByDefault(Backend::UNSPECIFIED));
+  EXPECT_FALSE(LoadsSingleVisionSignatureByDefault(Backend::GPU));
+  EXPECT_FALSE(LoadsSingleVisionSignatureByDefault(Backend::GPU_ARTISAN));
+  EXPECT_FALSE(
+      LoadsSingleVisionSignatureByDefault(Backend::GOOGLE_TENSOR_ARTISAN));
+  EXPECT_FALSE(LoadsSingleVisionSignatureByDefault(
+      RegisterCustomBackend("single_vision_sig_custom")));
+  EXPECT_TRUE(LoadsSingleVisionSignatureByDefault(Backend::NPU));
+#endif  // defined(__EMSCRIPTEN__)
+}
+
 TEST(LlmExecutorConfigTest, StringToActivationDataType) {
   auto activation_data_type = GetActivationDataTypeFromString("float32");
   EXPECT_EQ(*activation_data_type, ActivationDataType::FLOAT32);
@@ -374,6 +393,171 @@ TEST(LlmExecutorConfigTest, ModelAssetsDataStream) {
   EXPECT_THAT(oss.str(),
               testing::HasSubstr("model_file is loading from a data stream"));
   EXPECT_THAT(oss.str(), testing::HasSubstr("FAKE_WEIGHTS_NONE"));
+}
+
+TEST(LlmExecutorConfigTest, ModelAssetsIsDirectory) {
+  const std::filesystem::path test_dir =
+      std::filesystem::path(::testing::TempDir()) / "model_assets_is_dir_test";
+  std::error_code ec;
+  std::filesystem::remove_all(test_dir, ec);
+  ASSERT_TRUE(std::filesystem::create_directories(test_dir, ec));
+  struct ScopedRemoveAll {
+    std::filesystem::path path;
+    ~ScopedRemoveAll() {
+      std::error_code cleanup_ec;
+      std::filesystem::remove_all(path, cleanup_ec);
+    }
+  } cleanup{test_dir};
+
+  ASSERT_OK_AND_ASSIGN(ModelAssets dir_assets,
+                       ModelAssets::Create(test_dir.string()));
+  EXPECT_TRUE(dir_assets.IsDirectory());
+
+  const std::string model_path = GetTestModelPath();
+  ASSERT_OK_AND_ASSIGN(ModelAssets file_assets,
+                       ModelAssets::Create(model_path));
+  EXPECT_FALSE(file_assets.IsDirectory());
+
+  ASSERT_OK_AND_ASSIGN(
+      ModelAssets missing_assets,
+      ModelAssets::Create((test_dir / "does_not_exist").string()));
+  EXPECT_FALSE(missing_assets.IsDirectory());
+
+  ASSERT_OK_AND_ASSIGN(ScopedFile scoped_file, ScopedFile::Open(model_path));
+  ASSERT_OK_AND_ASSIGN(
+      ModelAssets scoped_assets,
+      ModelAssets::Create(std::make_shared<ScopedFile>(std::move(scoped_file)),
+                          test_dir.string()));
+  EXPECT_FALSE(scoped_assets.IsDirectory());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<MemoryMappedFile> mmf,
+                       InMemoryFile::Create("content"));
+  ASSERT_OK_AND_ASSIGN(ModelAssets mmf_assets,
+                       ModelAssets::Create(std::move(mmf), test_dir.string()));
+  EXPECT_FALSE(mmf_assets.IsDirectory());
+
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileDataStream> data_stream,
+                       FileDataStream::Create(model_path));
+  ASSERT_OK_AND_ASSIGN(ModelAssets stream_assets,
+                       ModelAssets::Create(data_stream));
+  EXPECT_FALSE(stream_assets.IsDirectory());
+}
+
+TEST(LlmExecutorConfigTest, DirectoryWeightAndProgramCachePaths) {
+  const std::filesystem::path root =
+      std::filesystem::path(::testing::TempDir()) / "dir_cache_paths_test";
+  const std::filesystem::path model_dir = root / "my_hf_model";
+  const std::filesystem::path cache_dir = root / "cache";
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  ASSERT_TRUE(std::filesystem::create_directories(model_dir, ec));
+  ASSERT_TRUE(std::filesystem::create_directories(cache_dir, ec));
+  struct ScopedCleanup {
+    std::filesystem::path path;
+    ~ScopedCleanup() {
+      std::error_code cleanup_ec;
+      std::filesystem::remove_all(path, cleanup_ec);
+    }
+  } cleanup{root};
+
+  {
+    std::ofstream ofs(model_dir / "config.json");
+    ofs << R"({"model_type": "qwen3"})";
+  }
+
+  ASSERT_OK_AND_ASSIGN(std::string dir_id,
+                       GetDirectoryCacheIdentifier(model_dir.string()));
+
+  // Both without and with a trailing slash produce the exact same sibling cache
+  // path (never inside `model_dir`).
+  ASSERT_OK_AND_ASSIGN(ModelAssets plain_assets,
+                       ModelAssets::Create(model_dir.string()));
+  ASSERT_OK_AND_ASSIGN(
+      ModelAssets trailing_assets,
+      ModelAssets::Create(absl::StrCat(model_dir.string(), "/")));
+
+  class DirSettings : public ExecutorSettingsBase {
+   public:
+    explicit DirSettings(ModelAssets assets)
+        : ExecutorSettingsBase(std::move(assets)) {}
+  };
+
+  DirSettings plain_settings(plain_assets);
+  DirSettings trailing_settings(trailing_assets);
+
+  ASSERT_OK_AND_ASSIGN(auto plain_wcache,
+                       plain_settings.GetWeightCacheFile(
+                           ".q4_0.xnwc", /*check_and_clean=*/false));
+  ASSERT_OK_AND_ASSIGN(auto trailing_wcache,
+                       trailing_settings.GetWeightCacheFile(
+                           ".q4_0.xnwc", /*check_and_clean=*/false));
+  const std::string expected_sibling =
+      absl::StrCat(model_dir.string(), "_", dir_id, ".q4_0.xnwc");
+  EXPECT_EQ(std::get<std::string>(plain_wcache), expected_sibling);
+  EXPECT_EQ(std::get<std::string>(trailing_wcache), expected_sibling);
+
+  ASSERT_OK_AND_ASSIGN(auto trailing_pcache,
+                       trailing_settings.GetProgramCacheFile(
+                           "_mldrift.bin", /*check_and_clean=*/false));
+  EXPECT_EQ(std::get<std::string>(trailing_pcache),
+            absl::StrCat(model_dir.string(), "_", dir_id, "_mldrift.bin"));
+
+  // With `cache_dir` set, stale cleanup removes only this model's stale caches
+  // and does not delete sibling models with shared name prefixes.
+  trailing_settings.SetCacheDir(cache_dir.string());
+  const std::filesystem::path stale_own =
+      cache_dir / "my_hf_model_dir_0_old.q4_0.xnwc";
+  const std::filesystem::path other_model =
+      cache_dir / "other_model_dir_0_keep.q4_0.xnwc";
+  const std::filesystem::path shared_prefix_dash =
+      cache_dir / "my_hf_model-4b_dir_0_keep.q4_0.xnwc";
+  const std::filesystem::path shared_prefix_under =
+      cache_dir / "my_hf_model_v2_dir_0_keep.q4_0.xnwc";
+  for (const auto& p :
+       {stale_own, other_model, shared_prefix_dash, shared_prefix_under}) {
+    std::ofstream ofs(p);
+    ofs << "cache";
+  }
+  ASSERT_OK_AND_ASSIGN(
+      auto cached_path,
+      trailing_settings.GetWeightCacheFile(".q4_0.xnwc",
+                                           /*check_and_clean=*/true));
+  EXPECT_EQ(std::get<std::string>(cached_path),
+            (cache_dir / absl::StrCat("my_hf_model_", dir_id, ".q4_0.xnwc"))
+                .string());
+  EXPECT_FALSE(FileExists(stale_own.string()));
+  EXPECT_TRUE(FileExists(other_model.string()));
+  EXPECT_TRUE(FileExists(shared_prefix_dash.string()));
+  EXPECT_TRUE(FileExists(shared_prefix_under.string()));
+
+  // Setting `cache_dir` equal to `model_dir` is rejected to prevent writing
+  // caches inside the checkpoint directory.
+  DirSettings same_dir_settings(plain_assets);
+  same_dir_settings.SetCacheDir(model_dir.string());
+  EXPECT_THAT(
+      same_dir_settings.GetWeightCacheFile(".q4_0.xnwc",
+                                           /*check_and_clean=*/false),
+      testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      same_dir_settings.GetProgramCacheFile("_mldrift.bin",
+                                            /*check_and_clean=*/false),
+      testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Root and dot-relative paths have invalid basenames and are rejected.
+  const std::string dot_in_model_dir = absl::StrCat(model_dir.string(), "/.");
+  for (const absl::string_view bad_path :
+       {"/", ".", "./", "..", dot_in_model_dir.c_str()}) {
+    ASSERT_OK_AND_ASSIGN(ModelAssets bad_assets, ModelAssets::Create(bad_path));
+    DirSettings bad_settings(bad_assets);
+    EXPECT_THAT(bad_settings.GetWeightCacheFile(".q4_0.xnwc",
+                                                /*check_and_clean=*/false),
+                testing::status::StatusIs(absl::StatusCode::kInvalidArgument))
+        << bad_path;
+    EXPECT_THAT(bad_settings.GetProgramCacheFile("_mldrift.bin",
+                                                 /*check_and_clean=*/false),
+                testing::status::StatusIs(absl::StatusCode::kInvalidArgument))
+        << bad_path;
+  }
 }
 
 TEST(LlmExecutorConfigTest, GetCacheSuffixValidCpu) {

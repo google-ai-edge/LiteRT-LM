@@ -36,29 +36,9 @@ export interface GpuArtisanConfig extends
 }
 
 /**
- * LiteRT-LM LlmExecutorSettings
+ * LiteRT-LM EngineConfig
  */
-export interface LlmExecutorSettings {
-  /** @deprecated Set `EngineSettings.maxNumTokens` instead. */
-  maxNumTokens?: number;
-  /**
-   * Maximum number of images in a conversation (until the context is reset).
-   * Required for vision input with `Backend.GPU_ARTISAN` models, which reserve
-   * space for this many images' embeddings up front.
-   *
-   * @deprecated Set `EngineSettings.maxNumImages` instead.
-   */
-  maxNumImages?: number;
-  backendConfig?: Partial<CpuConfig>|Partial<GpuConfig>|
-      Partial<GpuArtisanConfig>;
-  samplerBackend?: Backend;
-  advancedSettings?: Partial<AdvancedSettings>;
-}
-
-/**
- * LiteRT-LM EngineSettings
- */
-export interface EngineSettings {
+export interface EngineConfig {
   /** The model: a URL, a `hf://` URI, a `ModelSource`, or the model's data. */
   model: ModelInput;
   /**
@@ -140,7 +120,19 @@ export interface EngineSettings {
    * disabled or when `audioBackend` is `Backend.CPU`.
    */
   audioActivationDataType?: ActivationDataType;
-  mainExecutorSettings?: LlmExecutorSettings;
+  /**
+   * Backend-specific configuration overrides for the main LLM executor.
+   *
+   * Must match the shape for `backend` (`Backend.CPU`, `Backend.GPU`, or
+   * `Backend.GPU_ARTISAN`). Only defined fields are overlaid onto the C++
+   * defaults; unset fields keep the C++ defaults.
+   */
+  backendConfig?: Partial<CpuConfig>|Partial<GpuConfig>|
+      Partial<GpuArtisanConfig>;
+  /** Backend used for token sampling. */
+  samplerBackend?: Backend;
+  /** Advanced executor settings overrides. */
+  advancedSettings?: Partial<AdvancedSettings>;
   benchmarkEnabled?: boolean;
   /**
    * The default speculative decoding (e.g. Multi-Token Prediction (MTP))
@@ -163,19 +155,25 @@ export interface EngineSettings {
   identifyGpuWithWebGl?: boolean;
 }
 
-type OptionalEngineSettingsKeys =
+/** @deprecated Use `EngineConfig` instead. */
+export type EngineSettings = EngineConfig;
+
+type OptionalEngineConfigKeys =
     'activationDataType'|'kvCacheType'|'visionBackend'|
     'visionActivationDataType'|'maxVisionTokensPerImage'|
     'minVisionTokensPerImage'|'audioBackend'|'audioActivationDataType'|
     'speculativeDecodingConfig'|'identifyGpuWithWebGl';
 
 /**
- * EngineSettings with all defaults resolved. Fields that have no default
+ * EngineConfig with all defaults resolved. Fields that have no default
  * (e.g. vision settings when vision is disabled) remain optional.
  */
-export type ResolvedEngineSettings =
-    RecursiveRequired<Omit<EngineSettings, OptionalEngineSettingsKeys|'model'>>&
-    Pick<EngineSettings, OptionalEngineSettingsKeys|'model'>;
+export type ResolvedEngineConfig =
+    RecursiveRequired<Omit<EngineConfig, OptionalEngineConfigKeys|'model'>>&
+    Pick<EngineConfig, OptionalEngineConfigKeys|'model'>;
+
+/** @deprecated Use `ResolvedEngineConfig` instead. */
+export type ResolvedEngineSettings = ResolvedEngineConfig;
 
 function overlayDefined<T extends object>(base: T, overrides: Partial<T>): T {
   const result = {...base};
@@ -189,14 +187,22 @@ function overlayDefined<T extends object>(base: T, overrides: Partial<T>): T {
 }
 
 /**
- * Fills a WasmEngineSettings with the values from a EngineSettings.
+ * Fills a WasmEngineSettings with the values from an EngineConfig.
  */
-export function fillWasmEngineSettingsFromEngineSettings(
-    wasmEngineSettings: WasmEngineSettings, engineSettings: EngineSettings,
+export function fillWasmEngineSettingsFromEngineConfig(
+    wasmEngineSettings: WasmEngineSettings, engineSettings: EngineConfig,
     backend: Backend, wasm = getGlobalLiteRtLm().liteRtLmWasm): void {
   // This function only fills an existing WasmEngineSettings object because
   // constructing the WasmEngineSettings object requires loading the model file,
   // and that is best handled in the Engine class.
+  if ('mainExecutorSettings' in engineSettings &&
+      (engineSettings as {mainExecutorSettings?: unknown})
+          .mainExecutorSettings !== undefined) {
+    console.warn(
+        'EngineConfig.mainExecutorSettings has been removed and is ignored. ' +
+        'Pass maxNumTokens, maxNumImages, samplerBackend, backendConfig, and ' +
+        'advancedSettings as top-level fields on EngineConfig instead.');
+  }
 
   const wasmExecutorSettings =
       wasmEngineSettings.getMutableMainExecutorSettings();
@@ -230,9 +236,7 @@ export function fillWasmEngineSettingsFromEngineSettings(
   }
 
   const requestedKvCacheType = engineSettings.kvCacheType ??
-      (engineSettings.mainExecutorSettings?.backendConfig as
-           Partial<GpuArtisanConfig>|
-       undefined)
+      (engineSettings.backendConfig as Partial<GpuArtisanConfig>|undefined)
           ?.kv_cache_type;
   if (requestedKvCacheType === KvCacheType.INT8 &&
       backend !== Backend.GPU_ARTISAN) {
@@ -240,85 +244,77 @@ export function fillWasmEngineSettingsFromEngineSettings(
         'INT8 KV cache is not supported for this model; continuing with default KV cache.');
   }
 
-  const maxNumTokens = engineSettings.maxNumTokens ??
-      engineSettings.mainExecutorSettings?.maxNumTokens;
-  if (maxNumTokens !== undefined) {
-    wasmExecutorSettings.setMaxNumTokens(maxNumTokens);
+  if (engineSettings.maxNumTokens !== undefined) {
+    wasmExecutorSettings.setMaxNumTokens(engineSettings.maxNumTokens);
   }
-  const maxNumImages = engineSettings.maxNumImages ??
-      engineSettings.mainExecutorSettings?.maxNumImages;
-  if (maxNumImages !== undefined) {
-    wasmExecutorSettings.setMaxNumImages(maxNumImages);
+  if (engineSettings.maxNumImages !== undefined) {
+    wasmExecutorSettings.setMaxNumImages(engineSettings.maxNumImages);
   }
 
-  if (engineSettings.mainExecutorSettings) {
-    const mainExecutorSettings = engineSettings.mainExecutorSettings;
-
-    if (mainExecutorSettings.samplerBackend !== undefined) {
-      wasmExecutorSettings.setSamplerBackend(
-          {value: mainExecutorSettings.samplerBackend});
-    }
-    if (mainExecutorSettings.backendConfig !== undefined) {
-      // Overlay only caller-defined fields onto the C++ default backend config
-      // already initialized on `wasmExecutorSettings`, keeping C++ as the
-      // single source of truth for unset fields.
-      const backendConfig = mainExecutorSettings.backendConfig;
-      if (backend === Backend.CPU) {
-        const baseCpuConfig =
-            unwrapWasmResult(wasmExecutorSettings.getBackendConfigCpu());
-        wasmExecutorSettings.setBackendConfigCpu(
-            overlayDefined(baseCpuConfig, backendConfig as Partial<CpuConfig>));
-      } else if (backend === Backend.GPU) {
-        const baseGpuConfig =
-            unwrapWasmResult(wasmExecutorSettings.getBackendConfigGpu());
-        wasmExecutorSettings.setBackendConfigGpu(
-            overlayDefined(baseGpuConfig, backendConfig as Partial<GpuConfig>));
-      } else if (backend === Backend.GPU_ARTISAN) {
-        const partialGpuArtisanConfig =
-            backendConfig as Partial<GpuArtisanConfig>;
-        const baseGpuArtisanConfig =
-            unwrapWasmResult(wasmExecutorSettings.getBackendConfigGpuArtisan());
-        let loraRanksVec = baseGpuArtisanConfig.supported_lora_ranks;
-        try {
-          if (partialGpuArtisanConfig.supported_lora_ranks !== undefined) {
-            const replacement = new wasm.VectorUint32();
-            const previous = loraRanksVec;
-            loraRanksVec = replacement;
-            previous.delete();
-            fillEmscriptenVector(
-                partialGpuArtisanConfig.supported_lora_ranks, loraRanksVec);
-          }
-          const {
-            supported_lora_ranks: _,
-            kv_cache_type: _kvCacheType,
-            ...scalarOverrides
-          } = partialGpuArtisanConfig;
-          const wasmGpuArtisanConfig: WasmGpuArtisanConfig = {
-            ...overlayDefined(baseGpuArtisanConfig, scalarOverrides),
-            supported_lora_ranks: loraRanksVec,
-            ...(requestedKvCacheType !== undefined ?
-                    {kv_cache_type: {value: requestedKvCacheType}} :
-                    {}),
-          };
-          wasmExecutorSettings.setBackendConfigGpuArtisan(wasmGpuArtisanConfig);
-        } finally {
-          loraRanksVec.delete();
+  if (engineSettings.samplerBackend !== undefined) {
+    wasmExecutorSettings.setSamplerBackend(
+        {value: engineSettings.samplerBackend});
+  }
+  if (engineSettings.backendConfig !== undefined) {
+    // Overlay only caller-defined fields onto the C++ default backend config
+    // already initialized on `wasmExecutorSettings`, keeping C++ as the
+    // single source of truth for unset fields.
+    const backendConfig = engineSettings.backendConfig;
+    if (backend === Backend.CPU) {
+      const baseCpuConfig =
+          unwrapWasmResult(wasmExecutorSettings.getBackendConfigCpu());
+      wasmExecutorSettings.setBackendConfigCpu(
+          overlayDefined(baseCpuConfig, backendConfig as Partial<CpuConfig>));
+    } else if (backend === Backend.GPU) {
+      const baseGpuConfig =
+          unwrapWasmResult(wasmExecutorSettings.getBackendConfigGpu());
+      wasmExecutorSettings.setBackendConfigGpu(
+          overlayDefined(baseGpuConfig, backendConfig as Partial<GpuConfig>));
+    } else if (backend === Backend.GPU_ARTISAN) {
+      const partialGpuArtisanConfig =
+          backendConfig as Partial<GpuArtisanConfig>;
+      const baseGpuArtisanConfig =
+          unwrapWasmResult(wasmExecutorSettings.getBackendConfigGpuArtisan());
+      let loraRanksVec = baseGpuArtisanConfig.supported_lora_ranks;
+      try {
+        if (partialGpuArtisanConfig.supported_lora_ranks !== undefined) {
+          const replacement = new wasm.VectorUint32();
+          const previous = loraRanksVec;
+          loraRanksVec = replacement;
+          previous.delete();
+          fillEmscriptenVector(
+              partialGpuArtisanConfig.supported_lora_ranks, loraRanksVec);
         }
+        const {
+          supported_lora_ranks: _,
+          kv_cache_type: _kvCacheType,
+          ...scalarOverrides
+        } = partialGpuArtisanConfig;
+        const wasmGpuArtisanConfig: WasmGpuArtisanConfig = {
+          ...overlayDefined(baseGpuArtisanConfig, scalarOverrides),
+          supported_lora_ranks: loraRanksVec,
+          ...(requestedKvCacheType !== undefined ?
+                  {kv_cache_type: {value: requestedKvCacheType}} :
+                  {}),
+        };
+        wasmExecutorSettings.setBackendConfigGpuArtisan(wasmGpuArtisanConfig);
+      } finally {
+        loraRanksVec.delete();
       }
     }
-    if (mainExecutorSettings.advancedSettings !== undefined) {
-      // The advanced settings are unset until the engine is created, so fall
-      // back to the C++ defaults.
-      const defaultAdv = wasmExecutorSettings.getAdvancedSettings() ??
-          wasm.createDefaultAdvancedSettings();
-      wasmExecutorSettings.setAdvancedSettings(
-          overlayDefined(defaultAdv, mainExecutorSettings.advancedSettings));
-    }
+  }
+  if (engineSettings.advancedSettings !== undefined) {
+    // The advanced settings are unset until the engine is created, so fall
+    // back to the C++ defaults.
+    const defaultAdv = wasmExecutorSettings.getAdvancedSettings() ??
+        wasm.createDefaultAdvancedSettings();
+    wasmExecutorSettings.setAdvancedSettings(
+        overlayDefined(defaultAdv, engineSettings.advancedSettings));
   }
 
   if (backend === Backend.GPU_ARTISAN &&
       engineSettings.kvCacheType !== undefined &&
-      engineSettings.mainExecutorSettings?.backendConfig === undefined) {
+      engineSettings.backendConfig === undefined) {
     const wasmGpuArtisanConfig =
         unwrapWasmResult(wasmExecutorSettings.getBackendConfigGpuArtisan());
     wasmGpuArtisanConfig.kv_cache_type = {value: engineSettings.kvCacheType};
@@ -334,7 +330,7 @@ export function fillWasmEngineSettingsFromEngineSettings(
 }
 
 /**
- * Converts a WasmEngineSettings to a EngineSettings.
+ * Converts a WasmEngineSettings to a ResolvedEngineConfig.
  *
  * Fields are populated with the WASM object's values, which may be default
  * values if they were not set. Advanced settings that have not been set yet
@@ -343,10 +339,10 @@ export function fillWasmEngineSettingsFromEngineSettings(
  * The returned value omits the `model` field since its TS representation is a
  * URL or stream, which does not match what the WASM object holds.
  */
-export function wasmEngineSettingsToEngineSettings(
+export function wasmEngineSettingsToEngineConfig(
     wasmEngineSettings: WasmEngineSettings,
     wasm = getGlobalLiteRtLm().liteRtLmWasm):
-    Omit<ResolvedEngineSettings, 'model'> {
+    Omit<ResolvedEngineConfig, 'model'> {
   const wasmExecutorSettings =
       wasmEngineSettings.getMutableMainExecutorSettings();
 
@@ -380,12 +376,10 @@ export function wasmEngineSettingsToEngineSettings(
 
   const visionSettings = wasmEngineSettings.getMutableVisionExecutorSettings();
   const audioSettings = wasmEngineSettings.getMutableAudioExecutorSettings();
-  const maxNumTokens = wasmExecutorSettings.getMaxNumTokens();
-  const maxNumImages = wasmExecutorSettings.getMaxNumImages();
   return {
     backend,
-    maxNumTokens,
-    maxNumImages,
+    maxNumTokens: wasmExecutorSettings.getMaxNumTokens(),
+    maxNumImages: wasmExecutorSettings.getMaxNumImages(),
     activationDataType: wasmExecutorSettings.getActivationDataType()?.value,
     visionBackend: wasmEngineSettings.getVisionBackend()?.value,
     visionActivationDataType: visionSettings?.getActivationDataType()?.value,
@@ -393,15 +387,11 @@ export function wasmEngineSettingsToEngineSettings(
     minVisionTokensPerImage: wasmEngineSettings.getMinVisionTokensPerImage(),
     audioBackend: wasmEngineSettings.getAudioBackend()?.value,
     audioActivationDataType: audioSettings?.getActivationDataType()?.value,
-    mainExecutorSettings: {
-      maxNumTokens,
-      maxNumImages,
-      samplerBackend: wasmExecutorSettings.getSamplerBackend().value,
-      backendConfig,
-      advancedSettings: wasmExecutorSettings.getAdvancedSettings() ??
-          wasm.createDefaultAdvancedSettings(),
-    },
-    benchmarkEnabled: false,
+    samplerBackend: wasmExecutorSettings.getSamplerBackend().value,
+    backendConfig,
+    advancedSettings: wasmExecutorSettings.getAdvancedSettings() ??
+        wasm.createDefaultAdvancedSettings(),
+    benchmarkEnabled: wasmEngineSettings.isBenchmarkEnabled(),
     speculativeDecodingConfig: wasmSpeculativeDecodingConfigToConfig(
         wasmEngineSettings.getSpeculativeDecodingConfig()),
   };

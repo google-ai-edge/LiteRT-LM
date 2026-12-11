@@ -100,6 +100,22 @@ class EmbeddingEngineTests: XCTestCase {
     await engine.close()
   }
 
+  func testComputeEmbedding_withoutBackend_returnsNonEmptyEmbedding() async throws {
+    // No backend lets the engine choose its default, which is CPU on iOS and macOS.
+    let config = EmbeddingEngineConfig(modelPath: modelPath)
+    XCTAssertNil(config.backend)
+    let engine = EmbeddingEngine(config: config)
+    try await engine.initialize()
+
+    let response = try await engine.computeEmbedding(
+      contents: [.text("'s")],
+      options: EmbeddingOptions(normalize: true)
+    )
+
+    XCTAssertFalse(response.embedding.isEmpty)
+    await engine.close()
+  }
+
   func testComputeEmbedding_withCpuThreadCount_returnsNonEmptyEmbedding() async throws {
     let config = EmbeddingEngineConfig(
       modelPath: modelPath,

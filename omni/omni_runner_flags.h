@@ -37,7 +37,7 @@
 ABSL_DECLARE_FLAG(std::string, model_name);
 ABSL_DECLARE_FLAG(std::string, model_path);
 ABSL_DECLARE_FLAG(std::string, backend);
-ABSL_DECLARE_FLAG(bool, force_fp32_on_gpu);
+ABSL_DECLARE_FLAG(std::string, gpu_precision);
 ABSL_DECLARE_FLAG(int, num_threads);
 ABSL_DECLARE_FLAG(std::string, cache_dir);
 ABSL_DECLARE_FLAG(std::string, litert_dispatch_lib_dir);

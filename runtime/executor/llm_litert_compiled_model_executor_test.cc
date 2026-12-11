@@ -17,12 +17,15 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>  // NOLINT: Required for path manipulation.
 #include <fstream>
 #include <functional>
+#include <ios>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -44,6 +47,7 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "litert/cc/litert_buffer_ref.h"  // from @litert
 #include "litert/cc/litert_common.h"  // from @litert
 #include "litert/cc/litert_compiled_model.h"  // from @litert
@@ -67,6 +71,8 @@
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_executor_settings_utils.h"
+#include "runtime/executor/llm_litert_mtp_drafter.h"
+#include "runtime/executor/llm_litert_verifier.h"
 #include "runtime/executor/run_options_test_util.h"
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/proto/llm_metadata.pb.h"
@@ -76,6 +82,7 @@
 #include "runtime/util/scoped_file.h"
 #include "runtime/util/status_macros.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
+#include "tflite/schema/schema_generated.h"  // from @litert
 
 namespace litert::lm {
 namespace {
@@ -83,6 +90,7 @@ namespace {
 using ::testing::Contains;
 using ::testing::Each;
 using ::testing::FloatNear;
+using ::testing::HasSubstr;
 using ::testing::Ne;
 using ::testing::Pointwise;
 using ::testing::status::IsOkAndHolds;
@@ -712,6 +720,270 @@ class FakeInvalidTokenSampler : public Sampler {
     return absl::OkStatus();
   }
 };
+
+// Keep the checksum model's operators and KV state. Give its signatures float
+// masks that can be inspected independently of the CPU kernels' boolean input.
+std::vector<uint8_t> PrecisionTestModel(bool drafter, bool local_mask) {
+  auto path = std::filesystem::path(::testing::SrcDir()) /
+              "litert_lm/runtime/testdata/checksum_fake_lm.tflite";
+  std::ifstream file(path, std::ios::binary);
+  std::vector<uint8_t> bytes(std::istreambuf_iterator<char>(file), {});
+  if (bytes.empty()) return {};
+  std::unique_ptr<tflite::ModelT> model(
+      tflite::GetModel(bytes.data())->UnPack());
+  if (drafter) {
+    auto& signatures = model->signature_defs;
+    signatures.erase(std::remove_if(signatures.begin(), signatures.end(),
+                                    [](const auto& signature) {
+                                      return signature->signature_key !=
+                                             "decode";
+                                    }),
+                     signatures.end());
+  }
+  for (auto& sig : model->signature_defs) {
+    auto& graph = *model->subgraphs.at(sig->subgraph_index);
+    auto mask =
+        std::find_if(sig->inputs.begin(), sig->inputs.end(),
+                     [](const auto& input) { return input->name == "mask"; });
+    auto old_index = (*mask)->tensor_index;
+    auto& old_mask = *graph.tensors.at(old_index);
+    auto constant = std::make_unique<tflite::BufferT>();
+    const auto dims = old_mask.shape;
+    constant->data.assign(dims.at(0) * dims.at(1) * dims.at(2) * dims.at(3), 1);
+    old_mask.buffer = model->buffers.size();
+    model->buffers.push_back(std::move(constant));
+    auto add_tensor = [&](std::string name, std::vector<int32_t> shape) {
+      auto tensor = std::make_unique<tflite::TensorT>();
+      tensor->name = name;
+      tensor->type = tflite::TensorType_FLOAT32;
+      tensor->shape = std::move(shape);
+      graph.tensors.push_back(std::move(tensor));
+      auto mapping = std::make_unique<tflite::TensorMapT>();
+      mapping->name = name;
+      mapping->tensor_index = graph.tensors.size() - 1;
+      return mapping;
+    };
+    auto float_mask = add_tensor("mask", dims);
+    std::replace(graph.inputs.begin(), graph.inputs.end(),
+                 static_cast<int32_t>(old_index),
+                 static_cast<int32_t>(float_mask->tensor_index));
+    *mask = std::move(float_mask);
+    if (local_mask) {
+      auto local = add_tensor("local_mask", dims);
+      graph.inputs.push_back(local->tensor_index);
+      sig->inputs.push_back(std::move(local));
+    }
+    if (drafter || sig->signature_key == "verify") {
+      auto output =
+          add_tensor(drafter ? "projected_activations" : "activations",
+                     {1, dims.at(1), 1});
+      auto zeros = std::make_unique<tflite::BufferT>();
+      zeros->data.resize(dims.at(1) * sizeof(float));
+      graph.tensors.back()->buffer = model->buffers.size();
+      model->buffers.push_back(std::move(zeros));
+      graph.outputs.push_back(output->tensor_index);
+      sig->outputs.push_back(std::move(output));
+    }
+  }
+  flatbuffers::FlatBufferBuilder builder;
+  tflite::FinishModelBuffer(builder, tflite::Model::Pack(builder, model.get()));
+  return {builder.GetBufferPointer(),
+          builder.GetBufferPointer() + builder.GetSize()};
+}
+
+struct RecordedSampler {
+  ActivationDataType sampler_type;
+  ElementType logits_type;
+  TensorBuffer mask;
+  std::optional<TensorBuffer> local_mask;
+};
+
+class GpuPrecisionTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+    env_.emplace(std::move(env));
+  }
+
+  absl::StatusOr<LlmExecutorSettings> Settings(const std::string& preference,
+                                               Backend sampler_backend) {
+    ABSL_ASSIGN_OR_RETURN(auto assets, ModelAssets::Create("precision_test"));
+    ABSL_ASSIGN_OR_RETURN(
+        auto settings, LlmExecutorSettings::CreateDefault(assets, Backend::GPU,
+                                                          sampler_backend));
+    settings.SetCacheDir(":nocache");
+    settings.SetMaxNumTokens(32);
+    ABSL_RETURN_IF_ERROR(settings.ApplyActivationPreference(preference));
+    settings.SetSamplerFactoryForTesting(
+        [this](ActivationDataType type, const TensorBuffer& logits,
+               const auto& inputs) -> std::unique_ptr<Sampler> {
+      auto tensor_type = logits.TensorType();
+      auto mask = inputs.at("mask").Duplicate();
+      EXPECT_TRUE(tensor_type);
+      EXPECT_TRUE(mask);
+      if (tensor_type && mask) {
+        RecordedSampler sample{type, tensor_type->ElementType(),
+                               std::move(*mask), std::nullopt};
+        if (auto local = inputs.find("local_mask"); local != inputs.end()) {
+          auto copy = local->second.Duplicate();
+          EXPECT_TRUE(copy);
+          if (copy) sample.local_mask.emplace(std::move(*copy));
+        }
+        samples_.push_back(std::move(sample));
+      }
+      return std::make_unique<FakeInvalidTokenSampler>();
+    });
+    return settings;
+  }
+
+  void CreateStatic(const std::string& preference, Backend sampler_backend) {
+    executor_.reset();
+    samples_.clear();
+    bytes_ = PrecisionTestModel(false, false);
+    ASSERT_FALSE(bytes_.empty());
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto model, CompiledModel::Create(
+                        *env_, BufferRef<uint8_t>(bytes_.data(), bytes_.size()),
+                        HwAccelerators::kCpu));
+    ASSERT_OK_AND_ASSIGN(auto settings, Settings(preference, sampler_backend));
+    ASSERT_OK_AND_ASSIGN(
+        executor_,
+        LlmLiteRtCompiledModelExecutorStatic::Create(
+            settings, *env_, std::make_unique<CompiledModel>(std::move(model)),
+            nullptr));
+    ASSERT_OK(executor_->Prefill(MakeTextInputs({1, 2})));
+    // The CPU fixture supplies real buffer requirements. Stop after input
+    // preparation, before CPU inference writes a native result to half logits.
+    ASSERT_OK(executor_->SetRunOptions(
+        FailingRunOptionsFactory(absl::CancelledError("inputs prepared"))));
+  }
+
+  void CheckMask(const TensorBuffer& buffer, float value) {
+    LITERT_ASSERT_OK_AND_ASSIGN(auto mask, CopyFromTensorBuffer<float>(buffer));
+    ASSERT_GT(mask.size(), 63);
+    EXPECT_EQ(mask[63], value);
+  }
+
+  void CheckDecode(const std::string& preference, Backend sampler_backend,
+                   ActivationDataType type, float value) {
+    ASSERT_NO_FATAL_FAILURE(CreateStatic(preference, sampler_backend));
+    ASSERT_TRUE(samples_.empty());
+    ASSERT_OK(executor_->InitializeSampler());
+    ASSERT_EQ(samples_.size(), 1);
+    EXPECT_EQ(samples_[0].sampler_type, type);
+    const auto expected_logits = type == ActivationDataType::FLOAT16
+                                     ? ElementType::Float16
+                                     : ElementType::Float32;
+    EXPECT_EQ(samples_[0].logits_type, expected_logits);
+    EXPECT_THAT(executor_->DecodeLogits(MakeTextInputs({3})),
+                StatusIs(absl::StatusCode::kCancelled));
+    CheckMask(samples_[0].mask, value);
+  }
+
+  static constexpr float kLegacyMask =
+      -0.7f * std::numeric_limits<float>::max();
+  std::optional<Environment> env_;
+  std::vector<uint8_t> bytes_;
+  std::vector<RecordedSampler> samples_;
+  std::unique_ptr<LlmLiteRtCompiledModelExecutorStatic> executor_;
+};
+
+TEST_F(GpuPrecisionTest, LegacyMixedGpuKeepsNativeLogitsAndMask) {
+  CheckDecode("fp32_fp16", Backend::GPU, ActivationDataType::FLOAT32,
+              kLegacyMask);
+}
+
+TEST_F(GpuPrecisionTest, Fp32AccumGpuSamplerUsesAllocatedLogitsType) {
+  ASSERT_NO_FATAL_FAILURE(CheckDecode("fp16_fp32_accum", Backend::GPU,
+                                      ActivationDataType::FLOAT16, -45824.0f));
+  ASSERT_OK_AND_ASSIGN(auto config, executor_->GetRuntimeConfig());
+  auto& params = config.sampler_params.emplace();
+  params.set_type(proto::SamplerParameters::TOP_P);
+  params.set_k(4);
+  params.set_p(1.0f);
+  params.set_temperature(1.0f);
+  ASSERT_OK(executor_->UpdateRuntimeConfig(config));
+  ASSERT_EQ(samples_.size(), 2);
+  EXPECT_EQ(samples_[1].sampler_type, ActivationDataType::FLOAT16);
+  EXPECT_EQ(samples_[1].logits_type, ElementType::Float16);
+
+  ASSERT_NO_FATAL_FAILURE(CreateStatic("fp16_fp32_accum", Backend::GPU));
+  ASSERT_TRUE(samples_.empty());
+  EXPECT_THAT(executor_->VerifyDraft({3}, ExecutorDecodeParams()),
+              StatusIs(absl::StatusCode::kCancelled));
+  ASSERT_GE(samples_.size(), 2);
+  EXPECT_EQ(samples_.front().sampler_type, ActivationDataType::FLOAT16);
+  EXPECT_EQ(samples_.front().logits_type, ElementType::Float16);
+}
+
+TEST_F(GpuPrecisionTest, Fp32AccumCpuSamplerKeepsNativeLogits) {
+  ASSERT_NO_FATAL_FAILURE(CheckDecode("fp16_fp32_accum", Backend::CPU,
+                                      ActivationDataType::FLOAT32, -45824.0f));
+  CheckDecode("fp16", Backend::GPU, ActivationDataType::FLOAT16, -45824.0f);
+}
+
+TEST_F(GpuPrecisionTest, Fp32AccumSpeculativeLogitsMatchTheirSamplers) {
+  const auto base_bytes = PrecisionTestModel(false, true);
+  const auto draft_bytes = PrecisionTestModel(true, true);
+  ASSERT_FALSE(base_bytes.empty());
+  ASSERT_FALSE(draft_bytes.empty());
+  BufferRef<uint8_t> base_buffer(base_bytes.data(), base_bytes.size());
+  LITERT_ASSERT_OK_AND_ASSIGN(auto desc, Model::CreateFromBuffer(base_buffer));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto base,
+      CompiledModel::Create(*env_, base_buffer, HwAccelerators::kCpu));
+  ASSERT_OK_AND_ASSIGN(
+      auto state,
+      LitertState::Create(*env_, base, "prefill_8", nullptr,
+                          LitertState::AllocationPolicy::kInplace, 1));
+  auto path =
+      std::filesystem::path(::testing::SrcDir()) / kDummyEmbedderModelPath;
+  LITERT_ASSERT_OK_AND_ASSIGN(auto embedder,
+                              Model::CreateFromFile(path.string()));
+  ASSERT_OK_AND_ASSIGN(
+      auto lookup, EmbeddingLookupManager::Create(
+                       *env_, &embedder, /*fully_supports_multi_modal=*/false));
+
+  for (std::string preference : {"fp32_fp16", "fp16", "fp16_fp32_accum"}) {
+    SCOPED_TRACE(preference);
+    samples_.clear();
+    ASSERT_OK_AND_ASSIGN(auto settings, Settings(preference, Backend::GPU));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto draft,
+        CompiledModel::Create(
+            *env_, BufferRef<uint8_t>(draft_bytes.data(), draft_bytes.size()),
+            HwAccelerators::kCpu));
+    ASSERT_OK_AND_ASSIGN(auto drafter, LlmLiteRtMtpDrafter::Create(
+                                           *env_, std::move(draft), settings,
+                                           base, desc, *lookup));
+    ASSERT_EQ(samples_.size(), 2);  // The nested verifier, then the drafter.
+    // A negative token stops the embedding lookup after drafter mask filling.
+    EXPECT_THAT(drafter->Draft(1, -1, std::nullopt, *state, nullptr),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         ::testing::HasSubstr("Multimodal embeddings")));
+    ASSERT_OK_AND_ASSIGN(
+        auto verifier,
+        LlmLiteRtVerifier::Create(
+            *env_, base, "verify", settings, nullptr, nullptr, nullptr,
+            [](absl::string_view, auto&, auto&) { return absl::OkStatus(); }));
+    ASSERT_OK_AND_ASSIGN(auto buffers, state->GetStateBuffers(base, "verify"));
+    ASSERT_OK(verifier->Run(0, {1}, buffers));
+    ASSERT_EQ(samples_.size(), 3);
+    for (const auto& sample : samples_) {
+      bool half = preference != "fp32_fp16";
+      EXPECT_EQ(sample.sampler_type, half ? ActivationDataType::FLOAT16
+                                          : ActivationDataType::FLOAT32);
+      EXPECT_EQ(sample.logits_type,
+                half ? ElementType::Float16 : ElementType::Float32);
+    }
+    float value = preference == "fp16_fp32_accum" ? -45824.0f : kLegacyMask;
+    for (size_t i : {1, 2}) {
+      CheckMask(samples_[i].mask, value);
+      ASSERT_TRUE(samples_[i].local_mask.has_value());
+      CheckMask(*samples_[i].local_mask, value);
+    }
+  }
+}
 
 class FakeSamplerWithInputHandling : public Sampler {
  public:
@@ -2391,6 +2663,194 @@ CreateDynamicExecutor(Environment& env, absl::string_view model_path,
                         LlmLiteRtCompiledModelExecutorDynamic::Create(
                             executor_settings, env, *model_resources));
   return std::make_pair(std::move(model_resources), std::move(executor));
+}
+
+TEST(LlmLiteRtCompiledModelExecutorDynamicTest, RejectsFp32AccumOnGpu) {
+  auto path =
+      std::filesystem::path(::testing::SrcDir()) / kTestDynamicModelPath;
+  ASSERT_OK_AND_ASSIGN(auto resources,
+                       CreateExecutorModelResourcesLitertLm(path.string()));
+  ASSERT_OK_AND_ASSIGN(auto assets, ModelAssets::Create(path.string()));
+  ASSERT_OK_AND_ASSIGN(
+      auto settings, LlmExecutorSettings::CreateDefault(assets, Backend::GPU));
+  ASSERT_OK(settings.ApplyActivationPreference("fp16_fp32_accum"));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+  auto unsupported = StatusIs(absl::StatusCode::kUnimplemented,
+                              ::testing::HasSubstr("fp16_fp32_accum"));
+  EXPECT_THAT(
+      LlmLiteRtCompiledModelExecutorDynamic::Create(settings, env, *resources),
+      unsupported);
+  ASSERT_OK_AND_ASSIGN(auto bytes,
+                       resources->GetTFLiteModelBuffer(
+                           proto::LlmMetadata::TF_LITE_PREFILL_DECODE));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto compiled,
+      CompiledModel::Create(
+          env,
+          BufferRef<uint8_t>(reinterpret_cast<const uint8_t*>(bytes.data()),
+                             bytes.size()),
+          HwAccelerators::kCpu));
+  EXPECT_THAT(
+      LlmLiteRtCompiledModelExecutorDynamic::Create(
+          settings, env, std::make_unique<CompiledModel>(std::move(compiled)),
+          resources.get()),
+      unsupported);
+}
+
+// ModelResourcesLitertLm that reports a TFLiteWeights section for the model,
+// with configurable GetWeightsSectionOffset() and GetScopedFile() results, so
+// that SetExternalWeightOptions() takes its external weights path. The
+// by-name GetTFLiteModelBuffer() returns UNIMPLEMENTED so that external weight
+// resolution falls back to the model's own "tflite_weights" group.
+class ExternalWeightsModelResources : public ModelResourcesLitertLm {
+ public:
+  static absl::StatusOr<std::unique_ptr<ExternalWeightsModelResources>> Create(
+      absl::string_view model_path) {
+    ABSL_ASSIGN_OR_RETURN(auto scoped_file, ScopedFile::Open(model_path));
+    ABSL_ASSIGN_OR_RETURN(auto loader,
+                          LitertLmLoader::Create(std::move(scoped_file)));
+    return absl::WrapUnique(
+        new ExternalWeightsModelResources(std::move(loader)));
+  }
+
+  void set_weights_section_offset(
+      absl::StatusOr<std::pair<size_t, size_t>> weights_section_offset) {
+    weights_section_offset_ = std::move(weights_section_offset);
+  }
+
+  void set_scoped_file_status(absl::Status scoped_file_status) {
+    scoped_file_status_ = std::move(scoped_file_status);
+  }
+
+  int get_scoped_file_call_count() const { return get_scoped_file_call_count_; }
+
+  using ModelResourcesLitertLm::GetTFLiteModelBuffer;
+  using ModelResourcesLitertLm::GetWeightsSectionOffset;
+
+  // ModelResourcesLitertLm forwards the enum overload to the by-name one, so
+  // call the base implementation directly to keep serving the real model
+  // buffer, e.g. for the SDPA op detection in CreateCompilationOptions().
+  absl::StatusOr<absl::string_view> GetTFLiteModelBuffer(
+      proto::LlmMetadata::TfLiteModelType model_type) override {
+    return ModelResourcesLitertLm::GetTFLiteModelBuffer(
+        TfLiteModelTypeToWireString(model_type));
+  }
+
+  absl::StatusOr<absl::string_view> GetTFLiteModelBuffer(
+      absl::string_view model_type_str) override {
+    return absl::UnimplementedError("GetTFLiteModelBuffer not implemented.");
+  }
+
+  absl::StatusOr<std::reference_wrapper<ScopedFile>> GetScopedFile() override {
+    ++get_scoped_file_call_count_;
+    if (!scoped_file_status_.ok()) {
+      return scoped_file_status_;
+    }
+    return ModelResourcesLitertLm::GetScopedFile();
+  }
+
+  absl::StatusOr<std::pair<size_t, size_t>> GetWeightsSectionOffset(
+      absl::string_view model_type_str) override {
+    return weights_section_offset_;
+  }
+
+ private:
+  explicit ExternalWeightsModelResources(
+      std::unique_ptr<LitertLmLoader> litert_lm_loader)
+      : ModelResourcesLitertLm(std::move(litert_lm_loader),
+                               /*enable_file_backed_model_loading=*/false) {}
+
+  absl::StatusOr<std::pair<size_t, size_t>> weights_section_offset_ =
+      absl::NotFoundError("No TFLiteWeights section.");
+  absl::Status scoped_file_status_;
+  int get_scoped_file_call_count_ = 0;
+};
+
+// Creates CPU executor settings for the dynamic test model at `model_path`.
+absl::StatusOr<LlmExecutorSettings> CreateDynamicExecutorSettings(
+    const std::filesystem::path& model_path) {
+  ABSL_ASSIGN_OR_RETURN(auto model_assets,
+                        ModelAssets::Create(model_path.string()));
+  ABSL_ASSIGN_OR_RETURN(
+      auto executor_settings,
+      LlmExecutorSettings::CreateDefault(model_assets, Backend::CPU));
+  executor_settings.SetCacheDir(":nocache");
+  executor_settings.SetMaxNumTokens(kMaxNumTokens);
+  CpuConfig config;
+  config.number_of_threads = kNumThreads;
+  config.kv_increment_size = 8;
+  config.prefill_chunk_size = -1;
+  executor_settings.SetBackendConfig(config);
+  return executor_settings;
+}
+
+TEST(LlmLiteRtCompiledModelExecutorDynamicTest,
+     CreateExecutorTest_BindsExternalWeights) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) / kTestDynamicModelPath;
+  ASSERT_OK_AND_ASSIGN(
+      auto model_resources,
+      ExternalWeightsModelResources::Create(model_path.string()));
+  // The test model references no external buffers, so any section in the file
+  // is accepted.
+  model_resources->set_weights_section_offset(std::make_pair(0, 16));
+  ASSERT_OK_AND_ASSIGN(auto executor_settings,
+                       CreateDynamicExecutorSettings(model_path));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, Environment::Create(std::vector<Environment::Option>()));
+
+  ASSERT_OK_AND_ASSIGN(auto executor,
+                       LlmLiteRtCompiledModelExecutorDynamic::Create(
+                           executor_settings, env, *model_resources));
+  ASSERT_NE(executor, nullptr);
+  // The external weights file is fetched only to bind the TFLiteWeights
+  // section to the compilation options.
+  EXPECT_EQ(model_resources->get_scoped_file_call_count(), 1);
+  EXPECT_OK(executor->Prefill(MakeTextInputs({1, 2, 0})));
+}
+
+TEST(LlmLiteRtCompiledModelExecutorDynamicTest,
+     CreateExecutorTest_ExternalWeightsSectionErrorIsPropagated) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) / kTestDynamicModelPath;
+  ASSERT_OK_AND_ASSIGN(
+      auto model_resources,
+      ExternalWeightsModelResources::Create(model_path.string()));
+  model_resources->set_weights_section_offset(
+      absl::DataLossError("Invalid TFLiteWeights section."));
+  ASSERT_OK_AND_ASSIGN(auto executor_settings,
+                       CreateDynamicExecutorSettings(model_path));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, Environment::Create(std::vector<Environment::Option>()));
+
+  EXPECT_THAT(LlmLiteRtCompiledModelExecutorDynamic::Create(
+                  executor_settings, env, *model_resources),
+              StatusIs(absl::StatusCode::kDataLoss,
+                       HasSubstr("Invalid TFLiteWeights section.")));
+  EXPECT_EQ(model_resources->get_scoped_file_call_count(), 0);
+}
+
+TEST(LlmLiteRtCompiledModelExecutorDynamicTest,
+     CreateExecutorTest_ExternalWeightsScopedFileErrorIsPropagated) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) / kTestDynamicModelPath;
+  ASSERT_OK_AND_ASSIGN(
+      auto model_resources,
+      ExternalWeightsModelResources::Create(model_path.string()));
+  model_resources->set_weights_section_offset(std::make_pair(0, 16));
+  model_resources->set_scoped_file_status(
+      absl::NotFoundError("Failed to open tflite_weights."));
+  ASSERT_OK_AND_ASSIGN(auto executor_settings,
+                       CreateDynamicExecutorSettings(model_path));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, Environment::Create(std::vector<Environment::Option>()));
+
+  // NOT_FOUND round-trips through the LiteRT status in LITERT_ASSIGN_OR_RETURN.
+  EXPECT_THAT(LlmLiteRtCompiledModelExecutorDynamic::Create(
+                  executor_settings, env, *model_resources),
+              StatusIs(absl::StatusCode::kNotFound,
+                       HasSubstr("Failed to open tflite_weights.")));
+  EXPECT_EQ(model_resources->get_scoped_file_call_count(), 1);
 }
 
 TEST(LlmLiteRtCompiledModelExecutorDynamicTest,

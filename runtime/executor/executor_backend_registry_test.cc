@@ -186,6 +186,81 @@ TEST(ModelResourcesRegistryTest, DynamicFileFormatRegistrationAndLookup) {
   EXPECT_NE(mm_resources, nullptr);
 }
 
+TEST(ModelResourcesRegistryTest, PredicateRegistrationAndLookup) {
+  ModelResourcesRegistry registry;
+  auto creator = [](const ModelAssets&)
+      -> absl::StatusOr<std::unique_ptr<ModelResources>> {
+    return std::make_unique<StubModelResources>();
+  };
+  auto matcher = [](const ModelAssets& assets) {
+    return assets.GetPath().value_or("") == "/tmp/special_dir";
+  };
+
+  EXPECT_THAT(registry.TryRegister("", matcher, creator),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(registry.TryRegister(".dotted", matcher, creator),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(registry.TryRegister("custom_dir", nullptr, creator),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(registry.TryRegister("custom_dir", matcher, nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  ASSERT_OK(registry.TryRegister("custom_dir", matcher, creator));
+  EXPECT_THAT(registry.TryRegister("CUSTOM_DIR", matcher, creator),
+              StatusIs(absl::StatusCode::kAlreadyExists));
+  // Cross-namespace collision: extension ".custom_dir" collides with format
+  // "custom_dir", and format "my_ext" collides with extension ".my_ext".
+  EXPECT_THAT(registry.TryRegister(".custom_dir", creator),
+              StatusIs(absl::StatusCode::kAlreadyExists));
+  ASSERT_OK(registry.TryRegister(".my_ext", creator));
+  EXPECT_THAT(registry.TryRegister("my_ext", matcher, creator),
+              StatusIs(absl::StatusCode::kAlreadyExists));
+
+  // Invalid Register() calls are ignored rather than corrupting registry state.
+  registry.Register("", matcher, creator);
+  registry.Register(".bad_format", matcher, creator);
+  registry.Register("null_matcher", nullptr, creator);
+  registry.Register("null_creator", matcher, nullptr);
+  EXPECT_FALSE(registry.IsRegistered(".bad_format"));
+  EXPECT_FALSE(registry.IsRegistered("null_matcher"));
+  EXPECT_FALSE(registry.IsRegistered("null_creator"));
+
+  EXPECT_TRUE(registry.IsRegistered("custom_dir"));
+  EXPECT_TRUE(registry.IsRegistered("CUSTOM_DIR"));
+  EXPECT_FALSE(registry.IsRegistered(".custom_dir"));
+
+  ASSERT_OK_AND_ASSIGN(auto matching_assets,
+                       ModelAssets::Create("/tmp/special_dir"));
+  ASSERT_OK_AND_ASSIGN(auto other_assets,
+                       ModelAssets::Create("/tmp/other_dir"));
+  EXPECT_TRUE(registry.CanLoad(matching_assets));
+  EXPECT_FALSE(registry.CanLoad(other_assets));
+
+  ASSERT_OK_AND_ASSIGN(auto resources, registry.Create(matching_assets));
+  EXPECT_NE(resources, nullptr);
+  ASSERT_OK_AND_ASSIGN(auto explicit_resources,
+                       registry.Create("custom_dir", matching_assets));
+  EXPECT_NE(explicit_resources, nullptr);
+
+  // Register() overwrites an existing predicate entry and accepts move-only
+  // matchers via absl::AnyInvocable.
+  auto expected_path = std::make_unique<std::string>("/tmp/other_dir");
+  registry.Register(
+      "custom_dir",
+      [expected = std::move(expected_path)](const ModelAssets& assets) {
+        return assets.GetPath().value_or("") == *expected;
+      },
+      creator);
+  EXPECT_FALSE(registry.CanLoad(matching_assets));
+  EXPECT_TRUE(registry.CanLoad(other_assets));
+
+  ASSERT_OK(registry.Unregister("custom_dir"));
+  EXPECT_FALSE(registry.IsRegistered("custom_dir"));
+  EXPECT_FALSE(registry.CanLoad(other_assets));
+  EXPECT_THAT(registry.Unregister("custom_dir"),
+              StatusIs(absl::StatusCode::kNotFound));
+}
+
 class ValidatingStubExecutor : public LlmExecutor {
  public:
   absl::string_view ExecutorBackendName() const override {

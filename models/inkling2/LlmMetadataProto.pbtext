@@ -1,0 +1,160 @@
+# proto-file: runtime/proto/llm_metadata.proto
+# proto-message: LlmMetadata
+
+stop_tokens {
+  token_str: "<|content_model_end_sampling|>"
+}
+# Used to pad unused trailing slots in fixed-size prefill input buffers so
+# stateful short-convolution layers mask out pad positions cleanly.
+pad_token {
+  token_str: "<|endoftext|>"
+}
+# generation_config.json specifies do_sample=true, temperature=1.0 (no top_k/top_p).
+sampler_params {
+  type: TOP_P
+  k: 64
+  p: 0.95
+  temperature: 1.0
+}
+max_num_tokens: 4096
+llm_model_type {
+  generic_model {
+  }
+}
+supports_thinking: true
+supports_function_calling: true
+tool_call_config {
+  fence_start: "<|message_model|>"
+  fence_end: "<|end_message|>"
+  json_syntax {
+    payload_marker: "<|content_invoke_tool_json|>"
+  }
+}
+text_content_config {
+  start: "<|message_model|><|content_text|>"
+  end: "<|end_message|>"
+}
+jinja_prompt_template:
+  "{%- set role_token = {\n"
+  "    'user': '<|message_user|>',\n"
+  "    'assistant': '<|message_model|>',\n"
+  "    'system': '<|message_system|>',\n"
+  "    'tool': '<|message_tool|>'\n"
+  "} -%}\n"
+  "\n"
+  "{%- macro emit_thinking_effort() -%}\n"
+  "    {%- if enable_thinking | default(true) -%}\n"
+  "        {{- '<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>' -}}\n"
+  "    {%- else -%}\n"
+  "        {{- '<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>' -}}\n"
+  "    {%- endif -%}\n"
+  "{%- endmacro -%}\n"
+  "\n"
+  "{%- macro format_content(content, role, msg_name='', skip_empty_text=false) -%}\n"
+  "    {%- set rtok = role_token[role] ~ msg_name -%}\n"
+  "    {%- if content is string -%}\n"
+  "        {%- if content or not skip_empty_text -%}\n"
+  "            {{- rtok ~ '<|content_text|>' ~ content ~ '<|end_message|>' -}}\n"
+  "        {%- endif -%}\n"
+  "    {%- elif content is sequence and content is not string -%}\n"
+  "        {%- for part in content -%}\n"
+  "            {%- if part is string -%}\n"
+  "                {%- if part or not skip_empty_text -%}\n"
+  "                    {{- rtok ~ '<|content_text|>' ~ part ~ '<|end_message|>' -}}\n"
+  "                {%- endif -%}\n"
+  "            {%- elif part['type'] == 'tool_response' -%}\n"
+  "                {%- if role != 'tool' -%}\n"
+  "                    {{- raise_exception('Tool response content is only supported for tool messages') -}}\n"
+  "                {%- endif -%}\n"
+  "                {%- set tool_name = part['name'] if 'name' in part and part['name'] else msg_name -%}\n"
+  "                {%- set resp = part['response'] -%}\n"
+  "                {%- set resp_str = (resp | tojson) if (resp is mapping or (resp is sequence and resp is not string)) else (resp | string) -%}\n"
+  "                {{- '<|message_tool|>' ~ tool_name ~ '<|content_text|>' ~ resp_str ~ '<|end_message|>' -}}\n"
+  "            {%- elif 'type' not in part or part['type'] == 'text' -%}\n"
+  "                {%- set text_part = part['text'] if 'text' in part and part['text'] is string else '' -%}\n"
+  "                {%- if text_part or not skip_empty_text -%}\n"
+  "                    {{- rtok ~ '<|content_text|>' ~ text_part ~ '<|end_message|>' -}}\n"
+  "                {%- endif -%}\n"
+  "            {%- elif part['type'] == 'image' -%}\n"
+  "                {%- if role not in ('user', 'tool') -%}\n"
+  "                    {{- raise_exception('Image content is only supported for user and tool messages') -}}\n"
+  "                {%- endif -%}\n"
+  "                {{- rtok ~ '<|content_image|><|unused_200054|><|end_message|>' -}}\n"
+  "            {%- elif part['type'] in ('audio', 'video') -%}\n"
+  "                {{- raise_exception('Inkling 2 does not accept ' ~ part['type'] ~ ' input') -}}\n"
+  "            {%- else -%}\n"
+  "                {{- raise_exception('Unsupported content part type: ' ~ part['type']) -}}\n"
+  "            {%- endif -%}\n"
+  "        {%- endfor -%}\n"
+  "    {%- endif -%}\n"
+  "{%- endmacro -%}\n"
+  "\n"
+  "{%- if tools -%}\n"
+  "    {{- '<|message_system|>tool_declare<|content_xml|>[' -}}\n"
+  "    {%- for tool in tools -%}\n"
+  "        {%- set fn = tool['function'] if 'function' in tool else tool -%}\n"
+  "        {%- set spec = {\n"
+  "            'description': (fn['description'] if 'description' in fn and fn['description'] else ''),\n"
+  "            'name': fn['name'],\n"
+  "            'parameters': (fn['parameters'] if 'parameters' in fn and fn['parameters'] else {}),\n"
+  "            'type': (tool['type'] if 'type' in tool and tool['type'] else 'function'),\n"
+  "        } -%}\n"
+  "        {{- spec | tojson -}}\n"
+  "        {%- if not loop.last -%},{%- endif -%}\n"
+  "    {%- endfor -%}\n"
+  "    {{- ']<|end_message|>' -}}\n"
+  "{%- endif -%}\n"
+  "\n"
+  "{%- set state = namespace(effort_emitted=false) -%}\n"
+  "{%- for message in messages -%}\n"
+  "    {%- set role = message['role'] -%}\n"
+  "    {%- if role not in role_token -%}\n"
+  "        {{- raise_exception('Unknown message role: ' ~ role) -}}\n"
+  "    {%- endif -%}\n"
+  "    {%- if not state.effort_emitted and role != 'system' -%}\n"
+  "        {{- emit_thinking_effort() -}}\n"
+  "        {%- set state.effort_emitted = true -%}\n"
+  "    {%- endif -%}\n"
+  "    {%- set msg_name = message['name'] if 'name' in message and message['name'] else '' -%}\n"
+  "    {%- set has_tool_calls = role == 'assistant' and 'tool_calls' in message and message['tool_calls'] -%}\n"
+  "    {%- if 'content' in message and message['content'] -%}\n"
+  "        {{- format_content(message['content'], role, msg_name, has_tool_calls) -}}\n"
+  "    {%- endif -%}\n"
+  "    {%- if has_tool_calls -%}\n"
+  "        {%- for tc in message['tool_calls'] -%}\n"
+  "            {%- set fn = tc['function'] if 'function' in tc else tc -%}\n"
+  "            {%- set args = fn['arguments'] if 'arguments' in fn and fn['arguments'] is not none else {} -%}\n"
+  "            {{- '<|message_model|>' ~ fn['name'] ~ '<|content_invoke_tool_json|>{\"name\":' ~ (fn['name'] | tojson) ~ ',\"args\":' -}}\n"
+  "            {%- if args is string -%}\n"
+  "                {{- args if args else '{}' -}}\n"
+  "            {%- elif args is mapping -%}\n"
+  "                {{- '{' -}}\n"
+  "                {%- for key, value in args | dictsort -%}\n"
+  "                    {{- (key | tojson) ~ ':' ~ (value | tojson) -}}\n"
+  "                    {%- if not loop.last -%},{%- endif -%}\n"
+  "                {%- endfor -%}\n"
+  "                {{- '}' -}}\n"
+  "            {%- else -%}\n"
+  "                {{- '{}' -}}\n"
+  "            {%- endif -%}\n"
+  "            {{- '}<|end_message|>' -}}\n"
+  "        {%- endfor -%}\n"
+  "    {%- endif -%}\n"
+  "    {%- if role == 'assistant' -%}\n"
+  "        {{- '<|content_model_end_sampling|>' -}}\n"
+  "    {%- endif -%}\n"
+  "{%- endfor -%}\n"
+  "\n"
+  "{%- if not state.effort_emitted and add_generation_prompt -%}\n"
+  "    {{- emit_thinking_effort() -}}\n"
+  "{%- endif -%}\n"
+
+channels {
+  channel_name: "thought"
+  start: "<|message_model|><|content_thinking|>"
+  end: "<|end_message|>"
+  is_reasoning_channel: true
+}
+
+# TextContentConfig and ToolCallConfig.JsonSyntax are added in 0.21.0.
+min_runtime_version: "0.21.0"

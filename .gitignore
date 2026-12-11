@@ -1,6 +1,7 @@
 /MODULE.bazel.lock
 /bazel-*
 /js/packages/core/wasm/
+/js/packages/core/src/model_cache/cpp/model_cache_wasm.js
 /js/packages/core/spec_dist/
 node_modules/
 .build/

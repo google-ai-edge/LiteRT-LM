@@ -399,19 +399,6 @@ class LitertLmModelTest(parameterized.TestCase):
         model.vision_backend, litert_lm_model.litert_lm.Backend.GPU()
     )
 
-  def test_init_custom_backend(self):
-    custom_model = litert_lm_model.LitertLmModelRunner(
-        model_path="model.gguf",
-        backend="my_custom_backend",
-        max_num_tokens=2048,
-    )
-    self.assertEqual(
-        custom_model.backend,
-        litert_lm_model.litert_lm.Backend.CUSTOM("my_custom_backend"),
-    )
-    self.assertEqual(custom_model.backend.get_name(), "my_custom_backend")
-    self.assertEqual(custom_model.max_num_tokens, 2048)
-
 
 if __name__ == "__main__":
   absltest.main()

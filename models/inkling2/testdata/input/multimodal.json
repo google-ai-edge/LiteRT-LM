@@ -1,0 +1,17 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "image"
+        },
+        {
+          "type": "text",
+          "text": "Describe what is shown in this picture."
+        }
+      ]
+    }
+  ],
+  "add_generation_prompt": true
+}

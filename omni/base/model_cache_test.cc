@@ -177,6 +177,73 @@ TEST_F(ModelCacheTest, GpuCacheEnablesSerializationAndDeletesStaleCaches) {
   EXPECT_FALSE(Exists("m_1_2_mldrift_weight_cache.bin"));
 }
 
+TEST_F(ModelCacheTest,
+       GpuCacheIncludesPrecisionSuffixAndPreservesCurrentSiblings) {
+  ASSERT_OK_AND_ASSIGN(ModelCacheConfig cache,
+                       ResolveModelCache("m", model_path_, cache_dir_));
+  // Stale old-version caches (tagged and untagged) should be deleted; sibling
+  // precision caches of the current model version and other models must stay.
+  Touch("m_1_2_fp16_mldrift_weight_cache.bin");
+  Touch("m_1_2_fp16_32_mldrift_program_cache.bin");
+  Touch("m_v2_1_2_fp16_mldrift_weight_cache.bin");
+  const std::string current_fp32_weight =
+      cache.key + "_fp32_mldrift_weight_cache.bin";
+  Touch(current_fp32_weight);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto options, ::litert::Options::Create());
+  auto gpu_options_or = options.GetOptions<::litert::GpuOptions>();
+  ASSERT_TRUE(gpu_options_or);
+  ::litert::GpuOptions& gpu_options = *gpu_options_or;
+
+  ASSERT_TRUE(
+      gpu_options.SetPrecision(::litert::GpuOptions::Precision::kFp16));
+  ASSERT_OK(ConfigureGpuModelCache("m", cache, gpu_options));
+
+  const char* key = nullptr;
+  ASSERT_EQ(LrtGetGpuAcceleratorCompilationOptionsModelCacheKey(
+                &key, gpu_options.Get()),
+            kLiteRtStatusOk);
+  EXPECT_EQ(std::string(key), cache.key + "_fp16");
+  EXPECT_FALSE(Exists("m_1_2_fp16_mldrift_weight_cache.bin"));
+  EXPECT_FALSE(Exists("m_1_2_fp16_32_mldrift_program_cache.bin"));
+  EXPECT_TRUE(Exists("m_v2_1_2_fp16_mldrift_weight_cache.bin"));
+  EXPECT_TRUE(Exists(current_fp32_weight));
+
+  // Updating precision keeps the cache key suffix in sync without stacking.
+  ASSERT_OK(SetGpuPrecisionAndUpdateCacheKey(
+      gpu_options, ::litert::GpuOptions::Precision::kFp16WithFp32Accum));
+  ASSERT_EQ(LrtGetGpuAcceleratorCompilationOptionsModelCacheKey(
+                &key, gpu_options.Get()),
+            kLiteRtStatusOk);
+  EXPECT_EQ(std::string(key), cache.key + "_fp16_32");
+
+  ASSERT_OK(SetGpuPrecisionAndUpdateCacheKey(
+      gpu_options, ::litert::GpuOptions::Precision::kFp32));
+  ASSERT_EQ(LrtGetGpuAcceleratorCompilationOptionsModelCacheKey(
+                &key, gpu_options.Get()),
+            kLiteRtStatusOk);
+  EXPECT_EQ(std::string(key), cache.key + "_fp32");
+}
+
+TEST_F(ModelCacheTest, SetGpuPrecisionAndUpdateCacheKeyWorksWithoutCacheKey) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto options, ::litert::Options::Create());
+  auto gpu_options_or = options.GetOptions<::litert::GpuOptions>();
+  ASSERT_TRUE(gpu_options_or);
+
+  ASSERT_OK(SetGpuPrecisionAndUpdateCacheKey(
+      *gpu_options_or, ::litert::GpuOptions::Precision::kFp16WithFp32Accum));
+
+  LiteRtDelegatePrecision precision = kLiteRtDelegatePrecisionDefault;
+  ASSERT_EQ(LrtGetGpuAcceleratorCompilationOptionsPrecision(
+                &precision, gpu_options_or->Get()),
+            kLiteRtStatusOk);
+  EXPECT_EQ(precision, kLiteRtDelegatePrecisionFp16WithFp32Accum);
+  const char* key = nullptr;
+  EXPECT_EQ(LrtGetGpuAcceleratorCompilationOptionsModelCacheKey(
+                &key, gpu_options_or->Get()),
+            kLiteRtStatusErrorNotFound);
+}
+
 TEST_F(ModelCacheTest, DisabledCacheIsNoOp) {
   Touch("m_1_2.xnnpack_cache");
   LITERT_ASSERT_OK_AND_ASSIGN(auto options, ::litert::Options::Create());

@@ -43,10 +43,19 @@
 name: "Check PR State"
 on:
   workflow_call:
+    inputs:
+      skip_regex:
+        description: "Optional extended regex of PR file paths that do not require running the caller's build jobs (fail-open)."
+        required: false
+        type: string
+        default: ""
     outputs:
       should_skip:
         description: "Whether the PR is already closed/merged and presubmit should be skipped"
         value: ${{ jobs.check.outputs.should_skip }}
+      all_paths_skipped:
+        description: "Whether all PR changed files matched skip_regex and heavy build jobs can be skipped"
+        value: ${{ jobs.check.outputs.all_paths_skipped }}
 
 defaults:
   run:
@@ -60,6 +69,7 @@ jobs:
       pull-requests: read
     outputs:
       should_skip: ${{ steps.check.outputs.should_skip }}
+      all_paths_skipped: ${{ steps.path_filter.outputs.all_paths_skipped }}
     steps:
       - name: Check if PR is still open
         id: check
@@ -80,3 +90,42 @@ jobs:
             fi
           fi
           echo "should_skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether changed files can skip heavy build jobs
+        id: path_filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SHOULD_SKIP: ${{ steps.check.outputs.should_skip }}
+          SKIP_RE: ${{ inputs.skip_regex }}
+        run: |
+          if [ "$SHOULD_SKIP" = "true" ] || [ -z "$SKIP_RE" ] || [ "$EVENT_NAME" != "pull_request" ] || [ -z "$PR_NUMBER" ]; then
+            echo "all_paths_skipped=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! FILES=$(gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" --jq '.[] | .filename, (.previous_filename // empty)'); then
+            echo "Failed to list PR files; failing open and running build."
+            echo "all_paths_skipped=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "$FILES" ]; then
+            echo "No changed files returned; failing open and running build."
+            echo "all_paths_skipped=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            if ! [[ "$file" =~ $SKIP_RE ]]; then
+              echo "Build-relevant file changed: $file"
+              echo "all_paths_skipped=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done <<< "$FILES"
+
+          echo "All changed files match skip_regex; skipping heavy build jobs."
+          echo "all_paths_skipped=true" >> "$GITHUB_OUTPUT"

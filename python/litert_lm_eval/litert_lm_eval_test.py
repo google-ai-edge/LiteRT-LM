@@ -127,34 +127,6 @@ class LitertLmEvalTest(parameterized.TestCase):
         apply_chat_template=True,
     )
 
-  @mock.patch.object(
-      sys,
-      "argv",
-      [
-          "litert_lm_eval.py",
-          "--model-path",
-          "model.gguf",
-          "--tasks",
-          "mmlu",
-          "--backend",
-          "my_custom_backend",
-          "--apply-chat-template",
-      ],
-  )
-  def test_main_lm_eval_custom_backend(self):
-    mock_lm_eval.simple_evaluate.return_value = {"results": {"mmlu": 0.5}}
-
-    litert_lm_eval.main()
-
-    mock_lm_eval.simple_evaluate.assert_called_once_with(
-        model="litert_lm",
-        model_args="model_path=model.gguf,backend=my_custom_backend",
-        tasks=["mmlu"],
-        num_fewshot=None,
-        limit=None,
-        apply_chat_template=True,
-    )
-
 
 if __name__ == "__main__":
   absltest.main()

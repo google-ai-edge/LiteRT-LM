@@ -51,7 +51,6 @@ class Backend(abc.ABC):
   CPU: type[CPU]
   GPU: type[GPU]
   NPU: type[NPU]
-  CUSTOM: type[Custom]
   # pylint: enable=invalid-name
 
   def get_name(self) -> str:
@@ -92,10 +91,11 @@ class NPU(Backend):
   """NPU hardware backend for LiteRT-LM.
 
   The model runs through a LiteRT dispatch library. When
-  `litert_dispatch_lib_dir` is None, the library is NVIDIA TensorRT-RTX's if
-  the ai-edge-litert-sdk-nvidia package is installed and the NVIDIA driver is
-  present, and otherwise the dispatch library bundled in the Windows wheels
-  (Intel OpenVINO on x64 or Qualcomm on ARM64).
+  `litert_dispatch_lib_dir` is None, the library is Apple CoreAI's on macOS
+  (from the ai-edge-litert-sdk-apple-coreai package or Bazel runfiles),
+  NVIDIA TensorRT-RTX's if the ai-edge-litert-sdk-nvidia package is installed
+  and the NVIDIA driver is present, and otherwise the dispatch library bundled
+  in the Windows wheels (Intel OpenVINO on x64 or Qualcomm on ARM64).
 
   NVIDIA's library needs the CUDA runtime and TensorRT-RTX. They are loaded from
   NVIDIA's PyPI packages (nvidia-cuda-runtime-cu12 and tensorrt-rtx-cu12-libs,
@@ -103,10 +103,11 @@ class NPU(Backend):
 
   Attributes:
     litert_dispatch_lib_dir: The directory containing LiteRT dispatch libs. If
-      None, NVIDIA TensorRT-RTX is tried first, followed by the dispatch library
-      bundled in the Windows wheels: Intel OpenVINO on x64 (requires the
-      'openvino' package) and Qualcomm on ARM64 (requires the Qualcomm AI
-      Runtime libraries, e.g. from the 'ai-edge-litert-sdk-qualcomm' package).
+      None, Apple CoreAI is used on macOS. Elsewhere NVIDIA TensorRT-RTX is
+      tried first, followed by the dispatch library bundled in the Windows
+      wheels: Intel OpenVINO on x64 (requires the 'openvino' package) and
+      Qualcomm on ARM64 (requires the Qualcomm AI Runtime libraries, e.g. from
+      the 'ai-edge-litert-sdk-qualcomm' package).
   """
 
   litert_dispatch_lib_dir: str | None = None
@@ -150,30 +151,9 @@ class NPU(Backend):
     return self.litert_dispatch_lib_dir == other.litert_dispatch_lib_dir
 
 
-@dataclasses.dataclass(frozen=True)
-class Custom(Backend):
-  """Dynamically registered custom backend looked up by name in the registry.
-
-  Attributes:
-    name: Registered backend name (case-insensitive, e.g., 'tensor_api_cpu').
-  """
-
-  name: str
-
-  def __post_init__(self):
-    normalized = self.name.strip().lower()
-    if not normalized:
-      raise ValueError("Custom backend name must be non-empty.")
-    object.__setattr__(self, "name", normalized)
-
-  def get_name(self) -> str:
-    return self.name
-
-
 Backend.CPU = CPU
 Backend.GPU = GPU
 Backend.NPU = NPU
-Backend.CUSTOM = Custom
 
 
 class ToolEventHandler(abc.ABC):
@@ -435,7 +415,10 @@ class AbstractEngine(abc.ABC):
 
   Attributes:
       model_path: Path to the model file.
-      backend: The hardware backend used for inference.
+      backend: The hardware backend used for inference. If None (the default),
+        the engine chooses: CPU on desktop. See
+        `ModelInfo.supported_backends_for_modality` for the backends a model
+        supports.
       max_num_tokens: Maximum number of tokens for the KV cache. If None, use
         the engine/model's default.
       max_num_images: Maximum number of images that can be processed in a single
@@ -463,8 +446,9 @@ class AbstractEngine(abc.ABC):
         instant rewinding at higher memory cost.
       head_chunked_attention_mib: Experimental. Target size in MiB for splitting
         multi-token GQA prefill attention scores across query-head chunks on
-        supported GPU models. Negative values disable chunking, 0 uses the
-        default target (768 MiB), and positive values set the target size in
+        supported GPU models. Negative values disable chunking, 0 (default)
+        autosizes up to 768 MiB based on available GPU memory (using 768 MiB
+        when GPU memory is unknown), and positive values set the target size in
         MiB. If None, use the native engine's default.
       kv_cache_type: Experimental. KV cache quantization type
         (`KvCacheType.DEFAULT` or `KvCacheType.INT8`) on global attention layers
@@ -493,7 +477,7 @@ class AbstractEngine(abc.ABC):
   """
 
   model_path: str
-  backend: Backend
+  backend: Backend | None = None
   max_num_tokens: int | None = None
   max_num_images: int | None = None
   cache_dir: str | None = None
@@ -510,6 +494,9 @@ class AbstractEngine(abc.ABC):
   max_vision_tokens_per_image: int | None = None
   selected_signatures: collections.abc.Sequence[str] | None = None
   _enable_debugger: bool | None = dataclasses.field(
+      default=None, init=False, repr=False, compare=False
+  )
+  _gpu_enable_metal_residency_set: bool | None = dataclasses.field(
       default=None, init=False, repr=False, compare=False
   )
 
@@ -634,10 +621,19 @@ class AbstractEngine(abc.ABC):
 class ResponseFormat:
   """Response format for constrained decoding.
 
-  Currently supports JSON Schema and Regex.
+  Currently supports JSON Schema and Regex. Create one with `json()` or
+  `regex()`.
+
+  Attributes:
+    type: The kind of constraint, a `ResponseFormat.Type` value.
+    schema_or_pattern: The JSON schema string if `type` is
+      `ResponseFormat.Type.JSON_OBJECT`, or the regex pattern if `type` is
+      `ResponseFormat.Type.REGEX`.
   """
 
   class Type:
+    """The kinds of response format constraints."""
+
     NONE = 0
     REGEX = 1
     JSON_OBJECT = 2
@@ -1081,8 +1077,9 @@ class AbstractBenchmark(abc.ABC):
         instant rewinding at higher memory cost.
       head_chunked_attention_mib: Experimental. Target size in MiB for splitting
         multi-token GQA prefill attention scores across query-head chunks on
-        supported GPU models. Negative values disable chunking, 0 uses the
-        default target (768 MiB), and positive values set the target size in
+        supported GPU models. Negative values disable chunking, 0 (default)
+        autosizes up to 768 MiB based on available GPU memory (using 768 MiB
+        when GPU memory is unknown), and positive values set the target size in
         MiB. If None, use the native engine's default.
       kv_cache_type: Experimental. KV cache quantization type
         (`KvCacheType.DEFAULT` or `KvCacheType.INT8`) on global attention layers
@@ -1108,6 +1105,9 @@ class AbstractBenchmark(abc.ABC):
   head_chunked_attention_mib: int | None = None
   kv_cache_type: KvCacheType | None = None
   enable_ynnpack: bool | None = None
+  _gpu_enable_metal_residency_set: bool | None = dataclasses.field(
+      default=None, init=False, repr=False, compare=False
+  )
 
   def __enter__(self) -> AbstractBenchmark:
     """Initializes the benchmark resources."""

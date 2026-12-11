@@ -27,6 +27,12 @@
 
 namespace litert::lm {
 
+// Validates that `preface` is a `JsonPreface` with well-typed JSON fields
+// (`messages` is null or an array of message objects, `tools` is null or an
+// array, `extra_context` is null or an object). Returns `InvalidArgumentError`
+// otherwise.
+absl::Status ValidatePreface(const Preface& preface);
+
 // Fills the preface for the prompt template input.
 // Args:
 // - `preface`: The preface to be filled.

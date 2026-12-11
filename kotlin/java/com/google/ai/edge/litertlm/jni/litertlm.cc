@@ -111,12 +111,15 @@ using litert::lm::Responses;
 using litert::lm::SessionConfig;
 using litert::lm::proto::SamplerParameters;
 
+using litert::lm::jni::ClassAndMethod;
+using litert::lm::jni::GetClassAndMethod;
 using litert::lm::jni::GetJniEnvAndAttach;
 using litert::lm::jni::JStringToStandardUtf8;
 using litert::lm::jni::JStringToString;
 using litert::lm::jni::NewStringStandardUTF;
 using litert::lm::jni::ScopedGlobalRef;
 using litert::lm::jni::ScopedLocalRef;
+using litert::lm::jni::ToJavaFloatArray;
 
 void ThrowLiteRtLmJniException(JNIEnv* env, const std::string& message) {
   jclass exClass =
@@ -967,7 +970,10 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEngine)(
   std::string backend_str(backend_chars);
   env->ReleaseStringUTFChars(backend, backend_chars);
 
-  auto backend_enum = litert::lm::GetBackendFromString(backend_str);
+  // An empty main backend lets the engine choose its default.
+  absl::StatusOr<litert::lm::Backend> backend_enum =
+      backend_str.empty() ? litert::lm::Backend::UNSPECIFIED
+                          : litert::lm::GetBackendFromString(backend_str);
   if (!backend_enum.ok()) {
     ThrowLiteRtLmJniException(env, backend_enum.status().ToString());
     return 0;
@@ -1547,6 +1553,106 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeGenerateContentStream)(
     ThrowLiteRtLmJniException(
         env, "Failed to start GenerateContentStream: " + status.ToString());
   }
+}
+
+LITERTLM_JNIEXPORT jobject JNICALL JNI_METHOD(nativeRunTextScoring)(
+    JNIEnv* env, jclass thiz, jlong session_pointer, jobjectArray targets,
+    jboolean store_token_lengths) {
+  Engine::Session* session =
+      reinterpret_cast<Engine::Session*>(session_pointer);
+
+  const jsize num_targets = env->GetArrayLength(targets);
+  std::vector<std::string> target_strings;
+  target_strings.reserve(num_targets);
+  for (jsize i = 0; i < num_targets; ++i) {
+    ScopedLocalRef<jstring> target(
+        env, static_cast<jstring>(env->GetObjectArrayElement(targets, i)));
+    // Standard UTF-8, so that non-BMP characters (e.g. emojis) are scored as
+    // the tokenizer expects them.
+    std::string target_string;
+    if (!JStringToStandardUtf8(env, target.get(), /*allow_nul=*/true,
+                               &target_string)) {
+      return nullptr;
+    }
+    target_strings.push_back(std::move(target_string));
+  }
+  std::vector<absl::string_view> target_views(target_strings.begin(),
+                                              target_strings.end());
+
+  auto responses =
+      session->RunTextScoring(target_views, store_token_lengths == JNI_TRUE);
+  if (!responses.ok()) {
+    ThrowLiteRtLmJniException(
+        env, absl::StrCat("Failed to run text scoring: ", responses.status()));
+    return nullptr;
+  }
+  // A cancelled scoring task ends with an OK status and no scores.
+  if (responses->GetTaskState() == litert::lm::TaskState::kCancelled) {
+    ScopedLocalRef<jclass> cancellation_exception_class(
+        env, env->FindClass("java/util/concurrent/CancellationException"));
+    // On failure, FindClass leaves a pending exception, which is thrown
+    // instead.
+    if (cancellation_exception_class.get() != nullptr) {
+      env->ThrowNew(cancellation_exception_class.get(),
+                    "Text scoring was cancelled.");
+    }
+    return nullptr;
+  }
+
+  const std::vector<float>& scores = responses->GetScores();
+  if (scores.size() != static_cast<size_t>(num_targets)) {
+    ThrowLiteRtLmJniException(
+        env, absl::StrCat("Expected ", num_targets, " scores, but got ",
+                          scores.size()));
+    return nullptr;
+  }
+  // Each JNI allocation or lookup below returns nullptr with a pending Java
+  // exception on failure, e.g. an OutOfMemoryError, which is thrown when this
+  // function returns.
+  ScopedLocalRef<jfloatArray> scores_array(env,
+                                           ToJavaFloatArray(env, scores));
+  if (scores_array.get() == nullptr) return nullptr;
+
+  // The token lengths are only returned if `store_token_lengths` is true.
+  ScopedLocalRef<jintArray> token_lengths_array(env, nullptr);
+  const std::optional<std::vector<int>>& token_lengths =
+      responses->GetTokenLengths();
+  if (token_lengths.has_value() &&
+      token_lengths->size() == static_cast<size_t>(num_targets)) {
+    std::vector<jint> values(token_lengths->begin(), token_lengths->end());
+    token_lengths_array.reset(env->NewIntArray(num_targets));
+    if (token_lengths_array.get() == nullptr) return nullptr;
+    env->SetIntArrayRegion(token_lengths_array.get(), 0, num_targets,
+                           values.data());
+  }
+
+  // The token scores are only returned if the runtime reports them.
+  ScopedLocalRef<jobjectArray> token_scores_array(env, nullptr);
+  const std::optional<std::vector<std::vector<float>>>& token_scores =
+      responses->GetTokenScores();
+  if (token_scores.has_value() &&
+      token_scores->size() == static_cast<size_t>(num_targets)) {
+    ScopedLocalRef<jclass> float_array_class(env, env->FindClass("[F"));
+    if (float_array_class.get() == nullptr) return nullptr;
+    token_scores_array.reset(
+        env->NewObjectArray(num_targets, float_array_class.get(), nullptr));
+    if (token_scores_array.get() == nullptr) return nullptr;
+    for (jsize i = 0; i < num_targets; ++i) {
+      ScopedLocalRef<jfloatArray> target_token_scores_array(
+          env, ToJavaFloatArray(env, (*token_scores)[i]));
+      if (target_token_scores_array.get() == nullptr) return nullptr;
+      env->SetObjectArrayElement(token_scores_array.get(), i,
+                                 target_token_scores_array.get());
+    }
+  }
+
+  ClassAndMethod result_class_and_ctor = GetClassAndMethod(
+      env, "com/google/ai/edge/litertlm/LiteRtLmJni$TextScoringResult",
+      "<init>", "([F[I[[F)V");
+  if (result_class_and_ctor.method_id == nullptr) return nullptr;
+  return env->NewObject(result_class_and_ctor.clazz.get(),
+                        result_class_and_ctor.method_id, scores_array.get(),
+                        token_lengths_array.get(), token_scores_array.get());
 }
 
 LITERTLM_JNIEXPORT jobject JNICALL JNI_METHOD(nativeSessionGetBenchmarkInfo)(
@@ -2426,7 +2532,10 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEmbeddingEngine)(
   std::string backend_str(backend_chars);
   env->ReleaseStringUTFChars(backend, backend_chars);
 
-  auto backend_enum = litert::lm::GetBackendFromString(backend_str);
+  // An empty main backend lets the engine choose its default.
+  absl::StatusOr<litert::lm::Backend> backend_enum =
+      backend_str.empty() ? litert::lm::Backend::UNSPECIFIED
+                          : litert::lm::GetBackendFromString(backend_str);
   if (!backend_enum.ok()) {
     ThrowLiteRtLmJniException(env, backend_enum.status().ToString());
     return 0;

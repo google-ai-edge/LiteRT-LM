@@ -55,18 +55,6 @@ namespace litert::omni::tts {
 
 namespace {
 
-ModelOptions MakeModelOptions(absl::string_view model_dir,
-                              absl::string_view cache_dir, lm::Backend backend,
-                              int num_threads, bool force_fp32_on_gpu) {
-  ModelOptions options;
-  options.model_dir = model_dir;
-  options.cache_dir = cache_dir;
-  options.backend = backend;
-  options.num_threads = num_threads;
-  options.force_fp32_on_gpu = force_fp32_on_gpu;
-  return options;
-}
-
 // Byte size of one Kokoro voice pack: `kVoicePackSize` float32 values.
 constexpr size_t kVoicePackBytes = kokoro::kVoicePackSize * sizeof(float);
 
@@ -120,10 +108,10 @@ absl::Status InitKokoroResources(KokoroModelConfig& config,
 
   ModelOptions acoustic_options =
       MakeModelOptions(model_folder, cache_dir, acoustic_backend, num_threads,
-                       config.force_fp32_on_gpu);
+                       config.force_fp32_on_gpu, config.gpu_precision);
   ModelOptions vocoder_options =
       MakeModelOptions(model_folder, cache_dir, vocoder_backend, num_threads,
-                       config.force_fp32_on_gpu);
+                       config.force_fp32_on_gpu, config.gpu_precision);
 
   if (!resources.HasLmModelResources() && !model_folder.empty()) {
     const std::string litertlm_path =

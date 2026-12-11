@@ -223,7 +223,8 @@ absl::StatusOr<OmniEngine::Settings> BuildEngineSettings(
   OmniEngine::Settings settings;
   settings.cache_dir = options.cache_dir;
   settings.num_threads = options.num_threads;
-  settings.force_fp32_on_gpu = options.force_fp32_on_gpu;
+  ABSL_ASSIGN_OR_RETURN(settings.gpu_precision,
+                        ParseGpuPrecision(options.gpu_precision));
   settings.litert_dispatch_lib_dir = options.litert_dispatch_lib_dir;
   settings.backend = backend;
 

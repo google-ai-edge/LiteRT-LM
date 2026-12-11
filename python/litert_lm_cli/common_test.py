@@ -10,7 +10,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import http.client
 import http.server
+import io
+import pathlib
 import threading
 from unittest import mock
 import urllib.error
@@ -316,6 +319,46 @@ class CommonInferenceOptionsTest(parameterized.TestCase):
     self.assertEqual(result.exit_code, 0)
     self.assertNotIn('--enable-ynnpack', result.output)
 
+  def test_gpu_enable_metal_residency_set_options(self):
+    @click.command()
+    @common.common_inference_options
+    def dummy_cmd(**kwargs):
+      click.echo(
+          'gpu_enable_metal_residency_set:'
+          f" {kwargs.get('gpu_enable_metal_residency_set')}"
+      )
+
+    runner = CliRunner()
+
+    # Flag mode (no value)
+    result = runner.invoke(dummy_cmd, ['--gpu-enable-metal-residency-set'])
+    self.assertEqual(result.exit_code, 0)
+    self.assertIn('gpu_enable_metal_residency_set: True', result.output)
+
+    # Explicit value: true
+    result = runner.invoke(
+        dummy_cmd, ['--gpu-enable-metal-residency-set', 'true']
+    )
+    self.assertEqual(result.exit_code, 0)
+    self.assertIn('gpu_enable_metal_residency_set: True', result.output)
+
+    # Explicit value: false
+    result = runner.invoke(
+        dummy_cmd, ['--gpu-enable-metal-residency-set', 'false']
+    )
+    self.assertEqual(result.exit_code, 0)
+    self.assertIn('gpu_enable_metal_residency_set: False', result.output)
+
+    # Not set mode (default is None)
+    result = runner.invoke(dummy_cmd, [])
+    self.assertEqual(result.exit_code, 0)
+    self.assertIn('gpu_enable_metal_residency_set: None', result.output)
+
+    # Hidden from help because the option is experimental.
+    result = runner.invoke(dummy_cmd, ['--help'])
+    self.assertEqual(result.exit_code, 0)
+    self.assertNotIn('--gpu-enable-metal-residency-set', result.output)
+
 
 class OpenUrlTest(parameterized.TestCase):
 
@@ -480,6 +523,47 @@ class OpenUrlTest(parameterized.TestCase):
               req, None, 302, 'Found', {}, 'https://other.example/b'
           )
       )
+
+
+class StreamDownloadTest(parameterized.TestCase):
+
+  def _response(self, body):
+    response = mock.create_autospec(
+        http.client.HTTPResponse, spec_set=True, instance=True
+    )
+    response.read.side_effect = io.BytesIO(body).read
+    return response
+
+  @parameterized.named_parameters(
+      ('with_content_length', 10),
+      ('without_content_length', None),
+  )
+  def test_stream_download_writes_body(self, length):
+    download_dir = pathlib.Path(self.create_tempdir().full_path)
+
+    path = common.stream_download(
+        self._response(b'model data'),
+        download_dir=download_dir,
+        length=length,
+        format_progress=str,
+    )
+
+    self.assertEqual(path.read_bytes(), b'model data')
+
+  def test_stream_download_short_body_raises_and_removes_file(self):
+    download_dir = pathlib.Path(self.create_tempdir().full_path)
+
+    with self.assertRaisesRegex(
+        urllib.error.URLError, 'got only 5 out of 10 bytes'
+    ):
+      common.stream_download(
+          self._response(b'model'),
+          download_dir=download_dir,
+          length=10,
+          format_progress=str,
+      )
+
+    self.assertEmpty(list(download_dir.iterdir()))
 
 
 if __name__ == '__main__':

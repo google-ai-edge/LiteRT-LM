@@ -359,5 +359,40 @@ TEST_F(WebGpuTensorBufferCopyNullBackendTest,
               StatusIs(absl::StatusCode::kInternal));
 }
 
+TEST_F(WebGpuTensorBufferCopyNullBackendTest,
+       SucceedsWithRuntimeLibraryDirOption) {
+  const std::array<EnvironmentOptions::Option, 3> options = {
+      EnvironmentOptions::Option(
+          EnvironmentOptions::Tag::kWebGpuDevice,
+          LiteRtVariant(static_cast<int64_t>(
+              reinterpret_cast<intptr_t>(wgpu_env_.device().Get())))),
+      EnvironmentOptions::Option(
+          EnvironmentOptions::Tag::kWebGpuQueue,
+          LiteRtVariant(static_cast<int64_t>(
+              reinterpret_cast<intptr_t>(wgpu_env_.queue().Get())))),
+      EnvironmentOptions::Option(
+          EnvironmentOptions::Tag::kRuntimeLibraryDir,
+          LiteRtVariant("/nonexistent/runtime/lib/dir")),
+  };
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Environment env_with_dir,
+      Environment::Create(EnvironmentOptions(absl::MakeConstSpan(options))));
+
+  const RankedTensorType tensor_type = MakeRankedTensorType<float>({1, 4});
+  constexpr size_t kBufferBytes = 4 * sizeof(float);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer src,
+      TensorBuffer::CreateManaged(
+          env_with_dir, TensorBufferType::kWebGpuBufferPacked, tensor_type,
+          kBufferBytes));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer dst,
+      TensorBuffer::CreateManaged(
+          env_with_dir, TensorBufferType::kWebGpuBufferPacked, tensor_type,
+          kBufferBytes));
+  EXPECT_THAT(CopyWebGpuTensorBuffer(env_with_dir, dst, src),
+              IsOkAndHolds(true));
+}
+
 }  // namespace
 }  // namespace litert::lm

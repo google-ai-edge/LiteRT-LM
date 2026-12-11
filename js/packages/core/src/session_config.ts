@@ -55,7 +55,7 @@ export interface SessionConfig {
   maxOutputTokens?: number;
   /**
    * The speculative decoding (e.g. MTP) configuration for this session, which
-   * overrides `EngineSettings.speculativeDecodingConfig`. Fields left unset
+   * overrides `EngineConfig.speculativeDecodingConfig`. Fields left unset
    * inherit the engine's values. A session can only speculate if the engine's
    * mode is `ON` or `ADAPTIVE`, since the drafter can't be loaded after the
    * engine is created.

@@ -14,6 +14,7 @@
 
 #include "runtime/conversation/conversation.h"
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
@@ -21,6 +22,7 @@
 #include <variant>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/functional/any_invocable.h"  // from @com_google_absl
@@ -33,7 +35,6 @@
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
-#include "absl/synchronization/notification.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
@@ -206,6 +207,28 @@ absl::string_view TaskStateToString(TaskState task_state) {
   return "Unknown";
 }
 
+// Classifies a channel-filter refill callback event. Returns std::nullopt for
+// non-terminal states, OkStatus on completion (or ignored empty input), or the
+// terminal error/cancellation status.
+std::optional<absl::Status> GetRefillTerminalStatus(
+    const absl::StatusOr<Responses>& responses) {
+  if (IsContextWindowFull(responses)) {
+    return ContextWindowFullError(responses);
+  }
+  if (!responses.ok()) {
+    return IgnoreEmptyInputError(responses.status());
+  }
+  const TaskState state = responses->GetTaskState();
+  if (!IsTaskEndState(state)) return std::nullopt;
+  if (state == TaskState::kDone) return absl::OkStatus();
+  if (state == TaskState::kCancelled ||
+      state == TaskState::kDependentTaskCancelled) {
+    return absl::CancelledError("KV-cache refill cancelled");
+  }
+  return absl::InternalError(absl::StrCat(
+      "KV-cache refill failed with task state: ", TaskStateToString(state)));
+}
+
 // Validates the visual token budget in `optional_args`, if any, against the
 // max vision tokens per image of `engine`, if set.
 absl::Status ValidateVisualTokenBudgetForEngine(
@@ -376,8 +399,6 @@ nlohmann::ordered_json BuildMessagesForConversion(
       for (const auto& preface_message : json_preface.messages) {
         messages_for_conversion.push_back(preface_message);
       }
-    } else if (!json_preface.messages.is_null()) {
-      messages_for_conversion.push_back(json_preface.messages);
     }
   }
   for (const auto& message : messages) {
@@ -402,12 +423,13 @@ absl::StatusOr<ConversationConfig> ConversationConfig::CreateInternal(
     std::optional<ConstraintProviderConfig> constraint_provider_config,
     std::optional<std::vector<Channel>> overwrite_channels,
     bool filter_channel_content_from_kv_cache,
-    bool return_error_on_parse_failure, bool return_error_on_max_tokens_reached,
+    bool wait_for_channel_content_refill, bool return_error_on_parse_failure,
+    bool return_error_on_max_tokens_reached,
     std::optional<ThinkingConfig> thinking_config, bool stream_tool_calls,
     const std::string& stream_tool_calls_channel_name,
     std::optional<bool> enable_rewinding) {
-  if (preface.has_value() && !std::holds_alternative<JsonPreface>(*preface)) {
-    return absl::InvalidArgumentError("Only JsonPreface is supported for now.");
+  if (preface.has_value()) {
+    ABSL_RETURN_IF_ERROR(ValidatePreface(*preface));
   }
 
   SessionConfig session_config_copy = session_config;
@@ -477,10 +499,15 @@ absl::StatusOr<ConversationConfig> ConversationConfig::CreateInternal(
     if (metadata.has_value() && metadata->has_tool_call_config()) {
       tool_call_config = metadata->tool_call_config();
     }
+    std::optional<proto::TextContentConfig> text_content_config = std::nullopt;
+    if (metadata.has_value() && metadata->has_text_content_config()) {
+      text_content_config = metadata->text_content_config();
+    }
     ABSL_ASSIGN_OR_RETURN(
         processor_config,
         CreateDataProcessorConfigFromLlmModelType(
-            session_config_copy.GetLlmModelType(), tool_call_config, channels));
+            session_config_copy.GetLlmModelType(), tool_call_config, channels,
+            text_content_config));
   }
 
   const bool resolved_enable_rewinding = enable_rewinding.value_or(
@@ -490,9 +517,10 @@ absl::StatusOr<ConversationConfig> ConversationConfig::CreateInternal(
       session_config_copy, preface.value_or(JsonPreface()), prompt_template,
       processor_config, enable_constrained_decoding, prefill_preface_on_init,
       std::move(constraint_provider_config), std::move(channels),
-      filter_channel_content_from_kv_cache, return_error_on_parse_failure,
-      return_error_on_max_tokens_reached, thinking_config, stream_tool_calls,
-      stream_tool_calls_channel_name, resolved_enable_rewinding);
+      filter_channel_content_from_kv_cache, wait_for_channel_content_refill,
+      return_error_on_parse_failure, return_error_on_max_tokens_reached,
+      thinking_config, stream_tool_calls, stream_tool_calls_channel_name,
+      resolved_enable_rewinding);
 }
 
 absl::StatusOr<std::string>
@@ -717,9 +745,7 @@ absl::StatusOr<DecodeConfig> Conversation::CreateDecodeConfig(
 absl::StatusOr<std::unique_ptr<Conversation>> Conversation::Create(
     Engine& engine, const ConversationConfig& config) {
   absl::Time start_time = absl::Now();
-  if (!std::holds_alternative<JsonPreface>(config.GetPreface())) {
-    return absl::InvalidArgumentError("Only JsonPreface is supported for now.");
-  }
+  ABSL_RETURN_IF_ERROR(ValidatePreface(config.GetPreface()));
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<Engine::Session> session,
                         engine.CreateSession(config.GetSessionConfig()));
   ABSL_ASSIGN_OR_RETURN(
@@ -779,7 +805,14 @@ absl::StatusOr<std::unique_ptr<Conversation>> Conversation::Create(
             std::get<JsonPreface>(config.GetPreface()).messages,
             std::monostate()));
     if (!session_inputs.empty()) {
-      ABSL_RETURN_IF_ERROR(conversation->session_->RunPrefill(session_inputs));
+      if (absl::Status prefill_status =
+              conversation->session_->RunPrefill(session_inputs);
+          !prefill_status.ok()) {
+        if (absl::IsDeadlineExceeded(prefill_status)) {
+          conversation->wait_timed_out_.store(true, std::memory_order_release);
+        }
+        return prefill_status;
+      }
     }
   }
 
@@ -793,6 +826,22 @@ absl::StatusOr<std::unique_ptr<Conversation>> Conversation::Create(
   return conversation;
 }
 
+Conversation::~Conversation() {
+  if (session_ != nullptr) {
+    if (wait_timed_out_.load(std::memory_order_acquire)) {
+      ABSL_LOG(WARNING)
+          << "Session already timed out waiting for in-flight tasks; "
+             "cancelling in ~Conversation() without waiting again.";
+      CancelProcess();
+    } else if (absl::Status status = session_->WaitUntilDone(); !status.ok()) {
+      ABSL_LOG(WARNING)
+          << "Waiting for in-flight tasks during ~Conversation() failed: "
+          << status;
+      CancelProcess();
+    }
+  }
+}
+
 void Conversation::AddTaskController(
     const std::optional<std::string>& task_group_id,
     std::unique_ptr<Engine::Session::TaskController> task_controller) {
@@ -804,27 +853,33 @@ void Conversation::AddTaskController(
 
 absl::StatusOr<Message> Conversation::SendMessage(const Message& message,
                                                   OptionalArgs optional_args) {
-  absl::Notification done;
-  absl::Status error_status;
-  Message end_of_turn;
+
+  struct SyncState {
+    absl::Mutex mu;
+    bool finished ABSL_GUARDED_BY(mu) = false;
+    absl::Status error_status ABSL_GUARDED_BY(mu);
+    Message end_of_turn ABSL_GUARDED_BY(mu);
+  };
+  auto state = std::make_shared<SyncState>();
   const bool appending = optional_args.has_pending_message;
 
   absl::Status status = SendMessageAsync(
       message,
-      [&](absl::StatusOr<Message> message) {
+      [state](absl::StatusOr<Message> message) {
         if (!message.ok()) {
-          // If the message is an error, set the error status and notify done.
-          error_status = message.status();
-          if (!done.HasBeenNotified()) {
-            done.Notify();
+          absl::MutexLock lock(state->mu);
+          if (!state->finished) {
+            state->error_status = message.status();
+            state->finished = true;
           }
           return;
         }
 
         if (IsEndOfTurnMessage(*message)) {
-          if (!done.HasBeenNotified()) {
-            end_of_turn = *std::move(message);
-            done.Notify();
+          absl::MutexLock lock(state->mu);
+          if (!state->finished) {
+            state->end_of_turn = *std::move(message);
+            state->finished = true;
           }
         }
       },
@@ -838,8 +893,19 @@ absl::StatusOr<Message> Conversation::SendMessage(const Message& message,
   // executor, which lazily runs tasks only when they're waited on.
   // This should not slow down the threaded execution manager since it will
   // need to wait for all the session's tasks to complete anyway.
-  ABSL_RETURN_IF_ERROR(session_->WaitUntilDone());
-  done.WaitForNotification();
+  if (absl::Status wait_status = WaitUntilDone(); !wait_status.ok()) {
+    CancelProcess();
+    return wait_status;
+  }
+
+  absl::Status error_status;
+  Message end_of_turn;
+  {
+    absl::MutexLock lock(state->mu);
+    state->mu.Await(absl::Condition(&state->finished));
+    error_status = state->error_status;
+    end_of_turn = std::move(state->end_of_turn);
+  }
 
   if (!error_status.ok()) {
     return error_status;
@@ -923,7 +989,7 @@ absl::Status Conversation::SendMessageAsync(
     // the calling thread rather than scheduling a dependent task, so wait for
     // any background KV-cache refill task from the previous turn to finish
     // first.
-    ABSL_RETURN_IF_ERROR(session_->WaitUntilDone());
+    ABSL_RETURN_IF_ERROR(WaitUntilDone());
     if (config_.enable_rewinding()) {
       ABSL_RETURN_IF_ERROR(session_->SaveCheckpoint(kChannelContentCheckpoint));
     } else {
@@ -1028,21 +1094,45 @@ absl::Status Conversation::SendMessageAsync(
       std::make_shared<absl::AnyInvocable<void(absl::StatusOr<Message>)>>(
           std::move(user_callback));
   // `SendCompleteMessage` in `internal_callback_util.cc` invokes
-  // `complete_message_callback` synchronously before sending the end-of-turn
-  // message (see `IsEndOfTurnMessage()`). When channel content must be
-  // stripped from the KV cache, `complete_message_callback` rewinds to the
-  // checkpoint and schedules the refill `RunPrefillAsync` task asynchronously
-  // in the background without blocking the end-of-turn message (unless
-  // scheduling the refill fails synchronously, in which case
-  // `*suppress_completion = true` prevents sending the end-of-turn message
-  // after the error status).
-  auto suppress_completion = std::make_shared<bool>(false);
+  // `complete_message_callback` synchronously right before sending the
+  // end-of-turn message (see `IsEndOfTurnMessage()`). When channel content must
+  // be stripped from the KV cache, `complete_message_callback` rewinds to the
+  // checkpoint and schedules the refill `RunPrefillAsync` task. When
+  // `wait_for_channel_content_refill` is true, `defer_completion` holds the
+  // end-of-turn message until the refill reaches a terminal state (delivering
+  // the refill error/cancellation instead if it fails).
+  struct RefillCompletionState {
+    absl::Mutex mutex;
+    bool suppress_completion ABSL_GUARDED_BY(mutex) = false;
+    bool defer_completion ABSL_GUARDED_BY(mutex) = false;
+    std::optional<absl::Status> refill_result ABSL_GUARDED_BY(mutex);
+    std::optional<Message> deferred_end_of_turn ABSL_GUARDED_BY(mutex);
+  };
+  auto refill_state = std::make_shared<RefillCompletionState>();
 
   absl::AnyInvocable<void(absl::StatusOr<Message>)> wrapped_user_callback =
-      [shared_user_callback,
-       suppress_completion](absl::StatusOr<Message> message) {
-        if (message.ok() && IsEndOfTurnMessage(*message) &&
-            *suppress_completion) {
+      [shared_user_callback, refill_state](absl::StatusOr<Message> message) {
+        if (message.ok() && IsEndOfTurnMessage(*message)) {
+          std::optional<absl::StatusOr<Message>> to_deliver;
+          {
+            absl::MutexLock lock(refill_state->mutex);
+            if (refill_state->suppress_completion) {
+              return;
+            }
+            if (refill_state->defer_completion) {
+              if (!refill_state->refill_result.has_value()) {
+                refill_state->deferred_end_of_turn = std::move(*message);
+                return;
+              }
+              to_deliver =
+                  refill_state->refill_result->ok()
+                      ? absl::StatusOr<Message>(std::move(*message))
+                      : absl::StatusOr<Message>(*refill_state->refill_result);
+            } else {
+              to_deliver = std::move(*message);
+            }
+          }
+          (*shared_user_callback)(std::move(*to_deliver));
           return;
         }
         (*shared_user_callback)(std::move(message));
@@ -1052,7 +1142,7 @@ absl::Status Conversation::SendMessageAsync(
   auto task_group_id = optional_args.task_group_id;
 
   absl::AnyInvocable<void(Message)> complete_message_callback =
-      [this, shared_user_callback, suppress_completion,
+      [this, shared_user_callback, refill_state,
        optional_args =
            std::move(optional_args)](const Message& complete_message) {
         absl::StatusOr<std::vector<InputData>> refill_session_inputs;
@@ -1066,12 +1156,15 @@ absl::Status Conversation::SendMessageAsync(
             return;
           }
 
-          // Rewind to the checkpoint and schedule refilling the model response
-          // without channel content asynchronously in the background.
+          // Rewind to the checkpoint and prepare to refill the model response
+          // without channel content.
           refill_session_inputs = RewindAndGetInputDataVector(optional_args);
         }
         if (!refill_session_inputs.ok()) {
-          *suppress_completion = true;
+          {
+            absl::MutexLock lock(refill_state->mutex);
+            refill_state->suppress_completion = true;
+          }
           (*shared_user_callback)(refill_session_inputs.status());
           return;
         }
@@ -1079,24 +1172,71 @@ absl::Status Conversation::SendMessageAsync(
           return;
         }
 
+        const bool wait_for_refill = config_.wait_for_channel_content_refill();
+        if (wait_for_refill) {
+          absl::MutexLock lock(refill_state->mutex);
+          refill_state->defer_completion = true;
+        }
+        // Do not attach `refill_task_controller` to `task_group_id`:
+        // `complete_message` is already committed to `history_`, so
+        // `CancelGroup()` must not cancel the refill and desync the KV cache.
         auto refill_task_controller = session_->RunPrefillAsync(
             *refill_session_inputs,
-            [this](absl::StatusOr<Responses> responses) {
-              if (!responses.ok()) {
+            [this, shared_user_callback, refill_state,
+             wait_for_refill](absl::StatusOr<Responses> responses) {
+              std::optional<absl::Status> status =
+                  GetRefillTerminalStatus(responses);
+              if (!status.has_value()) {
+                return;
+              }
+              if (!status->ok()) {
                 ABSL_LOG(ERROR)
                     << "Failed to refill KV cache after channel filtering: "
-                    << responses.status();
+                    << *status;
                 // The KV cache was rewound, so it no longer holds the history.
                 absl::MutexLock lock(history_mutex_);
-                refill_status_ = responses.status();
+                refill_status_ = *status;
+              }
+              if (!wait_for_refill) {
+                return;
+              }
+              std::optional<absl::StatusOr<Message>> to_deliver;
+              {
+                absl::MutexLock lock(refill_state->mutex);
+                if (refill_state->refill_result.has_value()) {
+                  return;
+                }
+                refill_state->refill_result = *status;
+                if (refill_state->deferred_end_of_turn.has_value()) {
+                  to_deliver = status->ok()
+                                   ? absl::StatusOr<Message>(std::move(
+                                         *refill_state->deferred_end_of_turn))
+                                   : absl::StatusOr<Message>(*status);
+                  refill_state->deferred_end_of_turn.reset();
+                }
+              }
+              if (to_deliver.has_value()) {
+                (*shared_user_callback)(std::move(*to_deliver));
               }
             });
-        if (refill_task_controller.ok()) {
-          AddTaskController(optional_args.task_group_id,
-                            std::move(*refill_task_controller));
-        } else {
-          *suppress_completion = true;
-          (*shared_user_callback)(refill_task_controller.status());
+        if (!refill_task_controller.ok()) {
+          absl::Status status =
+              IgnoreEmptyInputError(refill_task_controller.status());
+          {
+            absl::MutexLock lock(refill_state->mutex);
+            refill_state->defer_completion = false;
+            refill_state->refill_result = status;
+            if (!status.ok()) {
+              refill_state->suppress_completion = true;
+            }
+          }
+          if (!status.ok()) {
+            {
+              absl::MutexLock lock(history_mutex_);
+              refill_status_ = status;
+            }
+            (*shared_user_callback)(status);
+          }
         }
       };
 
@@ -1234,8 +1374,8 @@ absl::StatusOr<int> Conversation::GetTokenCount() const {
   // manager; waiting for the session to become idle from that context
   // deadlocks until `Engine::kDefaultTimeout` expires. Callers that need the
   // token count to reflect the background KV-cache refill scheduled after
-  // channel filtering should call `WaitUntilDone()` first from a non-callback
-  // thread.
+  // channel filtering should either call `WaitUntilDone()` first (from a
+  // non-callback thread) or set `SetWaitForChannelContentRefill(true)`.
   return session_->GetCurrentStep();
 }
 

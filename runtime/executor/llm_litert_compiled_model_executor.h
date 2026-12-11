@@ -272,7 +272,7 @@ class LlmLiteRtCompiledModelExecutorBase : public LlmExecutor {
       int output_batch_size, std::string weight_cache_path,
       std::unique_ptr<EmbeddingLookupManager> embedding_lookup,
       std::unique_ptr<EmbeddingLookupManager> per_layer_embedding_lookup,
-      bool use_fp16_precision, LogitsDataType logits_data_type,
+      bool use_fp16_precision, std::optional<LogitsDataType> logits_data_type,
       const proto::ExecutorMetadata* executor_metadata = nullptr,
       GraphRunCallback pre_graph_run_callback = nullptr,
       GraphRunCallback post_graph_run_callback = nullptr,
@@ -617,7 +617,7 @@ class LlmLiteRtCompiledModelExecutorBase : public LlmExecutor {
 
   // The logits data type of the model, used to determine the data type of the
   // logits tensor for gpu sampling.
-  LogitsDataType logits_data_type_;
+  std::optional<LogitsDataType> logits_data_type_;
 
   // GPU optimized single buffer cache
   bool gpu_optimized_single_buffer_cache_ = false;
@@ -722,7 +722,7 @@ class LlmLiteRtCompiledModelExecutorStatic
       std::unique_ptr<EmbeddingLookupManager> per_layer_embedding_lookup =
           nullptr,
       bool use_fp16_precision = true,
-      LogitsDataType logits_data_type = LogitsDataType::FLOAT32,
+      std::optional<LogitsDataType> logits_data_type = LogitsDataType::FLOAT32,
       const proto::ExecutorMetadata* executor_metadata = nullptr,
       ModelResources* resources = nullptr)
       : LlmLiteRtCompiledModelExecutorBase(

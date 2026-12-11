@@ -490,6 +490,165 @@ TEST(GenericDataProcessorTest, ToMessageWithFcToolCall) {
             })json"));
 }
 
+TEST(GenericDataProcessorTest, ToMessageWithJsonToolCall) {
+  proto::ToolCallConfig tool_call_config;
+  tool_call_config.set_fence_start("<tool_call>");
+  tool_call_config.set_fence_end("</tool_call>");
+  tool_call_config.mutable_json_syntax();
+  Preface preface = JsonPreface{.tools = json::parse(R"json([
+    {"type": "function", "function": {"name": "get_weather"}}
+  ])json")};
+  ASSERT_OK_AND_ASSIGN(
+      auto processor,
+      GenericDataProcessor::Create({.tool_call_config = tool_call_config},
+                                   preface));
+  EXPECT_EQ(processor->CodeFenceStart(), "<tool_call>");
+  EXPECT_EQ(processor->CodeFenceEnd(), "</tool_call>");
+
+  ASSERT_OK_AND_ASSIGN(
+      const Message message,
+      processor->ToMessage(
+          Responses(
+              TaskState::kProcessing,
+              {R"(Sure.<tool_call>{"name":"get_weather","args":{"city":"Paris"}}</tool_call>)"}),
+          std::monostate{}));
+
+  EXPECT_EQ(message, json::parse(R"json({
+    "role": "assistant",
+    "content": [{"type": "text", "text": "Sure."}],
+    "tool_calls": [{
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "arguments": {"city": "Paris"}
+      }
+    }]
+  })json"));
+}
+
+TEST(GenericDataProcessorTest,
+     ToMessageWithTextContentConfigAndJsonPayloadMarker) {
+  proto::ToolCallConfig tool_call_config;
+  tool_call_config.set_fence_start("<|message_model|>");
+  tool_call_config.set_fence_end("<|end_message|>");
+  tool_call_config.mutable_json_syntax()->set_payload_marker(
+      "<|content_invoke_tool_json|>");
+
+  proto::TextContentConfig text_content_config;
+  text_content_config.set_start("<|message_model|><|content_text|>");
+  text_content_config.set_end("<|end_message|>");
+
+  Preface preface = JsonPreface{.tools = json::parse(R"json([
+    {"type": "function", "function": {"name": "get_weather"}}
+  ])json")};
+  ASSERT_OK_AND_ASSIGN(
+      auto processor,
+      GenericDataProcessor::Create(
+          {.tool_call_config = tool_call_config,
+           .text_content_config = text_content_config},
+          preface));
+  EXPECT_EQ(processor->TextContentStart(), "<|message_model|><|content_text|>");
+  EXPECT_EQ(processor->TextContentEnd(), "<|end_message|>");
+
+  // Interleaved text (including a prose mention of the payload marker) and
+  // parallel tool calls.
+  ASSERT_OK_AND_ASSIGN(
+      const Message message,
+      processor->ToMessage(
+          Responses(
+              TaskState::kProcessing,
+              {"<|message_model|><|content_text|>Use "
+               "<|content_invoke_tool_json|> carefully.<|end_message|>"
+               "<|message_model|>get_weather<|content_invoke_tool_json|>"
+               R"({"name":"get_weather","args":{"city":"Tokyo"}}<|end_message|>)"
+               "<|message_model|>get_weather<|content_invoke_tool_json|>"
+               R"({"name":"get_weather","args":{"city":"Paris"}}<|end_message|>)"}),
+          std::monostate{}));
+  EXPECT_EQ(message, json::parse(R"json({
+    "role": "assistant",
+    "content": [{
+      "type": "text",
+      "text": "Use <|content_invoke_tool_json|> carefully."
+    }],
+    "tool_calls": [
+      {
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": {"city": "Tokyo"}}
+      },
+      {
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": {"city": "Paris"}}
+      }
+    ]
+  })json"));
+
+  // Truncated text segment and empty response.
+  ASSERT_OK_AND_ASSIGN(
+      const Message truncated,
+      processor->ToMessage(
+          Responses(TaskState::kProcessing,
+                    {"<|message_model|><|content_text|>Partial"}),
+          std::monostate{}));
+  EXPECT_EQ(truncated, json::parse(R"json({
+    "role": "assistant",
+    "content": [{"type": "text", "text": "Partial"}]
+  })json"));
+
+  ASSERT_OK_AND_ASSIGN(
+      const Message empty,
+      processor->ToMessage(Responses(TaskState::kProcessing, {""}),
+                           std::monostate{}));
+  EXPECT_EQ(empty, json::parse(R"json({
+    "role": "assistant",
+    "content": [{"type": "text", "text": ""}]
+  })json"));
+
+  // Without tools declared, text segments still unwrap cleanly.
+  ASSERT_OK_AND_ASSIGN(
+      auto no_tools_processor,
+      GenericDataProcessor::Create(
+          {.tool_call_config = tool_call_config,
+           .text_content_config = text_content_config}));
+  ASSERT_OK_AND_ASSIGN(
+      const Message plain,
+      no_tools_processor->ToMessage(
+          Responses(TaskState::kProcessing,
+                    {"<|message_model|><|content_text|>Hi!<|end_message|>"}),
+          std::monostate{}));
+  EXPECT_EQ(plain, json::parse(R"json({
+    "role": "assistant",
+    "content": [{"type": "text", "text": "Hi!"}]
+  })json"));
+}
+
+TEST(GenericDataProcessorTest, InvalidTextContentConfigReturnsError) {
+  {
+    proto::TextContentConfig cfg;
+    cfg.set_start("<|message_model|><|content_text|>");
+    EXPECT_FALSE(
+        GenericDataProcessor::Create({.text_content_config = cfg}).ok());
+  }
+  {
+    proto::TextContentConfig cfg;
+    cfg.set_end("<|end_message|>");
+    EXPECT_FALSE(
+        GenericDataProcessor::Create({.text_content_config = cfg}).ok());
+  }
+  {
+    proto::TextContentConfig text_cfg;
+    text_cfg.set_start("<|message_model|>");
+    text_cfg.set_end("<|end_message|>");
+    proto::ToolCallConfig tool_cfg;
+    tool_cfg.set_fence_start("<|message_model|>");
+    tool_cfg.set_fence_end("<|end_message|>");
+    tool_cfg.mutable_json_syntax();
+    EXPECT_FALSE(
+        GenericDataProcessor::Create(
+            {.tool_call_config = tool_cfg, .text_content_config = text_cfg})
+            .ok());
+  }
+}
+
 }  // namespace
 }  // namespace litert::lm
 

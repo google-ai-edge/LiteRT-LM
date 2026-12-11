@@ -96,22 +96,15 @@ export const SettingsSchema = z.object({
   systemPrompt: z.string(),
   /** Names of the tools in `CHAT_TOOLS` that the model can't use. */
   disabledTools: z.array(z.string()),
-  textBackend:
-      ModalityBackendSchema.default(DEFAULT_EXPERIMENTAL_CONFIG.textBackend),
-  visionBackend: OptionalModalityBackendSchema.default(
-      DEFAULT_EXPERIMENTAL_CONFIG.visionBackend),
-  audioBackend: OptionalModalityBackendSchema.default(
-      DEFAULT_EXPERIMENTAL_CONFIG.audioBackend),
-  textPrecision: ActivationPrecisionSchema.default(
-      DEFAULT_EXPERIMENTAL_CONFIG.textPrecision),
-  visionPrecision: ActivationPrecisionSchema.default(
-      DEFAULT_EXPERIMENTAL_CONFIG.visionPrecision),
-  audioPrecision: ActivationPrecisionSchema.default(
-      DEFAULT_EXPERIMENTAL_CONFIG.audioPrecision),
-  useAutosizedRingbuffers:
-      z.boolean().default(DEFAULT_EXPERIMENTAL_CONFIG.useAutosizedRingbuffers),
-  customModels: z.array(CustomModelSchema).default([]),
-  localDirModels: z.array(CustomModelSchema).default([]),
+  textBackend: ModalityBackendSchema,
+  visionBackend: OptionalModalityBackendSchema,
+  audioBackend: OptionalModalityBackendSchema,
+  textPrecision: ActivationPrecisionSchema,
+  visionPrecision: ActivationPrecisionSchema,
+  audioPrecision: ActivationPrecisionSchema,
+  useAutosizedRingbuffers: z.boolean(),
+  customModels: z.array(CustomModelSchema),
+  localDirModels: z.array(CustomModelSchema),
 });
 
 /** Schema for partial settings, used for parsing saved settings. */
@@ -210,6 +203,32 @@ export const LEGACY_MODEL_PATHS = new Map(
       ];
     }));
 
+/**
+ * Returns a model's key in `ModelLoaderService.cachedModels`,
+ * `downloadProgresses` and `downloadSpeeds`: its normalized URL, which is also
+ * its key in the cache. File names aren't unique: many Hugging Face repos name
+ * their model `model.litertlm`.
+ */
+export function getModelKey(path: string): string {
+  try {
+    return new URL(path).href;
+  } catch {
+    return path;
+  }
+}
+
+/**
+ * Formats cached or model weight byte counts consistently across per-row size
+ * badges, model metadata, and the dropdown footer total.
+ */
+export function formatCachedBytes(bytes: number): string {
+  if (bytes <= 0) return '0.00 GB';
+  if (bytes >= 1e7) return `${(bytes / 1e9).toFixed(2)} GB`;
+  if (bytes >= 1e4) return `${(bytes / 1e6).toFixed(2)} MB`;
+  if (bytes >= 1e3) return `${(bytes / 1e3).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
 /** Returns the path that replaced a default model's old path, if it is one. */
 export function migrateModelPath(path: string): string {
   return LEGACY_MODEL_PATHS.get(path) ?? path;
@@ -218,11 +237,12 @@ export function migrateModelPath(path: string): string {
 /** Finds a built-in, custom, or local-directory model by path. */
 export function findModel(
     models: ModelLists, path: string): CustomModel|undefined {
+  const targetKey = getModelKey(path);
   return [
     ...MODELS,
     ...(models.customModels ?? []),
     ...(models.localDirModels ?? []),
-  ].find(m => m.path === path);
+  ].find(m => getModelKey(m.path) === targetKey);
 }
 
 /**
@@ -379,68 +399,6 @@ export function coerceGpuOnlyTextBackend(
   }
 }
 
-/** Status note displayed at the bottom of the Experimental settings panel. */
-export interface ExperimentalNote {
-  text: string;
-  warning: boolean;
-}
-
-/**
- * Returns the explanatory or warning note for the Experimental settings panel
- * based on the selected model and modality backend configuration.
- */
-export function getExperimentalNote(
-    settings: ExperimentalSettingsInput,
-    cachedSizeBytes?: number): ExperimentalNote {
-  const modelPath = settings.selectedModelPath ?? '';
-  if (isGpuOnlyTextModel(modelPath, settings)) {
-    return {
-      text:
-          'This model\'s text is WebGPU-only (-gpu.litertlm). Use a standard .litertlm for CPU.',
-      warning: false,
-    };
-  }
-  const configs = getModalityConfigs(settings);
-  if (configs.text.backend === 'cpu') {
-    const cpuMemoryWarning =
-        getCpuTextMemoryWarning(modelPath, settings, cachedSizeBytes);
-    if (cpuMemoryWarning !== null) {
-      return {text: cpuMemoryWarning, warning: true};
-    }
-    if (getKnownModelSizeBytes(modelPath, settings, cachedSizeBytes) === null) {
-      return {
-        text: `Text CPU runs in WASM (FP32). May not fit in WASM memory (${
-            CPU_TEXT_WASM_WARNING_LABEL} practical limit); loading may fail.`,
-        warning: false,
-      };
-    }
-    return {
-      text: `Text CPU runs in WASM (FP32; ${
-          CPU_TEXT_WASM_WARNING_LABEL} practical WASM memory limit).`,
-      warning: false,
-    };
-  }
-  if (configs.vision.backend === 'off' || configs.audio.backend === 'off') {
-    return {
-      text:
-          'Off modalities skip weight loading to save memory. GPU defaults: Text FP16, Vision/Audio FP32.',
-      warning: false,
-    };
-  }
-  if (configs.vision.backend === 'cpu' || configs.audio.backend === 'cpu') {
-    return {
-      text:
-          'CPU modalities run in WASM (FP32). GPU defaults: Text FP16, Vision/Audio FP32.',
-      warning: false,
-    };
-  }
-  return {
-    text:
-        'Experimental overrides. Set Vision or Audio to Off to skip loading weights.',
-    warning: false,
-  };
-}
-
 /** Summary of non-default modality backend or disabled-modality overrides. */
 export interface NonDefaultBackendSummary {
   label: 'WebGPU · CPU'|'CPU'|'Text only'|'No Vision'|'No Audio';
@@ -577,6 +535,44 @@ export function getMediaUiCopy(
   return MEDIA_UI_COPY[key];
 }
 
+function parseCustomModelList(raw: unknown): CustomModel[]|undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const valid: CustomModel[] = [];
+  for (const item of raw) {
+    const parsed = CustomModelSchema.safeParse(item);
+    if (parsed.success) {
+      valid.push(parsed.data);
+    }
+  }
+  return valid;
+}
+
+function isRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+function salvagePartialSettings(raw: unknown): Partial<Settings>|null {
+  if (!isRecord(raw)) return null;
+  const {shape} = SettingsSchema;
+  const salvaged: Record<string, unknown> = {};
+  for (const key of Object.keys(shape) as Array<keyof Settings>) {
+    if (key === 'customModels' || key === 'localDirModels') {
+      const models = parseCustomModelList(raw[key]);
+      if (models !== undefined) {
+        salvaged[key] = models;
+      }
+      continue;
+    }
+    const val = raw[key];
+    if (val === undefined) continue;
+    const parsed = shape[key].safeParse(val);
+    if (parsed.success) {
+      salvaged[key] = parsed.data;
+    }
+  }
+  return salvaged as Partial<Settings>;
+}
+
 /** Store for managing inference configuration and persistence. */
 export class SettingsStore implements Settings {
   // Active model configuration parameters
@@ -644,8 +640,16 @@ export class SettingsStore implements Settings {
       if (data) {
         const parsed = JSON.parse(data);
         const result = PartialSettingsSchema.safeParse(parsed);
+        let validated: Partial<Settings>|null = null;
         if (result.success) {
-          const validated = result.data;
+          validated = result.data;
+        } else {
+          console.warn(
+              '[LiteRT-LM] Invalid fields in LocalStorage settings; salvaging valid entries:',
+              result.error);
+          validated = salvagePartialSettings(parsed);
+        }
+        if (validated) {
           this.selectedModelPath = migrateModelPath(
               validated.selectedModelPath ?? this.selectedModelPath);
           this.contextLength = validated.contextLength ?? this.contextLength;
@@ -672,10 +676,6 @@ export class SettingsStore implements Settings {
           this.customModels = validated.customModels ?? [];
           this.localDirModels = validated.localDirModels ?? [];
           coerceGpuOnlyTextBackend(this);
-        } else {
-          console.warn(
-              '[LiteRT-LM] Invalid settings in LocalStorage, using defaults:',
-              result.error);
         }
       }
     } catch (e) {
@@ -750,8 +750,9 @@ export function selectCustomModel(
         'customModels'|'selectedModelPath'|'saveSettings'|'textBackend'>&
     Partial<Pick<SettingsStore, 'localDirModels'>>,
     model: CustomModel) {
-  if (!MODELS.some(m => m.path === model.path) &&
-      !settings.customModels.some(m => m.path === model.path)) {
+  const modelKey = getModelKey(model.path);
+  if (!MODELS.some(m => getModelKey(m.path) === modelKey) &&
+      !settings.customModels.some(m => getModelKey(m.path) === modelKey)) {
     settings.customModels = [...settings.customModels, model];
   }
   settings.selectedModelPath = model.path;

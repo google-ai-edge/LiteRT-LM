@@ -14,6 +14,7 @@
 
 """Unit tests for the LiteRT-LM serve command."""
 
+import contextlib
 import http.server
 import io
 import json
@@ -97,6 +98,7 @@ mock_model_mod = mock.Mock(
         "Model",
         "parse_backend",
         "resolve_config_option",
+        "gpu_enable_metal_residency_set_override",
         "resolve_kv_cache_type",
         "speculative_decoding_config_from_mode",
     ]
@@ -126,6 +128,9 @@ mock_model_mod.resolve_config_option = mock.Mock(
     side_effect=lambda value, model_obj, config_key, label=None: value
 )
 mock_model_mod.resolve_kv_cache_type = mock.Mock(return_value=None)
+mock_model_mod.gpu_enable_metal_residency_set_override = mock.Mock(
+    side_effect=lambda value: contextlib.nullcontext()
+)
 mock_model_mod.speculative_decoding_config_from_mode = mock.Mock(
     return_value=None
 )
@@ -174,6 +179,10 @@ class ServeTest(parameterized.TestCase):
     mock_model_mod.resolve_kv_cache_type.reset_mock()
     mock_model_mod.resolve_kv_cache_type.return_value = None
     mock_model_mod.resolve_kv_cache_type.side_effect = None
+    mock_model_mod.gpu_enable_metal_residency_set_override.reset_mock()
+    mock_model_mod.gpu_enable_metal_residency_set_override.side_effect = (
+        lambda value: contextlib.nullcontext()
+    )
 
   @parameterized.named_parameters(
       dict(
@@ -1343,6 +1352,63 @@ class ServeTest(parameterized.TestCase):
     _, kwargs = mock_litert_lm.Engine.call_args  # pyrefly: ignore[missing-attribute]
     self.assertEqual(kwargs.get("head_chunked_attention_mib"), 512)
 
+  def test_get_engine_gpu_enable_metal_residency_set_from_config(self):
+    mock_m = mock.Mock(spec_set=["exists", "model_path", "model_id"])
+    mock_m.exists.return_value = True
+    mock_m.model_path = "/path/to/gemma3-1b"
+    mock_m.model_id = "gemma3-1b"
+
+    mock_model_mod.Model.from_model_id.return_value = mock_m
+    mock_model_mod.resolve_config_option.side_effect = (
+        lambda value, model_obj, config_key, label=None: (
+            True if config_key == "gpu_enable_metal_residency_set" else value
+        )
+    )
+
+    mock_engine_instance = mock.MagicMock(spec=interfaces.AbstractEngine)
+    mock_engine_instance.__enter__.return_value = mock_engine_instance
+
+    active_override: list[bool | None] = []
+    override_at_engine_creation: list[list[bool | None]] = []
+
+    @contextlib.contextmanager
+    def _track_override(value):
+      active_override.append(value)
+      try:
+        yield
+      finally:
+        active_override.pop()
+
+    mock_model_mod.gpu_enable_metal_residency_set_override.side_effect = (
+        _track_override
+    )
+
+    def _create_engine(*args, **kwargs):
+      del args, kwargs
+      override_at_engine_creation.append(list(active_override))
+      return mock_engine_instance
+
+    mock_litert_lm.Engine.side_effect = _create_engine
+
+    server = mock.MagicMock(spec=util.LiteRTLMServer)
+    server.litert_lm_engine = None
+    server.model_id = None
+    server.backend = None
+    server.max_num_tokens = None
+    server.vision_backend = None
+    server.audio_backend = None
+    server.activation_data_type = None
+
+    engine = util.get_or_initialize_server_engine(server, model_id="gemma3-1b")
+    self.assertEqual(engine, mock_engine_instance)
+    mock_litert_lm.Engine.assert_called_once()  # pyrefly: ignore[missing-attribute]
+    _, kwargs = mock_litert_lm.Engine.call_args  # pyrefly: ignore[missing-attribute]
+    self.assertNotIn("gpu_enable_metal_residency_set", kwargs)
+    override = mock_model_mod.gpu_enable_metal_residency_set_override
+    override.assert_called_once_with(True)
+    self.assertEqual(override_at_engine_creation, [[True]])
+    self.assertEqual(active_override, [])
+
   def test_get_engine_kv_cache_type_from_config(self):
     mock_m = mock.Mock(spec_set=["exists", "model_path", "model_id"])
     mock_m.exists.return_value = True
@@ -1812,9 +1878,55 @@ class ServeTest(parameterized.TestCase):
     self.assertIn("data: ", tool_delta_str)
     payload = json.loads(tool_delta_str[len("data: ") :])
     self.assertEqual(
+        payload["choices"][0]["delta"]["tool_calls"][0]["index"], 0
+    )
+    self.assertEqual(
+        payload["choices"][0]["delta"]["tool_calls"][0]["id"],
+        "call_20260918_0",
+    )
+    self.assertEqual(
         payload["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
         "get_weather",
     )
+
+    # Subsequent chunks in the same stream must receive monotonically
+    # increasing index and unique id.
+    tool_delta_bytes_2 = formatter.format_tool_call_delta([
+        {
+            "function": {
+                "name": "read_file",
+                "arguments": {"path": "calc.py"},
+            }
+        },
+        {
+            "function": {
+                "name": "read_file",
+                "arguments": {"path": "test_calc.py"},
+            }
+        },
+    ])
+    payload_2 = json.loads(tool_delta_bytes_2.decode("utf-8")[len("data: ") :])
+    delta_tcs_2 = payload_2["choices"][0]["delta"]["tool_calls"]
+    self.assertLen(delta_tcs_2, 2)
+    self.assertEqual(delta_tcs_2[0]["index"], 1)
+    self.assertEqual(delta_tcs_2[0]["id"], "call_20260918_1")
+    self.assertEqual(delta_tcs_2[1]["index"], 2)
+    self.assertEqual(delta_tcs_2[1]["id"], "call_20260918_2")
+
+    tool_delta_bytes_3 = formatter.format_tool_call_delta(
+        [
+            {
+                "function": {
+                    "name": "list_dir",
+                    "arguments": {"path": "."},
+                }
+            }
+        ]
+    )
+    payload_3 = json.loads(tool_delta_bytes_3.decode("utf-8")[len("data: ") :])
+    delta_tcs_3 = payload_3["choices"][0]["delta"]["tool_calls"]
+    self.assertEqual(delta_tcs_3[0]["index"], 3)
+    self.assertEqual(delta_tcs_3[0]["id"], "call_20260918_3")
 
     usage_bytes = formatter.format_usage(
         {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
@@ -1932,6 +2044,87 @@ class ServeTest(parameterized.TestCase):
         self.assertIn("data: [DONE]", raw)
       self.assertEqual(
           mock_conv.send_message_stream.call_args.kwargs["tool_choice"], "none"
+      )
+    finally:
+      server.shutdown()
+      thread.join()
+
+  def test_openai_chat_completions_streaming_parallel_tool_calls(self):
+    mock_conv = mock.MagicMock()
+    mock_conv.__enter__.return_value = mock_conv
+    mock_conv.__exit__.return_value = False
+    mock_conv.send_message_stream.return_value = [
+        mock_litert_lm.Message.from_json({
+            "tool_calls": [{
+                "function": {
+                    "name": "read_file",
+                    "arguments": {"path": "calc.py"},
+                }
+            }]
+        }),
+        mock_litert_lm.Message.from_json({
+            "tool_calls": [{
+                "function": {
+                    "name": "read_file",
+                    "arguments": {"path": "test_calc.py"},
+                }
+            }]
+        }),
+    ]
+    mock_engine_instance = mock.MagicMock()
+    mock_engine_instance.create_conversation.return_value = mock_conv
+    self.enter_context(
+        mock.patch.object(
+            openai_handler.OpenAIHandler,
+            "_get_engine",
+            autospec=True,
+            return_value=mock_engine_instance,
+        )
+    )
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      data_stream = json.dumps({
+          "model": "qwen4",
+          "messages": [{"role": "user", "content": "Read both files"}],
+          "tools": [{"type": "function", "function": {"name": "read_file"}}],
+          "stream": True,
+      }).encode("utf-8")
+      req_stream = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/chat/completions",
+          data=data_stream,
+          headers={"Content-Type": "application/json"},
+      )
+      with urllib.request.urlopen(req_stream) as resp:
+        self.assertEqual(resp.status, 200)
+        raw = resp.read().decode("utf-8")
+
+      tool_call_deltas = []
+      for line in raw.splitlines():
+        if not line.startswith("data: ") or line == "data: [DONE]":
+          continue
+        payload = json.loads(line[len("data: ") :])
+        delta = payload["choices"][0]["delta"]
+        if "tool_calls" in delta:
+          tool_call_deltas.extend(delta["tool_calls"])
+
+      self.assertLen(tool_call_deltas, 2)
+      self.assertEqual(tool_call_deltas[0]["index"], 0)
+      self.assertEqual(tool_call_deltas[1]["index"], 1)
+      self.assertNotEqual(tool_call_deltas[0]["id"], tool_call_deltas[1]["id"])
+      self.assertEndsWith(tool_call_deltas[0]["id"], "_0")
+      self.assertEndsWith(tool_call_deltas[1]["id"], "_1")
+      self.assertEqual(
+          json.loads(tool_call_deltas[0]["function"]["arguments"]),
+          {"path": "calc.py"},
+      )
+      self.assertEqual(
+          json.loads(tool_call_deltas[1]["function"]["arguments"]),
+          {"path": "test_calc.py"},
       )
     finally:
       server.shutdown()
@@ -3096,6 +3289,216 @@ class ServeTest(parameterized.TestCase):
 
       self.assertEqual(mock_engine_instance.create_conversation.call_count, 1)
       self.assertEqual(mock_conv.send_message_stream.call_count, 2)
+    finally:
+      server.close_conversation()
+      server.shutdown()
+      thread.join()
+
+  def test_openai_chat_completions_conversation_cache_hit_tool_call_whitespace_content(
+      self,
+  ):
+    """Streaming tool calls preceded by whitespace still hit cache when stripped."""
+    mock_m = mock.Mock(spec_set=["exists", "model_path", "model_id"])
+    mock_m.exists.return_value = True
+    mock_m.model_path = "/path/to/qwen"
+    mock_m.model_id = "qwen"
+    mock_model_mod.Model.from_model_id.return_value = mock_m
+
+    mock_engine_instance = mock.MagicMock()
+    mock_conv = mock.MagicMock()
+    mock_conv.get_benchmark_info.return_value.last_prefill_token_count = 10
+    mock_conv.get_benchmark_info.return_value.last_decode_token_count = 5
+    mock_engine_instance.create_conversation.return_value.__enter__.return_value = (
+        mock_conv
+    )
+    mock_conv.send_message_stream.side_effect = [
+        iter([
+            mock_litert_lm.Message.from_json({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "\n\n"}],
+            }),
+            mock_litert_lm.Message.from_json({
+                "role": "assistant",
+                "tool_calls": [{
+                    "function": {
+                        "name": "read_file",
+                        "arguments": {"path": "calc.py"},
+                    }
+                }],
+            }),
+        ]),
+        iter([
+            mock_litert_lm.Message.from_json({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Done"}],
+            })
+        ]),
+    ]
+    mock_litert_lm.Engine.return_value = mock_engine_instance
+
+    tools_spec = [{
+        "type": "function",
+        "function": {"name": "read_file", "parameters": {}},
+    }]
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      req1 = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/chat/completions",
+          data=json.dumps({
+              "model": "qwen",
+              "stream": True,
+              "tools": tools_spec,
+              "messages": [{"role": "user", "content": "Read calc.py"}],
+          }).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      tc_id = None
+      with urllib.request.urlopen(req1) as response:
+        self.assertEqual(response.getcode(), 200)
+        for line in response.read().decode("utf-8").splitlines():
+          if line.startswith("data: ") and line != "data: [DONE]":
+            chunk = json.loads(line[len("data: ") :])
+            tcs = chunk["choices"][0]["delta"].get("tool_calls")
+            if tcs:
+              tc_id = tcs[0]["id"]
+      self.assertIsNotNone(tc_id)
+
+      # Client strips whitespace-only content to "" when sending history back.
+      req2 = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/chat/completions",
+          data=json.dumps({
+              "model": "qwen",
+              "stream": True,
+              "tools": tools_spec,
+              "messages": [
+                  {"role": "user", "content": "Read calc.py"},
+                  {
+                      "role": "assistant",
+                      "content": "",
+                      "tool_calls": [{
+                          "id": tc_id,
+                          "type": "function",
+                          "function": {
+                              "name": "read_file",
+                              "arguments": '{"path": "calc.py"}',
+                          },
+                      }],
+                  },
+                  {
+                      "role": "tool",
+                      "tool_call_id": tc_id,
+                      "content": "def add(a, b): return a - b",
+                  },
+              ],
+          }).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with urllib.request.urlopen(req2) as response:
+        self.assertEqual(response.getcode(), 200)
+        response.read()
+
+      self.assertEqual(mock_engine_instance.create_conversation.call_count, 1)
+      self.assertEqual(mock_conv.send_message_stream.call_count, 2)
+    finally:
+      server.close_conversation()
+      server.shutdown()
+      thread.join()
+
+  def test_openai_chat_completions_conversation_cache_normalizes_assistant_content(
+      self,
+  ):
+    """Stripped whitespace and None/empty assistant content still hit cache."""
+    mock_m = mock.Mock(spec_set=["exists", "model_path", "model_id"])
+    mock_m.exists.return_value = True
+    mock_m.model_path = "/path/to/qwen"
+    mock_m.model_id = "qwen"
+    mock_model_mod.Model.from_model_id.return_value = mock_m
+
+    mock_engine_instance = mock.MagicMock()
+    mock_conv = mock.MagicMock()
+    mock_conv.get_benchmark_info.return_value.last_prefill_token_count = 10
+    mock_conv.get_benchmark_info.return_value.last_decode_token_count = 5
+    mock_engine_instance.create_conversation.return_value.__enter__.return_value = (
+        mock_conv
+    )
+    mock_conv.send_message_stream.side_effect = [
+        iter([
+            mock_litert_lm.Message.from_json({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "\n\nHello!\n"}],
+            })
+        ]),
+        iter([
+            mock_litert_lm.Message.from_json({
+                "role": "assistant",
+                "content": [],
+            })
+        ]),
+        iter([
+            mock_litert_lm.Message.from_json({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Third reply"}],
+            })
+        ]),
+        iter([
+            mock_litert_lm.Message.from_json({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Fresh conv"}],
+            })
+        ]),
+    ]
+    mock_litert_lm.Engine.return_value = mock_engine_instance
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+
+      def _post(messages):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"model": "qwen", "messages": messages}).encode(
+                "utf-8"
+            ),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req) as response:
+          self.assertEqual(response.getcode(), 200)
+          response.read()
+
+      # Turn 1: server produces "\n\nHello!\n".
+      _post([{"role": "user", "content": "Hi"}])
+      # Turn 2: client strips assistant content to "Hello!" -> cache hit.
+      # Server produces empty content (saved as None).
+      _post([
+          {"role": "user", "content": "Hi"},
+          {"role": "assistant", "content": "Hello!"},
+          {"role": "user", "content": "Next"},
+      ])
+      # Turn 3: client sends "" for empty assistant turn -> cache hit.
+      _post([
+          {"role": "user", "content": "Hi"},
+          {"role": "assistant", "content": "Hello!"},
+          {"role": "user", "content": "Next"},
+          {"role": "assistant", "content": ""},
+          {"role": "user", "content": "Again"},
+      ])
+      self.assertEqual(mock_engine_instance.create_conversation.call_count, 1)
+
+      # Turn 4: genuinely modified assistant content -> cache miss.
+      _post([
+          {"role": "user", "content": "Hi"},
+          {"role": "assistant", "content": "Modified!"},
+          {"role": "user", "content": "Next"},
+      ])
+      self.assertEqual(mock_engine_instance.create_conversation.call_count, 2)
     finally:
       server.close_conversation()
       server.shutdown()

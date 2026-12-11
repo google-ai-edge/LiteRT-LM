@@ -52,6 +52,10 @@ struct GenericDataProcessorConfig {
 
   // When set, the generic processor parses tool calls from model responses.
   std::optional<proto::ToolCallConfig> tool_call_config;
+
+  // When set, the generic processor unwraps assistant text segments delimited
+  // by `start` and `end`.
+  std::optional<proto::TextContentConfig> text_content_config;
 };
 
 struct GenericDataProcessorArguments {

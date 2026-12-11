@@ -318,20 +318,26 @@ absl::StatusOr<SelectedVisionSignatureInfo> SelectAndApplyVisionSignatures(
 }
 
 // Resolves the smallest vision signature capacity to load, given the resolved
-// `vision_tokens_per_image`, and stores it in `settings`. On web, it defaults
-// to `vision_tokens_per_image`, so that a single vision signature is loaded.
-// Returns an error if it exceeds `vision_tokens_per_image`, which may come
-// from the model's metadata rather than the caller.
+// `vision_tokens_per_image`, and stores it in `settings`. When unset, it
+// defaults to `vision_tokens_per_image` (loading a single vision signature) on
+// Web and whenever the vision encoder runs on NPU. Returns an error if it
+// exceeds `vision_tokens_per_image`, which may come from the model's metadata
+// rather than the caller.
 absl::Status ResolveMinVisionTokensPerImage(EmbeddingEngineSettings& settings,
                                             int vision_tokens_per_image) {
-#ifdef __EMSCRIPTEN__
-  // Each extra signature takes hundreds of MB to GBs of heap on GPU, and
-  // loading all of them can overflow the 4GB wasm32 address space. Users can
-  // still lower the min to load more signatures.
-  if (!settings.GetMinVisionTokensPerImage().has_value()) {
+  if (!settings.GetMinVisionTokensPerImage().has_value() &&
+      settings.GetVisionExecutorSettings().has_value() &&
+      LoadsSingleVisionSignatureByDefault(
+          settings.GetVisionExecutorSettings()->GetEncoderBackend())) {
+    ABSL_LOG(INFO)
+        << "Defaulting min_vision_tokens_per_image to "
+        << vision_tokens_per_image << " for vision backend "
+        << settings.GetVisionExecutorSettings()->GetEncoderBackend()
+        << " to load a single vision signature (set "
+           "min_vision_tokens_per_image to 0 to load all signatures up to "
+           "vision_tokens_per_image).";
     settings.SetMinVisionTokensPerImage(vision_tokens_per_image);
   }
-#endif  // __EMSCRIPTEN__
   const std::optional<int> min_vision_tokens_per_image =
       settings.GetMinVisionTokensPerImage();
   if (min_vision_tokens_per_image.has_value() &&

@@ -15,12 +15,15 @@
 #include "runtime/engine/shared_flags.h"
 
 #include <optional>
+#include <utility>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/flags/flag.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
+#include "runtime/executor/executor_settings_base.h"
+#include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 
@@ -86,6 +89,39 @@ TEST(EnableThinkingFlagTest, DefaultsToNulloptAndSupportsOverride) {
   EXPECT_THAT(absl::GetFlag(FLAGS_enable_thinking), testing::Optional(false));
   absl::SetFlag(&FLAGS_enable_thinking, std::nullopt);
   EXPECT_EQ(absl::GetFlag(FLAGS_enable_thinking), std::nullopt);
+}
+
+TEST(ApplyLiteRtLibDirFlagsTest, PreservesExistingDirsWhenFlagsEmpty) {
+  ASSERT_OK_AND_ASSIGN(ModelAssets model_assets, ModelAssets::Create("/model"));
+  ASSERT_OK_AND_ASSIGN(LlmExecutorSettings settings,
+                       LlmExecutorSettings::CreateDefault(
+                           std::move(model_assets), Backend::NPU));
+  settings.SetLitertDispatchLibDir("/preset/dispatch");
+  settings.SetLitertCompilerLibDir("/preset/compiler");
+
+  absl::SetFlag(&FLAGS_litert_dispatch_lib_dir, "");
+  absl::SetFlag(&FLAGS_litert_compiler_lib_dir, "");
+  ApplyLiteRtLibDirFlags(settings);
+
+  EXPECT_EQ(settings.GetLitertDispatchLibDir(), "/preset/dispatch");
+  EXPECT_EQ(settings.GetLitertCompilerLibDir(), "/preset/compiler");
+}
+
+TEST(ApplyLiteRtLibDirFlagsTest, AppliesNonEmptyDispatchAndCompilerDirs) {
+  ASSERT_OK_AND_ASSIGN(ModelAssets model_assets, ModelAssets::Create("/model"));
+  ASSERT_OK_AND_ASSIGN(LlmExecutorSettings settings,
+                       LlmExecutorSettings::CreateDefault(
+                           std::move(model_assets), Backend::NPU));
+
+  absl::SetFlag(&FLAGS_litert_dispatch_lib_dir, "/custom/dispatch");
+  absl::SetFlag(&FLAGS_litert_compiler_lib_dir, "/custom/compiler");
+  ApplyLiteRtLibDirFlags(settings);
+
+  EXPECT_EQ(settings.GetLitertDispatchLibDir(), "/custom/dispatch");
+  EXPECT_EQ(settings.GetLitertCompilerLibDir(), "/custom/compiler");
+
+  absl::SetFlag(&FLAGS_litert_dispatch_lib_dir, "");
+  absl::SetFlag(&FLAGS_litert_compiler_lib_dir, "");
 }
 
 }  // namespace

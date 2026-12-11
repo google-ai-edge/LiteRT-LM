@@ -53,6 +53,8 @@
 #include "litert/cc/options/litert_apple_coreai_options.h"  // from @litert  // IWYU pragma: keep
 #endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include "litert/test/matchers.h"  // from @litert
+#include "runtime/components/constrained_decoding/constrained_decoder.h"
+#include "runtime/components/constrained_decoding/fake_constraint.h"
 #include "runtime/components/model_resources.h"
 #include "runtime/components/random_state.h"
 #include "runtime/executor/executor_settings_base.h"
@@ -84,6 +86,7 @@ using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::status::IsOkAndHolds;
 using ::testing::status::StatusIs;
 
@@ -3248,6 +3251,348 @@ TEST_F(LlmLiteRtNpuInferenceContextTest,
       ctx.prefill_input_buffers.at("kv_cache_v_0").TensorType());
   EXPECT_EQ(prefill_v_type.ElementType(), ElementType::Float32);
   EXPECT_THAT(prefill_v_type.Layout().Dimensions(), ElementsAre(1, 1, 4, 8));
+}
+
+// Builds a synthetic text decoder model with a `decode` signature that maps
+// `embeddings` [1, 1, 4] to `logits` [1, 1, 8] by concatenating the embeddings
+// with themselves. With `BuildLookupEmbedderModelBuffer`, every logit equals
+// the id of the decoded token.
+std::vector<uint8_t> BuildDecodeTextDecoderModelBuffer() {
+  flatbuffers::FlatBufferBuilder builder;
+  auto concat_opcode = tflite::CreateOperatorCode(
+      builder, tflite::BuiltinOperator_CONCATENATION);
+  auto opcodes_vec = builder.CreateVector({concat_opcode});
+  auto buffers_vec = builder.CreateVector({tflite::CreateBuffer(builder)});
+
+  auto create_tensor = [&](absl::Span<const int32_t> dims,
+                           absl::string_view name) {
+    return tflite::CreateTensor(builder,
+                                builder.CreateVector(dims.data(), dims.size()),
+                                tflite::TensorType_FLOAT32, /*buffer=*/0,
+                                builder.CreateString(name.data(), name.size()));
+  };
+  auto tensors_vec =
+      builder.CreateVector({create_tensor({1, 1, 4}, "embeddings"),
+                            create_tensor({1, 1, 8}, "logits")});
+  auto concat_op = tflite::CreateOperator(
+      builder, /*opcode_index=*/0, builder.CreateVector<int32_t>({0, 0}),
+      builder.CreateVector<int32_t>({1}),
+      tflite::BuiltinOptions_ConcatenationOptions,
+      tflite::CreateConcatenationOptions(builder, /*axis=*/2).Union());
+  auto subgraph = tflite::CreateSubGraph(
+      builder, tensors_vec, builder.CreateVector<int32_t>({0}),
+      builder.CreateVector<int32_t>({1}), builder.CreateVector({concat_op}),
+      builder.CreateString("decode"));
+
+  auto create_map = [&](absl::string_view name, uint32_t tensor_index) {
+    return tflite::CreateTensorMap(
+        builder, builder.CreateString(name.data(), name.size()), tensor_index);
+  };
+  auto sig_def = tflite::CreateSignatureDef(
+      builder, builder.CreateVector({create_map("embeddings", 0)}),
+      builder.CreateVector({create_map("logits", 1)}),
+      builder.CreateString("decode"), /*subgraph_index=*/0);
+
+  auto model = tflite::CreateModel(
+      builder, /*version=*/3, opcodes_vec, builder.CreateVector({subgraph}),
+      builder.CreateString("text_decoder_model"), buffers_vec,
+      /*metadata_buffer=*/0, /*metadata=*/0, builder.CreateVector({sig_def}));
+  tflite::FinishModelBuffer(builder, model);
+  return std::vector<uint8_t>(builder.GetBufferPointer(),
+                              builder.GetBufferPointer() + builder.GetSize());
+}
+
+int32_t GetFirstInt32(const TensorBuffer& buffer) {
+  return *static_cast<const int32_t*>(HostAddressOf(buffer));
+}
+
+}  // namespace
+
+// Exercises LlmLiteRtNpuCompiledModelExecutor::DecodeLogits and the constrained
+// branch of Decode on a decode-capable executor to verify that, between calls,
+// `current_step_` stays equal to the processed token count (pending input
+// token included), and that each token is decoded at its own position.
+class LlmLiteRtNpuDecodeStepTest : public DrafterContextTest {
+ protected:
+  static constexpr int kContextSize = 8;
+
+  // The positions and the token id the auxiliary models were last run with.
+  struct DecodeInputs {
+    int rope_position;
+    int mask_time_step;
+    int mask_token;
+    int cache_position;
+  };
+
+  const ::litert::Model& KeepModel(std::vector<uint8_t> buffer) {
+    loaded_models_.push_back(
+        std::make_unique<::litert::Model>(LoadModel(std::move(buffer))));
+    return *loaded_models_.back();
+  }
+
+  ::litert::CompiledModel CompileModel(std::vector<uint8_t> buffer) {
+    model_buffers_.push_back(std::move(buffer));
+    const std::vector<uint8_t>& stored = model_buffers_.back();
+    ::litert::Expected<::litert::CompiledModel> compiled_model =
+        ::litert::CompiledModel::Create(
+            *env_, ::litert::BufferRef<uint8_t>(stored.data(), stored.size()),
+            ::litert::HwAccelerators::kCpu);
+    ABSL_CHECK(compiled_model.HasValue());
+    return std::move(*compiled_model);
+  }
+
+  // Creates an executor that decodes with the text decoder of
+  // `BuildDecodeTextDecoderModelBuffer`, the `rope` and `mask` signatures of
+  // `BuildMtpAuxModelBuffer` and a hardware KV cache update.
+  std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor> MakeDecodeExecutor() {
+    absl::StatusOr<ModelAssets> model_assets =
+        ModelAssets::Create("dummy_model");
+    ABSL_CHECK_OK(model_assets);
+    absl::StatusOr<LlmExecutorSettings> settings =
+        LlmExecutorSettings::CreateDefault(*std::move(model_assets),
+                                           Backend::NPU);
+    ABSL_CHECK_OK(settings);
+    settings->SetMaxNumTokens(kContextSize);
+
+    NpuContextGroup group = MakeContextGroup(kContextSize);
+    group.decode_signature = "decode";
+    group.decode_aux_signatures.rope = "rope";
+    group.decode_aux_signatures.mask = "mask";
+    InferenceContext& decoder_ctx = group.text_decoder_inference_context;
+    decoder_ctx.prefill_input_buffers.emplace(
+        TextDecoderSignatures::kInputEmbeddings,
+        CreateTensorBufferWithDims(std::vector<float>(16, 0.0f),
+                                   ElementType::Float32, {1, 4, 4}));
+    decoder_ctx.decode_input_buffers.emplace(
+        TextDecoderSignatures::kInputEmbeddings,
+        CreateTensorBufferWithDims(std::vector<float>(4, 0.0f),
+                                   ElementType::Float32, {1, 1, 4}));
+    decoder_ctx.decode_output_buffers.emplace(
+        TextDecoderSignatures::kDecodeLogitsOutput,
+        CreateTensorBufferWithDims(std::vector<float>(8, 0.0f),
+                                   ElementType::Float32, {1, 1, 8}));
+
+    const ::litert::Model& embedder_model =
+        KeepModel(BuildLookupEmbedderModelBuffer());
+    EmbedderOnlyModelResources resources(embedder_model);
+    ResolvedPrefillSignatures prefill_sigs{.size = 4,
+                                           .embedder = "prefill_embedder_4"};
+    absl::StatusOr<NpuEmbedder> embedder = NpuEmbedder::Create(
+        *env_, resources, *settings, prefill_sigs,
+        decoder_ctx.prefill_input_buffers, decoder_ctx.decode_input_buffers,
+        decoder_ctx.verify_input_buffers, /*has_per_layer_embeddings=*/false);
+    ABSL_CHECK_OK(embedder);
+
+    ::litert::CompiledModel decoder =
+        CompileModel(BuildDecodeTextDecoderModelBuffer());
+    ::litert::CompiledModel aux = CompileModel(BuildMtpAuxModelBuffer(
+        {{"mask", kContextSize}}, /*with_input_tokens=*/true,
+        /*rope_output_name=*/"rope_cos", /*mask_output_name=*/"mask_local"));
+
+    // The executor rebinds the RoPE, mask and KV cache components to its own
+    // auxiliary model and to the layout of its active context group.
+    InferenceContext rope_ctx;
+    rope_ctx.decode_input_buffers.emplace(
+        RopeSignatures::kInputPos,
+        CreateTensorBufferWithDims(std::vector<int32_t>{-1}, ElementType::Int32,
+                                   {1}));
+    rope_ctx.decode_output_buffers.emplace(
+        "rope_cos",
+        CreateTensorBufferWithDims(std::vector<float>(8, 0.0f),
+                                   ElementType::Float32, {1, 1, 8}));
+    absl::StatusOr<NpuRope> rope =
+        NpuRope::CreateForTest(&aux, std::move(rope_ctx));
+    ABSL_CHECK_OK(rope);
+
+    InferenceContext mask_ctx;
+    mask_ctx.decode_input_buffers.emplace(
+        MaskSignatures::kMaskInputTimeStep,
+        CreateTensorBufferWithDims(std::vector<int32_t>{-1}, ElementType::Int32,
+                                   {1}));
+    mask_ctx.decode_input_buffers.emplace(
+        MaskSignatures::kMaskInputTokens,
+        CreateTensorBufferWithDims(std::vector<int32_t>{-1}, ElementType::Int32,
+                                   {1}));
+    mask_ctx.decode_output_buffers.emplace(
+        MaskSignatures::kMaskLocal,
+        CreateTensorBufferWithDims(std::vector<float>(kContextSize, 0.0f),
+                                   ElementType::Float32,
+                                   {1, 1, 1, kContextSize}));
+    absl::StatusOr<NpuMask> mask = NpuMask::CreateForTest(
+        MaskUpdateMethod::kModel, &aux, std::move(mask_ctx), &group.layout);
+    ABSL_CHECK_OK(mask);
+
+    // Without KV cache buffers in its context, the hardware KV cache update
+    // only reads `input_pos`.
+    InferenceContext cache_ctx;
+    cache_ctx.decode_input_buffers.emplace(
+        CacheUpdateSignatures::kInputPos,
+        CreateTensorBufferWithDims(std::vector<int32_t>{-1}, ElementType::Int32,
+                                   {1}));
+    absl::StatusOr<NpuKVCache> cache = NpuKVCache::CreateForTest(
+        KVCacheUpdateMethod::kWH, /*compiled_model=*/nullptr,
+        std::move(cache_ctx), /*kv_quant_params=*/{}, &group.layout);
+    ABSL_CHECK_OK(cache);
+
+    NpuGraphLayout initial_layout = group.layout;
+    std::vector<NpuContextGroup> groups;
+    groups.push_back(std::move(group));
+    return absl::WrapUnique(new LlmLiteRtNpuCompiledModelExecutor(
+        std::move(*settings), *env_, NpuAuxiliaryContext(std::move(aux)),
+        std::move(decoder), std::move(groups), {kContextSize},
+        /*prefill_signature_map=*/{}, prefill_sigs,
+        LlmLiteRtNpuCompiledModelExecutor::LogitsQuantizationParams{
+            .scale = 1.0f, .zero_point = 0},
+        /*kv_cache_init_value=*/0,
+        LlmLiteRtNpuCompiledModelExecutor::SpeculativeDecodingType::kNone,
+        /*drafter_context=*/std::nullopt,
+        /*drafter_aux_context=*/std::nullopt, std::move(*embedder),
+        std::move(*rope), std::move(*mask), std::move(*cache),
+        /*text_decoder_model=*/nullptr, /*llm_metadata=*/nullptr,
+        /*executor_metadata=*/nullptr, /*is_dynamic_model=*/false,
+        /*dynamic_kv_cache_capacity=*/0, std::move(initial_layout)));
+  }
+
+  // Puts the executor in the state after a prefill of `prefill_ids`: all but
+  // the last id are processed and the last one is the pending input token.
+  static void SetStateAfterPrefill(LlmLiteRtNpuCompiledModelExecutor& executor,
+                                   const std::vector<int>& prefill_ids) {
+    ABSL_CHECK(!prefill_ids.empty());
+    executor.processed_tokens_.AddProcessedTokens(
+        std::vector<int>(prefill_ids.begin(), prefill_ids.end() - 1));
+    auto pending = std::make_shared<TokenData>(prefill_ids.back());
+    ABSL_CHECK_OK(executor.main_embedder_.LookupDecode(pending.get()));
+    ABSL_CHECK_OK(executor.processed_tokens_.AddPendingInputToken({pending}));
+    executor.current_step_ = prefill_ids.size();
+  }
+
+  static DecodeInputs GetLastDecodeInputs(
+      const LlmLiteRtNpuCompiledModelExecutor& executor) {
+    const auto& rope_inputs =
+        executor.main_rope_.Context().decode_input_buffers;
+    const auto& mask_inputs =
+        executor.main_mask_.Context().decode_input_buffers;
+    const auto& cache_inputs =
+        executor.main_cache_.Context().decode_input_buffers;
+    return DecodeInputs{
+        .rope_position =
+            GetFirstInt32(rope_inputs.at(RopeSignatures::kInputPos)),
+        .mask_time_step =
+            GetFirstInt32(mask_inputs.at(MaskSignatures::kMaskInputTimeStep)),
+        .mask_token =
+            GetFirstInt32(mask_inputs.at(MaskSignatures::kMaskInputTokens)),
+        .cache_position =
+            GetFirstInt32(cache_inputs.at(CacheUpdateSignatures::kInputPos)),
+    };
+  }
+
+  static const ProcessedTokens& GetProcessedTokens(
+      const LlmLiteRtNpuCompiledModelExecutor& executor) {
+    return executor.processed_tokens_;
+  }
+
+  // Returns the `ExecutorInputs` that `Tasks::Score` passes to `DecodeLogits`
+  // to decode `token_id`.
+  ExecutorInputs MakeTokenInputs(int token_id) {
+    return ExecutorInputs(
+        ExecutorTextData(CreateTensorBufferWithDims(
+            std::vector<int32_t>{token_id}, ElementType::Int32, {1, 1})),
+        /*vision_data=*/std::nullopt,
+        /*audio_data=*/std::nullopt);
+  }
+
+  std::vector<std::unique_ptr<::litert::Model>> loaded_models_;
+};
+
+namespace {
+
+MATCHER_P4(DecodeInputsAre, rope_position, mask_time_step, mask_token,
+           cache_position, "") {
+  *result_listener << "rope_position=" << arg.rope_position
+                   << ", mask_time_step=" << arg.mask_time_step
+                   << ", mask_token=" << arg.mask_token
+                   << ", cache_position=" << arg.cache_position;
+  return arg.rope_position == rope_position &&
+         arg.mask_time_step == mask_time_step && arg.mask_token == mask_token &&
+         arg.cache_position == cache_position;
+}
+
+// Returns the token ids of the only output candidate.
+std::vector<int> TokenIdsOf(const ProcessedTokens& processed_tokens) {
+  std::vector<std::vector<int>> tokens = processed_tokens.GetCopyOfTokens();
+  ABSL_CHECK_EQ(tokens.size(), 1);
+  return tokens[0];
+}
+
+std::vector<float> LogitsOf(const TensorBuffer& logits) {
+  const float* data = static_cast<const float*>(HostAddressOf(logits));
+  return std::vector<float>(data, data + 8);
+}
+
+// `Tasks::Score` calls `DecodeLogits` with the last prefill token, which
+// replaces the pending input token, then with each target token.
+TEST_F(LlmLiteRtNpuDecodeStepTest,
+       ScoringDecodeLogitsKeepsStepEqualToTokenCount) {
+  std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor> executor =
+      MakeDecodeExecutor();
+  SetStateAfterPrefill(*executor, {1, 2, 3});
+  ASSERT_THAT(executor->GetCurrentStep(), IsOkAndHolds(3));
+
+  const std::vector<int> score_ids = {3, 5, 6};
+  for (int i = 0; i < score_ids.size(); ++i) {
+    SCOPED_TRACE(absl::StrCat("DecodeLogits call ", i));
+    const int expected_position = 2 + i;
+    ASSERT_OK_AND_ASSIGN(TensorBuffer logits,
+                         executor->DecodeLogits(MakeTokenInputs(score_ids[i])));
+    // The logits are those of `score_ids[i]`, decoded at its own position.
+    EXPECT_THAT(LogitsOf(logits), Each(static_cast<float>(score_ids[i])));
+    EXPECT_THAT(GetLastDecodeInputs(*executor),
+                DecodeInputsAre(expected_position, expected_position,
+                                score_ids[i], expected_position));
+    EXPECT_THAT(executor->GetCurrentStep(),
+                IsOkAndHolds(expected_position + 1));
+    EXPECT_EQ(GetProcessedTokens(*executor).TokenCount(),
+              expected_position + 1);
+  }
+
+  EXPECT_THAT(executor->GetCurrentStep(), IsOkAndHolds(5));
+  EXPECT_EQ(GetProcessedTokens(*executor).TokenCount(), 5);
+  // No pending input token is left: the next unprocessed step is empty.
+  EXPECT_THAT(GetProcessedTokens(*executor).GetNextUnprocessedToken().token,
+              IsEmpty());
+  EXPECT_THAT(TokenIdsOf(GetProcessedTokens(*executor)),
+              ElementsAre(1, 2, 3, 5, 6));
+}
+
+// The constrained branch of `Decode` runs `DecodeLogits` on the pending input
+// token and adds the sampled token as the next pending input token.
+TEST_F(LlmLiteRtNpuDecodeStepTest,
+       ConstrainedDecodeKeepsStepEqualToTokenCount) {
+  std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor> executor =
+      MakeDecodeExecutor();
+  SetStateAfterPrefill(*executor, {1, 2, 3});
+
+  // All logits are equal, so greedy sampling picks the only token that the
+  // constraint allows.
+  FakeConstraint constraint({6, 7}, /*vocabulary_size=*/8);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<ConstrainedDecoder> constrained_decoder,
+                       ConstrainedDecoder::CreateForHost(&constraint));
+  ExecutorDecodeParams decode_params;
+  decode_params.SetConstrainedDecoder(constrained_decoder.get());
+
+  EXPECT_THAT(executor->Decode(decode_params),
+              IsOkAndHolds(ElementsAre(ElementsAre(6))));
+  EXPECT_THAT(GetLastDecodeInputs(*executor), DecodeInputsAre(2, 2, 3, 2));
+  EXPECT_THAT(executor->GetCurrentStep(), IsOkAndHolds(4));
+  EXPECT_EQ(GetProcessedTokens(*executor).TokenCount(), 4);
+
+  EXPECT_THAT(executor->Decode(decode_params),
+              IsOkAndHolds(ElementsAre(ElementsAre(7))));
+  EXPECT_THAT(GetLastDecodeInputs(*executor), DecodeInputsAre(3, 3, 6, 3));
+  EXPECT_THAT(executor->GetCurrentStep(), IsOkAndHolds(5));
+  EXPECT_EQ(GetProcessedTokens(*executor).TokenCount(), 5);
+  EXPECT_THAT(TokenIdsOf(GetProcessedTokens(*executor)),
+              ElementsAre(1, 2, 3, 6, 7));
 }
 
 }  // namespace

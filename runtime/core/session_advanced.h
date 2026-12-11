@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/base/attributes.h"  // from @com_google_absl
@@ -51,12 +52,14 @@ class SessionAdvanced : public SessionInterface {
  public:
   class AdvancedTaskController : public SessionInterface::TaskController {
    public:
-    AdvancedTaskController(TaskId task_id,
-                           std::shared_ptr<std::atomic<bool>> cancelled,
-                           std::weak_ptr<ExecutionManager> execution_manager)
+    AdvancedTaskController(
+        TaskId task_id, std::shared_ptr<std::atomic<bool>> cancelled,
+        std::weak_ptr<ExecutionManager> execution_manager,
+        std::shared_ptr<std::atomic<bool>> wait_timed_out = nullptr)
         : task_id_(task_id),
-          cancelled_(cancelled),
-          execution_manager_(execution_manager) {}
+          cancelled_(std::move(cancelled)),
+          execution_manager_(std::move(execution_manager)),
+          wait_timed_out_(std::move(wait_timed_out)) {}
 
     absl::Status WaitUntilDone(absl::Duration timeout) override {
       auto execution_manager_lock = execution_manager_.lock();
@@ -64,7 +67,13 @@ class SessionAdvanced : public SessionInterface {
         return absl::FailedPreconditionError(
             "Execution manager is not available.");
       }
-      return execution_manager_lock->WaitUntilDone(task_id_, timeout);
+      absl::Status status =
+          execution_manager_lock->WaitUntilDone(task_id_, timeout);
+      if (wait_timed_out_ != nullptr && absl::IsDeadlineExceeded(status) &&
+          timeout >= Engine::kDefaultTimeout) {
+        wait_timed_out_->store(true, std::memory_order_release);
+      }
+      return status;
     }
 
     absl::Status Cancel() override {
@@ -81,6 +90,10 @@ class SessionAdvanced : public SessionInterface {
 
     // The execution manager used for the session.
     std::weak_ptr<ExecutionManager> execution_manager_;
+
+    // Shared timeout flag owned by SessionAdvanced so a full-timeout
+    // TaskController::WaitUntilDone() prevents a second wait on destruction.
+    std::shared_ptr<std::atomic<bool>> wait_timed_out_;
   };
 
   // Creates a SessionAdvanced object.
@@ -136,6 +149,9 @@ class SessionAdvanced : public SessionInterface {
       absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback,
       bool store_token_lengths) override ABSL_LOCKS_EXCLUDED(mutex_);
 
+  // Returns RESOURCE_EXHAUSTED if the input does not fit in the space left in
+  // the context window; the context is then unchanged and the session can
+  // still be used.
   absl::Status RunPrefill(const std::vector<InputData>& contents) override;
 
   absl::StatusOr<std::unique_ptr<TaskController>> RunPrefillAsync(
@@ -231,8 +247,14 @@ class SessionAdvanced : public SessionInterface {
       return absl::FailedPreconditionError(
           "Execution manager is not available.");
     }
-    return execution_manager_lock->WaitUntilSessionDone(
+    absl::Status status = execution_manager_lock->WaitUntilSessionDone(
         session_id_, Engine::kDefaultTimeout);
+    if (absl::IsDeadlineExceeded(status)) {
+      wait_timed_out_->store(true, std::memory_order_release);
+    } else if (status.ok()) {
+      wait_timed_out_->store(false, std::memory_order_release);
+    }
+    return status;
   }
 
   // TODO b/409401231 - Add unit tests for this function.
@@ -284,6 +306,18 @@ class SessionAdvanced : public SessionInterface {
       absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
+  // Returns the callback for the prefill task `task_id`, which calls
+  // `callback`. A prefill whose input does not fit in the context window fails
+  // with RESOURCE_EXHAUSTED before it changes the context. If no task follows
+  // it yet, the session goes back to the state and the task dependencies it had
+  // before the prefill, so that the next task does not depend on the failed
+  // one.
+  absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+  ForgetPrefillIfInputDoesNotFit(
+      TaskId task_id,
+      absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
   // The session ID used for the session.
   SessionId session_id_;
 
@@ -321,6 +355,11 @@ class SessionAdvanced : public SessionInterface {
 
   // Non-owning pointer to the Engine that created this session.
   const Engine* engine_;
+
+  // Set when WaitUntilDone() times out so ~SessionAdvanced() cancels and
+  // releases immediately instead of waiting a second Engine::kDefaultTimeout.
+  std::shared_ptr<std::atomic<bool>> wait_timed_out_ =
+      std::make_shared<std::atomic<bool>>(false);
 };
 
 }  // namespace litert::lm

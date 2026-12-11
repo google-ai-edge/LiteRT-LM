@@ -134,7 +134,7 @@ describe('Engine with a hf:// model', () => {
     const engine = await Engine.create({
       model: 'hf://org/repo',
       backend: Backend.CPU,
-      mainExecutorSettings: {maxNumTokens: 128},
+      maxNumTokens: 128,
     });
     await engine.close();
 
@@ -152,7 +152,7 @@ describe('Engine with a hf:// model', () => {
 
     const engine = await Engine.create({
       model: 'hf://org/repo',
-      mainExecutorSettings: {maxNumTokens: 128},
+      maxNumTokens: 128,
     });
     await engine.close();
 
@@ -171,7 +171,7 @@ describe('Engine with a hf:// model', () => {
        await expectAsync(Engine.create({
          model: 'hf://org/repo',
          backend: Backend.GPU,
-         mainExecutorSettings: {maxNumTokens: 128},
+         maxNumTokens: 128,
        }))
            .toBeRejectedWithError(
                'hf://org/repo@main/model.litertlm is a Backend.GPU_ARTISAN ' +

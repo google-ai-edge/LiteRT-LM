@@ -16,6 +16,7 @@
 #define THIRD_PARTY_ODML_LITE_RT_LLM_EXECUTOR_LLM_EXECUTOR_SETTINGS_H_
 
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -39,7 +40,13 @@
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/executor/ynnpack_mode.h"
 
+namespace litert {
+class TensorBuffer;
+}  // namespace litert
+
 namespace litert::lm {
+
+class Sampler;
 
 // KV cache quantization type on global attention layers for supported models.
 enum class KvCacheType {
@@ -117,16 +124,17 @@ struct GpuArtisanConfig {
 
   // Target size in MiB for splitting multi-token GQA prefill attention scores
   // across query-head chunks to reduce peak intermediate score buffer size.
-  // Negative values disable chunking, 0 uses the default target (768 MiB), and
-  // positive values specify the per-chunk target size in MiB.
-  int32_t head_chunked_attention_mib = -1;
+  // Negative values disable chunking, 0 (default) autosizes up to 768 MiB based
+  // on available GPU memory (using 768 MiB when GPU memory is unknown), and
+  // positive values specify an explicit per-chunk target in MiB.
+  int32_t head_chunked_attention_mib = 0;
 
   // KV cache quantization type on global attention layers for supported models
   // when static range quantization is not used.
   KvCacheType kv_cache_type = KvCacheType::DEFAULT;
 
-  // Number of draft tokens for speculative decoding.
-  // 0 selects automatic default gamma (2).
+  // Number of draft tokens for speculative decoding, in [1, 16].
+  // 0 uses the model's configured draft count when present, otherwise 3.
   uint32_t num_draft_tokens = 0;
 };
 
@@ -493,6 +501,18 @@ class LlmExecutorSettings : public ExecutorSettingsBase {
   // the backend config is not an NpuConfig.
   absl::Status ResolveNpuSettings(
       const proto::LlmNpuExecutorMetadata& metadata);
+
+  // Host tests can record sampler creation and inspect the buffers it will use.
+  using SamplerFactoryForTesting = std::function<std::unique_ptr<Sampler>(
+      ActivationDataType, const TensorBuffer&,
+      const absl::flat_hash_map<absl::string_view, TensorBuffer>&)>;
+  const SamplerFactoryForTesting& GetSamplerFactoryForTesting() const {
+    return sampler_factory_for_testing_;
+  }
+  void SetSamplerFactoryForTesting(SamplerFactoryForTesting factory) {
+    sampler_factory_for_testing_ = std::move(factory);
+  }
+
   Backend GetSamplerBackend() const { return sampler_backend_; }
   void SetSamplerBackend(Backend sampler_backend) {
     sampler_backend_ = sampler_backend;
@@ -583,6 +603,8 @@ class LlmExecutorSettings : public ExecutorSettingsBase {
   // to print the LlmExecutorSettings private member.
   friend std::ostream& operator<<(std::ostream& os,
                                   const LlmExecutorSettings& config);
+
+  SamplerFactoryForTesting sampler_factory_for_testing_;
 };
 std::ostream& operator<<(std::ostream& os, const LlmExecutorSettings& config);
 

@@ -27,6 +27,7 @@ cc_library(
     name = "qwen_omni_model_config",
     hdrs = ["qwen_omni_model_config.h"],
     deps = [
+        "@litert//litert/cc/options:litert_gpu_options",
         "//runtime/executor:executor_settings_base",
     ],
 )
@@ -228,6 +229,7 @@ cc_library(
         "@com_google_absl//absl/strings:string_view",
         "@litert//litert/cc:litert_compiled_model",
         "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc/options:litert_gpu_options",
         "//omni:omni_session",
         "//omni/any2any:any2any_input_fan_out_stage",
         "//omni/any2any:any2any_resources",
@@ -235,6 +237,7 @@ cc_library(
         "//omni/base:litert_lm_runner",
         "//omni/base:litert_runner",
         "//omni/base:model_resources",
+        "//omni/base:model_utils",
         "//omni/base:stage",
         "//runtime/components:model_resources",
         "//runtime/executor:executor_settings_base",
@@ -456,10 +459,12 @@ cc_test(
         "@com_google_absl//absl/strings:string_view",
         "@litert//litert/cc:litert_compiled_model",
         "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc/options:litert_gpu_options",
         "//omni:multi_staged_session",
         "//omni:omni_engine_header",
         "//omni:omni_registry",
         "//omni:omni_session",
+        "//omni/any2any:any2any_resources",
         "//omni/any2any:any2any_session",
         "//omni/any2any:any2any_test_utils",
         "//omni/any2any:qwen_omni_cc",  # build_cleaner: keep

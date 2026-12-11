@@ -478,6 +478,33 @@ TEST(EngineSettingsTest, VisionBackendConstraintMultiMatch) {
       /*audio_backend_constraint=*/{}));
 }
 
+TEST(EngineSettingsTest, VisionBackendConstraintStripsWhitespace) {
+  auto model_assets = ModelAssets::Create("test_model_path_1");
+  ASSERT_OK(model_assets);
+  auto settings = EngineSettings::CreateDefault(
+      *model_assets, /*backend=*/Backend::CPU, /*vision_backend=*/Backend::GPU);
+  ASSERT_OK(settings);
+  MockTokenizer tokenizer;
+  EXPECT_CALL(tokenizer, TokenIdsToText).WillRepeatedly(Return("fake_text"));
+  EXPECT_CALL(tokenizer, TokenToId).WillRepeatedly(Return(1));
+  EXPECT_CALL(tokenizer, TextToTokenIds)
+      .WillRepeatedly(Return(std::vector<int>{1}));
+
+  EXPECT_OK(settings->MaybeUpdateAndValidate(
+      &tokenizer, nullptr, "", /*text_backend_constraint=*/{},
+      /*vision_backend_constraint=*/"cpu, gpu",
+      /*audio_backend_constraint=*/{}));
+  EXPECT_OK(settings->MaybeUpdateAndValidate(
+      &tokenizer, nullptr, "", /*text_backend_constraint=*/{},
+      /*vision_backend_constraint=*/" GPU , npu ",
+      /*audio_backend_constraint=*/{}));
+  EXPECT_THAT(settings->MaybeUpdateAndValidate(
+                  &tokenizer, nullptr, "", /*text_backend_constraint=*/{},
+                  /*vision_backend_constraint=*/"cpu, npu",
+                  /*audio_backend_constraint=*/{}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 TEST(EngineSettingsTest, VisionBackendConstraintNoMatch) {
   auto model_assets = ModelAssets::Create("test_model_path_1");
   ASSERT_OK(model_assets);
@@ -832,6 +859,35 @@ TEST(EngineSettingsTest, MixedPrecisionOverride) {
   EXPECT_EQ(settings.GetMainExecutorSettings().GetActivationDataType().value(),
             ActivationDataType::FLOAT32);
   EXPECT_TRUE(settings.GetMainExecutorSettings().IsMixedPrecisionEnabled());
+}
+
+TEST(EngineSettingsTest, Fp32AccumPerSectionAndCallerPrecedence) {
+  ASSERT_OK_AND_ASSIGN(auto assets, ModelAssets::Create("test_model_path_1"));
+  MockTokenizer tokenizer;
+  EXPECT_CALL(tokenizer, TokenIdsToText).WillRepeatedly(Return("fake_text"));
+  EXPECT_CALL(tokenizer, TokenToId).WillRepeatedly(Return(1));
+  EXPECT_CALL(tokenizer, TextToTokenIds)
+      .WillRepeatedly(Return(std::vector<int>{1}));
+  for (bool caller_mixed : {false, true}) {
+    ASSERT_OK_AND_ASSIGN(auto settings,
+                         EngineSettings::CreateDefault(
+                             assets, Backend::GPU, Backend::GPU, Backend::GPU));
+    settings.GetMutableMainExecutorSettings().SetEnableMixedPrecision(
+        caller_mixed);
+    settings.GetMutableVisionExecutorSettings()->SetActivationDataType(
+        ActivationDataType::FLOAT32);
+    ASSERT_OK(settings.MaybeUpdateAndValidate(&tokenizer, nullptr, "", {}, {},
+                                              {}, "fp16_fp32_accum",
+                                              "fp16_fp32_accum", "fp32_fp16"));
+    const auto& text = settings.GetMainExecutorSettings();
+    EXPECT_EQ(text.GetActivationDataType(), ActivationDataType::FLOAT32);
+    EXPECT_EQ(text.UsesGpuFp16WithFp32Accum(), !caller_mixed);
+    EXPECT_FALSE(
+        settings.GetVisionExecutorSettings()->UsesGpuFp16WithFp32Accum());
+    EXPECT_TRUE(settings.GetAudioExecutorSettings()->IsMixedPrecisionEnabled());
+    EXPECT_FALSE(
+        settings.GetAudioExecutorSettings()->UsesGpuFp16WithFp32Accum());
+  }
 }
 
 TEST(EngineSettingsTest, BenchmarkParams) {

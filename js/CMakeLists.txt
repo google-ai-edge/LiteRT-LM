@@ -13,6 +13,7 @@
 # limitations under the License.
 
 add_subdirectory("packages/core/src/cpp")
+add_subdirectory("packages/core/src/model_cache/cpp")
 
 # ==============================================================================
 # Folder Facade
@@ -22,4 +23,5 @@ add_library(LiteRTLM::JS ALIAS js_libs)
 
 target_link_libraries(js_libs INTERFACE
   LiteRTLM::JS::Core
+  LiteRTLM::JS::Core::ModelCacheWasm
 )

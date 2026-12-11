@@ -55,6 +55,15 @@ message MiniCpmO {
   optional string voice = 14;
   // Default language code in BCP-47 format (e.g., "en-US").
   optional string language = 15;
+  // Optional GPU precision override for `llm_backbone` ("fp16" or "fp32";
+  // "fp16_32" is not supported by LlmExecutor).
+  optional string llm_gpu_precision = 16;
+  // Optional per-component GPU precision overrides ("fp16", "fp16_32", "fp32")
+  // applied when the corresponding subgraph executes on GPU.
+  optional string vision_gpu_precision = 17;
+  optional string audio_gpu_precision = 18;
+  optional string tts_gpu_precision = 19;
+  optional string vocoder_gpu_precision = 20;
 }
 
 // Qwen/Qwen2.5-Omni-3B: Whisper-style 128-mel audio encoder, Qwen2.5 Thinker
@@ -102,6 +111,15 @@ message QwenOmni {
   // Speaker-specific Talker text BOS token ID from spk_dict.pt (e.g., 151872
   // for "Chelsie", 151870 for "Ethan").
   optional int32 tts_text_bos_token_id = 19;
+  // Optional GPU precision override for `llm_backbone` ("fp16" or "fp32";
+  // "fp16_32" is not supported by LlmExecutor).
+  optional string llm_gpu_precision = 20;
+  // Optional per-component GPU precision overrides ("fp16", "fp16_32", "fp32")
+  // applied when the corresponding subgraph executes on GPU.
+  optional string vision_gpu_precision = 21;
+  optional string audio_gpu_precision = 22;
+  optional string tts_gpu_precision = 23;
+  optional string vocoder_gpu_precision = 24;
 }
 
 // Architecture-specific parameters for Any-to-Any multimodal models.

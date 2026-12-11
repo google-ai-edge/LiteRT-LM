@@ -30,6 +30,9 @@
 #include <utility>
 #include <vector>
 
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#endif  // defined(__ANDROID__)
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -238,6 +241,82 @@ lm::Backend ToLmBackend(OmniEngine::Settings::Backend backend) {
   }
 }
 
+absl::StatusOr<std::optional<GpuOptions::Precision>> ParseGpuPrecision(
+    absl::string_view precision_str) {
+  const std::string lower =
+      absl::AsciiStrToLower(absl::StripAsciiWhitespace(precision_str));
+  if (lower.empty()) {
+    return std::nullopt;
+  }
+  if (lower == "fp16") {
+    return GpuOptions::Precision::kFp16;
+  }
+  if (lower == "fp16_32") {
+    return GpuOptions::Precision::kFp16WithFp32Accum;
+  }
+  if (lower == "fp32") {
+    return GpuOptions::Precision::kFp32;
+  }
+  return absl::InvalidArgumentError(
+      absl::StrCat("Unsupported GPU precision '", precision_str,
+                   "' (expected one of: '', 'fp16', 'fp16_32', 'fp32')."));
+}
+
+std::optional<GpuOptions::Precision> EffectiveGpuPrecision(
+    const OmniEngine::Settings& settings) {
+  if (settings.gpu_precision.has_value() &&
+      *settings.gpu_precision != GpuOptions::Precision::kDefault) {
+    return settings.gpu_precision;
+  }
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+  const bool legacy_fp32 = settings.force_fp32_on_gpu;
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+  if (legacy_fp32) {
+    return GpuOptions::Precision::kFp32;
+  }
+  return std::nullopt;
+}
+
+GpuOptions::Precision ResolveGpuPrecision(
+    std::optional<GpuOptions::Precision> subgraph_override,
+    std::optional<GpuOptions::Precision> default_override,
+    bool force_fp32_on_gpu, GpuOptions::Precision default_precision) {
+  if (subgraph_override.has_value()) {
+    return *subgraph_override;
+  }
+  if (default_override.has_value()) {
+    return *default_override;
+  }
+  if (force_fp32_on_gpu) {
+    return GpuOptions::Precision::kFp32;
+  }
+  return default_precision;
+}
+
+GpuOptions::Precision ResolveGpuPrecision(const ModelOptions& options) {
+  return ResolveGpuPrecision(options.gpu_precision,
+                             /*default_override=*/std::nullopt,
+                             options.force_fp32_on_gpu,
+                             GpuOptions::Precision::kFp16);
+}
+
+lm::ActivationDataType ResolveGpuActivationDataType(
+    const ModelOptions& options) {
+  return ResolveGpuPrecision(options) == GpuOptions::Precision::kFp32
+             ? lm::ActivationDataType::FLOAT32
+             : lm::ActivationDataType::FLOAT16;
+}
+
 ModelOptions ToLmModelOptions(const OmniEngine::Settings& settings) {
   ModelOptions lm_options;
   lm_options.backend = ToLmBackend(settings.backend);
@@ -245,7 +324,9 @@ ModelOptions ToLmModelOptions(const OmniEngine::Settings& settings) {
   lm_options.cache_dir = settings.cache_dir.empty() ? std::string(kNoCacheDir)
                                                     : settings.cache_dir;
   lm_options.litert_dispatch_lib_dir = settings.litert_dispatch_lib_dir;
-  lm_options.force_fp32_on_gpu = settings.force_fp32_on_gpu;
+  lm_options.gpu_precision = EffectiveGpuPrecision(settings);
+  lm_options.force_fp32_on_gpu =
+      lm_options.gpu_precision == GpuOptions::Precision::kFp32;
   return lm_options;
 }
 
@@ -336,6 +417,52 @@ std::string ResolveLitertLmPath(absl::string_view model_folder) {
   return "";
 }
 
+std::string ResolveNpuDispatchLibraryDir(absl::string_view explicit_dir,
+                                         absl::string_view model_path) {
+  std::string shared_lib_dir;
+#if defined(__ANDROID__)
+  Dl_info dl_info{};
+  if (dladdr(reinterpret_cast<const void*>(&ResolveNpuDispatchLibraryDir),
+             &dl_info) != 0 &&
+      dl_info.dli_fname != nullptr &&
+      absl::EndsWith(dl_info.dli_fname, ".so")) {
+    shared_lib_dir =
+        std::filesystem::path(dl_info.dli_fname).parent_path().string();
+  }
+#endif  // defined(__ANDROID__)
+  return internal::ResolveNpuDispatchLibraryDir(explicit_dir, model_path,
+                                                shared_lib_dir);
+}
+
+namespace internal {
+
+std::string ResolveNpuDispatchLibraryDir(absl::string_view explicit_dir,
+                                         absl::string_view model_path,
+                                         absl::string_view shared_lib_dir) {
+  if (!explicit_dir.empty()) {
+    return std::string(explicit_dir);
+  }
+  if (!shared_lib_dir.empty()) {
+    std::error_code ec;
+    const std::filesystem::path lib_dir{std::string(shared_lib_dir)};
+    for (std::filesystem::directory_iterator it(lib_dir, ec), end;
+         !ec && it != end; it.increment(ec)) {
+      std::error_code entry_ec;
+      if (!it->is_regular_file(entry_ec) || entry_ec) {
+        continue;
+      }
+      const std::string fname = it->path().filename().string();
+      if (absl::StartsWith(fname, "libLiteRtDispatch_") &&
+          absl::EndsWith(fname, ".so")) {
+        return std::string(shared_lib_dir);
+      }
+    }
+  }
+  return std::filesystem::path(std::string(model_path)).parent_path().string();
+}
+
+}  // namespace internal
+
 absl::StatusOr<std::shared_ptr<lm::ModelResources>> CreateLmModelResources(
     absl::string_view model_path) {
   ABSL_RETURN_IF_ERROR(CheckFileReadable(model_path));
@@ -361,9 +488,8 @@ absl::StatusOr<Options> CreateCompilationOptions(const ModelOptions& options,
     LITERT_ASSIGN_OR_RETURN(auto& gpu_compilation_options,
                             comp_options.GetOptions<GpuOptions>());
     gpu_compilation_options.EnableInfiniteFloatCapping(true);
-    gpu_compilation_options.SetPrecision(options.force_fp32_on_gpu
-                                             ? GpuOptions::Precision::kFp32
-                                             : GpuOptions::Precision::kFp16);
+    LITERT_RETURN_IF_ERROR(
+        gpu_compilation_options.SetPrecision(ResolveGpuPrecision(options)));
 #if defined(__APPLE__)
     // Metal argument buffers setting.
     gpu_compilation_options.SetPreferTextureWeights(false);
@@ -432,6 +558,9 @@ absl::StatusOr<std::unique_ptr<CompiledModel>> CreateCompiledModel(
   if (lm_resources != nullptr) {
     ABSL_ASSIGN_OR_RETURN(absl::string_view model_buffer,
                           lm_resources->GetTFLiteModelBuffer(model_type));
+    // Bind the TFLiteWeights sections that the model references, if any.
+    ABSL_RETURN_IF_ERROR(
+        lm::SetExternalWeightOptions(*lm_resources, model_type, options));
     LITERT_ASSIGN_OR_RETURN(
         auto comp_model,
         CompiledModel::Create(
@@ -518,8 +647,7 @@ absl::StatusOr<std::unique_ptr<LiteRtLmRunner>> CreateLmRunner(
   }
   if (options.backend == lm::Backend::GPU) {
     executor_settings.SetActivationDataType(
-        options.force_fp32_on_gpu ? lm::ActivationDataType::FLOAT32
-                                  : lm::ActivationDataType::FLOAT16);
+        ResolveGpuActivationDataType(options));
   }
   if (!options.cache_dir.empty()) {
     executor_settings.SetCacheDir(options.cache_dir);
@@ -558,9 +686,7 @@ absl::StatusOr<std::unique_ptr<LiteRtLmEngineRunner>> CreateLmEngineRunner(
         cpu_config);
   }
   if (options.backend == lm::Backend::GPU) {
-    const auto activation_type = options.force_fp32_on_gpu
-                                     ? lm::ActivationDataType::FLOAT32
-                                     : lm::ActivationDataType::FLOAT16;
+    const auto activation_type = ResolveGpuActivationDataType(options);
     engine_settings.GetMutableMainExecutorSettings().SetActivationDataType(
         activation_type);
     if (engine_settings.GetMutableAudioExecutorSettings().has_value()) {
@@ -584,6 +710,21 @@ absl::StatusOr<std::unique_ptr<LiteRtLmEngineRunner>> CreateLmEngineRunner(
           ->SetLitertDispatchLibDir(options.litert_dispatch_lib_dir);
     }
   }
+  return CreateLmEngineRunner(std::move(engine_settings));
+}
+
+absl::StatusOr<std::unique_ptr<LiteRtLmEngineRunner>> CreateLmEngineRunner(
+    lm::EngineSettings engine_settings) {
+  const lm::ModelAssets& model_assets =
+      engine_settings.GetMainExecutorSettings().GetModelAssets();
+  const auto path_or = model_assets.GetPath();
+  const std::string path =
+      path_or.ok() ? std::string(*path_or) : std::string();
+  if (!path.empty() && !model_assets.HasScopedFile()) {
+    ABSL_RETURN_IF_ERROR(CheckFileReadable(path));
+  }
+  ABSL_ASSIGN_OR_RETURN(auto shared_scoped_file,
+                        model_assets.GetOrCreateScopedFile());
   ABSL_ASSIGN_OR_RETURN(auto model_resources,
                         CreateModelResources(path, shared_scoped_file));
   ABSL_ASSIGN_OR_RETURN(auto engine, lm::EngineFactory::CreateDefault(
@@ -866,15 +1007,17 @@ absl::StatusOr<size_t> ResolveSignatureArgInputIndex(
       names.size(), ")."));
 }
 
-ModelOptions MakeModelOptions(absl::string_view model_dir,
-                              absl::string_view cache_dir, lm::Backend backend,
-                              int num_threads, bool force_fp32_on_gpu) {
+ModelOptions MakeModelOptions(
+    absl::string_view model_dir, absl::string_view cache_dir,
+    lm::Backend backend, int num_threads, bool force_fp32_on_gpu,
+    std::optional<GpuOptions::Precision> gpu_precision) {
   ModelOptions options;
   options.model_dir = std::string(model_dir);
   options.cache_dir = std::string(cache_dir);
   options.backend = backend;
   options.num_threads = num_threads;
   options.force_fp32_on_gpu = force_fp32_on_gpu;
+  options.gpu_precision = gpu_precision;
   return options;
 }
 

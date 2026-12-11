@@ -256,18 +256,6 @@ class EngineTest(LiteRtLmTestBase):
     with self.subTest("CPU vs GPU inequality"):
       self.assertNotEqual(cpu_4, gpu)
 
-  def test_backend_custom(self):
-    custom_a = litert_lm.Backend.CUSTOM("my_custom_cpu")
-    custom_a_upper = litert_lm.Backend.CUSTOM(" MY_CUSTOM_CPU ")
-    custom_b = litert_lm.Backend.CUSTOM("my_custom_gpu")
-    self.assertEqual(custom_a.get_name(), "my_custom_cpu")
-    self.assertEqual(custom_a, custom_a_upper)
-    self.assertNotEqual(custom_a, custom_b)
-    self.assertNotEqual(custom_a, litert_lm.Backend.CPU())
-    self.assertNotEqual(custom_b, litert_lm.Backend.GPU())
-    with self.assertRaises(ValueError):
-      litert_lm.Backend.CUSTOM("   ")
-
   def test_engine_init_with_cpu_thread_counts(self):
     lib = litert_lm._ffi._get_lib()
     orig_set_num_threads = lib.litert_lm_engine_settings_set_num_threads
@@ -323,6 +311,47 @@ class EngineTest(LiteRtLmTestBase):
     )
 
     mock_set_ringbuffers.assert_called_once_with(mock.ANY, True)
+
+  def test_engine_init_with_gpu_enable_metal_residency_set(self):
+    self.assertIsNone(
+        litert_lm.ExperimentalFlags.gpu_enable_metal_residency_set
+    )
+    lib = litert_lm._ffi._get_lib()
+    orig_fn = lib.litert_lm_engine_settings_set_gpu_enable_metal_residency_set
+
+    mock_set_residency = self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_engine_settings_set_gpu_enable_metal_residency_set",
+            autospec=True,
+            side_effect=orig_fn,
+        )
+    )
+
+    # Default (None) does not call the C setter.
+    engine = litert_lm.Engine(
+        self.model_path,
+        backend=litert_lm.Backend.CPU(),
+        cache_dir=":nocache",
+    )
+    self.assertIsNone(engine._gpu_enable_metal_residency_set)
+    mock_set_residency.assert_not_called()
+
+    for value in (True, False):
+      with self.subTest(gpu_enable_metal_residency_set=value):
+        mock_set_residency.reset_mock()
+        with mock.patch.object(
+            litert_lm.ExperimentalFlags,
+            "gpu_enable_metal_residency_set",
+            value,
+        ):
+          engine = litert_lm.Engine(
+              self.model_path,
+              backend=litert_lm.Backend.CPU(),
+              cache_dir=":nocache",
+          )
+        self.assertEqual(engine._gpu_enable_metal_residency_set, value)
+        mock_set_residency.assert_called_once_with(mock.ANY, value)
 
   def test_engine_init_with_head_chunked_attention_mib(self):
     lib = litert_lm._ffi._get_lib()
@@ -634,6 +663,25 @@ class EngineTest(LiteRtLmTestBase):
         mock_set_visual_token_budget.assert_called_once_with(mock.ANY, 70)
 
   @mock.patch("sys.platform", "win32")
+  def test_get_lib_selects_dll_on_windows(self):
+    fake_dir = pathlib.Path(self.create_tempdir().full_path)
+    fake_dll = fake_dir / "litert-lm.dll"
+    fake_dll.write_bytes(b"")
+    fake_cdll = mock.MagicMock()
+
+    with (
+        mock.patch.object(litert_lm._ffi, "_LIB", None),
+        mock.patch("importlib.resources.files", return_value=fake_dir),
+        mock.patch.object(litert_lm._ffi, "_register_windows_dll_dir"),
+        mock.patch.object(litert_lm._ffi, "_setup_lib_signatures"),
+        mock.patch("ctypes.CDLL", return_value=fake_cdll) as mock_cdll,
+    ):
+      lib = litert_lm._ffi._get_lib()
+
+    self.assertIs(lib, fake_cdll)
+    mock_cdll.assert_called_once_with(str(fake_dll))
+
+  @mock.patch("sys.platform", "win32")
   def test_engine_init_with_npu_backend(self):
     lib = litert_lm._ffi._get_lib()
     if hasattr(lib, "litert_lm_engine_settings_set_litert_dispatch_lib_dir"):
@@ -734,6 +782,92 @@ class EngineTest(LiteRtLmTestBase):
     ):
       litert_lm.Backend.NPU()
 
+  @mock.patch("sys.platform", "darwin")
+  def test_npu_backend_darwin_with_runfiles_dispatch_lib(self):
+    runfiles_root = pathlib.Path(self.create_tempdir().full_path)
+    fake_npu_module = runfiles_root / "litert_lm/python/litert_lm/_npu.py"
+    dispatch_dir = runfiles_root / "litert/litert/vendors/apple_coreai/dispatch"
+    dispatch_dir.mkdir(parents=True)
+    (dispatch_dir / "libLiteRtDispatch_AppleCoreAI.dylib").write_bytes(b"")
+
+    with (
+        # Hide an installed SDK package so that the runfiles lookup is used.
+        mock.patch.dict(
+            "sys.modules", {"ai_edge_litert_sdk_apple_coreai": None}
+        ),
+        mock.patch.object(
+            litert_lm.interfaces._npu, "__file__", str(fake_npu_module)
+        ),
+    ):
+      npu = litert_lm.Backend.NPU()
+
+    self.assertEqual(npu.litert_dispatch_lib_dir, str(dispatch_dir))
+
+  @mock.patch("sys.platform", "darwin")
+  def test_npu_backend_darwin_with_sdk_package(self):
+    sdk_dir = pathlib.Path(self.create_tempdir().full_path)
+    (sdk_dir / "libLiteRtDispatch_AppleCoreAI.dylib").write_bytes(b"")
+    mock_sdk = mock.MagicMock()
+    mock_sdk.get_dispatch_lib_dir.return_value = sdk_dir
+
+    with mock.patch.dict(
+        "sys.modules", {"ai_edge_litert_sdk_apple_coreai": mock_sdk}
+    ):
+      npu = litert_lm.Backend.NPU()
+
+    self.assertEqual(npu.litert_dispatch_lib_dir, str(sdk_dir))
+
+  def test_engine_forwards_dispatch_lib_dir_of_vision_npu_backend(self):
+    lib = litert_lm._ffi._get_lib()
+    orig_set_dir = lib.litert_lm_engine_settings_set_litert_dispatch_lib_dir
+    with mock.patch.object(
+        lib,
+        "litert_lm_engine_settings_set_litert_dispatch_lib_dir",
+        autospec=True,
+        side_effect=orig_set_dir,
+    ) as mock_set_dir:
+      try:
+        litert_lm.Engine(
+            self.model_path,
+            litert_lm.Backend.CPU(),
+            vision_backend=litert_lm.Backend.NPU(
+                litert_dispatch_lib_dir="my_vision_dir"
+            ),
+            cache_dir=":nocache",
+        )
+      except RuntimeError:
+        pass  # The text-only test model has no vision encoder.
+
+      mock_set_dir.assert_called_once_with(mock.ANY, "my_vision_dir")
+
+  def test_engine_rejects_different_npu_dispatch_lib_dirs(self):
+    with self.assertRaisesRegex(
+        ValueError, "must use the same litert_dispatch_lib_dir"
+    ):
+      litert_lm.Engine(
+          self.model_path,
+          litert_lm.Backend.NPU(litert_dispatch_lib_dir="main_dir"),
+          vision_backend=litert_lm.Backend.NPU(
+              litert_dispatch_lib_dir="vision_dir"
+          ),
+          cache_dir=":nocache",
+      )
+
+  @mock.patch("sys.platform", "darwin")
+  def test_npu_backend_darwin_missing_dispatch_lib(self):
+    with (
+        mock.patch.dict(
+            "sys.modules", {"ai_edge_litert_sdk_apple_coreai": None}
+        ),
+        mock.patch("os.path.isfile", return_value=False),
+        self.assertRaisesRegex(
+            RuntimeError,
+            r"Apple CoreAI dispatch library"
+            r" \(libLiteRtDispatch_AppleCoreAI\.dylib\) was not found\.",
+        ),
+    ):
+      litert_lm.Backend.NPU()
+
   @mock.patch("sys.platform", "win32")
   @mock.patch.object(
       platform_module, "machine", autospec=True, return_value="AMD64"
@@ -743,8 +877,9 @@ class EngineTest(LiteRtLmTestBase):
       with self.assertRaisesRegex(
           RuntimeError,
           "NVIDIA's dispatch library or driver was not found. Failed to"
-          " import the 'openvino' package. Please ensure 'openvino' is"
-          " installed.",
+          " import the 'openvino' package. Install the OpenVINO version this"
+          " package is built against with 'pip install"
+          r' "litert-lm-api\[intel\]"',
       ):
         litert_lm.Backend.NPU()
 
@@ -1234,6 +1369,32 @@ class EngineTest(LiteRtLmTestBase):
       )
       self.assertIsInstance(engine.backend, litert_lm.Backend.CPU)
 
+  def test_engine_init_without_backend_lets_engine_choose(self):
+    mock_create_checked = self.enter_context(
+        mock.patch.object(
+            litert_lm.engine,
+            "create_checked",
+            autospec=True,
+            side_effect=litert_lm.engine.create_checked,
+        )
+    )
+
+    with litert_lm.Engine(
+        self.model_path, max_num_tokens=10, cache_dir=":nocache"
+    ) as engine:
+      self.assertIsNone(engine.backend)
+      # The C API receives NULL, so the engine picks its default backend (CPU).
+      mock_create_checked.assert_any_call(
+          mock.ANY,
+          "litert_lm_engine_settings_create",
+          self.model_path,
+          None,
+          None,
+          None,
+      )
+      with engine.create_conversation() as conversation:
+        self.assertIsNotNone(conversation)
+
   def test_sampler_config_validation(self):
     # Invalid top_k
     with self.assertRaisesRegex(ValueError, "top_k should be positive"):
@@ -1528,6 +1689,47 @@ class EngineTest(LiteRtLmTestBase):
       )
       benchmark.run()
       mock_set_kv_cache_type.assert_called_once_with(mock.ANY, value.value)
+
+  def test_benchmark_class_with_gpu_enable_metal_residency_set(self):
+    lib = litert_lm._ffi._get_lib()
+    orig_fn = lib.litert_lm_engine_settings_set_gpu_enable_metal_residency_set
+    mock_set_residency = self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_engine_settings_set_gpu_enable_metal_residency_set",
+            autospec=True,
+            side_effect=orig_fn,
+        )
+    )
+
+    benchmark_default = litert_lm.Benchmark(
+        self.model_path,
+        litert_lm.Backend.CPU(),
+        prefill_tokens=10,
+        decode_tokens=10,
+        cache_dir=":nocache",
+    )
+    benchmark_default.run()
+    mock_set_residency.assert_not_called()
+
+    for value in (True, False):
+      with self.subTest(gpu_enable_metal_residency_set=value):
+        mock_set_residency.reset_mock()
+        with mock.patch.object(
+            litert_lm.ExperimentalFlags,
+            "gpu_enable_metal_residency_set",
+            value,
+        ):
+          benchmark = litert_lm.Benchmark(
+              self.model_path,
+              litert_lm.Backend.CPU(),
+              prefill_tokens=10,
+              decode_tokens=10,
+              cache_dir=":nocache",
+          )
+        # The flag is read when the Benchmark is created, not when it runs.
+        benchmark.run()
+        mock_set_residency.assert_called_once_with(mock.ANY, value)
 
   def test_benchmark_class_with_enable_speculative_decoding(self):
     lib = litert_lm._ffi._get_lib()

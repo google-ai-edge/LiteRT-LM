@@ -185,4 +185,22 @@ describe('Session', () => {
     expect(mockWasmSession.runPrefill).not.toHaveBeenCalled();
     expect(mockWasmSession.clone).not.toHaveBeenCalled();
   });
+
+  it('supports Symbol.asyncDispose on Session and Symbol.dispose on Responses when available',
+     async () => {
+       if (!Symbol.dispose || !Symbol.asyncDispose) {
+         pending('Symbol.dispose / Symbol.asyncDispose not supported');
+         return;
+       }
+       const session = new Session(mockWasmSession, mockMutexes);
+       const mockResponses =
+           jasmine.createSpyObj('WasmResponses', ['getTexts', 'delete']);
+       mockWasmSession.runDecode.and.resolveTo(mockResponses);
+
+       const responses = await session.runDecode();
+       responses[Symbol.dispose]();
+       expect(mockResponses.delete).toHaveBeenCalledTimes(1);
+       await session[Symbol.asyncDispose]();
+       expect(mockWasmSession.delete).toHaveBeenCalledTimes(1);
+     });
 });

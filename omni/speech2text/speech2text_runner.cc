@@ -46,8 +46,9 @@ ABSL_FLAG(std::string, cache_dir, "/tmp/omni_models",
           "Cache directory to download and store models and tokenizers.");
 ABSL_FLAG(std::string, backend, "cpu",
           "Hardware backend accelerator: cpu, gpu, or npu.");
-ABSL_FLAG(bool, force_fp32_on_gpu, false,
-          "If true, forces FP32 precision on GPU instead of FP16.");
+ABSL_FLAG(std::string, gpu_precision, "",
+          "Optional GPU precision override: '', 'fp16', 'fp16_32', "
+          "or 'fp32'. When set, overrides model defaults.");
 ABSL_FLAG(int, num_threads, 4, "Number of CPU threads for LiteRT inference.");
 ABSL_FLAG(float, overlap_ratio, 0.4f,
           "Overlap ratio between consecutive audio chunks from audio source "
@@ -126,7 +127,9 @@ absl::Status RunAsrRunner(
   litert::omni::OmniEngine::Settings engine_settings;
   engine_settings.cache_dir = std::string(cache_dir);
   engine_settings.num_threads = num_threads;
-  engine_settings.force_fp32_on_gpu = absl::GetFlag(FLAGS_force_fp32_on_gpu);
+  ABSL_ASSIGN_OR_RETURN(
+      engine_settings.gpu_precision,
+      litert::omni::ParseGpuPrecision(absl::GetFlag(FLAGS_gpu_precision)));
   if (!model_path_flag.empty()) {
     engine_settings.model_path = std::string(model_path_flag);
   } else {

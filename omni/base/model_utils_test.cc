@@ -19,16 +19,21 @@
 #include <filesystem>  // NOLINT
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
+#include <system_error>  // NOLINT
 #include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/litert_common.h"  // from @litert
+#include "litert/c/options/litert_gpu_options.h"  // from @litert
 #include "litert/cc/litert_common.h"  // from @litert
 #include "litert/cc/litert_element_type.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
@@ -38,6 +43,7 @@
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/options/litert_cpu_options.h"  // from @litert
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #if !defined(LITERT_DISABLE_NPU)
 #include "litert/cc/options/litert_google_tensor_options.h"  // from @litert
 #include "litert/cc/options/litert_qualcomm_options.h"  // from @litert
@@ -47,6 +53,7 @@
 #include "omni/omni_engine.h"
 #include "omni/testing/test_bundle_utils.h"
 #include "runtime/components/model_resources.h"
+#include "runtime/engine/engine_settings.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/proto/speech2text_metadata.pb.h"
@@ -76,6 +83,94 @@ TEST(ModelUtilsTest, ResolveLitertLmPathFromFileAndDirectory) {
   EXPECT_EQ(ResolveLitertLmPath(model_file.string()), model_file.string());
   EXPECT_EQ(ResolveLitertLmPath(temp_dir.string()), model_file.string());
   std::filesystem::remove_all(temp_dir);
+}
+
+TEST(ModelUtilsTest, ResolveNpuDispatchLibraryDirPrecedence) {
+  const std::filesystem::path temp_root =
+      std::filesystem::path(::testing::TempDir()) / "npu_dispatch_dir_test";
+  std::error_code cleanup_ec;
+  std::filesystem::remove_all(temp_root, cleanup_ec);
+  absl::Cleanup cleanup = [&] {
+    std::error_code ec;
+    std::filesystem::remove_all(temp_root, ec);
+  };
+
+  const std::filesystem::path lib_dir_with_dispatch =
+      temp_root / "native_libs_with_dispatch";
+  const std::filesystem::path lib_dir_without_dispatch =
+      temp_root / "native_libs_without_dispatch";
+  const std::filesystem::path lib_dir_with_symlinks =
+      temp_root / "native_libs_with_symlinks";
+  const std::filesystem::path symlink_target_dir =
+      temp_root / "symlink_targets";
+  std::filesystem::create_directories(lib_dir_with_dispatch);
+  std::filesystem::create_directories(lib_dir_without_dispatch /
+                                      "libLiteRtDispatch_FakeDir.so");
+  std::filesystem::create_directories(lib_dir_with_symlinks);
+  std::filesystem::create_directories(symlink_target_dir);
+  {
+    std::ofstream(lib_dir_with_dispatch / "libLiteRtDispatch_GoogleTensor.so")
+        << "stub";
+    std::ofstream(lib_dir_without_dispatch / "libother_runtime.so") << "stub";
+    std::ofstream(lib_dir_without_dispatch / "libLiteRtDispatch_Qualcomm.so.1")
+        << "stub";
+    std::ofstream(lib_dir_without_dispatch /
+                  "other_libLiteRtDispatch_Qualcomm.so")
+        << "stub";
+    std::ofstream(symlink_target_dir / "actual_dispatch.so") << "stub";
+  }
+  std::error_code broken_symlink_ec;
+  std::filesystem::create_symlink(
+      symlink_target_dir / "missing_target.so",
+      lib_dir_with_symlinks / "libLiteRtDispatch_Broken.so", broken_symlink_ec);
+  std::error_code valid_symlink_ec;
+  std::filesystem::create_symlink(
+      symlink_target_dir / "actual_dispatch.so",
+      lib_dir_with_symlinks / "libLiteRtDispatch_Qualcomm.so",
+      valid_symlink_ec);
+
+  constexpr absl::string_view kModelPath = "/data/local/tmp/whisper.litertlm";
+
+  // Explicit directory overrides both shared_lib_dir and model_path parent.
+  EXPECT_EQ(internal::ResolveNpuDispatchLibraryDir(
+                "/custom/dispatch", kModelPath, lib_dir_with_dispatch.string()),
+            "/custom/dispatch");
+
+  // When explicit_dir is empty, a shared_lib_dir containing a regular
+  // libLiteRtDispatch_*.so file is preferred over model_path's parent.
+  EXPECT_EQ(internal::ResolveNpuDispatchLibraryDir(
+                "", kModelPath, lib_dir_with_dispatch.string()),
+            lib_dir_with_dispatch.string());
+
+  // Symlinks to regular dispatch files match, and broken symlinks do not abort
+  // iteration. Skip only the symlink check when symlink creation is unsupported
+  // (e.g. unprivileged Windows environments).
+  if (!broken_symlink_ec && !valid_symlink_ec) {
+    EXPECT_EQ(internal::ResolveNpuDispatchLibraryDir(
+                  "", kModelPath, lib_dir_with_symlinks.string()),
+              lib_dir_with_symlinks.string());
+  }
+
+  // When shared_lib_dir has no regular libLiteRtDispatch_*.so file (even if a
+  // subdirectory or near-miss filename exists), falls back to model_path's
+  // parent.
+  EXPECT_EQ(internal::ResolveNpuDispatchLibraryDir(
+                "", kModelPath, lib_dir_without_dispatch.string()),
+            "/data/local/tmp");
+
+  // Empty or nonexistent shared_lib_dir safely falls back to model_path's
+  // parent.
+  EXPECT_EQ(internal::ResolveNpuDispatchLibraryDir("", kModelPath, ""),
+            "/data/local/tmp");
+  EXPECT_EQ(internal::ResolveNpuDispatchLibraryDir(
+                "", kModelPath, (temp_root / "does_not_exist").string()),
+            "/data/local/tmp");
+
+  // Empty or bare relative model_path without a dispatch shared_lib_dir
+  // returns empty string.
+  EXPECT_EQ(internal::ResolveNpuDispatchLibraryDir("", "", ""), "");
+  EXPECT_EQ(internal::ResolveNpuDispatchLibraryDir("", "whisper.litertlm", ""),
+            "");
 }
 
 TEST(ModelUtilsTest, CheckFileReadableNonExistent) {
@@ -252,6 +347,40 @@ TEST(ModelUtilsTest, CreateLmEngineRunnerNonExistent) {
   }
 }
 
+TEST(ModelUtilsTest, CreateLmEngineRunnerFromEngineSettingsValidatesAndOpens) {
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto model_assets,
+        lm::ModelAssets::Create("/non/existent/model.litertlm"));
+    ASSERT_OK_AND_ASSIGN(auto engine_settings,
+                         lm::EngineSettings::CreateDefault(
+                             std::move(model_assets), lm::Backend::CPU,
+                             /*vision_backend=*/std::nullopt,
+                             /*audio_backend=*/lm::Backend::CPU));
+    EXPECT_THAT(CreateLmEngineRunner(std::move(engine_settings)),
+                StatusIs(absl::StatusCode::kNotFound));
+  }
+
+  // Path-only `ModelAssets` pointing to a readable (non-bundle) file passes
+  // `CheckFileReadable` and opens a `ScopedFile` via `GetOrCreateScopedFile()`.
+  const std::filesystem::path dummy_path =
+      std::filesystem::path(::testing::TempDir()) / "dummy_engine.litertlm";
+  std::ofstream(dummy_path) << "not a valid litertlm bundle";
+  {
+    ASSERT_OK_AND_ASSIGN(auto model_assets,
+                         lm::ModelAssets::Create(dummy_path.string()));
+    ASSERT_OK_AND_ASSIGN(auto engine_settings,
+                         lm::EngineSettings::CreateDefault(
+                             std::move(model_assets), lm::Backend::CPU,
+                             /*vision_backend=*/std::nullopt,
+                             /*audio_backend=*/lm::Backend::CPU));
+    const auto status = CreateLmEngineRunner(std::move(engine_settings));
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.status().code(), absl::StatusCode::kNotFound);
+  }
+  std::filesystem::remove(dummy_path);
+}
+
 TEST(ModelUtilsTest, ParseOmniBackend) {
   auto cpu = ParseOmniBackend("cpu");
   ASSERT_THAT(cpu, IsOk());
@@ -285,7 +414,19 @@ TEST(ModelUtilsTest, ToLmModelOptionsMapsEngineSettings) {
   settings.cache_dir.clear();
   settings.litert_dispatch_lib_dir = "/custom/dispatch/dir";
   settings.num_threads = 0;
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
   settings.force_fp32_on_gpu = true;
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
   opts = ToLmModelOptions(settings);
   EXPECT_EQ(opts.backend, lm::Backend::NPU);
   EXPECT_EQ(opts.cache_dir, ":nocache");
@@ -660,6 +801,191 @@ TEST(ModelUtilsTest, CreateCpuSubmodelOptionsConfiguresDynamicXnnpack) {
   auto disabled_flags = disabled_cpu->GetXNNPackFlags();
   ASSERT_TRUE(disabled_flags.HasValue());
   EXPECT_EQ(*disabled_flags, 0u);
+}
+
+TEST(ModelUtilsTest, ParseAndResolveGpuPrecision) {
+  EXPECT_THAT(ParseGpuPrecision(""), absl_testing::IsOkAndHolds(std::nullopt));
+  EXPECT_THAT(ParseGpuPrecision("  \t\n "),
+              absl_testing::IsOkAndHolds(std::nullopt));
+  EXPECT_THAT(ParseGpuPrecision("fp16"),
+              absl_testing::IsOkAndHolds(GpuOptions::Precision::kFp16));
+  EXPECT_THAT(ParseGpuPrecision(" FP16 "),
+              absl_testing::IsOkAndHolds(GpuOptions::Precision::kFp16));
+  EXPECT_THAT(
+      ParseGpuPrecision("fp16_32"),
+      absl_testing::IsOkAndHolds(GpuOptions::Precision::kFp16WithFp32Accum));
+  EXPECT_THAT(
+      ParseGpuPrecision(" FP16_32\t"),
+      absl_testing::IsOkAndHolds(GpuOptions::Precision::kFp16WithFp32Accum));
+  EXPECT_THAT(ParseGpuPrecision("fp32"),
+              absl_testing::IsOkAndHolds(GpuOptions::Precision::kFp32));
+  EXPECT_THAT(ParseGpuPrecision(" Fp32 "),
+              absl_testing::IsOkAndHolds(GpuOptions::Precision::kFp32));
+  EXPECT_THAT(ParseGpuPrecision("fp16_fp32_accum"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(ParseGpuPrecision("bf16"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // 4-arg precedence: subgraph_override > default_override >
+  // force_fp32_on_gpu > default_precision.
+  EXPECT_EQ(ResolveGpuPrecision(
+                /*subgraph_override=*/std::nullopt,
+                /*default_override=*/std::nullopt,
+                /*force_fp32_on_gpu=*/false, GpuOptions::Precision::kFp16),
+            GpuOptions::Precision::kFp16);
+  EXPECT_EQ(ResolveGpuPrecision(
+                /*subgraph_override=*/std::nullopt,
+                /*default_override=*/std::nullopt,
+                /*force_fp32_on_gpu=*/false, GpuOptions::Precision::kFp32),
+            GpuOptions::Precision::kFp32);
+  EXPECT_EQ(ResolveGpuPrecision(
+                /*subgraph_override=*/std::nullopt,
+                /*default_override=*/std::nullopt,
+                /*force_fp32_on_gpu=*/true, GpuOptions::Precision::kFp16),
+            GpuOptions::Precision::kFp32);
+  EXPECT_EQ(ResolveGpuPrecision(
+                /*subgraph_override=*/std::nullopt,
+                /*default_override=*/GpuOptions::Precision::kFp16WithFp32Accum,
+                /*force_fp32_on_gpu=*/true, GpuOptions::Precision::kFp32),
+            GpuOptions::Precision::kFp16WithFp32Accum);
+  EXPECT_EQ(ResolveGpuPrecision(
+                /*subgraph_override=*/GpuOptions::Precision::kFp16,
+                /*default_override=*/GpuOptions::Precision::kFp16WithFp32Accum,
+                /*force_fp32_on_gpu=*/true, GpuOptions::Precision::kFp32),
+            GpuOptions::Precision::kFp16);
+
+  ModelOptions default_opts;
+  EXPECT_EQ(ResolveGpuPrecision(default_opts), GpuOptions::Precision::kFp16);
+  EXPECT_EQ(ResolveGpuActivationDataType(default_opts),
+            lm::ActivationDataType::FLOAT16);
+
+  ModelOptions fp32_opts{.force_fp32_on_gpu = true};
+  EXPECT_EQ(ResolveGpuPrecision(fp32_opts), GpuOptions::Precision::kFp32);
+  EXPECT_EQ(ResolveGpuActivationDataType(fp32_opts),
+            lm::ActivationDataType::FLOAT32);
+
+  // Explicit `gpu_precision` takes precedence over `force_fp32_on_gpu`.
+  ModelOptions override_accum{
+      .force_fp32_on_gpu = true,
+      .gpu_precision = GpuOptions::Precision::kFp16WithFp32Accum,
+  };
+  EXPECT_EQ(ResolveGpuPrecision(override_accum),
+            GpuOptions::Precision::kFp16WithFp32Accum);
+  EXPECT_EQ(ResolveGpuActivationDataType(override_accum),
+            lm::ActivationDataType::FLOAT16);
+
+  ModelOptions override_fp16{
+      .force_fp32_on_gpu = true,
+      .gpu_precision = GpuOptions::Precision::kFp16,
+  };
+  EXPECT_EQ(ResolveGpuPrecision(override_fp16), GpuOptions::Precision::kFp16);
+  EXPECT_EQ(ResolveGpuActivationDataType(override_fp16),
+            lm::ActivationDataType::FLOAT16);
+}
+
+TEST(ModelUtilsTest, EffectiveGpuPrecisionResolvesOverrideAndLegacyFlag) {
+  OmniEngine::Settings settings;
+  EXPECT_EQ(EffectiveGpuPrecision(settings), std::nullopt);
+
+  settings.gpu_precision = GpuOptions::Precision::kFp16WithFp32Accum;
+  EXPECT_EQ(EffectiveGpuPrecision(settings),
+            GpuOptions::Precision::kFp16WithFp32Accum);
+
+  settings.gpu_precision.reset();
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+  settings.force_fp32_on_gpu = true;
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+  EXPECT_EQ(EffectiveGpuPrecision(settings), GpuOptions::Precision::kFp32);
+
+  settings.gpu_precision = GpuOptions::Precision::kFp16;
+  EXPECT_EQ(EffectiveGpuPrecision(settings), GpuOptions::Precision::kFp16);
+
+  settings.gpu_precision = GpuOptions::Precision::kDefault;
+  EXPECT_EQ(EffectiveGpuPrecision(settings), GpuOptions::Precision::kFp32);
+
+  OmniEngine::Settings default_precision_settings;
+  default_precision_settings.gpu_precision = GpuOptions::Precision::kDefault;
+  EXPECT_EQ(EffectiveGpuPrecision(default_precision_settings), std::nullopt);
+}
+
+TEST(ModelUtilsTest, CreateCompilationOptionsPropagatesGpuPrecision) {
+  const std::filesystem::path dir =
+      std::filesystem::path(::testing::TempDir()) / "model_utils_gpu_cache";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  const std::string model_path = (dir / "model.tflite").string();
+  std::ofstream(model_path) << "model";
+
+  auto expect_precision = [&](const ModelOptions& model_opts,
+                              LiteRtDelegatePrecision expected,
+                              absl::string_view expected_key_suffix) {
+    ASSERT_OK_AND_ASSIGN(
+        auto comp_opts,
+        CreateCompilationOptions(model_opts, "test_subgraph", model_path));
+    auto gpu_opts = comp_opts.GetGpuOptions();
+    ASSERT_TRUE(gpu_opts.HasValue());
+    LiteRtDelegatePrecision precision = kLiteRtDelegatePrecisionDefault;
+    ASSERT_EQ(LrtGetGpuAcceleratorCompilationOptionsPrecision(&precision,
+                                                              gpu_opts->Get()),
+              kLiteRtStatusOk);
+    EXPECT_EQ(precision, expected);
+    const char* key = nullptr;
+    ASSERT_EQ(LrtGetGpuAcceleratorCompilationOptionsModelCacheKey(
+                  &key, gpu_opts->Get()),
+              kLiteRtStatusOk);
+    ASSERT_NE(key, nullptr);
+    EXPECT_THAT(std::string(key), testing::EndsWith(expected_key_suffix));
+  };
+
+  expect_precision(MakeModelOptions(
+                       /*model_dir=*/"", dir.string(), lm::Backend::GPU,
+                       /*num_threads=*/4, /*force_fp32_on_gpu=*/false,
+                       GpuOptions::Precision::kFp16),
+                   kLiteRtDelegatePrecisionFp16, "_fp16");
+  expect_precision(MakeModelOptions(
+                       /*model_dir=*/"", dir.string(), lm::Backend::GPU,
+                       /*num_threads=*/4, /*force_fp32_on_gpu=*/true,
+                       GpuOptions::Precision::kFp16WithFp32Accum),
+                   kLiteRtDelegatePrecisionFp16WithFp32Accum, "_fp16_32");
+  expect_precision(MakeModelOptions(
+                       /*model_dir=*/"", dir.string(), lm::Backend::GPU,
+                       /*num_threads=*/4, /*force_fp32_on_gpu=*/false,
+                       GpuOptions::Precision::kFp32),
+                   kLiteRtDelegatePrecisionFp32, "_fp32");
+  std::filesystem::remove_all(dir);
+}
+
+TEST(ModelUtilsTest, CreateCompiledModelBindsTfLiteWeightsSection) {
+  // The prefill/decode model of this bundle references weights in the
+  // bundle's TFLiteWeights sections.
+  const std::filesystem::path model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm_tflite_weights.litertlm";
+  ASSERT_OK_AND_ASSIGN(auto lm_res,
+                       CreateLmModelResources(model_path.string()));
+  auto env = Environment::Create({});
+  ASSERT_TRUE(env.HasValue());
+  OmniEngine::Settings settings;
+  settings.model_path = model_path.string();
+  settings.cache_dir = ":nocache";
+  settings.num_threads = 1;
+  ASSERT_OK_AND_ASSIGN(
+      auto compiled,
+      CreateCpuSubmodelCompiledModel(
+          "tflite_weights_test", settings, *env, lm_res.get(),
+          lm::proto::LlmMetadata::TF_LITE_PREFILL_DECODE,
+          /*selected_signatures=*/{}));
+  EXPECT_NE(compiled, nullptr);
 }
 
 }  // namespace

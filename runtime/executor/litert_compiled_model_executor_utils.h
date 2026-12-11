@@ -209,6 +209,8 @@ struct AttentionMaskParams {
   proto::AttentionMaskType global_type = proto::ATTENTION_MASK_TYPE_CAUSAL;
   proto::AttentionMaskType local_type = proto::ATTENTION_MASK_TYPE_CAUSAL;
   std::optional<int> sliding_window_size = std::nullopt;
+  // Write a finite FP16-representable value at masked positions.
+  bool use_fp16_mask_value = false;
 };
 
 // Extracts attention mask parameters (global type, local type, sliding

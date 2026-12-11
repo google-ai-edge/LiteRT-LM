@@ -52,6 +52,10 @@ class GenericDataProcessor
   static absl::Status ValidateToolCallConfig(
       const proto::ToolCallConfig& tool_call_config);
 
+  // Validates a TextContentConfig proto (non-empty start and end delimiters).
+  static absl::Status ValidateTextContentConfig(
+      const proto::TextContentConfig& text_content_config);
+
   // Returns the config of the model data processor.
   const GenericDataProcessorConfig& GetConfig() const override {
     return config_;
@@ -66,6 +70,18 @@ class GenericDataProcessor
   absl::string_view CodeFenceEnd() const override {
     return config_.tool_call_config.has_value()
                ? config_.tool_call_config->fence_end()
+               : absl::string_view();
+  }
+
+  absl::string_view TextContentStart() const override {
+    return config_.text_content_config.has_value()
+               ? config_.text_content_config->start()
+               : absl::string_view();
+  }
+
+  absl::string_view TextContentEnd() const override {
+    return config_.text_content_config.has_value()
+               ? config_.text_content_config->end()
                : absl::string_view();
   }
 

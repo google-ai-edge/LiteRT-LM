@@ -18,8 +18,9 @@ import Foundation
 public struct EmbeddingEngineConfig: Hashable, Sendable {
   /// The file path to the LiteRT-LM embedding model.
   public let modelPath: String
-  /// The backend to use for the main embedding encoder.
-  public let backend: Backend
+  /// The backend to use for the main embedding encoder. If `nil`, the engine chooses its default
+  /// backend: CPU on iOS and macOS.
+  public let backend: Backend?
   /// The backend to use for the vision encoder. If `nil`, vision encoder will not be initialized.
   public let visionBackend: Backend?
   /// The backend to use for the audio encoder. If `nil`, audio encoder will not be initialized.
@@ -33,7 +34,8 @@ public struct EmbeddingEngineConfig: Hashable, Sendable {
 
   /// - Parameters:
   ///   - modelPath: The file path to the LiteRT-LM embedding model.
-  ///   - backend: The backend to use for the embedding engine. Defaults to `.cpu()`.
+  ///   - backend: The backend to use for the embedding engine. Defaults to `nil`, which lets the
+  ///     engine choose: CPU on iOS and macOS.
   ///   - visionBackend: The backend to use for the vision encoder.
   ///   - audioBackend: The backend to use for the audio encoder.
   ///   - cacheDir: The directory for placing cache files.
@@ -41,7 +43,7 @@ public struct EmbeddingEngineConfig: Hashable, Sendable {
   ///   - visionTokensPerImage: Desired number of vision tokens generated per image.
   public init(
     modelPath: String,
-    backend: Backend = .cpu(),
+    backend: Backend? = nil,
     visionBackend: Backend? = nil,
     audioBackend: Backend? = nil,
     cacheDir: String? = nil,

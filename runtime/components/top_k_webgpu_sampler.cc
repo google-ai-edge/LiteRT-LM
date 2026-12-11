@@ -57,6 +57,10 @@
 #include "litert/cc/litert_environment_options.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#if !defined(_WIN32)
+#include "ml_drift_delegate/delegate/webgpu_dawn_loader.h"  // from @litert
+#include "runtime/util/litert_environment_options_util.h"
+#endif  // !defined(_WIN32)
 #include "runtime/components/sampler_params_util.h"
 #include "runtime/components/top_k_gpu_sampler.h"
 #include "runtime/executor/executor_settings_base.h"
@@ -226,7 +230,7 @@ if (X != 0 || Y != 0 || S != 0) return;
 args.dst::type result;
 )";
   std::string postfixes[4] = {".x", ".y", ".z", ".w"};
-  for (int s = 0; s < ml_drift::DivideRoundUp(params_count, 4); ++s) {
+  for (int s = 0; s < ::ml_drift::DivideRoundUp(params_count, 4); ++s) {
     for (int ch = 0; ch < 4; ++ch) {
       std::string param_name = absl::StrCat("args.param", s * 4 + ch);
       if (s * 4 + ch >= params_count) {
@@ -267,22 +271,35 @@ absl::StatusOr<std::unique_ptr<WebGpuEnv>> CreateWebGpuEnvFromLiteRtEnv(
 
 #ifdef LITERT_SAMPLER_LINKED_DYNAMICALLY
   ABSL_ASSIGN_OR_RETURN(
-      wgpu::Instance instance,
+      WGPUInstance raw_instance,
       GetRequiredWebGpuHandle<WGPUInstance>(  // NOLINT(misc-include-cleaner)
           env_options, EnvironmentOptions::Tag::kWebGpuInstance,
           "WebGPU instance"));
 #endif  // LITERT_SAMPLER_LINKED_DYNAMICALLY
 
   ABSL_ASSIGN_OR_RETURN(
-      wgpu::Device device,
+      WGPUDevice raw_device,
       GetRequiredWebGpuHandle<WGPUDevice>(  // NOLINT(misc-include-cleaner)
           env_options, EnvironmentOptions::Tag::kWebGpuDevice,
           "WebGPU device"));
 
+#if !defined(_WIN32)
+  if (absl::Status dawn_status = litert::ml_drift::EnsureWebGpuDawnLoaded(
+          GetRuntimeLibraryDir(env_options));
+      !dawn_status.ok()) {
+    return absl::UnavailableError(absl::StrCat(
+        "WebGPU Dawn runtime library is not available: ",
+        dawn_status.message()));
+  }
+#endif  // !defined(_WIN32)
+
 #ifdef LITERT_SAMPLER_LINKED_DYNAMICALLY
+  wgpu::Instance instance = raw_instance;
   // Set the global instance only after both handles are validated.
-  ABSL_RETURN_IF_ERROR(ml_drift::webgpu::Instance::Set(instance));
+  ABSL_RETURN_IF_ERROR(::ml_drift::webgpu::Instance::Set(instance));
 #endif  // LITERT_SAMPLER_LINKED_DYNAMICALLY
+
+  wgpu::Device device = raw_device;
 
   wgpu::AdapterInfo adapter_info;
   device.GetAdapterInfo(&adapter_info);
@@ -306,7 +323,8 @@ absl::StatusOr<std::unique_ptr<WebGpuEnv>> CreateWebGpuEnvFromLiteRtEnv(
 // Binds a tensor to the inference context for the given ID.
 // shared_tensors is used to hold any tensors that need to be kept alive for the
 // duration of the inference.
-absl::Status BindTensor(const TensorBuffer& tensor_buffer, ml_drift::ValueId id,
+absl::Status BindTensor(const TensorBuffer& tensor_buffer,
+                        ::ml_drift::ValueId id,
                         InferenceContext& inference_context,
                         std::vector<SpatialTensor>& shared_tensors) {
   LITERT_ASSIGN_OR_RETURN(auto wgpu_buffer, tensor_buffer.GetWebGpuBuffer());
@@ -345,7 +363,7 @@ TensorDescriptor GetTensorDescriptor(const TensorBuffer* tensor_buffer) {
 }
 
 size_t GetMappableBufferSize(const TensorDescriptor& tensor_desc) {
-  return ml_drift::AlignByN(tensor_desc.GetMemorySizeInBytes(), 4);
+  return ::ml_drift::AlignByN(tensor_desc.GetMemorySizeInBytes(), 4);
 }
 
 }  // namespace
@@ -371,19 +389,19 @@ absl::StatusOr<std::unique_ptr<TopKWebGpuSampler>> TopKWebGpuSampler::Create(
 
   CreateGpuModelInfo create_info;
   if (activation_data_type_copy == ActivationDataType::FLOAT16) {
-    create_info.precision = ml_drift::CalculationsPrecision::kF16;
+    create_info.precision = ::ml_drift::CalculationsPrecision::kF16;
   } else {
-    create_info.precision = ml_drift::CalculationsPrecision::kF32;
+    create_info.precision = ::ml_drift::CalculationsPrecision::kF32;
   }
-  create_info.hints.Add(ml_drift::ModelHints::kFastTuning);
-  create_info.hints.Add(ml_drift::ModelHints::kPreferTextureWeights);
-  create_info.hints.Add(ml_drift::ModelHints::kAllowSpecialKernels);
+  create_info.hints.Add(::ml_drift::ModelHints::kFastTuning);
+  create_info.hints.Add(::ml_drift::ModelHints::kPreferTextureWeights);
+  create_info.hints.Add(::ml_drift::ModelHints::kAllowSpecialKernels);
   create_info.storage_type = GetFastestStorageType(gpu_info);
 
-  ml_drift::DataType logits_data_type =
+  ::ml_drift::DataType logits_data_type =
       (activation_data_type_copy == ActivationDataType::FLOAT16)
-          ? ml_drift::DataType::kFloat16
-          : ml_drift::DataType::kFloat32;
+          ? ::ml_drift::DataType::kFloat16
+          : ::ml_drift::DataType::kFloat32;
 
   auto [runtime_c_api, env_handle] = env.GetHolderForCApi();
   auto litert_env = litert::Environment::WrapCObject(runtime_c_api, env_handle,
@@ -589,8 +607,8 @@ absl::Status TopKWebGpuSampler::DownloadSampledIds(void* dst) {
         status = s;
         message = std::string(msg);
       });
-  ABSL_RETURN_IF_ERROR(ml_drift::webgpu::Instance::Wait(env_->device(), future,
-                                                        absl::Seconds(120)));
+  ABSL_RETURN_IF_ERROR(::ml_drift::webgpu::Instance::Wait(
+      env_->device(), future, absl::Seconds(120)));
 
   if (status != wgpu::MapAsyncStatus::Success) {
     return absl::InternalError(
@@ -660,7 +678,7 @@ absl::Status TopKWebGpuSampler::SetInferenceFuncAndInputTensors(
             param_tensor ? &prev_param_handle : nullptr,
             param_tensor ? &param_handle : nullptr));
 
-    ml_drift::CreateGpuModelInfo input_handling_create_info = create_info_;
+    ::ml_drift::CreateGpuModelInfo input_handling_create_info = create_info_;
     input_handling_create_info.external_immutable_tensors.clear();
     input_handling_create_info.external_mutable_tensors.clear();
     input_handling_create_info

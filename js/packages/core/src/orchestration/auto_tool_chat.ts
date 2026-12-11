@@ -15,38 +15,20 @@
  */
 
 import {Conversation} from '../conversation.js';
-import {ContentPart, ConversationConfig, FunctionTool, Message, MessageLike, Tool, ToolCall} from '../conversation_config.js';
+import {ContentPart, ConversationConfig, Message, MessageLike, ToolCall, ToolWithImplementation, WebMcpTool} from '../conversation_config.js';
+import {attachAsyncDispose} from '../disposable.js';
 import {Engine} from '../engine.js';
-import {JsonValue} from '../types.js';
+import {createRecurringToolCallLimitError, DEFAULT_RECURRING_TOOL_CALL_LIMIT, normalizeTools, ToolCallBatch, ToolProgressEvent} from '../tool_calling.js';
 import {BenchmarkInfo} from '../wasm_binding_types.js';
 
 import {ChatInterface} from './chat_interface.js';
-import {isWebMcpTool, toTool, WebMcpTool} from './webmcp_tool.js';
+
+export {type ToolWithImplementation} from '../conversation_config.js';
+export {type ToolProgressEvent} from '../tool_calling.js';
 
 const BUSY_MESSAGE =
     'Conversation is busy. A generation is already in progress.';
 const CLOSED_MESSAGE = 'Conversation is closed.';
-
-
-type ToolExecute = (args: Record<string, JsonValue>) =>
-    JsonValue|Promise<JsonValue>;
-
-/**
- * A tool with an `execute` function implementation.
- */
-export type ToolWithImplementation = Tool&{execute: ToolExecute};
-
-/**
- * Event detail representing the execution progress of a single tool.
- */
-export interface ToolProgressEvent {
-  id: number;
-  name: string;
-  arguments: Record<string, JsonValue>;
-  status: 'started'|'completed'|'error';
-  result?: unknown;
-  error?: string;
-}
 
 /**
  * Options for configuring an AutoToolChat.
@@ -60,7 +42,13 @@ export interface AutoToolChatOptions {
 }
 
 /**
- * Wraps a conversation and automatically executes tools for the model.
+ * Wraps a `Conversation` and automatically executes tools for the model.
+ *
+ * For most use cases, pass `tools` directly to `engine.createConversation()`
+ * instead—`Conversation` supports automatic tool calling out of the box.
+ * `AutoToolChat` is kept for backwards compatibility and as an example of
+ * building custom tool-calling or agentic orchestration on top of
+ * `Conversation` (with `automaticToolCalling: false`).
  *
  * Tools are called in parallel, but the model waits for all of them to
  * finish before being woken up again.
@@ -70,7 +58,7 @@ export class AutoToolChat implements ChatInterface {
   private isBusy = false;
   private isCancelled = false;
   private isClosed = false;
-  private readonly tools = new Map<string, ToolWithImplementation>();
+  private readonly tools: Map<string, ToolWithImplementation>;
   private nextToolCallId = 1;
   private currentBatch: ToolCallBatch|null = null;
 
@@ -80,29 +68,14 @@ export class AutoToolChat implements ChatInterface {
       throw new Error(
           'AutoToolChat handles tools itself. Do not provide tools via ConversationConfig.preface.tools.');
     }
-
-    const activeTools = options.tools || [];
-    for (const t of activeTools) {
-      let tool: FunctionTool&{execute: ToolExecute};
-      if (isWebMcpTool(t)) {
-        tool = {...toTool(t), execute: t.execute!};
-      } else if (!('function' in t)) {
-        const {execute, ...declaration} = t;
-        tool = {type: 'function', function: declaration, execute};
-      } else {
-        tool = t;
-      }
-
-      const name = tool.function.name;
-      if (!name) throw new Error('Tool must have a name.');
-      if (!tool.execute) {
-        throw new Error(`Tool ${name} must have an execute function.`);
-      }
-      if (this.tools.has(name)) {
-        throw new Error(`Duplicate tool name ${name} provided.`);
-      }
-      this.tools.set(name, tool);
+    if (options.config?.tools && options.config.tools.length > 0) {
+      throw new Error(
+          'AutoToolChat handles tools itself. Do not provide tools via ConversationConfig.tools.');
     }
+
+    const {executableTools} =
+        normalizeTools(options.tools ?? [], /* requireExecute= */ true);
+    this.tools = executableTools;
   }
 
   private async getConversation(): Promise<Conversation> {
@@ -112,18 +85,22 @@ export class AutoToolChat implements ChatInterface {
     if (!this.baseConversation) {
       const config: ConversationConfig =
           this.options.config ? {...this.options.config} : {};
+      if (config.preface && 'tools' in config.preface) {
+        const prefaceCopy = {...config.preface};
+        delete prefaceCopy.tools;
+        config.preface = prefaceCopy;
+      }
       if (this.tools.size > 0) {
-        if (!config.preface) {
-          config.preface = {};
-        }
-        // Extract the explicit tool definitions (e.g. name, description,
-        // parameters) to pass to createConversation without the execute
-        // implementation.
-        config.preface.tools = Array.from(this.tools.values()).map(t => {
+        // Pass only the tool declarations to `Conversation` and disable its
+        // built-in tool loop so `AutoToolChat` drives execution itself.
+        config.tools = Array.from(this.tools.values()).map(t => {
           const {execute, ...rest} = t;
           return rest;
         });
+      } else {
+        delete config.tools;
       }
+      config.automaticToolCalling = false;
       const conversation = await this.options.engine.createConversation(config);
       if (this.isClosed) {
         await conversation.close();
@@ -152,7 +129,8 @@ export class AutoToolChat implements ChatInterface {
     try {
       const conversation = await this.getConversation();
       let currentMessage = message;
-      const recurringToolCallLimit = this.options.recurringToolCallLimit ?? 25;
+      const recurringToolCallLimit =
+          this.options.recurringToolCallLimit ?? DEFAULT_RECURRING_TOOL_CALL_LIMIT;
       let iteration = 0;
 
       while (iteration < recurringToolCallLimit) {
@@ -171,7 +149,7 @@ export class AutoToolChat implements ChatInterface {
         }
         return responseMsg;
       }
-      throw new Error('Tool calling exceeded the recurring limit');
+      throw createRecurringToolCallLimitError();
     } finally {
       this.isBusy = false;
     }
@@ -185,8 +163,7 @@ export class AutoToolChat implements ChatInterface {
    * Cancelling the returned stream calls `cancel()`, which leaves this
    * `AutoToolChat` unusable afterwards (see `cancel()`).
    */
-  sendMessageStreaming(message: MessageLike):
-      ReadableStream<Message> {
+  sendMessageStream(message: MessageLike): ReadableStream<Message> {
     if (this.isClosed) {
       throw new Error(CLOSED_MESSAGE);
     }
@@ -202,14 +179,14 @@ export class AutoToolChat implements ChatInterface {
         let currentMessage = message;
         let iteration = 0;
         const recurringToolCallLimit =
-            this.options.recurringToolCallLimit ?? 25;
+            this.options.recurringToolCallLimit ??
+            DEFAULT_RECURRING_TOOL_CALL_LIMIT;
 
 
         const executeIteration = async(): Promise<void> => {
           if (iteration >= recurringToolCallLimit) {
             this.isBusy = false;
-            controller.error(
-                new Error('Tool calling exceeded the recurring limit'));
+            controller.error(createRecurringToolCallLimitError());
             return;
           }
           iteration++;
@@ -218,7 +195,7 @@ export class AutoToolChat implements ChatInterface {
 
           try {
             const conversation = await this.getConversation();
-            const stream = conversation.sendMessageStreaming(currentMessage);
+            const stream = conversation.sendMessageStream(currentMessage);
 
             for await (const chunk of stream) {
               if (isStreamCancelled || this.isCancelled) {
@@ -279,6 +256,14 @@ export class AutoToolChat implements ChatInterface {
   }
 
   /**
+   * @deprecated Use {@link sendMessageStream} instead. This alias will be
+   *     removed in a future release.
+   */
+  sendMessageStreaming(message: MessageLike): ReadableStream<Message> {
+    return this.sendMessageStream(message);
+  }
+
+  /**
    * Cancels the current generation.
    *
    * Reusing an `AutoToolChat` after cancelling an ongoing generation is not
@@ -325,6 +310,12 @@ export class AutoToolChat implements ChatInterface {
     }
   }
 
+  /**
+   * Async disposal hook delegating to `close()`. Attached at runtime only when
+   * `Symbol.asyncDispose` is supported by the environment.
+   */
+  declare [Symbol.asyncDispose]: () => Promise<void>;
+
   private async executeToolCalls(toolCalls: ToolCall[]):
       Promise<ContentPart[]> {
     this.currentBatch = new ToolCallBatch(
@@ -337,76 +328,4 @@ export class AutoToolChat implements ChatInterface {
   }
 }
 
-class ToolCallBatch {
-  private isCancelled = false;
-
-  constructor(
-      private readonly tools: Map<string, ToolWithImplementation>,
-      private readonly onToolProgress: ((event: ToolProgressEvent) => void)|
-      undefined,
-      private readonly getNextId: () => number) {}
-
-  cancel() {
-    this.isCancelled = true;
-  }
-
-  async executeAll(toolCalls: ToolCall[]): Promise<ContentPart[]> {
-    return Promise.all(toolCalls.map(async (tc) => {
-      const tool = this.tools.get(tc.function.name);
-      const callId = this.getNextId();
-      let result: ReturnType<ToolExecute>;
-
-      if (this.onToolProgress) {
-        this.onToolProgress({
-          id: callId,
-          name: tc.function.name,
-          arguments: tc.function.arguments,
-          status: 'started'
-        });
-      }
-
-      if (!tool) {
-        const errorMsg = `Tool ${tc.function.name} not found.`;
-        result = {error: errorMsg};
-        if (!this.isCancelled && this.onToolProgress) {
-          this.onToolProgress({
-            id: callId,
-            name: tc.function.name,
-            arguments: tc.function.arguments,
-            status: 'error',
-            error: errorMsg
-          });
-        }
-      } else {
-        try {
-          result = await tool.execute(tc.function.arguments);
-          if (!this.isCancelled && this.onToolProgress) {
-            this.onToolProgress({
-              id: callId,
-              name: tc.function.name,
-              arguments: tc.function.arguments,
-              status: 'completed',
-              result
-            });
-          }
-        } catch (e) {
-          const errorMsg = String(e);
-          result = {
-            error: `Error executing tool ${tc.function.name}: ${errorMsg}`
-          };
-          if (!this.isCancelled && this.onToolProgress) {
-            this.onToolProgress({
-              id: callId,
-              name: tc.function.name,
-              arguments: tc.function.arguments,
-              status: 'error',
-              error: errorMsg
-            });
-          }
-        }
-      }
-
-      return {type: 'tool_response', name: tc.function.name, response: result};
-    }));
-  }
-}
+attachAsyncDispose(AutoToolChat);

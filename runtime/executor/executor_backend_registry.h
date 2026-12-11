@@ -25,6 +25,7 @@
 
 #include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/functional/any_invocable.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
@@ -70,65 +71,102 @@ struct BackendTraits {
   }
 };
 
-// Registry for custom `ModelResources` file-loader factories keyed by file
-// extension (e.g. ".sbs") and optional magic header bytes.
+// Registry for custom `ModelResources` loader factories keyed either by file
+// extension (e.g. ".sbs") + optional magic header bytes, or by format name
+// (e.g. "hf_dir") + a predicate matcher (`MatcherFunc`).
 //
-// Custom file formats registered via `LITERT_LM_REGISTER_MODEL_RESOURCES` or
+// Custom formats registered via `LITERT_LM_REGISTER_MODEL_RESOURCES` or
 // `ModelResourcesRegistry::Register` / `TryRegister` are automatically
 // dispatched during `Engine` initialization when `CanLoad(model_assets)`
 // matches, allowing custom backends to supply `Tokenizer`, `LlmMetadata`, and
 // backend-specific model resources through the `ModelResources` interface.
+//
+// Matching precedence in `CanLoad` / `Create(model_assets)`:
+//   1. File extension suffix match on `model_assets.GetPath()` (in registration
+//      order).
+//   2. Magic header prefix match on `MemoryMappedFile` or `ScopedFile` assets
+//      (in registration order).
+//   3. Predicate matchers (`MatcherFunc`, in registration order).
+//
+// `MatcherFunc` callbacks are invoked outside `mutex_`; implementations must be
+// thread-safe and lightweight (for example, cheap filesystem stat/existence
+// checks rather than full file parsing or heavy I/O).
 class ModelResourcesRegistry {
  public:
   using CreatorFunc =
       std::function<absl::StatusOr<std::unique_ptr<ModelResources>>(
           const ModelAssets& model_assets)>;
+  using MatcherFunc = absl::AnyInvocable<bool(const ModelAssets& model_assets)
+                                             const>;
 
   static ModelResourcesRegistry& Instance();
 
   // Registers a `ModelResources` factory for `extension` (e.g. ".sbs",
   // case-insensitive) and optional `magic_bytes`. Overwrites any existing
-  // registration for the same extension. Intended for static registration via
+  // registration for the same extension. Ignores invalid calls (empty
+  // `extension` or empty `creator`). Intended for static registration via
   // `LITERT_LM_REGISTER_MODEL_RESOURCES`.
   void Register(absl::string_view extension, CreatorFunc creator,
                 absl::string_view magic_bytes = "") ABSL_LOCKS_EXCLUDED(mutex_);
 
+  // Registers a `ModelResources` factory keyed by `format_name` (e.g. "hf_dir",
+  // case-insensitive, without a leading '.') whose applicability is determined
+  // by `matcher`. Overwrites any existing registration for the same
+  // `format_name`. Ignores invalid calls (empty or '.'-prefixed `format_name`,
+  // empty `matcher`, or empty `creator`). Intended for static registration via
+  // `LITERT_LM_REGISTER_MODEL_RESOURCES`.
+  void Register(absl::string_view format_name, MatcherFunc matcher,
+                CreatorFunc creator) ABSL_LOCKS_EXCLUDED(mutex_);
+
   // Runtime registration. Returns `AlreadyExistsError` if a loader for the same
-  // extension is already registered, or `InvalidArgumentError` if `extension`
-  // or `creator` is empty.
+  // extension (or colliding format name) is already registered, or
+  // `InvalidArgumentError` if `extension` or `creator` is empty.
   absl::Status TryRegister(absl::string_view extension, CreatorFunc creator,
                            absl::string_view magic_bytes = "")
       ABSL_LOCKS_EXCLUDED(mutex_);
 
-  // Removes a registered `ModelResources` factory for `extension`. Returns
-  // `NotFoundError` if not registered.
-  absl::Status Unregister(absl::string_view extension)
+  // Runtime registration for predicate-matched formats (e.g. checkpoint
+  // directories). Returns `AlreadyExistsError` if a loader for `format_name`
+  // (or colliding extension) is already registered, or `InvalidArgumentError`
+  // if `format_name` is empty or starts with '.', or if `matcher` / `creator`
+  // is empty.
+  absl::Status TryRegister(absl::string_view format_name, MatcherFunc matcher,
+                           CreatorFunc creator) ABSL_LOCKS_EXCLUDED(mutex_);
+
+  // Removes a registered `ModelResources` factory for `extension_or_format`.
+  // Returns `NotFoundError` if not registered.
+  absl::Status Unregister(absl::string_view extension_or_format)
       ABSL_LOCKS_EXCLUDED(mutex_);
 
-  bool IsRegistered(absl::string_view extension) const
+  bool IsRegistered(absl::string_view extension_or_format) const
       ABSL_LOCKS_EXCLUDED(mutex_);
 
-  // Returns true if `model_assets` matches any registered extension or magic
-  // header bytes.
+  // Returns true if `model_assets` matches any registered extension, magic
+  // header bytes, or predicate matcher.
+  // TODO(b/577601974): Add TryCreate() so Engine initialization avoids probing
+  // matchers twice via CanLoad() followed by Create().
   bool CanLoad(const ModelAssets& model_assets) const
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   // Creates `ModelResources` using the registered loader that matches
-  // `model_assets` (by file extension or magic header bytes).
+  // `model_assets` (by file extension, magic header bytes, or predicate).
   absl::StatusOr<std::unique_ptr<ModelResources>> Create(
       const ModelAssets& model_assets) const ABSL_LOCKS_EXCLUDED(mutex_);
 
-  // Creates `ModelResources` using the loader registered for `extension`.
+  // Creates `ModelResources` using the loader registered for
+  // `extension_or_format`.
   absl::StatusOr<std::unique_ptr<ModelResources>> Create(
-      absl::string_view extension, const ModelAssets& model_assets) const
-      ABSL_LOCKS_EXCLUDED(mutex_);
+      absl::string_view extension_or_format,
+      const ModelAssets& model_assets) const ABSL_LOCKS_EXCLUDED(mutex_);
 
   ModelResourcesRegistry() = default;
 
  private:
   struct Entry {
-    std::string extension;  // Lowercase with leading '.', e.g. ".sbs".
+    std::string extension;    // Lowercase with leading '.', e.g. ".sbs".
+    std::string format_name;  // Lowercase predicate format name, e.g. "hf_dir".
     std::string magic_bytes;
+    std::shared_ptr<const MatcherFunc> matcher;
     CreatorFunc creator;
   };
 

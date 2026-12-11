@@ -166,7 +166,7 @@ if(NOT EXISTS "${LITERTLM_TFLITE_STATIC_LIB}")
             ${LITERTLM_TFLITE_PLATFORM_ARGS}
     )
     block()
-        set(LITERTLM_GENERATE_TARGET_MAP OFF CACHE BOOL "Disable target map generation for TFLite external project" FORCE)
+        set(LITERTLM_GENERATE_TARGET_MAP OFF)
         if(LITERTLM_GENERATE_TARGET_MAP)
             ExternalProject_Add_Step(tflite_external generate_target_map
                 COMMAND ${CMAKE_COMMAND}

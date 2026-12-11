@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import {attachAsyncDispose, attachDispose} from './disposable.js';
 import {Mutex} from './mutex.js';
 import {ResolvedSessionConfig, wasmSessionConfigToSessionConfig} from './session_config.js';
 import {Responses as WasmResponses, Session as WasmSession, unwrapWasmResult} from './wasm_binding_types.js';
@@ -119,9 +120,23 @@ export class Session {
       this.session.delete();
     });
   }
+
+  /**
+   * Async disposal hook delegating to `close()`. Attached at runtime only when
+   * `Symbol.asyncDispose` is supported by the environment.
+   */
+  declare [Symbol.asyncDispose]: () => Promise<void>;
 }
 
-class Responses {
+attachAsyncDispose(Session);
+
+/**
+ * Output texts returned by `Session.runDecode()`.
+ *
+ * Callers own the returned instance and must call `close()` when done to free
+ * its native (Wasm) resources.
+ */
+export class Responses {
   private isClosed = false;
 
   constructor(private readonly responses: WasmResponses) {}
@@ -140,4 +155,12 @@ class Responses {
     this.isClosed = true;
     this.responses.delete();
   }
+
+  /**
+   * Sync disposal hook delegating to `close()`. Attached at runtime only when
+   * `Symbol.dispose` is supported by the environment.
+   */
+  declare [Symbol.dispose]: () => void;
 }
+
+attachDispose(Responses);

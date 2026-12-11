@@ -24,7 +24,7 @@
  * They only use the CPU backend so that they can run without a GPU.
  */
 
-import {ActivationDataType, Backend, type BenchmarkInfo, Engine, LiteRtLm, loadLiteRtLm, unloadLiteRtLm} from '@litert-lm/core';
+import {ActivationDataType, Backend, type BenchmarkInfo, type ConversationConfig, type EmbeddingEngineConfig, type EmbeddingEngineSettings, Engine, type EngineConfig, type EngineSettings, LiteRtLm, LiteRtLmError, loadLiteRtLm, type ResolvedEngineConfig, type ResolvedEngineSettings, Responses, StatusCode, type ToolWithImplementation, unloadLiteRtLm, type WebMcpTool} from '@litert-lm/core';
 // Placeholder for internal dependency on trusted resource url
 
 const TEST_MODEL_PATH = '/testdata/test_lm.litertlm';
@@ -67,13 +67,19 @@ describe('@litert-lm/core package', () => {
     let engine: Engine;
 
     beforeAll(async () => {
-      engine = await Engine.create({
+      const config: EngineConfig = {
         model: TEST_MODEL_PATH,
         backend: Backend.CPU,
         activationDataType: ActivationDataType.FLOAT32,
         maxNumTokens: 128,
         benchmarkEnabled: true,
-      });
+      };
+      // Deprecated aliases remain assignable to the renamed *Config types.
+      const legacyConfig: EngineSettings = config;
+      const embeddingConfig: EmbeddingEngineConfig = {model: TEST_MODEL_PATH};
+      const legacyEmbeddingConfig: EmbeddingEngineSettings = embeddingConfig;
+      expect(legacyEmbeddingConfig.model).toBe(TEST_MODEL_PATH);
+      engine = await Engine.create(legacyConfig);
     }, 300_000);
 
     afterAll(async () => {
@@ -82,11 +88,13 @@ describe('@litert-lm/core package', () => {
 
     it('creates an Engine with the requested settings', () => {
       expect(engine).toBeDefined();
-      expect(engine.settings.backend).toBe(Backend.CPU);
+      const resolved: ResolvedEngineConfig = engine.settings;
+      const legacyResolved: ResolvedEngineSettings = resolved;
+      expect(legacyResolved.backend).toBe(Backend.CPU);
+      expect(engine.settings.benchmarkEnabled).toBeTrue();
       expect(engine.settings.activationDataType)
           .toBe(ActivationDataType.FLOAT32);
       expect(engine.settings.maxNumTokens).toBe(128);
-      expect(engine.settings.mainExecutorSettings.maxNumTokens).toBe(128);
     });
 
     it('runs prefill and decode in a Session', async () => {
@@ -95,6 +103,7 @@ describe('@litert-lm/core package', () => {
         await session.runPrefill(['Hello']);
         const responses = await session.runDecode();
         try {
+          expect(responses).toBeInstanceOf(Responses);
           const texts = responses.getTexts();
           expect(texts.length).toBeGreaterThan(0);
           expect(texts[0].length).toBeGreaterThan(0);
@@ -132,6 +141,84 @@ describe('@litert-lm/core package', () => {
            expect(info.maxNumTokens).toBe(128);
            expect(info.lastPrefillTokenCount).toBeGreaterThan(0);
            expect(info.lastDecodeTokenCount).toBeGreaterThan(0);
+         } finally {
+           await conversation.close();
+         }
+       });
+
+    it('rejects getBenchmarkInfo when benchmarking is not enabled',
+       async () => {
+         const noBenchmarkEngine = await Engine.create({
+           model: TEST_MODEL_PATH,
+           backend: Backend.CPU,
+           activationDataType: ActivationDataType.FLOAT32,
+           maxNumTokens: 128,
+         });
+         try {
+           expect(noBenchmarkEngine.settings.benchmarkEnabled).toBeFalse();
+           const conversation = await noBenchmarkEngine.createConversation();
+           try {
+             let caught: unknown;
+             try {
+               await conversation.getBenchmarkInfo();
+             } catch (e) {
+               caught = e;
+             }
+             expect(caught).toBeInstanceOf(LiteRtLmError);
+             expect((caught as LiteRtLmError).message)
+                 .toMatch(/Benchmark is not enabled/);
+             expect(Object.values(StatusCode))
+                 .toContain((caught as LiteRtLmError).code);
+           } finally {
+             await conversation.close();
+           }
+         } finally {
+           await noBenchmarkEngine.close();
+         }
+       },
+       300_000);
+
+    it('renders preface and messages into strings without mutating history',
+       async () => {
+         const conversation = await engine.createConversation(
+             {systemMessage: 'You are concise.'});
+         try {
+           const preface = await conversation.renderPrefaceIntoString();
+           expect(preface).toContain('You are concise.');
+
+           const rendered =
+               await conversation.renderMessageIntoString('Hello world');
+           expect(rendered).toContain('Hello world');
+           expect(await conversation.getHistory()).toEqual([]);
+         } finally {
+           await conversation.close();
+         }
+       });
+
+    it('accepts tools and automaticToolCalling options in ConversationConfig',
+       async () => {
+         const tool: ToolWithImplementation = {
+           name: 'get_weather',
+           description: 'Gets weather for a city.',
+           parameters: {
+             type: 'object',
+             properties: {city: {type: 'string'}},
+             required: ['city'],
+           },
+           execute: async () => ({temperature: 72}),
+         };
+         const mcpTool: WebMcpTool = {
+           name: 'lookup_time',
+           inputSchema: {type: 'object', properties: {}},
+           execute: async () => ({time: '12:00'}),
+         };
+         const config: ConversationConfig = {
+           tools: [tool, mcpTool],
+           automaticToolCalling: true,
+         };
+         const conversation = await engine.createConversation(config);
+         try {
+           expect(conversation).toBeDefined();
          } finally {
            await conversation.close();
          }

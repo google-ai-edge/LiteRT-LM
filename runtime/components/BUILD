@@ -475,6 +475,64 @@ cc_library(
 )
 
 cc_library(
+    name = "model_resources_hf_dir",
+    srcs = ["model_resources_hf_dir.cc"],
+    hdrs = ["model_resources_hf_dir.h"],
+    deps = [
+        ":model_resources",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@nlohmann_json//:json",
+        "//runtime/executor:executor_backend_registry",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/proto:llm_metadata_cc_proto",
+        "//runtime/proto:llm_model_type_cc_proto",
+        "//runtime/proto:token_cc_proto",
+        "//runtime/util:file_util",
+        "//support/tokenizer:huggingface_tokenizer_noop",
+    ] + select({
+        ":disable_sentencepiece_tokenizer": [],
+        "//conditions:default": [
+            "//support/tokenizer:sentencepiece_tokenizer",
+        ],
+    }),
+    alwayslink = 1,
+)
+
+cc_test(
+    name = "model_resources_hf_dir_test",
+    srcs = ["model_resources_hf_dir_test.cc"],
+    data = ["//support/tokenizer/testdata"],
+    deps = [
+        ":model_resources",
+        ":model_resources_hf_dir",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "//runtime/executor:executor_backend_registry",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/proto:llm_metadata_cc_proto",
+        "//runtime/proto:llm_model_type_cc_proto",
+        "//runtime/proto:token_cc_proto",
+        "//runtime/util:test_utils",
+        "//support/tokenizer",
+    ] + select({
+        ":disable_huggingface_tokenizer": [],
+        "@platforms//os:chromiumos": [],
+        "//conditions:default": ["//support/tokenizer:huggingface_tokenizer"],
+    }),
+)
+
+cc_library(
     name = "top_k_gpu_sampler",
     srcs = ["top_k_gpu_sampler.cc"],
     hdrs = ["top_k_gpu_sampler.h"],
@@ -911,7 +969,7 @@ cc_import(
 )
 
 cc_library(
-    name = "webgpu_dawn_shared_lib",
+    name = "webgpu_dawn_prebuilt_posix_lib",
     srcs = select({
         "//build_config:android_arm64": ["//prebuilt/android_arm64:libwebgpu_dawn.so"],
         "//build_config:android_x86_64": ["//prebuilt/android_x86_64:libwebgpu_dawn.so"],
@@ -920,7 +978,25 @@ cc_library(
         "@platforms//os:macos": ["//prebuilt/macos_arm64:libwebgpu_dawn.dylib"],
         "//conditions:default": [],
     }),
+)
+
+cc_library(
+    name = "webgpu_dawn_posix_lib",
+    deps = select({
+        "@litert//litert:litert_webgpu_dawn_dynamic_loader_disabled": [
+            ":webgpu_dawn_prebuilt_posix_lib",
+        ],
+        "//conditions:default": [
+            "@litert//ml_drift_delegate/delegate:webgpu_dawn_loader",
+        ],
+    }),
+)
+
+cc_library(
+    name = "webgpu_dawn_shared_lib",
     data = select({
+        "//build_config:android_arm64": ["//prebuilt/android_arm64:libwebgpu_dawn.so"],
+        "//build_config:android_x86_64": ["//prebuilt/android_x86_64:libwebgpu_dawn.so"],
         "//build_config:linux_x86_64": ["//prebuilt/linux_x86_64:libwebgpu_dawn.so"],
         "//build_config:linux_arm64": ["//prebuilt/linux_arm64:libwebgpu_dawn.so"],
         "@platforms//os:macos": ["//prebuilt/macos_arm64:libwebgpu_dawn.dylib"],
@@ -939,7 +1015,7 @@ cc_library(
     }),
     deps = select({
         "@platforms//os:windows": [":webgpu_dawn_dll_import"],
-        "//conditions:default": [],
+        "//conditions:default": [":webgpu_dawn_posix_lib"],
     }),
 )
 
@@ -977,13 +1053,19 @@ TOP_K_WEBGPU_SAMPLER_COMMON_DEPS = [
     "@ml_drift//ml_drift/webgpu:webgpu_headers",
     "//runtime/executor:executor_settings_base",
     "//runtime/proto:sampler_params_cc_proto",
+    "//runtime/util:litert_environment_options_util",
     "//runtime/util:litert_status_util",
     "@litert//litert/cc:litert_environment_api",
     "@litert//litert/cc:litert_environment_options",
     "@litert//litert/cc:litert_macros",
     "@litert//litert/cc:litert_tensor_buffer",
     "@litert//litert/cc/internal:litert_handle",
-]
+] + select({
+    "@platforms//os:windows": [],
+    "//conditions:default": [
+        "@litert//ml_drift_delegate/delegate:webgpu_dawn_loader",
+    ],
+})
 
 cc_library(
     name = "top_k_webgpu_sampler",
@@ -991,7 +1073,6 @@ cc_library(
     hdrs = ["top_k_webgpu_sampler.h"],
     deps = TOP_K_WEBGPU_SAMPLER_COMMON_DEPS + [
         "@com_google_absl//absl/status:status_macros",
-        "@dawn//:webgpu_dawn",
     ],
 )
 

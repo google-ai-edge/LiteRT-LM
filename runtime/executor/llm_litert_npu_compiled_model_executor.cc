@@ -1293,7 +1293,17 @@ LlmLiteRtNpuCompiledModelExecutor::DecodeLogits(
     LITERT_RETURN_IF_ERROR(constrained_decoder->ProcessLogits(output_logits));
   }
 
-  current_step_++;
+  // `current_step_` counts the pending input token. The decoded token was
+  // either that pending token or the input token that replaced it, so it was
+  // already counted, unless there was no pending token before this call. No
+  // new pending token is added here: the caller passes the next token in the
+  // next call (or `DecodeNonSpeculative` adds the sampled one). The decode
+  // positions match the CPU executor's; only GetCurrentStep differs, because
+  // the CPU executor also counts the slot of the not yet sampled output token.
+  // Note: the external-sampler path of `Tasks::Decode` assumes the CPU
+  // executor's count; the NPU executor doesn't support external sampling (it
+  // isn't registered with `use_external_sampler`).
+  current_step_ = processed_tokens_.TokenCount();
   ran_decode_ = true;
 
   return output_logits;
@@ -1417,7 +1427,6 @@ LlmLiteRtNpuCompiledModelExecutor::DecodeNonSpeculative(
     }
     latency_stats_.decode_sampling_latency_us +=
         absl::ToInt64Microseconds(absl::Now() - start_sample);
-    ++current_step_;
     ran_decode_ = true;
   }
 
@@ -1434,6 +1443,7 @@ LlmLiteRtNpuCompiledModelExecutor::DecodeNonSpeculative(
       processed_tokens_.AddPendingInputToken({std::move(last_output_token)}));
   latency_stats_.decode_token_queue_latency_us +=
       absl::ToInt64Microseconds(absl::Now() - start_add);
+  ++current_step_;
 
   latency_stats_.decode_e2e_latency_us +=
       absl::ToInt64Microseconds(absl::Now() - start_time);

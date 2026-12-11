@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {type AdvancedSettings, Backend, type CpuConfig, type EngineSettings, type GpuArtisanConfig, type GpuConfig, KvCacheType, SamplerType, type SessionConfig} from '@litert-lm/core';
+import {type AdvancedSettings, Backend, type CpuConfig, type EngineConfig, type GpuArtisanConfig, type GpuConfig, KvCacheType, SamplerType, type SessionConfig} from '@litert-lm/core';
 import {css, html, LitElement} from 'lit';
 import {customElement, property, state} from 'lit/decorators.js';
 
@@ -91,7 +91,7 @@ export class LitertLmSettingsEditor extends LitElement {
 
   // These are the settings that are currently loaded for the model.
   // They're used to determine whether a field has been changed.
-  @property({type: Object}) loadedSettings?: Partial<EngineSettings>;
+  @property({type: Object}) loadedSettings?: Partial<EngineConfig>;
   @property({type: Object}) loadedSessionConfig?: SessionConfig;
 
   private cpuConfig: CpuConfig = {
@@ -116,34 +116,34 @@ export class LitertLmSettingsEditor extends LitElement {
     enable_external_embeddings: false,
     use_submodel: false,
     use_autosized_ringbuffers: false,
-    head_chunked_attention_mib: -1,
+    head_chunked_attention_mib: 0,
     kv_cache_type: KvCacheType.DEFAULT,
   };
 
   @state()
   private editedSettings: Required<Pick<
-      EngineSettings, 'backend'|'mainExecutorSettings'|'benchmarkEnabled'>> = {
+      EngineConfig,
+      'backend'|'maxNumTokens'|'samplerBackend'|'backendConfig'|
+      'advancedSettings'|'benchmarkEnabled'>> = {
     backend: Backend.GPU_ARTISAN,
-    mainExecutorSettings: {
-      maxNumTokens: 128,
-      samplerBackend: Backend.GPU_ARTISAN,
-      backendConfig: this.cpuConfig,
-      advancedSettings: {
-        prefill_batch_sizes: [],
-        num_output_candidates: 1,
-        configure_magic_numbers: true,
-        verify_magic_numbers: false,
-        clear_kv_cache_before_prefill: true,
-        num_logits_to_print_after_decode: 0,
-        gpu_madvise_original_shared_tensors: true,
-        is_benchmark: false,
-        preferred_device_substr: '',
-        num_threads_to_upload: -1,
-        num_threads_to_compile: -1,
-        convert_weights_on_gpu: true,
-        optimize_shader_compilation: true,
-        share_constant_tensors: true,
-      },
+    maxNumTokens: 128,
+    samplerBackend: Backend.GPU_ARTISAN,
+    backendConfig: this.cpuConfig,
+    advancedSettings: {
+      prefill_batch_sizes: [],
+      num_output_candidates: 1,
+      configure_magic_numbers: true,
+      verify_magic_numbers: false,
+      clear_kv_cache_before_prefill: true,
+      num_logits_to_print_after_decode: 0,
+      gpu_madvise_original_shared_tensors: true,
+      is_benchmark: false,
+      preferred_device_substr: '',
+      num_threads_to_upload: -1,
+      num_threads_to_compile: -1,
+      convert_weights_on_gpu: true,
+      optimize_shader_compilation: true,
+      share_constant_tensors: true,
     },
     benchmarkEnabled: false,
   };
@@ -179,7 +179,7 @@ export class LitertLmSettingsEditor extends LitElement {
     }
   }
 
-  getSettings(): Partial<EngineSettings> {
+  getSettings(): Partial<EngineConfig> {
     return structuredClone(this.editedSettings);
   }
 
@@ -323,13 +323,9 @@ export class LitertLmSettingsEditor extends LitElement {
 
       ${
         this.renderField(
-            'Max Num Tokens', settings.mainExecutorSettings,
-            loaded?.mainExecutorSettings, 'maxNumTokens', 'number', (val) => {
-              this.editedSettings = {
-                ...settings,
-                mainExecutorSettings:
-                    {...settings.mainExecutorSettings, maxNumTokens: val}
-              };
+            'Max Num Tokens', settings, loaded, 'maxNumTokens', 'number',
+            (val) => {
+              this.editedSettings = {...settings, maxNumTokens: val};
             })}
 
       <div class="config-section">
@@ -512,7 +508,7 @@ export class LitertLmSettingsEditor extends LitElement {
               this.gpuArtisanConfig.head_chunked_attention_mib = val;
               this.requestUpdate();
             },
-            'Target size in MiB for splitting prefill attention scores across query-head chunks (-1 = off, 0 = 768 MiB default, > 0 = custom MiB).')}
+            'Target size in MiB for splitting prefill attention scores across query-head chunks (-1 = off, 0 = auto, > 0 = custom MiB).')}
       <div class="config-field ${
         isChanged(config, loaded, 'kv_cache_type') ? 'changed' : ''}"
         title="KV cache quantization type on global attention layers when static range quantization is not used.">
@@ -531,8 +527,8 @@ export class LitertLmSettingsEditor extends LitElement {
   }
 
   private renderAdvancedSettings() {
-    const config = this.editedSettings.mainExecutorSettings.advancedSettings!;
-    const loaded = this.loadedSettings?.mainExecutorSettings?.advancedSettings;
+    const config = this.editedSettings.advancedSettings;
+    const loaded = this.loadedSettings?.advancedSettings;
 
     return html`
       ${
@@ -705,13 +701,10 @@ export class LitertLmSettingsEditor extends LitElement {
   private updateAdvanced(patch: Partial<AdvancedSettings>) {
     this.editedSettings = {
       ...this.editedSettings,
-      mainExecutorSettings: {
-        ...this.editedSettings.mainExecutorSettings,
-        advancedSettings: {
-          ...this.editedSettings.mainExecutorSettings.advancedSettings!,
-          ...patch
-        },
-      }
+      advancedSettings: {
+        ...this.editedSettings.advancedSettings,
+        ...patch,
+      },
     };
   }
 
@@ -720,10 +713,7 @@ export class LitertLmSettingsEditor extends LitElement {
     this.editedSettings = {
       ...this.editedSettings,
       backend,
-      mainExecutorSettings: {
-        ...this.editedSettings.mainExecutorSettings,
-        backendConfig: this.getBackendConfig(backend),
-      }
+      backendConfig: this.getBackendConfig(backend),
     };
   }
 
@@ -740,12 +730,12 @@ export class LitertLmSettingsEditor extends LitElement {
   }
 
   private getLoadedBackendConfig(backend: Backend) {
-    if (!this.loadedSettings?.mainExecutorSettings?.backendConfig) {
+    if (!this.loadedSettings?.backendConfig) {
       return undefined;
     }
     // We only return it if the loaded backend matches the requested one.
     if (this.loadedSettings.backend === backend) {
-      return this.loadedSettings.mainExecutorSettings.backendConfig;
+      return this.loadedSettings.backendConfig;
     }
     return undefined;
   }

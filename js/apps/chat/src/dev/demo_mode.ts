@@ -313,8 +313,12 @@ class DemoConversation implements ChatInterface {
   constructor(config?: ConversationConfig, stepDelayMs = 18) {
     this.enableThinking =
         Boolean(config?.preface?.extra_context?.['enable_thinking'] ?? true);
-    this.canRunJsTool = Boolean(config?.preface?.tools?.some(
-        t => 'function' in t && t.function.name === 'run_javascript'));
+    const configuredTools = config?.tools ?? config?.preface?.tools;
+    this.canRunJsTool = Boolean(configuredTools?.some(
+        t => ('name' in t && typeof t.name === 'string' ?
+                  t.name :
+                  (t as {function?: {name?: string}}).function?.name) ===
+            'run_javascript'));
     this.stepDelayMs = stepDelayMs;
     if (config?.initialMessages !== undefined &&
         config?.preface?.messages !== undefined) {
@@ -348,7 +352,7 @@ class DemoConversation implements ChatInterface {
   }
 
   async sendMessage(message: MessageLike): Promise<Message> {
-    const stream = this.sendMessageStreaming(message);
+    const stream = this.sendMessageStream(message);
     const reader = stream.getReader();
     let text = '';
     while (true) {
@@ -361,7 +365,7 @@ class DemoConversation implements ChatInterface {
     return {role: 'assistant', content: text};
   }
 
-  sendMessageStreaming(message: MessageLike): ReadableStream<Message> {
+  sendMessageStream(message: MessageLike): ReadableStream<Message> {
     this.cancelled = false;
     const isToolResultTurn = typeof message === 'object' && message !== null &&
         'role' in message && (message as Message).role === 'tool';
@@ -448,6 +452,11 @@ class DemoConversation implements ChatInterface {
         this.cancelled = true;
       },
     });
+  }
+
+  /** @deprecated Use {@link sendMessageStream} instead. */
+  sendMessageStreaming(message: MessageLike): ReadableStream<Message> {
+    return this.sendMessageStream(message);
   }
 
   cancel() {

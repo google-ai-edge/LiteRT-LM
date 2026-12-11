@@ -266,5 +266,35 @@ TEST(SentencePieceTokenizerTest, CreateFromBufferBpeWithSingleNullPiece) {
               IsOkAndHolds(null_piece_id));
 }
 
+TEST(SentencePieceTokenizerTest, CreateFromBufferBpeWithDoubleNullPiece) {
+  ASSERT_OK_AND_ASSIGN(std::string model_buffer,
+                       GetContents(GetSentencePieceModelPath()));
+  sentencepiece::ModelProto model_proto;
+  ASSERT_TRUE(model_proto.ParseFromString(model_buffer));
+  model_proto.clear_self_test_data();
+  model_proto.mutable_trainer_spec()->set_model_type(
+      sentencepiece::TrainerSpec::BPE);
+  model_proto.mutable_trainer_spec()->set_byte_fallback(false);
+
+  const int single_null_id = model_proto.pieces_size();
+  auto* single_null = model_proto.add_pieces();
+  single_null->set_piece(std::string("\0", 1));
+  single_null->set_score(-188.0f);
+  single_null->set_type(sentencepiece::ModelProto::SentencePiece::NORMAL);
+
+  const int double_null_id = model_proto.pieces_size();
+  auto* double_null = model_proto.add_pieces();
+  double_null->set_piece(std::string("\0\0", 2));
+  double_null->set_score(-156344.0f);
+  double_null->set_type(sentencepiece::ModelProto::SentencePiece::NORMAL);
+
+  ASSERT_OK_AND_ASSIGN(auto tokenizer, SentencePieceTokenizer::CreateFromBuffer(
+                                           model_proto.SerializeAsString()));
+  EXPECT_THAT(tokenizer->TokenToId(absl::string_view("\0", 1)),
+              IsOkAndHolds(single_null_id));
+  EXPECT_THAT(tokenizer->TokenToId(absl::string_view("\0\0", 2)),
+              IsOkAndHolds(double_null_id));
+}
+
 }  // namespace
 }  // namespace litert::support

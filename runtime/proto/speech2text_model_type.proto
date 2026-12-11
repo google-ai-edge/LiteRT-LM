@@ -25,10 +25,16 @@ option java_outer_classname = "Speech2TextModelTypeOuterClass";
 message Whisper {}
 
 // Parakeet ASR model.
-message Parakeet {}
+message Parakeet {
+  // Optional GPU precision override ("fp16", "fp16_32", "fp32").
+  optional string gpu_precision = 1;
+}
 
 // Moonshine ASR model.
-message Moonshine {}
+message Moonshine {
+  // Optional GPU precision override ("fp16", "fp16_32", "fp32").
+  optional string gpu_precision = 1;
+}
 
 // Qwen3 ASR model.
 message Qwen3Asr {}

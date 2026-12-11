@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -55,21 +56,6 @@
 
 namespace litert::omni::text2image {
 namespace {
-
-ModelOptions MakeModelOptions(absl::string_view model_dir,
-                              absl::string_view cache_dir, lm::Backend backend,
-                              int num_threads) {
-  ModelOptions options;
-  options.model_dir = model_dir;
-  options.cache_dir = cache_dir;
-  options.backend = backend;
-  options.num_threads = num_threads;
-  // TODO(b/568027544): Enable fp16 on GPU for FLUX.2 models.
-  // FLUX.2 denoising and VAE stages require FP32 precision on GPU to avoid
-  // numerical degradation across diffusion steps.
-  options.force_fp32_on_gpu = true;
-  return options;
-}
 
 absl::StatusOr<size_t> ResolveSignatureArgInputIndex(
     const CompiledModel& model, size_t arg_index,
@@ -332,40 +318,81 @@ absl::Status CreateBonsaiComponents(
   return absl::OkStatus();
 }
 
+absl::StatusOr<Flux2ResolvedGpuPrecisions> ExtractEmbeddedPrecisionDefaults(
+    const lm::proto::Text2ImageMetadata& embedded_metadata) {
+  Flux2ResolvedGpuPrecisions defaults;
+  const auto& model_type = embedded_metadata.image_gen_model_type();
+  const lm::proto::Flux2Params* params = nullptr;
+  if (model_type.has_bonsai_flux2()) {
+    params = &model_type.bonsai_flux2().flux2_params();
+  } else if (model_type.has_flux2_klein()) {
+    params = &model_type.flux2_klein().flux2_params();
+  }
+  if (params != nullptr) {
+    ABSL_ASSIGN_OR_RETURN(const Flux2GpuPrecisionOverrides overrides,
+                          ParseFlux2GpuPrecisionsFromProto(*params));
+    if (overrides.textenc.has_value()) defaults.textenc = *overrides.textenc;
+    if (overrides.dit.has_value()) defaults.dit = *overrides.dit;
+    if (overrides.vae.has_value()) defaults.vae = *overrides.vae;
+  }
+  return defaults;
+}
+
+absl::StatusOr<Flux2ResolvedGpuPrecisions> ResolveFlux2GpuPrecisions(
+    const Flux2ModelConfig& config,
+    const lm::proto::Text2ImageMetadata* absl_nullable embedded_metadata =
+        nullptr) {
+  Flux2ResolvedGpuPrecisions defaults;
+  if (embedded_metadata != nullptr) {
+    ABSL_ASSIGN_OR_RETURN(defaults,
+                          ExtractEmbeddedPrecisionDefaults(*embedded_metadata));
+  }
+  return Flux2ResolvedGpuPrecisions{
+      .textenc = ResolveGpuPrecision(config.textenc_gpu_precision,
+                                     config.gpu_precision,
+                                     /*force_fp32_on_gpu=*/false,
+                                     defaults.textenc),
+      .dit = ResolveGpuPrecision(config.dit_gpu_precision, config.gpu_precision,
+                                 /*force_fp32_on_gpu=*/false, defaults.dit),
+      .vae = ResolveGpuPrecision(config.vae_gpu_precision, config.gpu_precision,
+                                 /*force_fp32_on_gpu=*/false, defaults.vae),
+  };
+}
+
 }  // namespace
+
+absl::StatusOr<Flux2ResolvedGpuPrecisions> ResolveFlux2GpuPrecisionsForTesting(
+    const Flux2ModelConfig& config,
+    const lm::proto::Text2ImageMetadata* absl_nullable embedded_metadata) {
+  return ResolveFlux2GpuPrecisions(config, embedded_metadata);
+}
 
 absl::Status InitFlux2Resources(Flux2ModelConfig& config,
                                 absl::string_view model_folder,
                                 absl::string_view cache_dir,
                                 lm::Backend backend, int num_threads,
                                 ::litert::Environment& env,
-                                ModelResources& resources) {
+                                ModelResources& resources,
+                                bool use_embedded_precision_defaults) {
   if (!resources.HasLmModelResources()) {
     return absl::NotFoundError(
         absl::StrCat("No .litertlm model container found in: ", model_folder));
   }
 
-  const lm::Backend textenc_backend = config.textenc_backend.value_or(backend);
-  const lm::Backend dit_backend = config.dit_backend.value_or(backend);
-  const lm::Backend vae_backend = config.vae_backend.value_or(backend);
-
-  ModelOptions textenc_options =
-      MakeModelOptions(model_folder, cache_dir, textenc_backend, num_threads);
-  ModelOptions dit_options =
-      MakeModelOptions(model_folder, cache_dir, dit_backend, num_threads);
-  ModelOptions vae_options =
-      MakeModelOptions(model_folder, cache_dir, vae_backend, num_threads);
-
   auto lm_resources = resources.GetLmModelResources();
   // TODO(b/568027544): Consolidate how model configs and proto metadata
   // overrides are defined.
   auto text2image_metadata = lm_resources->GetText2ImageMetadata();
-  if (text2image_metadata.ok() && *text2image_metadata != nullptr) {
-    const auto& model_type = (*text2image_metadata)->image_gen_model_type();
+  const lm::proto::Text2ImageMetadata* embedded_metadata =
+      text2image_metadata.ok() ? *text2image_metadata : nullptr;
+  if (embedded_metadata != nullptr) {
+    // Populate architectural parameters only; embedded precision defaults are
+    // resolved below only when `use_embedded_precision_defaults` is true.
+    const auto& model_type = embedded_metadata->image_gen_model_type();
     if (model_type.has_bonsai_flux2()) {
-      PopulateFlux2ConfigFromProto(model_type.bonsai_flux2(), config);
+      PopulateFlux2ArchConfigFromProto(model_type.bonsai_flux2(), config);
     } else if (model_type.has_flux2_klein()) {
-      PopulateFlux2ConfigFromProto(model_type.flux2_klein(), config);
+      PopulateFlux2ArchConfigFromProto(model_type.flux2_klein(), config);
     }
   }
   if (!config.is_klein &&
@@ -375,6 +402,25 @@ absl::Status InitFlux2Resources(Flux2ModelConfig& config,
           .ok()) {
     config.is_klein = true;
   }
+
+  const lm::Backend textenc_backend = config.textenc_backend.value_or(backend);
+  const lm::Backend dit_backend = config.dit_backend.value_or(backend);
+  const lm::Backend vae_backend = config.vae_backend.value_or(backend);
+  ABSL_ASSIGN_OR_RETURN(
+      const Flux2ResolvedGpuPrecisions precisions,
+      ResolveFlux2GpuPrecisions(
+          config,
+          use_embedded_precision_defaults ? embedded_metadata : nullptr));
+
+  ModelOptions textenc_options =
+      MakeModelOptions(model_folder, cache_dir, textenc_backend, num_threads,
+                       /*force_fp32_on_gpu=*/false, precisions.textenc);
+  ModelOptions dit_options =
+      MakeModelOptions(model_folder, cache_dir, dit_backend, num_threads,
+                       /*force_fp32_on_gpu=*/false, precisions.dit);
+  ModelOptions vae_options =
+      MakeModelOptions(model_folder, cache_dir, vae_backend, num_threads,
+                       /*force_fp32_on_gpu=*/false, precisions.vae);
 
   if (config.is_klein) {
     ABSL_RETURN_IF_ERROR(
