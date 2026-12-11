@@ -50,20 +50,6 @@ bool IsValidPythonIdentifier(absl::string_view name) {
   return true;
 }
 
-// Returns whether `token` can be emitted unquoted as an LLGuidance Lark special
-// token (`<...>` without nested `<`, `>`, or whitespace).
-bool IsValidLarkSpecialToken(absl::string_view token) {
-  if (token.size() < 3 || token.front() != '<' || token.back() != '>') {
-    return false;
-  }
-  for (const char c : token.substr(1, token.size() - 2)) {
-    if (c == '<' || c == '>' || absl::ascii_isspace(c)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 absl::StatusOr<std::string> FormatPythonIdentifierKey(absl::string_view key) {
   if (!IsValidPythonIdentifier(key)) {
     return absl::InvalidArgumentError(
@@ -350,8 +336,8 @@ absl::StatusOr<std::string> CreateLarkGrammarForPythonToolCalls(
           ? options.code_fence_end
           : (options.use_bracketed_list ? "<|tool_call_end|>" : "\n```");
   if (options.use_special_token_fences &&
-      (!IsValidLarkSpecialToken(fence_start_raw) ||
-       !IsValidLarkSpecialToken(fence_end_raw))) {
+      (!IsLarkSpecialToken(fence_start_raw) ||
+       !IsLarkSpecialToken(fence_end_raw))) {
     return absl::InvalidArgumentError(
         "Special-token fences must be single <...> tokens without whitespace "
         "or nested angle brackets.");
