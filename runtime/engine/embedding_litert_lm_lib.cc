@@ -521,7 +521,7 @@ absl::Status RunEmbedding(const EmbeddingLiteRtLmSettings& run_settings,
 
   const int min_vision_tokens_per_image =
       run_settings.min_vision_tokens_per_image;
-  if (min_vision_tokens_per_image > 0) {
+  if (min_vision_tokens_per_image >= 0) {
     settings.SetMinVisionTokensPerImage(min_vision_tokens_per_image);
   }
 

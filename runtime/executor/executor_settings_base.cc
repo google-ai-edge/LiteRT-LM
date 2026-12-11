@@ -262,6 +262,16 @@ Backend GetDefaultBackend() {
 #endif  // defined(__EMSCRIPTEN__)
 }
 
+bool LoadsSingleVisionSignatureByDefault(Backend vision_encoder_backend) {
+#if defined(__EMSCRIPTEN__)
+  // Each extra signature takes hundreds of MB to GBs of heap on GPU, and
+  // loading all of them can overflow the 4GB wasm32 address space.
+  return true;
+#else
+  return vision_encoder_backend == Backend::NPU;
+#endif  // defined(__EMSCRIPTEN__)
+}
+
 ::litert::HwAccelerators GetHwAcceleratorForBackend(Backend backend) {
   switch (backend) {
     case Backend::GPU:

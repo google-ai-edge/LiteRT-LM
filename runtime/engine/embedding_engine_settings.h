@@ -67,10 +67,13 @@ class EmbeddingEngineSettings {
   std::optional<int> GetVisionTokensPerImage() const;
   void SetVisionTokensPerImage(std::optional<int> vision_tokens_per_image);
 
-  // Smallest vision signature capacity to load, or std::nullopt for no
-  // minimum. Smaller signatures are skipped to save memory. On web, the engine
-  // defaults this to the vision tokens per image, so only one signature is
-  // loaded. Must be non-negative and not exceed the vision tokens per image.
+  // Smallest vision signature capacity to load, or std::nullopt to use the
+  // engine default. Smaller signatures are skipped to save memory. On Web and
+  // when the vision encoder runs on NPU, unset defaults to
+  // `vision_tokens_per_image` so only a single vision signature is loaded; set
+  // to 0 to load every signature up to `vision_tokens_per_image`. On CPU and
+  // GPU, unset loads every signature up to `vision_tokens_per_image`. Must be
+  // non-negative and not exceed `vision_tokens_per_image`.
   std::optional<int> GetMinVisionTokensPerImage() const;
   void SetMinVisionTokensPerImage(
       std::optional<int> min_vision_tokens_per_image);

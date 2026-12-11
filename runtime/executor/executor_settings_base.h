@@ -82,6 +82,11 @@ bool IsCpuBackend(Backend backend);
 // other platform.
 Backend GetDefaultBackend();
 
+// Returns true if the embedding engine loads a single vision signature when
+// the caller leaves `min_vision_tokens_per_image` unset: always on Web
+// (Emscripten builds), and elsewhere when the vision encoder runs on NPU.
+bool LoadsSingleVisionSignatureByDefault(Backend vision_encoder_backend);
+
 // Returns the LiteRT hardware accelerator that matches `backend`, for use when
 // compiling auxiliary subgraphs (e.g. logit masking) that must run on the same
 // device as the model. Returns HwAccelerators::kNone for backends that have no

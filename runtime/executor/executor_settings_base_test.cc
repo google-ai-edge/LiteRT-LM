@@ -116,6 +116,25 @@ TEST(LlmExecutorConfigTest, GetDefaultBackend) {
 #endif  // defined(__EMSCRIPTEN__)
 }
 
+TEST(LlmExecutorConfigTest, LoadsSingleVisionSignatureByDefault) {
+#if defined(__EMSCRIPTEN__)
+  EXPECT_TRUE(LoadsSingleVisionSignatureByDefault(Backend::CPU));
+  EXPECT_TRUE(LoadsSingleVisionSignatureByDefault(Backend::GPU));
+  EXPECT_TRUE(LoadsSingleVisionSignatureByDefault(Backend::NPU));
+  EXPECT_TRUE(LoadsSingleVisionSignatureByDefault(Backend::UNSPECIFIED));
+#else
+  EXPECT_FALSE(LoadsSingleVisionSignatureByDefault(Backend::CPU));
+  EXPECT_FALSE(LoadsSingleVisionSignatureByDefault(Backend::UNSPECIFIED));
+  EXPECT_FALSE(LoadsSingleVisionSignatureByDefault(Backend::GPU));
+  EXPECT_FALSE(LoadsSingleVisionSignatureByDefault(Backend::GPU_ARTISAN));
+  EXPECT_FALSE(
+      LoadsSingleVisionSignatureByDefault(Backend::GOOGLE_TENSOR_ARTISAN));
+  EXPECT_FALSE(LoadsSingleVisionSignatureByDefault(
+      RegisterCustomBackend("single_vision_sig_custom")));
+  EXPECT_TRUE(LoadsSingleVisionSignatureByDefault(Backend::NPU));
+#endif  // defined(__EMSCRIPTEN__)
+}
+
 TEST(LlmExecutorConfigTest, StringToActivationDataType) {
   auto activation_data_type = GetActivationDataTypeFromString("float32");
   EXPECT_EQ(*activation_data_type, ActivationDataType::FLOAT32);

@@ -53,9 +53,11 @@ struct EmbeddingLiteRtLmSettings {
   bool benchmark = false;
   int benchmark_prefill_tokens = 0;
   int visual_token_budget = 0;
-  // Smallest vision signature to load, in vision tokens per image. 0 means no
-  // minimum, so every signature up to `visual_token_budget` is loaded.
-  int min_vision_tokens_per_image = 0;
+  // Smallest vision signature to load, in vision tokens per image. Negative
+  // uses the engine default (single signature on Web and NPU, all signatures up
+  // to `visual_token_budget` on CPU and GPU). 0 loads every signature up to
+  // `visual_token_budget`.
+  int min_vision_tokens_per_image = -1;
   bool report_peak_memory_footprint = false;
   int num_cpu_threads = 0;
   bool lazy_load_multimodal_encoders = true;
