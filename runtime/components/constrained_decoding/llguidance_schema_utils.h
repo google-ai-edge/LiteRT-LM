@@ -29,6 +29,8 @@ enum class FuncallFormat {
   // Simplified JSON-based FC format.
   kFc,
   kPython,
+  // XML tag-based format (<function=name><parameter=k>v</parameter></function>).
+  kXml,
 };
 
 // Supported constraint modes.
@@ -66,6 +68,11 @@ struct LlgConstraintsOptions {
   // the provided tools. If empty, all provided tools are available. Applies to
   // every mode that allows tool calls; kTextOnly ignores it.
   std::vector<std::string> allowed_function_names;
+
+  // If true, `code_fence_start` and `code_fence_end` are LLGuidance special
+  // tokens (e.g. "<tool_call>" / "</tool_call>") and are emitted unquoted in
+  // the Lark grammar.
+  bool use_special_token_fences = false;
 };
 
 // Converts tools to a Lark grammar string.

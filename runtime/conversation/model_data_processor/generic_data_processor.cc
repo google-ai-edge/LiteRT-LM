@@ -30,6 +30,16 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "nlohmann/json_fwd.hpp"  // from @nlohmann_json
 #include "nlohmann/json.hpp"  // from @nlohmann_json
+#include "runtime/components/constrained_decoding/constraint.h"
+#include "runtime/components/constrained_decoding/constraint_provider.h"
+#include "runtime/components/constrained_decoding/tool_choice.h"
+#if !defined(LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED)
+#include "absl/strings/ascii.h"  // from @com_google_absl
+#include "runtime/components/constrained_decoding/llg_constraint_config.h"
+#include "runtime/components/constrained_decoding/llg_constraint_provider.h"
+#include "runtime/components/constrained_decoding/llg_xml_tool_calls.h"
+#include "runtime/components/constrained_decoding/llguidance_schema_utils.h"
+#endif  // !LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED
 #include "runtime/components/tool_use/parser_utils.h"
 #include "runtime/conversation/io_types.h"
 #include "runtime/conversation/model_data_processor/data_utils.h"
@@ -106,6 +116,50 @@ bool HasDeclaredTools(const std::optional<Preface>& preface) {
          !std::get<JsonPreface>(*preface).tools.empty();
 }
 
+// Returns true if the compiled RegexSyntax patterns match the XML tag format
+// emitted by `CreateLarkGrammarForXmlToolCalls`:
+//   <function=NAME><parameter=KEY>VALUE</parameter></function>
+bool MatchesXmlToolCallSyntax(const RE2* tool_call_re, const RE2* argument_re) {
+  if (tool_call_re == nullptr || argument_re == nullptr) {
+    return false;
+  }
+  absl::string_view fn_name;
+  absl::string_view fn_args;
+  if (!RE2::PartialMatch("<function=f><parameter=k>v</parameter></function>",
+                         *tool_call_re, &fn_name, &fn_args) ||
+      fn_name != "f") {
+    return false;
+  }
+  absl::string_view arg_key;
+  absl::string_view arg_val;
+  return RE2::PartialMatch(fn_args, *argument_re, &arg_key, &arg_val) &&
+         arg_key == "k" && arg_val == "v";
+}
+
+#if !defined(LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED)
+bool IsLarkSpecialToken(absl::string_view token) {
+  if (token.size() < 3 || token.front() != '<' || token.back() != '>') {
+    return false;
+  }
+  for (const char c : token.substr(1, token.size() - 2)) {
+    if (c == '<' || c == '>' || absl::ascii_isspace(c)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsSingleLarkSpecialToken(const Tokenizer& tokenizer,
+                              absl::string_view text) {
+  if (!IsLarkSpecialToken(text)) {
+    return false;
+  }
+  Tokenizer& mutable_tokenizer = const_cast<Tokenizer&>(tokenizer);
+  absl::StatusOr<int> id = mutable_tokenizer.TokenToId(text);
+  return id.ok() && *id >= 0;
+}
+#endif  // !LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED
+
 }  // namespace
 
 absl::Status GenericDataProcessor::ValidateToolCallConfig(
@@ -125,11 +179,18 @@ absl::Status GenericDataProcessor::ValidateTextContentConfig(
 
 absl::StatusOr<std::unique_ptr<ModelDataProcessor>>
 GenericDataProcessor::Create(GenericDataProcessorConfig config,
-                             std::optional<Preface> preface) {
+                             std::optional<Preface> preface,
+                             const Tokenizer* tokenizer,
+                             const std::vector<std::vector<int>>& stop_token_ids,
+                             bool enable_constrained_decoding) {
   std::unique_ptr<ImagePreprocessor> image_preprocessor = nullptr;
   std::unique_ptr<AudioPreprocessor> audio_preprocessor = nullptr;
   std::unique_ptr<RE2> tool_call_re = nullptr;
   std::unique_ptr<RE2> argument_re = nullptr;
+  std::unique_ptr<ConstraintProvider> constraint_provider = nullptr;
+  bool use_special_token_fences = false;
+  std::string channel_start_token;
+  std::string channel_end_token;
 
   if (config.tool_call_config.has_value()) {
     ABSL_RETURN_IF_ERROR(ValidateAndCompileToolCallConfig(
@@ -147,6 +208,46 @@ GenericDataProcessor::Create(GenericDataProcessorConfig config,
     }
   }
 
+  if (enable_constrained_decoding && config.tool_call_config.has_value() &&
+      config.tool_call_config->has_regex_syntax() &&
+      MatchesXmlToolCallSyntax(tool_call_re.get(), argument_re.get())) {
+#if defined(LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED)
+    return absl::FailedPreconditionError(
+        "Constrained decoding was disabled at build time.");
+#else
+    if (tokenizer == nullptr) {
+      return absl::InvalidArgumentError(
+          "Tokenizer must not be null when constrained decoding is enabled.");
+    }
+    std::vector<std::string> special_tokens;
+    const std::string& fence_start = config.tool_call_config->fence_start();
+    const std::string& fence_end = config.tool_call_config->fence_end();
+    if (IsSingleLarkSpecialToken(*tokenizer, fence_start) &&
+        IsSingleLarkSpecialToken(*tokenizer, fence_end)) {
+      use_special_token_fences = true;
+      special_tokens.push_back(fence_start);
+      special_tokens.push_back(fence_end);
+    }
+    if (!config.channel_start.empty() && !config.channel_end.empty() &&
+        IsSingleLarkSpecialToken(*tokenizer, config.channel_start) &&
+        IsSingleLarkSpecialToken(*tokenizer, config.channel_end)) {
+      channel_start_token = config.channel_start;
+      channel_end_token = config.channel_end;
+      special_tokens.push_back(channel_start_token);
+      special_tokens.push_back(channel_end_token);
+    }
+    absl::string_view fallback_eos = "<|im_end|>";
+    if (!const_cast<Tokenizer*>(tokenizer)->TokenToId(fallback_eos).ok()) {
+      fallback_eos = "<eos>";
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        constraint_provider,
+        CreateLlgToolCallConstraintProvider(tokenizer, stop_token_ids,
+                                            fallback_eos,
+                                            std::move(special_tokens)));
+#endif  // LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED
+  }
+
   if (config.multimodal.has_value()) {
     if (config.multimodal->image_enabled) {
       image_preprocessor = ImagePreprocessor::Create();
@@ -161,7 +262,57 @@ GenericDataProcessor::Create(GenericDataProcessorConfig config,
   return absl::WrapUnique(new GenericDataProcessor(
       std::move(config), std::move(preface), std::move(image_preprocessor),
       std::move(audio_preprocessor), std::move(tool_call_re),
-      std::move(argument_re)));
+      std::move(argument_re), std::move(constraint_provider),
+      use_special_token_fences, std::move(channel_start_token),
+      std::move(channel_end_token)));
+}
+
+absl::StatusOr<std::unique_ptr<Constraint>>
+GenericDataProcessor::CreateConstraint(
+    const nlohmann::ordered_json& tools,
+    std::optional<ToolChoice> tool_choice) const {
+#if defined(LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED)
+  return absl::FailedPreconditionError(
+      "Constrained decoding is disabled at build time, but it was requested "
+      "for inference.");
+#else
+  if (!tools.is_array()) {
+    return absl::InvalidArgumentError("Tools must be an array.");
+  }
+  if (constraint_provider_ == nullptr || !config_.tool_call_config.has_value() ||
+      !config_.tool_call_config->has_regex_syntax() ||
+      !MatchesXmlToolCallSyntax(tool_call_re_.get(), argument_re_.get())) {
+    return nullptr;
+  }
+  nlohmann::ordered_json functions = nlohmann::ordered_json::array();
+  for (const auto& tool : tools) {
+    if (tool.contains("function")) {
+      functions.push_back(tool["function"]);
+    } else {
+      functions.push_back(tool);
+    }
+  }
+
+  LlgConstraintsOptions options;
+  options.funcall_format = FuncallFormat::kXml;
+  options.constraint_mode = LlgConstraintMode::kTextAndOrFunctionCalls;
+  options.code_fence_start = config_.tool_call_config->fence_start();
+  options.code_fence_end = config_.tool_call_config->fence_end();
+  options.use_special_token_fences = use_special_token_fences_;
+  options.channel_start = channel_start_token_;
+  options.channel_end = channel_end_token_;
+  options.allowed_function_names = config_.allowed_function_names;
+
+  if (tool_choice.has_value()) {
+    ABSL_RETURN_IF_ERROR(ApplyToolChoiceToOptions(*tool_choice, options));
+  }
+
+  ABSL_ASSIGN_OR_RETURN(std::string lark_grammar,
+                        CreateLarkGrammarForXmlToolCalls(functions, options));
+  return constraint_provider_->CreateConstraint(
+      LlGuidanceConstraintArg{.constraint_type = LlgConstraintType::kLark,
+                              .constraint_string = std::move(lark_grammar)});
+#endif  // LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED
 }
 
 absl::StatusOr<std::vector<InputData>>

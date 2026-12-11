@@ -55,7 +55,8 @@ absl::StatusOr<DataProcessorConfig> CreateGenericDataProcessorConfig(
     const std::optional<proto::ToolCallConfig>& tool_call_config =
         std::nullopt,
     const std::optional<proto::TextContentConfig>& text_content_config =
-        std::nullopt);
+        std::nullopt,
+    const std::vector<Channel>& channels = {});
 
 }  // namespace litert::lm
 

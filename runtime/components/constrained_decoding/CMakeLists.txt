@@ -407,6 +407,27 @@ target_link_libraries(runtime_components_constrained_decoding_llg_python_tool_ca
   )
 
 # ==============================================================================
+# LLG XML Tool Calls
+# ==============================================================================
+add_litertlm_library(runtime_components_constrained_decoding_llg_xml_tool_calls STATIC
+  llg_xml_tool_calls.cc
+)
+add_library(LiteRTLM::Runtime::Components::ConstrainedDecoding::LlgXmlToolCalls
+  ALIAS runtime_components_constrained_decoding_llg_xml_tool_calls)
+
+target_include_directories(runtime_components_constrained_decoding_llg_xml_tool_calls
+  PRIVATE
+    ${LITERTLM_INCLUDE_PATHS}
+)
+
+target_link_libraries(runtime_components_constrained_decoding_llg_xml_tool_calls
+  PUBLIC
+    LiteRTLM::Runtime::Util
+    LiteRTLM::Runtime::Components::ConstrainedDecoding::Bitmap
+    LiteRTLM::Runtime::Components::ConstrainedDecoding::ConstraintInterface
+  )
+
+# ==============================================================================
 # LLG Tool Call Utils
 # ==============================================================================
 add_litertlm_library(runtime_components_constrained_decoding_llg_tool_call_utils STATIC
@@ -434,6 +455,7 @@ set(_llguidance_schema_utils_src
     "llg_fc_tool_calls.cc"
     "llg_python_tool_calls.cc"
     "llg_tool_call_utils.cc"
+    "llg_xml_tool_calls.cc"
     "llguidance_schema_utils.cc"
 )
 add_litertlm_library(runtime_components_constrained_decoding_llguidance_schema_utils STATIC
@@ -675,6 +697,7 @@ target_link_libraries(runtime_components_constrained_decoding_libs INTERFACE
   LiteRTLM::Runtime::Components::ConstrainedDecoding::LlgConstraint
   LiteRTLM::Runtime::Components::ConstrainedDecoding::LlgFcToolCalls
   LiteRTLM::Runtime::Components::ConstrainedDecoding::LlgPythonToolCalls
+  LiteRTLM::Runtime::Components::ConstrainedDecoding::LlgXmlToolCalls
   LiteRTLM::Runtime::Components::ConstrainedDecoding::LlgToolCallUtils
   LiteRTLM::Runtime::Components::ConstrainedDecoding::LlguidanceSchemaUtils
   LiteRTLM::Runtime::Components::ConstrainedDecoding::ThinkingBudgetConstraint

@@ -233,8 +233,8 @@ cc_library(
         ":config_registry",
         ":gemma3_data_processor_config",
         ":gemma4_data_processor_config",
-        ":generic_data_processor",
         ":generic_data_processor_config",
+        ":generic_data_processor_hdrs",
         ":qwen4_data_processor_config",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -325,8 +325,8 @@ cc_library(
         ":gemma3_data_processor_lite",
         ":gemma4_data_processor_config",
         ":gemma4_data_processor_lite",
-        ":generic_data_processor",
         ":generic_data_processor_config",
+        ":generic_data_processor_lite",
         ":model_data_processor",
         ":model_data_processor_factory_common",
         "@com_google_absl//absl/base",
@@ -368,32 +368,55 @@ cc_test(
     ],
 )
 
+GENERIC_DATA_PROCESSOR_COMMON_DEPS = [
+    ":data_utils",
+    ":generic_data_processor_config",
+    ":model_data_processor",
+    ":multimodal_processor_helper",
+    "@com_google_absl//absl/memory",
+    "@com_google_absl//absl/status",
+    "@com_google_absl//absl/status:status_macros",
+    "@com_google_absl//absl/status:statusor",
+    "@com_google_absl//absl/strings",
+    "@com_google_absl//absl/strings:string_view",
+    "@nlohmann_json//:json",
+    "//runtime/components/constrained_decoding:constraint",
+    "//runtime/components/constrained_decoding:constraint_provider",
+    "//runtime/components/constrained_decoding:tool_choice",
+    "//runtime/components/tool_use:parser_utils_hdrs",
+    "//runtime/conversation:io_types",
+    "//runtime/engine:io_types",
+    "//runtime/proto:llm_metadata_cc_proto",
+    "//support/preprocessor:audio_preprocessor",
+    "//support/preprocessor:image_preprocessor",
+    "//support/tokenizer",
+    "//support/util:io_types",
+    "@com_googlesource_code_re2//:re2",
+]
+
+cc_library(
+    name = "generic_data_processor_hdrs",
+    hdrs = ["generic_data_processor.h"],
+    deps = GENERIC_DATA_PROCESSOR_COMMON_DEPS,
+)
+
 cc_library(
     name = "generic_data_processor",
     srcs = ["generic_data_processor.cc"],
     hdrs = ["generic_data_processor.h"],
-    deps = [
-        ":data_utils",
-        ":generic_data_processor_config",
-        ":model_data_processor",
-        ":multimodal_processor_helper",
-        "@com_google_absl//absl/log:absl_log",
-        "@com_google_absl//absl/memory",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:string_view",
-        "@nlohmann_json//:json",
-        "//runtime/components/tool_use:parser_utils_hdrs",
-        "//runtime/conversation:io_types",
-        "//runtime/engine:io_types",
-        "//runtime/proto:llm_metadata_cc_proto",
-        "//support/preprocessor:audio_preprocessor",
-        "//support/preprocessor:image_preprocessor",
-        "//support/util:io_types",
-        "@com_googlesource_code_re2//:re2",
+    deps = GENERIC_DATA_PROCESSOR_COMMON_DEPS + [
+        "//runtime/components/constrained_decoding:llg_constraint_config",
+        "//runtime/components/constrained_decoding:llg_constraint_provider_or_noop",
+        "//runtime/components/constrained_decoding:llguidance_schema_utils",
     ],
+)
+
+cc_library(
+    name = "generic_data_processor_lite",
+    srcs = ["generic_data_processor.cc"],
+    hdrs = ["generic_data_processor.h"],
+    defines = ["LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED"],
+    deps = GENERIC_DATA_PROCESSOR_COMMON_DEPS,
 )
 
 cc_test(
@@ -409,10 +432,16 @@ cc_test(
         ":multimodal_processor_helper",
         ":processor_test_utils",
         "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@nlohmann_json//:json",
         "@litert//litert/cc:litert_layout",
         "//runtime/components:prompt_template",
+        "//runtime/components/constrained_decoding:bitmap",
+        "//runtime/components/constrained_decoding:constraint",
+        "//runtime/components/constrained_decoding:tool_choice",
         "//runtime/components/preprocessor:audio_preprocessor",
         "//runtime/components/preprocessor:audio_preprocessor_miniaudio",
         "//runtime/components/preprocessor:image_preprocessor",
@@ -422,6 +451,7 @@ cc_test(
         "//runtime/engine:io_types",
         "//runtime/proto:llm_metadata_cc_proto",
         "//runtime/util:test_utils",
+        "//support/tokenizer",
     ],
 )
 

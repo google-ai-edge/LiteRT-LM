@@ -425,12 +425,14 @@ cc_library(
         "llg_fc_tool_calls.cc",
         "llg_python_tool_calls.cc",
         "llg_tool_call_utils.cc",
+        "llg_xml_tool_calls.cc",
         "llguidance_schema_utils.cc",
     ],
     hdrs = [
         "llg_fc_tool_calls.h",
         "llg_python_tool_calls.h",
         "llg_tool_call_utils.h",
+        "llg_xml_tool_calls.h",
         "llguidance_schema_utils.h",
     ],
     deps = [
@@ -482,6 +484,29 @@ cc_test(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@nlohmann_json//:json",
+    ],
+)
+
+cc_test(
+    name = "llg_xml_tool_calls_test",
+    srcs = ["llg_xml_tool_calls_test.cc"],
+    deps = [
+        ":bitmap",
+        ":constraint",
+        ":llg_constraint_config",
+        ":llg_constraint_provider",
+        ":llguidance_schema_utils",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@nlohmann_json//:json",
+        "//runtime/util:litert_status_util",
+        "//support/tokenizer",
     ],
 )
 

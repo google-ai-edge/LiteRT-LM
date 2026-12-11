@@ -26,6 +26,9 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "nlohmann/json_fwd.hpp"  // from @nlohmann_json
+#include "runtime/components/constrained_decoding/constraint.h"
+#include "runtime/components/constrained_decoding/constraint_provider.h"
+#include "runtime/components/constrained_decoding/tool_choice.h"
 #include "runtime/conversation/io_types.h"
 #include "runtime/conversation/model_data_processor/generic_data_processor_config.h"
 #include "runtime/conversation/model_data_processor/model_data_processor.h"
@@ -46,7 +49,19 @@ class GenericDataProcessor
  public:
   static absl::StatusOr<std::unique_ptr<ModelDataProcessor>> Create(
       GenericDataProcessorConfig config = GenericDataProcessorConfig(),
-      std::optional<Preface> preface = std::nullopt);
+      std::optional<Preface> preface = std::nullopt,
+      const Tokenizer* tokenizer = nullptr,
+      const std::vector<std::vector<int>>& stop_token_ids = {},
+      bool enable_constrained_decoding = false);
+
+  absl::StatusOr<std::unique_ptr<Constraint>> CreateConstraint(
+      const nlohmann::ordered_json& tools,
+      std::optional<ToolChoice> tool_choice) const override;
+
+  absl::StatusOr<std::unique_ptr<Constraint>> CreateConstraint(
+      const nlohmann::ordered_json& tools) const override {
+    return CreateConstraint(tools, std::nullopt);
+  }
 
   // Validates a ToolCallConfig proto (fences, syntax_config, and regexes).
   static absl::Status ValidateToolCallConfig(
@@ -91,13 +106,20 @@ class GenericDataProcessor
       std::unique_ptr<ImagePreprocessor> image_preprocessor = nullptr,
       std::unique_ptr<AudioPreprocessor> audio_preprocessor = nullptr,
       std::unique_ptr<RE2> tool_call_re = nullptr,
-      std::unique_ptr<RE2> argument_re = nullptr)
+      std::unique_ptr<RE2> argument_re = nullptr,
+      std::unique_ptr<ConstraintProvider> constraint_provider = nullptr,
+      bool use_special_token_fences = false,
+      std::string channel_start_token = "", std::string channel_end_token = "")
       : config_(std::move(config)),
         preface_(std::move(preface)),
         image_preprocessor_(std::move(image_preprocessor)),
         audio_preprocessor_(std::move(audio_preprocessor)),
         tool_call_re_(std::move(tool_call_re)),
-        argument_re_(std::move(argument_re)) {};
+        argument_re_(std::move(argument_re)),
+        constraint_provider_(std::move(constraint_provider)),
+        use_special_token_fences_(use_special_token_fences),
+        channel_start_token_(std::move(channel_start_token)),
+        channel_end_token_(std::move(channel_end_token)) {};
 
   absl::StatusOr<std::vector<InputData>> ToInputDataVectorImpl(
       const std::string& rendered_template_prompt,
@@ -119,6 +141,10 @@ class GenericDataProcessor
   std::unique_ptr<AudioPreprocessor> audio_preprocessor_;
   std::unique_ptr<RE2> tool_call_re_;
   std::unique_ptr<RE2> argument_re_;
+  std::unique_ptr<ConstraintProvider> constraint_provider_;
+  bool use_special_token_fences_ = false;
+  std::string channel_start_token_;
+  std::string channel_end_token_;
 };
 
 }  // namespace litert::lm
