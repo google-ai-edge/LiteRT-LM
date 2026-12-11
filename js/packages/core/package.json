@@ -39,7 +39,7 @@
   "license": "Apache-2.0",
   "scripts": {
     "prebuild": "node scripts/download-wasm.js",
-    "build": "tsc",
+    "build": "tsc && node scripts/copy-model-cache-wasm.mjs",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "test": "node scripts/browser-tests.mjs unit",
