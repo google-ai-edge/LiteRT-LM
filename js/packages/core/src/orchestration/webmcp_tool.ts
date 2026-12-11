@@ -14,23 +14,9 @@
  * limitations under the License.
  */
 
-import {FunctionTool, Schema, Tool} from '../conversation_config.js';
-import {JsonValue} from '../types.js';
+import {FunctionTool, Schema, Tool, WebMcpTool} from '../conversation_config.js';
 
-/**
- * A WebMCP tool declaration.
- */
-export interface WebMcpTool {
-  name: string;
-  description?: string;
-  inputSchema?: {
-    type?: string;
-    properties?: Record<string, JsonValue>;
-    required?: string[]; [key: string]: JsonValue | undefined;
-  };
-  execute?: (args: Record<string, JsonValue>) => JsonValue | Promise<JsonValue>;
-  [key: string]: unknown;
-}
+export {type WebMcpTool} from '../conversation_config.js';
 
 /**
  * Type guard to check if a tool is a WebMcpTool.

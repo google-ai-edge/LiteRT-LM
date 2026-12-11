@@ -15,8 +15,8 @@
  */
 
 import {Cleanup} from './cleanup.js';
-import {Conversation, withoutEndOfTurnFields} from './conversation.js';
-import {ConversationConfig, Message, MessageLike, Preface} from './conversation_config.js';
+import {Conversation, ConversationToolOptions, withoutEndOfTurnFields} from './conversation.js';
+import {ConversationConfig, FunctionTool, Message, MessageLike, Preface} from './conversation_config.js';
 import {attachAsyncDispose} from './disposable.js';
 import {runExclusiveEngineCreation} from './engine_creation.js';
 import {EngineConfig, fillWasmEngineSettingsFromEngineConfig, ResolvedEngineConfig, wasmEngineSettingsToEngineConfig} from './engine_config.js';
@@ -27,6 +27,7 @@ import {Mutex} from './mutex.js';
 import {Session} from './session.js';
 import {SessionConfig, sessionConfigToWasmSessionConfig} from './session_config.js';
 import {createStreamingModelAssets} from './stream_utils.js';
+import {normalizeTools} from './tool_calling.js';
 import {Backend, Conversation as WasmConversation, ConversationConfig as WasmConversationConfig, Engine as WasmEngine, LiteRtLmWasm, SessionConfig as WasmSessionConfig, unwrapWasmResult, WasmResult} from './wasm_binding_types.js';
 
 const CLOSED_MESSAGE = 'Engine is closed.';
@@ -191,10 +192,14 @@ export class Engine {
       }
       let wasmConfigResult: WasmResult<WasmConversationConfig>;
       let wasmSessionConfig: WasmSessionConfig|undefined;
+      let toolOptions: ConversationToolOptions|undefined;
 
       if (config) {
         const resolvedSessionConfig = resolveConversationSessionConfig(config);
-        const preface = resolveConversationPreface(config);
+        const resolvedTools = resolveConversationTools(config);
+        toolOptions = resolvedTools.toolOptions;
+        const preface =
+            resolveConversationPreface(config, resolvedTools.declarations);
         wasmSessionConfig = sessionConfigToWasmSessionConfig(
             this.withDefaultModalities(resolvedSessionConfig), this.wasm);
         const prefaceJson = preface ? JSON.stringify(preface) : '';
@@ -222,7 +227,7 @@ export class Engine {
 
       return new Conversation(
           wasmConversation, this.engine, this.mutexes,
-          this.settings.maxVisionTokensPerImage ?? 0);
+          this.settings.maxVisionTokensPerImage ?? 0, toolOptions);
     });
   }
 
@@ -266,8 +271,41 @@ function toSystemMessage(systemMessage: MessageLike): Message {
   return {...withoutEndOfTurnFields(systemMessage), role: 'system'};
 }
 
-function resolveConversationPreface(config: ConversationConfig):
-    Preface|undefined {
+function resolveConversationTools(config: ConversationConfig): {
+  declarations: FunctionTool[]|undefined;
+  toolOptions: ConversationToolOptions|undefined;
+} {
+  if (config.tools !== undefined && config.preface?.tools !== undefined) {
+    throw new Error(
+        'Provide either ConversationConfig.tools or ' +
+        'ConversationConfig.preface.tools, not both.');
+  }
+  if (config.tools === undefined && config.preface?.tools !== undefined &&
+      config.automaticToolCalling === true) {
+    throw new Error(
+        'ConversationConfig.automaticToolCalling requires tools to be ' +
+        'provided via ConversationConfig.tools, not ' +
+        'ConversationConfig.preface.tools.');
+  }
+  if (config.tools === undefined) {
+    return {declarations: undefined, toolOptions: undefined};
+  }
+  const automaticToolCalling = config.automaticToolCalling ?? true;
+  const {declarations, executableTools} =
+      normalizeTools(config.tools, automaticToolCalling);
+  return {
+    declarations: declarations.length > 0 ? declarations : undefined,
+    toolOptions: automaticToolCalling ? {
+      tools: executableTools,
+      automaticToolCalling: true,
+    } :
+                                        undefined,
+  };
+}
+
+function resolveConversationPreface(
+    config: ConversationConfig,
+    toolDeclarations?: FunctionTool[]): Preface|undefined {
   if (config.initialMessages !== undefined &&
       config.preface?.messages !== undefined) {
     throw new Error(
@@ -292,12 +330,14 @@ function resolveConversationPreface(config: ConversationConfig):
                          [systemMessage]) :
       cleanedMessages;
 
-  if (!config.preface && messages === undefined) {
+  if (!config.preface && messages === undefined &&
+      toolDeclarations === undefined) {
     return undefined;
   }
   return {
     ...config.preface,
     ...(messages !== undefined ? {messages} : {}),
+    ...(toolDeclarations !== undefined ? {tools: toolDeclarations} : {}),
   };
 }
 

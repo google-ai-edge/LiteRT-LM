@@ -32,8 +32,6 @@ describe('AutoToolChat', () => {
 
   it('throws if tools are provided via ConversationConfig.preface',
      async () => {
-       const tools = [{name: 'dummy_tool', execute: async () => ({})}];
-
        expect(() => {
          return new AutoToolChat({
            engine,
@@ -44,6 +42,34 @@ describe('AutoToolChat', () => {
        })
            .toThrowError(
                /Do not provide tools via ConversationConfig.preface.tools/);
+     });
+
+  it('throws if tools are provided via ConversationConfig.tools', () => {
+    expect(() => {
+      return new AutoToolChat({
+        engine,
+        config: {
+          tools: [{name: 'dummy_tool', execute: async () => ({})}],
+        },
+      });
+    }).toThrowError(/Do not provide tools via ConversationConfig.tools/);
+  });
+
+  it('disables Conversation automaticToolCalling when creating the underlying conversation',
+     async () => {
+       const createSpy = spyOn(engine, 'createConversation').and.callThrough();
+       const tools: ToolWithImplementation[] = [{
+         name: 'dummy_tool',
+         execute: async () => ({ok: true}),
+       }];
+       const chat = new AutoToolChat({engine, tools});
+
+       await chat.sendMessage('hello');
+
+       expect(createSpy).toHaveBeenCalledWith(jasmine.objectContaining({
+         automaticToolCalling: false,
+         tools: [{type: 'function', function: {name: 'dummy_tool'}}],
+       }));
      });
 
   it('calls a tool and loops back into the model (sendMessage)', async () => {
@@ -758,6 +784,38 @@ describe('AutoToolChat', () => {
          await expectAsync(sendPromise)
              .toBeRejectedWithError('Conversation is closed.');
          expect(closeSpy).toHaveBeenCalledTimes(1);
+       });
+
+    it('strips empty preface.tools and config.tools before creating conversation',
+       async () => {
+         const createSpy =
+             spyOn(engine, 'createConversation').and.callThrough();
+         const chatWithTools = new AutoToolChat({
+           engine,
+           config: {preface: {tools: [], extra_context: {a: 1}}},
+           tools: [{name: 't1', execute: async () => ({ok: true})}],
+         });
+         engine.cachedConversation.queueResponse(
+             {role: 'assistant', content: 'hi'});
+         await chatWithTools.sendMessage('hello');
+         const firstConfig = createSpy.calls.mostRecent().args[0];
+         expect(firstConfig?.preface?.tools).toBeUndefined();
+         expect(firstConfig?.preface?.extra_context as unknown).toEqual({a: 1});
+         expect(firstConfig?.tools?.length).toBe(1);
+         expect(firstConfig?.automaticToolCalling).toBeFalse();
+
+         const chatNoTools = new AutoToolChat({
+           engine,
+           config: {tools: [], preface: {tools: []}},
+           tools: [],
+         });
+         engine.cachedConversation.queueResponse(
+             {role: 'assistant', content: 'hi2'});
+         await chatNoTools.sendMessage('hello');
+         const secondConfig = createSpy.calls.mostRecent().args[0];
+         expect(secondConfig?.preface?.tools).toBeUndefined();
+         expect(secondConfig?.tools).toBeUndefined();
+         expect(secondConfig?.automaticToolCalling).toBeFalse();
        });
   });
 });

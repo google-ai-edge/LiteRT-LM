@@ -202,7 +202,8 @@ the stream, which has no content. `finish_reason` is one of:
 The final message also has an `executor_stats` property with statistics about
 the run (such as speculative decoding rounds and accepted draft tokens), or
 `null` when none are available. Failed or cancelled turns do not emit an
-end-of-turn message. With `AutoToolChat`, only the last round emits one.
+end-of-turn message. When automatic tool calling runs multiple rounds, only the
+last round emits one.
 
 ```ts
 const response = await conversation.sendMessage('What is the capital of France?');
@@ -267,3 +268,59 @@ try {
 
 Alternatively, create a new conversation with the prior turns in
 `initialMessages` (this re-prefills them).
+
+### Tool Calling
+
+`Conversation` supports automatic tool calling out of the box. Pass tools with
+an `execute` implementation in `ConversationConfig.tools`, and `sendMessage()`
+and `sendMessageStream()` will automatically execute tool calls in parallel
+and feed the results back to the model until it produces a final response:
+
+```ts
+import {ToolWithImplementation} from '@litert-lm/core';
+
+const weatherTool: ToolWithImplementation = {
+  name: 'get_current_weather',
+  description: 'Gets the current weather for a city.',
+  parameters: {
+    type: 'object',
+    properties: {
+      city: {type: 'string', description: 'The city name.'},
+    },
+    required: ['city'],
+  },
+  execute: async ({city}) => ({city, temperature: 72, condition: 'sunny'}),
+};
+
+const conversation = await engine.createConversation({
+  tools: [weatherTool],
+});
+
+const response = await conversation.sendMessage('What is the weather in Seattle?');
+console.log(response.content);
+```
+
+#### Customizing or Extending Tool Calling
+
+By default, `automaticToolCalling` is `true` when `tools` are provided. If you
+want to approve tool calls, run tools asynchronously, fork conversations with
+`clone()`, or otherwise customize the tool-calling loop, set
+`automaticToolCalling: false` so `Conversation` returns `tool_calls` directly
+without executing them:
+
+```ts
+const conversation = await engine.createConversation({
+  tools: [weatherTool],
+  automaticToolCalling: false,
+});
+
+const response = await conversation.sendMessage('What is the weather in Seattle?');
+if (response.tool_calls?.length) {
+  // Execute tools yourself and send back `{role: 'tool', content: [...]}`.
+}
+```
+
+**Tip:** See
+[`AutoToolChat`](https://github.com/google-ai-edge/LiteRT-LM/blob/main/js/packages/core/src/orchestration/auto_tool_chat.ts)
+as an example wrapper that disables `automaticToolCalling` and implements a
+custom tool-calling loop on top of `Conversation`.

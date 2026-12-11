@@ -658,9 +658,10 @@ describe('ChatSessionStore', () => {
     it('gives the model the enabled tools', async () => {
       const config = await sendAndGetConfig();
 
-      expect(config.preface?.tools?.map(
+      expect(config.tools?.map(
                  tool => (tool as {function: {name: string}}).function.name))
           .toEqual(['run_javascript']);
+      expect(config.automaticToolCalling).toBeFalse();
     });
 
     it('does not give the model disabled tools', async () => {
@@ -668,6 +669,7 @@ describe('ChatSessionStore', () => {
 
       const config = await sendAndGetConfig();
 
+      expect(config.tools).toBeUndefined();
       expect(config.preface?.tools).toBeUndefined();
     });
 

@@ -17,13 +17,15 @@
 // Placeholder for internal dependency on trusted resource url
 
 import {Conversation} from './conversation.js';
-import {ExecutorStats, Message} from './conversation_config.js';
+import {ExecutorStats, Message, Tool, ToolResponsePart, ToolWithImplementation, WebMcpTool} from './conversation_config.js';
 import {Engine} from './engine.js';
 import {LiteRtLmError, StatusCode} from './errors.js';
 import {loadLiteRtLm, unloadLiteRtLm} from './load_litertlm.js';
 import {Mutex} from './mutex.js';
 import {waitForWebGpuAdapter} from './testing/webgpu.js';
-import {Backend, Conversation as WasmConversation, Engine as WasmEngine, SamplerType, unwrapWasmResult, WasmError} from './wasm_binding_types.js';
+import {DEFAULT_RECURRING_TOOL_CALL_LIMIT} from './tool_calling.js';
+import {JsonObject} from './types.js';
+import {Backend, BenchmarkInfo, Conversation as WasmConversation, Engine as WasmEngine, SamplerType, unwrapWasmResult, WasmError} from './wasm_binding_types.js';
 
 const EXECUTOR_STATS: ExecutorStats = {
   module_name: 'LLM',
@@ -1071,6 +1073,655 @@ describe('Conversation', () => {
          })).toBeRejectedWithError(/samplerConfig.*samplerParams/);
          expect(createCustomSpy).not.toHaveBeenCalled();
        });
+
+    describe('built-in tool calling', () => {
+      it('normalizes flat, wrapped, and WebMcpTool tools into preface without execute',
+         async () => {
+           const engine = createTestEngine(Backend.CPU);
+           const flatTool: ToolWithImplementation = {
+             name: 'get_weather',
+             description: 'Get weather',
+             parameters: {type: 'object', properties: {city: {type: 'string'}}},
+             execute: async () => ({temp: 72}),
+           };
+           const wrappedTool: ToolWithImplementation = {
+             type: 'function',
+             function: {name: 'get_time', description: 'Get time'},
+             execute: async () => ({time: '12:00'}),
+           };
+           const mcpTool: WebMcpTool = {
+             name: 'search_docs',
+             description: 'Search docs',
+             inputSchema: {type: 'object', properties: {q: {type: 'string'}}},
+             execute: async () => ({hits: []}),
+           };
+
+           await engine.createConversation({
+             tools: [flatTool, wrappedTool, mcpTool],
+           });
+
+           expect(createCustomSpy)
+               .toHaveBeenCalledWith(
+                   mockWasmEngine, mockSessionConfig, undefined, undefined,
+                   undefined,
+                   JSON.stringify({
+                     tools: [
+                       {
+                         type: 'function',
+                         function: {
+                           name: 'get_weather',
+                           description: 'Get weather',
+                           parameters: {
+                             type: 'object',
+                             properties: {city: {type: 'string'}},
+                           },
+                         },
+                       },
+                       {
+                         type: 'function',
+                         function: {name: 'get_time', description: 'Get time'},
+                       },
+                       {
+                         type: 'function',
+                         function: {
+                           name: 'search_docs',
+                           description: 'Search docs',
+                           parameters: {
+                             type: 'object',
+                             properties: {q: {type: 'string'}},
+                           },
+                         },
+                       },
+                     ],
+                   }));
+         });
+
+      it('omits preface tools when an empty tools array is passed', async () => {
+        const engine = createTestEngine(Backend.CPU);
+        await engine.createConversation({tools: []});
+        expect(createCustomSpy)
+            .toHaveBeenCalledWith(
+                mockWasmEngine, mockSessionConfig, undefined, undefined,
+                undefined, '');
+      });
+
+      it('validates tools config conflicts, names, and execute',
+         async () => {
+           const engine = createTestEngine(Backend.CPU);
+           const dummyTool: ToolWithImplementation = {
+             name: 'dummy',
+             execute: async () => ({}),
+           };
+
+           await expectAsync(engine.createConversation({
+             tools: [dummyTool],
+             preface: {tools: [{name: 'other'}]},
+           })).toBeRejectedWithError(/ConversationConfig\.tools.*preface\.tools/);
+
+           await expectAsync(engine.createConversation({
+             preface: {tools: [{name: 'other'}]},
+             automaticToolCalling: true,
+           })).toBeRejectedWithError(/automaticToolCalling.*ConversationConfig\.tools/);
+
+           await expectAsync(engine.createConversation({
+             tools: [{name: 'no_exec'} as Tool],
+           })).toBeRejectedWithError(/Tool no_exec must have an execute function/);
+
+           await expectAsync(engine.createConversation({
+             tools: [{name: '', execute: async () => ({})}],
+           })).toBeRejectedWithError(/Tool must have a name/);
+
+           await expectAsync(engine.createConversation({
+             tools: [dummyTool, {name: 'dummy', execute: async () => ({})}],
+           })).toBeRejectedWithError(/Duplicate tool name dummy provided/);
+
+           expect(createCustomSpy).not.toHaveBeenCalled();
+         });
+
+      it('allows declaration-only tools and returns raw tool_calls when automaticToolCalling is false',
+         async () => {
+           const engine = createTestEngine(Backend.CPU);
+           const executeSpy = jasmine.createSpy('execute');
+           const conversation = await engine.createConversation({
+             tools: [
+               {name: 'decl_only'},
+               {name: 'with_exec', execute: executeSpy},
+             ],
+             automaticToolCalling: false,
+           });
+
+           const toolCallResponse: Message = {
+             role: 'assistant',
+             tool_calls: [{
+               type: 'function',
+               function: {name: 'with_exec', arguments: {a: 1}},
+             }],
+             finish_reason: 'stop',
+             executor_stats: null,
+           };
+           mockWasmConversation.sendMessage.and.resolveTo(
+               JSON.stringify(toolCallResponse));
+
+           const response = await conversation.sendMessage('hi');
+           expect(response.tool_calls?.length).toBe(1);
+           expect(response.tool_calls?.[0].function.name).toBe('with_exec');
+           expect(executeSpy).not.toHaveBeenCalled();
+
+           mockWasmConversation.sendMessageAsync.and.callFake(
+               (messageJson, blobs, callback) => {
+                 callback(JSON.stringify(toolCallResponse), false, null);
+                 callback(
+                     JSON.stringify({
+                       role: 'assistant',
+                       finish_reason: 'stop',
+                       executor_stats: null,
+                     }),
+                     true, null);
+                 return Promise.resolve();
+               });
+
+           const chunks: Message[] = [];
+           for await (const chunk of conversation.sendMessageStream('hi')) {
+             chunks.push(chunk);
+           }
+           expect(chunks.length).toBe(2);
+           expect(chunks[0].tool_calls?.[0].function.name).toBe('with_exec');
+           expect(executeSpy).not.toHaveBeenCalled();
+         });
+
+      it('executes tools automatically in parallel and handles errors (sendMessage)',
+         async () => {
+           const engine = createTestEngine(Backend.CPU);
+           let firstStarted = false;
+           let unlockFirst!: () => void;
+           const firstGate = new Promise<void>(r => {
+             unlockFirst = r;
+           });
+
+           const conversation = await engine.createConversation({
+             tools: [
+               {
+                 name: 'tool_one',
+                 execute: async () => {
+                   firstStarted = true;
+                   await firstGate;
+                   return {value: 1};
+                 },
+               },
+               {
+                 name: 'tool_two',
+                 execute: async () => {
+                   expect(firstStarted).toBeTrue();
+                   unlockFirst();
+                   throw new Error('Boom!');
+                 },
+               },
+             ],
+           });
+
+           const responses = [
+             JSON.stringify({
+               role: 'assistant',
+               tool_calls: [
+                 {type: 'function', function: {name: 'tool_one', arguments: {}}},
+                 {type: 'function', function: {name: 'tool_two', arguments: {}}},
+                 {type: 'function', function: {name: 'missing', arguments: {}}},
+               ],
+               finish_reason: 'stop',
+               executor_stats: null,
+             }),
+             JSON.stringify({
+               role: 'assistant',
+               content: 'Final answer',
+               finish_reason: 'max_tokens',
+               executor_stats: EXECUTOR_STATS,
+             }),
+           ];
+           mockWasmConversation.sendMessage.and.callFake(
+               async () => responses.shift()!);
+
+           const finalResponse = await conversation.sendMessage('run tools');
+           expect(finalResponse.content).toBe('Final answer');
+           expect(finalResponse.finish_reason).toBe('max_tokens');
+           expect(finalResponse.executor_stats as unknown)
+               .toEqual(EXECUTOR_STATS);
+
+           // Verify second Wasm sendMessage received the tool responses.
+           expect(mockWasmConversation.sendMessage).toHaveBeenCalledTimes(2);
+           const secondCallMsg = JSON.parse(
+               mockWasmConversation.sendMessage.calls.argsFor(1)[0]) as Message;
+           expect(secondCallMsg.role).toBe('tool');
+           const parts = secondCallMsg.content as ToolResponsePart[];
+           expect(parts.length).toBe(3);
+           expect(parts[0].name).toBe('tool_one');
+           expect(parts[0].response as unknown).toEqual({value: 1});
+           expect(parts[1].name).toBe('tool_two');
+           expect((parts[1].response as JsonObject)['error'] as string)
+               .toContain('Error executing tool tool_two: Error: Boom!');
+           expect(parts[2].name).toBe('missing');
+           expect((parts[2].response as JsonObject)['error'] as string)
+               .toContain('Tool missing not found.');
+         });
+
+      it('streams automatic tool calling, filters tool_calls, and emits only final end-of-turn',
+         async () => {
+           const engine = createTestEngine(Backend.CPU);
+           const weatherSpy =
+               jasmine.createSpy('weather').and.resolveTo({temp: 72});
+           const timeSpy =
+               jasmine.createSpy('time').and.resolveTo({time: '12:00'});
+           const conversation = await engine.createConversation({
+             tools: [
+               {name: 'get_weather', execute: weatherSpy},
+               {name: 'get_time', execute: timeSpy},
+             ],
+           });
+
+           let callIndex = 0;
+           mockWasmConversation.sendMessageAsync.and.callFake(
+               (messageJson, blobs, callback) => {
+                 callIndex++;
+                 if (callIndex === 1) {
+                   // Mixed chunk with channel + tool_calls: channel stays,
+                   // tool_calls stripped.
+                   callback(
+                       JSON.stringify({
+                         role: 'assistant',
+                         channels: {thought: 'Checking weather'},
+                         tool_calls: [{
+                           type: 'function',
+                           function: {
+                             name: 'get_weather',
+                             arguments: {city: 'Seattle'},
+                           },
+                         }],
+                       }),
+                       false, null);
+                   // Pure tool_calls chunk is dropped entirely and concatenated
+                   // with the earlier tool call.
+                   callback(
+                       JSON.stringify({
+                         role: 'assistant',
+                         tool_calls: [{
+                           type: 'function',
+                           function: {
+                             name: 'get_time',
+                             arguments: {tz: 'PST'},
+                           },
+                         }],
+                       }),
+                       false, null);
+                   callback(
+                       JSON.stringify({
+                         role: 'assistant',
+                         finish_reason: 'stop',
+                         executor_stats: null,
+                       }),
+                       true, null);
+                 } else {
+                   callback(
+                       JSON.stringify({
+                         role: 'assistant',
+                         content: 'It is 72F in Seattle.',
+                       }),
+                       false, null);
+                   callback(
+                       JSON.stringify({
+                         role: 'assistant',
+                         finish_reason: 'max_tokens',
+                         executor_stats: EXECUTOR_STATS,
+                       }),
+                       true, null);
+                 }
+                 return Promise.resolve();
+               });
+
+           const chunks: Message[] = [];
+           for await (const chunk of conversation.sendMessageStream(
+               'weather?')) {
+             chunks.push(chunk);
+           }
+
+           expect(weatherSpy).toHaveBeenCalledOnceWith({city: 'Seattle'});
+           expect(timeSpy).toHaveBeenCalledOnceWith({tz: 'PST'});
+           expect(chunks.length).toBe(3);
+           expect(chunks[0] as unknown).toEqual({
+             role: 'assistant',
+             channels: {thought: 'Checking weather'},
+           });
+           expect(chunks[1].content).toBe('It is 72F in Seattle.');
+           expect(chunks[2] as unknown).toEqual({
+             role: 'assistant',
+             finish_reason: 'max_tokens',
+             executor_stats: EXECUTOR_STATS,
+           });
+         });
+
+      it('rejects when the recurring tool call limit is exceeded without running the final tool',
+         async () => {
+           const engine = createTestEngine(Backend.CPU);
+           const executeSpy = jasmine.createSpy('execute').and.resolveTo({});
+           const conversation = await engine.createConversation({
+             tools: [{name: 'loop', execute: executeSpy}],
+           });
+
+           const toolCallJson = JSON.stringify({
+             role: 'assistant',
+             tool_calls: [{
+               type: 'function',
+               function: {name: 'loop', arguments: {}},
+             }],
+             finish_reason: 'stop',
+             executor_stats: null,
+           });
+           mockWasmConversation.sendMessage.and.resolveTo(toolCallJson);
+
+           let sendErr: unknown;
+           try {
+             await conversation.sendMessage('start');
+           } catch (e) {
+             sendErr = e;
+           }
+           expect(sendErr).toBeInstanceOf(LiteRtLmError);
+           expect((sendErr as LiteRtLmError).code)
+               .toBe(StatusCode.RESOURCE_EXHAUSTED);
+           expect((sendErr as LiteRtLmError).message)
+               .toMatch(/Tool calling exceeded the recurring limit/);
+           // Rounds 1..24 ran the tool; round 25 hit the limit before running.
+           expect(executeSpy)
+               .toHaveBeenCalledTimes(DEFAULT_RECURRING_TOOL_CALL_LIMIT - 1);
+
+           executeSpy.calls.reset();
+           mockWasmConversation.sendMessageAsync.and.callFake(
+               (messageJson, blobs, callback) => {
+                 callback(toolCallJson, false, null);
+                 callback(
+                     JSON.stringify({
+                       role: 'assistant',
+                       finish_reason: 'stop',
+                       executor_stats: null,
+                     }),
+                     true, null);
+                 return Promise.resolve();
+               });
+
+           const streamedChunks: Message[] = [];
+           let streamErr: unknown;
+           try {
+             for await (const chunk of conversation.sendMessageStream(
+                 'start')) {
+               streamedChunks.push(chunk);
+             }
+           } catch (e) {
+             streamErr = e;
+           }
+           expect(streamErr).toBeInstanceOf(LiteRtLmError);
+           expect((streamErr as LiteRtLmError).code)
+               .toBe(StatusCode.RESOURCE_EXHAUSTED);
+           expect((streamErr as LiteRtLmError).message)
+               .toMatch(/Tool calling exceeded the recurring limit/);
+           expect(streamedChunks).toEqual([]);
+           expect(executeSpy)
+               .toHaveBeenCalledTimes(DEFAULT_RECURRING_TOOL_CALL_LIMIT - 1);
+         });
+
+      it('handles cancel() and close() during pending tool execution',
+         async () => {
+           const engine = createTestEngine(Backend.CPU);
+           let resolveTool!: (value: JsonObject) => void;
+           let toolStarted = false;
+           const conversation = await engine.createConversation({
+             tools: [{
+               name: 'slow_tool',
+               execute: () => {
+                 toolStarted = true;
+                 return new Promise<JsonObject>(r => {
+                   resolveTool = r;
+                 });
+               },
+             }],
+           });
+
+           mockWasmConversation.sendMessage.and.resolveTo(JSON.stringify({
+             role: 'assistant',
+             tool_calls: [{
+               type: 'function',
+               function: {name: 'slow_tool', arguments: {}},
+             }],
+           }));
+
+           const sendPromise = conversation.sendMessage('go');
+           await new Promise(r => setTimeout(r, 10));
+           expect(toolStarted).toBeTrue();
+
+           conversation.cancel();
+           resolveTool({ok: true});
+
+           let caught: unknown;
+           try {
+             await sendPromise;
+           } catch (e) {
+             caught = e;
+           }
+           expect(caught).toBeInstanceOf(LiteRtLmError);
+           expect((caught as LiteRtLmError).code).toBe(StatusCode.CANCELLED);
+           expect((caught as LiteRtLmError).message).toBe('Task cancelled');
+
+           // Subsequent calls on the cancelled conversation keep failing.
+           await expectAsync(conversation.sendMessage('again'))
+               .toBeRejectedWith(jasmine.objectContaining({
+                 message: 'Task cancelled',
+                 code: StatusCode.CANCELLED,
+               }));
+           await expectAsync(
+               conversation.sendMessageStream('again').getReader().read())
+               .toBeRejectedWith(jasmine.objectContaining({
+                 message: 'Task cancelled',
+                 code: StatusCode.CANCELLED,
+               }));
+           await expectAsync(conversation.clone())
+               .toBeRejectedWith(jasmine.objectContaining({
+                 message: 'Task cancelled',
+                 code: StatusCode.CANCELLED,
+               }));
+           await expectAsync(conversation.getHistory())
+               .toBeRejectedWith(jasmine.objectContaining({
+                 message: 'Task cancelled',
+                 code: StatusCode.CANCELLED,
+               }));
+           await expectAsync(conversation.getTokenCount())
+               .toBeRejectedWith(jasmine.objectContaining({
+                 message: 'Task cancelled',
+                 code: StatusCode.CANCELLED,
+               }));
+           await expectAsync(conversation.renderMessageIntoString('again'))
+               .toBeRejectedWith(jasmine.objectContaining({
+                 message: 'Task cancelled',
+                 code: StatusCode.CANCELLED,
+               }));
+           await expectAsync(conversation.renderPrefaceIntoString())
+               .toBeRejectedWith(jasmine.objectContaining({
+                 message: 'Task cancelled',
+                 code: StatusCode.CANCELLED,
+               }));
+           // getBenchmarkInfo() remains readable after cancel() until close().
+           const fakeBenchmark = {lastPrefillTokenCount: 10} as BenchmarkInfo;
+           mockWasmConversation.getBenchmarkInfo.and.returnValue(fakeBenchmark);
+           await expectAsync(conversation.getBenchmarkInfo())
+               .toBeResolvedTo(fakeBenchmark);
+
+           // Streaming cancellation via reader.cancel() during tool execution.
+           let resolveStreamTool!: (value: JsonObject) => void;
+           const streamConv = await engine.createConversation({
+             tools: [{
+               name: 'slow_tool',
+               execute: () => new Promise<JsonObject>(r => {
+                 resolveStreamTool = r;
+               }),
+             }],
+           });
+           mockWasmConversation.sendMessageAsync.and.callFake(
+               (messageJson, blobs, callback) => {
+                 callback(
+                     JSON.stringify({
+                       role: 'assistant',
+                       tool_calls: [{
+                         type: 'function',
+                         function: {name: 'slow_tool', arguments: {}},
+                       }],
+                     }),
+                     false, null);
+                 callback(null, true, null);
+                 return Promise.resolve();
+               });
+           const reader = streamConv.sendMessageStream('go').getReader();
+           const readPromise = reader.read();
+           await new Promise(r => setTimeout(r, 10));
+           await reader.cancel();
+           resolveStreamTool({ok: true});
+           expect((await readPromise).done).toBeTrue();
+
+           await expectAsync(streamConv.sendMessage('again'))
+               .toBeRejectedWith(jasmine.objectContaining({
+                 message: 'Task cancelled',
+                 code: StatusCode.CANCELLED,
+               }));
+           await expectAsync(
+               streamConv.sendMessageStream('again').getReader().read())
+               .toBeRejectedWith(jasmine.objectContaining({
+                 message: 'Task cancelled',
+                 code: StatusCode.CANCELLED,
+               }));
+           await expectAsync(streamConv.clone())
+               .toBeRejectedWith(jasmine.objectContaining({
+                 message: 'Task cancelled',
+                 code: StatusCode.CANCELLED,
+               }));
+
+           // Closing during pending tool execution rejects cleanly.
+           let resolveCloseTool!: (value: JsonObject) => void;
+           const closeConv = await engine.createConversation({
+             tools: [{
+               name: 'slow_tool',
+               execute: () => new Promise<JsonObject>(r => {
+                 resolveCloseTool = r;
+               }),
+             }],
+           });
+           const closeSend = closeConv.sendMessage('go');
+           await new Promise(r => setTimeout(r, 10));
+           await closeConv.close();
+           resolveCloseTool({ok: true});
+           await expectAsync(closeSend)
+               .toBeRejectedWithError('Conversation is closed.');
+         });
+
+      it('skips tool execution if close() occurs before tools run',
+         async () => {
+           const engine = createTestEngine(Backend.CPU);
+           const executeSpy = jasmine.createSpy('execute').and.resolveTo({});
+           const conversation = await engine.createConversation({
+             tools: [{name: 'unused_tool', execute: executeSpy}],
+           });
+
+           let resolveWasm!: (value: string) => void;
+           mockWasmConversation.sendMessage.and.callFake(
+               () => new Promise<string>(r => {
+                 resolveWasm = r;
+               }));
+
+           const sendPromise = conversation.sendMessage('go');
+           await new Promise(r => setTimeout(r, 10));
+           const closePromise = conversation.close();
+           resolveWasm(JSON.stringify({
+             role: 'assistant',
+             tool_calls: [{
+               type: 'function',
+               function: {name: 'unused_tool', arguments: {}},
+             }],
+           }));
+           await closePromise;
+           await expectAsync(sendPromise)
+               .toBeRejectedWithError('Conversation is closed.');
+           expect(executeSpy).not.toHaveBeenCalled();
+         });
+
+      it('skips wasm inference if cancel() occurs while queued on executor mutex',
+         async () => {
+           let releaseMutex!: () => void;
+           const holdPromise = mockMutexes.executor.acquireAndRun(
+               () => new Promise<void>(r => {
+                 releaseMutex = r;
+               }));
+
+           const conv1 = new Conversation(
+               mockWasmConversation, mockWasmEngine, mockMutexes);
+           const conv2 = new Conversation(
+               mockWasmConversation, mockWasmEngine, mockMutexes);
+           const conv3 = new Conversation(
+               mockWasmConversation, mockWasmEngine, mockMutexes);
+
+           const sendPromise = conv1.sendMessage('queued');
+           const streamReader = conv2.sendMessageStream('queued').getReader();
+           const readPromise = streamReader.read();
+           const cancelReader = conv3.sendMessageStream('queued').getReader();
+           const cancelReadPromise = cancelReader.read();
+           await new Promise(r => setTimeout(r, 10));
+
+           conv1.cancel();
+           conv2.cancel();
+           const readerCancelPromise = cancelReader.cancel();
+           releaseMutex();
+           await holdPromise;
+           await readerCancelPromise;
+
+           await expectAsync(sendPromise)
+               .toBeRejectedWith(jasmine.objectContaining({
+                 message: 'Task cancelled',
+                 code: StatusCode.CANCELLED,
+               }));
+           await expectAsync(readPromise)
+               .toBeRejectedWith(jasmine.objectContaining({
+                 message: 'Task cancelled',
+                 code: StatusCode.CANCELLED,
+               }));
+           expect((await cancelReadPromise).done).toBeTrue();
+           expect(mockWasmConversation.sendMessage).not.toHaveBeenCalled();
+           expect(mockWasmConversation.sendMessageAsync).not.toHaveBeenCalled();
+         });
+
+      it('preserves tools and automaticToolCalling when cloning a conversation',
+         async () => {
+           const engine = createTestEngine(Backend.CPU);
+           const executeSpy =
+               jasmine.createSpy('execute').and.resolveTo({answer: 42});
+           const conversation = await engine.createConversation({
+             tools: [{name: 'get_answer', execute: executeSpy}],
+           });
+
+           const mockClonedWasm = jasmine.createSpyObj(
+               'WasmConversation', ['sendMessage', 'delete']);
+           mockWasmConversation.clone.and.returnValue(mockClonedWasm);
+
+           const cloned = await conversation.clone();
+           const clonedResponses = [
+             JSON.stringify({
+               role: 'assistant',
+               tool_calls: [{
+                 type: 'function',
+                 function: {name: 'get_answer', arguments: {}},
+               }],
+             }),
+             JSON.stringify({role: 'assistant', content: 'The answer is 42.'}),
+           ];
+           mockClonedWasm.sendMessage.and.callFake(
+               async () => clonedResponses.shift()!);
+
+           const response = await cloned.sendMessage('what is the answer?');
+           expect(response.content).toBe('The answer is 42.');
+           expect(executeSpy).toHaveBeenCalledTimes(1);
+         });
+    });
   });
 
   const CPU_MODEL_PATH = '/models/tiny_gemma.litertlm';

@@ -14,23 +14,39 @@
  * limitations under the License.
  */
 
-import {AudioContentPart, ContentPart, ExecutorStats, ImageContentPart, Message, MessageLike} from './conversation_config.js';
+import {AudioContentPart, ContentPart, ExecutorStats, ImageContentPart, Message, MessageLike, ToolCall, ToolWithImplementation} from './conversation_config.js';
 import {attachAsyncDispose} from './disposable.js';
-import {wrapWasmError} from './errors.js';
+import {LiteRtLmError, StatusCode, wrapWasmError} from './errors.js';
 import {Mutex} from './mutex.js';
 import {ChatInterface} from './orchestration/chat_interface.js';
+import {createRecurringToolCallLimitError, DEFAULT_RECURRING_TOOL_CALL_LIMIT, ToolCallBatch} from './tool_calling.js';
 import {JsonValue} from './types.js';
 import {BenchmarkInfo, Conversation as WasmConversation, Engine as WasmEngine, unwrapWasmResult, WasmError} from './wasm_binding_types.js';
 
 const BUSY_MESSAGE =
     'Conversation is busy. A generation is already in progress.';
 const CLOSED_MESSAGE = 'Conversation is closed.';
+const CANCELLED_MESSAGE = 'Task cancelled';
 
 /**
- * LiteRT-LM Conversation
+ * Tool-calling configuration attached to a `Conversation`.
+ */
+export interface ConversationToolOptions {
+  readonly tools: ReadonlyMap<string, ToolWithImplementation>;
+  readonly automaticToolCalling: boolean;
+}
+
+/**
+ * Manages a stateful multi-turn chat session with a LiteRT-LM model.
+ *
+ * Create instances via `Engine.createConversation()`. Supports single-shot
+ * (`sendMessage`) and streaming (`sendMessageStream`) generation, prompt
+ * template rendering, history inspection, cloning, and optional automatic tool
+ * calling.
  */
 export class Conversation implements ChatInterface {
   private isBusy = false;
+  private isCancelled = false;
   private isClosed = false;
 
   constructor(
@@ -42,30 +58,88 @@ export class Conversation implements ChatInterface {
        * match the engine's `maxVisionTokensPerImage` so images fit the
        * selected vision encoder signatures. 0 means no budget.
        */
-      private readonly visualTokenBudget = 0) {}
+      private readonly visualTokenBudget = 0,
+      private readonly toolOptions?: ConversationToolOptions) {}
+
+  private get automaticToolCalling(): boolean {
+    return this.toolOptions?.automaticToolCalling ?? false;
+  }
+
+  private async sendMessageOnce(message: MessageLike): Promise<Message> {
+    const {json, blobs} = await serializeMessage(message);
+    return await this.mutexes.executor.acquireAndRun(async () => {
+      if (this.isClosed) {
+        throw new Error(CLOSED_MESSAGE);
+      }
+      if (this.isCancelled) {
+        throw new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED);
+      }
+      const resultStr = unwrapWasmResult(await this.conversation.sendMessage(
+          json, blobs, this.visualTokenBudget));
+      return JSON.parse(resultStr) as Message;
+    });
+  }
+
+  private async executeToolCalls(toolCalls: ToolCall[]):
+      Promise<ContentPart[]> {
+    const tools = this.toolOptions?.tools ??
+        new Map<string, ToolWithImplementation>();
+    return new ToolCallBatch(tools).executeAll(toolCalls);
+  }
 
   /**
    * Sends a message to the LLM and returns its response, which also has the
    * turn's `finish_reason` and `executor_stats`.
+   *
+   * When automatic tool calling is enabled, any `tool_calls` returned by the
+   * model are executed in parallel and sent back to the model until it
+   * responds without tool calls (up to 25 rounds), and the returned response
+   * is from the final round.
    */
   async sendMessage(message: MessageLike): Promise<Message> {
     if (this.isClosed) {
       throw new Error(CLOSED_MESSAGE);
+    }
+    if (this.isCancelled) {
+      throw new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED);
     }
     if (this.isBusy) {
       throw new Error(BUSY_MESSAGE);
     }
     this.isBusy = true;
     try {
-      const {json, blobs} = await serializeMessage(message);
-      return await this.mutexes.executor.acquireAndRun(async () => {
+      if (!this.automaticToolCalling) {
+        return await this.sendMessageOnce(message);
+      }
+
+      let currentMessage = message;
+      const limit = DEFAULT_RECURRING_TOOL_CALL_LIMIT;
+      for (let iteration = 1; iteration <= limit; iteration++) {
+        const response = await this.sendMessageOnce(currentMessage);
+        if (this.isCancelled) {
+          throw new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED);
+        }
         if (this.isClosed) {
           throw new Error(CLOSED_MESSAGE);
         }
-        const resultStr = unwrapWasmResult(await this.conversation.sendMessage(
-            json, blobs, this.visualTokenBudget));
-        return JSON.parse(resultStr) as Message;
-      });
+        if (response.tool_calls && response.tool_calls.length > 0) {
+          if (iteration >= limit) {
+            throw createRecurringToolCallLimitError();
+          }
+          const toolResponses =
+              await this.executeToolCalls(response.tool_calls);
+          if (this.isCancelled) {
+            throw new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED);
+          }
+          if (this.isClosed) {
+            throw new Error(CLOSED_MESSAGE);
+          }
+          currentMessage = {role: 'tool', content: toolResponses};
+          continue;
+        }
+        return response;
+      }
+      throw createRecurringToolCallLimitError();
     } finally {
       this.isBusy = false;
     }
@@ -76,6 +150,10 @@ export class Conversation implements ChatInterface {
    * message chunks as they are generated. The last element of a turn that
    * ends has no content, only the turn's `finish_reason` and `executor_stats`.
    *
+   * When automatic tool calling is enabled, `tool_calls` chunks are executed
+   * automatically (not yielded) and only the final round emits the end-of-turn
+   * element.
+   *
    * Cancelling the returned stream (for example via `reader.cancel()` or
    * exiting a `for await...of` loop early) calls `cancel()`, which leaves this
    * `Conversation` unusable afterwards (see `cancel()`).
@@ -84,74 +162,149 @@ export class Conversation implements ChatInterface {
     if (this.isClosed) {
       throw new Error(CLOSED_MESSAGE);
     }
+    if (this.isCancelled) {
+      return new ReadableStream<Message>({
+        start: (controller) => {
+          controller.error(
+              new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED));
+        },
+      });
+    }
     if (this.isBusy) {
       throw new Error(BUSY_MESSAGE);
     }
     this.isBusy = true;
 
-    let isCancelled = false;
+    let isStreamCancelled = false;
     let hasErrored = false;
-    // Keep the final chunk as a variable rather than emitting it
-    // immediately. Otherwise, the `engine.waitUntilDone()` call that drives
-    // execution could throw an error after the last chunk is enqueued.
-    let endOfTurn: Message|undefined;
     return new ReadableStream<Message>({
       start: (controller) => {
         const executeGeneration = async(): Promise<void> => {
-          const {json, blobs} = await serializeMessage(message);
-          await this.mutexes.executor.acquireAndRun(async () => {
-            if (this.isClosed) {
-              throw new Error(CLOSED_MESSAGE);
-            }
-            unwrapWasmResult(await this.conversation.sendMessageAsync(
-                json, blobs,
-                (chunk: string|null, isDone: boolean,
-                 error: WasmError|null) => {
-                  if (isCancelled || hasErrored) return;
-                  if (error) {
-                    hasErrored = true;
-                    this.isBusy = false;
-                    controller.error(wrapWasmError(error));
-                    return;
-                  }
-                  if (!chunk) return;
-                  if (isDone) {
-                    endOfTurn = parseEndOfTurn(chunk);
-                    return;
-                  }
-                  try {
-                    controller.enqueue(JSON.parse(chunk) as Message);
-                  } catch (e) {
-                    hasErrored = true;
-                    this.isBusy = false;
-                    controller.error(e);
-                  }
-                },
-                this.visualTokenBudget));
-            // Since we're using the synchronus execution manager in C++, which
-            // lazily executes tasks, we must queue the message and call
-            // waitUntilDone to start the execution concurrently while holding
-            // the mutex lock.
-            unwrapWasmResult(await this.engine.waitUntilDone());
-          });
+          let currentMessage = message;
+          const limit = DEFAULT_RECURRING_TOOL_CALL_LIMIT;
+          let iteration = 0;
 
-          if (isCancelled || hasErrored) return;
-          this.isBusy = false;
-          if (endOfTurn) {
-            controller.enqueue(endOfTurn);
+          while (true) {
+            iteration++;
+            let toolCalls: ToolCall[] = [];
+            // Keep the final chunk as a variable rather than emitting it
+            // immediately. Otherwise, the `engine.waitUntilDone()` call that
+            // drives execution could throw an error after the last chunk is
+            // enqueued, or a subsequent tool-calling round may follow.
+            let endOfTurn: Message|undefined;
+
+            const {json, blobs} = await serializeMessage(currentMessage);
+            await this.mutexes.executor.acquireAndRun(async () => {
+              if (isStreamCancelled || hasErrored) return;
+              if (this.isClosed) {
+                throw new Error(CLOSED_MESSAGE);
+              }
+              if (this.isCancelled) {
+                throw new LiteRtLmError(
+                    CANCELLED_MESSAGE, StatusCode.CANCELLED);
+              }
+              unwrapWasmResult(await this.conversation.sendMessageAsync(
+                  json, blobs,
+                  (chunk: string|null, isDone: boolean,
+                   error: WasmError|null) => {
+                    if (isStreamCancelled || hasErrored) return;
+                    if (error) {
+                      hasErrored = true;
+                      this.isBusy = false;
+                      controller.error(wrapWasmError(error));
+                      return;
+                    }
+                    if (!chunk) return;
+                    if (isDone) {
+                      endOfTurn = parseEndOfTurn(chunk);
+                      return;
+                    }
+                    try {
+                      const parsed = JSON.parse(chunk) as Message;
+                      if (this.automaticToolCalling && parsed.tool_calls &&
+                          parsed.tool_calls.length > 0) {
+                        toolCalls = toolCalls.concat(parsed.tool_calls);
+                        const cleanChunk = {...parsed};
+                        delete cleanChunk.tool_calls;
+                        if (cleanChunk.content || cleanChunk.channels) {
+                          controller.enqueue(cleanChunk);
+                        }
+                      } else {
+                        controller.enqueue(parsed);
+                      }
+                    } catch (e) {
+                      hasErrored = true;
+                      this.isBusy = false;
+                      controller.error(e);
+                    }
+                  },
+                  this.visualTokenBudget));
+              // Since we're using the synchronus execution manager in C++,
+              // which lazily executes tasks, we must queue the message and call
+              // waitUntilDone to start the execution concurrently while holding
+              // the mutex lock.
+              unwrapWasmResult(await this.engine.waitUntilDone());
+            });
+
+            if (isStreamCancelled || hasErrored) return;
+            if (this.isCancelled) {
+              hasErrored = true;
+              this.isBusy = false;
+              controller.error(
+                  new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED));
+              return;
+            }
+            if (this.isClosed) {
+              hasErrored = true;
+              this.isBusy = false;
+              controller.error(new Error(CLOSED_MESSAGE));
+              return;
+            }
+
+            if (this.automaticToolCalling && toolCalls.length > 0) {
+              if (iteration >= limit) {
+                hasErrored = true;
+                this.isBusy = false;
+                controller.error(createRecurringToolCallLimitError());
+                return;
+              }
+              const toolResponses = await this.executeToolCalls(toolCalls);
+              if (isStreamCancelled || hasErrored) return;
+              if (this.isCancelled) {
+                hasErrored = true;
+                this.isBusy = false;
+                controller.error(
+                    new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED));
+                return;
+              }
+              if (this.isClosed) {
+                hasErrored = true;
+                this.isBusy = false;
+                controller.error(new Error(CLOSED_MESSAGE));
+                return;
+              }
+              currentMessage = {role: 'tool', content: toolResponses};
+              continue;
+            }
+
+            this.isBusy = false;
+            if (endOfTurn) {
+              controller.enqueue(endOfTurn);
+            }
+            controller.close();
+            return;
           }
-          controller.close();
         };
 
         executeGeneration().catch((e) => {
-          if (isCancelled || hasErrored) return;
+          if (isStreamCancelled || hasErrored) return;
           hasErrored = true;
           this.isBusy = false;
           controller.error(e);
         });
       },
       cancel: () => {
-        isCancelled = true;
+        isStreamCancelled = true;
         this.isBusy = false;
         this.cancel();
       }
@@ -176,9 +329,14 @@ export class Conversation implements ChatInterface {
    * new `Conversation` instead. To continue from prior turns without
    * re-prefilling if a turn is cancelled, call `clone()` before starting the
    * turn.
+   *
+   * Note: This does not abort any in-progress tool calls natively. Tools that
+   * affect state may still complete in the background eventually, but their
+   * results will be discarded and not reported back to the model or the user.
    */
   cancel() {
     if (this.isClosed) return;
+    this.isCancelled = true;
     this.conversation.cancelProcess();
   }
 
@@ -186,6 +344,9 @@ export class Conversation implements ChatInterface {
     return this.mutexes.executor.acquireAndRun(() => {
       if (this.isClosed) {
         throw new Error(CLOSED_MESSAGE);
+      }
+      if (this.isCancelled) {
+        throw new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED);
       }
       const historyStr = this.conversation.getHistory();
       return JSON.parse(historyStr) as Message[];
@@ -196,6 +357,9 @@ export class Conversation implements ChatInterface {
     return this.mutexes.executor.acquireAndRun(() => {
       if (this.isClosed) {
         throw new Error(CLOSED_MESSAGE);
+      }
+      if (this.isCancelled) {
+        throw new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED);
       }
       return unwrapWasmResult(this.conversation.getTokenCount());
     });
@@ -220,11 +384,17 @@ export class Conversation implements ChatInterface {
     if (this.isClosed) {
       throw new Error(CLOSED_MESSAGE);
     }
+    if (this.isCancelled) {
+      throw new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED);
+    }
     const {json, blobs} = await serializeMessage(message);
     const extraContextJson = extraContext ? JSON.stringify(extraContext) : '';
     return this.mutexes.executor.acquireAndRun(() => {
       if (this.isClosed) {
         throw new Error(CLOSED_MESSAGE);
+      }
+      if (this.isCancelled) {
+        throw new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED);
       }
       return unwrapWasmResult(this.conversation.renderMessageIntoString(
           json, blobs, extraContextJson));
@@ -240,10 +410,16 @@ export class Conversation implements ChatInterface {
     if (this.isClosed) {
       throw new Error(CLOSED_MESSAGE);
     }
+    if (this.isCancelled) {
+      throw new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED);
+    }
     const extraContextJson = extraContext ? JSON.stringify(extraContext) : '';
     return this.mutexes.executor.acquireAndRun(() => {
       if (this.isClosed) {
         throw new Error(CLOSED_MESSAGE);
+      }
+      if (this.isCancelled) {
+        throw new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED);
       }
       return unwrapWasmResult(
           this.conversation.renderPrefaceIntoString(extraContextJson));
@@ -254,6 +430,8 @@ export class Conversation implements ChatInterface {
    * Returns benchmark metrics for this conversation.
    *
    * Requires `EngineConfig.benchmarkEnabled` to be `true`; rejects otherwise.
+   * Allowed after `cancel()` (until `close()`) since reading stored benchmark
+   * stats does not schedule native session tasks.
    */
   async getBenchmarkInfo(): Promise<BenchmarkInfo> {
     return this.mutexes.executor.acquireAndRun(() => {
@@ -269,6 +447,12 @@ export class Conversation implements ChatInterface {
    * original conversation, including the history, state, etc.
    */
   async clone(): Promise<Conversation> {
+    if (this.isClosed) {
+      throw new Error(CLOSED_MESSAGE);
+    }
+    if (this.isCancelled) {
+      throw new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED);
+    }
     if (this.isBusy) {
       throw new Error(BUSY_MESSAGE);
     }
@@ -278,11 +462,14 @@ export class Conversation implements ChatInterface {
         if (this.isClosed) {
           throw new Error(CLOSED_MESSAGE);
         }
+        if (this.isCancelled) {
+          throw new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED);
+        }
         const wasmClonedConversation =
             unwrapWasmResult(this.conversation.clone());
         return new Conversation(
             wasmClonedConversation, this.engine, this.mutexes,
-            this.visualTokenBudget);
+            this.visualTokenBudget, this.toolOptions);
       });
     } finally {
       this.isBusy = false;

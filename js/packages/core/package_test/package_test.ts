@@ -24,7 +24,7 @@
  * They only use the CPU backend so that they can run without a GPU.
  */
 
-import {ActivationDataType, Backend, type BenchmarkInfo, type EmbeddingEngineConfig, type EmbeddingEngineSettings, Engine, type EngineConfig, type EngineSettings, LiteRtLm, LiteRtLmError, loadLiteRtLm, type ResolvedEngineConfig, type ResolvedEngineSettings, Responses, StatusCode, unloadLiteRtLm} from '@litert-lm/core';
+import {ActivationDataType, Backend, type BenchmarkInfo, type ConversationConfig, type EmbeddingEngineConfig, type EmbeddingEngineSettings, Engine, type EngineConfig, type EngineSettings, LiteRtLm, LiteRtLmError, loadLiteRtLm, type ResolvedEngineConfig, type ResolvedEngineSettings, Responses, StatusCode, type ToolWithImplementation, unloadLiteRtLm, type WebMcpTool} from '@litert-lm/core';
 // Placeholder for internal dependency on trusted resource url
 
 const TEST_MODEL_PATH = '/testdata/test_lm.litertlm';
@@ -190,6 +190,35 @@ describe('@litert-lm/core package', () => {
                await conversation.renderMessageIntoString('Hello world');
            expect(rendered).toContain('Hello world');
            expect(await conversation.getHistory()).toEqual([]);
+         } finally {
+           await conversation.close();
+         }
+       });
+
+    it('accepts tools and automaticToolCalling options in ConversationConfig',
+       async () => {
+         const tool: ToolWithImplementation = {
+           name: 'get_weather',
+           description: 'Gets weather for a city.',
+           parameters: {
+             type: 'object',
+             properties: {city: {type: 'string'}},
+             required: ['city'],
+           },
+           execute: async () => ({temperature: 72}),
+         };
+         const mcpTool: WebMcpTool = {
+           name: 'lookup_time',
+           inputSchema: {type: 'object', properties: {}},
+           execute: async () => ({time: '12:00'}),
+         };
+         const config: ConversationConfig = {
+           tools: [tool, mcpTool],
+           automaticToolCalling: true,
+         };
+         const conversation = await engine.createConversation(config);
+         try {
+           expect(conversation).toBeDefined();
          } finally {
            await conversation.close();
          }

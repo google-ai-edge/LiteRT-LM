@@ -313,8 +313,12 @@ class DemoConversation implements ChatInterface {
   constructor(config?: ConversationConfig, stepDelayMs = 18) {
     this.enableThinking =
         Boolean(config?.preface?.extra_context?.['enable_thinking'] ?? true);
-    this.canRunJsTool = Boolean(config?.preface?.tools?.some(
-        t => 'function' in t && t.function.name === 'run_javascript'));
+    const configuredTools = config?.tools ?? config?.preface?.tools;
+    this.canRunJsTool = Boolean(configuredTools?.some(
+        t => ('name' in t && typeof t.name === 'string' ?
+                  t.name :
+                  (t as {function?: {name?: string}}).function?.name) ===
+            'run_javascript'));
     this.stepDelayMs = stepDelayMs;
     if (config?.initialMessages !== undefined &&
         config?.preface?.messages !== undefined) {
