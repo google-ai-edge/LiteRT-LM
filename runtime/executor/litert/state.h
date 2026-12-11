@@ -80,8 +80,7 @@ class LitertState : public StateInterface {
   absl::StatusOr<std::unique_ptr<StateInterface>> CopyLocalOrRecurrentState()
       const override;
 
-  absl::Status RestoreLocalOrRecurrentState(
-      const StateInterface& other) override;
+  absl::Status RestoreLocalOrRecurrentState(StateInterface& other) override;
 
   // Creates a deep copy of this state with all state buffers backed by host
   // memory (`TensorBufferType::kHostMemory`), preserving allocation policy,

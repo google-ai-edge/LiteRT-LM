@@ -352,9 +352,13 @@ LitertState::CopyLocalOrRecurrentState() const {
     if (!IsLocalOrRecurrentStateBuffer(state_buffer.type)) {
       continue;
     }
+    LITERT_ASSIGN_OR_RETURN(TensorBufferType buffer_type,
+                            state_buffer.buffer.BufferType());
+    const bool to_host = ShouldSnapshotToHostMemory(buffer_type);
     ABSL_ASSIGN_OR_RETURN(
         TensorBuffer buf_copy,
-        CopyTensorBufferToHostMemory(env_, state_buffer.buffer));
+        to_host ? CopyTensorBufferToHostMemory(env_, state_buffer.buffer)
+                : CopyTensorBuffer(env_, state_buffer.buffer));
     local_or_recurrent_state_buffers.insert_or_assign(
         name, StateBuffer{
                   .buffer = std::move(buf_copy),
@@ -372,9 +376,8 @@ LitertState::CopyLocalOrRecurrentState() const {
   return copy;
 }
 
-absl::Status LitertState::RestoreLocalOrRecurrentState(
-    const StateInterface& other) {
-  const auto* other_litert = dynamic_cast<const LitertState*>(&other);
+absl::Status LitertState::RestoreLocalOrRecurrentState(StateInterface& other) {
+  auto* other_litert = dynamic_cast<LitertState*>(&other);
   RET_CHECK(other_litert != nullptr) << "Only support LitertState.";
   if (this == other_litert) {
     return absl::OkStatus();
@@ -384,11 +387,38 @@ absl::Status LitertState::RestoreLocalOrRecurrentState(
   RET_CHECK_EQ(batch_size_, other_litert->batch_size_);
 
   auto& dst_bank = ActiveInputBank();
-  const auto& src_bank = other_litert->ActiveInputBank();
+  auto& src_bank = other_litert->ActiveInputBank();
 
-  for (const auto& [name, src_state_buffer] : src_bank) {
+  for (const auto& [name, _] : src_bank) {
+    RET_CHECK(dst_bank.contains(name)) << "Missing state buffer: " << name;
+  }
+
+  for (auto& [name, src_state_buffer] : src_bank) {
     auto it = dst_bank.find(name);
-    RET_CHECK(it != dst_bank.end()) << "Missing state buffer: " << name;
+    LITERT_ASSIGN_OR_RETURN(TensorBufferType dst_buffer_type,
+                            it->second.buffer.BufferType());
+    LITERT_ASSIGN_OR_RETURN(TensorBufferType src_buffer_type,
+                            src_state_buffer.buffer.BufferType());
+    if (dst_buffer_type == TensorBufferType::kHostMemory &&
+        src_buffer_type == TensorBufferType::kHostMemory) {
+      LITERT_ASSIGN_OR_RETURN(const auto dst_type,
+                              it->second.buffer.TensorType());
+      LITERT_ASSIGN_OR_RETURN(const auto src_type,
+                              src_state_buffer.buffer.TensorType());
+      LITERT_ASSIGN_OR_RETURN(const size_t dst_size, it->second.buffer.Size());
+      LITERT_ASSIGN_OR_RETURN(const size_t src_size,
+                              src_state_buffer.buffer.Size());
+      if (dst_type == src_type && dst_size == src_size) {
+        it->second.buffer = std::move(src_state_buffer.buffer);
+        continue;
+      }
+    }
+    // Restore hardware (GPU/NPU) state buffers in place so live device buffer
+    // handles stay intact (GPU accelerators prepare command buffers bound to
+    // the live handles via `SetNumStepsOfCommandBufferPreparations()`, and NPU
+    // delegates bind hardware buffers directly). When both buffers are on the
+    // same supported GPU backend (e.g. WebGPU), `CopyTensorBufferContents`
+    // performs a device-to-device copy without staging through host memory.
     ABSL_RETURN_IF_ERROR(CopyTensorBufferContents(env_, it->second.buffer,
                                                   src_state_buffer.buffer));
   }
