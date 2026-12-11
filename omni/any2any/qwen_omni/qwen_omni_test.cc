@@ -656,10 +656,19 @@ TEST(QwenOmniFactoryTest,
   EXPECT_EQ(gpu_opts.vocoder_backend, std::nullopt);
   EXPECT_EQ(gpu_opts.llm_gpu_precision, std::nullopt);
   EXPECT_THAT(gpu_opts.vision_gpu_precision,
-              Optional(::litert::GpuOptions::Precision::kFp32));
+              Optional(::litert::GpuOptions::Precision::kFp16WithFp32Accum));
   EXPECT_EQ(gpu_opts.audio_gpu_precision, std::nullopt);
   EXPECT_EQ(gpu_opts.tts_gpu_precision, std::nullopt);
   EXPECT_EQ(gpu_opts.vocoder_gpu_precision, std::nullopt);
+
+  // Legacy `force_fp32_on_gpu` promotes unset `vision_gpu_precision` to FP32.
+  QwenOmniModelConfig fp32_config;
+  fp32_config.force_fp32_on_gpu = true;
+  ASSERT_OK_AND_ASSIGN(
+      const Any2AnyResourceOptions fp32_opts,
+      BuildQwenOmniResourceOptionsForTesting(fp32_config, lm::Backend::GPU));
+  EXPECT_THAT(fp32_opts.vision_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp32));
 
   // Explicit per-component overrides on `config` are preserved on GPU.
   config.vision_backend = lm::Backend::CPU;
@@ -680,6 +689,13 @@ TEST(QwenOmniFactoryTest,
               Optional(::litert::GpuOptions::Precision::kFp16));
   EXPECT_THAT(gpu_override_opts.vision_gpu_precision,
               Optional(::litert::GpuOptions::Precision::kFp16));
+
+  config.vision_gpu_precision = ::litert::GpuOptions::Precision::kFp32;
+  ASSERT_OK_AND_ASSIGN(
+      const Any2AnyResourceOptions fp32_override_opts,
+      BuildQwenOmniResourceOptionsForTesting(config, lm::Backend::GPU));
+  EXPECT_THAT(fp32_override_opts.vision_gpu_precision,
+              Optional(::litert::GpuOptions::Precision::kFp32));
 
   // Explicit fp16_32 for llm_backbone is rejected.
   config.llm_gpu_precision =

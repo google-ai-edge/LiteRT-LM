@@ -15,6 +15,7 @@
 #include "omni/any2any/any2any_session.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -1275,6 +1276,20 @@ TEST(Any2AnyConfigResolutionTest, MiniCpmOPrecisionPrecedenceAndValidation) {
 }
 
 TEST(Any2AnyConfigResolutionTest, QwenOmniPrecisionPrecedenceAndValidation) {
+  // Unset metadata, settings, and CLI flags leave precision overrides unset so
+  // model defaults apply.
+  {
+    lm::proto::Any2AnyMetadata empty_meta;
+    ASSERT_OK_AND_ASSIGN(
+        QwenOmniModelConfig cfg,
+        ResolveQwenOmniConfigForTesting(empty_meta, OmniEngine::Settings{}));
+    EXPECT_EQ(cfg.llm_gpu_precision, std::nullopt);
+    EXPECT_EQ(cfg.vision_gpu_precision, std::nullopt);
+    EXPECT_EQ(cfg.audio_gpu_precision, std::nullopt);
+    EXPECT_EQ(cfg.tts_gpu_precision, std::nullopt);
+    EXPECT_EQ(cfg.vocoder_gpu_precision, std::nullopt);
+  }
+
   lm::proto::Any2AnyMetadata meta;
   auto* qwen = meta.mutable_any2any_model_type()->mutable_qwen_omni();
   qwen->set_llm_gpu_precision("fp16");
@@ -1282,6 +1297,21 @@ TEST(Any2AnyConfigResolutionTest, QwenOmniPrecisionPrecedenceAndValidation) {
   qwen->set_audio_gpu_precision("fp16");
   qwen->set_tts_gpu_precision("fp16");
   qwen->set_vocoder_gpu_precision("fp16");
+
+  // Embedded metadata applies when settings and CLI flags are unset.
+  {
+    OmniEngine::Settings settings;
+    ASSERT_OK_AND_ASSIGN(QwenOmniModelConfig cfg,
+                         ResolveQwenOmniConfigForTesting(meta, settings));
+    EXPECT_THAT(cfg.llm_gpu_precision, Optional(GpuOptions::Precision::kFp16));
+    EXPECT_THAT(cfg.vision_gpu_precision,
+                Optional(GpuOptions::Precision::kFp16));
+    EXPECT_THAT(cfg.audio_gpu_precision,
+                Optional(GpuOptions::Precision::kFp16));
+    EXPECT_THAT(cfg.tts_gpu_precision, Optional(GpuOptions::Precision::kFp16));
+    EXPECT_THAT(cfg.vocoder_gpu_precision,
+                Optional(GpuOptions::Precision::kFp16));
+  }
 
   // Runtime `settings.gpu_precision` overrides embedded metadata across all
   // subgraphs.

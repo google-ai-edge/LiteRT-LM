@@ -100,12 +100,12 @@ absl::StatusOr<Any2AnyResourceOptions> BuildQwenOmniResourceOptions(
       .vocoder_backend = config.vocoder_backend,
       .force_fp32_on_gpu = config.force_fp32_on_gpu,
       .llm_gpu_precision = config.llm_gpu_precision,
-      // Default `vision_encoder` to FP32 on GPU (Qwen2.5-ViT overflows in FP16
-      // and FP16-with-FP32-accum) while keeping the other five subgraphs in
-      // FP16; explicit precision overrides still take precedence.
+      // Default `vision_encoder` to FP16 with FP32 accumulation (`fp16_32`) on
+      // GPU while keeping the other five subgraphs in FP16; explicit precision
+      // overrides still take precedence.
       .vision_gpu_precision = ResolveGpuPrecision(
           config.vision_gpu_precision, /*default_override=*/std::nullopt,
-          config.force_fp32_on_gpu, GpuOptions::Precision::kFp32),
+          config.force_fp32_on_gpu, GpuOptions::Precision::kFp16WithFp32Accum),
       .audio_gpu_precision = config.audio_gpu_precision,
       .tts_gpu_precision = config.tts_gpu_precision,
       .vocoder_gpu_precision = config.vocoder_gpu_precision,

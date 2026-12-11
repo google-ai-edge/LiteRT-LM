@@ -57,9 +57,9 @@ void ApplySessionConfigToQwenOmniConfig(
 // Builds `Any2AnyResourceOptions` for Qwen2.5-Omni. All six subgraphs
 // (`vision_encoder`, `audio_encoder`, `llm_backbone`, `tts_projector`,
 // `tts_decoder`, and `audio_vocoder`) inherit `backend` unless explicitly
-// overridden on `config`, with `vision_encoder` defaulting to FP32 on GPU
-// unless explicitly overridden. Rejects unsupported
-// `llm_gpu_precision = kFp16WithFp32Accum`.
+// overridden on `config`, with `vision_encoder` defaulting to `fp16_32`
+// (`kFp16WithFp32Accum`) on GPU unless explicitly overridden. Rejects
+// unsupported `llm_gpu_precision = kFp16WithFp32Accum`.
 absl::StatusOr<Any2AnyResourceOptions> BuildQwenOmniResourceOptionsForTesting(
     const QwenOmniModelConfig& config, lm::Backend backend);
 
