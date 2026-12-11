@@ -322,6 +322,17 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "stb_resize_test",
+    srcs = ["stb_resize_test.cc"],
+    deps = [
+        ":stb_resize",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+    ],
+)
+
 cc_library(
     name = "stb_image_preprocessor",
     srcs = ["stb_image_preprocessor.cc"],
