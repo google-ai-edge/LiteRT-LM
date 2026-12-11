@@ -594,6 +594,24 @@ http_archive(
     ],
 )
 
+# Perfetto (tracing support used by LiteRT Tensor API safetensor loader). Same version that LiteRT uses.
+http_archive(
+    name = "perfetto",
+    patch_args = ["-p1"],
+    patches = ["@litert//:PATCH.perfetto"],
+    sha256 = "b25023f3281165a1a7d7cde9f3ed2dfcfce022ffd727e77f6589951e0ba6af9a",
+    strip_prefix = "perfetto-53.0",
+    urls = ["https://github.com/google/perfetto/archive/refs/tags/v53.0.tar.gz"],
+)
+
+http_archive(
+    name = "perfetto_cfg",
+    build_file_content = 'exports_files(["perfetto_cfg.bzl"])',
+    sha256 = "b25023f3281165a1a7d7cde9f3ed2dfcfce022ffd727e77f6589951e0ba6af9a",
+    strip_prefix = "perfetto-53.0/bazel/standalone",
+    urls = ["https://github.com/google/perfetto/archive/refs/tags/v53.0.tar.gz"],
+)
+
 http_archive(
     name = "ml_drift",
     repo_mapping = {
