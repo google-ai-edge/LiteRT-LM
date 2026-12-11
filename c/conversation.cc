@@ -402,6 +402,13 @@ LiteRtLmStatusCode litert_lm_conversation_config_set_stream_tool_calls(
   return kLiteRtLmStatusOk;
 }
 
+LiteRtLmStatusCode litert_lm_conversation_config_set_allow_file_paths(
+    LiteRtLmConversationConfig* config, bool allow_file_paths) {
+  LITERT_LM_C_RETURN_IF_NULL(config);
+  config->allow_file_paths = allow_file_paths;
+  return kLiteRtLmStatusOk;
+}
+
 LiteRtLmStatusCode litert_lm_thinking_config_create(
     LiteRtLmThinkingConfig** out_config) {
   LITERT_LM_C_RETURN_IF_NULL(out_config);
@@ -671,6 +678,9 @@ LiteRtLmStatusCode litert_lm_conversation_create(
     }
     if (c_config->thinking_config.has_value()) {
       builder.SetThinkingConfig(*c_config->thinking_config);
+    }
+    if (c_config->allow_file_paths.has_value()) {
+      builder.SetAllowFilePaths(*c_config->allow_file_paths);
     }
     LITERT_LM_C_ASSIGN_OR_RETURN(ConversationConfig config,
                                  builder.Build(*engine->engine));
