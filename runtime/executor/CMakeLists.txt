@@ -241,6 +241,7 @@ target_link_libraries(runtime_executor_llm_executor_base
     LiteRTLM::Runtime::Executor::ExecutorStats
     LiteRTLM::Runtime::Executor::LlmExecutorIoTypes
     LiteRTLM::Runtime::Executor::LlmExecutorSettings
+    LiteRTLM::Support::Util::IoTypes
     LITERTLM_DEPS
 )
 

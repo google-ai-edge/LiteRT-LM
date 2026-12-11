@@ -70,6 +70,7 @@
 #include "runtime/executor/executor_stats.h"
 #include "runtime/executor/litert/state.h"
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
+#include "runtime/executor/llm_executor.h"
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/llm_executor_processed_tokens.h"
 #include "runtime/executor/llm_executor_settings.h"
@@ -2821,10 +2822,11 @@ absl::Status LlmLiteRtCompiledModelExecutorStatic::UpdateExecutorSettings(
   return absl::OkStatus();
 }
 
-absl::Status
-LlmLiteRtCompiledModelExecutorStatic::CheckDraftVerificationSupport() const {
+absl::StatusOr<LlmExecutorProperties>
+LlmLiteRtCompiledModelExecutorStatic::GetLlmExecutorProperties() const {
   RET_CHECK(draft_verifier_ != nullptr);
-  return draft_verifier_->CheckSupport();
+  return LlmExecutorProperties{.supports_draft_verification =
+                                   draft_verifier_->IsSupported()};
 }
 
 absl::StatusOr<DraftVerificationResult>
@@ -2833,7 +2835,8 @@ LlmLiteRtCompiledModelExecutorStatic::VerifyDraft(
     const ExecutorDecodeParams& decode_params) {
 
   // Checks everything that can fail before any state changes.
-  ABSL_RETURN_IF_ERROR(CheckDraftVerificationSupport());
+  RET_CHECK(draft_verifier_ != nullptr);
+  ABSL_RETURN_IF_ERROR(draft_verifier_->CheckSupport());
   if (llm_context_->runtime_config().output_heads.value_or(1) != 1) {
     return absl::FailedPreconditionError(
         "Draft verification supports a single output candidate only.");

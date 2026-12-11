@@ -191,6 +191,11 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
     return "LiteRT NPU Compiled Model";
   }
 
+  absl::StatusOr<LlmExecutorProperties> GetLlmExecutorProperties()
+      const override {
+    return LlmExecutorProperties{};
+  }
+
   // Set the current step of the executor.
   absl::Status SetCurrentStep(int new_step) override;
 

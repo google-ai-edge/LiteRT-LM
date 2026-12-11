@@ -145,6 +145,8 @@ class MockEngine : public Engine {
               GetAudioExecutorProperties, (), (const, override));
   MOCK_METHOD(absl::StatusOr<VisionExecutorProperties>,
               GetVisionExecutorProperties, (), (const, override));
+  MOCK_METHOD(absl::StatusOr<LlmExecutorProperties>, GetLlmExecutorProperties,
+              (), (const, override));
   MOCK_METHOD(absl::StatusOr<std::unique_ptr<SessionInterface>>, CreateSession,
               (const SessionConfig& session_config), (override));
   MOCK_METHOD(absl::Status, WaitUntilDone, (absl::Duration timeout),

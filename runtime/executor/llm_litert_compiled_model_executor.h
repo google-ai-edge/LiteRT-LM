@@ -120,6 +120,11 @@ class LlmLiteRtCompiledModelExecutorBase : public LlmExecutor {
     return "LiteRT Compiled Model";
   }
 
+  absl::StatusOr<LlmExecutorProperties> GetLlmExecutorProperties()
+      const override {
+    return LlmExecutorProperties{};
+  }
+
   // Gets the executor settings.
   absl::StatusOr<LlmExecutorSettings> GetExecutorSettings() const override {
     return executor_settings_;
@@ -700,7 +705,8 @@ class LlmLiteRtCompiledModelExecutorStatic
   absl::Status UpdateExecutorSettings(
       const LlmExecutorSettings& executor_settings) override;
 
-  absl::Status CheckDraftVerificationSupport() const override;
+  absl::StatusOr<LlmExecutorProperties> GetLlmExecutorProperties()
+      const override;
 
   absl::StatusOr<DraftVerificationResult> VerifyDraft(
       absl::Span<const int> draft_token_ids,

@@ -61,6 +61,7 @@
 #include "runtime/components/sampler_params_util.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/executor_stats.h"
+#include "runtime/executor/llm_executor_base.h"
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_litert_compiled_model_executor.h"
@@ -487,14 +488,11 @@ TEST_P(FakeLmExecutorTest, DecodeUntilTheContextFillsTheKvCache) {
       DecodeAndExpectFakeLmTokens(/*num_steps=*/kFakeLmContextSize - 10));
 }
 
-TEST_P(FakeLmExecutorTest, ChecksDraftVerificationSupport) {
-  if (GetParam().supports_draft_verification) {
-    EXPECT_OK(executor_->CheckDraftVerificationSupport());
-  } else {
-    EXPECT_THAT(executor_->CheckDraftVerificationSupport(),
-                StatusIs(absl::StatusCode::kFailedPrecondition,
-                         HasSubstr(GetParam().why_no_draft_verification)));
-  }
+TEST_P(FakeLmExecutorTest, ReportsDraftVerificationInExecutorProperties) {
+  EXPECT_THAT(executor_->GetLlmExecutorProperties(),
+              IsOkAndHolds(LlmExecutorProperties{
+                  .supports_draft_verification =
+                      GetParam().supports_draft_verification}));
 }
 
 // A verify pass would change a recurrent state for the draft tokens that it
@@ -510,7 +508,8 @@ TEST_P(FakeLmExecutorTest, DoesNotVerifyDraftsWithoutSupport) {
   draft[1] = (draft[1] + 1) % kFakeLmVocabSize;
 
   EXPECT_THAT(executor_->VerifyDraft(draft, ExecutorDecodeParams()),
-              StatusIs(absl::StatusCode::kFailedPrecondition));
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr(GetParam().why_no_draft_verification)));
 
   ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/3));
 }
@@ -520,8 +519,9 @@ TEST_P(FakeLmExecutorTest, DraftVerificationNeedsASelectedVerifySignature) {
   // The executor works, but can't verify drafts.
   ASSERT_OK(Prefill({3, 1, 4}));
   DecodeAndExpectFakeLmTokens(/*num_steps=*/1);
-  EXPECT_THAT(executor_->CheckDraftVerificationSupport(),
-              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(executor_->GetLlmExecutorProperties(),
+              IsOkAndHolds(
+                  LlmExecutorProperties{.supports_draft_verification = false}));
   EXPECT_THAT(
       executor_->VerifyDraft(FakeLmContinuation(2), ExecutorDecodeParams()),
       StatusIs(absl::StatusCode::kFailedPrecondition));

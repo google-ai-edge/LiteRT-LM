@@ -636,6 +636,23 @@ TEST(AudioExecutorPropertiesTest, OperatorOutput) {
   EXPECT_THAT(ss.str(), ContainsRegex("audio_shrink_factor: 8"));
 }
 
+TEST(LlmExecutorPropertiesTest, OperatorOutput) {
+  LlmExecutorProperties properties;
+  properties.supports_draft_verification = true;
+
+  std::stringstream ss;
+  ss << properties;
+  EXPECT_THAT(ss.str(), ContainsRegex("supports_draft_verification: 1"));
+}
+
+TEST(LlmExecutorPropertiesTest, OperatorOutputDefault) {
+  LlmExecutorProperties properties;
+
+  std::stringstream ss;
+  ss << properties;
+  EXPECT_THAT(ss.str(), ContainsRegex("supports_draft_verification: 0"));
+}
+
 TEST(BenchmarkInfoTest, SetAndGetMaxNumTokens) {
   BenchmarkInfo benchmark_info((proto::BenchmarkParams()));
   EXPECT_EQ(benchmark_info.GetMaxNumTokens(), 0);

@@ -85,9 +85,12 @@ class FakeLlmExecutor : public LlmExecutor {
   absl::StatusOr<::litert::TensorBuffer> DecodeLogits(
       const ExecutorInputs& inputs) override;
 
-  // Returns the status set with `SetDraftVerificationSupport()`, or else the
-  // default of `LlmExecutor`.
-  absl::Status CheckDraftVerificationSupport() const override;
+  // Returns the properties set with `SetLlmExecutorProperties()`, or default
+  // `LlmExecutorProperties` (with draft verification unsupported).
+  absl::StatusOr<LlmExecutorProperties> GetLlmExecutorProperties()
+      const override {
+    return llm_executor_properties_;
+  }
 
   // Verifies the draft against the decode tokens, which stand for the tokens
   // that the model predicts: accepts the longest prefix of the draft that the
@@ -196,10 +199,11 @@ class FakeLlmExecutor : public LlmExecutor {
     decode_logits_options_ = options;
   }
 
-  // Sets the status that `CheckDraftVerificationSupport()` returns, e.g. OK to
-  // let the executor verify drafts.
-  void SetDraftVerificationSupport(absl::Status status) {
-    draft_verification_support_ = std::move(status);
+  // Sets the properties (or error status) returned by
+  // `GetLlmExecutorProperties()`.
+  void SetLlmExecutorProperties(
+      absl::StatusOr<LlmExecutorProperties> properties) {
+    llm_executor_properties_ = std::move(properties);
   }
 
   // Returns the drafts that `VerifyDraft()` received.
@@ -265,8 +269,9 @@ class FakeLlmExecutor : public LlmExecutor {
 
   SpeculativeDecodingConfig last_decode_speculative_decoding_config_;
 
-  // The status that `CheckDraftVerificationSupport()` returns, if set.
-  std::optional<absl::Status> draft_verification_support_;
+  // The properties (or error status) returned by `GetLlmExecutorProperties()`.
+  absl::StatusOr<LlmExecutorProperties> llm_executor_properties_ =
+      LlmExecutorProperties{};
   // The drafts that `VerifyDraft()` received.
   std::vector<std::vector<int>> verified_drafts_;
 
