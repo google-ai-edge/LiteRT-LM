@@ -27,6 +27,7 @@ import {Mutex} from './mutex.js';
 import {withModelAssets} from './stream_utils.js';
 import {Backend, EmbeddingEngine as WasmEmbeddingEngine, InputOverflowStrategy, unwrapWasmResult, WasmEmbeddingOptions} from './wasm_binding_types.js';
 import {consumeEmscriptenVectorToArray} from './wasm_utils.js';
+import {assertWebGpuDeviceAlive, maybeWrapWebGpuDeviceLostError, usesWebGpuBackend} from './webgpu_device.js';
 
 export {
   InputOverflowStrategy,
@@ -134,12 +135,14 @@ const CLOSED_MESSAGE = 'EmbeddingEngine is closed.';
 export class EmbeddingEngine {
   readonly settings: Omit<EmbeddingEngineConfig, keyof ModelLoadSettings>;
   private isClosed = false;
+  private readonly webGpuDevice?: GPUDevice;
   private readonly mutex = new Mutex();
 
   private constructor(
       private readonly engine: WasmEmbeddingEngine,
       settings: EmbeddingEngineConfig,
       private readonly deleteCallback: () => void,
+      webGpuDevice?: GPUDevice,
   ) {
     const {
       modelCache: _modelCache,
@@ -149,6 +152,10 @@ export class EmbeddingEngine {
       ...storedSettings
     } = settings;
     this.settings = storedSettings;
+    const usesGpu = usesWebGpuBackend(settings.backend) ||
+        usesWebGpuBackend(settings.visionBackend) ||
+        usesWebGpuBackend(settings.audioBackend);
+    this.webGpuDevice = usesGpu ? webGpuDevice : undefined;
   }
 
   static async create(settings: EmbeddingEngineConfig):
@@ -162,9 +169,19 @@ export class EmbeddingEngine {
       resolveModelInput(settings.model, settings.backend, settings.signal),
     ]);
     settings.signal?.throwIfAborted();
-    return runExclusiveEngineCreation(
-        litertlm.liteRtLmWasm,
-        () => EmbeddingEngine.createExclusive(litertlm, settings, model));
+    let webGpuDevice: GPUDevice|undefined;
+    try {
+      return await runExclusiveEngineCreation(
+          litertlm.liteRtLmWasm,
+          () => EmbeddingEngine.createExclusive(
+              litertlm, settings, model, (device) => {
+                webGpuDevice = device;
+              }));
+    } catch (e) {
+      // Report an abort as such, rather than as the read error it causes.
+      settings.signal?.throwIfAborted();
+      throw await maybeWrapWebGpuDeviceLostError(webGpuDevice, e);
+    }
   }
 
   /**
@@ -173,17 +190,22 @@ export class EmbeddingEngine {
    */
   private static async createExclusive(
       litertlm: LiteRtLm, settings: EmbeddingEngineConfig,
-      model: EngineModelInput): Promise<EmbeddingEngine> {
+      model: EngineModelInput,
+      onWebGpuDevice: (device: GPUDevice) => void): Promise<EmbeddingEngine> {
     settings.signal?.throwIfAborted();
     const wasm = litertlm.liteRtLmWasm;
     const backend = settings.backend ?? Backend.GPU;
     settings = {...settings, backend};
 
-    if (backend === Backend.GPU || backend === Backend.GPU_ARTISAN ||
-        settings.visionBackend === Backend.GPU ||
-        settings.audioBackend === Backend.GPU) {
-      await litertlm.setupDefaultWebGpuDevice(
-          {identifyGpuWithWebGl: settings.identifyGpuWithWebGl});
+    const webGpuDeviceOptions = {
+      identifyGpuWithWebGl: settings.identifyGpuWithWebGl,
+    };
+    let webGpuDevice: GPUDevice|undefined;
+    if (usesWebGpuBackend(backend) ||
+        usesWebGpuBackend(settings.visionBackend) ||
+        usesWebGpuBackend(settings.audioBackend)) {
+      webGpuDevice = await litertlm.ensureWebGpuDevice(webGpuDeviceOptions);
+      onWebGpuDevice(webGpuDevice);
     }
 
     const cleanup = new Cleanup();
@@ -214,6 +236,11 @@ export class EmbeddingEngine {
                                         .getBackend()
                                         .value;
             model.checkBackend(resolvedBackend);
+            if (!webGpuDevice && usesWebGpuBackend(resolvedBackend)) {
+              webGpuDevice =
+                  await litertlm.ensureWebGpuDevice(webGpuDeviceOptions);
+              onWebGpuDevice(webGpuDevice);
+            }
             // Report the backend the engine uses, like `Engine.settings` does.
             settings = {...settings, backend: resolvedBackend};
 
@@ -231,11 +258,9 @@ export class EmbeddingEngine {
           });
       settings.signal?.throwIfAborted();
       return new EmbeddingEngine(
-          engine, settings, () => cleanup.run());
+          engine, settings, () => cleanup.run(), webGpuDevice);
     } catch (e) {
       cleanup.run();
-      // Report an abort as such, rather than as the read error it causes.
-      settings.signal?.throwIfAborted();
       throw e;
     }
   }
@@ -247,21 +272,34 @@ export class EmbeddingEngine {
     if (this.isClosed) {
       throw new Error(CLOSED_MESSAGE);
     }
+    assertWebGpuDeviceAlive(this.webGpuDevice);
     const normalized = await normalizeInput(input);
-    return this.mutex.acquireAndRun(async () => {
-      if (this.isClosed) {
-        throw new Error(CLOSED_MESSAGE);
+    let shouldWrapDeviceLoss = false;
+    try {
+      return await this.mutex.acquireAndRun(async () => {
+        if (this.isClosed) {
+          throw new Error(CLOSED_MESSAGE);
+        }
+        assertWebGpuDeviceAlive(this.webGpuDevice);
+        shouldWrapDeviceLoss = true;
+        const wasmResponse =
+            unwrapWasmResult(await this.engine.computeEmbedding(
+                normalized, toWasmEmbeddingOptions(options)));
+        const embedding =
+            consumeEmscriptenVectorToArray(wasmResponse.embedding);
+        return {
+          embedding,
+          inputLength: wasmResponse.inputLength,
+          truncatedLength: wasmResponse.truncatedLength,
+          numChunks: wasmResponse.numChunks,
+        };
+      });
+    } catch (e) {
+      if (shouldWrapDeviceLoss) {
+        throw await maybeWrapWebGpuDeviceLostError(this.webGpuDevice, e);
       }
-      const wasmResponse = unwrapWasmResult(await this.engine.computeEmbedding(
-          normalized, toWasmEmbeddingOptions(options)));
-      const embedding = consumeEmscriptenVectorToArray(wasmResponse.embedding);
-      return {
-        embedding,
-        inputLength: wasmResponse.inputLength,
-        truncatedLength: wasmResponse.truncatedLength,
-        numChunks: wasmResponse.numChunks,
-      };
-    });
+      throw e;
+    }
   }
 
   async computeEmbeddingBatch(
@@ -271,33 +309,44 @@ export class EmbeddingEngine {
     if (this.isClosed) {
       throw new Error(CLOSED_MESSAGE);
     }
+    assertWebGpuDeviceAlive(this.webGpuDevice);
     const normalizedBatch = await Promise.all(inputs.map(normalizeInput));
-    return this.mutex.acquireAndRun(async () => {
-      if (this.isClosed) {
-        throw new Error(CLOSED_MESSAGE);
-      }
-      const wasmResponses =
-          unwrapWasmResult(await this.engine.computeEmbeddingBatch(
-              normalizedBatch, toWasmEmbeddingOptions(options)));
-      try {
-        const responses: EmbeddingResponse[] = [];
-        const count = wasmResponses.size();
-        for (let i = 0; i < count; i++) {
-          const wasmResp = wasmResponses.get(i);
-          const embedding =
-              consumeEmscriptenVectorToArray(wasmResp.embedding);
-          responses.push({
-            embedding,
-            inputLength: wasmResp.inputLength,
-            truncatedLength: wasmResp.truncatedLength,
-            numChunks: wasmResp.numChunks,
-          });
+    let shouldWrapDeviceLoss = false;
+    try {
+      return await this.mutex.acquireAndRun(async () => {
+        if (this.isClosed) {
+          throw new Error(CLOSED_MESSAGE);
         }
-        return responses;
-      } finally {
-        wasmResponses.delete();
+        assertWebGpuDeviceAlive(this.webGpuDevice);
+        shouldWrapDeviceLoss = true;
+        const wasmResponses =
+            unwrapWasmResult(await this.engine.computeEmbeddingBatch(
+                normalizedBatch, toWasmEmbeddingOptions(options)));
+        try {
+          const responses: EmbeddingResponse[] = [];
+          const count = wasmResponses.size();
+          for (let i = 0; i < count; i++) {
+            const wasmResp = wasmResponses.get(i);
+            const embedding =
+                consumeEmscriptenVectorToArray(wasmResp.embedding);
+            responses.push({
+              embedding,
+              inputLength: wasmResp.inputLength,
+              truncatedLength: wasmResp.truncatedLength,
+              numChunks: wasmResp.numChunks,
+            });
+          }
+          return responses;
+        } finally {
+          wasmResponses.delete();
+        }
+      });
+    } catch (e) {
+      if (shouldWrapDeviceLoss) {
+        throw await maybeWrapWebGpuDeviceLostError(this.webGpuDevice, e);
       }
-    });
+      throw e;
+    }
   }
 
   /**

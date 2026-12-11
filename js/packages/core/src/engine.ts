@@ -29,6 +29,7 @@ import {SessionConfig, sessionConfigToWasmSessionConfig} from './session_config.
 import {withModelAssets} from './stream_utils.js';
 import {normalizeTools} from './tool_calling.js';
 import {Backend, Conversation as WasmConversation, ConversationConfig as WasmConversationConfig, Engine as WasmEngine, LiteRtLmWasm, SessionConfig as WasmSessionConfig, unwrapWasmResult, WasmResult} from './wasm_binding_types.js';
+import {assertWebGpuDeviceAlive, maybeWrapWebGpuDeviceLostError, usesWebGpuBackend} from './webgpu_device.js';
 
 const CLOSED_MESSAGE = 'Engine is closed.';
 
@@ -38,6 +39,7 @@ const CLOSED_MESSAGE = 'Engine is closed.';
 export class Engine {
   readonly settings: ResolvedEngineConfig;
   private isClosed = false;
+  private readonly webGpuDevice?: GPUDevice;
   private mutexes = {
     executor: new Mutex(),
   };
@@ -47,6 +49,7 @@ export class Engine {
       private readonly engine: WasmEngine,
       modelSource: EngineConfig['model'],
       private readonly deleteCallback: () => void,
+      webGpuDevice?: GPUDevice,
   ) {
     const wasmEngineSettings = engine.getEngineSettings();
     const settingsWithoutModel =
@@ -56,6 +59,11 @@ export class Engine {
       model: modelSource,
     };
     wasmEngineSettings.delete();
+    const usesGpu = usesWebGpuBackend(this.settings.backend) ||
+        usesWebGpuBackend(this.settings.samplerBackend) ||
+        usesWebGpuBackend(this.settings.visionBackend) ||
+        usesWebGpuBackend(this.settings.audioBackend);
+    this.webGpuDevice = usesGpu ? webGpuDevice : undefined;
   }
 
   static async create(engineConfig: EngineConfig, inputPromptAsHint = ''):
@@ -70,10 +78,19 @@ export class Engine {
           engineConfig.model, engineConfig.backend, engineConfig.signal),
     ]);
     engineConfig.signal?.throwIfAborted();
-    return runExclusiveEngineCreation(
-        litertlm.liteRtLmWasm,
-        () => Engine.createExclusive(
-            litertlm, engineConfig, model, inputPromptAsHint));
+    let webGpuDevice: GPUDevice|undefined;
+    try {
+      return await runExclusiveEngineCreation(
+          litertlm.liteRtLmWasm,
+          () => Engine.createExclusive(
+              litertlm, engineConfig, model, inputPromptAsHint, (device) => {
+                webGpuDevice = device;
+              }));
+    } catch (e) {
+      // Report an abort as such, rather than as the read error it causes.
+      engineConfig.signal?.throwIfAborted();
+      throw await maybeWrapWebGpuDeviceLostError(webGpuDevice, e);
+    }
   }
 
   /**
@@ -82,7 +99,8 @@ export class Engine {
    */
   private static async createExclusive(
       litertlm: LiteRtLm, engineSettings: EngineConfig,
-      model: EngineModelInput, inputPromptAsHint: string): Promise<Engine> {
+      model: EngineModelInput, inputPromptAsHint: string,
+      onWebGpuDevice: (device: GPUDevice) => void): Promise<Engine> {
     engineSettings.signal?.throwIfAborted();
     const wasm = litertlm.liteRtLmWasm;
     // Default to GPU if not specified.
@@ -92,12 +110,14 @@ export class Engine {
     const samplerBackend = engineSettings.samplerBackend;
     const visionBackend = engineSettings.visionBackend;
     const audioBackend = engineSettings.audioBackend;
-    if (backend === Backend.GPU || backend === Backend.GPU_ARTISAN ||
-        samplerBackend === Backend.GPU ||
-        samplerBackend === Backend.GPU_ARTISAN ||
-        visionBackend === Backend.GPU || audioBackend === Backend.GPU) {
-      await litertlm.setupDefaultWebGpuDevice(
-          {identifyGpuWithWebGl: engineSettings.identifyGpuWithWebGl});
+    const webGpuDeviceOptions = {
+      identifyGpuWithWebGl: engineSettings.identifyGpuWithWebGl,
+    };
+    let webGpuDevice: GPUDevice|undefined;
+    if (usesWebGpuBackend(backend) || usesWebGpuBackend(samplerBackend) ||
+        usesWebGpuBackend(visionBackend) || usesWebGpuBackend(audioBackend)) {
+      webGpuDevice = await litertlm.ensureWebGpuDevice(webGpuDeviceOptions);
+      onWebGpuDevice(webGpuDevice);
     }
 
     const cleanup = new Cleanup();
@@ -156,6 +176,11 @@ export class Engine {
                                         .getBackend()
                                         .value;
             model.checkBackend(resolvedBackend);
+            if (!webGpuDevice && usesWebGpuBackend(resolvedBackend)) {
+              webGpuDevice =
+                  await litertlm.ensureWebGpuDevice(webGpuDeviceOptions);
+              onWebGpuDevice(webGpuDevice);
+            }
 
             fillWasmEngineSettingsFromEngineConfig(
                 wasmEngineSettings, engineSettings, resolvedBackend, wasm);
@@ -176,11 +201,10 @@ export class Engine {
           });
       engineSettings.signal?.throwIfAborted();
       return new Engine(
-          wasm, engine, engineSettings.model, () => cleanup.run());
+          wasm, engine, engineSettings.model, () => cleanup.run(),
+          webGpuDevice);
     } catch (e) {
       cleanup.run();
-      // Report an abort as such, rather than as the read error it causes.
-      engineSettings.signal?.throwIfAborted();
       throw e;
     }
   }
@@ -203,69 +227,103 @@ export class Engine {
   }
 
   async createSession(sessionConfig: SessionConfig = {}): Promise<Session> {
-    return this.mutexes.executor.acquireAndRun(() => {
-      if (this.isClosed) {
-        throw new Error(CLOSED_MESSAGE);
+    if (this.isClosed) {
+      throw new Error(CLOSED_MESSAGE);
+    }
+    assertWebGpuDeviceAlive(this.webGpuDevice);
+    let shouldWrapDeviceLoss = false;
+    try {
+      return await this.mutexes.executor.acquireAndRun(() => {
+        if (this.isClosed) {
+          throw new Error(CLOSED_MESSAGE);
+        }
+        assertWebGpuDeviceAlive(this.webGpuDevice);
+        const wasmSessionConfig = sessionConfigToWasmSessionConfig(
+            this.withDefaultModalities(sessionConfig), this.wasm);
+        try {
+          shouldWrapDeviceLoss = true;
+          const wasmSession = this.engine.createSession(wasmSessionConfig);
+          return new Session(
+              unwrapWasmResult(wasmSession), this.mutexes, this.webGpuDevice);
+        } finally {
+          wasmSessionConfig.delete();
+        }
+      });
+    } catch (e) {
+      if (shouldWrapDeviceLoss) {
+        throw await maybeWrapWebGpuDeviceLostError(this.webGpuDevice, e);
       }
-      const wasmSessionConfig = sessionConfigToWasmSessionConfig(
-          this.withDefaultModalities(sessionConfig), this.wasm);
-
-      const wasmSession = this.engine.createSession(wasmSessionConfig);
-      wasmSessionConfig.delete();
-      return new Session(unwrapWasmResult(wasmSession), this.mutexes);
-    });
+      throw e;
+    }
   }
 
   async createConversation(config?: ConversationConfig): Promise<Conversation> {
+    if (this.isClosed) {
+      throw new Error(CLOSED_MESSAGE);
+    }
+    assertWebGpuDeviceAlive(this.webGpuDevice);
     if (!config &&
         (this.settings.visionBackend !== undefined ||
          this.settings.audioBackend !== undefined)) {
       // A custom config is needed to enable the vision and audio modalities.
       config = {};
     }
-    return this.mutexes.executor.acquireAndRun(async () => {
-      if (this.isClosed) {
-        throw new Error(CLOSED_MESSAGE);
-      }
-      let wasmConfigResult: WasmResult<WasmConversationConfig>;
-      let wasmSessionConfig: WasmSessionConfig|undefined;
-      let toolOptions: ConversationToolOptions|undefined;
-
-      if (config) {
-        const resolvedSessionConfig = resolveConversationSessionConfig(config);
-        const resolvedTools = resolveConversationTools(config);
-        toolOptions = resolvedTools.toolOptions;
-        const preface =
-            resolveConversationPreface(config, resolvedTools.declarations);
-        wasmSessionConfig = sessionConfigToWasmSessionConfig(
-            this.withDefaultModalities(resolvedSessionConfig), this.wasm);
-        const prefaceJson = preface ? JSON.stringify(preface) : '';
-        wasmConfigResult = this.wasm.ConversationConfig.createCustom(
-            this.engine, wasmSessionConfig, config.enableConstrainedDecoding,
-            config.prefillPrefaceOnInit, config.filterChannelContentFromKvCache,
-            prefaceJson);
-      } else {
-        wasmConfigResult =
-            this.wasm.ConversationConfig.createDefault(this.engine);
-      }
-
-      let wasmConversation: WasmConversation;
-      try {
-        const wasmConfig = unwrapWasmResult(wasmConfigResult);
-        try {
-          wasmConversation = unwrapWasmResult(
-              await this.wasm.Conversation.create(this.engine, wasmConfig));
-        } finally {
-          wasmConfig.delete();
+    let shouldWrapDeviceLoss = false;
+    try {
+      return await this.mutexes.executor.acquireAndRun(async () => {
+        if (this.isClosed) {
+          throw new Error(CLOSED_MESSAGE);
         }
-      } finally {
-        wasmSessionConfig?.delete();
-      }
+        assertWebGpuDeviceAlive(this.webGpuDevice);
+        let wasmConfigResult: WasmResult<WasmConversationConfig>;
+        let wasmSessionConfig: WasmSessionConfig|undefined;
+        let toolOptions: ConversationToolOptions|undefined;
 
-      return new Conversation(
-          wasmConversation, this.engine, this.mutexes,
-          this.settings.maxVisionTokensPerImage ?? 0, toolOptions);
-    });
+        if (config) {
+          const resolvedSessionConfig =
+              resolveConversationSessionConfig(config);
+          const resolvedTools = resolveConversationTools(config);
+          toolOptions = resolvedTools.toolOptions;
+          const preface =
+              resolveConversationPreface(config, resolvedTools.declarations);
+          wasmSessionConfig = sessionConfigToWasmSessionConfig(
+              this.withDefaultModalities(resolvedSessionConfig), this.wasm);
+          const prefaceJson = preface ? JSON.stringify(preface) : '';
+          shouldWrapDeviceLoss = true;
+          wasmConfigResult = this.wasm.ConversationConfig.createCustom(
+              this.engine, wasmSessionConfig, config.enableConstrainedDecoding,
+              config.prefillPrefaceOnInit,
+              config.filterChannelContentFromKvCache, prefaceJson);
+        } else {
+          shouldWrapDeviceLoss = true;
+          wasmConfigResult =
+              this.wasm.ConversationConfig.createDefault(this.engine);
+        }
+
+        let wasmConversation: WasmConversation;
+        try {
+          const wasmConfig = unwrapWasmResult(wasmConfigResult);
+          try {
+            wasmConversation = unwrapWasmResult(
+                await this.wasm.Conversation.create(this.engine, wasmConfig));
+          } finally {
+            wasmConfig.delete();
+          }
+        } finally {
+          wasmSessionConfig?.delete();
+        }
+
+        return new Conversation(
+            wasmConversation, this.engine, this.mutexes,
+            this.settings.maxVisionTokensPerImage ?? 0, toolOptions,
+            this.webGpuDevice);
+      });
+    } catch (e) {
+      if (shouldWrapDeviceLoss) {
+        throw await maybeWrapWebGpuDeviceLostError(this.webGpuDevice, e);
+      }
+      throw e;
+    }
   }
 
   /** Closes the engine and releases its native resources. Idempotent. */

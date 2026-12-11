@@ -22,6 +22,7 @@ import {ChatInterface} from './orchestration/chat_interface.js';
 import {createRecurringToolCallLimitError, DEFAULT_RECURRING_TOOL_CALL_LIMIT, ToolCallBatch} from './tool_calling.js';
 import {JsonValue} from './types.js';
 import {BenchmarkInfo, Conversation as WasmConversation, Engine as WasmEngine, unwrapWasmResult, WasmError} from './wasm_binding_types.js';
+import {assertWebGpuDeviceAlive, getWebGpuDeviceLostInfo, maybeWrapWebGpuDeviceLostError, WebGpuDeviceLostError} from './webgpu_device.js';
 
 const BUSY_MESSAGE =
     'Conversation is busy. A generation is already in progress.';
@@ -59,7 +60,8 @@ export class Conversation implements ChatInterface {
        * selected vision encoder signatures. 0 means no budget.
        */
       private readonly visualTokenBudget = 0,
-      private readonly toolOptions?: ConversationToolOptions) {}
+      private readonly toolOptions?: ConversationToolOptions,
+      private readonly webGpuDevice?: GPUDevice) {}
 
   private get automaticToolCalling(): boolean {
     return this.toolOptions?.automaticToolCalling ?? false;
@@ -67,17 +69,27 @@ export class Conversation implements ChatInterface {
 
   private async sendMessageOnce(message: MessageLike): Promise<Message> {
     const {json, blobs} = await serializeMessage(message);
-    return await this.mutexes.executor.acquireAndRun(async () => {
-      if (this.isClosed) {
-        throw new Error(CLOSED_MESSAGE);
+    let shouldWrapDeviceLoss = false;
+    try {
+      return await this.mutexes.executor.acquireAndRun(async () => {
+        if (this.isClosed) {
+          throw new Error(CLOSED_MESSAGE);
+        }
+        if (this.isCancelled) {
+          throw new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED);
+        }
+        assertWebGpuDeviceAlive(this.webGpuDevice);
+        shouldWrapDeviceLoss = true;
+        const resultStr = unwrapWasmResult(await this.conversation.sendMessage(
+            json, blobs, this.visualTokenBudget));
+        return JSON.parse(resultStr) as Message;
+      });
+    } catch (e) {
+      if (shouldWrapDeviceLoss) {
+        throw await maybeWrapWebGpuDeviceLostError(this.webGpuDevice, e);
       }
-      if (this.isCancelled) {
-        throw new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED);
-      }
-      const resultStr = unwrapWasmResult(await this.conversation.sendMessage(
-          json, blobs, this.visualTokenBudget));
-      return JSON.parse(resultStr) as Message;
-    });
+      throw e;
+    }
   }
 
   private async executeToolCalls(toolCalls: ToolCall[]):
@@ -106,6 +118,7 @@ export class Conversation implements ChatInterface {
     if (this.isBusy) {
       throw new Error(BUSY_MESSAGE);
     }
+    assertWebGpuDeviceAlive(this.webGpuDevice);
     this.isBusy = true;
     try {
       if (!this.automaticToolCalling) {
@@ -179,7 +192,9 @@ export class Conversation implements ChatInterface {
     let hasErrored = false;
     return new ReadableStream<Message>({
       start: (controller) => {
+        let shouldWrapDeviceLoss = false;
         const executeGeneration = async(): Promise<void> => {
+          assertWebGpuDeviceAlive(this.webGpuDevice);
           let currentMessage = message;
           const limit = DEFAULT_RECURRING_TOOL_CALL_LIMIT;
           let iteration = 0;
@@ -203,6 +218,8 @@ export class Conversation implements ChatInterface {
                 throw new LiteRtLmError(
                     CANCELLED_MESSAGE, StatusCode.CANCELLED);
               }
+              assertWebGpuDeviceAlive(this.webGpuDevice);
+              shouldWrapDeviceLoss = true;
               unwrapWasmResult(await this.conversation.sendMessageAsync(
                   json, blobs,
                   (chunk: string|null, isDone: boolean,
@@ -211,7 +228,23 @@ export class Conversation implements ChatInterface {
                     if (error) {
                       hasErrored = true;
                       this.isBusy = false;
-                      controller.error(wrapWasmError(error));
+                      const originalError = wrapWasmError(error);
+                      const lostInfo =
+                          getWebGpuDeviceLostInfo(this.webGpuDevice);
+                      if (lostInfo) {
+                        controller.error(new WebGpuDeviceLostError(
+                            lostInfo, {cause: originalError}));
+                      } else if (this.webGpuDevice) {
+                        void maybeWrapWebGpuDeviceLostError(
+                            this.webGpuDevice, originalError)
+                            .then((wrapped) => {
+                              if (!isStreamCancelled) {
+                                controller.error(wrapped);
+                              }
+                            });
+                      } else {
+                        controller.error(originalError);
+                      }
                       return;
                     }
                     if (!chunk) return;
@@ -244,6 +277,7 @@ export class Conversation implements ChatInterface {
               // waitUntilDone to start the execution concurrently while holding
               // the mutex lock.
               unwrapWasmResult(await this.engine.waitUntilDone());
+              shouldWrapDeviceLoss = false;
             });
 
             if (isStreamCancelled || hasErrored) return;
@@ -296,11 +330,16 @@ export class Conversation implements ChatInterface {
           }
         };
 
-        executeGeneration().catch((e) => {
+        executeGeneration().catch(async (e) => {
           if (isStreamCancelled || hasErrored) return;
           hasErrored = true;
           this.isBusy = false;
-          controller.error(e);
+          const wrapped = shouldWrapDeviceLoss ?
+              await maybeWrapWebGpuDeviceLostError(this.webGpuDevice, e) :
+              e;
+          if (!isStreamCancelled) {
+            controller.error(wrapped);
+          }
         });
       },
       cancel: () => {
@@ -456,21 +495,32 @@ export class Conversation implements ChatInterface {
     if (this.isBusy) {
       throw new Error(BUSY_MESSAGE);
     }
+    assertWebGpuDeviceAlive(this.webGpuDevice);
     this.isBusy = true;
     try {
-      return await this.mutexes.executor.acquireAndRun(() => {
-        if (this.isClosed) {
-          throw new Error(CLOSED_MESSAGE);
+      let shouldWrapDeviceLoss = false;
+      try {
+        return await this.mutexes.executor.acquireAndRun(() => {
+          if (this.isClosed) {
+            throw new Error(CLOSED_MESSAGE);
+          }
+          if (this.isCancelled) {
+            throw new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED);
+          }
+          assertWebGpuDeviceAlive(this.webGpuDevice);
+          shouldWrapDeviceLoss = true;
+          const wasmClonedConversation =
+              unwrapWasmResult(this.conversation.clone());
+          return new Conversation(
+              wasmClonedConversation, this.engine, this.mutexes,
+              this.visualTokenBudget, this.toolOptions, this.webGpuDevice);
+        });
+      } catch (e) {
+        if (shouldWrapDeviceLoss) {
+          throw await maybeWrapWebGpuDeviceLostError(this.webGpuDevice, e);
         }
-        if (this.isCancelled) {
-          throw new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED);
-        }
-        const wasmClonedConversation =
-            unwrapWasmResult(this.conversation.clone());
-        return new Conversation(
-            wasmClonedConversation, this.engine, this.mutexes,
-            this.visualTokenBudget, this.toolOptions);
-      });
+        throw e;
+      }
     } finally {
       this.isBusy = false;
     }

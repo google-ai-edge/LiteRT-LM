@@ -792,12 +792,21 @@ export declare interface EmbeddingEngine extends Deletable {
  */
 export declare interface LiteRtLmWasm extends WasmModule {
   preinitializedWebGPUDevice?: GPUDevice;
+  WebGPU?: {
+    preinitializedDeviceId?: number;
+  };
   VectorUint32: VectorUint32Constructor;
   VectorInt: VectorIntConstructor;
   VectorVectorInt: VectorVectorIntConstructor;
   VectorFloat: VectorFloatConstructor;
   VectorEmbeddingResponse: VectorEmbeddingResponseConstructor;
   setupLogging(): void;
+  /**
+   * Clears emdawnwebgpu's cached preinitialized device handle and releases its
+   * internal references so a fresh `preinitializedWebGPUDevice` can be imported
+   * after device loss.
+   */
+  resetPreinitializedWebGpuDevice?(): void;
   /** Returns an AdvancedSettings object with the C++ default values. */
   createDefaultAdvancedSettings(): AdvancedSettings;
   Backend: BackendEnum;

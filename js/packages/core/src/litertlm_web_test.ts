@@ -23,6 +23,7 @@ import {getGlobalLiteRtLm, getGlobalLiteRtLmPromise, hasGlobalLiteRtLm, hasGloba
 import {LiteRtLm, setupDefaultWebGpuDevice} from './litertlm_web.js';
 import {unloadLiteRtLm} from './load_litertlm.js';
 import {Backend, LiteRtLmWasm} from './wasm_binding_types.js';
+import {WebGpuDeviceLostError} from './webgpu_device.js';
 
 const ANGLE_M5_MAX_RENDERER =
     'ANGLE (Apple, ANGLE Metal Renderer: Apple M5 Max, Unspecified Version)';
@@ -251,6 +252,118 @@ describe('setupDefaultWebGpuDevice', () => {
 
        expect(requestAdapter).toHaveBeenCalledTimes(1);
        expect(device.adapterInfo.device).toBe('');
+     });
+
+  it('preserves WebGpuDeviceOptions when recreating a lost default device',
+     async () => {
+       let loseFirst!: (info: GPUDeviceLostInfo) => void;
+       const device1 = {
+         adapterInfo: {vendor: 'apple', architecture: 'metal-3', device: '', description: ''},
+         lost: new Promise<GPUDeviceLostInfo>((resolve) => {
+           loseFirst = resolve;
+         }),
+       } as unknown as GPUDevice;
+       const device2 = {
+         adapterInfo: {vendor: 'apple', architecture: 'metal-3', device: '', description: ''},
+         lost: new Promise<GPUDeviceLostInfo>(() => {}),
+       } as unknown as GPUDevice;
+       const device3 = {
+         adapterInfo: {vendor: 'apple', architecture: 'metal-3', device: '', description: ''},
+         lost: new Promise<GPUDeviceLostInfo>(() => {}),
+       } as unknown as GPUDevice;
+
+       let loseSecond!: (info: GPUDeviceLostInfo) => void;
+       Object.defineProperty(device2, 'lost', {
+         value: new Promise<GPUDeviceLostInfo>((resolve) => {
+           loseSecond = resolve;
+         }),
+       });
+
+       let callIndex = 0;
+       const devices = [device1, device2, device3];
+       const requestDevice =
+           jasmine.createSpy<GPUAdapter['requestDevice']>('requestDevice')
+               .and.callFake(async () => devices[callIndex++]);
+       const fakeAdapter = {
+         limits: {
+           maxBufferSize: 1024,
+           maxStorageBufferBindingSize: 1024,
+           maxStorageBuffersPerShaderStage: 8,
+           maxTextureDimension2D: 8192,
+         },
+         features: new Set<string>(['shader-f16']),
+         requestDevice,
+       };
+       Object.defineProperty(navigator, 'gpu', {
+         value: {
+           requestAdapter:
+               jasmine.createSpy<GPU['requestAdapter']>('requestAdapter')
+                   .and.resolveTo(fakeAdapter as unknown as GPUAdapter),
+         },
+         configurable: true,
+       });
+
+       const wasm = createFakeWasm();
+       const liteRtLm = new LiteRtLm(wasm as unknown as WasmModule);
+
+       // Initial setup disables WebGL probing.
+       await liteRtLm.setupDefaultWebGpuDevice({identifyGpuWithWebGl: false});
+       expect(wasm.preinitializedWebGPUDevice).toBe(device1);
+       expect(device1.adapterInfo.device).toBe('');
+       expect(getContextSpy).not.toHaveBeenCalled();
+
+       // Lose device1 and recover via ensureWebGpuDevice() with no explicit
+       // override; prior identifyGpuWithWebGl: false should be remembered.
+       loseFirst({reason: 'destroyed', message: 'lost 1'});
+       await Promise.resolve();
+       const recovered = await liteRtLm.ensureWebGpuDevice(
+           {identifyGpuWithWebGl: undefined});
+       expect(recovered).toBe(device2);
+       expect(device2.adapterInfo.device).toBe('');
+       expect(getContextSpy).not.toHaveBeenCalled();
+
+       // Lose device2 and recover with an explicit override; WebGL probing
+       // should now run.
+       loseSecond({reason: 'destroyed', message: 'lost 2'});
+       await Promise.resolve();
+       const overridden =
+           await liteRtLm.ensureWebGpuDevice({identifyGpuWithWebGl: true});
+       expect(overridden).toBe(device3);
+       expect(device3.adapterInfo.device).toBe('Apple M5 Max');
+       expect(getContextSpy).toHaveBeenCalledTimes(1);
+     });
+
+  it('forwards options in ensureWebGpuDevice and rejects lost custom devices',
+     async () => {
+       const device = createFakeDevice();
+       const {gpu} = createFakeGpu(device);
+       Object.defineProperty(navigator, 'gpu', {value: gpu, configurable: true});
+
+       const wasm1 = createFakeWasm();
+       const liteRtLm1 = new LiteRtLm(wasm1 as unknown as WasmModule);
+       const created =
+           await liteRtLm1.ensureWebGpuDevice({identifyGpuWithWebGl: false});
+       expect(created).toBe(device);
+       expect(device.adapterInfo.device).toBe('');
+       expect(getContextSpy).not.toHaveBeenCalled();
+
+       let loseCustom!: (info: GPUDeviceLostInfo) => void;
+       const customDevice = {
+         adapterInfo: {vendor: 'apple', architecture: 'metal-3', device: '', description: ''},
+         lost: new Promise<GPUDeviceLostInfo>((resolve) => {
+           loseCustom = resolve;
+         }),
+       } as unknown as GPUDevice;
+       const wasm2 = createFakeWasm();
+       wasm2.preinitializedWebGPUDevice = customDevice;
+       const liteRtLm2 = new LiteRtLm(wasm2 as unknown as WasmModule);
+
+       loseCustom({reason: 'unknown', message: 'custom lost'});
+       await Promise.resolve();
+       await expectAsync(
+           liteRtLm2.ensureWebGpuDevice({identifyGpuWithWebGl: false}))
+           .toBeRejectedWithError(WebGpuDeviceLostError);
+       expect(wasm2.preinitializedWebGPUDevice).toBe(customDevice);
      });
 });
 
