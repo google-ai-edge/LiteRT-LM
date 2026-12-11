@@ -430,13 +430,15 @@ build:windows_x86_64 --copt=/arch:AVX2
 
 # Windows ARM64 (native or cross-compiled from x86_64) with MSVC.
 # --cpu is needed by deps that select on it (e.g. XNNPACK); cl.exe lacks
-# ACLE support for XNNPACK's fp16-vector and SME kernels.
+# ACLE support for XNNPACK's fp16-vector and SME kernels, and YNNPACK's SME
+# kernels also fail to compile on Windows ARM64.
 build:windows_arm64 --cpu=arm64_windows
 build:windows_arm64 --platforms=@litert//platforms:windows_arm64
 build:windows_arm64 --extra_toolchains=@local_config_cc//:cc-toolchain-arm64_windows
 build:windows_arm64 --define=xnn_enable_arm_fp16_vector=false
 build:windows_arm64 --define=xnn_enable_arm_sme=false
 build:windows_arm64 --define=xnn_enable_arm_sme2=false
+build:windows_arm64 --define=ynn_enable_arm64_sme=false
 
 # Enable all targets in XLA
 build:cpu_cross --define=with_cross_compiler_support=true
