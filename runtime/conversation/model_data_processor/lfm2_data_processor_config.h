@@ -28,6 +28,15 @@ struct Lfm2DataProcessorConfig {
   std::string code_fence_end = "<|tool_call_end|>";
   bool escape_fence_strings = true;
 
+  // Start and end markup of the channel that the model may open at the start
+  // of its turn (e.g. "<think>" and "</think>"). Populated from the metadata's
+  // first channel so tool call constraints accept thinking blocks.
+  std::string channel_start;
+  std::string channel_end;
+
+  // If non-empty, restricts constrained tool calling to these function names.
+  std::vector<std::string> allowed_function_names;
+
   // The string for beginning of image token.
   std::string boi_token = "<|image_start|>";
   // The string for end of image token.

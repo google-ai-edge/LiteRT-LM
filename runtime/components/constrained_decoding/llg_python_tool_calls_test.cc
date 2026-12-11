@@ -2068,5 +2068,111 @@ TEST_F(LlgPythonToolCallsTest, SchemaStringsWithControlCharactersCompile) {
   AssertRejects(*constraint, "Plain text.");
 }
 
+TEST_F(LlgPythonToolCallsTest, BracketedListLfm2Format) {
+  nlohmann::ordered_json tools = nlohmann::ordered_json::parse(R"json([
+    {
+      "name": "get_weather",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "location": {"type": "string"},
+          "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+        },
+        "required": ["location"]
+      }
+    },
+    {
+      "name": "create_order",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "item": {"type": "string"},
+          "quantity": {"type": "integer"},
+          "price": {"type": "number"},
+          "express": {"type": "boolean"},
+          "tags": {"type": "array", "items": {"type": "string"}},
+          "postal_code": {"type": "string"}
+        },
+        "required": ["item", "quantity", "price", "express", "tags", "postal_code"]
+      }
+    }
+  ])json");
+
+  LlgConstraintsOptions required_opts;
+  required_opts.funcall_format = FuncallFormat::kPython;
+  required_opts.constraint_mode = LlgConstraintMode::kFunctionCallsRequired;
+  required_opts.code_fence_start = "<div>";
+  required_opts.code_fence_end = "</div>";
+  required_opts.use_bracketed_list = true;
+
+  auto req_c = CreateConstraint(tools, required_opts);
+  ASSERT_NE(req_c, nullptr);
+  AssertAccepts(*req_c, R"(<div>[get_weather(location="Tokyo", unit="celsius")]</div>)");
+  AssertAccepts(*req_c, R"(<div>[get_weather(location="Paris"), get_weather(location="Tokyo")]</div>)");
+  AssertAccepts(
+      *req_c,
+      R"(<div>[create_order(item="Ceramic Mug", quantity=3, price=19.5, express=True, tags=["gift", "fragile"], postal_code="02139")]</div>)");
+  // Wrong-case parameter name must be rejected.
+  AssertRejects(
+      *req_c,
+      R"(<div>[create_order(item="Ceramic Mug", quantity=3, price=19.5, express=True, Tags=["gift", "fragile"], postal_code="02139")]</div>)");
+  // Plain text must be rejected in Required mode.
+  AssertRejects(*req_c, "The capital of France is Paris.");
+  // Unknown tool must be rejected.
+  AssertRejects(*req_c, R"(<div>[unknown_tool(x=1)]</div>)");
+
+  LlgConstraintsOptions auto_opts = required_opts;
+  auto_opts.constraint_mode = LlgConstraintMode::kTextAndOrFunctionCalls;
+  auto auto_c = CreateConstraint(tools, auto_opts);
+  ASSERT_NE(auto_c, nullptr);
+  AssertAccepts(*auto_c, "The capital of France is Paris.");
+  AssertAccepts(*auto_c, R"(<div>[get_weather(location="Tokyo")]</div>)");
+  AssertRejects(*auto_c, R"(<div>[bad_fn(x=1)]</div>)");
+
+  LlgConstraintsOptions none_opts = required_opts;
+  none_opts.constraint_mode = LlgConstraintMode::kTextOnly;
+  auto none_c = CreateConstraint(tools, none_opts);
+  ASSERT_NE(none_c, nullptr);
+  AssertAccepts(*none_c, "The capital of France is Paris.");
+  AssertRejects(*none_c, R"(<div>[get_weather(location="Tokyo")]</div>)");
+
+  LlgConstraintsOptions allowed_opts = required_opts;
+  allowed_opts.allowed_function_names = {"get_weather"};
+  auto allowed_c = CreateConstraint(tools, allowed_opts);
+  ASSERT_NE(allowed_c, nullptr);
+  AssertAccepts(*allowed_c, R"(<div>[get_weather(location="Boston")]</div>)");
+  AssertRejects(
+      *allowed_c,
+      R"(<div>[create_order(item="Mug", quantity=1, price=5, express=False, tags=[], postal_code="02139")]</div>)");
+}
+
+TEST_F(LlgPythonToolCallsTest, RejectsInvalidSpecialTokenFences) {
+  nlohmann::ordered_json tools = nlohmann::ordered_json::parse(R"json([
+    {
+      "name": "get_weather",
+      "parameters": {
+        "type": "object",
+        "properties": {"location": {"type": "string"}},
+        "required": ["location"]
+      }
+    }
+  ])json");
+
+  LlgConstraintsOptions opts;
+  opts.funcall_format = FuncallFormat::kPython;
+  opts.constraint_mode = LlgConstraintMode::kFunctionCallsRequired;
+  opts.use_bracketed_list = true;
+  opts.use_special_token_fences = true;
+  opts.code_fence_start = "<bad> | /evil/";
+  opts.code_fence_end = "</tool>";
+  EXPECT_EQ(CreateLarkGrammarForPythonToolCalls(tools, opts).status().code(),
+            absl::StatusCode::kInvalidArgument);
+
+  opts.code_fence_start = "<tool>";
+  opts.code_fence_end = "not_a_special_token";
+  EXPECT_EQ(CreateLarkGrammarForPythonToolCalls(tools, opts).status().code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
 }  // namespace
 }  // namespace litert::lm
