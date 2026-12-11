@@ -1456,7 +1456,7 @@ LlmLiteRtNpuCompiledModelExecutor::PopPendingAcceptedToken(
     absl::Time start_time) {
   auto start_queue = absl::Now();
   int next_token_id = pending_accepted_tokens_.front();
-  pending_accepted_tokens_.erase(pending_accepted_tokens_.begin());
+  pending_accepted_tokens_.pop_front();
 
   NPU_EXECUTOR_LOG(INFO) << "Decode returning token from queue: "
                          << next_token_id << " (Remaining in queue: "
@@ -2086,8 +2086,11 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::PrefillInternalFromEmbeddings(
         ::litert::TensorBufferScopedLock::Create(
             buffer, ::litert::TensorBuffer::LockMode::kWrite));
 
-    const std::vector<float> default_emb =
-        main_embedder_.GetDefaultEmbeddingVector();
+    if (!default_emb_cached_) {
+      cached_default_emb_ = main_embedder_.GetDefaultEmbeddingVector();
+      default_emb_cached_ = true;
+    }
+    const std::vector<float>& default_emb = cached_default_emb_;
 
     const auto& dims = tensor_type.Layout().Dimensions();
     if (dims.size() < 3) {
@@ -2105,16 +2108,18 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::PrefillInternalFromEmbeddings(
       for (size_t i = 0; i < embeddings.size(); ++i) {
         buffer_ptr[i] = tflite::half(embeddings[i]);
       }
-      tflite::half* padding_ptr = buffer_ptr + starting_token * embedding_dim;
-      std::vector<tflite::half> fp16_default_emb(embedding_dim,
-                                                 tflite::half(0.0f));
-      if (default_emb.size() == embedding_dim) {
-        for (size_t i = 0; i < embedding_dim; ++i) {
-          fp16_default_emb[i] = tflite::half(default_emb[i]);
+      if (cached_fp16_default_emb_.size() != embedding_dim) {
+        cached_fp16_default_emb_.assign(embedding_dim, 0);
+        if (default_emb.size() == embedding_dim) {
+          for (size_t i = 0; i < embedding_dim; ++i) {
+            tflite::half h(default_emb[i]);
+            std::memcpy(&cached_fp16_default_emb_[i], &h, sizeof(uint16_t));
+          }
         }
       }
+      tflite::half* padding_ptr = buffer_ptr + starting_token * embedding_dim;
       for (size_t i = starting_token; i < num_tokens_to_fill; ++i) {
-        std::memcpy(padding_ptr, fp16_default_emb.data(),
+        std::memcpy(padding_ptr, cached_fp16_default_emb_.data(),
                     embedding_dim * sizeof(tflite::half));
         padding_ptr += embedding_dim;
       }
