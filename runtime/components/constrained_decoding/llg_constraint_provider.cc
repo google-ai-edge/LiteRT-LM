@@ -15,6 +15,7 @@
 #include "runtime/components/constrained_decoding/llg_constraint_provider.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -47,6 +48,88 @@ namespace {
 
 // SentencePiece stores a space as U+2581 ("▁").
 constexpr absl::string_view kSentencePieceSpace = "\xe2\x96\x81";
+// GPT-2 / HuggingFace ByteLevel BPE stores space (0x20) as U+0120 ("Ġ") and
+// newline (0x0A) as U+010A ("Ċ").
+constexpr absl::string_view kByteLevelSpace = "\xc4\xa0";
+constexpr absl::string_view kByteLevelNewline = "\xc4\x8a";
+
+// Returns the inverse of the GPT-2 / HuggingFace ByteLevel `bytes_to_unicode`
+// bijection mapping 256 Unicode code points (in [0, 323]) back to raw bytes.
+// Entries equal to -1 are outside the ByteLevel alphabet.
+const std::array<int, 324>& ByteLevelUnicodeToByte() {
+  static const std::array<int, 324> kTable = []() {
+    std::array<int, 324> table;
+    table.fill(-1);
+    auto is_direct = [](int b) {
+      return (b >= 33 && b <= 126) || (b >= 161 && b <= 172) ||
+             (b >= 174 && b <= 255);
+    };
+    int extra = 0;
+    for (int b = 0; b < 256; ++b) {
+      if (is_direct(b)) {
+        table[b] = b;
+      } else {
+        table[256 + extra] = b;
+        ++extra;
+      }
+    }
+    return table;
+  }();
+  return kTable;
+}
+
+// Decodes a GPT-2 / HuggingFace ByteLevel BPE vocabulary piece into raw bytes.
+// If any character is outside the ByteLevel code-point alphabet, falls back to
+// returning `token` unchanged.
+std::string DecodeByteLevelToken(absl::string_view token,
+                                 const std::array<int, 324>& unicode_to_byte) {
+  std::string out;
+  out.reserve(token.size());
+  size_t i = 0;
+  while (i < token.size()) {
+    uint32_t cp = 0;
+    unsigned char c0 = static_cast<unsigned char>(token[i]);
+    if (c0 < 0x80) {
+      cp = c0;
+      i += 1;
+    } else if (c0 >= 0xC2 && (c0 & 0xE0) == 0xC0 && i + 1 < token.size()) {
+      unsigned char c1 = static_cast<unsigned char>(token[i + 1]);
+      if ((c1 & 0xC0) != 0x80) return std::string(token);
+      cp = ((c0 & 0x1F) << 6) | (c1 & 0x3F);
+      i += 2;
+    } else {
+      // ByteLevel code points are all <= U+0143 (1- or 2-byte UTF-8).
+      return std::string(token);
+    }
+    if (cp >= unicode_to_byte.size() || unicode_to_byte[cp] < 0) {
+      return std::string(token);
+    }
+    out.push_back(static_cast<char>(unicode_to_byte[cp]));
+  }
+  return out;
+}
+
+// Detects HuggingFace ByteLevel BPE tokenizers (e.g. GPT-2, Llama 3, Qwen,
+// LFM2/LFM3), whose `GetTokens()` returns ByteLevel-encoded pieces where `" "`
+// encodes to a token with surface `"Ġ"` and `"\n"` to `"Ċ"`.
+bool IsByteLevelBpeTokenizer(const Tokenizer& tokenizer,
+                             absl::Span<const std::string> raw_tokens) {
+  auto& mutable_tok = const_cast<Tokenizer&>(tokenizer);
+  auto sp_ids = mutable_tok.TextToTokenIds(" ");
+  auto nl_ids = mutable_tok.TextToTokenIds("\n");
+  if (!sp_ids.ok() || sp_ids->size() != 1 || !nl_ids.ok() ||
+      nl_ids->size() != 1) {
+    return false;
+  }
+  const int sp_id = (*sp_ids)[0];
+  const int nl_id = (*nl_ids)[0];
+  if (sp_id < 0 || sp_id >= static_cast<int>(raw_tokens.size()) || nl_id < 0 ||
+      nl_id >= static_cast<int>(raw_tokens.size())) {
+    return false;
+  }
+  return raw_tokens[sp_id] == kByteLevelSpace &&
+         raw_tokens[nl_id] == kByteLevelNewline;
+}
 
 // Returns the bytes that the vocabulary entry `token` decodes to. LLGuidance
 // matches grammars against these bytes, and they must also agree with the
@@ -143,12 +226,18 @@ LlgConstraintProvider::Create(const Tokenizer& tokenizer,
     is_special[eos_id] = true;
   }
 
+  const bool is_byte_level_bpe = IsByteLevelBpeTokenizer(tokenizer, tokens);
+  const std::array<int, 324>* unicode_to_byte =
+      is_byte_level_bpe ? &ByteLevelUnicodeToByte() : nullptr;
+
   // `tokens` becomes the bytes LLGuidance stores for each token.
   for (size_t i = 0; i < tokens.size(); ++i) {
     if (is_special[i]) {
       // Special tokens need to be prefixed with 0xFF.
       // https://github.com/guidance-ai/llguidance/blob/main/docs/special_tokens.md
       tokens[i].insert(0, 1, '\xff');
+    } else if (is_byte_level_bpe) {
+      tokens[i] = DecodeByteLevelToken(tokens[i], *unicode_to_byte);
     } else {
       tokens[i] = TokenToBytes(tokens[i]);
     }

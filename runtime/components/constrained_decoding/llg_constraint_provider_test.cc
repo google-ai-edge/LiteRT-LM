@@ -451,5 +451,83 @@ TEST(LlgConstraintProviderDummyPrefixTest, FollowsRegex) {
   ExpectConstraintAccepts(*constraint, {a_id, space_b_id}, config.eos_ids[0]);
 }
 
+// ByteLevel BPE HuggingFace tokenizers (e.g. GPT-2, Qwen, Llama 3, LFM2/LFM3)
+// return "Ġ" (U+0120) for space, "Ċ" (U+010A) for newline, and ByteLevel-mapped
+// UTF-8 bytes for non-ASCII characters (e.g. "é" = 0xC3 0xA9 -> "Ã©").
+TEST(LlgConstraintProviderByteLevelBpeTest, DecodesByteLevelTokensAndFallback) {
+  class ByteLevelMockTokenizer : public Tokenizer {
+   public:
+    ByteLevelMockTokenizer()
+        : tokens_({
+              "<|im_end|>",
+              "\xc4\xa0",                      // 1: " " (U+0120)
+              "\xc4\x8a",                      // 2: "\n" (U+010A)
+              "hello",                         // 3: "hello"
+              "\xc4\xa0world",                 // 4: " world"
+              "caf\xc3\x83\xc2\xa9",           // 5: "café" (0xC3 -> U+00C3, 0xA9 -> U+00A9)
+              "\xe4\xb8\xad",                  // 6: "中" (non-ByteLevel fallback)
+          }) {}
+    TokenizerType GetTokenizerType() const override {
+      return TokenizerType::kHuggingFace;
+    }
+    absl::StatusOr<std::vector<int>> TextToTokenIds(
+        absl::string_view text) override {
+      static const std::pair<absl::string_view, int> kPieces[] = {
+          {"hello", 3}, {" world", 4}, {"caf\xc3\xa9", 5},
+          {"\xe4\xb8\xad", 6}, {" ", 1}, {"\n", 2},
+      };
+      std::vector<int> ids;
+      while (!text.empty()) {
+        bool matched = false;
+        for (const auto& [piece, id] : kPieces) {
+          if (absl::StartsWith(text, piece)) {
+            ids.push_back(id);
+            text.remove_prefix(piece.size());
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) return absl::InvalidArgumentError("unsupported probe");
+      }
+      return ids;
+    }
+    absl::StatusOr<int> TokenToId(absl::string_view token) override {
+      for (size_t i = 0; i < tokens_.size(); ++i) {
+        if (tokens_[i] == token) return static_cast<int>(i);
+      }
+      return absl::NotFoundError("not found");
+    }
+    absl::StatusOr<std::string> TokenIdsToText(
+        absl::Span<const int> /*ids*/, bool /*skip_special_tokens*/) override {
+      return "";
+    }
+    std::vector<std::string> GetTokens() const override { return tokens_; }
+    int GetVocabSize() const override { return tokens_.size(); }
+
+   private:
+    std::vector<std::string> tokens_;
+  };
+
+  ByteLevelMockTokenizer tokenizer;
+  LlGuidanceConfig config;
+  config.eos_ids = {0};
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<ConstraintProvider> provider,
+                       LlgConstraintProvider::Create(tokenizer, config));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Constraint> space_nl_constraint,
+      provider->CreateConstraint(LlGuidanceConstraintArg{
+          .constraint_type = LlgConstraintType::kRegex,
+          .constraint_string = "hello world\n"}));
+  ExpectConstraintAccepts(*space_nl_constraint, {3, 4, 2}, /*eos_id=*/0);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Constraint> utf8_constraint,
+      provider->CreateConstraint(LlGuidanceConstraintArg{
+          .constraint_type = LlgConstraintType::kRegex,
+          .constraint_string = "caf\xc3\xa9 \xe4\xb8\xad"}));
+  ExpectConstraintAccepts(*utf8_constraint, {5, 1, 6}, /*eos_id=*/0);
+}
+
 }  // namespace
 }  // namespace litert::lm
