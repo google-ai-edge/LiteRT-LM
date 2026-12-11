@@ -24,7 +24,7 @@
  * They only use the CPU backend so that they can run without a GPU.
  */
 
-import {ActivationDataType, Backend, type BenchmarkInfo, type EmbeddingEngineConfig, type EmbeddingEngineSettings, Engine, type EngineConfig, type EngineSettings, LiteRtLm, loadLiteRtLm, type ResolvedEngineConfig, type ResolvedEngineSettings, Responses, unloadLiteRtLm} from '@litert-lm/core';
+import {ActivationDataType, Backend, type BenchmarkInfo, type EmbeddingEngineConfig, type EmbeddingEngineSettings, Engine, type EngineConfig, type EngineSettings, LiteRtLm, LiteRtLmError, loadLiteRtLm, type ResolvedEngineConfig, type ResolvedEngineSettings, Responses, StatusCode, unloadLiteRtLm} from '@litert-lm/core';
 // Placeholder for internal dependency on trusted resource url
 
 const TEST_MODEL_PATH = '/testdata/test_lm.litertlm';
@@ -159,8 +159,17 @@ describe('@litert-lm/core package', () => {
            expect(noBenchmarkEngine.settings.benchmarkEnabled).toBeFalse();
            const conversation = await noBenchmarkEngine.createConversation();
            try {
-             await expectAsync(conversation.getBenchmarkInfo())
-                 .toBeRejectedWithError(/Benchmark is not enabled/);
+             let caught: unknown;
+             try {
+               await conversation.getBenchmarkInfo();
+             } catch (e) {
+               caught = e;
+             }
+             expect(caught).toBeInstanceOf(LiteRtLmError);
+             expect((caught as LiteRtLmError).message)
+                 .toMatch(/Benchmark is not enabled/);
+             expect(Object.values(StatusCode))
+                 .toContain((caught as LiteRtLmError).code);
            } finally {
              await conversation.close();
            }

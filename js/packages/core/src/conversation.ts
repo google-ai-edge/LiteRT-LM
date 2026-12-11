@@ -16,10 +16,11 @@
 
 import {AudioContentPart, ContentPart, ExecutorStats, ImageContentPart, Message, MessageLike} from './conversation_config.js';
 import {attachAsyncDispose} from './disposable.js';
+import {wrapWasmError} from './errors.js';
 import {Mutex} from './mutex.js';
 import {ChatInterface} from './orchestration/chat_interface.js';
 import {JsonValue} from './types.js';
-import {BenchmarkInfo, Conversation as WasmConversation, Engine as WasmEngine, unwrapWasmResult} from './wasm_binding_types.js';
+import {BenchmarkInfo, Conversation as WasmConversation, Engine as WasmEngine, unwrapWasmResult, WasmError} from './wasm_binding_types.js';
 
 const BUSY_MESSAGE =
     'Conversation is busy. A generation is already in progress.';
@@ -104,12 +105,13 @@ export class Conversation implements ChatInterface {
             }
             unwrapWasmResult(await this.conversation.sendMessageAsync(
                 json, blobs,
-                (chunk: string|null, isDone: boolean, error: string|null) => {
+                (chunk: string|null, isDone: boolean,
+                 error: WasmError|null) => {
                   if (isCancelled || hasErrored) return;
                   if (error) {
                     hasErrored = true;
                     this.isBusy = false;
-                    controller.error(new Error(error));
+                    controller.error(wrapWasmError(error));
                     return;
                   }
                   if (!chunk) return;

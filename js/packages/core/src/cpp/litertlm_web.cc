@@ -950,7 +950,7 @@ EMSCRIPTEN_BINDINGS(litertlm_web) {
                 [callback](absl::StatusOr<litert::lm::Message> result) mutable {
                   if (!result.ok()) {
                     callback(emscripten::val::null(), true,
-                             std::string(result.status().message()));
+                             StatusToJsError(result.status()));
                     return;
                   }
                   if (litert::lm::IsEndOfTurnMessage(*result)) {

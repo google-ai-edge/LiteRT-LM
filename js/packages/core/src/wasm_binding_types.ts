@@ -16,6 +16,7 @@
 
 import {WasmModule} from '@litertjs/utils';
 
+import {StatusCode, wrapWasmError} from './errors.js';
 import {ReadableStreamDataStreamWrapper, ReadableStreamDataStreamWrapperInterface} from './readable_stream_data_stream_wrapper.js';
 
 export {ReadableStreamDataStreamWrapper};
@@ -106,19 +107,27 @@ export declare interface Deletable {
 }
 
 /**
- * The result of a Wasm binding that can fail: either the value or an `Error`.
+ * An `Error` returned by a Wasm binding, carrying an optional `StatusCode`.
+ */
+export interface WasmError extends Error {
+  readonly code?: StatusCode;
+}
+
+/**
+ * The result of a Wasm binding that can fail: either the value or a `WasmError`.
  *
  * Bindings return errors instead of throwing them because throwing from C++
  * leaks memory and Wasm stack. Use `unwrapWasmResult` to get the value.
  */
-export type WasmResult<T> = T|Error;
+export type WasmResult<T> = T|WasmError;
 
 /**
- * Returns the value of a `WasmResult`, or throws its error.
+ * Returns the value of a `WasmResult`, or throws its error (wrapped as a
+ * `LiteRtLmError` when it carries a `StatusCode`).
  */
 export function unwrapWasmResult<T>(result: WasmResult<T>): T {
   if (result instanceof Error) {
-    throw result;
+    throw wrapWasmError(result);
   }
   return result;
 }
@@ -607,7 +616,8 @@ export declare interface Conversation extends Deletable {
   sendMessageAsync(
       messageJson: string, blobs: Uint8Array[],
       callback:
-          (chunk: string|null, isDone: boolean, error: string|null) => void,
+          (chunk: string|null, isDone: boolean,
+           error: WasmError|null) => void,
       visualTokenBudget: number): Promise<WasmResult<void>>;
   getHistory(): string;
   getTokenCount(): WasmResult<number>;

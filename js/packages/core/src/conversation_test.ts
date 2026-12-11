@@ -19,10 +19,11 @@
 import {Conversation} from './conversation.js';
 import {ExecutorStats, Message} from './conversation_config.js';
 import {Engine} from './engine.js';
+import {LiteRtLmError, StatusCode} from './errors.js';
 import {loadLiteRtLm, unloadLiteRtLm} from './load_litertlm.js';
 import {Mutex} from './mutex.js';
 import {waitForWebGpuAdapter} from './testing/webgpu.js';
-import {Backend, Conversation as WasmConversation, Engine as WasmEngine, SamplerType, unwrapWasmResult} from './wasm_binding_types.js';
+import {Backend, Conversation as WasmConversation, Engine as WasmEngine, SamplerType, unwrapWasmResult, WasmError} from './wasm_binding_types.js';
 
 const EXECUTOR_STATS: ExecutorStats = {
   module_name: 'LLM',
@@ -292,7 +293,10 @@ describe('Conversation', () => {
 
     mockWasmConversation.sendMessageAsync.and.callFake(
         (messageJson, blobs, callback) => {
-          callback(null, false, 'Some WASM error');
+          callback(
+              null, false,
+              Object.assign(
+                  new Error('Some WASM error'), {code: StatusCode.INTERNAL}));
           return Promise.resolve();
         });
 
@@ -310,13 +314,18 @@ describe('Conversation', () => {
        const conversation =
            new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
        const wasmError = Object.assign(
-           new Error('Failed to decode image'), {code: 'INVALID_ARGUMENT'});
+           new Error('Failed to decode image'),
+           {code: StatusCode.INVALID_ARGUMENT});
 
        mockWasmConversation.sendMessageAsync.and.resolveTo(wasmError);
 
        const reader = conversation.sendMessageStream('hi').getReader();
 
-       await expectAsync(reader.read()).toBeRejectedWith(wasmError);
+       await expectAsync(reader.read())
+           .toBeRejectedWith(jasmine.objectContaining({
+             message: 'Failed to decode image',
+             code: StatusCode.INVALID_ARGUMENT,
+           }));
        expect(mockWasmEngine.waitUntilDone).not.toHaveBeenCalled();
 
        // A later message on the same conversation should still succeed.
@@ -330,9 +339,9 @@ describe('Conversation', () => {
     const conversation =
         new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
     const wasmError = Object.assign(
-        new Error('Failed to start'), {code: 'INVALID_ARGUMENT'});
+        new Error('Failed to start'), {code: StatusCode.INVALID_ARGUMENT});
     let capturedCallback!: (
-        chunk: string|null, isDone: boolean, error: string|null) => void;
+        chunk: string|null, isDone: boolean, error: WasmError|null) => void;
 
     mockWasmConversation.sendMessageAsync.and.callFake(
         (messageJson, blobs, callback) => {
@@ -341,7 +350,10 @@ describe('Conversation', () => {
         });
 
     const reader = conversation.sendMessageStream('hi').getReader();
-    await expectAsync(reader.read()).toBeRejectedWith(wasmError);
+    await expectAsync(reader.read()).toBeRejectedWith(jasmine.objectContaining({
+      message: 'Failed to start',
+      code: StatusCode.INVALID_ARGUMENT,
+    }));
 
     // Start a subsequent turn so the conversation is busy.
     let finishSecondSend!: () => void;
@@ -355,7 +367,9 @@ describe('Conversation', () => {
     try {
       // A stale callback from the failed turn must not clear isBusy for the
       // active turn.
-      capturedCallback(null, false, 'late error');
+      capturedCallback(
+          null, false,
+          Object.assign(new Error('late error'), {code: StatusCode.INTERNAL}));
       expect(() => conversation.sendMessageStream('overlapping'))
           .toThrowError(/Conversation is busy/);
     } finally {
@@ -580,6 +594,49 @@ describe('Conversation', () => {
        const reader = conversation.sendMessageStream('hi').getReader();
 
        await expectAsync(reader.read()).toBeRejectedWithError('Execution failed');
+     });
+
+  it('propagates typed LiteRtLmError status codes from streaming callback and startup errors',
+     async () => {
+       const conversation =
+           new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
+       const callbackErr = Object.assign(new Error('context exceeded'), {
+         code: StatusCode.RESOURCE_EXHAUSTED,
+       });
+       mockWasmConversation.sendMessageAsync.and.callFake(
+           (messageJson, blobs, callback) => {
+             callback(null, true, callbackErr);
+             return Promise.resolve();
+           });
+
+       let caughtCallbackErr: unknown;
+       try {
+         await conversation.sendMessageStream('hi').getReader().read();
+       } catch (e) {
+         caughtCallbackErr = e;
+       }
+       expect(caughtCallbackErr).toBeInstanceOf(LiteRtLmError);
+       expect((caughtCallbackErr as LiteRtLmError).code)
+           .toBe(StatusCode.RESOURCE_EXHAUSTED);
+       expect((caughtCallbackErr as LiteRtLmError).message)
+           .toBe('context exceeded');
+
+       const startupErr = Object.assign(new Error('invalid message'), {
+         code: StatusCode.INVALID_ARGUMENT,
+       });
+       mockWasmConversation.sendMessageAsync.and.resolveTo(startupErr);
+
+       let caughtStartupErr: unknown;
+       try {
+         await conversation.sendMessageStream('hi').getReader().read();
+       } catch (e) {
+         caughtStartupErr = e;
+       }
+       expect(caughtStartupErr).toBeInstanceOf(LiteRtLmError);
+       expect((caughtStartupErr as LiteRtLmError).code)
+           .toBe(StatusCode.INVALID_ARGUMENT);
+       expect((caughtStartupErr as LiteRtLmError).message)
+           .toBe('invalid message');
      });
 
   it('forwards cancel() to wasm cancelProcess()', () => {
