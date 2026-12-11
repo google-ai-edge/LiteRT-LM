@@ -96,6 +96,7 @@ namespace {
 
 using ::testing::_;  // NOLINT: Required by ASSERT_OK_AND_ASSIGN().
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 using ::testing::Pair;
 using ::testing::TestParamInfo;
 using ::testing::TestWithParam;
@@ -2791,6 +2792,32 @@ TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
   const auto& section = external_weights.sections.at("tflite_weights");
   EXPECT_EQ(section.offset, 100);
   EXPECT_EQ(section.length, 150);
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     GetExternalWeightResources_EmptySectionIsRejected) {
+  ASSERT_OK_AND_ASSIGN(auto scoped_file, ScopedFile::Open(TestModelPath()));
+  // A zero-length section cannot back any external weights, so it is rejected
+  // instead of being bound (or silently dropped) at compilation time.
+  FakeExternalWeightModelResources resources(
+      std::pair<size_t, size_t>(100, 100), std::move(scoped_file));
+
+  EXPECT_THAT(GetExternalWeightResources(
+                  resources, proto::LlmMetadata::TF_LITE_PREFILL_DECODE),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("empty or invalid TFLiteWeights section")));
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     GetExternalWeightResources_InvertedSectionIsRejected) {
+  ASSERT_OK_AND_ASSIGN(auto scoped_file, ScopedFile::Open(TestModelPath()));
+  FakeExternalWeightModelResources resources(
+      std::pair<size_t, size_t>(250, 100), std::move(scoped_file));
+
+  EXPECT_THAT(GetExternalWeightResources(
+                  resources, proto::LlmMetadata::TF_LITE_PREFILL_DECODE),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("empty or invalid TFLiteWeights section")));
 }
 
 TEST(LlmLiteRTCompiledModelExecutorUtilsTest,

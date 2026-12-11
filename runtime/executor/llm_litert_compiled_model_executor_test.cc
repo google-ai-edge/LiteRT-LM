@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -89,6 +90,7 @@ namespace {
 using ::testing::Contains;
 using ::testing::Each;
 using ::testing::FloatNear;
+using ::testing::HasSubstr;
 using ::testing::Ne;
 using ::testing::Pointwise;
 using ::testing::status::IsOkAndHolds;
@@ -2693,6 +2695,162 @@ TEST(LlmLiteRtCompiledModelExecutorDynamicTest, RejectsFp32AccumOnGpu) {
           settings, env, std::make_unique<CompiledModel>(std::move(compiled)),
           resources.get()),
       unsupported);
+}
+
+// ModelResourcesLitertLm that reports a TFLiteWeights section for the model,
+// with configurable GetWeightsSectionOffset() and GetScopedFile() results, so
+// that SetExternalWeightOptions() takes its external weights path. The
+// by-name GetTFLiteModelBuffer() returns UNIMPLEMENTED so that external weight
+// resolution falls back to the model's own "tflite_weights" group.
+class ExternalWeightsModelResources : public ModelResourcesLitertLm {
+ public:
+  static absl::StatusOr<std::unique_ptr<ExternalWeightsModelResources>> Create(
+      absl::string_view model_path) {
+    ABSL_ASSIGN_OR_RETURN(auto scoped_file, ScopedFile::Open(model_path));
+    ABSL_ASSIGN_OR_RETURN(auto loader,
+                          LitertLmLoader::Create(std::move(scoped_file)));
+    return absl::WrapUnique(
+        new ExternalWeightsModelResources(std::move(loader)));
+  }
+
+  void set_weights_section_offset(
+      absl::StatusOr<std::pair<size_t, size_t>> weights_section_offset) {
+    weights_section_offset_ = std::move(weights_section_offset);
+  }
+
+  void set_scoped_file_status(absl::Status scoped_file_status) {
+    scoped_file_status_ = std::move(scoped_file_status);
+  }
+
+  int get_scoped_file_call_count() const { return get_scoped_file_call_count_; }
+
+  using ModelResourcesLitertLm::GetTFLiteModelBuffer;
+  using ModelResourcesLitertLm::GetWeightsSectionOffset;
+
+  // ModelResourcesLitertLm forwards the enum overload to the by-name one, so
+  // call the base implementation directly to keep serving the real model
+  // buffer, e.g. for the SDPA op detection in CreateCompilationOptions().
+  absl::StatusOr<absl::string_view> GetTFLiteModelBuffer(
+      proto::LlmMetadata::TfLiteModelType model_type) override {
+    return ModelResourcesLitertLm::GetTFLiteModelBuffer(
+        TfLiteModelTypeToWireString(model_type));
+  }
+
+  absl::StatusOr<absl::string_view> GetTFLiteModelBuffer(
+      absl::string_view model_type_str) override {
+    return absl::UnimplementedError("GetTFLiteModelBuffer not implemented.");
+  }
+
+  absl::StatusOr<std::reference_wrapper<ScopedFile>> GetScopedFile() override {
+    ++get_scoped_file_call_count_;
+    if (!scoped_file_status_.ok()) {
+      return scoped_file_status_;
+    }
+    return ModelResourcesLitertLm::GetScopedFile();
+  }
+
+  absl::StatusOr<std::pair<size_t, size_t>> GetWeightsSectionOffset(
+      absl::string_view model_type_str) override {
+    return weights_section_offset_;
+  }
+
+ private:
+  explicit ExternalWeightsModelResources(
+      std::unique_ptr<LitertLmLoader> litert_lm_loader)
+      : ModelResourcesLitertLm(std::move(litert_lm_loader),
+                               /*enable_file_backed_model_loading=*/false) {}
+
+  absl::StatusOr<std::pair<size_t, size_t>> weights_section_offset_ =
+      absl::NotFoundError("No TFLiteWeights section.");
+  absl::Status scoped_file_status_;
+  int get_scoped_file_call_count_ = 0;
+};
+
+// Creates CPU executor settings for the dynamic test model at `model_path`.
+absl::StatusOr<LlmExecutorSettings> CreateDynamicExecutorSettings(
+    const std::filesystem::path& model_path) {
+  ABSL_ASSIGN_OR_RETURN(auto model_assets,
+                        ModelAssets::Create(model_path.string()));
+  ABSL_ASSIGN_OR_RETURN(
+      auto executor_settings,
+      LlmExecutorSettings::CreateDefault(model_assets, Backend::CPU));
+  executor_settings.SetCacheDir(":nocache");
+  executor_settings.SetMaxNumTokens(kMaxNumTokens);
+  CpuConfig config;
+  config.number_of_threads = kNumThreads;
+  config.kv_increment_size = 8;
+  config.prefill_chunk_size = -1;
+  executor_settings.SetBackendConfig(config);
+  return executor_settings;
+}
+
+TEST(LlmLiteRtCompiledModelExecutorDynamicTest,
+     CreateExecutorTest_BindsExternalWeights) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) / kTestDynamicModelPath;
+  ASSERT_OK_AND_ASSIGN(
+      auto model_resources,
+      ExternalWeightsModelResources::Create(model_path.string()));
+  // The test model references no external buffers, so any section in the file
+  // is accepted.
+  model_resources->set_weights_section_offset(std::make_pair(0, 16));
+  ASSERT_OK_AND_ASSIGN(auto executor_settings,
+                       CreateDynamicExecutorSettings(model_path));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, Environment::Create(std::vector<Environment::Option>()));
+
+  ASSERT_OK_AND_ASSIGN(auto executor,
+                       LlmLiteRtCompiledModelExecutorDynamic::Create(
+                           executor_settings, env, *model_resources));
+  ASSERT_NE(executor, nullptr);
+  // The external weights file is fetched only to bind the TFLiteWeights
+  // section to the compilation options.
+  EXPECT_EQ(model_resources->get_scoped_file_call_count(), 1);
+  EXPECT_OK(executor->Prefill(MakeTextInputs({1, 2, 0})));
+}
+
+TEST(LlmLiteRtCompiledModelExecutorDynamicTest,
+     CreateExecutorTest_ExternalWeightsSectionErrorIsPropagated) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) / kTestDynamicModelPath;
+  ASSERT_OK_AND_ASSIGN(
+      auto model_resources,
+      ExternalWeightsModelResources::Create(model_path.string()));
+  model_resources->set_weights_section_offset(
+      absl::DataLossError("Invalid TFLiteWeights section."));
+  ASSERT_OK_AND_ASSIGN(auto executor_settings,
+                       CreateDynamicExecutorSettings(model_path));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, Environment::Create(std::vector<Environment::Option>()));
+
+  EXPECT_THAT(LlmLiteRtCompiledModelExecutorDynamic::Create(
+                  executor_settings, env, *model_resources),
+              StatusIs(absl::StatusCode::kDataLoss,
+                       HasSubstr("Invalid TFLiteWeights section.")));
+  EXPECT_EQ(model_resources->get_scoped_file_call_count(), 0);
+}
+
+TEST(LlmLiteRtCompiledModelExecutorDynamicTest,
+     CreateExecutorTest_ExternalWeightsScopedFileErrorIsPropagated) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) / kTestDynamicModelPath;
+  ASSERT_OK_AND_ASSIGN(
+      auto model_resources,
+      ExternalWeightsModelResources::Create(model_path.string()));
+  model_resources->set_weights_section_offset(std::make_pair(0, 16));
+  model_resources->set_scoped_file_status(
+      absl::NotFoundError("Failed to open tflite_weights."));
+  ASSERT_OK_AND_ASSIGN(auto executor_settings,
+                       CreateDynamicExecutorSettings(model_path));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, Environment::Create(std::vector<Environment::Option>()));
+
+  // NOT_FOUND round-trips through the LiteRT status in LITERT_ASSIGN_OR_RETURN.
+  EXPECT_THAT(LlmLiteRtCompiledModelExecutorDynamic::Create(
+                  executor_settings, env, *model_resources),
+              StatusIs(absl::StatusCode::kNotFound,
+                       HasSubstr("Failed to open tflite_weights.")));
+  EXPECT_EQ(model_resources->get_scoped_file_call_count(), 1);
 }
 
 TEST(LlmLiteRtCompiledModelExecutorDynamicTest,

@@ -1559,6 +1559,14 @@ absl::StatusOr<ExternalWeightResources> GetExternalWeightResources(
       }
       continue;
     }
+    if (section_offset->second <= section_offset->first) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Model ", model_type_str,
+                       " has an empty or invalid TFLiteWeights "
+                       "section for external buffer group '",
+                       group_name, "': [", section_offset->first, ", ",
+                       section_offset->second, ")."));
+    }
     external_weights.sections[group_name] = {
         section_offset->first, section_offset->second - section_offset->first};
   }
@@ -1590,8 +1598,8 @@ absl::Status SetExternalWeightOptions(ModelResources& resources,
                  << ", group " << group_name << ": offset " << section.offset
                  << ", length " << section.length;
   }
-  compilation_options.SetExternalWeightScopedFile(*external_weights.scoped_file,
-                                                  external_weights.sections);
+  LITERT_RETURN_IF_ERROR(compilation_options.SetExternalWeightScopedFile(
+      *external_weights.scoped_file, external_weights.sections));
   return absl::OkStatus();
 }
 
