@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>  // NOLINT: Required for path manipulation.
 #include <fstream>
 #include <functional>
@@ -1000,6 +1001,47 @@ TEST(LitertLmLoaderTest, IgnoresNonStringSectionItemValues) {
                    ->GetTFLiteModelPreferActivationType(
                        proto::LlmMetadata::TF_LITE_PREFILL_DECODE)
                    .has_value());
+}
+
+TEST(LitertLmLoaderTest, ReleaseSectionUnmapsAndRemapsOnDemand) {
+  auto test_file_path =
+      std::filesystem::path(::testing::TempDir()) / "release_section.litertlm";
+
+  flatbuffers::FlatBufferBuilder builder(1024);
+  const std::string payload = "litert-lm-metadata-payload";
+  const uint64_t begin_offset = 512;
+  const uint64_t end_offset = begin_offset + payload.size();
+  auto section_object = schema::CreateSectionObject(
+      builder, 0, begin_offset, end_offset,
+      schema::AnySectionDataType_LlmMetadataProto);
+  std::vector<flatbuffers::Offset<schema::SectionObject>> section_offsets = {
+      section_object};
+  auto section_metadata = schema::CreateSectionMetadata(
+      builder, builder.CreateVector(section_offsets));
+  auto metadata = schema::CreateLiteRTLMMetaData(builder, 0, section_metadata);
+  WriteDummyModelFile(test_file_path.string(), metadata, builder);
+  {
+    std::fstream file(test_file_path.string(),
+                      std::ios::binary | std::ios::in | std::ios::out);
+    file.seekp(static_cast<std::streamoff>(begin_offset));
+    file.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+  }
+
+  ASSERT_OK_AND_ASSIGN(ScopedFile model_file,
+                       ScopedFile::Open(test_file_path.string()));
+  ASSERT_OK_AND_ASSIGN(auto loader,
+                       LitertLmLoader::Create(std::move(model_file)));
+
+  const BufferKey key(schema::AnySectionDataType_LlmMetadataProto);
+  ASSERT_OK_AND_ASSIGN(auto first_buf, loader->GetSectionBuffer(key));
+  ASSERT_EQ(first_buf.Size(), payload.size());
+  EXPECT_EQ(std::memcmp(first_buf.Data(), payload.data(), payload.size()), 0);
+
+  loader->ReleaseSection(key);
+
+  ASSERT_OK_AND_ASSIGN(auto second_buf, loader->GetSectionBuffer(key));
+  ASSERT_EQ(second_buf.Size(), payload.size());
+  EXPECT_EQ(std::memcmp(second_buf.Data(), payload.data(), payload.size()), 0);
 }
 
 }  // namespace

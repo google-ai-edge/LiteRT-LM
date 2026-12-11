@@ -236,7 +236,16 @@ absl::StatusOr<std::unique_ptr<Tokenizer>> ModelResourcesLitertLm::GetTokenizer(
       litert_lm_loader_->GetSentencePieceTokenizer(model_type_str);
 #ifdef ENABLE_SENTENCEPIECE_TOKENIZER
   if (sp_tokenizer) {
-    return SentencePieceTokenizer::CreateFromBuffer(sp_tokenizer->StrView());
+    auto tokenizer =
+        SentencePieceTokenizer::CreateFromBuffer(sp_tokenizer->StrView());
+    std::string key = absl::AsciiStrToLower(model_type_str);
+    litert_lm_loader_->ReleaseSection(
+        BufferKey(schema::AnySectionDataType_SP_Tokenizer, key));
+    if (key == "tf_lite_prefill_decode") {
+      litert_lm_loader_->ReleaseSection(
+          BufferKey(schema::AnySectionDataType_SP_Tokenizer));
+    }
+    return tokenizer;
   }
 #endif  // ENABLE_SENTENCEPIECE_TOKENIZER
 
@@ -283,8 +292,11 @@ ModelResourcesLitertLm::GetLlmMetadata() {
     }
     auto buffer_ref = litert_lm_loader_->GetLlmMetadata();
     auto llm_metadata = std::make_unique<proto::LlmMetadata>();
-    if (!llm_metadata->ParseFromString(
-            std::string(buffer_ref.StrView()))) {  // NOLINT
+    const bool ok =
+        llm_metadata->ParseFromArray(buffer_ref.Data(), buffer_ref.Size());
+    litert_lm_loader_->ReleaseSection(
+        BufferKey(schema::AnySectionDataType_LlmMetadataProto));
+    if (!ok) {
       return absl::InternalError("Failed to parse LlmMetadata");
     }
     llm_metadata_ = std::move(llm_metadata);
@@ -301,8 +313,11 @@ ModelResourcesLitertLm::GetExecutorMetadata() {
           "ExecutorMetadata not found in the model file.");
     }
     auto executor_metadata = std::make_unique<proto::ExecutorMetadata>();
-    if (!executor_metadata->ParseFromString(
-            std::string(buffer_ref_or->StrView()))) {  // NOLINT
+    const bool ok = executor_metadata->ParseFromArray(buffer_ref_or->Data(),
+                                                      buffer_ref_or->Size());
+    litert_lm_loader_->ReleaseSection(
+        BufferKey(schema::AnySectionDataType_ExecutorMetadataProto));
+    if (!ok) {
       return absl::InternalError("Failed to parse ExecutorMetadata");
     }
     executor_metadata_ = std::move(executor_metadata);
@@ -318,8 +333,11 @@ ModelResourcesLitertLm::GetEmbeddingMetadata() {
       return absl::NotFoundError("No EmbeddingMetadata found in the model.");
     }
     auto embedding_metadata = std::make_unique<proto::EmbeddingMetadata>();
-    if (!embedding_metadata->ParseFromString(
-            std::string(buffer_ref->StrView()))) {  // NOLINT
+    const bool ok = embedding_metadata->ParseFromArray(buffer_ref->Data(),
+                                                       buffer_ref->Size());
+    litert_lm_loader_->ReleaseSection(
+        BufferKey(schema::AnySectionDataType_EmbeddingMetadataProto));
+    if (!ok) {
       return absl::InternalError("Failed to parse EmbeddingMetadata");
     }
     embedding_metadata_ = std::move(embedding_metadata);

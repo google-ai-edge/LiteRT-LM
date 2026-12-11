@@ -148,6 +148,12 @@ class LitertLmLoader {
   absl::StatusOr<litert::BufferRef<uint8_t>> GetSectionBuffer(
       BufferKey buffer_key) ABSL_LOCKS_EXCLUDED(section_buffers_mutex_);
 
+  // Releases the cached section mapping for `buffer_key` (if mapped from a
+  // ScopedFile). Safe to call for sections whose contents have already been
+  // parsed or copied; subsequent GetSectionBuffer() calls will remap on demand.
+  void ReleaseSection(const BufferKey& buffer_key)
+      ABSL_LOCKS_EXCLUDED(section_buffers_mutex_);
+
   // Returns the TFLite model section buffer, or an empty buffer when the
   // section is missing or could not be mapped. This cannot distinguish the two
   // cases; prefer GetSectionBuffer() when the failure must be surfaced.
