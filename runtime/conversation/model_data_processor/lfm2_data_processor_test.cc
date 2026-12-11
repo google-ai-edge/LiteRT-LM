@@ -14,6 +14,9 @@
 
 #include "runtime/conversation/model_data_processor/lfm2_data_processor.h"
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
 #include <algorithm>
 #include <optional>
 #include <string>
@@ -21,8 +24,6 @@
 #include <variant>
 #include <vector>
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
@@ -280,7 +281,8 @@ class SimpleLfm2Tokenizer : public ::litert::support::Tokenizer {
     std::vector<std::string> out(kVocabSize);
     for (int i = 0; i < kVocabSize; ++i) {
       auto it = id_to_piece_.find(i);
-      out[i] = it != id_to_piece_.end() ? it->second : "<u" + std::to_string(i) + ">";
+      out[i] = it != id_to_piece_.end() ? it->second
+                                        : "<u" + std::to_string(i) + ">";
     }
     return out;
   }
@@ -296,8 +298,8 @@ class SimpleLfm2Tokenizer : public ::litert::support::Tokenizer {
   std::unordered_map<int, std::string> id_to_piece_;
 };
 
-bool Lfm2ConstraintAccepts(SimpleLfm2Tokenizer& tokenizer, Constraint& constraint,
-                           absl::string_view text) {
+bool Lfm2ConstraintAccepts(SimpleLfm2Tokenizer& tokenizer,
+                           Constraint& constraint, absl::string_view text) {
   auto ids = tokenizer.TextToTokenIds(text);
   if (!ids.ok()) return false;
   auto state = constraint.Start();
@@ -313,13 +315,12 @@ bool Lfm2ConstraintAccepts(SimpleLfm2Tokenizer& tokenizer, Constraint& constrain
 }
 
 TEST(Lfm2DataProcessorTest, ConstrainedDecodingRequiresTokenizer) {
-  EXPECT_THAT(
-      Lfm2DataProcessor::Create(Lfm2DataProcessorConfig{},
-                                /*preface=*/std::nullopt,
-                                /*tokenizer=*/nullptr,
-                                /*stop_token_ids=*/{},
-                                /*enable_constrained_decoding=*/true),
-      testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(Lfm2DataProcessor::Create(Lfm2DataProcessorConfig{},
+                                        /*preface=*/std::nullopt,
+                                        /*tokenizer=*/nullptr,
+                                        /*stop_token_ids=*/{},
+                                        /*enable_constrained_decoding=*/true),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(Lfm2DataProcessorTest, CreateConstraintBracketedPythonicToolCalls) {
@@ -406,9 +407,8 @@ TEST(Lfm2DataProcessorTest, CreateConstraintBracketedPythonicToolCalls) {
       R"(<|tool_call_start|>[create_order(item="Mug", quantity=1, express=False, tags=[], postal_code="02139")]<|tool_call_end|>)"));
 
   // None rejects tool calls.
-  ASSERT_OK_AND_ASSIGN(
-      auto none_c,
-      processor->CreateConstraint(tools, ToolChoice{ToolChoice::None{}}));
+  ASSERT_OK_AND_ASSIGN(auto none_c, processor->CreateConstraint(
+                                        tools, ToolChoice{ToolChoice::None{}}));
   ASSERT_NE(none_c, nullptr);
   EXPECT_TRUE(Lfm2ConstraintAccepts(tokenizer, *none_c, "Paris."));
   EXPECT_FALSE(Lfm2ConstraintAccepts(

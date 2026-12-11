@@ -2107,8 +2107,11 @@ TEST_F(LlgPythonToolCallsTest, BracketedListLfm2Format) {
 
   auto req_c = CreateConstraint(tools, required_opts);
   ASSERT_NE(req_c, nullptr);
-  AssertAccepts(*req_c, R"(<div>[get_weather(location="Tokyo", unit="celsius")]</div>)");
-  AssertAccepts(*req_c, R"(<div>[get_weather(location="Paris"), get_weather(location="Tokyo")]</div>)");
+  AssertAccepts(
+      *req_c, R"(<div>[get_weather(location="Tokyo", unit="celsius")]</div>)");
+  AssertAccepts(
+      *req_c,
+      R"(<div>[get_weather(location="Paris"), get_weather(location="Tokyo")]</div>)");
   AssertAccepts(
       *req_c,
       R"(<div>[create_order(item="Ceramic Mug", quantity=3, price=19.5, express=True, tags=["gift", "fragile"], postal_code="02139")]</div>)");

@@ -24,16 +24,16 @@
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
-#include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "litert/cc/litert_layout.h"  // from @litert
+#include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "runtime/components/constrained_decoding/constraint.h"
 #include "runtime/components/constrained_decoding/constraint_provider.h"
 #include "runtime/components/constrained_decoding/tool_choice.h"
 #if !defined(LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED)
-#include "absl/strings/ascii.h"  // from @com_google_absl
 #include "runtime/components/constrained_decoding/llg_constraint_config.h"
 #include "runtime/components/constrained_decoding/llg_constraint_provider.h"
 #include "runtime/components/constrained_decoding/llg_python_tool_calls.h"
+#include "runtime/components/constrained_decoding/llg_tool_call_utils.h"
 #include "runtime/components/constrained_decoding/llguidance_schema_utils.h"
 #endif  // !LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED
 #include "runtime/components/tool_use/parser_utils.h"
@@ -55,18 +55,6 @@ using ::nlohmann::ordered_json;
 constexpr int kImageChannels = 3;
 
 #if !defined(LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED)
-bool IsLarkSpecialToken(absl::string_view token) {
-  if (token.size() < 3 || token.front() != '<' || token.back() != '>') {
-    return false;
-  }
-  for (const char c : token.substr(1, token.size() - 2)) {
-    if (c == '<' || c == '>' || absl::ascii_isspace(c)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 bool IsSingleLarkSpecialToken(const ::litert::support::Tokenizer& tokenizer,
                               absl::string_view text) {
   if (!IsLarkSpecialToken(text)) {
@@ -119,11 +107,10 @@ absl::StatusOr<std::unique_ptr<Lfm2DataProcessor>> Lfm2DataProcessor::Create(
              .ok()) {
       fallback_eos = "<eos>";
     }
-    ABSL_ASSIGN_OR_RETURN(
-        constraint_provider,
-        CreateLlgToolCallConstraintProvider(tokenizer, stop_token_ids,
-                                            fallback_eos,
-                                            std::move(special_tokens)));
+    ABSL_ASSIGN_OR_RETURN(constraint_provider,
+                          CreateLlgToolCallConstraintProvider(
+                              tokenizer, stop_token_ids, fallback_eos,
+                              std::move(special_tokens)));
 #endif  // LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED
   }
   return absl::WrapUnique(new Lfm2DataProcessor(

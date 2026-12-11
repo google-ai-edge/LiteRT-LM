@@ -50,20 +50,6 @@ bool IsValidPythonIdentifier(absl::string_view name) {
   return true;
 }
 
-// Returns whether `token` can be emitted unquoted as an LLGuidance Lark special
-// token (`<...>` without nested `<`, `>`, or whitespace).
-bool IsValidLarkSpecialToken(absl::string_view token) {
-  if (token.size() < 3 || token.front() != '<' || token.back() != '>') {
-    return false;
-  }
-  for (const char c : token.substr(1, token.size() - 2)) {
-    if (c == '<' || c == '>' || absl::ascii_isspace(c)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 absl::StatusOr<std::string> FormatPythonIdentifierKey(absl::string_view key) {
   if (!IsValidPythonIdentifier(key)) {
     return absl::InvalidArgumentError(
@@ -219,9 +205,9 @@ std::string GetPythonFunctionBlock(
     absl::string_view python_start, absl::string_view python_end,
     bool require_call, bool use_bracketed_list) {
   if (use_bracketed_list) {
-    const std::string calls_expr =
-        require_call ? "python_call (\",\" python_call)*"
-                     : "[python_call (\",\" python_call)*]";
+    const std::string calls_expr = require_call
+                                       ? "python_call (\",\" python_call)*"
+                                       : "[python_call (\",\" python_call)*]";
     return absl::StrFormat(
         R"(python_block
 python_block: python_start "[" %s "]" python_end
@@ -350,24 +336,22 @@ absl::StatusOr<std::string> CreateLarkGrammarForPythonToolCalls(
           ? options.code_fence_end
           : (options.use_bracketed_list ? "<|tool_call_end|>" : "\n```");
   if (options.use_special_token_fences &&
-      (!IsValidLarkSpecialToken(fence_start_raw) ||
-       !IsValidLarkSpecialToken(fence_end_raw))) {
+      (!IsLarkSpecialToken(fence_start_raw) ||
+       !IsLarkSpecialToken(fence_end_raw))) {
     return absl::InvalidArgumentError(
         "Special-token fences must be single <...> tokens without whitespace "
         "or nested angle brackets.");
   }
   const std::string python_start_expr =
-      options.use_bracketed_list
-          ? (options.use_special_token_fences
-                 ? fence_start_raw
-                 : LarkStringLiteral(fence_start_raw))
-          : std::string(R"("```tool_code\n")");
+      options.use_bracketed_list ? (options.use_special_token_fences
+                                        ? fence_start_raw
+                                        : LarkStringLiteral(fence_start_raw))
+                                 : std::string(R"("```tool_code\n")");
   const std::string python_end_expr =
-      options.use_bracketed_list
-          ? (options.use_special_token_fences
-                 ? fence_end_raw
-                 : LarkStringLiteral(fence_end_raw))
-          : std::string(R"("\n```")");
+      options.use_bracketed_list ? (options.use_special_token_fences
+                                        ? fence_end_raw
+                                        : LarkStringLiteral(fence_end_raw))
+                                 : std::string(R"("\n```")");
 
   std::string function_block = GetPythonFunctionBlock(
       tool_call_cases, python_start_expr, python_end_expr,
@@ -410,14 +394,14 @@ absl::StatusOr<std::string> CreateLarkGrammarForPythonToolCalls(
         start_rule = absl::StrCat(
             GetStartRule(options,
                          "TEXT_CONTENT? (function_block TEXT_CONTENT?)*"),
-            "TEXT_CONTENT: /(.|\\n)+/\n",
-            "function_block: ", function_block, "\n");
+            "TEXT_CONTENT: /(.|\\n)+/\n", "function_block: ", function_block,
+            "\n");
       } else {
-        start_rule = absl::StrCat(
-            GetStartRule(options, "function_block* TEXT_CONTENT?"),
-            GetTextAndFunctionBlockRules(tool_call_cases, fence_start_raw,
-                                         python_end_expr,
-                                         options.use_bracketed_list));
+        start_rule =
+            absl::StrCat(GetStartRule(options, "function_block* TEXT_CONTENT?"),
+                         GetTextAndFunctionBlockRules(
+                             tool_call_cases, fence_start_raw, python_end_expr,
+                             options.use_bracketed_list));
       }
       break;
     }
@@ -431,12 +415,12 @@ absl::StatusOr<std::string> CreateLarkGrammarForPythonToolCalls(
       const std::string body = options.use_bracketed_list
                                    ? R"(/\n*/ function_block /\n*/)"
                                    : "function_block";
-      start_rule = absl::StrCat(
-          GetStartRule(options, body), "function_block: ",
-          GetPythonFunctionBlock(tool_call_cases, python_start_expr,
-                                 python_end_expr, /*require_call=*/true,
-                                 options.use_bracketed_list),
-          "\n");
+      start_rule =
+          absl::StrCat(GetStartRule(options, body), "function_block: ",
+                       GetPythonFunctionBlock(
+                           tool_call_cases, python_start_expr, python_end_expr,
+                           /*require_call=*/true, options.use_bracketed_list),
+                       "\n");
       break;
     }
   }
