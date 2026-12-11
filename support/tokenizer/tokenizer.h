@@ -45,8 +45,10 @@ class Tokenizer {
   virtual TokenizerType GetTokenizerType() const = 0;
 
   // Encodes the given input text to token ids. Includes tokenizer pre/post
-  // processing.
-  virtual absl::StatusOr<TokenIds> TextToTokenIds(absl::string_view text) = 0;
+  // processing. Implementations shared across threads must be safe for
+  // concurrent calls (single-threaded test doubles excepted).
+  virtual absl::StatusOr<TokenIds> TextToTokenIds(
+      absl::string_view text) const = 0;
 
   // Converts a token string to its token id. This is a raw token look up,
   // without any tokenizer pre/post processing. The implementation is expected

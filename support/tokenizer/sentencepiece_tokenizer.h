@@ -51,7 +51,7 @@ class SentencePieceTokenizer : public Tokenizer {
 
   // Encodes the given text into a sequence of token ids.
   absl::StatusOr<std::vector<int>> TextToTokenIds(
-      absl::string_view text) override;
+      absl::string_view text) const override;
 
   // Converts a token string to its token id. Uses SentencePiece's
   // PieceToId method.

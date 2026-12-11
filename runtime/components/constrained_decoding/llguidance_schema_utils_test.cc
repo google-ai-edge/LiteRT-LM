@@ -95,7 +95,8 @@ class SimpleTokenizer : public Tokenizer {
     return TokenizerType::kSentencePiece;
   }
 
-  absl::StatusOr<TokenIds> TextToTokenIds(absl::string_view text) override {
+  absl::StatusOr<TokenIds> TextToTokenIds(
+      absl::string_view text) const override {
     TokenIds ids;
     absl::string_view remaining_text = text;
 

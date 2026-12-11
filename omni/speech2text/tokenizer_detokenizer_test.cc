@@ -48,7 +48,7 @@ class FakeTokenizer : public ::litert::support::Tokenizer {
   }
 
   absl::StatusOr<std::vector<int>> TextToTokenIds(
-      absl::string_view text) override {
+      absl::string_view text) const override {
     return std::vector<int>{};
   }
 

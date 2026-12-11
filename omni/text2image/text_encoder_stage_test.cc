@@ -63,7 +63,7 @@ class FakeTokenizer : public support::Tokenizer {
   }
 
   absl::StatusOr<support::TokenIds> TextToTokenIds(
-      absl::string_view text) override {
+      absl::string_view text) const override {
     if (!next_error_.ok()) {
       absl::Status err = std::move(next_error_);
       next_error_ = absl::OkStatus();
@@ -91,7 +91,9 @@ class FakeTokenizer : public support::Tokenizer {
  private:
   support::TokenIds token_ids_;
   std::string* last_input_text_;
-  absl::Status next_error_;
+  // One-shot error set by `SetNextError()` and consumed by the const
+  // `TextToTokenIds()`.
+  mutable absl::Status next_error_;
 };
 
 class TextEncoderStageTest : public ::testing::Test {

@@ -251,10 +251,8 @@ namespace {
 absl::StatusOr<int> CalculateTextTokens(const InputText& text,
                                         const Engine& engine) {
   if (auto raw_str = text.GetRawTextString(); raw_str.ok()) {
-    ABSL_ASSIGN_OR_RETURN(
-        std::vector<int> token_ids,
-        const_cast<support::Tokenizer&>(engine.GetTokenizer())
-            .TextToTokenIds(*raw_str));
+    ABSL_ASSIGN_OR_RETURN(std::vector<int> token_ids,
+                          engine.GetTokenizer().TextToTokenIds(*raw_str));
     return static_cast<int>(token_ids.size());
   }
   if (auto tensor = text.GetPreprocessedTextTensor(); tensor.ok()) {

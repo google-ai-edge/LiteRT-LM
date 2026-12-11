@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>  // NOLINT: Required for path manipulation.
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -122,6 +123,19 @@ TEST(SentencePieceTokenizerTest, TextToTokenIds) {
   ASSERT_OK_AND_ASSIGN(auto ids, tokenizer->TextToTokenIds(text));
 
   EXPECT_THAT(ids, ::testing::ElementsAre(224, 24, 8, 66, 246, 18, 2295));
+}
+
+TEST(SentencePieceTokenizerTest, TextToTokenIdsOnConstTokenizer) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<SentencePieceTokenizer> tokenizer,
+      SentencePieceTokenizer::CreateFromFile(GetSentencePieceModelPath()));
+  // Tokenizers are shared as `const Tokenizer&`, e.g. by
+  // `Engine::GetTokenizer()`, so encoding must work without mutable access.
+  const Tokenizer& const_tokenizer = *tokenizer;
+
+  EXPECT_THAT(
+      const_tokenizer.TextToTokenIds("How's it going?"),
+      IsOkAndHolds(::testing::ElementsAre(224, 24, 8, 66, 246, 18, 2295)));
 }
 
 TEST(SentencePieceTokenizerTest, TokenToId) {

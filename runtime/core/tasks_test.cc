@@ -76,7 +76,7 @@ constexpr char kTestdataDir[] =
 class BytePairEncodingTokenizer : public Tokenizer {
  public:
   MOCK_METHOD(absl::StatusOr<std::vector<int>>, TextToTokenIds,
-              (absl::string_view text), (override));
+              (absl::string_view text), (const, override));
   MOCK_METHOD(absl::StatusOr<std::string>, TokenIdsToText,
               (absl::Span<const int> token_ids, bool skip_special_tokens),
               (override));
