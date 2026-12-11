@@ -226,6 +226,17 @@ absl::Status DownloadFileWithCurl(absl::string_view url,
 // - Resolved `.litertlm` file path, or empty string if none is found.
 std::string ResolveLitertLmPath(absl::string_view model_folder);
 
+// Resolves the directory passed as `kDispatchLibraryDir` and
+// `kCompilerPluginLibraryDir` for NPU execution:
+//   1. `explicit_dir`, if non-empty.
+//   2. On Android, the directory containing the loaded `.so` library (e.g. an
+//      APK's extracted `nativeLibraryDir` with
+//      `android:extractNativeLibs="true"`) when it contains a regular
+//      `libLiteRtDispatch_*.so` file.
+//   3. The parent directory of `model_path`.
+std::string ResolveNpuDispatchLibraryDir(absl::string_view explicit_dir,
+                                         absl::string_view model_path);
+
 // Creates a shared lm::ModelResources from a .litertlm container file path.
 //
 // args
@@ -524,6 +535,12 @@ absl::StatusOr<Options> CreateCpuSubmodelOptions(
     bool has_lm_resources,
     absl::Span<const absl::string_view> selected_signatures = {},
     bool enable_dynamic_xnnpack = true);
+
+// Testable overload of `ResolveNpuDispatchLibraryDir` taking `shared_lib_dir`
+// explicitly instead of probing via `dladdr`.
+std::string ResolveNpuDispatchLibraryDir(absl::string_view explicit_dir,
+                                         absl::string_view model_path,
+                                         absl::string_view shared_lib_dir);
 
 }  // namespace internal
 

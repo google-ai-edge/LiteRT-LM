@@ -30,6 +30,9 @@
 #include <utility>
 #include <vector>
 
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#endif  // defined(__ANDROID__)
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -413,6 +416,52 @@ std::string ResolveLitertLmPath(absl::string_view model_folder) {
   }
   return "";
 }
+
+std::string ResolveNpuDispatchLibraryDir(absl::string_view explicit_dir,
+                                         absl::string_view model_path) {
+  std::string shared_lib_dir;
+#if defined(__ANDROID__)
+  Dl_info dl_info{};
+  if (dladdr(reinterpret_cast<const void*>(&ResolveNpuDispatchLibraryDir),
+             &dl_info) != 0 &&
+      dl_info.dli_fname != nullptr &&
+      absl::EndsWith(dl_info.dli_fname, ".so")) {
+    shared_lib_dir =
+        std::filesystem::path(dl_info.dli_fname).parent_path().string();
+  }
+#endif  // defined(__ANDROID__)
+  return internal::ResolveNpuDispatchLibraryDir(explicit_dir, model_path,
+                                                shared_lib_dir);
+}
+
+namespace internal {
+
+std::string ResolveNpuDispatchLibraryDir(absl::string_view explicit_dir,
+                                         absl::string_view model_path,
+                                         absl::string_view shared_lib_dir) {
+  if (!explicit_dir.empty()) {
+    return std::string(explicit_dir);
+  }
+  if (!shared_lib_dir.empty()) {
+    std::error_code ec;
+    const std::filesystem::path lib_dir{std::string(shared_lib_dir)};
+    for (std::filesystem::directory_iterator it(lib_dir, ec), end;
+         !ec && it != end; it.increment(ec)) {
+      std::error_code entry_ec;
+      if (!it->is_regular_file(entry_ec) || entry_ec) {
+        continue;
+      }
+      const std::string fname = it->path().filename().string();
+      if (absl::StartsWith(fname, "libLiteRtDispatch_") &&
+          absl::EndsWith(fname, ".so")) {
+        return std::string(shared_lib_dir);
+      }
+    }
+  }
+  return std::filesystem::path(std::string(model_path)).parent_path().string();
+}
+
+}  // namespace internal
 
 absl::StatusOr<std::shared_ptr<lm::ModelResources>> CreateLmModelResources(
     absl::string_view model_path) {

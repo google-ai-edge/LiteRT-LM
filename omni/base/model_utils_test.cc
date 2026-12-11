@@ -21,11 +21,13 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>  // NOLINT
 #include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
@@ -81,6 +83,94 @@ TEST(ModelUtilsTest, ResolveLitertLmPathFromFileAndDirectory) {
   EXPECT_EQ(ResolveLitertLmPath(model_file.string()), model_file.string());
   EXPECT_EQ(ResolveLitertLmPath(temp_dir.string()), model_file.string());
   std::filesystem::remove_all(temp_dir);
+}
+
+TEST(ModelUtilsTest, ResolveNpuDispatchLibraryDirPrecedence) {
+  const std::filesystem::path temp_root =
+      std::filesystem::path(::testing::TempDir()) / "npu_dispatch_dir_test";
+  std::error_code cleanup_ec;
+  std::filesystem::remove_all(temp_root, cleanup_ec);
+  absl::Cleanup cleanup = [&] {
+    std::error_code ec;
+    std::filesystem::remove_all(temp_root, ec);
+  };
+
+  const std::filesystem::path lib_dir_with_dispatch =
+      temp_root / "native_libs_with_dispatch";
+  const std::filesystem::path lib_dir_without_dispatch =
+      temp_root / "native_libs_without_dispatch";
+  const std::filesystem::path lib_dir_with_symlinks =
+      temp_root / "native_libs_with_symlinks";
+  const std::filesystem::path symlink_target_dir =
+      temp_root / "symlink_targets";
+  std::filesystem::create_directories(lib_dir_with_dispatch);
+  std::filesystem::create_directories(lib_dir_without_dispatch /
+                                      "libLiteRtDispatch_FakeDir.so");
+  std::filesystem::create_directories(lib_dir_with_symlinks);
+  std::filesystem::create_directories(symlink_target_dir);
+  {
+    std::ofstream(lib_dir_with_dispatch / "libLiteRtDispatch_GoogleTensor.so")
+        << "stub";
+    std::ofstream(lib_dir_without_dispatch / "libother_runtime.so") << "stub";
+    std::ofstream(lib_dir_without_dispatch / "libLiteRtDispatch_Qualcomm.so.1")
+        << "stub";
+    std::ofstream(lib_dir_without_dispatch /
+                  "other_libLiteRtDispatch_Qualcomm.so")
+        << "stub";
+    std::ofstream(symlink_target_dir / "actual_dispatch.so") << "stub";
+  }
+  std::error_code broken_symlink_ec;
+  std::filesystem::create_symlink(
+      symlink_target_dir / "missing_target.so",
+      lib_dir_with_symlinks / "libLiteRtDispatch_Broken.so", broken_symlink_ec);
+  std::error_code valid_symlink_ec;
+  std::filesystem::create_symlink(
+      symlink_target_dir / "actual_dispatch.so",
+      lib_dir_with_symlinks / "libLiteRtDispatch_Qualcomm.so",
+      valid_symlink_ec);
+
+  constexpr absl::string_view kModelPath = "/data/local/tmp/whisper.litertlm";
+
+  // Explicit directory overrides both shared_lib_dir and model_path parent.
+  EXPECT_EQ(internal::ResolveNpuDispatchLibraryDir(
+                "/custom/dispatch", kModelPath, lib_dir_with_dispatch.string()),
+            "/custom/dispatch");
+
+  // When explicit_dir is empty, a shared_lib_dir containing a regular
+  // libLiteRtDispatch_*.so file is preferred over model_path's parent.
+  EXPECT_EQ(internal::ResolveNpuDispatchLibraryDir(
+                "", kModelPath, lib_dir_with_dispatch.string()),
+            lib_dir_with_dispatch.string());
+
+  // Symlinks to regular dispatch files match, and broken symlinks do not abort
+  // iteration. Skip only the symlink check when symlink creation is unsupported
+  // (e.g. unprivileged Windows environments).
+  if (!broken_symlink_ec && !valid_symlink_ec) {
+    EXPECT_EQ(internal::ResolveNpuDispatchLibraryDir(
+                  "", kModelPath, lib_dir_with_symlinks.string()),
+              lib_dir_with_symlinks.string());
+  }
+
+  // When shared_lib_dir has no regular libLiteRtDispatch_*.so file (even if a
+  // subdirectory or near-miss filename exists), falls back to model_path's
+  // parent.
+  EXPECT_EQ(internal::ResolveNpuDispatchLibraryDir(
+                "", kModelPath, lib_dir_without_dispatch.string()),
+            "/data/local/tmp");
+
+  // Empty or nonexistent shared_lib_dir safely falls back to model_path's
+  // parent.
+  EXPECT_EQ(internal::ResolveNpuDispatchLibraryDir("", kModelPath, ""),
+            "/data/local/tmp");
+  EXPECT_EQ(internal::ResolveNpuDispatchLibraryDir(
+                "", kModelPath, (temp_root / "does_not_exist").string()),
+            "/data/local/tmp");
+
+  // Empty or bare relative model_path without a dispatch shared_lib_dir
+  // returns empty string.
+  EXPECT_EQ(internal::ResolveNpuDispatchLibraryDir("", "", ""), "");
+  EXPECT_EQ(internal::ResolveNpuDispatchLibraryDir("", "whisper.litertlm", ""),
+            "");
 }
 
 TEST(ModelUtilsTest, CheckFileReadableNonExistent) {

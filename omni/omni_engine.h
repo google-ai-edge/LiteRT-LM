@@ -76,8 +76,11 @@ struct OmniEngineSettings {
   std::string tokenizer_path;
   std::string tokenizer_remote_url;
   // Directory containing LiteRT NPU dispatch and compiler plugin libraries.
-  // If empty when `backend == Backend::kNpu`, defaults to the parent directory
-  // of the resolved `model_path`.
+  // If empty when `backend == Backend::kNpu`, on Android shared libraries
+  // (e.g. an APK's extracted `nativeLibraryDir` with
+  // `android:extractNativeLibs="true"`) prefers the containing `.so` directory
+  // when it holds a `libLiteRtDispatch_*.so` file, and otherwise defaults to
+  // the parent directory of the resolved `model_path`.
   std::string litert_dispatch_lib_dir;
 };
 

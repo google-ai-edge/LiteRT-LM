@@ -602,12 +602,13 @@ OmniRegistry::CreateSessionFactory(
   std::string library_dir;
   std::vector<EnvironmentOptions::Option> env_options;
   if (resolved_settings.backend == OmniEngine::Settings::Backend::kNpu) {
-    library_dir = !resolved_settings.litert_dispatch_lib_dir.empty()
-                      ? resolved_settings.litert_dispatch_lib_dir
-                      : std::filesystem::path(resolved_settings.model_path)
-                            .parent_path()
-                            .string();
+    library_dir =
+        ResolveNpuDispatchLibraryDir(resolved_settings.litert_dispatch_lib_dir,
+                                     resolved_settings.model_path);
     if (!library_dir.empty()) {
+      if (resolved_settings.litert_dispatch_lib_dir.empty()) {
+        resolved_settings.litert_dispatch_lib_dir = library_dir;
+      }
       env_options.push_back(
           {EnvironmentOptions::Tag::kDispatchLibraryDir, library_dir.c_str()});
       env_options.push_back({EnvironmentOptions::Tag::kCompilerPluginLibraryDir,

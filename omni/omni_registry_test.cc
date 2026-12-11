@@ -933,6 +933,7 @@ TEST(OmniRegistryTest, ConfiguresNpuEnvironmentAndCompilationOptions) {
   auto& registry = OmniRegistry::Get();
   std::string captured_dispatch_dir;
   std::string captured_compiler_plugin_dir;
+  std::string captured_settings_dispatch_dir;
   int captured_accelerators = 0;
 #if !defined(LITERT_DISABLE_NPU)
   qualcomm::QualcommOptions::HtpPerformanceMode captured_qnn_perf =
@@ -947,7 +948,7 @@ TEST(OmniRegistryTest, ConfiguresNpuEnvironmentAndCompilationOptions) {
       .model_names = {"npu-options-test-model"},
       .get_session_factory =
           [&](absl::string_view /*model_name*/,
-              const OmniEngine::Settings& /*settings*/,
+              const OmniEngine::Settings& settings,
               const MessageLite* /*session_cfg*/,
               const MessageLite* /*metadata*/, Environment& env,
               Options& options,
@@ -955,6 +956,7 @@ TEST(OmniRegistryTest, ConfiguresNpuEnvironmentAndCompilationOptions) {
           -> absl::StatusOr<std::unique_ptr<OmniSessionFactory>> {
         captured_dispatch_dir.clear();
         captured_compiler_plugin_dir.clear();
+        captured_settings_dispatch_dir = settings.litert_dispatch_lib_dir;
         captured_accelerators = 0;
         if (auto env_opts = env.GetOptions(); env_opts.HasValue()) {
           if (auto opt = env_opts->GetOption(
@@ -1004,6 +1006,7 @@ TEST(OmniRegistryTest, ConfiguresNpuEnvironmentAndCompilationOptions) {
   EXPECT_THAT(factory1, NotNull());
   EXPECT_EQ(captured_dispatch_dir, "/data/local/tmp");
   EXPECT_EQ(captured_compiler_plugin_dir, "/data/local/tmp");
+  EXPECT_EQ(captured_settings_dispatch_dir, "/data/local/tmp");
   EXPECT_EQ(captured_accelerators,
             (HwAccelerators::kNpu | HwAccelerators::kCpu).value);
 #if !defined(LITERT_DISABLE_NPU)
@@ -1025,6 +1028,7 @@ TEST(OmniRegistryTest, ConfiguresNpuEnvironmentAndCompilationOptions) {
   EXPECT_THAT(factory2, NotNull());
   EXPECT_EQ(captured_dispatch_dir, "/custom/dispatch/libs");
   EXPECT_EQ(captured_compiler_plugin_dir, "/custom/dispatch/libs");
+  EXPECT_EQ(captured_settings_dispatch_dir, "/custom/dispatch/libs");
 }
 
 TEST(OmniRegistryTest, MergesEmbeddedCustomModelAnyAcrossAllOmniMetadataTypes) {
