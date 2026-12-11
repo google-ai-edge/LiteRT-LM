@@ -2102,5 +2102,133 @@ TEST_F(NpuDrafterMaskTest,
   }
 }
 
+TEST_F(NpuMaskTest, RingBufferSinglePassMatchesReferenceAcrossWraparound) {
+  constexpr int64_t kCap = 16;
+  constexpr int64_t kSeqQ = 4;
+  constexpr int64_t kSeqK = kCap + kSeqQ;
+
+  for (int64_t window : {4, 10, 16, 20}) {
+    for (int32_t step : {0, 3, 12, 15, 16, 17, 25, 31, 32, 47}) {
+      absl::flat_hash_map<absl::string_view, TensorBuffer> in_buffers;
+      in_buffers.emplace("time_step",
+                         CreateTensorBufferWithDims(std::vector<int32_t>{step},
+                                                    ElementType::Int32, {1}));
+      absl::flat_hash_map<absl::string_view, TensorBuffer> out_buffers;
+      out_buffers.emplace("mask_local",
+                          CreateTensorBufferWithDims(
+                              std::vector<float>(kSeqQ * kSeqK, 123.0f),
+                              ElementType::Float32, {1, 1, kSeqQ, kSeqK}));
+      out_buffers.emplace("mask_global",
+                          CreateTensorBufferWithDims(
+                              std::vector<float>(kSeqQ * kSeqK, 123.0f),
+                              ElementType::Float32, {1, 1, kSeqQ, kSeqK}));
+
+      LITERT_ASSERT_OK(HWMaskUpdate(in_buffers, out_buffers,
+                                    /*sliding_window_size=*/window,
+                                    /*uses_ringbuffer=*/true,
+                                    /*global_capacity=*/kCap,
+                                    /*local_capacity=*/kCap));
+
+      auto local_lock = TensorBufferScopedLock::Create<float>(
+          out_buffers.at("mask_local"), TensorBuffer::LockMode::kRead);
+      ASSERT_TRUE(local_lock.HasValue());
+      auto global_lock = TensorBufferScopedLock::Create<float>(
+          out_buffers.at("mask_global"), TensorBuffer::LockMode::kRead);
+      ASSERT_TRUE(global_lock.HasValue());
+
+      for (int64_t q = 0; q < kSeqQ; ++q) {
+        const int64_t logical_pos = static_cast<int64_t>(step) + q;
+        for (int64_t k = 0; k < kCap; ++k) {
+          int64_t t_k = k;
+          if (step >= kCap) {
+            int64_t age = (step - 1 - k + kCap) % kCap;
+            t_k = step - 1 - age;
+          }
+          const bool expected_local =
+              (t_k >= 0 && t_k < step && t_k >= logical_pos - window + 1);
+          EXPECT_EQ(local_lock->second[q * kSeqK + k] == 0.0f, expected_local)
+              << "window=" << window << " step=" << step << " q=" << q
+              << " k=" << k;
+          const bool expected_global = (k < std::min<int64_t>(step, kCap));
+          EXPECT_EQ(global_lock->second[q * kSeqK + k] == 0.0f, expected_global)
+              << "window=" << window << " step=" << step << " q=" << q
+              << " k=" << k;
+        }
+        for (int64_t k_rel = 0; k_rel < kSeqQ; ++k_rel) {
+          const bool expected_local_b = (k_rel <= q && k_rel >= q - window + 1);
+          EXPECT_EQ(local_lock->second[q * kSeqK + kCap + k_rel] == 0.0f,
+                    expected_local_b)
+              << "window=" << window << " step=" << step << " q=" << q
+              << " k_rel=" << k_rel;
+          EXPECT_EQ(global_lock->second[q * kSeqK + kCap + k_rel] == 0.0f,
+                    k_rel <= q)
+              << "window=" << window << " step=" << step << " q=" << q
+              << " k_rel=" << k_rel;
+        }
+      }
+    }
+  }
+}
+
+TEST_F(NpuMaskTest, FillMasksInternalSinglePassMatchesReference) {
+  constexpr int64_t kCap = 12;
+  constexpr int64_t kSeqQ = 4;
+  constexpr int64_t kSeqK = kCap + kSeqQ;
+  constexpr int64_t kWindow = 5;
+  const std::vector<uint8_t> valid_mask = {1, 0, 1, 1};
+
+  for (int32_t step : {0, 3, 8, 12, 16}) {
+    absl::flat_hash_map<absl::string_view, TensorBuffer> in_buffers;
+    in_buffers.emplace("time_step",
+                       CreateTensorBufferWithDims(std::vector<int32_t>{step},
+                                                  ElementType::Int32, {1}));
+    in_buffers.emplace(
+        "valid_mask",
+        CreateTensorBufferWithDims(valid_mask, ElementType::Bool, {1, kSeqQ}));
+    absl::flat_hash_map<absl::string_view, TensorBuffer> out_buffers;
+    out_buffers.emplace(
+        "mask_local",
+        CreateTensorBufferWithDims(std::vector<int8_t>(kSeqQ * kSeqK, 42),
+                                   ElementType::Int8, {1, 1, kSeqQ, kSeqK}));
+    out_buffers.emplace(
+        "mask_global",
+        CreateTensorBufferWithDims(std::vector<int8_t>(kSeqQ * kSeqK, 42),
+                                   ElementType::Int8, {1, 1, kSeqQ, kSeqK}));
+
+    LITERT_ASSERT_OK(HWMaskUpdate(in_buffers, out_buffers,
+                                  /*sliding_window_size=*/kWindow,
+                                  /*uses_ringbuffer=*/false,
+                                  /*global_capacity=*/kCap,
+                                  /*local_capacity=*/kCap));
+
+    auto local_lock = TensorBufferScopedLock::Create<int8_t>(
+        out_buffers.at("mask_local"), TensorBuffer::LockMode::kRead);
+    ASSERT_TRUE(local_lock.HasValue());
+    auto global_lock = TensorBufferScopedLock::Create<int8_t>(
+        out_buffers.at("mask_global"), TensorBuffer::LockMode::kRead);
+    ASSERT_TRUE(global_lock.HasValue());
+
+    for (int64_t q = 0; q < kSeqQ; ++q) {
+      const int64_t effective_pos = static_cast<int64_t>(step) + q;
+      for (int64_t k = 0; k < kCap; ++k) {
+        const bool exp_global = (k < std::min<int64_t>(step, kCap));
+        const bool exp_local =
+            exp_global && (k >= effective_pos - (kWindow - 1));
+        EXPECT_EQ(global_lock->second[q * kSeqK + k], exp_global ? 127 : -128)
+            << "step=" << step << " q=" << q << " k=" << k;
+        EXPECT_EQ(local_lock->second[q * kSeqK + k], exp_local ? 127 : -128)
+            << "step=" << step << " q=" << q << " k=" << k;
+      }
+      for (int64_t k_rel = 0; k_rel < kSeqQ; ++k_rel) {
+        const bool exp_batch = (k_rel <= q && valid_mask[k_rel] != 0);
+        EXPECT_EQ(global_lock->second[q * kSeqK + kCap + k_rel],
+                  exp_batch ? 127 : -128);
+        EXPECT_EQ(local_lock->second[q * kSeqK + kCap + k_rel],
+                  exp_batch ? 127 : -128);
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace litert::lm
