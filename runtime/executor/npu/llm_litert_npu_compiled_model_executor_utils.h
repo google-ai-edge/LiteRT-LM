@@ -556,6 +556,23 @@ struct NpuAuxiliaryContext {
       const LlmExecutorSettings& settings, bool is_dynamic_model = false);
 };
 
+// Returns true when an output tensor's buffer requirements allow allocating a
+// CPU-cached AHardwareBuffer blob (kAhwb is supported and buffer_size fits in
+// AHardwareBuffer_Desc::width).
+bool CanAllocateCpuCachedAhwb(
+    absl::Span<const ::litert::TensorBufferType> supported_types,
+    size_t buffer_size);
+
+// Creates an output TensorBuffer backed by a CPU-cached AHardwareBuffer
+// (AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN
+// | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER) on Android when kAhwb is supported
+// by the tensor's buffer requirements, falling back to
+// CompiledModel::CreateOutputBuffer otherwise. Intended for host-scanned
+// accelerator outputs such as decoder logits.
+::litert::Expected<::litert::TensorBuffer> CreateCpuCachedOutputBufferIfAhwb(
+    ::litert::Environment& env, const ::litert::CompiledModel& compiled_model,
+    absl::string_view signature, absl::string_view output_name);
+
 // Creates the context for the NPU auxiliary model.
 absl::StatusOr<NpuAuxiliaryContext> CreateNpuAuxiliaryContext(
     ::litert::Environment& env, const litert::Model& npu_auxiliary_model,

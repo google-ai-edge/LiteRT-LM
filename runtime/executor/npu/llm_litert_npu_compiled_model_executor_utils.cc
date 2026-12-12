@@ -29,6 +29,11 @@
 #include <vector>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
+#include <limits>
+#if defined(__ANDROID__)
+#include <android/hardware_buffer.h>
+#include <dlfcn.h>
+#endif
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -641,6 +646,102 @@ absl::StatusOr<NpuAuxiliaryContext> NpuAuxiliaryContext::Create(
       CompiledModel npu_auxiliary_compiled_model,
       CompiledModelWrapper::Create(env, npu_auxiliary_model.Get(), options));
   return NpuAuxiliaryContext(std::move(npu_auxiliary_compiled_model));
+}
+
+bool CanAllocateCpuCachedAhwb(
+    absl::Span<const ::litert::TensorBufferType> supported_types,
+    size_t buffer_size) {
+  if (buffer_size == 0 ||
+      buffer_size > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+    return false;
+  }
+  return absl::c_find(supported_types, ::litert::TensorBufferType::kAhwb) !=
+         supported_types.end();
+}
+
+::litert::Expected<::litert::TensorBuffer> CreateCpuCachedOutputBufferIfAhwb(
+    ::litert::Environment& env, const ::litert::CompiledModel& compiled_model,
+    absl::string_view signature, absl::string_view output_name) {
+#if defined(__ANDROID__)
+  auto sig_idx = compiled_model.GetSignatureIndex(signature);
+  auto reqs = compiled_model.GetOutputBufferRequirements(signature, output_name);
+  auto type = compiled_model.GetOutputTensorType(signature, output_name);
+  if (sig_idx.HasValue() && reqs.HasValue() && type.HasValue()) {
+    auto supported = reqs->SupportedTypes();
+    auto buf_size = reqs->BufferSize();
+    if (supported.HasValue() && buf_size.HasValue() &&
+        CanAllocateCpuCachedAhwb(*supported, *buf_size)) {
+      ::litert::RankedTensorType resolved_type = std::move(*type);
+      bool has_dynamic_dim = (resolved_type.Layout().Rank() == 0);
+      for (int32_t dim : resolved_type.Layout().Dimensions()) {
+        if (dim < 0) {
+          has_dynamic_dim = true;
+          break;
+        }
+      }
+      bool layout_ok = true;
+      if (has_dynamic_dim) {
+        layout_ok = false;
+        auto out_names = compiled_model.GetSignatureOutputNames(*sig_idx);
+        auto out_layouts = compiled_model.GetOutputTensorLayouts(
+            *sig_idx, /*update_allocation=*/true);
+        if (out_names.HasValue() && out_layouts.HasValue()) {
+          auto it = absl::c_find(*out_names, output_name);
+          if (it != out_names->end()) {
+            const size_t idx = static_cast<size_t>(it - out_names->begin());
+            if (idx < out_layouts->size()) {
+              resolved_type = ::litert::RankedTensorType(
+                  resolved_type.ElementType(), std::move((*out_layouts)[idx]));
+              layout_ok = true;
+            }
+          }
+        }
+      }
+      if (layout_ok) {
+        using AllocFn = int (*)(const AHardwareBuffer_Desc*, AHardwareBuffer**);
+        using ReleaseFn = void (*)(AHardwareBuffer*);
+        struct AhwbFns {
+          AllocFn alloc = nullptr;
+          ReleaseFn release = nullptr;
+        };
+        static const AhwbFns fns = []() {
+          AhwbFns loaded;
+          void* lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+          if (lib != nullptr) {
+            loaded.alloc = reinterpret_cast<AllocFn>(
+                dlsym(lib, "AHardwareBuffer_allocate"));
+            loaded.release = reinterpret_cast<ReleaseFn>(
+                dlsym(lib, "AHardwareBuffer_release"));
+          }
+          return loaded;
+        }();
+        if (fns.alloc != nullptr && fns.release != nullptr) {
+          AHardwareBuffer_Desc desc = {
+              .width = static_cast<uint32_t>(*buf_size),
+              .height = 1,
+              .layers = 1,
+              .format = AHARDWAREBUFFER_FORMAT_BLOB,
+              .usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                       AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+                       AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER,
+          };
+          AHardwareBuffer* ahwb = nullptr;
+          if (fns.alloc(&desc, &ahwb) == 0 && ahwb != nullptr) {
+            // TensorBuffer::CreateFromAhwb acquires its own reference to
+            // `ahwb` and releases it on destruction, so release ours right away.
+            auto tb = ::litert::TensorBuffer::CreateFromAhwb(
+                env, resolved_type, ahwb, /*ahwb_offset=*/0);
+            fns.release(ahwb);
+            if (tb.HasValue()) {
+              return std::move(*tb);
+            }
+          }
+        }
+      }
+    }
+  }
+#endif
+  return compiled_model.CreateOutputBuffer(signature, output_name);
 }
 
 absl::StatusOr<NpuAuxiliaryContext> CreateNpuAuxiliaryContext(
