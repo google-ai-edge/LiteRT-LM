@@ -553,13 +553,23 @@ struct NpuAuxiliaryContext {
 
   static absl::StatusOr<NpuAuxiliaryContext> Create(
       ::litert::Environment& env, const litert::Model& npu_auxiliary_model,
-      const LlmExecutorSettings& settings, bool is_dynamic_model = false);
+      const LlmExecutorSettings& settings, bool is_dynamic_model = false,
+      absl::Span<const std::string> selected_signatures = {});
 };
+
+// Returns the subset of auxiliary signature keys that must still be compiled
+// when handwritten mask and/or KV cache update paths bypass the corresponding
+// auxiliary model subgraphs. Returns an empty vector when all signatures should
+// be compiled (either nothing is skipped or no active signatures would remain).
+std::vector<std::string> SelectActiveAuxiliarySignatures(
+    absl::Span<const absl::string_view> all_signature_keys,
+    bool skip_mask_signatures, bool skip_cache_update_signatures);
 
 // Creates the context for the NPU auxiliary model.
 absl::StatusOr<NpuAuxiliaryContext> CreateNpuAuxiliaryContext(
     ::litert::Environment& env, const litert::Model& npu_auxiliary_model,
-    const LlmExecutorSettings& settings, bool is_dynamic_model = false);
+    const LlmExecutorSettings& settings, bool is_dynamic_model = false,
+    absl::Span<const std::string> selected_signatures = {});
 
 // Holds the context for the drafter model.
 //
