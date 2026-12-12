@@ -25,6 +25,9 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "litert/cc/litert_layout.h"  // from @litert
+#include "runtime/components/constrained_decoding/bitmap.h"
+#include "runtime/components/constrained_decoding/constraint.h"
+#include "runtime/components/constrained_decoding/tool_choice.h"
 #include "runtime/components/preprocessor/audio_preprocessor.h"
 #include "runtime/components/preprocessor/audio_preprocessor_miniaudio.h"
 #include "runtime/components/preprocessor/image_preprocessor.h"
@@ -37,6 +40,7 @@
 #include "runtime/engine/io_types.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/util/test_utils.h"  // NOLINT
+#include "support/tokenizer/tokenizer.h"
 
 namespace litert::lm {
 namespace {
@@ -647,6 +651,219 @@ TEST(GenericDataProcessorTest, InvalidTextContentConfigReturnsError) {
             {.tool_call_config = tool_cfg, .text_content_config = text_cfg})
             .ok());
   }
+}
+
+class SimpleXmlTokenizer : public ::litert::support::Tokenizer {
+ public:
+  static constexpr int kEosId = 1;
+  static constexpr int kVocabSize = 310;
+
+  SimpleXmlTokenizer() {
+    for (int i = 2; i < 128; ++i) {
+      std::string s(1, static_cast<char>(i));
+      vocab_[s] = i;
+      id_to_piece_[i] = s;
+    }
+    Add("<pad>", 0);
+    Add("<|im_end|>", kEosId);
+    Add("<tool_call>", 300);
+    Add("</tool_call>", 301);
+    Add("<think>", 302);
+    Add("</think>", 303);
+  }
+
+  ::litert::support::TokenizerType GetTokenizerType() const override {
+    return ::litert::support::TokenizerType::kHuggingFace;
+  }
+
+  absl::StatusOr<::litert::support::TokenIds> TextToTokenIds(
+      absl::string_view text) override {
+    ::litert::support::TokenIds ids;
+    absl::string_view rem = text;
+    while (!rem.empty()) {
+      int best_len = 0;
+      int best_id = -1;
+      for (int len = static_cast<int>(std::min<size_t>(rem.size(), 16));
+           len >= 1; --len) {
+        auto it = vocab_.find(std::string(rem.substr(0, len)));
+        if (it != vocab_.end()) {
+          best_len = len;
+          best_id = it->second;
+          break;
+        }
+      }
+      if (best_id < 0) return absl::InternalError("Cannot tokenize");
+      ids.push_back(best_id);
+      rem.remove_prefix(best_len);
+    }
+    return ids;
+  }
+
+  absl::StatusOr<int> TokenToId(absl::string_view token) override {
+    auto it = vocab_.find(std::string(token));
+    if (it == vocab_.end()) return absl::NotFoundError("not found");
+    return it->second;
+  }
+
+  absl::StatusOr<std::string> TokenIdsToText(
+      absl::Span<const int> ids, bool /*skip_special_tokens*/) override {
+    std::string out;
+    for (int id : ids) {
+      auto it = id_to_piece_.find(id);
+      if (it != id_to_piece_.end()) out.append(it->second);
+    }
+    return out;
+  }
+
+  std::vector<std::string> GetTokens() const override {
+    std::vector<std::string> out(kVocabSize);
+    for (int i = 0; i < kVocabSize; ++i) {
+      auto it = id_to_piece_.find(i);
+      out[i] = it != id_to_piece_.end() ? it->second : "<u" + std::to_string(i) + ">";
+    }
+    return out;
+  }
+
+  int GetVocabSize() const override { return kVocabSize; }
+
+ private:
+  void Add(const std::string& t, int id) {
+    vocab_[t] = id;
+    id_to_piece_[id] = t;
+  }
+  std::unordered_map<std::string, int> vocab_;
+  std::unordered_map<int, std::string> id_to_piece_;
+};
+
+bool ConstraintAcceptsText(SimpleXmlTokenizer& tokenizer, Constraint& constraint,
+                           absl::string_view text) {
+  auto ids = tokenizer.TextToTokenIds(text);
+  if (!ids.ok()) return false;
+  auto state = constraint.Start();
+  for (int tok : *ids) {
+    auto bm = constraint.ComputeBitmap(*state);
+    if (!bm.ok() || !(*bm)->Get(tok)) return false;
+    auto next = constraint.ComputeNext(*state, tok);
+    if (!next.ok()) return false;
+    state = std::move(*next);
+  }
+  auto eos_bm = constraint.ComputeBitmap(*state);
+  return eos_bm.ok() && (*eos_bm)->Get(SimpleXmlTokenizer::kEosId);
+}
+
+TEST(GenericDataProcessorTest, CreateConstraintRegexXmlToolCalls) {
+  SimpleXmlTokenizer tokenizer;
+  proto::ToolCallConfig tool_cfg;
+  tool_cfg.set_fence_start("<tool_call>");
+  tool_cfg.set_fence_end("</tool_call>");
+  tool_cfg.mutable_regex_syntax()->set_tool_call_regex(
+      R"((?s)<function=([^>]+)>(.*?)</function>)");
+  tool_cfg.mutable_regex_syntax()->set_argument_regex(
+      R"((?s)<parameter=([^>]+)>\s*(.*?)\s*</parameter>)");
+
+  GenericDataProcessorConfig cfg;
+  cfg.tool_call_config = tool_cfg;
+  cfg.channel_start = "<think>";
+  cfg.channel_end = "</think>";
+
+  const json tools = json::parse(R"json([
+    {
+      "type": "function",
+      "function": {
+        "name": "create_order",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "item": {"type": "string"},
+            "quantity": {"type": "integer"},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "postal_code": {"type": "string"}
+          },
+          "required": ["item", "quantity", "tags", "postal_code"]
+        }
+      }
+    }
+  ])json");
+
+  ASSERT_OK_AND_ASSIGN(
+      auto processor,
+      GenericDataProcessor::Create(cfg, JsonPreface{.tools = tools}, &tokenizer,
+                                   {{SimpleXmlTokenizer::kEosId}},
+                                   /*enable_constrained_decoding=*/true));
+
+  // Default (Auto) accepts both plain text and valid XML calls with thinking.
+  ASSERT_OK_AND_ASSIGN(auto auto_c, processor->CreateConstraint(tools));
+  ASSERT_NE(auto_c, nullptr);
+  EXPECT_TRUE(ConstraintAcceptsText(tokenizer, *auto_c, "Plain answer."));
+  EXPECT_TRUE(ConstraintAcceptsText(
+      tokenizer, *auto_c,
+      "<think>Ordering.</think>\n<tool_call>\n<function=create_order>\n"
+      "<parameter=item>Mug</parameter>\n<parameter=quantity>3</parameter>\n"
+      "<parameter=tags>[\"gift\"]</parameter>\n"
+      "<parameter=postal_code>02139</parameter>\n</function>\n</tool_call>"));
+  // Rejects wrong-case parameter name ("Tags" vs "tags").
+  EXPECT_FALSE(ConstraintAcceptsText(
+      tokenizer, *auto_c,
+      "<tool_call><function=create_order>"
+      "<parameter=item>Mug</parameter><parameter=quantity>3</parameter>"
+      "<parameter=Tags>[\"gift\"]</parameter>"
+      "<parameter=postal_code>02139</parameter></function></tool_call>"));
+
+  // Required rejects plain text.
+  ASSERT_OK_AND_ASSIGN(
+      auto req_c,
+      processor->CreateConstraint(tools, ToolChoice{ToolChoice::Required{}}));
+  ASSERT_NE(req_c, nullptr);
+  EXPECT_FALSE(ConstraintAcceptsText(tokenizer, *req_c, "Plain answer."));
+  EXPECT_TRUE(ConstraintAcceptsText(
+      tokenizer, *req_c,
+      "<tool_call><function=create_order>"
+      "<parameter=item>Mug</parameter><parameter=quantity>3</parameter>"
+      "<parameter=tags>[\"gift\"]</parameter>"
+      "<parameter=postal_code>02139</parameter></function></tool_call>"));
+
+  // None rejects tool calls.
+  ASSERT_OK_AND_ASSIGN(
+      auto none_c,
+      processor->CreateConstraint(tools, ToolChoice{ToolChoice::None{}}));
+  ASSERT_NE(none_c, nullptr);
+  EXPECT_TRUE(ConstraintAcceptsText(tokenizer, *none_c, "Plain answer."));
+  EXPECT_FALSE(ConstraintAcceptsText(
+      tokenizer, *none_c,
+      "<tool_call><function=create_order>"
+      "<parameter=item>Mug</parameter><parameter=quantity>3</parameter>"
+      "<parameter=tags>[\"gift\"]</parameter>"
+      "<parameter=postal_code>02139</parameter></function></tool_call>"));
+}
+
+TEST(GenericDataProcessorTest, NonXmlRegexSyntaxReturnsNullConstraint) {
+  SimpleXmlTokenizer tokenizer;
+  GenericDataProcessorConfig cfg;
+  auto& tc = cfg.tool_call_config.emplace();
+  tc.set_fence_start("<tool_call>");
+  tc.set_fence_end("</tool_call>");
+  // RegexSyntax with empty argument_regex (e.g. JSON args) or custom syntax
+  // must not be constrained with the XML <parameter=...> grammar.
+  tc.mutable_regex_syntax()->set_tool_call_regex(
+      R"(call:([a-zA-Z0-9_]+)\((.*)\))");
+
+  nlohmann::ordered_json tools = nlohmann::ordered_json::parse(R"json([
+    {
+      "type": "function",
+      "function": {
+        "name": "ping",
+        "parameters": {"type": "object", "properties": {}}
+      }
+    }
+  ])json");
+
+  ASSERT_OK_AND_ASSIGN(
+      auto processor,
+      GenericDataProcessor::Create(cfg, JsonPreface{.tools = tools}, &tokenizer,
+                                   {{SimpleXmlTokenizer::kEosId}},
+                                   /*enable_constrained_decoding=*/true));
+  ASSERT_OK_AND_ASSIGN(auto constraint, processor->CreateConstraint(tools));
+  EXPECT_EQ(constraint, nullptr);
 }
 
 }  // namespace

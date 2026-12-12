@@ -356,7 +356,7 @@ absl::StatusOr<DataProcessorConfig> CreateDataProcessorConfigFromLlmModelType(
       return CreateQwen3DataProcessorConfig(model_type);
     case proto::LlmModelType::kGenericModel:
       return CreateGenericDataProcessorConfig(model_type, tool_call_config,
-                                              text_content_config);
+                                              text_content_config, channels);
     case proto::LlmModelType::kFastVlm:
       return CreateFastVlmDataProcessorConfig(model_type);
     case proto::LlmModelType::kFunctionGemma:

@@ -71,7 +71,7 @@ absl::StatusOr<DataProcessorConfig> CreateDataProcessorConfigFromLlmModelType(
       return CreateGemma4DataProcessorConfig(model_type, channels);
     case proto::LlmModelType::kGenericModel:
       return CreateGenericDataProcessorConfig(model_type, tool_call_config,
-                                              text_content_config);
+                                              text_content_config, channels);
     case proto::LlmModelType::kQwen4:
     case proto::LlmModelType::kLfm2:
     case proto::LlmModelType::kMinicpm5:

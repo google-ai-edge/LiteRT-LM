@@ -243,13 +243,18 @@ absl::StatusOr<DataProcessorConfig> CreateQwen4DataProcessorConfig(
 absl::StatusOr<DataProcessorConfig> CreateGenericDataProcessorConfig(
     const proto::LlmModelType& model_type,
     const std::optional<proto::ToolCallConfig>& tool_call_config,
-    const std::optional<proto::TextContentConfig>& text_content_config) {
+    const std::optional<proto::TextContentConfig>& text_content_config,
+    const std::vector<Channel>& channels) {
   if (!model_type.has_generic_model()) {
     return absl::InvalidArgumentError(
         "GenericModel LlmModelType is required to create "
         "GenericDataProcessorConfig.");
   }
   GenericDataProcessorConfig config;
+  if (!channels.empty()) {
+    config.channel_start = channels.front().start;
+    config.channel_end = channels.front().end;
+  }
   if (tool_call_config.has_value()) {
     ABSL_RETURN_IF_ERROR(
         GenericDataProcessor::ValidateToolCallConfig(*tool_call_config));
