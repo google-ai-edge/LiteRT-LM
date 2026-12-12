@@ -39,9 +39,6 @@ set(LITERTLM_LITERT_TARGET_MAP
     "litert::qnn_context_binary_info=${LITERTLM_LITERT_BUILD_DIR}/vendors/qualcomm/libqnn_context_binary_info${CMAKE_STATIC_LIBRARY_SUFFIX}"
     "litert::qnn_manager=${LITERTLM_LITERT_BUILD_DIR}/vendors/qualcomm/libqnn_manager${CMAKE_STATIC_LIBRARY_SUFFIX}"
     "litert::qnn_saver_utils=${LITERTLM_LITERT_BUILD_DIR}/vendors/qualcomm/libqnn_saver_utils${CMAKE_STATIC_LIBRARY_SUFFIX}"
-    "litert::samsung_ai_litecore_manager=${LITERTLM_LITERT_BUILD_DIR}/vendors/samsung/libsamsung_ai_litecore_manager${CMAKE_STATIC_LIBRARY_SUFFIX}"
-    "litert::samsung_soc_model=${LITERTLM_LITERT_BUILD_DIR}/vendors/samsung/libsamsung_soc_model${CMAKE_STATIC_LIBRARY_SUFFIX}"
-    "litert::samsung_byte_code=${LITERTLM_LITERT_BUILD_DIR}/vendors/samsung/schema/libsamsung_byte_code${CMAKE_STATIC_LIBRARY_SUFFIX}"
     "litert::litert_gated_delta_net=${LITERTLM_LITERT_BUILD_DIR}/experimental/custom_ops/gated_delta_net/libgated_delta_net${CMAKE_STATIC_LIBRARY_SUFFIX}"  
     CACHE INTERNAL "Mapping of litert targets"
 )

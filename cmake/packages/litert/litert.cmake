@@ -223,6 +223,9 @@ include(ExternalProject)
         -DLITERT_ENABLE_GPU=OFF
         -DLITERT_ENABLE_NPU=ON
         -DLITERT_ENABLE_QUALCOMM=ON
+        # External Samsung Exynos AI LiteCore tarball returns HTTP 403
+        # Forbidden, so disable Samsung NPU build in LiteRT CMake.
+        -DLITERT_ENABLE_SAMSUNG=OFF
         -DLITERT_DISABLE_KLEIDIAI=ON
         -DLITERT_BUILD_C_API=ON
         -DLITERT_BUILD_TOOLS=OFF
