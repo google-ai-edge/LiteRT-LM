@@ -232,6 +232,24 @@ http_archive(
     url = "https://github.com/bazelbuild/rules_android/releases/download/v0.7.2/rules_android-v0.7.2.tar.gz",
 )
 
+# build_bazel_rules_android (must be declared before tf_workspace to override TF's
+# variant, whose patch_cmds use `sed -i` — that fails on Windows runners with an
+# empty stderr and aborts every //c:litert-lm analysis there). Same v0.6.0 pin
+# and patch content as TF's workspace2.bzl, with the in-place edits rewritten as
+# redirect+mv — the same Windows-safe form the rules_android override above uses.
+http_archive(
+    name = "build_bazel_rules_android",
+    patch_cmds = [
+        "sed -e 's|@androidsdk//:sdk|:toolchain_type|g' toolchains/android_sdk/BUILD > toolchains/android_sdk/BUILD.tmp && mv toolchains/android_sdk/BUILD.tmp toolchains/android_sdk/BUILD",
+        "sed -e 's|:bootclasspath_android_only|@rules_java//toolchains:platformclasspath|g' tools/jdk/BUILD > tools/jdk/BUILD.tmp && mv tools/jdk/BUILD.tmp tools/jdk/BUILD",
+        "sed -e '/@bazel_gazelle/d; /gazelle(/d' BUILD > BUILD.tmp && mv BUILD.tmp BUILD",
+        "sed -e 's|jars = \\[.*\\]|jars = []|g; s|runtime_deps = \\[.*\\]|runtime_deps = []|g; /r8:desugar/d; /:d8_desugar_params/d; /:full_desugar_jdk_libs_config_json/d' tools/android/BUILD > tools/android/BUILD.tmp && mv tools/android/BUILD.tmp tools/android/BUILD",
+    ],
+    sha256 = "af84b69ab3d16dd1a41056286e6511f147a94ccea995603e13e934c915c1631c",
+    strip_prefix = "rules_android-0.6.0",
+    url = "https://github.com/bazelbuild/rules_android/releases/download/v0.6.0/rules_android-v0.6.0.tar.gz",
+)
+
 # Go rules and Gazelle for rules_android (must be declared before tf_workspace to override ancient versions)
 http_archive(
     name = "io_bazel_rules_go",
