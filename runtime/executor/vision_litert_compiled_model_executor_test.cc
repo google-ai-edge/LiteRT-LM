@@ -345,6 +345,26 @@ TEST_F(GetVisionEncoderVariantsTest, MultiSignatureFilteredBySelection) {
               IsOkAndHolds(IsEmpty()));
 }
 
+TEST_F(GetVisionEncoderVariantsTest, SignatureIndexOfVariant) {
+  const std::vector<uint8_t> buffer = BuildDummyVisionEncoderBuffer(
+      {"vision_256", "vision_64", "serving_default", "vision_128"},
+      {256, 64, 32, 128}, {"images", "images", "images", "images"});
+  ASSERT_OK_AND_ASSIGN(Model model, CreateModel(buffer));
+  ASSERT_OK_AND_ASSIGN(
+      auto variants, GetVisionEncoderVariants(model, /*selected_signatures=*/{}));
+  ASSERT_THAT(variants, Not(IsEmpty()));
+
+  // The largest variant is the last one, whatever its signature order.
+  ASSERT_OK_AND_ASSIGN(int index,
+                       GetVisionEncoderSignatureIndex(model, variants.back()));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto signature, model.GetSignature(index));
+  EXPECT_EQ(signature.Key(), "vision_256");
+
+  EXPECT_THAT(
+      GetVisionEncoderSignatureIndex(model, {.signature_name = "missing"}),
+      StatusIs(absl::StatusCode::kNotFound));
+}
+
 TEST_F(GetVisionEncoderVariantsTest, SingleSignatureIsAlwaysUsed) {
   // Like Encode(), a single-signature model uses its only signature regardless
   // of its name and of the selected signatures, and an unnamed image input.
@@ -664,6 +684,73 @@ TEST(VisionLiteRtCompiledModelExecutorTest, EncodeInputMapsWithCancellation) {
   ASSERT_OK_AND_ASSIGN(embeddings, output.GetMutableEmbeddingsPtr());
   EXPECT_THAT(ReadTensorBuffer<float>(*embeddings),
               IsOkAndHolds(expected_vector));
+}
+
+TEST(VisionLiteRtCompiledModelExecutorTest, WarmupOnCreate) {
+  const std::string& model_path = (std::filesystem::path(::testing::SrcDir()) /
+                                   std::string(kTestVisionModelWithAdapterPath))
+                                      .string();
+  ASSERT_OK_AND_ASSIGN(ModelAssets model_assets,
+                       ModelAssets::Create(model_path));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, Environment::Create(std::vector<Environment::Option>()));
+
+  std::vector<float> input_data(10 * 8, 0.5f);
+  RankedTensorType input_tensor_type(ElementType::Float32,
+                                     Layout(litert::Dimensions{1, 10, 8}));
+  auto encode = [&](bool warmup_on_create, std::vector<float>& out) {
+    ASSERT_OK_AND_ASSIGN(VisionExecutorSettings settings,
+                         VisionExecutorSettings::CreateDefault(
+                             model_assets,
+                             /*encoder_backend=*/Backend::CPU,
+                             /*adapter_backend=*/Backend::CPU));
+    settings.SetWarmupOnCreate(warmup_on_create);
+    ASSERT_OK_AND_ASSIGN(
+        auto vision_executor,
+        VisionLiteRtCompiledModelExecutor::Create(settings, env));
+    ASSERT_OK(vision_executor->StartProfiling());
+    ASSERT_OK_AND_ASSIGN(auto buffer, CreateTensorBuffer<float>(
+                                          absl::MakeSpan(input_data),
+                                          input_tensor_type));
+    absl::flat_hash_map<std::string, TensorBuffer> input_maps;
+    input_maps.insert_or_assign("images", std::move(buffer));
+    ASSERT_OK_AND_ASSIGN(auto output, vision_executor->Encode(input_maps));
+    ASSERT_OK_AND_ASSIGN(TensorBuffer * embeddings,
+                         output.GetMutableEmbeddingsPtr());
+    ASSERT_OK_AND_ASSIGN(out, ReadTensorBuffer<float>(*embeddings));
+    // Only the real Encode() counts as an image.
+    ASSERT_OK_AND_ASSIGN(ExecutorStats stats, vision_executor->StopProfiling());
+    EXPECT_EQ(stats.GetMetricAsInt64("Vision num images"), 1);
+  };
+  std::vector<float> with_warmup, without_warmup;
+  encode(/*warmup_on_create=*/true, with_warmup);
+  encode(/*warmup_on_create=*/false, without_warmup);
+  EXPECT_FALSE(with_warmup.empty());
+  EXPECT_EQ(with_warmup, without_warmup);
+}
+
+TEST(VisionLiteRtCompiledModelExecutorTest, WarmupDoesNotCountImages) {
+  const std::string& model_path = (std::filesystem::path(::testing::SrcDir()) /
+                                   std::string(kTestVisionModelWithAdapterPath))
+                                      .string();
+  ASSERT_OK_AND_ASSIGN(ModelAssets model_assets,
+                       ModelAssets::Create(model_path));
+  ASSERT_OK_AND_ASSIGN(
+      VisionExecutorSettings settings,
+      VisionExecutorSettings::CreateDefault(model_assets,
+                                            /*encoder_backend=*/Backend::CPU,
+                                            /*adapter_backend=*/Backend::CPU));
+  settings.SetWarmupOnCreate(true);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, Environment::Create(std::vector<Environment::Option>()));
+  ASSERT_OK_AND_ASSIGN(
+      auto vision_executor,
+      VisionLiteRtCompiledModelExecutor::Create(settings, env));
+
+  ASSERT_OK(vision_executor->StartProfiling());
+  ASSERT_OK_AND_ASSIGN(ExecutorStats stats, vision_executor->StopProfiling());
+  EXPECT_EQ(stats.GetMetricAsInt64("Vision num images"), 0);
+  EXPECT_FALSE(stats.GetLatency("Vision encoder inference").has_value());
 }
 
 TEST(VisionLiteRtCompiledModelExecutorTest,

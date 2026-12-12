@@ -71,6 +71,13 @@ class VisionExecutorSettings : public ExecutorSettingsBase {
   // Setter for adapter_backend.
   absl::Status SetAdapterBackend(Backend backend);
 
+  // Getter for warmup_on_create.
+  bool GetWarmupOnCreate() const { return warmup_on_create_; }
+  // Setter for warmup_on_create. Runs a dummy inference at executor creation
+  // so the first real image does not pay the NPU import and first-inference
+  // cost.
+  void SetWarmupOnCreate(bool v) { warmup_on_create_ = v; }
+
   // Getters for the NPU options used when compiling the vision encoder and
   // vision adapter models for the NPU backend.
   const NpuOptions& GetNpuOptions() const { return npu_options_; }
@@ -153,6 +160,9 @@ class VisionExecutorSettings : public ExecutorSettingsBase {
 
   // The backend to use for the vision adapter model.
   Backend adapter_backend_;
+
+  // Whether to run a dummy inference at executor creation.
+  bool warmup_on_create_ = false;
 
   // The NPU options for both the vision encoder and vision adapter models.
   NpuOptions npu_options_;

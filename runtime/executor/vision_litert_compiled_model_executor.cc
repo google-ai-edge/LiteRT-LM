@@ -15,6 +15,7 @@
 #include "runtime/executor/vision_litert_compiled_model_executor.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -261,7 +262,59 @@ bool AreBuffersReusable(const std::vector<TensorBuffer>& buffers) {
   });
 }
 
+// Fills the input buffers of `signature_index` with synthetic data for a
+// warm-up run: 1.0f for float32 inputs, a row-major grid of (x, y) positions for
+// the int32 `positions_xy` input and 1 for other int32 inputs. Inputs of other
+// types are left cleared. Non-zero data avoids e.g. division by zero in the
+// models.
+absl::Status FillWarmupInputs(const Model& model, int signature_index,
+                              std::vector<TensorBuffer>& input_buffers) {
+  LITERT_ASSIGN_OR_RETURN(auto signature, model.GetSignature(signature_index));
+  // The input buffers are in the order of the signature inputs.
+  const auto& input_names = signature.InputNames();
+  RET_CHECK_EQ(input_names.size(), input_buffers.size());
+  for (size_t i = 0; i < input_names.size(); ++i) {
+    const auto& name = input_names[i];
+    TensorBuffer& buffer = input_buffers[i];
+    LITERT_ASSIGN_OR_RETURN(auto tensor_type, buffer.TensorType());
+    LITERT_ASSIGN_OR_RETURN(size_t num_elements,
+                            tensor_type.Layout().NumElements());
+    if (tensor_type.ElementType() == ElementType::Float32) {
+      LITERT_RETURN_IF_ERROR(
+          buffer.Write<float>(std::vector<float>(num_elements, 1.0f)));
+    } else if (tensor_type.ElementType() == ElementType::Int32) {
+      std::vector<int32_t> data(num_elements, 1);
+      const auto& dims = tensor_type.Layout().Dimensions();
+      if (name == kPositionsXy && dims.size() >= 2) {
+        // [..., num_patches, 2]: a square-ish grid, x = i % side, y = i / side.
+        const int num_patches = dims[dims.size() - 2];
+        const int side = std::max(
+            1, static_cast<int>(std::ceil(std::sqrt(num_patches))));
+        for (size_t i = 0; i + 1 < num_elements; i += 2) {
+          data[i] = (i / 2) % side;
+          data[i + 1] = (i / 2) / side;
+        }
+      }
+      LITERT_RETURN_IF_ERROR(buffer.Write<int32_t>(data));
+    }
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
+
+absl::StatusOr<int> GetVisionEncoderSignatureIndex(
+    const ::litert::Model& model, const VisionEncoderVariant& variant) {
+  for (int i = 0; i < model.GetNumSignatures(); ++i) {
+    LITERT_ASSIGN_OR_RETURN(auto signature, model.GetSignature(i));
+    if (signature.Key() == variant.signature_name) {
+      return i;
+    }
+  }
+  return absl::NotFoundError(absl::StrCat("No signature named ",
+                                          variant.signature_name,
+                                          " in the vision encoder model."));
+}
 
 absl::StatusOr<std::vector<VisionEncoderVariant>> GetVisionEncoderVariants(
     const ::litert::Model& model,
@@ -516,10 +569,16 @@ litert::lm::VisionLiteRtCompiledModelExecutor::Create(
     expected_input_dimension.assign(dimensions.begin(), dimensions.end());
   }
 
-  return absl::WrapUnique(new VisionLiteRtCompiledModelExecutor(
+  auto executor = absl::WrapUnique(new VisionLiteRtCompiledModelExecutor(
       vision_executor_settings, env, /*resources=*/nullptr,
       std::move(vision_encoder), std::move(vision_adapter),
       std::move(expected_input_dimension), vision_executor_properties));
+  if (vision_executor_settings.GetWarmupOnCreate()) {
+    if (absl::Status status = executor->Warmup(); !status.ok()) {
+      ABSL_LOG(WARNING) << "Vision executor warm-up failed: " << status;
+    }
+  }
+  return executor;
 }
 
 absl::StatusOr<std::unique_ptr<VisionLiteRtCompiledModelExecutor>>
@@ -600,6 +659,77 @@ VisionLiteRtCompiledModelExecutor::EncodeImageTensor(
 
   return ExecutorVisionData(std::move(output_tensor_buffers[0]),
                             /*per_layer_embeddings=*/std::nullopt);
+}
+
+absl::Status VisionLiteRtCompiledModelExecutor::Warmup() {
+  const Model& encoder_model = vision_encoder_->GetModel();
+  int encoder_signature_index = 0;
+  int adapter_signature_index = 0;
+  if (encoder_model.GetNumSignatures() > 1) {
+    ABSL_ASSIGN_OR_RETURN(auto variants, GetSupportedVariants());
+    if (variants.empty()) {
+      return absl::InvalidArgumentError("No vision encoder variant to warm up.");
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        encoder_signature_index,
+        GetVisionEncoderSignatureIndex(encoder_model, variants.back()));
+    if (vision_adapter_ != nullptr) {
+      ABSL_ASSIGN_OR_RETURN(
+          adapter_signature_index,
+          GetVitSignatureIndex(
+              vision_adapter_->GetModel(), vision_executor_properties_,
+              variants.back().max_num_patches,
+              vision_executor_settings_.GetAdapterSelectedSignatures()));
+    }
+  }
+
+  LITERT_ASSIGN_OR_RETURN(
+      auto& encoder_inputs,
+      vision_encoder_->GetOrCreateInputBuffers(encoder_signature_index));
+  LITERT_ASSIGN_OR_RETURN(
+      auto& encoder_outputs,
+      vision_encoder_->GetOrCreateOutputBuffers(encoder_signature_index));
+  std::vector<TensorBuffer>* adapter_inputs = nullptr;
+  std::vector<TensorBuffer>* adapter_outputs = nullptr;
+  if (vision_adapter_ != nullptr) {
+    LITERT_ASSIGN_OR_RETURN(
+        auto& inputs,
+        vision_adapter_->GetOrCreateInputBuffers(adapter_signature_index));
+    LITERT_ASSIGN_OR_RETURN(
+        auto& outputs,
+        vision_adapter_->GetOrCreateOutputBuffers(adapter_signature_index));
+    adapter_inputs = &inputs;
+    adapter_outputs = &outputs;
+  }
+
+  // Call CompiledModel::Run() directly rather than RunCompiledModel() to keep
+  // the latency stats and the image count untouched.
+  absl::Status status = [&]() -> absl::Status {
+    ABSL_RETURN_IF_ERROR(FillWarmupInputs(encoder_model, encoder_signature_index,
+                                          encoder_inputs));
+    LITERT_RETURN_IF_ERROR(vision_encoder_->GetCompiledModel().Run(
+        encoder_signature_index, encoder_inputs, encoder_outputs));
+    if (adapter_inputs != nullptr) {
+      ABSL_RETURN_IF_ERROR(FillWarmupInputs(
+          vision_adapter_->GetModel(), adapter_signature_index,
+          *adapter_inputs));
+      LITERT_RETURN_IF_ERROR(vision_adapter_->GetCompiledModel().Run(
+          adapter_signature_index, *adapter_inputs, *adapter_outputs));
+    }
+    return absl::OkStatus();
+  }();
+
+  // EncodeInputMaps() only overwrites the inputs the caller supplies, so the
+  // synthetic data must not stay in the cached buffers.
+  for (TensorBuffer& buffer : encoder_inputs) {
+    LITERT_RETURN_IF_ERROR(buffer.Clear());
+  }
+  if (adapter_inputs != nullptr) {
+    for (TensorBuffer& buffer : *adapter_inputs) {
+      LITERT_RETURN_IF_ERROR(buffer.Clear());
+    }
+  }
+  return status;
 }
 
 absl::StatusOr<std::vector<VisionEncoderVariant>>
