@@ -259,7 +259,7 @@ cc_library(
 
 # Flags to configure the static GPU accelerator backend for Apple targets (iOS and macOS)
 # and Android.
-# By default, iOS uses Metal ("metal"), macOS uses WebGPU ("webgpu"), and Android uses OpenCL/OpenGL.
+# By default, iOS and macOS use Metal ("metal"), and Android uses OpenCL/OpenGL.
 # Pass --//runtime/executor:gpu_accelerator=webgpu, =metal, or =none to
 # override. Passing =none omits LiteRT-LM's default GPU accelerator dependency so downstream
 # libraries can link their own LiteRT GPU accelerator target without duplicate
@@ -315,26 +315,6 @@ selects.config_setting_group(
     ],
 )
 
-config_setting(
-    name = "gpu_accelerator_metal_setting",
-    flag_values = {
-        ":gpu_accelerator": "metal",
-    },
-)
-
-config_setting(
-    name = "gpu_accelerator_metal_define",
-    define_values = {"LITERT_GPU_ACCELERATOR": "metal"},
-)
-
-selects.config_setting_group(
-    name = "gpu_accelerator_metal_requested",
-    match_any = [
-        ":gpu_accelerator_metal_setting",
-        ":gpu_accelerator_metal_define",
-    ],
-)
-
 selects.config_setting_group(
     name = "android_webgpu",
     match_all = [
@@ -352,10 +332,10 @@ selects.config_setting_group(
 )
 
 selects.config_setting_group(
-    name = "macos_metal",
+    name = "macos_webgpu",
     match_all = [
         "@platforms//os:macos",
-        ":gpu_accelerator_metal_requested",
+        ":gpu_accelerator_webgpu_requested",
     ],
 )
 
@@ -372,11 +352,11 @@ cc_library(
         "@platforms//os:android": [
             "@litert//litert/runtime/accelerators/gpu:ml_drift_cl_gl_accelerator_so",
         ],
-        ":macos_metal": [
-            "@litert//litert/runtime/accelerators/gpu:ml_drift_metal_accelerator_dylib",
+        ":macos_webgpu": [
+            "@litert//litert/runtime/accelerators/gpu:ml_drift_webgpu_accelerator_dylib",
         ],
         "@platforms//os:macos": [
-            "@litert//litert/runtime/accelerators/gpu:ml_drift_webgpu_accelerator_dylib",
+            "@litert//litert/runtime/accelerators/gpu:ml_drift_metal_accelerator_dylib",
         ],
         "@platforms//os:windows": [
             "@litert//litert/runtime/accelerators/gpu:libLiteRtWebGpuAccelerator",
@@ -414,10 +394,14 @@ cc_library(
             "@litert//litert/runtime/accelerators/gpu:ml_drift_webgpu_accelerator",
             "//runtime/util:webgpu_tensor_buffer_copy",
         ],
-        ":macos_metal": [
-            "@litert//litert/runtime/accelerators/gpu:ml_drift_metal_accelerator",
+        ":macos_webgpu": [
+            "@litert//litert/runtime/accelerators/gpu:ml_drift_webgpu_accelerator",
+            "//runtime/util:webgpu_tensor_buffer_copy",
         ],
         "@platforms//os:ios": [
+            "@litert//litert/runtime/accelerators/gpu:ml_drift_metal_accelerator",
+        ],
+        "@platforms//os:macos": [
             "@litert//litert/runtime/accelerators/gpu:ml_drift_metal_accelerator",
         ],
         "//conditions:default": [
