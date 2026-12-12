@@ -945,6 +945,7 @@ absl::Status Conversation::SendMessageAsync(
   ABSL_RETURN_IF_ERROR(
       ValidateVisualTokenBudgetForEngine(optional_args, engine_));
 
+  ABSL_RETURN_IF_ERROR(CheckRefillStatus());
   bool prev_is_appending_message = false;
   {
     absl::MutexLock lock(history_mutex_);  // NOLINT
@@ -1181,7 +1182,7 @@ absl::Status Conversation::SendMessageAsync(
         // `CancelGroup()` must not cancel the refill and desync the KV cache.
         auto refill_task_controller = session_->RunPrefillAsync(
             *refill_session_inputs,
-            [shared_user_callback, refill_state,
+            [this, shared_user_callback, refill_state,
              wait_for_refill](absl::StatusOr<Responses> responses) {
               std::optional<absl::Status> status =
                   GetRefillTerminalStatus(responses);
@@ -1189,9 +1190,12 @@ absl::Status Conversation::SendMessageAsync(
                 return;
               }
               if (!status->ok()) {
-                ABSL_LOG(WARNING)
-                    << "KV-cache refill after channel filtering failed: "
+                ABSL_LOG(ERROR)
+                    << "Failed to refill KV cache after channel filtering: "
                     << *status;
+                // The KV cache was rewound, so it no longer holds the history.
+                absl::MutexLock lock(history_mutex_);
+                refill_status_ = *status;
               }
               if (!wait_for_refill) {
                 return;
@@ -1227,6 +1231,10 @@ absl::Status Conversation::SendMessageAsync(
             }
           }
           if (!status.ok()) {
+            {
+              absl::MutexLock lock(history_mutex_);
+              refill_status_ = status;
+            }
             (*shared_user_callback)(status);
           }
         }
@@ -1337,6 +1345,7 @@ absl::Status Conversation::SendMessageAsync(
 absl::StatusOr<Responses> Conversation::RunTextScoring(
     const std::vector<absl::string_view>& target_text,
     OptionalArgs optional_args) {
+  ABSL_RETURN_IF_ERROR(CheckRefillStatus());
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<Engine::Session> cloned_session,
                         session_->Clone());
   return cloned_session->RunTextScoring(target_text,
@@ -1347,6 +1356,7 @@ absl::Status Conversation::RunTextScoringAsync(
     const std::vector<absl::string_view>& target_text,
     absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback,
     OptionalArgs optional_args) {
+  ABSL_RETURN_IF_ERROR(CheckRefillStatus());
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<Engine::Session> cloned_session,
                         session_->CloneAsync(nullptr));
   ABSL_ASSIGN_OR_RETURN(
@@ -1436,6 +1446,7 @@ void Conversation::CancelGroup(absl::string_view task_group_id) {
 }
 
 absl::StatusOr<std::unique_ptr<Conversation>> Conversation::Clone() {
+  ABSL_RETURN_IF_ERROR(CheckRefillStatus());
   ABSL_ASSIGN_OR_RETURN(auto session, session_->Clone());
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<ModelDataProcessor> model_data_processor,
@@ -1465,6 +1476,17 @@ absl::StatusOr<std::unique_ptr<Conversation>> Conversation::Clone() {
     new_conversation->history_ = history_;
   }
   return new_conversation;
+}
+
+absl::Status Conversation::CheckRefillStatus() const {
+  absl::MutexLock lock(history_mutex_);  // NOLINT
+  if (refill_status_.ok()) {
+    return absl::OkStatus();
+  }
+  return absl::FailedPreconditionError(absl::StrCat(
+      "Refilling the KV cache after channel filtering failed, so it no longer "
+      "holds the history; start a new conversation: ",
+      refill_status_.message()));
 }
 
 absl::StatusOr<std::string> Conversation::RenderMessageIntoString(

@@ -2734,6 +2734,81 @@ TEST_P(ConversationTest, SendMessageWithChannelContentFiltering) {
   ASSERT_OK(conversation->SendMessage(user_message_2));
 }
 
+TEST_P(ConversationTest, SendMessageAfterFailedChannelContentRefillFails) {
+  auto mock_session = CreateMockSession();
+  MockSession* mock_session_ptr = mock_session.get();
+  auto mock_engine = CreateMockEngine(std::move(mock_session));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto conversation_config,
+      ConversationConfig::Builder()
+          .SetSessionConfig(session_config_)
+          .SetEnableConstrainedDecoding(enable_constrained_decoding_)
+          .SetOverwritePromptTemplate(PromptTemplate(kTestJinjaPromptTemplate))
+          .SetPrefillPrefaceOnInit(prefill_preface_on_init_)
+          .SetFilterChannelContentFromKvCache(true)
+          .SetEnableRewinding(true)
+          .SetChannels({litert::lm::Channel{
+              .channel_name = "thought",
+              .start = "<|channel>thought\n",
+              .end = "<channel|>",
+          }})
+          .Build(*mock_engine));
+  ASSERT_OK_AND_ASSIGN(auto conversation,
+                       Conversation::Create(*mock_engine, conversation_config));
+
+  {
+    testing::InSequence seq;
+
+    EXPECT_CALL(*mock_session_ptr, RunPrefillAsync(testing::_, testing::_))
+        .WillOnce([](const std::vector<InputData>& contents,
+                     absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                         user_callback) {
+          user_callback(Responses(TaskState::kDone));
+          return nullptr;
+        });
+    EXPECT_CALL(*mock_session_ptr, SaveCheckpoint("channel_content_checkpoint"))
+        .WillOnce(Return(absl::OkStatus()));
+    EXPECT_CALL(*mock_session_ptr, RunDecodeAsync(testing::_, testing::_))
+        .WillOnce([](absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                         user_callback,
+                     const DecodeConfig& decode_config) {
+          user_callback(
+              Responses(TaskState::kProcessing,
+                        {"<|channel>thought\nhmm<channel|>I am good."}));
+          user_callback(Responses(TaskState::kDone));
+          return nullptr;
+        });
+    EXPECT_CALL(*mock_session_ptr,
+                RewindToCheckpoint("channel_content_checkpoint"))
+        .WillOnce(Return(absl::OkStatus()));
+
+    // The refill of the reply without channel content fails, so the KV cache
+    // misses the reply.
+    EXPECT_CALL(*mock_session_ptr, RunPrefillAsync(testing::_, testing::_))
+        .WillOnce([](const std::vector<InputData>& contents,
+                     absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                         user_callback) {
+          user_callback(absl::InternalError("Refill failed."));
+          return nullptr;
+        });
+  }
+
+  Message user_message_1 = {{"role", "user"}, {"content", "How are you?"}};
+  ASSERT_OK(conversation->SendMessage(user_message_1));
+
+  // No further session calls are expected: each call below is refused first.
+  Message user_message_2 = {{"role", "user"}, {"content", "That's great."}};
+  EXPECT_THAT(conversation->SendMessage(user_message_2),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("Refill failed.")));
+  EXPECT_THAT(conversation->GetHistory(), testing::SizeIs(2));
+  EXPECT_THAT(conversation->Clone(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(conversation->RunTextScoring({"good"}),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
 TEST_P(ConversationTest,
        SendMessageWithChannelContentFilteringAndGenerationPrompt) {
   constexpr absl::string_view kPromptTemplateWithGenerationPrompt = R"jinja(
