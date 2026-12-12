@@ -19,12 +19,11 @@
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "absl/status/status.h"  // from @com_google_absl
-#include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/util/memory_mapped_file.h"
@@ -64,6 +63,9 @@ struct LitertlmHeader {
   uint32_t major_version = 0;
   uint32_t minor_version = 0;
   uint32_t patch_version = 0;
+  // The offset in the file where the header ends, as the file declares it:
+  // the size of the preamble and the header flatbuffer together.
+  uint64_t header_end_offset = 0;
 
   // Default constructor
   LitertlmHeader() = default;
@@ -97,6 +99,22 @@ struct LitertlmHeader {
 // `header->metadata->section_metadata()` is not null. A header that fails the
 // verification gives an InvalidArgumentError.
 
+// How `ReadHeaderFromLiteRTLM()` reads a header.
+struct ReadHeaderOptions {
+  // Whether to also verify where the header and its sections lie in the file.
+  // Set this for a file that may be damaged or come from an untrusted source.
+  //
+  // A verified header ends within the first `kLitertlmBlockSizeBytes` of the
+  // file and has non-overlapping sections after it. Anything else is an
+  // InvalidArgumentError, and so is a file that ends before its header does.
+  bool verify = false;
+
+  // The size of the whole file in bytes, if known. With `verify`, the header
+  // and every section must then lie inside the file. The variant that takes a
+  // path finds the size itself.
+  std::optional<uint64_t> file_size;
+};
+
 // Reads the LiteRTLM file header starting at `data`. It is assumed
 // that this function can read up to `length` bytes starting at `data`.
 //
@@ -105,12 +123,15 @@ struct LitertlmHeader {
 //   length: The number of bytes that it is valid to read from starting at
 //           `data`
 //   header: The LitertlmHeader struct with populated schema data.
+//   options: How to read the header. By default only its FlatBuffer is
+//            verified.
 //
 // Returns:
 //   absl::OkStatus() if the file was read successfully, or an error status
 //   otherwise.
-absl::Status ReadHeaderFromLiteRTLM(void* data, size_t length,
-                                    LitertlmHeader* header);
+absl::Status ReadHeaderFromLiteRTLM(const void* data, size_t length,
+                                    LitertlmHeader* header,
+                                    const ReadHeaderOptions& options = {});
 
 // Reads the LiteRTLM file from the given path and populates a header
 // data structure (allocating and owning data for the header).
@@ -118,12 +139,15 @@ absl::Status ReadHeaderFromLiteRTLM(void* data, size_t length,
 // Args:
 //   litertlm_path: The path to the LiteRTLM file.
 //   header: The LitertlmHeader struct with populated schema data.
+//   options: How to read the header. By default only its FlatBuffer is
+//            verified.
 //
 // Returns:
 //   absl::OkStatus() if the file was read successfully, or an error status
 //   otherwise.
 absl::Status ReadHeaderFromLiteRTLM(const std::string& litertlm_path,
-                                    LitertlmHeader* header);
+                                    LitertlmHeader* header,
+                                    const ReadHeaderOptions& options = {});
 
 // Reads the LiteRTLM file from the given istream and populates a header
 // data structure (allocating and owning data for the header).
@@ -131,12 +155,15 @@ absl::Status ReadHeaderFromLiteRTLM(const std::string& litertlm_path,
 // Args:
 //   litertlm_stream: The input stream to the LiteRTLM file.
 //   header: The LitertlmHeader struct with populated schema data.
+//   options: How to read the header. By default only its FlatBuffer is
+//            verified.
 //
 // Returns:
 //   absl::OkStatus() if the file was read successfully, or an error status
 //   otherwise.
 absl::Status ReadHeaderFromLiteRTLM(std::istream& litertlm_stream,
-                                    LitertlmHeader* header);
+                                    LitertlmHeader* header,
+                                    const ReadHeaderOptions& options = {});
 
 // Read a TF Lite file from the specified section in the LiteRT-LM file.
 // Returns InvalidArgumentError if no TFLite is found in that section.
