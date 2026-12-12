@@ -111,6 +111,14 @@ absl::StatusOr<SingleTurnTemplateRenderResult> RenderSingleTurnTemplate(
     const Preface& preface, const Message& message,
     const PromptTemplate& prompt_template, bool current_is_appending_message,
     bool append_message, std::optional<nlohmann::ordered_json> extra_context) {
+  if (message.is_object()) {
+    const auto role_it = message.find("role");
+    if (role_it == message.end() || !role_it->is_string() ||
+        role_it->get_ref<const std::string&>().empty()) {
+      return absl::InvalidArgumentError(
+          "Message must contain a non-empty string \"role\" field.");
+    }
+  }
   const auto& json_preface = std::get<JsonPreface>(preface);
   std::string prefill_text = "";
   bool is_first_part = false;
@@ -134,15 +142,23 @@ absl::StatusOr<SingleTurnTemplateRenderResult> RenderSingleTurnTemplate(
   bool is_role_changed = false;
   if (!history.empty()) {
     const auto& last_message = history.back();
-    // If the last message is in appending state and the current message is
-    // different role, then we need to add a closing message to the prefill.
-    if (current_is_appending_message &&
-        (last_message["role"] != message["role"] &&
-         last_message["role"] != "system")) {
+    const auto last_role_it = last_message.find("role");
+    const auto current_role_it = message.find("role");
+    // If the last message is in appending state and the current message has a
+    // different role, emit a closing turn for the previous role before starting
+    // the next turn. Object messages without a non-empty string "role" are
+    // rejected above; the iterator checks below remain a defensive guard (for
+    // example, if a caller passes a null preface-only message or a manually
+    // populated history entry lacking a string "role", in which case there is
+    // no previous role to close).
+    if (current_is_appending_message && last_role_it != last_message.end() &&
+        last_role_it->is_string() && *last_role_it != "system" &&
+        (current_role_it == message.end() || !current_role_it->is_string() ||
+         *last_role_it != *current_role_it)) {
       is_role_changed = true;
       PromptTemplateInput closing_tmpl_input;
       nlohmann::ordered_json closing_message = {
-          {"role", last_message["role"]},
+          {"role", *last_role_it},
           {"content", ""},
       };
       ABSL_ASSIGN_OR_RETURN(nlohmann::ordered_json message_tmpl_input,

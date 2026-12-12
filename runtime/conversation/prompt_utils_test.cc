@@ -163,5 +163,45 @@ TEST(PromptUtilsTest, FillPrefaceForPromptTemplateInputAcceptsValidPreface) {
   EXPECT_EQ(tmpl_input.extra_context["enable_thinking"], false);
 }
 
+TEST(PromptUtilsTest, RenderSingleTurnTemplate_RejectsMissingOrInvalidRole) {
+  ASSERT_OK_AND_ASSIGN(auto processor, Gemma3DataProcessor::Create());
+  PromptTemplate prompt_template(
+      "{% if is_first_part %}<start:{{ message.role | default('none') }}>{% "
+      "endif %}"
+      "{% for part in message.content %}{{ part.text }}{% endfor %}"
+      "{% if is_last_part %}<end>{% endif %}");
+  Preface preface = JsonPreface{};
+  std::vector<Message> history_with_role = {
+      Message{{"role", "user"}, {"content", "first"}},
+  };
+
+  for (const Message& invalid_message : {
+           Message{{"content", "second"}},
+           Message{{"role", ""}, {"content", "second"}},
+           Message{{"role", 123}, {"content", "second"}},
+       }) {
+    EXPECT_THAT(
+        RenderSingleTurnTemplate(*processor, history_with_role, preface,
+                                 invalid_message, prompt_template,
+                                 /*current_is_appending_message=*/true,
+                                 /*append_message=*/false),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("role")));
+  }
+
+  // Defensive guard: if history manually contains a pending message without
+  // "role", rendering skips emitting a closing turn and does not crash.
+  std::vector<Message> history_missing_role = {
+      Message{{"content", "first"}},
+  };
+  ASSERT_OK_AND_ASSIGN(
+      auto res,
+      RenderSingleTurnTemplate(*processor, history_missing_role, preface,
+                               Message{{"role", "user"}, {"content", "second"}},
+                               prompt_template,
+                               /*current_is_appending_message=*/true,
+                               /*append_message=*/false));
+  EXPECT_EQ(res.text, "second<end>");
+  EXPECT_FALSE(res.is_appending_message);
+}
 }  // namespace
 }  // namespace litert::lm

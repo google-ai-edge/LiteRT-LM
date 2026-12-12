@@ -44,6 +44,7 @@ struct LiteRtLmConversationOptionalArgs {
   LiteRtLmConstraintType constraint_type = kLiteRtLmConstraintTypeNone;
   std::string constraint_string;
   std::optional<litert::lm::ToolChoice> tool_choice;
+  bool has_pending_message = false;
 };
 
 struct LiteRtLmConversation {

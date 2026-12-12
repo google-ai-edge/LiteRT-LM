@@ -477,6 +477,26 @@ LiteRtLmStatusCode litert_lm_conversation_optional_args_set_tool_choice(
     LiteRtLmConversationOptionalArgs* optional_args,
     const char* tool_choice_json);
 
+// Sets whether more messages follow before a response is generated.
+//
+// If true, `litert_lm_conversation_send_message` and
+// `litert_lm_conversation_send_message_stream` only prefill the message into
+// the KV cache and skip the decode stage; the send returns a response (or
+// final stream chunk with no text) whose `finish_reason` is "appended".
+// Sending a subsequent message with `has_pending_message` set to false (the
+// default) appends it and triggers decoding. This option requires a prompt
+// template that supports single-turn rendering (multi-prefill).
+//
+// @param optional_args The optional args to modify.
+// @param has_pending_message Whether to prefill only and skip the decode stage.
+// @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
+//   `optional_args` is NULL.
+//
+// Added in version 1.2.0.
+LITERT_LM_C_API_EXPORT
+LiteRtLmStatusCode litert_lm_conversation_optional_args_set_has_pending_message(
+    LiteRtLmConversationOptionalArgs* optional_args, bool has_pending_message);
+
 // Creates a LiteRT LM Conversation.
 //
 // @param engine The engine to create the conversation from.
@@ -628,6 +648,8 @@ LiteRtLmStatusCode litert_lm_conversation_send_message_stream(
 // - "max_tokens": the conversation filled the engine's context window
 //   (`litert_lm_engine_settings_set_max_num_tokens`), which cut the response
 //   off.
+// - "appended": the message was prefilled into the KV cache without running
+//   decoding (`litert_lm_conversation_optional_args_set_has_pending_message`).
 //
 // More values may be added; treat any value you don't know as the end of the
 // turn too.

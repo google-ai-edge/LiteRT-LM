@@ -2249,6 +2249,321 @@ TEST(EngineCTest, ConversationSendMessageWithUnsupportedToolChoiceFails) {
                              testing::HasSubstr("unknown_function")));
 }
 
+TEST(EngineCTest, ConversationSendMessageHasPendingMessageMultiPrefill) {
+  const std::string task_path = GetTestdataPath(
+      "litert_lm/runtime/testdata/test_lm.litertlm");
+
+  EngineSettingsPtr settings(
+      CreateEngineSettings(task_path.c_str(), "cpu",
+                           /* vision_backend_str */ nullptr,
+                           /* audio_backend_str */ nullptr),
+      &litert_lm_engine_settings_delete);
+  ASSERT_NE(settings, nullptr);
+  litert_lm_engine_settings_set_max_num_tokens(settings.get(), 64);
+  litert_lm_engine_settings_enable_benchmark(settings.get());
+
+  EnginePtr engine(CreateEngine(settings.get()), &litert_lm_engine_delete);
+  ASSERT_NE(engine, nullptr);
+
+  constexpr char kMultiPrefillTemplate[] =
+      "{%- if not is_appending_to_prefill -%}"
+      "{%- for message in messages -%}"
+      "<start_of_turn>{{ message.role }}\n"
+      "{%- if message.content is string -%}{{ message.content }}"
+      "{%- else -%}{%- for item in message.content -%}"
+      "{%- if item.type == 'text' -%}{{ item.text }}{%- endif -%}"
+      "{%- endfor -%}{%- endif -%}<end_of_turn>\n"
+      "{%- endfor -%}"
+      "{%- else -%}"
+      "{%- if is_first_part -%}<start_of_turn>{{ message.role }}\n{%- endif -%}"
+      "{%- if message.content is string -%}{{ message.content }}"
+      "{%- else -%}{%- for item in message.content -%}"
+      "{%- if item.type == 'text' -%}{{ item.text }}{%- endif -%}"
+      "{%- endfor -%}{%- endif -%}"
+      "{%- if is_last_part -%}<end_of_turn>\n{%- endif -%}"
+      "{%- endif -%}"
+      "{%- if add_generation_prompt -%}<start_of_turn>model\n{%- endif -%}";
+
+  ConversationConfigPtr conversation_config(
+      CreateConversationConfig(), &litert_lm_conversation_config_delete);
+  ASSERT_NE(conversation_config, nullptr);
+  ASSERT_EQ(litert_lm_conversation_config_set_prompt_template(
+                conversation_config.get(), kMultiPrefillTemplate),
+            kLiteRtLmStatusOk);
+
+  ConversationPtr conversation(
+      CreateConversation(engine.get(), conversation_config.get()),
+      &litert_lm_conversation_delete);
+  ASSERT_NE(conversation, nullptr);
+
+  OptionalArgsPtr append_args(CreateConversationOptionalArgs(),
+                              &litert_lm_conversation_optional_args_delete);
+  ASSERT_NE(append_args, nullptr);
+  ASSERT_EQ(litert_lm_conversation_optional_args_set_has_pending_message(
+                append_args.get(), true),
+            kLiteRtLmStatusOk);
+
+  // 1. Prefill first chunk without decoding.
+  const char* chunk1 =
+      R"({"role": "user", "content": [{"type": "text", "text": "Hello"}]})";
+  JsonResponsePtr response1(
+      ConversationSendMessage(conversation.get(), chunk1,
+                              /*extra_context=*/nullptr, append_args.get()),
+      &litert_lm_json_response_delete);
+  ASSERT_NE(response1, nullptr);
+  nlohmann::ordered_json response1_json = nlohmann::ordered_json::parse(
+      GetResponseString(response1.get()), nullptr, false);
+  ASSERT_TRUE(response1_json.is_object());
+  EXPECT_EQ(response1_json["finish_reason"], "appended");
+
+  size_t token_count_after_chunk1 = 0;
+  ASSERT_EQ(litert_lm_conversation_get_token_count(conversation.get(),
+                                                   &token_count_after_chunk1),
+            kLiteRtLmStatusOk);
+  EXPECT_GT(token_count_after_chunk1, 0u);
+
+  // 2. Prefill second chunk without decoding.
+  const char* chunk2 =
+      R"({"role": "user", "content": [{"type": "text", "text": " world"}]})";
+  JsonResponsePtr response2(
+      ConversationSendMessage(conversation.get(), chunk2,
+                              /*extra_context=*/nullptr, append_args.get()),
+      &litert_lm_json_response_delete);
+  ASSERT_NE(response2, nullptr);
+  nlohmann::ordered_json response2_json = nlohmann::ordered_json::parse(
+      GetResponseString(response2.get()), nullptr, false);
+  ASSERT_TRUE(response2_json.is_object());
+  EXPECT_EQ(response2_json["finish_reason"], "appended");
+
+  size_t token_count_after_chunk2 = 0;
+  ASSERT_EQ(litert_lm_conversation_get_token_count(conversation.get(),
+                                                   &token_count_after_chunk2),
+            kLiteRtLmStatusOk);
+  EXPECT_GT(token_count_after_chunk2, token_count_after_chunk1);
+
+  LiteRtLmBenchmarkInfo* raw_benchmark = nullptr;
+  ASSERT_EQ(litert_lm_conversation_get_benchmark_info(conversation.get(),
+                                                      &raw_benchmark),
+            kLiteRtLmStatusOk);
+  std::unique_ptr<LiteRtLmBenchmarkInfo,
+                  decltype(&litert_lm_benchmark_info_delete)>
+      benchmark_before_decode(raw_benchmark, &litert_lm_benchmark_info_delete);
+  EXPECT_EQ(GetOk<size_t>(litert_lm_benchmark_info_get_num_prefill_turns,
+                          benchmark_before_decode.get()),
+            2u);
+  EXPECT_EQ(GetOk<size_t>(litert_lm_benchmark_info_get_num_decode_turns,
+                          benchmark_before_decode.get()),
+            0u);
+
+  // 3. Send final chunk with has_pending_message = false to trigger decode.
+  ASSERT_EQ(litert_lm_conversation_optional_args_set_has_pending_message(
+                append_args.get(), false),
+            kLiteRtLmStatusOk);
+  ASSERT_EQ(litert_lm_conversation_optional_args_set_max_output_tokens(
+                append_args.get(), 4),
+            kLiteRtLmStatusOk);
+  const char* chunk3 =
+      R"({"role": "user", "content": [{"type": "text", "text": "!"}]})";
+  JsonResponsePtr response3(
+      ConversationSendMessage(conversation.get(), chunk3,
+                              /*extra_context=*/nullptr, append_args.get()),
+      &litert_lm_json_response_delete);
+  ASSERT_NE(response3, nullptr);
+  nlohmann::ordered_json response3_json = nlohmann::ordered_json::parse(
+      GetResponseString(response3.get()), nullptr, false);
+  ASSERT_TRUE(response3_json.is_object());
+  ASSERT_TRUE(response3_json["finish_reason"].is_string());
+  EXPECT_THAT(response3_json["finish_reason"].get<std::string>(),
+              AnyOf("stop", "max_tokens"));
+
+  LiteRtLmBenchmarkInfo* raw_benchmark_after = nullptr;
+  ASSERT_EQ(litert_lm_conversation_get_benchmark_info(conversation.get(),
+                                                      &raw_benchmark_after),
+            kLiteRtLmStatusOk);
+  std::unique_ptr<LiteRtLmBenchmarkInfo,
+                  decltype(&litert_lm_benchmark_info_delete)>
+      benchmark_after_decode(raw_benchmark_after,
+                             &litert_lm_benchmark_info_delete);
+  EXPECT_EQ(GetOk<size_t>(litert_lm_benchmark_info_get_num_prefill_turns,
+                          benchmark_after_decode.get()),
+            3u);
+  EXPECT_EQ(GetOk<size_t>(litert_lm_benchmark_info_get_num_decode_turns,
+                          benchmark_after_decode.get()),
+            1u);
+
+  // A message object missing "role" is rejected with InvalidArgument.
+  LiteRtLmJsonResponse* invalid_response =
+      reinterpret_cast<LiteRtLmJsonResponse*>(0x1);
+  EXPECT_EQ(litert_lm_conversation_send_message(
+                conversation.get(),
+                R"({"content": [{"type": "text", "text": "missing role"}]})",
+                /*extra_context=*/nullptr, append_args.get(),
+                &invalid_response),
+            kLiteRtLmStatusInvalidArgument);
+  EXPECT_EQ(invalid_response, nullptr);
+}
+
+TEST(EngineCTest, ConversationSendMessageStreamHasPendingMessage) {
+  const std::string task_path = GetTestdataPath(
+      "litert_lm/runtime/testdata/test_lm.litertlm");
+
+  EngineSettingsPtr settings(
+      CreateEngineSettings(task_path.c_str(), "cpu",
+                           /* vision_backend_str */ nullptr,
+                           /* audio_backend_str */ nullptr),
+      &litert_lm_engine_settings_delete);
+  ASSERT_NE(settings, nullptr);
+  litert_lm_engine_settings_set_max_num_tokens(settings.get(), 64);
+
+  EnginePtr engine(CreateEngine(settings.get()), &litert_lm_engine_delete);
+  ASSERT_NE(engine, nullptr);
+
+  constexpr char kMultiPrefillTemplate[] =
+      "{%- if not is_appending_to_prefill -%}"
+      "{%- for message in messages -%}"
+      "<start_of_turn>{{ message.role }}\n"
+      "{%- for item in message.content -%}{{ item.text }}{%- endfor -%}"
+      "<end_of_turn>\n{%- endfor -%}"
+      "{%- else -%}"
+      "{%- if is_first_part -%}<start_of_turn>{{ message.role }}\n{%- endif -%}"
+      "{%- for item in message.content -%}{{ item.text }}{%- endfor -%}"
+      "{%- if is_last_part -%}<end_of_turn>\n{%- endif -%}"
+      "{%- endif -%}"
+      "{%- if add_generation_prompt -%}<start_of_turn>model\n{%- endif -%}";
+
+  ConversationConfigPtr conversation_config(
+      CreateConversationConfig(), &litert_lm_conversation_config_delete);
+  ASSERT_NE(conversation_config, nullptr);
+  ASSERT_EQ(litert_lm_conversation_config_set_prompt_template(
+                conversation_config.get(), kMultiPrefillTemplate),
+            kLiteRtLmStatusOk);
+
+  ConversationPtr conversation(
+      CreateConversation(engine.get(), conversation_config.get()),
+      &litert_lm_conversation_delete);
+  ASSERT_NE(conversation, nullptr);
+
+  OptionalArgsPtr append_args(CreateConversationOptionalArgs(),
+                              &litert_lm_conversation_optional_args_delete);
+  ASSERT_NE(append_args, nullptr);
+  ASSERT_EQ(litert_lm_conversation_optional_args_set_has_pending_message(
+                append_args.get(), true),
+            kLiteRtLmStatusOk);
+
+  struct StreamState {
+    absl::Notification done;
+    std::string finish_reason;
+    std::string error;
+    int text_chunks = 0;
+  };
+  auto callback = [](void* user_data, const LiteRtLmStreamChunk* chunk) {
+    auto* state = static_cast<StreamState*>(user_data);
+    const char* err = nullptr;
+    EXPECT_EQ(litert_lm_stream_chunk_get_error(chunk, &err), kLiteRtLmStatusOk);
+    if (err != nullptr) {
+      state->error = err;
+    }
+    const char* text = nullptr;
+    EXPECT_EQ(litert_lm_stream_chunk_get_text(chunk, &text), kLiteRtLmStatusOk);
+    if (text != nullptr) {
+      state->text_chunks++;
+    }
+    bool is_final = false;
+    EXPECT_EQ(litert_lm_stream_chunk_is_final(chunk, &is_final),
+              kLiteRtLmStatusOk);
+    if (is_final) {
+      const char* finish_reason = nullptr;
+      EXPECT_EQ(litert_lm_stream_chunk_get_finish_reason(chunk, &finish_reason),
+                kLiteRtLmStatusOk);
+      if (finish_reason != nullptr) {
+        state->finish_reason = finish_reason;
+      }
+      state->done.Notify();
+    }
+  };
+
+  StreamState prefill_state;
+  const char* chunk1 =
+      R"({"role": "user", "content": [{"type": "text", "text": "Hello"}]})";
+  ASSERT_EQ(litert_lm_conversation_send_message_stream(
+                conversation.get(), chunk1, /*extra_context=*/nullptr,
+                append_args.get(), callback, &prefill_state),
+            kLiteRtLmStatusOk);
+  ASSERT_TRUE(
+      prefill_state.done.WaitForNotificationWithTimeout(absl::Seconds(30)));
+  EXPECT_THAT(prefill_state.error, IsEmpty());
+  EXPECT_EQ(prefill_state.text_chunks, 0);
+  EXPECT_EQ(prefill_state.finish_reason, "appended");
+
+  StreamState decode_state;
+  ASSERT_EQ(litert_lm_conversation_optional_args_set_has_pending_message(
+                append_args.get(), false),
+            kLiteRtLmStatusOk);
+  ASSERT_EQ(litert_lm_conversation_optional_args_set_max_output_tokens(
+                append_args.get(), 4),
+            kLiteRtLmStatusOk);
+  const char* chunk2 =
+      R"({"role": "user", "content": [{"type": "text", "text": " world"}]})";
+  ASSERT_EQ(litert_lm_conversation_send_message_stream(
+                conversation.get(), chunk2, /*extra_context=*/nullptr,
+                append_args.get(), callback, &decode_state),
+            kLiteRtLmStatusOk);
+  ASSERT_TRUE(
+      decode_state.done.WaitForNotificationWithTimeout(absl::Seconds(30)));
+  EXPECT_THAT(decode_state.error, IsEmpty());
+  EXPECT_GT(decode_state.text_chunks, 0);
+  EXPECT_THAT(decode_state.finish_reason, AnyOf("stop", "max_tokens"));
+}
+
+TEST(EngineCTest, ConversationSendMessageHasPendingMessageUnsupportedTemplate) {
+  const std::string task_path = GetTestdataPath(
+      "litert_lm/runtime/testdata/test_lm.litertlm");
+
+  EngineSettingsPtr settings(
+      CreateEngineSettings(task_path.c_str(), "cpu",
+                           /* vision_backend_str */ nullptr,
+                           /* audio_backend_str */ nullptr),
+      &litert_lm_engine_settings_delete);
+  ASSERT_NE(settings, nullptr);
+  litert_lm_engine_settings_set_max_num_tokens(settings.get(), 16);
+
+  EnginePtr engine(CreateEngine(settings.get()), &litert_lm_engine_delete);
+  ASSERT_NE(engine, nullptr);
+
+  ConversationConfigPtr conversation_config(
+      CreateConversationConfig(), &litert_lm_conversation_config_delete);
+  ASSERT_NE(conversation_config, nullptr);
+  ASSERT_EQ(litert_lm_conversation_config_set_prompt_template(
+                conversation_config.get(),
+                "{% for message in messages %}{{ message.content[0].text }}"
+                "{% endfor %}"),
+            kLiteRtLmStatusOk);
+
+  ConversationPtr conversation(
+      CreateConversation(engine.get(), conversation_config.get()),
+      &litert_lm_conversation_delete);
+  ASSERT_NE(conversation, nullptr);
+
+  OptionalArgsPtr append_args(CreateConversationOptionalArgs(),
+                              &litert_lm_conversation_optional_args_delete);
+  ASSERT_NE(append_args, nullptr);
+  ASSERT_EQ(litert_lm_conversation_optional_args_set_has_pending_message(
+                append_args.get(), true),
+            kLiteRtLmStatusOk);
+
+  const char* message_json =
+      R"({"role": "user", "content": [{"type": "text", "text": "Hello"}]})";
+  LiteRtLmJsonResponse* response = reinterpret_cast<LiteRtLmJsonResponse*>(0x1);
+  litert_lm_clear_last_error();
+  EXPECT_EQ(litert_lm_conversation_send_message(
+                conversation.get(), message_json, /*extra_context=*/nullptr,
+                append_args.get(), &response),
+            kLiteRtLmStatusInvalidArgument);
+  EXPECT_EQ(response, nullptr);
+  EXPECT_THAT(litert_lm_get_last_error_message(),
+              HasSubstr("has_pending_message"));
+}
+
 TEST(EngineCTest, ConversationCloneNull) {
   litert_lm_clear_last_error();
   LiteRtLmConversation* cloned = reinterpret_cast<LiteRtLmConversation*>(0x1);
@@ -4792,6 +5107,12 @@ TEST(EngineCStatusTest, ConversationOptionalArgsSettersReturnStatus) {
              return litert_lm_conversation_optional_args_set_tool_choice(
                  a, "\"auto\"");
            }},
+          {"set_has_pending_message",
+           [](A* a) {
+             auto* const setter =
+                 &litert_lm_conversation_optional_args_set_has_pending_message;
+             return setter(a, true);
+           }},
       });
 }
 
@@ -4917,6 +5238,31 @@ TEST(EngineCStatusTest, OptionalArgsSetToolChoice) {
       litert_lm_conversation_optional_args_set_tool_choice(args.get(), nullptr),
       kLiteRtLmStatusOk);
   EXPECT_FALSE(args->tool_choice.has_value());
+}
+
+TEST(EngineCStatusTest, OptionalArgsSetHasPendingMessage) {
+  OptionalArgsPtr args(CreateConversationOptionalArgs(),
+                       &litert_lm_conversation_optional_args_delete);
+  ASSERT_NE(args, nullptr);
+  EXPECT_FALSE(args->has_pending_message);
+
+  ASSERT_EQ(litert_lm_conversation_optional_args_set_has_pending_message(
+                args.get(), true),
+            kLiteRtLmStatusOk);
+  EXPECT_TRUE(args->has_pending_message);
+
+  ASSERT_EQ(litert_lm_conversation_optional_args_set_has_pending_message(
+                args.get(), false),
+            kLiteRtLmStatusOk);
+  EXPECT_FALSE(args->has_pending_message);
+
+  litert_lm_clear_last_error();
+  EXPECT_EQ(
+      litert_lm_conversation_optional_args_set_has_pending_message(nullptr,
+                                                                    true),
+      kLiteRtLmStatusInvalidArgument);
+  EXPECT_THAT(litert_lm_get_last_error_message(),
+              HasSubstr("must not be NULL"));
 }
 
 TEST(EngineCErrorTest, ExperimentalNullArgumentsSetError) {

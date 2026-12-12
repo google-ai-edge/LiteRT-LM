@@ -176,6 +176,8 @@ litert::lm::OptionalArgs CreateOptionalArgs(
     if (optional_args->tool_choice.has_value()) {
       litert_lm_optional_args.tool_choice = optional_args->tool_choice;
     }
+    litert_lm_optional_args.has_pending_message =
+        optional_args->has_pending_message;
   }
   return litert_lm_optional_args;
 }
@@ -559,6 +561,13 @@ LiteRtLmStatusCode litert_lm_conversation_optional_args_set_tool_choice(
   }
   LITERT_LM_C_ASSIGN_OR_RETURN(optional_args->tool_choice,
                                ParseToolChoice(json));
+  return kLiteRtLmStatusOk;
+}
+
+LiteRtLmStatusCode litert_lm_conversation_optional_args_set_has_pending_message(
+    LiteRtLmConversationOptionalArgs* optional_args, bool has_pending_message) {
+  LITERT_LM_C_RETURN_IF_NULL(optional_args);
+  optional_args->has_pending_message = has_pending_message;
   return kLiteRtLmStatusOk;
 }
 
