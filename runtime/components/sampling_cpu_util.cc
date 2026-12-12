@@ -121,17 +121,22 @@ inline int MaxElement(const float* logits, int size) {
   return max_idx;
 }
 
-struct LogitIndex {
-  float logit;
-  int index;
-};
+using LogitIndex = TopKTopPSamplingScratch::LogitIndex;
 
-// Writes the indices of the `actual_k` largest values of
-// logits[0..vocab_size) to out_indices[0..actual_k), ordered by descending
-// logit and then ascending index. `min_heap` is scratch space that the caller
-// reuses across rows.
+inline bool DescLogitIndexComp(const LogitIndex& a, const LogitIndex& b) {
+  if (a.logit != b.logit) {
+    return a.logit > b.logit;
+  }
+  return a.index < b.index;
+}
+
+// Populates `min_heap` with the `actual_k` largest values of
+// logits[0..vocab_size), ordered by descending logit and then ascending index.
+// If `out_indices` is non-null, also writes the sorted token indices to
+// `out_indices[0..actual_k)`. `min_heap` is scratch space reused across rows.
 void TopKMinHeapRow(const float* logits, int vocab_size, int actual_k,
-                    std::vector<LogitIndex>& min_heap, int* out_indices) {
+                    std::vector<LogitIndex>& min_heap,
+                    int* out_indices = nullptr) {
   if (actual_k <= 0) return;
 
   auto min_heap_comp = [](const LogitIndex& l, const LogitIndex& r) {
@@ -189,16 +194,83 @@ void TopKMinHeapRow(const float* logits, int vocab_size, int actual_k,
     maybe_replace_heap_root(logits[i], i);
   }
 
-  std::sort(min_heap.begin(), min_heap.end(),
-            [](const LogitIndex& a, const LogitIndex& b) {
-              if (a.logit != b.logit) {
-                return a.logit > b.logit;
-              }
-              return a.index < b.index;
-            });
-  for (int idx = 0; idx < actual_k; ++idx) {
-    out_indices[idx] = min_heap[idx].index;
+  std::sort(min_heap.begin(), min_heap.end(), DescLogitIndexComp);
+  if (out_indices != nullptr) {
+    for (int idx = 0; idx < actual_k; ++idx) {
+      out_indices[idx] = min_heap[idx].index;
+    }
   }
+}
+
+// Collects candidate tokens for large-k / pure top-p sampling (k > 1024).
+// Any logit below `max_logit - 30 * temperature` has exp((logit - max_logit) /
+// temperature) < exp(-30) (~9.4e-14), so even summed across a 262k vocabulary
+// the omitted tail probability is < 2.5e-8 (below float32 precision).
+void CollectLargeKTopPCandidatesRow(const float* logits, int vocab_size, int k,
+                                    float current_temp,
+                                    std::vector<LogitIndex>& candidates,
+                                    float& max_logit) {
+  const int max_idx = MaxElement(logits, vocab_size);
+  max_logit = logits[max_idx];
+  const float cutoff = max_logit - 30.0f * current_temp;
+
+  candidates.clear();
+  int i = 0;
+  if (std::isfinite(cutoff)) {
+#if defined(LITERT_LM_SAMPLING_HAS_SIMD)
+    const hn::ScalableTag<float> d;
+    const int lanes = static_cast<int>(hn::Lanes(d));
+    const int block_size = 4 * lanes;
+    const auto v_cutoff = hn::Set(d, cutoff);
+    auto collect_vec = [&](auto ge, const float* vec_ptr, int base_idx) {
+      if (HWY_UNLIKELY(!hn::AllFalse(d, ge))) {
+        for (int j = 0; j < lanes; ++j) {
+          if (vec_ptr[j] >= cutoff) {
+            candidates.push_back({vec_ptr[j], base_idx + j});
+          }
+        }
+      }
+    };
+    for (; i + block_size <= vocab_size; i += block_size) {
+      const float* block = logits + i;
+      const auto ge0 = hn::Ge(hn::LoadU(d, block), v_cutoff);
+      const auto ge1 = hn::Ge(hn::LoadU(d, block + lanes), v_cutoff);
+      const auto ge2 = hn::Ge(hn::LoadU(d, block + 2 * lanes), v_cutoff);
+      const auto ge3 = hn::Ge(hn::LoadU(d, block + 3 * lanes), v_cutoff);
+      const auto any_ge = hn::Or(hn::Or(ge0, ge1), hn::Or(ge2, ge3));
+      if (HWY_UNLIKELY(!hn::AllFalse(d, any_ge))) {
+        collect_vec(ge0, block, i);
+        collect_vec(ge1, block + lanes, i + lanes);
+        collect_vec(ge2, block + 2 * lanes, i + 2 * lanes);
+        collect_vec(ge3, block + 3 * lanes, i + 3 * lanes);
+      }
+    }
+#endif
+    for (; i < vocab_size; ++i) {
+      if (logits[i] >= cutoff) {
+        candidates.push_back({logits[i], i});
+      }
+    }
+  } else {
+    // Non-finite cutoff (e.g. infinite max_logit or extreme temperature):
+    // fall back to all non-NaN tokens so std::sort preserves strict-weak order.
+    candidates.reserve(std::min(vocab_size, std::max(k, 256)));
+    for (; i < vocab_size; ++i) {
+      if (!std::isnan(logits[i])) {
+        candidates.push_back({logits[i], i});
+      }
+    }
+  }
+
+  if (candidates.empty()) {
+    candidates.push_back({max_logit, max_idx});
+  }
+  if (static_cast<int>(candidates.size()) > k) {
+    std::nth_element(candidates.begin(), candidates.begin() + k,
+                     candidates.end(), DescLogitIndexComp);
+    candidates.resize(k);
+  }
+  std::sort(candidates.begin(), candidates.end(), DescLogitIndexComp);
 }
 
 }  // namespace
@@ -349,17 +421,28 @@ absl::StatusOr<std::vector<std::vector<int>>> TopKTopPSampling(
     absl::Span<const float> logits, int k, float p, float temperature,
     absl::Span<const float> uniforms, int batch_size, int sequence_size,
     std::vector<std::vector<float>>& sampled_scores) {
+  TopKTopPSamplingScratch scratch;
+  return TopKTopPSampling(logits, k, p, temperature, uniforms, batch_size,
+                          sequence_size, sampled_scores, scratch);
+}
+
+absl::StatusOr<std::vector<std::vector<int>>> TopKTopPSampling(
+    absl::Span<const float> logits, int k, float p, float temperature,
+    absl::Span<const float> uniforms, int batch_size, int sequence_size,
+    std::vector<std::vector<float>>& sampled_scores,
+    TopKTopPSamplingScratch& scratch) {
   if (logits.empty()) {
     return absl::InvalidArgumentError("Logits vector cannot be empty.");
   }
   if (logits.size() % (batch_size * sequence_size) != 0) {
     return absl::InvalidArgumentError(
         absl::StrFormat("Logits vector size must be a multiple of batch "
-                        "size * sequence length. But got %d and %d * %d.",
+                        "size * sequence_size. But got %d and %d * %d.",
                         logits.size(), batch_size, sequence_size));
   }
   if (k <= 0) {
-    return absl::InvalidArgumentError("k must be greater than 0.");
+    return absl::InvalidArgumentError(
+        absl::StrCat("k must be positive, but got ", k));
   }
   if (p < 0.0 || p > 1.0) {
     return absl::InvalidArgumentError("p must be in the range [0.0, 1.0].");
@@ -375,93 +458,98 @@ absl::StatusOr<std::vector<std::vector<int>>> TopKTopPSampling(
     return status;
   }
   const int vocab_size = logits.size() / (batch_size * sequence_size);
-  // Ensure k is not larger than the number of probabilities
+  // Ensure k is not larger than the vocabulary size.
   k = std::min(k, vocab_size);
-
-  auto topk_token_ids = TopKTokenIds(logits, k, batch_size, sequence_size);
-  if (!topk_token_ids.ok()) return topk_token_ids.status();
-
-  if (k == 1) {  // Greedy sampling. Skip Softmax and return directly.
-    sampled_scores.assign(batch_size, std::vector<float>(sequence_size, 1.0f));
-    return topk_token_ids;
-  }
-
-  std::vector<int> flat_topk_token_ids(batch_size * sequence_size * k);
-  for (int b = 0; b < batch_size; ++b) {
-    std::copy((*topk_token_ids)[b].begin(), (*topk_token_ids)[b].end(),
-              flat_topk_token_ids.begin() + b * sequence_size * k);
-  }
-
-  std::vector<std::vector<float>> max_logit_values;
-  auto probabilities = Softmax(logits, flat_topk_token_ids, temperature,
-                               batch_size, sequence_size, max_logit_values);
-  if (!probabilities.ok()) return probabilities.status();
 
   std::vector<std::vector<int>> sampled_ids(batch_size,
                                             std::vector<int>(sequence_size));
+  if (k == 1) {  // Greedy sampling. Skip Softmax and return directly.
+    for (int b = 0; b < batch_size; ++b) {
+      for (int s = 0; s < sequence_size; ++s) {
+        const float* sub_logits =
+            logits.data() + (b * sequence_size + s) * vocab_size;
+        sampled_ids[b][s] = MaxElement(sub_logits, vocab_size);
+      }
+    }
+    sampled_scores.assign(batch_size, std::vector<float>(sequence_size, 1.0f));
+    return sampled_ids;
+  }
+
   sampled_scores.assign(batch_size, std::vector<float>(sequence_size));
-  float current_temp =
+  const float current_temp =
       std::max(temperature, std::numeric_limits<float>::epsilon());
-  std::vector<int> index_of_topk(k);
+  const float inv_temp = 1.0f / current_temp;
+
+  std::vector<LogitIndex>& candidates = scratch.candidates;
+  std::vector<float>& probs = scratch.probs;
+  if (k <= 1024 && static_cast<int>(candidates.capacity()) < k) {
+    candidates.reserve(k);
+  }
+
   for (int b = 0; b < batch_size; ++b) {
     for (int s = 0; s < sequence_size; ++s) {
-      // Define the comparator for descending probability
-      auto desc_prob_comp = [&probabilities, b, s, k](int i1, int i2) {
-        return (*probabilities)[b][s * k + i1] >
-               (*probabilities)[b][s * k + i2];
-      };
+      const float* sub_logits =
+          logits.data() + (b * sequence_size + s) * vocab_size;
+      float max_logit = 0.0f;
 
-      // Sort Only the Top-K.
-      // O(k log k) time complexity.
-      // Sorts the indices of the top k elements based on their probabilities.
-      // - index_of_topk[i] stores the offset within the current batch's top-k
-      // range.
-      std::iota(index_of_topk.begin(), index_of_topk.end(), 0);
-      std::sort(index_of_topk.begin(), index_of_topk.end(), desc_prob_comp);
+      if (k <= 1024) {
+        TopKMinHeapRow(sub_logits, vocab_size, k, candidates);
+        max_logit = candidates[0].logit;
+      } else {
+        CollectLargeKTopPCandidatesRow(sub_logits, vocab_size, k, current_temp,
+                                       candidates, max_logit);
+      }
 
-      // Determine Top-P Cutoff Index within Top-K.
-      // O(k) time complexity.
-      double cumulative_prob = 0.0;
-      int final_sample_size = 0;  // Actual number of elements to sample from
+      const int m = static_cast<int>(candidates.size());
+      probs.resize(m);
+      float sum_of_exps = 0.0f;
+      for (int i = 0; i < m; ++i) {
+        const float e = std::exp((candidates[i].logit - max_logit) * inv_temp);
+        probs[i] = e;
+        sum_of_exps += e;
+      }
 
-      for (int i = 0; i < k; ++i) {
-        // Check if adding this probability would exceed the threshold p. It
-        // stops when cumulative_prob >= p.
-        cumulative_prob += (*probabilities)[b][s * k + index_of_topk[i]];
-        final_sample_size = i + 1;  // Include this element
-
-        if (cumulative_prob >= p) {
-          break;  // Found the smallest set within Top-K satisfying Top-P
+      if (sum_of_exps <= std::numeric_limits<float>::epsilon()) {
+        const float uniform_prob = 1.0f / static_cast<float>(m);
+        std::fill(probs.begin(), probs.end(), uniform_prob);
+      } else {
+        const float inv_sum = 1.0f / sum_of_exps;
+        for (int i = 0; i < m; ++i) {
+          probs[i] *= inv_sum;
         }
       }
-      // final_sample_size now holds min(p_cutoff_within_top_k, k)
 
-      int topk_offset = b * sequence_size * k + s * k;
-      int offset = (b * sequence_size + s) * vocab_size;
+      // Determine Top-P cutoff index within the descending candidates.
+      double cumulative_prob = 0.0;
+      int final_sample_size = 0;
+      for (int i = 0; i < m; ++i) {
+        cumulative_prob += probs[i];
+        final_sample_size = i + 1;
+        if (cumulative_prob >= p) {
+          break;
+        }
+      }
 
-      // Handle Edge Case: Cumulative Probability is Zero.
-      if (cumulative_prob <= std::numeric_limits<double>::epsilon()) {
-        // Fallback: Return the index with the absolute highest probability
-        // (indices[0] after sorting top-k).
-        sampled_ids[b][s] = flat_topk_token_ids[topk_offset + index_of_topk[0]];
-        sampled_scores[b][s] = std::exp(
-            (logits[offset + sampled_ids[b][s]] - max_logit_values[b][s]) /
-            current_temp);
+      // Handle edge case where cumulative probability is zero or NaN.
+      if (!(cumulative_prob > std::numeric_limits<double>::epsilon())) {
+        sampled_ids[b][s] = candidates[0].index;
+        sampled_scores[b][s] =
+            std::exp((candidates[0].logit - max_logit) * inv_temp);
         continue;
       }
 
-      // Inverse transform sampling over the nucleus: O(final_sample_size),
-      // which is O(k) time complexity.
+      // Inverse transform sampling over the nucleus.
       const double random_sample =
           static_cast<double>(uniforms[b * sequence_size + s]) *
           cumulative_prob;
       double current_cumulative = 0.0;
+      sampled_ids[b][s] = candidates[final_sample_size - 1].index;
+      sampled_scores[b][s] = probs[final_sample_size - 1];
       for (int i = 0; i < final_sample_size; ++i) {
-        current_cumulative += (*probabilities)[b][s * k + index_of_topk[i]];
+        current_cumulative += probs[i];
         if (random_sample <= current_cumulative) {
-          sampled_ids[b][s] =
-              flat_topk_token_ids[topk_offset + index_of_topk[i]];
-          sampled_scores[b][s] = (*probabilities)[b][s * k + index_of_topk[i]];
+          sampled_ids[b][s] = candidates[i].index;
+          sampled_scores[b][s] = probs[i];
           break;
         }
       }

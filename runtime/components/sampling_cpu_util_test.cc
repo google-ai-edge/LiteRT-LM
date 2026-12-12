@@ -747,5 +747,170 @@ TEST(SamplingCpuUtilTest, TopKTokenIds_MinHeapMatchesScalarReference) {
   }
 }
 
+
+namespace {
+
+// Naive full-vocabulary reference implementation for TopKTopPSampling parity.
+std::pair<int, float> ReferenceTopKTopPSampleRow(const float* logits,
+                                                 int vocab_size, int k, float p,
+                                                 float temperature,
+                                                 float uniform) {
+  k = std::min(k, vocab_size);
+  std::vector<int> idx(vocab_size);
+  std::iota(idx.begin(), idx.end(), 0);
+  std::sort(idx.begin(), idx.end(), [logits](int a, int b) {
+    if (logits[a] != logits[b]) return logits[a] > logits[b];
+    return a < b;
+  });
+  idx.resize(k);
+  const float max_logit = logits[idx[0]];
+  const float temp = std::max(temperature, std::numeric_limits<float>::epsilon());
+  std::vector<float> probs(k);
+  float sum = 0.0f;
+  for (int i = 0; i < k; ++i) {
+    probs[i] = std::exp((logits[idx[i]] - max_logit) / temp);
+    sum += probs[i];
+  }
+  if (sum <= std::numeric_limits<float>::epsilon()) {
+    std::fill(probs.begin(), probs.end(), 1.0f / static_cast<float>(k));
+  } else {
+    for (float& pr : probs) pr /= sum;
+  }
+  double cum = 0.0;
+  int n = 0;
+  for (int i = 0; i < k; ++i) {
+    cum += probs[i];
+    n = i + 1;
+    if (cum >= p) break;
+  }
+  const double target = static_cast<double>(uniform) * cum;
+  double acc = 0.0;
+  for (int i = 0; i < n; ++i) {
+    acc += probs[i];
+    if (target <= acc) return {idx[i], probs[i]};
+  }
+  return {idx[n - 1], probs[n - 1]};
+}
+
+}  // namespace
+
+TEST(SamplingCpuUtilTest, TopKTopPSamplingLargeKAndPureTopPMatchesReference) {
+  std::mt19937 gen(20261211);
+  TopKTopPSamplingScratch scratch;
+
+  // Test both pure top-p (k == vocab_size) and intermediate large k (> 1024)
+  // across non-multiple-of-SIMD vocabulary sizes.
+  for (int vocab_size : {2048, 4099}) {
+    for (int k : {1500, vocab_size}) {
+      // Peaked + tail distribution (typical LLM logits).
+      std::vector<float> logits(vocab_size);
+      std::normal_distribution<float> dist(-15.0f, 4.0f);
+      for (float& v : logits) v = dist(gen);
+      logits[17] = 12.5f;
+      logits[1023] = 11.8f;
+      logits[vocab_size - 3] = 11.2f;
+      logits[512] = 10.7f;
+
+      for (float temp : {0.3f, 0.7f, 1.5f}) {
+        for (float p : {0.5f, 0.95f, 1.0f}) {
+          for (float u : {0.0f, 0.25f, 0.7f, 0.99f}) {
+            std::vector<std::vector<float>> scores;
+            auto ids = TopKTopPSampling(logits, k, p, temp, {u},
+                                        /*batch_size=*/1, /*sequence_size=*/1,
+                                        scores, scratch);
+            ASSERT_TRUE(ids.ok()) << ids.status();
+            auto [ref_id, ref_prob] = ReferenceTopKTopPSampleRow(
+                logits.data(), vocab_size, k, p, temp, u);
+            EXPECT_EQ((*ids)[0][0], ref_id)
+                << "V=" << vocab_size << " k=" << k << " T=" << temp
+                << " p=" << p << " u=" << u;
+            EXPECT_NEAR(scores[0][0], ref_prob, 1e-5f)
+                << "V=" << vocab_size << " k=" << k << " T=" << temp
+                << " p=" << p << " u=" << u;
+          }
+        }
+      }
+    }
+  }
+
+  // Multi-batch, multi-sequence pure top-p with shared scratch reuse.
+  constexpr int kBatch = 2;
+  constexpr int kSeq = 3;
+  constexpr int kVocab = 2503;
+  std::vector<float> batched(kBatch * kSeq * kVocab);
+  std::normal_distribution<float> dist(0.0f, 5.0f);
+  for (float& v : batched) v = dist(gen);
+  std::vector<float> uniforms = {0.05f, 0.2f, 0.45f, 0.6f, 0.85f, 0.98f};
+  std::vector<std::vector<float>> scores;
+  auto ids = TopKTopPSampling(batched, kVocab, /*p=*/0.9f, /*temperature=*/0.8f,
+                              uniforms, kBatch, kSeq, scores, scratch);
+  ASSERT_TRUE(ids.ok());
+  for (int b = 0; b < kBatch; ++b) {
+    for (int s = 0; s < kSeq; ++s) {
+      const float* row = batched.data() + (b * kSeq + s) * kVocab;
+      auto [ref_id, ref_prob] = ReferenceTopKTopPSampleRow(
+          row, kVocab, kVocab, 0.9f, 0.8f, uniforms[b * kSeq + s]);
+      EXPECT_EQ((*ids)[b][s], ref_id) << "b=" << b << " s=" << s;
+      EXPECT_NEAR(scores[b][s], ref_prob, 1e-5f) << "b=" << b << " s=" << s;
+    }
+  }
+}
+
+TEST(SamplingCpuUtilTest, TopKTopPSamplingLargeKEdgeCases) {
+  constexpr int kVocab = 2051;
+  TopKTopPSamplingScratch scratch;
+
+  // 1. Uniform logits: all tokens within cutoff.
+  {
+    std::vector<float> logits(kVocab, 3.0f);
+    std::vector<std::vector<float>> scores;
+    auto ids = TopKTopPSampling(logits, kVocab, /*p=*/0.95f,
+                                /*temperature=*/1.0f, {0.5f}, 1, 1, scores,
+                                scratch);
+    ASSERT_TRUE(ids.ok());
+    EXPECT_GE((*ids)[0][0], 0);
+    EXPECT_LT((*ids)[0][0], kVocab);
+    EXPECT_NEAR(scores[0][0], 1.0f / static_cast<float>(kVocab), 1e-6f);
+  }
+
+  // 2. Temperature = 0.0f with large k picks the argmax (earliest tie).
+  {
+    std::vector<float> logits(kVocab, -5.0f);
+    logits[1234] = 7.0f;
+    logits[1500] = 7.0f;
+    std::vector<std::vector<float>> scores;
+    auto ids = TopKTopPSampling(logits, kVocab, /*p=*/0.95f,
+                                /*temperature=*/0.0f, {0.0f}, 1, 1, scores,
+                                scratch);
+    ASSERT_TRUE(ids.ok());
+    EXPECT_EQ((*ids)[0][0], 1234);
+  }
+
+  // 3. Extreme temperature causing non-finite cutoff falls back safely.
+  {
+    std::vector<float> logits(kVocab, 1.0f);
+    logits[77] = 2.0f;
+    logits[88] = std::numeric_limits<float>::quiet_NaN();
+    std::vector<std::vector<float>> scores;
+    auto ids = TopKTopPSampling(logits, kVocab, /*p=*/0.95f,
+                                /*temperature=*/1e38f, {0.0f}, 1, 1, scores,
+                                scratch);
+    ASSERT_TRUE(ids.ok());
+    EXPECT_NE((*ids)[0][0], 88);
+  }
+
+  // 4. Positive infinity logit does not crash and selects the +inf token.
+  {
+    std::vector<float> logits(kVocab, 0.0f);
+    logits[1900] = std::numeric_limits<float>::infinity();
+    std::vector<std::vector<float>> scores;
+    auto ids = TopKTopPSampling(logits, kVocab, /*p=*/0.95f,
+                                /*temperature=*/0.7f, {0.5f}, 1, 1, scores,
+                                scratch);
+    ASSERT_TRUE(ids.ok());
+    EXPECT_EQ((*ids)[0][0], 1900);
+  }
+}
+
 }  // namespace
 }  // namespace litert::lm
