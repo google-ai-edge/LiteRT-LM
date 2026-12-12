@@ -170,7 +170,7 @@ void FillMasksInternal(T* mask_local, T* mask_global, int64_t seq_q,
 //   valid_mask: Optional boolean mask indicating valid tokens in the batch.
 //   valid_mask_size: Size of the valid_mask array.
 //   valid_val: The value representing "allow attention" (e.g., 0 or 127).
-//   masked_val: The value representing "mask out attention" (e.g., -1e9 or
+//   masked_val: The value representing "mask out attention" (e.g., -1e4 or
 //     -128).
 //   capacity: The physical capacity of the historical KV cache (excluding the
 //     current batch).
@@ -404,14 +404,14 @@ absl::Status UpdateInterleavedSWAMasks(
       FillMaskSingle<float>(
           static_cast<float*>(local_ptr), seq_q, seq_k_local, time_step,
           input_tokens, input_tokens_size, valid_mask, valid_mask_size, 0.0f,
-          -1e9f, local_capacity, /*uses_ringbuffer=*/true, local_window_size,
+          -1e4f, local_capacity, /*uses_ringbuffer=*/true, local_window_size,
           local_mask_type, token_ids, is_drafter);
     }
     if (global_ptr) {
       FillMaskSingle<float>(
           static_cast<float*>(global_ptr), seq_q, seq_k_global, time_step,
           input_tokens, input_tokens_size, valid_mask, valid_mask_size, 0.0f,
-          -1e9f, global_capacity, /*uses_ringbuffer=*/false, 0,
+          -1e4f, global_capacity, /*uses_ringbuffer=*/false, 0,
           global_mask_type, token_ids, is_drafter);
     }
   } else if (element_type == ::litert::ElementType::Float16) {
@@ -633,7 +633,7 @@ absl::Status HWMaskUpdateInternal(
                              static_cast<float*>(global_ptr), seq_q, seq_k,
                              time_step, input_tokens, input_tokens_size,
                              valid_mask, valid_mask_size,
-                             /*valid_val=*/0.0f, /*masked_val=*/-1e9f,
+                             /*valid_val=*/0.0f, /*masked_val=*/-1e4f,
                              sliding_window_size, global_capacity, is_drafter);
   } else if (mask_type.ElementType() == ::litert::ElementType::Float16) {
     // Opaque uint16_t representation of IEEE 754 Float16.
