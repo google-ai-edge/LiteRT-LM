@@ -202,15 +202,30 @@ NULL: "None"
 // `require_call` is true, the block must contain at least one call.
 std::string GetPythonFunctionBlock(
     const std::vector<std::string>& tool_call_cases,
-    absl::string_view python_start, bool require_call) {
+    absl::string_view python_start, absl::string_view python_end,
+    bool require_call, bool use_bracketed_list) {
+  if (use_bracketed_list) {
+    const std::string calls_expr =
+        require_call ? "python_call (\",\" python_call)*"
+                     : "[python_call (\",\" python_call)*]";
+    return absl::StrFormat(
+        R"(python_block
+python_block: python_start "[" %s "]" python_end
+python_start: %s
+python_end: %s
+python_call: (%s)
+)",
+        calls_expr, python_start, python_end,
+        absl::StrJoin(tool_call_cases, " | "));
+  }
   return absl::StrFormat(
       R"(python_block
 python_block: python_start (python_call)%s python_end
 python_start: %s
-python_end: "\n```"
+python_end: %s
 python_call: (%s) "\n"?
 )",
-      require_call ? "+" : "*", python_start,
+      require_call ? "+" : "*", python_start, python_end,
       absl::StrJoin(tool_call_cases, " | "));
 }
 
@@ -225,7 +240,8 @@ python_call: (%s) "\n"?
 // the last block.
 std::string GetTextAndFunctionBlockRules(
     const std::vector<std::string>& tool_call_cases,
-    absl::string_view code_fence_start) {
+    absl::string_view code_fence_start, absl::string_view python_end,
+    bool use_bracketed_list) {
   // Unlike the string literal, the regex has to escape the regex characters in
   // the fence too, so that it matches the fence literally.
   const std::string fence_regex = EscapeForLarkRegex(code_fence_start);
@@ -238,8 +254,8 @@ TEXT_CONTENT: /(.|\n)+/ & ~FORBIDDEN_CALL
 function_block: %s
 )",
       fence_regex, LarkStringLiteral(code_fence_start),
-      GetPythonFunctionBlock(tool_call_cases, "TEXT_AND_FENCE",
-                             /*require_call=*/false));
+      GetPythonFunctionBlock(tool_call_cases, "TEXT_AND_FENCE", python_end,
+                             /*require_call=*/false, use_bracketed_list));
 }
 
 }  // namespace
@@ -310,10 +326,43 @@ absl::StatusOr<std::string> CreateLarkGrammarForPythonToolCalls(
   }
 
   std::string python_grammar = GetPythonGrammar(options);
-  constexpr absl::string_view kPythonStart = R"("```tool_code\n")";
+  const std::string fence_start_raw =
+      !options.code_fence_start.empty()
+          ? options.code_fence_start
+          : (options.use_bracketed_list ? "<|tool_call_start|>"
+                                        : "```tool_code\n");
+  const std::string fence_end_raw =
+      !options.code_fence_end.empty()
+          ? options.code_fence_end
+          : (options.use_bracketed_list ? "<|tool_call_end|>" : "\n```");
+  if (options.use_special_token_fences &&
+      (!IsLarkSpecialToken(fence_start_raw) ||
+       !IsLarkSpecialToken(fence_end_raw))) {
+    return absl::InvalidArgumentError(
+        "Special-token fences must be single <...> tokens without whitespace "
+        "or nested angle brackets.");
+  }
+  const std::string python_start_expr =
+      options.use_bracketed_list
+          ? (options.use_special_token_fences
+                 ? fence_start_raw
+                 : LarkStringLiteral(fence_start_raw))
+          : std::string(R"("```tool_code\n")");
+  const std::string python_end_expr =
+      options.use_bracketed_list
+          ? (options.use_special_token_fences
+                 ? fence_end_raw
+                 : LarkStringLiteral(fence_end_raw))
+          : std::string(R"("\n```")");
+
   std::string function_block = GetPythonFunctionBlock(
-      tool_call_cases, kPythonStart, /*require_call=*/false);
-  std::string text_only_block = GetTextOnlyBlock(options);
+      tool_call_cases, python_start_expr, python_end_expr,
+      /*require_call=*/false, options.use_bracketed_list);
+  LlgConstraintsOptions text_only_opts = options;
+  if (text_only_opts.code_fence_start.empty()) {
+    text_only_opts.code_fence_start = fence_start_raw;
+  }
+  std::string text_only_block = GetTextOnlyBlock(text_only_opts);
 
   std::string start_rule;
   switch (options.constraint_mode) {
@@ -327,18 +376,35 @@ absl::StatusOr<std::string> CreateLarkGrammarForPythonToolCalls(
       }
       // Like FST's FUNCTION_CALL_ONLY mode, the model may also end its turn
       // without a call, e.g. once it has the tool responses it needs.
-      start_rule = absl::StrCat("start: function_block_opt\n",
+      const std::string body = options.use_bracketed_list
+                                   ? R"(/\n*/ function_block_opt /\n*/)"
+                                   : "function_block_opt";
+      start_rule = absl::StrCat(GetStartRule(options, body),
                                 "function_block_opt: function_block |\n",
                                 "function_block: ", function_block, "\n");
       break;
     }
     case LlgConstraintMode::kTextAndOrFunctionCalls: {
       if (tool_call_cases.empty()) {
+        if (options.use_special_token_fences) {
+          return absl::StrCat(GetStartRule(options, "TEXT_CONTENT?"),
+                              "TEXT_CONTENT: /(.|\\n)+/\n");
+        }
         return text_only_block;
       }
-      start_rule = absl::StrCat("start: function_block* TEXT_CONTENT?",
-                                GetTextAndFunctionBlockRules(
-                                    tool_call_cases, options.code_fence_start));
+      if (options.use_special_token_fences) {
+        start_rule = absl::StrCat(
+            GetStartRule(options,
+                         "TEXT_CONTENT? (function_block TEXT_CONTENT?)*"),
+            "TEXT_CONTENT: /(.|\\n)+/\n",
+            "function_block: ", function_block, "\n");
+      } else {
+        start_rule = absl::StrCat(
+            GetStartRule(options, "function_block* TEXT_CONTENT?"),
+            GetTextAndFunctionBlockRules(tool_call_cases, fence_start_raw,
+                                         python_end_expr,
+                                         options.use_bracketed_list));
+      }
       break;
     }
     case LlgConstraintMode::kFunctionCallsRequired: {
@@ -348,11 +414,15 @@ absl::StatusOr<std::string> CreateLarkGrammarForPythonToolCalls(
       }
       // As in the FC format, a function call is required immediately
       // (call-first, no text preamble), and the block can't be empty.
-      start_rule =
-          absl::StrCat("start: function_block\n", "function_block: ",
-                       GetPythonFunctionBlock(tool_call_cases, kPythonStart,
-                                              /*require_call=*/true),
-                       "\n");
+      const std::string body = options.use_bracketed_list
+                                   ? R"(/\n*/ function_block /\n*/)"
+                                   : "function_block";
+      start_rule = absl::StrCat(
+          GetStartRule(options, body), "function_block: ",
+          GetPythonFunctionBlock(tool_call_cases, python_start_expr,
+                                 python_end_expr, /*require_call=*/true,
+                                 options.use_bracketed_list),
+          "\n");
       break;
     }
   }

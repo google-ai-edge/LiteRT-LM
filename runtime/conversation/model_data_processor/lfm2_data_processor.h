@@ -24,6 +24,9 @@
 #include "absl/status/statusor.h"  // from @com_google_absl      // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json           // from @nlohmann_json
+#include "runtime/components/constrained_decoding/constraint.h"
+#include "runtime/components/constrained_decoding/constraint_provider.h"
+#include "runtime/components/constrained_decoding/tool_choice.h"
 #include "runtime/conversation/io_types.h"
 #include "runtime/conversation/model_data_processor/lfm2_data_processor_config.h"
 #include "runtime/conversation/model_data_processor/model_data_processor.h"
@@ -51,6 +54,15 @@ class Lfm2DataProcessor
   // Returns the config of the Lfm2DataProcessor.
   const Lfm2DataProcessorConfig& GetConfig() const override { return config_; }
 
+  absl::StatusOr<std::unique_ptr<Constraint>> CreateConstraint(
+      const nlohmann::ordered_json& tools,
+      std::optional<ToolChoice> tool_choice) const override;
+
+  absl::StatusOr<std::unique_ptr<Constraint>> CreateConstraint(
+      const nlohmann::ordered_json& tools) const override {
+    return CreateConstraint(tools, std::nullopt);
+  }
+
   // Returns the start of tool call blocks.
   absl::string_view CodeFenceStart() const override;
 
@@ -62,10 +74,17 @@ class Lfm2DataProcessor
       const Lfm2DataProcessorConfig& config = Lfm2DataProcessorConfig(),
       std::optional<Preface> preface = std::nullopt,
       std::unique_ptr<::litert::support::ImagePreprocessor> image_preprocessor =
-          nullptr)
+          nullptr,
+      std::unique_ptr<ConstraintProvider> constraint_provider = nullptr,
+      bool use_special_token_fences = false,
+      std::string channel_start_token = "", std::string channel_end_token = "")
       : config_(config),
         preface_(preface),
-        image_preprocessor_(std::move(image_preprocessor)) {}
+        image_preprocessor_(std::move(image_preprocessor)),
+        constraint_provider_(std::move(constraint_provider)),
+        use_special_token_fences_(use_special_token_fences),
+        channel_start_token_(std::move(channel_start_token)),
+        channel_end_token_(std::move(channel_end_token)) {}
 
   absl::StatusOr<std::vector<InputData>> ToInputDataVectorImpl(
       const std::string& rendered_template_prompt,
@@ -79,6 +98,10 @@ class Lfm2DataProcessor
   Lfm2DataProcessorConfig config_;
   std::optional<Preface> preface_;
   std::unique_ptr<::litert::support::ImagePreprocessor> image_preprocessor_;
+  std::unique_ptr<ConstraintProvider> constraint_provider_;
+  bool use_special_token_fences_ = false;
+  std::string channel_start_token_;
+  std::string channel_end_token_;
 };
 
 }  // namespace litert::lm
