@@ -263,6 +263,9 @@ def _shareable_weight_tensor_indices(
   """
   depthwise_conv = _enum_value(schema.BuiltinOperator, "DEPTHWISE_CONV_2D")
   custom_op = _enum_value(schema.BuiltinOperator, "CUSTOM")
+  stablehlo_composite = _enum_value(
+      schema.BuiltinOperator, "STABLEHLO_COMPOSITE"
+  )
   weight_ops = {
       _enum_value(schema.BuiltinOperator, "EMBEDDING_LOOKUP"),
       _enum_value(schema.BuiltinOperator, "FULLY_CONNECTED"),
@@ -287,6 +290,21 @@ def _shareable_weight_tensor_indices(
             # The GPU parser transposes these weights on the CPU. Keep them
             # inline even if another supported operator shares the tensor.
             inline_weight_tensors.add((sg_idx, weight_idx))
+      elif builtin_code == stablehlo_composite:
+        comp_name = getattr(op.builtinOptions2, "name", None)
+        if isinstance(comp_name, bytes):
+          comp_name = comp_name.decode("utf-8", errors="ignore")
+        if comp_name == "odml.rotated_linear":
+          # `odml.rotated_linear` takes `(x, weight, *optionals)` where
+          # `inputs[1]` is the large linear weight and `inputs[2:]` are small
+          # inline tensors (bias, rot_d, rot_m).
+          weight_idx = int(op.inputs[1])
+          if weight_idx >= 0:
+            weight_tensors.add((sg_idx, weight_idx))
+          for input_idx in op.inputs[2:]:
+            idx = int(input_idx)
+            if idx >= 0:
+              inline_weight_tensors.add((sg_idx, idx))
       elif (
           externalize_moe_weights
           and builtin_code == custom_op
@@ -294,12 +312,13 @@ def _shareable_weight_tensor_indices(
       ):
         # The `moe` custom op takes activations in inputs 0..2. The ML Drift
         # GPU parser binds only the quantized expert weights and block scales
-        # of the 10-input int8/int4 op (inputs 3..8) to shared or external
+        # of the 10+-input int8/int4 op (inputs 3..8) to shared or external
         # buffers. It copies the weights and scales of the 7-input fp32 op
-        # (inputs 3..6) and the per-expert scale of the 10-input op (input 9)
-        # on the CPU, so keep those inline even if another supported operator
-        # shares the tensor.
-        if len(op.inputs) == 10:
+        # (inputs 3..6) and trailing tensors of the 10+-input op (inputs 9+,
+        # i.e. per-expert scale and optional down_proj rotation factors) on the
+        # CPU, so keep those inline even if another supported operator shares
+        # the tensor.
+        if len(op.inputs) >= 10:
           external_inputs, inline_inputs = op.inputs[3:9], op.inputs[9:]
         elif len(op.inputs) == 7:
           external_inputs, inline_inputs = (), op.inputs[3:]

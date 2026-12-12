@@ -860,6 +860,93 @@ class ExternalizeTfliteFlatbufferTest(absltest.TestCase):
     for idx in range(8):
       self._assert_inline(tensors, idx)
 
+  def test_externalizes_rotated_moe_weights_keeps_rotations_inline(self):
+    tensors = self._externalize_moe_model(num_inputs=12)
+
+    for idx in range(3):
+      self._assert_inline(tensors, idx)
+    for idx in range(3, 9):
+      self._assert_externalized(tensors, idx)
+    for idx in range(9, 12):
+      self._assert_inline(tensors, idx)
+
+  def test_rotated_linear_composite_externalizes_weight_only(self):
+    root = pathlib.Path(self.create_tempdir().full_path)
+    weight_data = b"\x01" * (16 * 16)
+    bias_data = b"\x00\x00\x80\x3f" * 16
+    rot_d_data = b"\x02" * (8 * 8)
+    rot_m_data = b"\x03" * (2 * 2)
+
+    model = schema.ModelT()
+    model.version = 3
+    code = schema.OperatorCodeT()
+    code.builtinCode = schema.BuiltinOperator.STABLEHLO_COMPOSITE
+    code.deprecatedBuiltinCode = (
+        schema.BuiltinOperator.PLACEHOLDER_FOR_GREATER_OP_CODES
+    )
+    model.operatorCodes = [code]
+    model.buffers = [schema.BufferT() for _ in range(5)]
+    model.buffers[1].data = weight_data
+    model.buffers[2].data = bias_data
+    model.buffers[3].data = rot_d_data
+    model.buffers[4].data = rot_m_data
+
+    subgraph = schema.SubGraphT()
+    subgraph.tensors = [
+        _make_float32_tensor([1, 16], 0),  # x
+        _make_float32_tensor([16, 16], 1),  # weight
+        _make_float32_tensor([16], 2),  # bias
+        _make_float32_tensor([8, 8], 3),  # rot_d
+        _make_float32_tensor([2, 2], 4),  # rot_m
+        _make_float32_tensor([1, 16], 0),  # out
+    ]
+    subgraph.inputs = [0]
+    subgraph.outputs = [5]
+    op = schema.OperatorT()
+    op.opcodeIndex = 0
+    op.inputs = [0, 1, 2, 3, 4]
+    op.outputs = [5]
+    op.builtinOptions2Type = schema.BuiltinOptions2.StableHLOCompositeOptions
+    options = schema.StableHLOCompositeOptionsT()
+    options.name = "odml.rotated_linear"
+    options.decompositionSubgraphIndex = 1
+    op.builtinOptions2 = options
+    subgraph.operators = [op]
+
+    decomp = schema.SubGraphT()
+    decomp.tensors = [
+        _make_float32_tensor([1, 16], 0),
+        _make_float32_tensor([16, 16], 0),
+        _make_float32_tensor([16], 0),
+        _make_float32_tensor([8, 8], 0),
+        _make_float32_tensor([2, 2], 0),
+    ]
+    decomp.inputs = [0, 1, 2, 3, 4]
+    decomp.outputs = [0]
+    decomp.operators = []
+    model.subgraphs = [subgraph, decomp]
+
+    builder = flatbuffers.Builder(1024)
+    builder.Finish(model.Pack(builder), file_identifier=b"TFL3")
+    input_model = root / "input.tflite"
+    input_model.write_bytes(bytes(builder.Output()))
+
+    output_dir = root / "output"
+    externalize_tflite_flatbuffer.externalize(
+        input_model=input_model,
+        output_dir=output_dir,
+        group_name="tflite_weights",
+        num_elements_threshold=1,
+    )
+    processed = schema.ModelT.InitFromPackedBuf(
+        (output_dir / "model.tflite").read_bytes(), 0
+    )
+    tensors = processed.subgraphs[0].tensors
+    self._assert_externalized(tensors, 1)
+    for idx in (2, 3, 4):
+      self._assert_inline(tensors, idx)
+    self.assertEqual((output_dir / "tflite_weights").read_bytes(), weight_data)
+
 
 if __name__ == "__main__":
   absltest.main()
