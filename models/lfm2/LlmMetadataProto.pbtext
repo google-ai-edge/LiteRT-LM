@@ -41,4 +41,5 @@ channels {
   channel_name: "thought"
   start: "<think>"
   end: "</think>"
+  is_reasoning_channel: true
 }
