@@ -176,6 +176,259 @@ absl::Status ClearKVCacheBuffers(
   return absl::OkStatus();
 }
 
+
+namespace {
+
+struct ScatterGeometry {
+  size_t element_size = 0;
+  int64_t outer_size = 0;
+  int64_t cache_seq = 0;
+  int64_t hidden_dim = 0;
+  int64_t slice_seq = 0;
+  bool cache_is_transposed = false;
+  bool slice_is_transposed = false;
+  bool is_layer_ringbuffer = false;
+};
+
+absl::Status ScatterSliceIntoCache(
+    ::litert::TensorBuffer& cache, const void* slice_ptr,
+    const ScatterGeometry& g, const int32_t* input_pos_ptr,
+    size_t pos_num_elements, const bool* valid_mask, int num_valid_tokens) {
+  int64_t real_start = 0;
+  int64_t real_len = g.slice_seq;
+  int64_t start_pos = input_pos_ptr[0];
+
+  if (valid_mask != nullptr) {
+    int64_t mask_offset =
+        static_cast<int64_t>(pos_num_elements) - g.slice_seq;
+    if (mask_offset < 0) {
+      return absl::InternalError(
+          "slice_seq cannot be larger than pos_num_elements");
+    }
+    const bool* sub_mask = valid_mask + mask_offset;
+    int64_t first_true = -1;
+    int64_t true_count = 0;
+    for (int64_t i = 0; i < g.slice_seq; ++i) {
+      if (sub_mask[i]) {
+        if (first_true == -1) {
+          first_true = i;
+        }
+        ++true_count;
+      }
+    }
+    if (first_true != -1) {
+      real_start = first_true;
+      real_len = true_count;
+      start_pos = input_pos_ptr[mask_offset + real_start];
+    } else {
+      real_len = 0;
+    }
+  } else {
+    const int64_t pos_offset = std::max<int64_t>(
+        0, static_cast<int64_t>(pos_num_elements) - g.slice_seq);
+    if (g.slice_seq < static_cast<int64_t>(pos_num_elements)) {
+      start_pos = input_pos_ptr[pos_offset];
+    }
+    if (num_valid_tokens >= 0) {
+      real_len =
+          std::clamp<int64_t>(num_valid_tokens - pos_offset, 0, g.slice_seq);
+    }
+  }
+
+  if (real_len == 0) {
+    return absl::OkStatus();
+  }
+  if (start_pos < 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("input_pos must be non-negative: ", start_pos));
+  }
+
+  const int64_t wp =
+      g.is_layer_ringbuffer ? (start_pos % g.cache_seq) : start_pos;
+  if (wp + real_len > g.cache_seq && !g.is_layer_ringbuffer) {
+    return absl::OutOfRangeError("KV-cache update out of range");
+  }
+
+  LITERT_ASSIGN_OR_RETURN(
+      auto cache_lock, ::litert::TensorBufferScopedLock::Create(
+                           cache, ::litert::TensorBuffer::LockMode::kWrite));
+  if (cache_lock.second == nullptr || slice_ptr == nullptr) {
+    return absl::InternalError(
+        "Failed to lock cache or slice pointer is null");
+  }
+
+  uint8_t* cache_ptr = static_cast<uint8_t*>(cache_lock.second);
+  const uint8_t* s_ptr_base = static_cast<const uint8_t*>(slice_ptr);
+  const size_t element_size = g.element_size;
+  const int64_t cache_seq = g.cache_seq;
+  const int64_t hidden_dim = g.hidden_dim;
+  const int64_t slice_seq = g.slice_seq;
+
+  for (int64_t o = 0; o < g.outer_size; ++o) {
+    uint8_t* c_ptr = cache_ptr + o * (cache_seq * hidden_dim * element_size);
+    const uint8_t* s_ptr =
+        s_ptr_base + o * (slice_seq * hidden_dim * element_size);
+
+    if (!g.cache_is_transposed) {
+      if (!g.slice_is_transposed || slice_seq == 1) {
+        int64_t chunk1_seq = std::min(real_len, cache_seq - wp);
+        int64_t chunk2_seq = real_len - chunk1_seq;
+        const uint8_t* s_ptr_offset =
+            s_ptr + (real_start * hidden_dim * element_size);
+        std::memcpy(c_ptr + (wp * hidden_dim * element_size), s_ptr_offset,
+                    chunk1_seq * hidden_dim * element_size);
+        if (chunk2_seq > 0) {
+          std::memcpy(c_ptr,
+                      s_ptr_offset + (chunk1_seq * hidden_dim * element_size),
+                      chunk2_seq * hidden_dim * element_size);
+        }
+      } else {
+        if (element_size == 1) {
+          TransposeCopy<uint8_t, false>(c_ptr, s_ptr, real_len, real_start, wp,
+                                        cache_seq, hidden_dim, slice_seq);
+        } else if (element_size == 2) {
+          TransposeCopy<uint16_t, false>(c_ptr, s_ptr, real_len, real_start, wp,
+                                         cache_seq, hidden_dim, slice_seq);
+        } else if (element_size == 4) {
+          TransposeCopy<uint32_t, false>(c_ptr, s_ptr, real_len, real_start, wp,
+                                         cache_seq, hidden_dim, slice_seq);
+        } else {
+          for (int64_t s = 0; s < real_len; ++s) {
+            int64_t wrapped_pos = (wp + s) % cache_seq;
+            int64_t slice_s = real_start + s;
+            for (int64_t h = 0; h < hidden_dim; ++h) {
+              std::memcpy(
+                  c_ptr + (wrapped_pos * hidden_dim + h) * element_size,
+                  s_ptr + (h * slice_seq + slice_s) * element_size,
+                  element_size);
+            }
+          }
+        }
+      }
+    } else {
+      // Cache is [..., hidden, seq]
+      if (slice_seq == 1) {
+        const uint8_t* s_ptr_offset =
+            s_ptr + (real_start * hidden_dim * element_size);
+#if defined(__ANDROID__) && defined(__ARM_NEON) && defined(__aarch64__)
+        if (element_size == 1) {
+          int64_t h = 0;
+          for (; h <= hidden_dim - 16; h += 16) {
+            uint8x16_t v = vld1q_u8(s_ptr_offset + h);
+            c_ptr[(h + 0) * cache_seq + wp] = vgetq_lane_u8(v, 0);
+            c_ptr[(h + 1) * cache_seq + wp] = vgetq_lane_u8(v, 1);
+            c_ptr[(h + 2) * cache_seq + wp] = vgetq_lane_u8(v, 2);
+            c_ptr[(h + 3) * cache_seq + wp] = vgetq_lane_u8(v, 3);
+            c_ptr[(h + 4) * cache_seq + wp] = vgetq_lane_u8(v, 4);
+            c_ptr[(h + 5) * cache_seq + wp] = vgetq_lane_u8(v, 5);
+            c_ptr[(h + 6) * cache_seq + wp] = vgetq_lane_u8(v, 6);
+            c_ptr[(h + 7) * cache_seq + wp] = vgetq_lane_u8(v, 7);
+            c_ptr[(h + 8) * cache_seq + wp] = vgetq_lane_u8(v, 8);
+            c_ptr[(h + 9) * cache_seq + wp] = vgetq_lane_u8(v, 9);
+            c_ptr[(h + 10) * cache_seq + wp] = vgetq_lane_u8(v, 10);
+            c_ptr[(h + 11) * cache_seq + wp] = vgetq_lane_u8(v, 11);
+            c_ptr[(h + 12) * cache_seq + wp] = vgetq_lane_u8(v, 12);
+            c_ptr[(h + 13) * cache_seq + wp] = vgetq_lane_u8(v, 13);
+            c_ptr[(h + 14) * cache_seq + wp] = vgetq_lane_u8(v, 14);
+            c_ptr[(h + 15) * cache_seq + wp] = vgetq_lane_u8(v, 15);
+          }
+          for (; h < hidden_dim; ++h) {
+            c_ptr[h * cache_seq + wp] = s_ptr_offset[h];
+          }
+        } else if (element_size == 2) {
+          int64_t h = 0;
+          const uint16_t* s16 = reinterpret_cast<const uint16_t*>(s_ptr_offset);
+          uint16_t* c16 = reinterpret_cast<uint16_t*>(c_ptr);
+          for (; h <= hidden_dim - 8; h += 8) {
+            uint16x8_t v = vld1q_u16(s16 + h);
+            c16[(h + 0) * cache_seq + wp] = vgetq_lane_u16(v, 0);
+            c16[(h + 1) * cache_seq + wp] = vgetq_lane_u16(v, 1);
+            c16[(h + 2) * cache_seq + wp] = vgetq_lane_u16(v, 2);
+            c16[(h + 3) * cache_seq + wp] = vgetq_lane_u16(v, 3);
+            c16[(h + 4) * cache_seq + wp] = vgetq_lane_u16(v, 4);
+            c16[(h + 5) * cache_seq + wp] = vgetq_lane_u16(v, 5);
+            c16[(h + 6) * cache_seq + wp] = vgetq_lane_u16(v, 6);
+            c16[(h + 7) * cache_seq + wp] = vgetq_lane_u16(v, 7);
+          }
+          for (; h < hidden_dim; ++h) {
+            c16[h * cache_seq + wp] = s16[h];
+          }
+        } else if (element_size == 4) {
+          int64_t h = 0;
+          const uint32_t* s32 = reinterpret_cast<const uint32_t*>(s_ptr_offset);
+          uint32_t* c32 = reinterpret_cast<uint32_t*>(c_ptr);
+          for (; h <= hidden_dim - 4; h += 4) {
+            uint32x4_t v = vld1q_u32(s32 + h);
+            c32[(h + 0) * cache_seq + wp] = vgetq_lane_u32(v, 0);
+            c32[(h + 1) * cache_seq + wp] = vgetq_lane_u32(v, 1);
+            c32[(h + 2) * cache_seq + wp] = vgetq_lane_u32(v, 2);
+            c32[(h + 3) * cache_seq + wp] = vgetq_lane_u32(v, 3);
+          }
+          for (; h < hidden_dim; ++h) {
+            c32[h * cache_seq + wp] = s32[h];
+          }
+        } else {
+#endif
+          if (element_size == 4) {
+            const uint32_t* s32 =
+                reinterpret_cast<const uint32_t*>(s_ptr_offset);
+            uint32_t* c32 = reinterpret_cast<uint32_t*>(c_ptr);
+            for (int64_t h = 0; h < hidden_dim; ++h) {
+              c32[h * cache_seq + wp] = s32[h];
+            }
+          } else {
+            for (int64_t h = 0; h < hidden_dim; ++h) {
+              std::memcpy(c_ptr + (h * cache_seq + wp) * element_size,
+                          s_ptr_offset + h * element_size, element_size);
+            }
+          }
+#if defined(__ANDROID__) && defined(__ARM_NEON) && defined(__aarch64__)
+        }
+#endif
+      } else if (g.slice_is_transposed) {
+        int64_t chunk1_seq = std::min(real_len, cache_seq - wp);
+        int64_t chunk2_seq = real_len - chunk1_seq;
+        for (int64_t h = 0; h < hidden_dim; ++h) {
+          std::memcpy(c_ptr + (h * cache_seq + wp) * element_size,
+                      s_ptr + (h * slice_seq + real_start) * element_size,
+                      chunk1_seq * element_size);
+          if (chunk2_seq > 0) {
+            std::memcpy(c_ptr + (h * cache_seq) * element_size,
+                        s_ptr + (h * slice_seq + real_start + chunk1_seq) *
+                                    element_size,
+                        chunk2_seq * element_size);
+          }
+        }
+      } else {
+        if (element_size == 1) {
+          TransposeCopy<uint8_t, true>(c_ptr, s_ptr, real_len, real_start, wp,
+                                       cache_seq, hidden_dim, slice_seq);
+        } else if (element_size == 2) {
+          TransposeCopy<uint16_t, true>(c_ptr, s_ptr, real_len, real_start, wp,
+                                        cache_seq, hidden_dim, slice_seq);
+        } else if (element_size == 4) {
+          TransposeCopy<uint32_t, true>(c_ptr, s_ptr, real_len, real_start, wp,
+                                        cache_seq, hidden_dim, slice_seq);
+        } else {
+          for (int64_t s = 0; s < real_len; ++s) {
+            int64_t wrapped_pos = (wp + s) % cache_seq;
+            int64_t slice_s = real_start + s;
+            for (int64_t h = 0; h < hidden_dim; ++h) {
+              std::memcpy(
+                  c_ptr + (h * cache_seq + wrapped_pos) * element_size,
+                  s_ptr + (slice_s * hidden_dim + h) * element_size,
+                  element_size);
+            }
+          }
+        }
+      }
+    }
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
 absl::Status HWKVCacheUpdate(
     absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>& in_buffers,
     absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>& out_buffers,
@@ -292,75 +545,6 @@ absl::Status HWKVCacheUpdate(
                        ") exceeds cache capacity (", cache_seq, ")"));
     }
 
-    int64_t real_start = 0;
-    int64_t real_len = slice_seq;
-    int64_t start_pos = input_pos_ptr[0];
-
-    if (valid_mask != nullptr) {
-      int64_t mask_offset = pos_num_elements - slice_seq;
-      if (mask_offset < 0) {
-        return absl::InternalError(
-            "slice_seq cannot be larger than pos_num_elements");
-      }
-      const bool* sub_mask = valid_mask + mask_offset;
-      int64_t first_true = -1;
-      int64_t true_count = 0;
-      for (int64_t i = 0; i < slice_seq; ++i) {
-        if (sub_mask[i]) {
-          if (first_true == -1) {
-            first_true = i;
-          }
-          ++true_count;
-        }
-      }
-      if (first_true != -1) {
-        real_start = first_true;
-        real_len = true_count;
-        // NOTE: The current implementation assumes that valid tokens in
-        // `valid_mask` form a contiguous range from `first_true` to
-        // `first_true + true_count - 1`. If `valid_mask` contains
-        // non-contiguous valid entries (e.g., [T, F, T]), the memcpy operations
-        // below will incorrectly copy a contiguous block. This is acceptable
-        // for typical prefill inputs where valid tokens are always contiguous.
-        start_pos = input_pos_ptr[mask_offset + real_start];
-      } else {
-        real_len = 0;
-      }
-    } else {
-      // Without a `valid_mask`, `num_valid_tokens` limits the update to the
-      // first `num_valid_tokens` positions of `input_pos`. For an MTP verify
-      // step these are the input token and the accepted drafts, so the
-      // rejected drafts are not written: with a sliding-window ring buffer, a
-      // rejected draft would overwrite a slot that is still in the window.
-      // The slice holds the last `slice_seq` positions of `input_pos`.
-      const int64_t pos_offset = std::max<int64_t>(
-          0, static_cast<int64_t>(pos_num_elements) - slice_seq);
-      if (slice_seq < pos_num_elements) {
-        start_pos = input_pos_ptr[pos_offset];
-      }
-      if (num_valid_tokens >= 0) {
-        real_len =
-            std::clamp<int64_t>(num_valid_tokens - pos_offset, 0, slice_seq);
-      }
-    }
-
-    if (real_len == 0) {
-      return absl::OkStatus();
-    }
-
-    if (start_pos < 0) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("input_pos must be non-negative: ", start_pos));
-    }
-
-    int64_t wp = is_layer_ringbuffer ? (start_pos % cache_seq) : start_pos;
-
-    if (wp + real_len > cache_seq) {
-      if (!is_layer_ringbuffer) {
-        return absl::OutOfRangeError("KV-cache update out of range");
-      }
-    }
-
     int64_t cache_outer_size = 1;
     for (int i = 0; i < cache_rank - kSliceOuterRank; ++i) {
       cache_outer_size *= cache_dims[i];
@@ -390,168 +574,19 @@ absl::Status HWKVCacheUpdate(
                        " vs expected ", expected_slice_size));
     }
 
-    LITERT_ASSIGN_OR_RETURN(
-        auto cache_lock, ::litert::TensorBufferScopedLock::Create(
-                             cache, ::litert::TensorBuffer::LockMode::kWrite));
-
-    if (cache_lock.second == nullptr || slice_ptr == nullptr) {
-      return absl::InternalError(
-          "Failed to lock cache or slice pointer is null");
-    }
-
-    uint8_t* cache_ptr = static_cast<uint8_t*>(cache_lock.second);
-    const uint8_t* s_ptr_base = static_cast<const uint8_t*>(slice_ptr);
-
-    bool cache_is_transposed = (cache_seq_dim == cache_rank - 1);
-    bool slice_is_transposed = (slice_seq_dim == slice_rank - 1);
-
-    for (int64_t o = 0; o < cache_outer_size; ++o) {
-      uint8_t* c_ptr = cache_ptr + o * (cache_seq * hidden_dim * element_size);
-      const uint8_t* s_ptr =
-          s_ptr_base + o * (slice_seq * hidden_dim * element_size);
-
-      if (!cache_is_transposed) {
-        if (!slice_is_transposed || slice_seq == 1) {
-          // Cache is [..., seq, hidden], Slice is [..., seq, hidden] (or seq=1)
-          int64_t chunk1_seq = std::min(real_len, cache_seq - wp);
-          int64_t chunk2_seq = real_len - chunk1_seq;
-          const uint8_t* s_ptr_offset =
-              s_ptr + (real_start * hidden_dim * element_size);
-          std::memcpy(c_ptr + (wp * hidden_dim * element_size), s_ptr_offset,
-                      chunk1_seq * hidden_dim * element_size);
-          if (chunk2_seq > 0) {
-            std::memcpy(c_ptr,
-                        s_ptr_offset + (chunk1_seq * hidden_dim * element_size),
-                        chunk2_seq * hidden_dim * element_size);
-          }
-        } else {
-          // Cache is [..., seq, hidden], Slice is [..., hidden, seq]
-          if (element_size == 1) {
-            TransposeCopy<uint8_t, false>(c_ptr, s_ptr, real_len, real_start,
-                                          wp, cache_seq, hidden_dim, slice_seq);
-          } else if (element_size == 2) {
-            TransposeCopy<uint16_t, false>(c_ptr, s_ptr, real_len, real_start,
-                                           wp, cache_seq, hidden_dim,
-                                           slice_seq);
-          } else if (element_size == 4) {
-            TransposeCopy<uint32_t, false>(c_ptr, s_ptr, real_len, real_start,
-                                           wp, cache_seq, hidden_dim,
-                                           slice_seq);
-          } else {
-            // Slow fallback
-            for (int64_t s = 0; s < real_len; ++s) {
-              int64_t wrapped_pos = (wp + s) % cache_seq;
-              int64_t slice_s = real_start + s;
-              for (int64_t h = 0; h < hidden_dim; ++h) {
-                std::memcpy(
-                    c_ptr + (wrapped_pos * hidden_dim + h) * element_size,
-                    s_ptr + (h * slice_seq + slice_s) * element_size,
-                    element_size);
-              }
-            }
-          }
-        }
-      } else {
-        // Cache is [..., hidden, seq]
-        if ((!slice_is_transposed && real_len == 1) || slice_seq == 1) {
-          const uint8_t* s_ptr_offset =
-              s_ptr + (real_start * hidden_dim * element_size);
-#if defined(__ANDROID__) && defined(__ARM_NEON) && defined(__aarch64__)
-          if (element_size == 1) {
-            int64_t h = 0;
-            for (; h <= hidden_dim - 16; h += 16) {
-              uint8x16_t v = vld1q_u8(s_ptr_offset + h);
-              c_ptr[(h + 0) * cache_seq + wp] = vgetq_lane_u8(v, 0);
-              c_ptr[(h + 1) * cache_seq + wp] = vgetq_lane_u8(v, 1);
-              c_ptr[(h + 2) * cache_seq + wp] = vgetq_lane_u8(v, 2);
-              c_ptr[(h + 3) * cache_seq + wp] = vgetq_lane_u8(v, 3);
-              c_ptr[(h + 4) * cache_seq + wp] = vgetq_lane_u8(v, 4);
-              c_ptr[(h + 5) * cache_seq + wp] = vgetq_lane_u8(v, 5);
-              c_ptr[(h + 6) * cache_seq + wp] = vgetq_lane_u8(v, 6);
-              c_ptr[(h + 7) * cache_seq + wp] = vgetq_lane_u8(v, 7);
-              c_ptr[(h + 8) * cache_seq + wp] = vgetq_lane_u8(v, 8);
-              c_ptr[(h + 9) * cache_seq + wp] = vgetq_lane_u8(v, 9);
-              c_ptr[(h + 10) * cache_seq + wp] = vgetq_lane_u8(v, 10);
-              c_ptr[(h + 11) * cache_seq + wp] = vgetq_lane_u8(v, 11);
-              c_ptr[(h + 12) * cache_seq + wp] = vgetq_lane_u8(v, 12);
-              c_ptr[(h + 13) * cache_seq + wp] = vgetq_lane_u8(v, 13);
-              c_ptr[(h + 14) * cache_seq + wp] = vgetq_lane_u8(v, 14);
-              c_ptr[(h + 15) * cache_seq + wp] = vgetq_lane_u8(v, 15);
-            }
-            for (; h < hidden_dim; ++h) {
-              c_ptr[h * cache_seq + wp] = s_ptr_offset[h];
-            }
-          } else if (element_size == 2) {
-            int64_t h = 0;
-            const uint16_t* s_ptr16 =
-                reinterpret_cast<const uint16_t*>(s_ptr_offset);
-            uint16_t* c_ptr16 = reinterpret_cast<uint16_t*>(c_ptr);
-            for (; h <= hidden_dim - 8; h += 8) {
-              uint16x8_t v = vld1q_u16(s_ptr16 + h);
-              c_ptr16[(h + 0) * cache_seq + wp] = vgetq_lane_u16(v, 0);
-              c_ptr16[(h + 1) * cache_seq + wp] = vgetq_lane_u16(v, 1);
-              c_ptr16[(h + 2) * cache_seq + wp] = vgetq_lane_u16(v, 2);
-              c_ptr16[(h + 3) * cache_seq + wp] = vgetq_lane_u16(v, 3);
-              c_ptr16[(h + 4) * cache_seq + wp] = vgetq_lane_u16(v, 4);
-              c_ptr16[(h + 5) * cache_seq + wp] = vgetq_lane_u16(v, 5);
-              c_ptr16[(h + 6) * cache_seq + wp] = vgetq_lane_u16(v, 6);
-              c_ptr16[(h + 7) * cache_seq + wp] = vgetq_lane_u16(v, 7);
-            }
-            for (; h < hidden_dim; ++h) {
-              c_ptr16[h * cache_seq + wp] = s_ptr16[h];
-            }
-          } else {
-#endif
-            for (int64_t h = 0; h < hidden_dim; ++h) {
-              std::memcpy(c_ptr + (h * cache_seq + wp) * element_size,
-                          s_ptr_offset + h * element_size, element_size);
-            }
-#if defined(__ANDROID__) && defined(__ARM_NEON) && defined(__aarch64__)
-          }
-#endif
-        } else if (slice_is_transposed) {
-          // Cache is [..., hidden, seq], Slice is [..., hidden, seq]
-          int64_t chunk1_seq = std::min(real_len, cache_seq - wp);
-          int64_t chunk2_seq = real_len - chunk1_seq;
-          for (int64_t h = 0; h < hidden_dim; ++h) {
-            std::memcpy(c_ptr + (h * cache_seq + wp) * element_size,
-                        s_ptr + (h * slice_seq + real_start) * element_size,
-                        chunk1_seq * element_size);
-            if (chunk2_seq > 0) {
-              std::memcpy(c_ptr + (h * cache_seq) * element_size,
-                          s_ptr + (h * slice_seq + real_start + chunk1_seq) *
-                                      element_size,
-                          chunk2_seq * element_size);
-            }
-          }
-        } else {
-          // Cache is [..., hidden, seq], Slice is [..., seq, hidden]
-          if (element_size == 1) {
-            TransposeCopy<uint8_t, true>(c_ptr, s_ptr, real_len, real_start, wp,
-                                         cache_seq, hidden_dim, slice_seq);
-          } else if (element_size == 2) {
-            TransposeCopy<uint16_t, true>(c_ptr, s_ptr, real_len, real_start,
-                                          wp, cache_seq, hidden_dim, slice_seq);
-          } else if (element_size == 4) {
-            TransposeCopy<uint32_t, true>(c_ptr, s_ptr, real_len, real_start,
-                                          wp, cache_seq, hidden_dim, slice_seq);
-          } else {
-            // Slow fallback
-            for (int64_t s = 0; s < real_len; ++s) {
-              int64_t wrapped_pos = (wp + s) % cache_seq;
-              int64_t slice_s = real_start + s;
-              for (int64_t h = 0; h < hidden_dim; ++h) {
-                std::memcpy(
-                    c_ptr + (h * cache_seq + wrapped_pos) * element_size,
-                    s_ptr + (slice_s * hidden_dim + h) * element_size,
-                    element_size);
-              }
-            }
-          }
-        }
-      }
-    }
-    return absl::OkStatus();
+    ScatterGeometry geom{
+        .element_size = element_size,
+        .outer_size = cache_outer_size,
+        .cache_seq = cache_seq,
+        .hidden_dim = hidden_dim,
+        .slice_seq = slice_seq,
+        .cache_is_transposed = (cache_seq_dim == cache_rank - 1),
+        .slice_is_transposed = (slice_seq_dim == slice_rank - 1),
+        .is_layer_ringbuffer = is_layer_ringbuffer,
+    };
+    return ScatterSliceIntoCache(cache, slice_ptr, geom, input_pos_ptr,
+                                 pos_num_elements, valid_mask,
+                                 num_valid_tokens);
   };
 
   std::vector<float> dequantized_slice_scratch;
@@ -954,11 +989,288 @@ absl::Status NpuKVCache::SetDecodePosition(int32_t step) {
   return absl::OkStatus();
 }
 
+absl::Status NpuKVCache::BuildStagePlan(
+    absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>& in_buffers,
+    absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>& out_buffers,
+    StageUpdatePlan& plan) {
+  plan.initialized = false;
+  plan.input_pos = nullptr;
+  plan.pos_num_elements = 0;
+  plan.valid_mask = nullptr;
+  plan.kv_entries.clear();
+  plan.copy_entries.clear();
+
+  constexpr absl::string_view kInputPos = "input_pos";
+  constexpr absl::string_view kValidMask = "valid_mask";
+  if (!in_buffers.contains(kInputPos)) {
+    return absl::InvalidArgumentError("Missing input_pos buffer");
+  }
+  plan.input_pos = &in_buffers.at(kInputPos);
+  LITERT_ASSIGN_OR_RETURN(auto pos_type, plan.input_pos->TensorType());
+  if (pos_type.ElementType() != ::litert::ElementType::Int32) {
+    return absl::InvalidArgumentError("input_pos must be Int32 type");
+  }
+  LITERT_ASSIGN_OR_RETURN(plan.pos_num_elements,
+                          pos_type.Layout().NumElements());
+  if (plan.pos_num_elements == 0) {
+    return absl::InvalidArgumentError("input_pos cannot be empty");
+  }
+  if (in_buffers.contains(kValidMask)) {
+    plan.valid_mask = &in_buffers.at(kValidMask);
+    LITERT_ASSIGN_OR_RETURN(auto vm_type, plan.valid_mask->TensorType());
+    if (vm_type.ElementType() != ::litert::ElementType::Bool) {
+      return absl::InvalidArgumentError("valid_mask must be Bool type");
+    }
+  }
+
+  const auto* info_map = &layout_->kv_cache_buffers;
+  const bool enable_ringbuffer = layout_->uses_ringbuffer;
+
+  auto add_kv_entry = [&](::litert::TensorBuffer& in_cache,
+                          ::litert::TensorBuffer* out_cache,
+                          const ::litert::TensorBuffer& slice,
+                          absl::string_view cache_name,
+                          absl::string_view slice_name) -> absl::Status {
+    LITERT_ASSIGN_OR_RETURN(auto cache_type, in_cache.TensorType());
+    LITERT_ASSIGN_OR_RETURN(auto slice_type, slice.TensorType());
+    const int cache_rank = cache_type.Layout().Rank();
+    const int slice_rank = slice_type.Layout().Rank();
+    if (cache_rank < 2 || slice_rank < 2) {
+      return absl::InvalidArgumentError("Cache and slice must have rank >= 2");
+    }
+    bool dequant_int16 = false;
+    float scale = 1.0f;
+    int64_t zero_point = 0;
+    if (cache_type.ElementType() != slice_type.ElementType()) {
+      if (cache_type.ElementType() == ::litert::ElementType::Float32 &&
+          slice_type.ElementType() == ::litert::ElementType::Int16) {
+        dequant_int16 = true;
+        if (auto qit = kv_quant_params_.find(slice_name);
+            qit != kv_quant_params_.end()) {
+          scale = qit->second.scale;
+          zero_point = qit->second.zero_point;
+        }
+      } else {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Unsupported type mismatch for ", cache_name, " vs ", slice_name));
+      }
+    }
+    auto byte_width = ::litert::GetByteWidth(cache_type.ElementType());
+    if (!byte_width.has_value()) {
+      return absl::InvalidArgumentError("Unsupported cache element type");
+    }
+    const size_t element_size = byte_width->NumBytes();
+    LITERT_ASSIGN_OR_RETURN(size_t cache_num_elems,
+                            cache_type.Layout().NumElements());
+    LITERT_ASSIGN_OR_RETURN(size_t slice_num_elems,
+                            slice_type.Layout().NumElements());
+    if (cache_num_elems == 0) {
+      return absl::InvalidArgumentError("Cache layout has 0 elements");
+    }
+    auto cache_dims = cache_type.Layout().Dimensions();
+    auto slice_dims = slice_type.Layout().Dimensions();
+    auto cit = info_map->find(cache_name);
+    if (cit == info_map->end() || cit->second.sequence_axis < 0 ||
+        cit->second.sequence_axis >= cache_rank) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Missing or invalid buffer info for cache buffer: ", cache_name));
+    }
+    const int cache_seq_dim = cit->second.sequence_axis;
+    const int64_t cache_seq = cache_dims[cache_seq_dim];
+    const int hidden_dim_axis =
+        (cache_seq_dim == cache_rank - 1) ? cache_rank - 2 : cache_rank - 1;
+    const int64_t hidden_dim = cache_dims[hidden_dim_axis];
+    const bool is_layer_ringbuffer = cit->second.is_local || enable_ringbuffer;
+
+    auto sit = info_map->find(slice_name);
+    if (sit == info_map->end() || sit->second.sequence_axis < 0 ||
+        sit->second.sequence_axis >= slice_rank) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Missing or invalid buffer info for slice buffer: ", slice_name));
+    }
+    const int slice_seq_dim = sit->second.sequence_axis;
+    const int64_t slice_seq = slice_dims[slice_seq_dim];
+    if (slice_seq > cache_seq) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Slice sequence length (", slice_seq,
+                       ") exceeds cache capacity (", cache_seq, ")"));
+    }
+    int64_t cache_outer = 1;
+    for (int i = 0; i < cache_rank - 2; ++i) cache_outer *= cache_dims[i];
+    int64_t slice_outer = 1;
+    for (int i = 0; i < slice_rank - 2; ++i) slice_outer *= slice_dims[i];
+    if (cache_outer != slice_outer) {
+      return absl::InvalidArgumentError("Cache and slice outer sizes mismatch");
+    }
+    LITERT_ASSIGN_OR_RETURN(size_t cache_bytes, in_cache.Size());
+    LITERT_ASSIGN_OR_RETURN(size_t slice_bytes, slice.Size());
+    const size_t expected_cache_bytes =
+        cache_outer * cache_seq * hidden_dim * element_size;
+    const size_t expected_slice_bytes =
+        slice_outer * slice_seq * hidden_dim *
+        (dequant_int16 ? sizeof(int16_t) : element_size);
+    if (cache_bytes < expected_cache_bytes ||
+        slice_bytes < expected_slice_bytes) {
+      return absl::InvalidArgumentError("Cache or slice buffer too small");
+    }
+
+    KVUpdateEntry entry;
+    entry.in_cache = &in_cache;
+    entry.out_cache =
+        (out_cache != nullptr && out_cache->Get() != in_cache.Get()) ? out_cache
+                                                                     : nullptr;
+    entry.slice = &slice;
+    entry.element_size = element_size;
+    entry.slice_num_elements = slice_num_elems;
+    entry.outer_size = cache_outer;
+    entry.cache_seq = cache_seq;
+    entry.hidden_dim = hidden_dim;
+    entry.slice_seq = slice_seq;
+    entry.cache_is_transposed = (cache_seq_dim == cache_rank - 1);
+    entry.slice_is_transposed = (slice_seq_dim == slice_rank - 1);
+    entry.is_layer_ringbuffer = is_layer_ringbuffer;
+    entry.dequant_int16_to_fp32 = dequant_int16;
+    entry.scale = scale;
+    entry.zero_point = zero_point;
+    plan.kv_entries.push_back(entry);
+    return absl::OkStatus();
+  };
+
+  for (const auto& [name, buffer] : in_buffers) {
+    if (name.starts_with("kv_cache_k_")) {
+      int layer_id = std::stoi(std::string(name).substr(11));
+      char v_cache_name[32], k_slice_name[32], v_slice_name[32];
+      snprintf(v_cache_name, sizeof(v_cache_name), "kv_cache_v_%d", layer_id);
+      snprintf(k_slice_name, sizeof(k_slice_name), "kv_slice_k_%d", layer_id);
+      snprintf(v_slice_name, sizeof(v_slice_name), "kv_slice_v_%d", layer_id);
+      if (!in_buffers.contains(v_cache_name) ||
+          !in_buffers.contains(k_slice_name) ||
+          !in_buffers.contains(v_slice_name)) {
+        return absl::FailedPreconditionError(absl::StrCat(
+            "Missing matching KV cache/slice buffers for layer ", layer_id));
+      }
+      auto& in_k = in_buffers.at(name);
+      auto& in_v = in_buffers.at(v_cache_name);
+      auto* out_k = out_buffers.contains(name) ? &out_buffers.at(name) : nullptr;
+      auto* out_v = out_buffers.contains(v_cache_name)
+                        ? &out_buffers.at(v_cache_name)
+                        : nullptr;
+      LITERT_RETURN_IF_ERROR(add_kv_entry(
+          in_k, out_k, in_buffers.at(k_slice_name), name, k_slice_name));
+      LITERT_RETURN_IF_ERROR(add_kv_entry(in_v, out_v,
+                                          in_buffers.at(v_slice_name),
+                                          v_cache_name, v_slice_name));
+    } else if (name.starts_with("kv_cache_c_")) {
+      int layer_id = std::stoi(std::string(name).substr(11));
+      char c_slice_name[32];
+      snprintf(c_slice_name, sizeof(c_slice_name), "kv_slice_c_%d", layer_id);
+      if (!in_buffers.contains(c_slice_name)) {
+        return absl::FailedPreconditionError(absl::StrCat(
+            "Missing matching C slice buffer for layer ", layer_id));
+      }
+      auto& in_c = in_buffers.at(name);
+      const auto& c_slice = in_buffers.at(c_slice_name);
+      LITERT_ASSIGN_OR_RETURN(size_t dest_bytes, in_c.Size());
+      LITERT_ASSIGN_OR_RETURN(size_t src_bytes, c_slice.Size());
+      if (dest_bytes != src_bytes) {
+        return absl::InvalidArgumentError("Buffer size mismatch for copy");
+      }
+      auto* out_c = out_buffers.contains(name) ? &out_buffers.at(name) : nullptr;
+      plan.copy_entries.push_back(
+          {&in_c, (out_c && out_c->Get() != in_c.Get()) ? out_c : nullptr,
+           &c_slice, dest_bytes});
+    }
+  }
+  plan.initialized = true;
+  return absl::OkStatus();
+}
+
+absl::Status NpuKVCache::RunCachedHWUpdate(StageUpdatePlan& plan,
+                                           int num_valid_tokens) {
+  LITERT_ASSIGN_OR_RETURN(
+      auto pos_lock, ::litert::TensorBufferScopedLock::Create(
+                         *plan.input_pos,
+                         ::litert::TensorBuffer::LockMode::kRead));
+  const int32_t* input_pos_ptr = static_cast<const int32_t*>(pos_lock.second);
+
+  const bool* valid_mask = nullptr;
+  std::optional<::litert::TensorBufferScopedLock> valid_mask_lock;
+  if (plan.valid_mask != nullptr) {
+    LITERT_ASSIGN_OR_RETURN(
+        auto lock,
+        ::litert::TensorBufferScopedLock::Create(
+            *plan.valid_mask, ::litert::TensorBuffer::LockMode::kRead));
+    valid_mask = static_cast<const bool*>(lock.second);
+    valid_mask_lock.emplace(std::move(lock.first));
+  }
+
+  for (const auto& e : plan.kv_entries) {
+    LITERT_ASSIGN_OR_RETURN(
+        auto slice_lock,
+        ::litert::TensorBufferScopedLock::Create(
+            const_cast<::litert::TensorBuffer&>(*e.slice),
+            ::litert::TensorBuffer::LockMode::kRead));
+    const void* src_ptr = slice_lock.second;
+    if (e.dequant_int16_to_fp32) {
+      dequant_scratch_.resize(e.slice_num_elements);
+      const int16_t* src = static_cast<const int16_t*>(src_ptr);
+      for (size_t i = 0; i < e.slice_num_elements; ++i) {
+        dequant_scratch_[i] =
+            (static_cast<float>(src[i]) - e.zero_point) * e.scale;
+      }
+      src_ptr = dequant_scratch_.data();
+    }
+    const ScatterGeometry geom{
+        .element_size = e.element_size,
+        .outer_size = e.outer_size,
+        .cache_seq = e.cache_seq,
+        .hidden_dim = e.hidden_dim,
+        .slice_seq = e.slice_seq,
+        .cache_is_transposed = e.cache_is_transposed,
+        .slice_is_transposed = e.slice_is_transposed,
+        .is_layer_ringbuffer = e.is_layer_ringbuffer,
+    };
+    LITERT_RETURN_IF_ERROR(ScatterSliceIntoCache(
+        *e.in_cache, src_ptr, geom, input_pos_ptr, plan.pos_num_elements,
+        valid_mask, num_valid_tokens));
+    if (e.out_cache != nullptr) {
+      LITERT_RETURN_IF_ERROR(ScatterSliceIntoCache(
+          *e.out_cache, src_ptr, geom, input_pos_ptr, plan.pos_num_elements,
+          valid_mask, num_valid_tokens));
+    }
+  }
+
+  for (const auto& c : plan.copy_entries) {
+    LITERT_ASSIGN_OR_RETURN(
+        auto src_lock,
+        ::litert::TensorBufferScopedLock::Create(
+            *c.slice, ::litert::TensorBuffer::LockMode::kRead));
+    {
+      LITERT_ASSIGN_OR_RETURN(
+          auto dst_lock,
+          ::litert::TensorBufferScopedLock::Create(
+              *c.in_cache, ::litert::TensorBuffer::LockMode::kWrite));
+      std::memcpy(dst_lock.second, src_lock.second, c.bytes);
+    }
+    if (c.out_cache != nullptr) {
+      LITERT_ASSIGN_OR_RETURN(
+          auto dst_lock,
+          ::litert::TensorBufferScopedLock::Create(
+              *c.out_cache, ::litert::TensorBuffer::LockMode::kWrite));
+      std::memcpy(dst_lock.second, src_lock.second, c.bytes);
+    }
+  }
+  return absl::OkStatus();
+}
+
 absl::Status NpuKVCache::RunPrefill(absl::string_view signature) {
   if (method_ == KVCacheUpdateMethod::kWH) {
-    return HWKVCacheUpdate(cache_update_context_.prefill_input_buffers,
-                           cache_update_context_.prefill_output_buffers,
-                           layout_, kv_quant_params_);
+    if (!prefill_plan_.initialized) {
+      LITERT_RETURN_IF_ERROR(BuildStagePlan(
+          cache_update_context_.prefill_input_buffers,
+          cache_update_context_.prefill_output_buffers, prefill_plan_));
+    }
+    return RunCachedHWUpdate(prefill_plan_);
   }
   absl::string_view sig =
       signature.empty() ? kPrefillCacheUpdateBase : signature;
@@ -972,9 +1284,12 @@ absl::Status NpuKVCache::RunPrefill(absl::string_view signature) {
 
 absl::Status NpuKVCache::RunDecode(absl::string_view signature) {
   if (method_ == KVCacheUpdateMethod::kWH) {
-    return HWKVCacheUpdate(cache_update_context_.decode_input_buffers,
-                           cache_update_context_.decode_output_buffers, layout_,
-                           kv_quant_params_);
+    if (!decode_plan_.initialized) {
+      LITERT_RETURN_IF_ERROR(BuildStagePlan(
+          cache_update_context_.decode_input_buffers,
+          cache_update_context_.decode_output_buffers, decode_plan_));
+    }
+    return RunCachedHWUpdate(decode_plan_);
   }
   absl::string_view sig =
       signature.empty() ? CacheUpdateSignatures::kDecodeCacheUpdate : signature;
@@ -1039,9 +1354,12 @@ absl::Status NpuKVCache::CommitVerifiedKVCache(int start_step,
   }
   LITERT_RETURN_IF_ERROR(SetVerifyPos(start_step, num_valid_tokens));
   if (method_ == KVCacheUpdateMethod::kWH) {
-    return HWKVCacheUpdate(cache_update_context_.verify_input_buffers,
-                           cache_update_context_.verify_output_buffers, layout_,
-                           kv_quant_params_, num_valid_tokens);
+    if (!verify_plan_.initialized) {
+      LITERT_RETURN_IF_ERROR(BuildStagePlan(
+          cache_update_context_.verify_input_buffers,
+          cache_update_context_.verify_output_buffers, verify_plan_));
+    }
+    return RunCachedHWUpdate(verify_plan_, num_valid_tokens);
   }
   absl::string_view sig =
       signature.empty() ? CacheUpdateSignatures::kVerifyCacheUpdate : signature;
@@ -1221,6 +1539,7 @@ absl::Status NpuKVCache::UpdateKVCacheBuffers(
         decode_output_kv_cache_slice_buffers,
     const absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>&
         verify_output_kv_cache_slice_buffers) {
+  InvalidateStagePlans();
   for (const auto& [name, buf] : input_kv_cache_buffers) {
     if (cache_update_context_.prefill_input_buffers.contains(name)) {
       LITERT_ASSIGN_OR_RETURN(cache_update_context_.prefill_input_buffers[name],
