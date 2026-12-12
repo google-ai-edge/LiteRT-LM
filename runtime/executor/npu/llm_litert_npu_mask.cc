@@ -53,6 +53,17 @@ bool IsVisionToken(absl::Span<const int> token_ids, int64_t index) {
 // valid_val: value for "unmasked" (127 for i8, 0 for i16).
 // masked_val: value for "masked" (-128 for i8, -32767 for i16).
 template <typename T>
+inline void FillRange(T* dst, int64_t count, T value) {
+  if (count <= 0) return;
+  if constexpr (sizeof(T) == 1) {
+    std::memset(dst, static_cast<unsigned char>(value),
+                static_cast<size_t>(count));
+  } else {
+    std::fill_n(dst, static_cast<size_t>(count), value);
+  }
+}
+
+template <typename T>
 void FillMasksInternal(T* mask_local, T* mask_global, int64_t seq_q,
                        int64_t seq_k, int32_t time_step,
                        const int32_t* input_tokens, int64_t input_tokens_size,
@@ -90,63 +101,62 @@ void FillMasksInternal(T* mask_local, T* mask_global, int64_t seq_q,
     }
   }
   const int64_t batch_size = has_batch_suffix ? seq_q : 0;
+  // KV Cache Part (indices 0 to capacity-1):
+  // For Regular: valid if k < time_step.
+  // For MTP: valid if k <= time_step.
+  const int64_t kv_valid_limit =
+      has_batch_suffix ? static_cast<int64_t>(time_step)
+                       : (static_cast<int64_t>(time_step) + 1);
+  const int64_t kv_valid_end =
+      std::clamp<int64_t>(kv_valid_limit, 0, kv_cache_capacity);
+  const int64_t local_window_size =
+      (sliding_window_size > 0) ? sliding_window_size : kv_cache_capacity;
+  const int64_t suffix_len = seq_k - kv_cache_capacity;
 
-  // Initialize with masked value (performance: memset if i8).
-  if (sizeof(T) == 1) {
-    if (mask_local) std::memset(mask_local, (int)masked_val, seq_q * seq_k);
-    if (mask_global) std::memset(mask_global, (int)masked_val, seq_q * seq_k);
-  } else {
-    for (int64_t i = 0; i < seq_q * seq_k; ++i) {
-      if (mask_local) mask_local[i] = masked_val;
-      if (mask_global) mask_global[i] = masked_val;
-    }
-  }
-
-  // Fill valid regions.
+  // Fill each row in a single pass over disjoint contiguous ranges (no
+  // full-buffer pre-fill followed by overwrite).
   for (int64_t q = 0; q < seq_q; ++q) {
-    // effective_pos is the position of the query token in the sequence.
-    const int64_t effective_pos = time_step + q;
+    const int64_t effective_pos = static_cast<int64_t>(time_step) + q;
     T* local_row = mask_local ? mask_local + (q * seq_k) : nullptr;
     T* global_row = mask_global ? mask_global + (q * seq_k) : nullptr;
 
-    // KV Cache Part (indices 0 to capacity-1)
-    // For Regular: valid if k < time_step.
-    // For MTP: valid if k <= time_step.
-    const int64_t kv_valid_limit =
-        has_batch_suffix ? time_step : (time_step + 1);
-    const int64_t local_window_size =
-        (sliding_window_size > 0) ? sliding_window_size : kv_cache_capacity;
-    for (int64_t k = 0; k < std::min(kv_valid_limit, kv_cache_capacity); ++k) {
-      if (global_row) global_row[k] = valid_val;
-      // Sliding window (local_window_size tokens).
-      if (local_row && k >= effective_pos - (local_window_size - 1)) {
-        local_row[k] = valid_val;
+    if (global_row) {
+      FillRange(global_row, kv_valid_end, valid_val);
+      FillRange(global_row + kv_valid_end, kv_cache_capacity - kv_valid_end,
+                masked_val);
+      if (suffix_len > 0) {
+        FillRange(global_row + kv_cache_capacity, suffix_len, masked_val);
+      }
+    }
+    if (local_row) {
+      const int64_t win_start = std::clamp<int64_t>(
+          effective_pos - (local_window_size - 1), 0, kv_valid_end);
+      FillRange(local_row, win_start, masked_val);
+      FillRange(local_row + win_start, kv_valid_end - win_start, valid_val);
+      FillRange(local_row + kv_valid_end, kv_cache_capacity - kv_valid_end,
+                masked_val);
+      if (suffix_len > 0) {
+        FillRange(local_row + kv_cache_capacity, suffix_len, masked_val);
       }
     }
 
     // Batch/Draft Part (indices capacity to seq_k-1)
     if (has_batch_suffix) {
-      for (int64_t k_rel = 0; k_rel < batch_size; ++k_rel) {
-        int64_t k = kv_cache_capacity + k_rel;
-        if (k >= seq_k) break;
-        // Causal + Validity check (for verify_mask).
+      const int64_t max_k_rel =
+          std::min<int64_t>(q + 1, std::min(batch_size, suffix_len));
+      for (int64_t k_rel = 0; k_rel < max_k_rel; ++k_rel) {
         bool is_valid = true;
         if (valid_mask != nullptr) {
           if (k_rel < valid_mask_size) {
             is_valid = valid_mask[k_rel];
-          } else {
-            is_valid = true;
           }
         } else if (input_tokens != nullptr) {
-          if (seq_q > 1) {
-            if (k_rel < input_tokens_size) {
-              is_valid = (input_tokens[k_rel] != -1);
-            }
-          } else {
-            is_valid = true;
+          if (seq_q > 1 && k_rel < input_tokens_size) {
+            is_valid = (input_tokens[k_rel] != -1);
           }
         }
-        if (k_rel <= q && is_valid) {
+        if (is_valid) {
+          const int64_t k = kv_cache_capacity + k_rel;
           if (global_row) global_row[k] = valid_val;
           if (local_row)
             local_row[k] = valid_val;  // Current batch is always in window.
@@ -204,51 +214,65 @@ void FillMaskSingle(T* mask, int64_t seq_q, int64_t seq_k, int32_t time_step,
       is_drafter ? (static_cast<int64_t>(time_step) + 1)
                  : static_cast<int64_t>(time_step);
 
-  // Start out by attending to no tokens.
-  if (sizeof(T) == 1) {
-    std::memset(mask, (int)masked_val, seq_q * seq_k);
-  } else {
-    for (int64_t i = 0; i < seq_q * seq_k; ++i) {
-      mask[i] = masked_val;
-    }
-  }
+  const int64_t cache_cols = std::clamp<int64_t>(capacity, 0, seq_k);
+  const int64_t suffix_cols = seq_k - cache_cols;
+  const int64_t non_ring_valid_end =
+      std::clamp<int64_t>(kv_valid_limit, 0, cache_cols);
 
   for (int64_t q = 0; q < seq_q; ++q) {
-    const int64_t logical_pos = time_step + q;
+    const int64_t logical_pos = static_cast<int64_t>(time_step) + q;
     T* row = mask + (q * seq_k);
 
-    // Fill in the mask for historical tokens stored in the KV cache.
+    // Fill in the mask for historical tokens stored in the KV cache in a single
+    // pass over contiguous ranges (eliminating per-element modulo in ring
+    // buffers and full-buffer double writes).
     if (uses_ringbuffer) {
-      for (int64_t k = 0; k < capacity; ++k) {
-        // t_k is the logical token index (the token's absolute position in the
-        // sequence, e.g., token 1050), whereas k is the physical slot in the
-        // circular cache buffer (bounded by capacity, e.g., 0-511). We need
-        // the logical index to check if the token falls within the attention
-        // window.
-        //
-        // Before the cache is full, tokens are written sequentially, so
-        // physical index k maps directly to logical token k.
-        int64_t t_k = k;
-        if (kv_valid_limit >= capacity && capacity > 0) {
-          // 'age' is how many steps ago the token in slot k was written.
-          // age = 0 means it was written at kv_valid_limit - 1 (the most recent
-          // cached token).
-          // age = capacity - 1 means it is the oldest token still in the cache.
-          int64_t age = (kv_valid_limit - 1 - k + capacity) % capacity;
-          t_k = kv_valid_limit - 1 - age;
-        }
-        // Ensure the token is a valid cached token and falls within the
-        // sliding window constraint.
-        if (t_k >= 0 && t_k < kv_valid_limit &&
-            t_k >= logical_pos - window_size + 1) {
-          row[k] = valid_val;
+      if (cache_cols > 0) {
+        if (kv_valid_limit < capacity) {
+          const int64_t t_start = std::clamp<int64_t>(
+              logical_pos - window_size + 1, 0, non_ring_valid_end);
+          FillRange(row, t_start, masked_val);
+          FillRange(row + t_start, non_ring_valid_end - t_start, valid_val);
+          FillRange(row + non_ring_valid_end, cache_cols - non_ring_valid_end,
+                    masked_val);
+        } else {
+          // Physical slots [0, capacity) hold logical tokens
+          // [kv_valid_limit - capacity, kv_valid_limit - 1], with logical token
+          // t stored at slot (t % capacity).
+          const int64_t t_start = std::max<int64_t>(
+              kv_valid_limit - capacity, logical_pos - window_size + 1);
+          const int64_t t_end = kv_valid_limit - 1;
+          if (t_start > t_end) {
+            FillRange(row, cache_cols, masked_val);
+          } else if (t_end - t_start + 1 >= capacity) {
+            FillRange(row, cache_cols, valid_val);
+          } else {
+            const int64_t p_start = t_start % capacity;
+            const int64_t p_end = t_end % capacity;
+            if (p_start <= p_end) {
+              const int64_t s = std::min(p_start, cache_cols);
+              const int64_t e = std::min(p_end + 1, cache_cols);
+              FillRange(row, s, masked_val);
+              FillRange(row + s, e - s, valid_val);
+              FillRange(row + e, cache_cols - e, masked_val);
+            } else {
+              const int64_t e1 = std::min(p_end + 1, cache_cols);
+              const int64_t s2 = std::min(p_start, cache_cols);
+              FillRange(row, e1, valid_val);
+              FillRange(row + e1, s2 - e1, masked_val);
+              FillRange(row + s2, cache_cols - s2, valid_val);
+            }
+          }
         }
       }
     } else {
-      for (int64_t k = 0; k < std::min<int64_t>(kv_valid_limit, capacity);
-           ++k) {
-        row[k] = valid_val;
-      }
+      FillRange(row, non_ring_valid_end, valid_val);
+      FillRange(row + non_ring_valid_end, cache_cols - non_ring_valid_end,
+                masked_val);
+    }
+
+    if (suffix_cols > 0) {
+      FillRange(row + cache_cols, suffix_cols, masked_val);
     }
 
     if (batch_size == 0) {
