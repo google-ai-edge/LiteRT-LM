@@ -181,7 +181,7 @@ absl::Status HWKVCacheUpdate(
     absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>& out_buffers,
     const NpuGraphLayout* layout,
     const absl::flat_hash_map<absl::string_view, HWQuantParams>& quant_params,
-    int num_valid_tokens) {
+    int num_valid_tokens, bool skip_conv_state_copy) {
   RET_CHECK(layout != nullptr) << "layout must not be null";
   const auto* info_map = &layout->kv_cache_buffers;
   bool enable_ringbuffer = layout->uses_ringbuffer;
@@ -697,27 +697,29 @@ absl::Status HWKVCacheUpdate(
     }
   }
 
-  // Update C caches if exists.
-  for (const auto& [name, buffer] : in_buffers) {
-    if (name.starts_with("kv_cache_c_")) {
-      int layer_id = std::stoi(std::string(name).substr(11));
-      char c_slice_name[32];
-      snprintf(c_slice_name, sizeof(c_slice_name), "kv_slice_c_%d", layer_id);
+  // Update C caches if exists (skipped when conv state ping-pong is active).
+  if (!skip_conv_state_copy) {
+    for (const auto& [name, buffer] : in_buffers) {
+      if (name.starts_with("kv_cache_c_")) {
+        int layer_id = std::stoi(std::string(name).substr(11));
+        char c_slice_name[32];
+        snprintf(c_slice_name, sizeof(c_slice_name), "kv_slice_c_%d", layer_id);
 
-      if (!in_buffers.contains(c_slice_name)) {
-        return absl::FailedPreconditionError(absl::StrCat(
-            "Missing matching C slice buffer for layer ", layer_id));
-      }
+        if (!in_buffers.contains(c_slice_name)) {
+          return absl::FailedPreconditionError(absl::StrCat(
+              "Missing matching C slice buffer for layer ", layer_id));
+        }
 
-      auto& in_c_cache = in_buffers.at(name);
-      const auto& c_slice = in_buffers.at(c_slice_name);
+        auto& in_c_cache = in_buffers.at(name);
+        const auto& c_slice = in_buffers.at(c_slice_name);
 
-      LITERT_RETURN_IF_ERROR(perform_copy(in_c_cache, c_slice));
+        LITERT_RETURN_IF_ERROR(perform_copy(in_c_cache, c_slice));
 
-      if (out_buffers.contains(name)) {
-        auto& out_c_cache = out_buffers.at(name);
-        if (in_c_cache.Get() != out_c_cache.Get()) {
-          LITERT_RETURN_IF_ERROR(perform_copy(out_c_cache, c_slice));
+        if (out_buffers.contains(name)) {
+          auto& out_c_cache = out_buffers.at(name);
+          if (in_c_cache.Get() != out_c_cache.Get()) {
+            LITERT_RETURN_IF_ERROR(perform_copy(out_c_cache, c_slice));
+          }
         }
       }
     }
@@ -958,7 +960,8 @@ absl::Status NpuKVCache::RunPrefill(absl::string_view signature) {
   if (method_ == KVCacheUpdateMethod::kWH) {
     return HWKVCacheUpdate(cache_update_context_.prefill_input_buffers,
                            cache_update_context_.prefill_output_buffers,
-                           layout_, kv_quant_params_);
+                           layout_, kv_quant_params_, /*num_valid_tokens=*/-1,
+                           skip_conv_state_copy_);
   }
   absl::string_view sig =
       signature.empty() ? kPrefillCacheUpdateBase : signature;
@@ -974,7 +977,8 @@ absl::Status NpuKVCache::RunDecode(absl::string_view signature) {
   if (method_ == KVCacheUpdateMethod::kWH) {
     return HWKVCacheUpdate(cache_update_context_.decode_input_buffers,
                            cache_update_context_.decode_output_buffers, layout_,
-                           kv_quant_params_);
+                           kv_quant_params_, /*num_valid_tokens=*/-1,
+                           skip_conv_state_copy_);
   }
   absl::string_view sig =
       signature.empty() ? CacheUpdateSignatures::kDecodeCacheUpdate : signature;

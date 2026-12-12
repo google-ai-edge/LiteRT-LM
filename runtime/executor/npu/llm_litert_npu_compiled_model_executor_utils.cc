@@ -1735,4 +1735,110 @@ absl::StatusOr<::litert::TensorBuffer> CreateAliasBuffer(
       static_cast<int>(buffer_type)));
 }
 
+absl::Status EnableConvStatePingPong(NpuContextGroup& group,
+                                     ::litert::CompiledModel* compiled_model) {
+  auto& ctx = group.text_decoder_inference_context;
+  std::vector<std::pair<absl::string_view, absl::string_view>> candidates;
+  size_t total_conv_layers = 0;
+
+  for (const auto& [cache_key, cache_buf] : group.input_kv_cache_buffers) {
+    if (!absl::StartsWith(cache_key, kKvCacheCRootName)) {
+      continue;
+    }
+    ++total_conv_layers;
+
+    if (!ctx.decode_input_buffers.contains(cache_key)) {
+      continue;
+    }
+    std::string slice_str = absl::StrCat(
+        kKvCacheSliceCRootName, cache_key.substr(kKvCacheCRootName.size()));
+    auto dec_out_it = ctx.decode_output_buffers.find(slice_str);
+    if (dec_out_it == ctx.decode_output_buffers.end()) {
+      continue;
+    }
+    auto t_in = cache_buf.TensorType();
+    auto t_dec_out = dec_out_it->second.TensorType();
+    if (!t_in.HasValue() || !t_dec_out.HasValue() || *t_in != *t_dec_out) {
+      continue;
+    }
+    if (auto pre_in_it = ctx.prefill_input_buffers.find(cache_key);
+        pre_in_it != ctx.prefill_input_buffers.end()) {
+      auto t_pre_in = pre_in_it->second.TensorType();
+      if (!t_pre_in.HasValue() || *t_pre_in != *t_in) {
+        continue;
+      }
+    }
+    if (auto pre_out_it = ctx.prefill_output_buffers.find(slice_str);
+        pre_out_it != ctx.prefill_output_buffers.end()) {
+      auto t_pre_out = pre_out_it->second.TensorType();
+      if (!t_pre_out.HasValue() || *t_pre_out != *t_in) {
+        continue;
+      }
+    }
+    candidates.emplace_back(cache_key, dec_out_it->first);
+  }
+
+  // Only enable ping-pong when every conv layer qualifies so the handwritten
+  // cache update can safely skip copying all conv layers uniformly.
+  if (total_conv_layers == 0 || candidates.size() != total_conv_layers) {
+    group.conv_ping_pong_pairs.clear();
+    return absl::OkStatus();
+  }
+
+  group.conv_ping_pong_pairs.clear();
+  group.conv_ping_pong_pairs.reserve(candidates.size());
+  for (const auto& [cache_key, slice_key] : candidates) {
+    auto& cache_buf = group.input_kv_cache_buffers.at(cache_key);
+    auto& dec_out_buf = ctx.decode_output_buffers.at(slice_key);
+    if (auto pre_out_it = ctx.prefill_output_buffers.find(slice_key);
+        pre_out_it != ctx.prefill_output_buffers.end()) {
+      LITERT_ASSIGN_OR_RETURN(pre_out_it->second, dec_out_buf.Duplicate());
+    }
+    if (compiled_model != nullptr) {
+      LITERT_RETURN_IF_ERROR(compiled_model->RegisterBuffer(cache_buf));
+      LITERT_RETURN_IF_ERROR(compiled_model->RegisterBuffer(dec_out_buf));
+    }
+    group.conv_ping_pong_pairs.emplace_back(cache_key, slice_key);
+  }
+  return absl::OkStatus();
+}
+
+absl::Status SwapConvStateBuffers(NpuContextGroup& group) {
+  auto& ctx = group.text_decoder_inference_context;
+  for (const auto& [cache_key, slice_key] : group.conv_ping_pong_pairs) {
+    std::swap(group.input_kv_cache_buffers.at(cache_key),
+              ctx.decode_output_buffers.at(slice_key));
+    LITERT_ASSIGN_OR_RETURN(
+        ctx.decode_input_buffers.at(cache_key),
+        group.input_kv_cache_buffers.at(cache_key).Duplicate());
+    if (auto it = ctx.prefill_input_buffers.find(cache_key);
+        it != ctx.prefill_input_buffers.end()) {
+      LITERT_ASSIGN_OR_RETURN(
+          it->second, group.input_kv_cache_buffers.at(cache_key).Duplicate());
+    }
+    if (auto it = ctx.prefill_output_buffers.find(slice_key);
+        it != ctx.prefill_output_buffers.end()) {
+      LITERT_ASSIGN_OR_RETURN(
+          it->second, ctx.decode_output_buffers.at(slice_key).Duplicate());
+    }
+  }
+  return absl::OkStatus();
+}
+
+void UnregisterConvStatePingPongBuffers(
+    const NpuContextGroup& group,
+    const ::litert::CompiledModel& compiled_model) {
+  const auto& ctx = group.text_decoder_inference_context;
+  for (const auto& [cache_key, slice_key] : group.conv_ping_pong_pairs) {
+    if (auto it = group.input_kv_cache_buffers.find(cache_key);
+        it != group.input_kv_cache_buffers.end()) {
+      (void)compiled_model.UnregisterBuffer(it->second);
+    }
+    if (auto it = ctx.decode_output_buffers.find(slice_key);
+        it != ctx.decode_output_buffers.end()) {
+      (void)compiled_model.UnregisterBuffer(it->second);
+    }
+  }
+}
+
 }  // namespace litert::lm
