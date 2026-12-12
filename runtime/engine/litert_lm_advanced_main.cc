@@ -231,6 +231,7 @@ absl::Status MainHelper(int argc, char** argv) {
            "[--configure_magic_numbers=<true|false>] "
            "[--allow_context_length_expansion=<true|false>] "
            "[--enable_thinking=<true|false>] "
+           "[--thinking_token_budget=<num_tokens>] "
            "[--verify_magic_numbers=<true|false>] "
            "[--clear_kv_cache_before_prefill=<true|false>] "
            "[--num_logits_to_print_after_decode=<num_logits_to_print>] "
@@ -321,6 +322,7 @@ absl::Status MainHelper(int argc, char** argv) {
   settings.allow_context_length_expansion =
       absl::GetFlag(FLAGS_allow_context_length_expansion);
   settings.enable_thinking = absl::GetFlag(FLAGS_enable_thinking);
+  settings.thinking_token_budget = absl::GetFlag(FLAGS_thinking_token_budget);
   settings.verify_magic_numbers = absl::GetFlag(FLAGS_verify_magic_numbers);
   settings.clear_kv_cache_before_prefill =
       absl::GetFlag(FLAGS_clear_kv_cache_before_prefill);
