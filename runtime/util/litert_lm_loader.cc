@@ -455,6 +455,12 @@ absl::StatusOr<litert::BufferRef<uint8_t>> LitertLmLoader::GetSectionBuffer(
   return section_buffers_[buffer_key];
 }
 
+void LitertLmLoader::ReleaseSection(const BufferKey& buffer_key) {
+  absl::MutexLock lock(section_buffers_mutex_);
+  section_buffers_.erase(buffer_key);
+  section_memory_mapped_files_.erase(buffer_key);
+}
+
 std::optional<litert::BufferRef<uint8_t>>
 LitertLmLoader::GetOptionalSectionBuffer(BufferKey buffer_key) {
   auto section_buffer = GetSectionBuffer(buffer_key);
@@ -500,11 +506,11 @@ LitertLmLoader::GetHuggingFaceTokenizer(
 std::optional<litert::OwningBufferRef<uint8_t>>
 LitertLmLoader::GetHuggingFaceTokenizer(absl::string_view model_type_str) {
   std::string key = absl::AsciiStrToLower(model_type_str);
-  auto optional_section_buffer = GetOptionalSectionBuffer(
-      BufferKey(schema::AnySectionDataType_HF_Tokenizer_Zlib, key));
+  BufferKey resolved_key(schema::AnySectionDataType_HF_Tokenizer_Zlib, key);
+  auto optional_section_buffer = GetOptionalSectionBuffer(resolved_key);
   if (!optional_section_buffer.has_value() && key == "tf_lite_prefill_decode") {
-    optional_section_buffer = GetOptionalSectionBuffer(
-        BufferKey(schema::AnySectionDataType_HF_Tokenizer_Zlib));
+    resolved_key = BufferKey(schema::AnySectionDataType_HF_Tokenizer_Zlib);
+    optional_section_buffer = GetOptionalSectionBuffer(resolved_key);
   }
   if (!optional_section_buffer.has_value()) {
     return std::nullopt;
@@ -514,6 +520,9 @@ LitertLmLoader::GetHuggingFaceTokenizer(absl::string_view model_type_str) {
   std::vector<uint8_t> hf_tokenizer_data;
   auto status = schema::DecompressData(section.Data(), section.Size(),
                                        &hf_tokenizer_data);
+  // Release the compressed section mapping once decompression finishes; callers
+  // receive an owning copy and never hold pointers into the compressed bytes.
+  ReleaseSection(resolved_key);
   if (!status.ok()) {
     ABSL_LOG(ERROR) << "Failed to decompress HuggingFace tokenizer data: "
                     << status;

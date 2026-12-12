@@ -1410,20 +1410,30 @@ LlmLiteRtNpuCompiledModelExecutor::DecodeNonSpeculative(
               decode_logits_buf,
               npu_config_.enable_neon_for_npu_greedy_sampling.value_or(false)));
     } else {
-      if (!sampling_logits_buffer_.has_value()) {
-        LITERT_ASSIGN_OR_RETURN(int vocab_size, GetVocabSize());
+      LITERT_ASSIGN_OR_RETURN(auto decode_logits_type,
+                              decode_logits_buf.TensorType());
+      if (decode_logits_type.ElementType() == ::litert::ElementType::Float32) {
+        // Float32 logits can be sampled directly without allocating or copying
+        // into `sampling_logits_buffer_`.
         LITERT_ASSIGN_OR_RETURN(
-            sampling_logits_buffer_,
-            CreateTensorBuffer<float>(
-                {1, 1, vocab_size}, ::litert::TensorBufferType::kHostMemory,
-                env_));
+            max_index, SampleFromFloatLogits(decode_logits_buf,
+                                             decode_params.GetRandomState()));
+      } else {
+        if (!sampling_logits_buffer_.has_value()) {
+          LITERT_ASSIGN_OR_RETURN(int vocab_size, GetVocabSize());
+          LITERT_ASSIGN_OR_RETURN(
+              sampling_logits_buffer_,
+              CreateTensorBuffer<float>(
+                  {1, 1, vocab_size}, ::litert::TensorBufferType::kHostMemory,
+                  env_));
+        }
+        LITERT_RETURN_IF_ERROR(DequantizeLogits(
+            decode_logits_buf, *sampling_logits_buffer_,
+            per_tensor_logits_scale_, per_tensor_logits_zero_point_, false));
+        LITERT_ASSIGN_OR_RETURN(
+            max_index, SampleFromFloatLogits(*sampling_logits_buffer_,
+                                             decode_params.GetRandomState()));
       }
-      LITERT_RETURN_IF_ERROR(DequantizeLogits(
-          decode_logits_buf, *sampling_logits_buffer_, per_tensor_logits_scale_,
-          per_tensor_logits_zero_point_, false));
-      LITERT_ASSIGN_OR_RETURN(
-          max_index, SampleFromFloatLogits(*sampling_logits_buffer_,
-                                           decode_params.GetRandomState()));
     }
     latency_stats_.decode_sampling_latency_us +=
         absl::ToInt64Microseconds(absl::Now() - start_sample);

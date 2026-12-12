@@ -487,6 +487,74 @@ TEST_F(ExecutorUtilsTest, DequantizeLogitsInt8) {
   }
 }
 
+TEST_F(ExecutorUtilsTest, DequantizeLogitsLargeWithTails) {
+  // 259 elements covers multiple 8/16-element SIMD chunks plus non-aligned
+  // scalar tail elements.
+  constexpr size_t kSize = 259;
+
+  // Int16 including extremes.
+  std::vector<int16_t> i16_data(kSize);
+  for (size_t i = 0; i < kSize; ++i) {
+    i16_data[i] = static_cast<int16_t>((static_cast<int>(i) - 130) * 251);
+  }
+  i16_data[0] = std::numeric_limits<int16_t>::min();
+  i16_data[kSize - 1] = std::numeric_limits<int16_t>::max();
+  {
+    const float scale = 0.003125f;
+    const int32_t zp = -17;
+    TensorBuffer src = CreateTensorBuffer(i16_data, ElementType::Int16);
+    TensorBuffer dst = CreateTensorBuffer(std::vector<float>(kSize, 0.0f),
+                                          ElementType::Float32);
+    ASSERT_TRUE(DequantizeLogits(src, dst, scale, zp, false).ok());
+    auto lock = TensorBufferScopedLock::Create<float>(
+        dst, TensorBuffer::LockMode::kRead);
+    ASSERT_TRUE(lock.HasValue());
+    for (size_t i = 0; i < kSize; ++i) {
+      float expected = scale * (static_cast<float>(i16_data[i]) - zp);
+      EXPECT_FLOAT_EQ(lock->second[i], expected) << "i16 idx=" << i;
+    }
+  }
+
+  // Int8 including extremes.
+  std::vector<int8_t> i8_data(kSize);
+  for (size_t i = 0; i < kSize; ++i) {
+    i8_data[i] = static_cast<int8_t>(static_cast<int>(i % 256) - 128);
+  }
+  {
+    const float scale = 0.125f;
+    const int32_t zp = 7;
+    TensorBuffer src = CreateTensorBuffer(i8_data, ElementType::Int8);
+    TensorBuffer dst = CreateTensorBuffer(std::vector<float>(kSize, 0.0f),
+                                          ElementType::Float32);
+    ASSERT_TRUE(DequantizeLogits(src, dst, scale, zp, false).ok());
+    auto lock = TensorBufferScopedLock::Create<float>(
+        dst, TensorBuffer::LockMode::kRead);
+    ASSERT_TRUE(lock.HasValue());
+    for (size_t i = 0; i < kSize; ++i) {
+      float expected = scale * (static_cast<float>(i8_data[i]) - zp);
+      EXPECT_FLOAT_EQ(lock->second[i], expected) << "i8 idx=" << i;
+    }
+  }
+
+  // Float32 memcpy path.
+  std::vector<float> f32_data(kSize);
+  for (size_t i = 0; i < kSize; ++i) {
+    f32_data[i] = static_cast<float>(i) * 0.25f - 32.0f;
+  }
+  {
+    TensorBuffer src = CreateTensorBuffer(f32_data, ElementType::Float32);
+    TensorBuffer dst = CreateTensorBuffer(std::vector<float>(kSize, 0.0f),
+                                          ElementType::Float32);
+    ASSERT_TRUE(DequantizeLogits(src, dst, 1.0f, 0, false).ok());
+    auto lock = TensorBufferScopedLock::Create<float>(
+        dst, TensorBuffer::LockMode::kRead);
+    ASSERT_TRUE(lock.HasValue());
+    for (size_t i = 0; i < kSize; ++i) {
+      EXPECT_FLOAT_EQ(lock->second[i], f32_data[i]) << "f32 idx=" << i;
+    }
+  }
+}
+
 
 
 TEST(ExecutorUtilsQuantizeTest, QuantizeInt16) {

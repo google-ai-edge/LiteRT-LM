@@ -387,24 +387,50 @@ absl::Status DequantizeLogits(const ::litert::TensorBuffer& src,
   float* dst_ptr = static_cast<float*>(dst_lock.second);
   const void* src_raw_ptr = src_lock.second;
 
+  const float zp_f = static_cast<float>(zero_point);
   if (src_elem_type == ::litert::ElementType::Int16) {
     const int16_t* src_ptr = static_cast<const int16_t*>(src_raw_ptr);
-    for (size_t i = 0; i < num_elements; ++i) {
-      dst_ptr[i] = scale * (static_cast<float>(src_ptr[i]) -
-                            static_cast<float>(zero_point));
+    size_t i = 0;
+#if defined(__ARM_NEON)
+    const float32x4_t v_scale = vdupq_n_f32(scale);
+    const float32x4_t v_zp = vdupq_n_f32(zp_f);
+    for (; i + 8 <= num_elements; i += 8) {
+      int16x8_t v_raw = vld1q_s16(src_ptr + i);
+      float32x4_t v_lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(v_raw)));
+      float32x4_t v_hi = vcvtq_f32_s32(vmovl_s16(vget_high_s16(v_raw)));
+      vst1q_f32(dst_ptr + i, vmulq_f32(v_scale, vsubq_f32(v_lo, v_zp)));
+      vst1q_f32(dst_ptr + i + 4, vmulq_f32(v_scale, vsubq_f32(v_hi, v_zp)));
+    }
+#endif
+    for (; i < num_elements; ++i) {
+      dst_ptr[i] = scale * (static_cast<float>(src_ptr[i]) - zp_f);
     }
   } else if (src_elem_type == ::litert::ElementType::Int8) {
     const int8_t* src_ptr = static_cast<const int8_t*>(src_raw_ptr);
-    for (size_t i = 0; i < num_elements; ++i) {
-      dst_ptr[i] = scale * (static_cast<float>(src_ptr[i]) -
-                            static_cast<float>(zero_point));
+    size_t i = 0;
+#if defined(__ARM_NEON)
+    const float32x4_t v_scale = vdupq_n_f32(scale);
+    const float32x4_t v_zp = vdupq_n_f32(zp_f);
+    for (; i + 16 <= num_elements; i += 16) {
+      int8x16_t v_raw = vld1q_s8(src_ptr + i);
+      int16x8_t v_lo16 = vmovl_s8(vget_low_s8(v_raw));
+      int16x8_t v_hi16 = vmovl_s8(vget_high_s8(v_raw));
+      float32x4_t v_0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(v_lo16)));
+      float32x4_t v_1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(v_lo16)));
+      float32x4_t v_2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(v_hi16)));
+      float32x4_t v_3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(v_hi16)));
+      vst1q_f32(dst_ptr + i, vmulq_f32(v_scale, vsubq_f32(v_0, v_zp)));
+      vst1q_f32(dst_ptr + i + 4, vmulq_f32(v_scale, vsubq_f32(v_1, v_zp)));
+      vst1q_f32(dst_ptr + i + 8, vmulq_f32(v_scale, vsubq_f32(v_2, v_zp)));
+      vst1q_f32(dst_ptr + i + 12, vmulq_f32(v_scale, vsubq_f32(v_3, v_zp)));
+    }
+#endif
+    for (; i < num_elements; ++i) {
+      dst_ptr[i] = scale * (static_cast<float>(src_ptr[i]) - zp_f);
     }
   } else if (src_elem_type == ::litert::ElementType::Float32) {
     // This is for dealing with unquantized float 32 logits.
-    const float* src_ptr = static_cast<const float*>(src_raw_ptr);
-    for (size_t i = 0; i < num_elements; ++i) {
-      dst_ptr[i] = src_ptr[i];
-    }
+    std::memcpy(dst_ptr, src_raw_ptr, num_elements * sizeof(float));
   } else {
     return absl::InvalidArgumentError(absl::StrCat(
         "Unsupported source type for dequantization: ", (int)src_elem_type));
