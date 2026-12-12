@@ -758,7 +758,9 @@ absl::StatusOr<NpuKVCache> NpuKVCache::Create(
     absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>&
         verify_output_kv_cache_slice_buffers,
     absl::flat_hash_map<absl::string_view, HWQuantParams> kv_quant_params,
-    const NpuGraphLayout* layout, int64_t kv_cache_init_value) {
+    const NpuGraphLayout* layout, int64_t kv_cache_init_value,
+    ::litert::Environment* env,
+    const ::litert::Model* npu_auxiliary_model) {
   RET_CHECK(layout != nullptr) << "layout must not be null for NpuKVCache";
   RET_CHECK(npu_auxiliary_compiled_model != nullptr)
       << "Auxiliary compiled model cannot be null for NpuKVCache";
@@ -798,59 +800,98 @@ absl::StatusOr<NpuKVCache> NpuKVCache::Create(
     decode_input_buffers.insert_or_assign(key, std::move(dup));
   }
 
-  if (!prefill_signature.empty() &&
-      npu_auxiliary_compiled_model->FindSignature(prefill_signature)) {
+  const bool use_model_metadata =
+      (method == KVCacheUpdateMethod::kWH && env != nullptr &&
+       npu_auxiliary_model != nullptr);
+
+  auto create_cache_input_buf =
+      [&](absl::string_view sig, absl::string_view input_name)
+      -> absl::StatusOr<::litert::TensorBuffer> {
+    if (use_model_metadata) {
+      LITERT_ASSIGN_OR_RETURN(
+          auto tensor_type,
+          npu_auxiliary_model->GetInputTensorType(sig, input_name));
+      LITERT_ASSIGN_OR_RETURN(size_t bytes, tensor_type.Bytes());
+      LITERT_ASSIGN_OR_RETURN(
+          auto buf, ::litert::TensorBuffer::CreateManaged(
+                        *env, ::litert::TensorBufferType::kHostMemory,
+                        tensor_type, bytes));
+      return buf;
+    }
     LITERT_ASSIGN_OR_RETURN(
-        auto pos_buf, npu_auxiliary_compiled_model->CreateInputBuffer(
-                          prefill_signature, CacheUpdateSignatures::kInputPos));
+        auto buf,
+        npu_auxiliary_compiled_model->CreateInputBuffer(sig, input_name));
+    return buf;
+  };
+  auto has_sig = [&](absl::string_view sig) -> bool {
+    if (sig.empty()) return false;
+    return use_model_metadata
+               ? npu_auxiliary_model->FindSignature(sig).HasValue()
+               : npu_auxiliary_compiled_model->FindSignature(sig).HasValue();
+  };
+  auto get_sig_inputs =
+      [&](absl::string_view sig)
+      -> absl::StatusOr<std::vector<absl::string_view>> {
+    std::vector<absl::string_view> names;
+    if (use_model_metadata) {
+      LITERT_ASSIGN_OR_RETURN(auto s_obj,
+                              npu_auxiliary_model->FindSignature(sig));
+      for (const auto& n : s_obj.InputNames()) names.push_back(n);
+    } else {
+      LITERT_ASSIGN_OR_RETURN(
+          auto c_in, npu_auxiliary_compiled_model->GetSignatureInputNames(sig));
+      for (const auto& n : c_in) names.push_back(n);
+    }
+    return names;
+  };
+
+  if (has_sig(prefill_signature)) {
+    LITERT_ASSIGN_OR_RETURN(
+        auto pos_buf, create_cache_input_buf(prefill_signature,
+                                             CacheUpdateSignatures::kInputPos));
     pos_buf.Clear();
     prefill_input_buffers.insert_or_assign(CacheUpdateSignatures::kInputPos,
                                            std::move(pos_buf));
 
-    LITERT_ASSIGN_OR_RETURN(
-        auto prefill_cache_input_names,
-        npu_auxiliary_compiled_model->GetSignatureInputNames(
-            prefill_signature));
+    LITERT_ASSIGN_OR_RETURN(auto prefill_cache_input_names,
+                            get_sig_inputs(prefill_signature));
     if (absl::c_find(prefill_cache_input_names,
                      CacheUpdateSignatures::kInputValidMask) !=
         prefill_cache_input_names.end()) {
       LITERT_ASSIGN_OR_RETURN(
           auto valid_mask_buf,
-          npu_auxiliary_compiled_model->CreateInputBuffer(
-              prefill_signature, CacheUpdateSignatures::kInputValidMask));
+          create_cache_input_buf(prefill_signature,
+                                 CacheUpdateSignatures::kInputValidMask));
       valid_mask_buf.Clear();
       prefill_input_buffers.insert_or_assign(
           CacheUpdateSignatures::kInputValidMask, std::move(valid_mask_buf));
     }
   }
 
-  if (!decode_signature.empty() &&
-      npu_auxiliary_compiled_model->FindSignature(decode_signature)) {
+  if (has_sig(decode_signature)) {
     LITERT_ASSIGN_OR_RETURN(
-        auto pos_buf, npu_auxiliary_compiled_model->CreateInputBuffer(
-                          decode_signature, CacheUpdateSignatures::kInputPos));
+        auto pos_buf, create_cache_input_buf(decode_signature,
+                                             CacheUpdateSignatures::kInputPos));
     pos_buf.Clear();
     decode_input_buffers.insert_or_assign(CacheUpdateSignatures::kInputPos,
                                           std::move(pos_buf));
 
-    LITERT_ASSIGN_OR_RETURN(
-        auto decode_cache_input_names,
-        npu_auxiliary_compiled_model->GetSignatureInputNames(decode_signature));
+    LITERT_ASSIGN_OR_RETURN(auto decode_cache_input_names,
+                            get_sig_inputs(decode_signature));
     if (absl::c_find(decode_cache_input_names,
                      CacheUpdateSignatures::kInputValidMask) !=
         decode_cache_input_names.end()) {
       LITERT_ASSIGN_OR_RETURN(
           auto valid_mask_buf,
-          npu_auxiliary_compiled_model->CreateInputBuffer(
-              decode_signature, CacheUpdateSignatures::kInputValidMask));
+          create_cache_input_buf(decode_signature,
+                                 CacheUpdateSignatures::kInputValidMask));
       valid_mask_buf.Clear();
       decode_input_buffers.insert_or_assign(
           CacheUpdateSignatures::kInputValidMask, std::move(valid_mask_buf));
     }
   }
 
-  if (!verify_signature.empty() &&
-      npu_auxiliary_compiled_model->FindSignature(verify_signature)) {
+  if (has_sig(verify_signature)) {
     for (const auto& [key, value] : input_kv_cache_buffers) {
       LITERT_ASSIGN_OR_RETURN(auto verify_in, value.Duplicate());
       verify_input_buffers.insert_or_assign(key, std::move(verify_in));
@@ -862,22 +903,21 @@ absl::StatusOr<NpuKVCache> NpuKVCache::Create(
       verify_input_buffers.insert_or_assign(key, std::move(dup));
     }
     LITERT_ASSIGN_OR_RETURN(
-        auto pos_buf, npu_auxiliary_compiled_model->CreateInputBuffer(
-                          verify_signature, CacheUpdateSignatures::kInputPos));
+        auto pos_buf, create_cache_input_buf(verify_signature,
+                                             CacheUpdateSignatures::kInputPos));
     pos_buf.Clear();
     verify_input_buffers.insert_or_assign(CacheUpdateSignatures::kInputPos,
                                           std::move(pos_buf));
 
-    LITERT_ASSIGN_OR_RETURN(
-        auto verify_cache_input_names,
-        npu_auxiliary_compiled_model->GetSignatureInputNames(verify_signature));
+    LITERT_ASSIGN_OR_RETURN(auto verify_cache_input_names,
+                            get_sig_inputs(verify_signature));
     if (absl::c_find(verify_cache_input_names,
                      CacheUpdateSignatures::kInputValidMask) !=
         verify_cache_input_names.end()) {
       LITERT_ASSIGN_OR_RETURN(
           auto valid_mask_buf,
-          npu_auxiliary_compiled_model->CreateInputBuffer(
-              verify_signature, CacheUpdateSignatures::kInputValidMask));
+          create_cache_input_buf(verify_signature,
+                                 CacheUpdateSignatures::kInputValidMask));
       valid_mask_buf.Clear();
       verify_input_buffers.insert_or_assign(
           CacheUpdateSignatures::kInputValidMask, std::move(valid_mask_buf));

@@ -3595,5 +3595,48 @@ TEST_F(LlmLiteRtNpuDecodeStepTest,
               ElementsAre(1, 2, 3, 6, 7));
 }
 
+
+TEST(SelectActiveAuxiliarySignaturesTest, SkipsUnusedMaskAndCacheSignatures) {
+  const std::vector<absl::string_view> all_sigs = {
+      "prefill_rope_128",        "decode_rope",
+      "prefill_mask_128",        "decode_mask",
+      "prefill_cache_update_128", "decode_cache_update",
+  };
+
+  // Neither skipped -> empty (compile all).
+  EXPECT_THAT(SelectActiveAuxiliarySignatures(all_sigs, false, false),
+              testing::IsEmpty());
+
+  // Skip mask only.
+  EXPECT_THAT(
+      SelectActiveAuxiliarySignatures(all_sigs, true, false),
+      testing::ElementsAre("prefill_rope_128", "decode_rope",
+                           "prefill_cache_update_128", "decode_cache_update"));
+
+  // Skip cache_update only.
+  EXPECT_THAT(SelectActiveAuxiliarySignatures(all_sigs, false, true),
+              testing::ElementsAre("prefill_rope_128", "decode_rope",
+                                   "prefill_mask_128", "decode_mask"));
+
+  // Skip both -> only RoPE signatures compiled.
+  EXPECT_THAT(SelectActiveAuxiliarySignatures(all_sigs, true, true),
+              testing::ElementsAre("prefill_rope_128", "decode_rope"));
+}
+
+TEST(SelectActiveAuxiliarySignaturesTest, ReturnsEmptyWhenAllOrNoneFiltered) {
+  const std::vector<absl::string_view> mask_only = {"prefill_mask_128",
+                                                    "decode_mask"};
+  // Would filter out all signatures -> return empty to avoid invalid empty
+  // SetSelectedSignatures call.
+  EXPECT_THAT(SelectActiveAuxiliarySignatures(mask_only, true, true),
+              testing::IsEmpty());
+
+  const std::vector<absl::string_view> rope_only = {"prefill_rope_128",
+                                                    "decode_rope"};
+  // Nothing filtered out -> return empty (default compile all).
+  EXPECT_THAT(SelectActiveAuxiliarySignatures(rope_only, true, true),
+              testing::IsEmpty());
+}
+
 }  // namespace
 }  // namespace litert::lm

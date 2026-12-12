@@ -25,6 +25,8 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
+#include "litert/cc/litert_environment.h"  // from @litert
+#include "litert/cc/litert_model.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "runtime/executor/npu/llm_litert_npu_compiled_model_executor_utils.h"
 #include "runtime/proto/executor_metadata.pb.h"
@@ -120,7 +122,9 @@ class NpuMask {
           text_decoder_decode_input_buffers,
       absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>&
           text_decoder_verify_input_buffers,
-      const NpuGraphLayout* layout);
+      const NpuGraphLayout* layout,
+      ::litert::Environment* env = nullptr,
+      const ::litert::Model* npu_auxiliary_model = nullptr);
 
   static absl::StatusOr<NpuMask> CreateForDrafter(
       MaskUpdateMethod method, const ::litert::CompiledModel* compiled_model,
