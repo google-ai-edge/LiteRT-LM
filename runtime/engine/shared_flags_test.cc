@@ -91,6 +91,15 @@ TEST(EnableThinkingFlagTest, DefaultsToNulloptAndSupportsOverride) {
   EXPECT_EQ(absl::GetFlag(FLAGS_enable_thinking), std::nullopt);
 }
 
+TEST(ThinkingTokenBudgetFlagTest, DefaultsToNulloptAndSupportsOverride) {
+  EXPECT_EQ(absl::GetFlag(FLAGS_thinking_token_budget), std::nullopt);
+  absl::SetFlag(&FLAGS_thinking_token_budget, 256);
+  EXPECT_THAT(absl::GetFlag(FLAGS_thinking_token_budget),
+              testing::Optional(256));
+  absl::SetFlag(&FLAGS_thinking_token_budget, std::nullopt);
+  EXPECT_EQ(absl::GetFlag(FLAGS_thinking_token_budget), std::nullopt);
+}
+
 TEST(ApplyLiteRtLibDirFlagsTest, PreservesExistingDirsWhenFlagsEmpty) {
   ASSERT_OK_AND_ASSIGN(ModelAssets model_assets, ModelAssets::Create("/model"));
   ASSERT_OK_AND_ASSIGN(LlmExecutorSettings settings,

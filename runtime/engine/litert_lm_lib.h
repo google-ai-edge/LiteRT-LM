@@ -41,6 +41,7 @@
 #include "runtime/components/constrained_decoding/suppress_tokens_config.h"
 #include "runtime/conversation/conversation.h"
 #include "runtime/conversation/io_types.h"
+#include "runtime/conversation/thinking_config.h"
 #include "runtime/engine/engine.h"
 #include "runtime/engine/engine_settings.h"
 #include "runtime/engine/io_types.h"
@@ -129,9 +130,12 @@ struct LiteRtLmSettings {
   bool configure_magic_numbers = true;
   bool allow_context_length_expansion = false;
   // If set, overrides the model's default thinking behavior (the chat
-  // template's enable_thinking), with no thinking token budget. std::nullopt
-  // uses the model default.
+  // template's enable_thinking). std::nullopt uses the model default, unless
+  // `thinking_token_budget` is set.
   std::optional<bool> enable_thinking = std::nullopt;
+  // Thinking token budget per reply, see CreateThinkingConfig(). std::nullopt
+  // means no budget.
+  std::optional<int> thinking_token_budget = std::nullopt;
   bool verify_magic_numbers = false;
   bool clear_kv_cache_before_prefill = true;
   int num_logits_to_print_after_decode = 0;
@@ -271,6 +275,14 @@ absl::StatusOr<std::unique_ptr<Engine>> CreateEngine(
 
 // Creates the SessionConfig from the LiteRtLmSettings.
 SessionConfig CreateSessionConfig(const LiteRtLmSettings& settings);
+
+// Creates the conversation's ThinkingConfig from the LiteRtLmSettings, or
+// returns std::nullopt if neither `enable_thinking` nor `thinking_token_budget`
+// is set. The budget defaults to -1 (no limit). Thinking is on unless
+// `enable_thinking` is false or the budget is 0, since a budget of 0 is not
+// enforced while thinking is on.
+std::optional<ThinkingConfig> CreateThinkingConfig(
+    const LiteRtLmSettings& settings);
 
 // Runs a single Conversation turn, optionally appending
 // `settings.benchmark_append_chunks` user chunks (`has_pending_message = true`)
