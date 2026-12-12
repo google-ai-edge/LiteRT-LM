@@ -16,6 +16,7 @@
 #define THIRD_PARTY_ODML_LITERT_LM_RUNTIME_UTIL_TENSOR_BUFFER_UTIL_H_
 
 #include <cstddef>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -26,6 +27,7 @@
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 
 namespace litert::lm {
 
@@ -38,18 +40,24 @@ absl::StatusOr<int> NumSignificantDims(
 absl::StatusOr<std::vector<int>> TensorBufferDims(
     const ::litert::TensorBuffer& tensor_buffer);
 
-// Creates a deep copy of the given tensor buffer. Device buffers are copied on
-// the device when supported (e.g. WebGPU, OpenCL, or Metal buffers when linked
-// with the matching copy handler), otherwise through locked host memory.
+// Creates a deep copy of the given tensor buffer.
+// When `dst_buffer_type` is omitted or matches `tensor_buffer.BufferType()`,
+// copies on the device when supported (via a registered device copy callback or
+// LiteRT's `TensorBuffer::CopyFrom`), otherwise through locked host memory;
+// when `dst_buffer_type` differs, copies into a newly allocated buffer of
+// `dst_buffer_type`.
 //
 // args:
 //   env: LiteRT environment used to allocate the copy and look up device/queue
 //     handles.
 //   tensor_buffer: source tensor buffer to copy.
-// returns: newly allocated TensorBuffer with identical buffer type, size, and
-//   contents, or an error status on failure.
+//   dst_buffer_type: optional target buffer type; defaults to
+//     `tensor_buffer.BufferType()`.
+// returns: newly allocated TensorBuffer with the requested buffer type and
+//   copied contents, or an error status on failure.
 absl::StatusOr<litert::TensorBuffer> CopyTensorBuffer(
-    litert::Environment& env, const litert::TensorBuffer& tensor_buffer);
+    litert::Environment& env, const litert::TensorBuffer& tensor_buffer,
+    std::optional<litert::TensorBufferType> dst_buffer_type = std::nullopt);
 
 // Creates a deep copy of the given tensor buffer backed by host memory
 // (`TensorBufferType::kHostMemory`), compacting any trailing hardware buffer
@@ -57,16 +65,19 @@ absl::StatusOr<litert::TensorBuffer> CopyTensorBuffer(
 absl::StatusOr<litert::TensorBuffer> CopyTensorBufferToHostMemory(
     litert::Environment& env, const litert::TensorBuffer& tensor_buffer);
 
-// Copies the locked tensor payload from `src` into `dst` in place using host
-// memory locks. `src` and `dst` must have matching element type and dimensions;
-// linear memory buffers must also have matching strides. Prefer the overload
-// taking `litert::Environment` when `dst` and `src` may be GPU device buffers.
+// Copies the tensor payload from `src` into `dst` in place, using LiteRT's
+// `TensorBuffer::CopyFrom` for direct device-to-device copy when `dst` and
+// `src` share the same buffer type and tensor type, and falling back to host
+// memory locks otherwise. `src` and `dst` must have matching element type and
+// dimensions; linear memory buffers must also have matching strides. Prefer the
+// overload taking `litert::Environment` when `dst` and `src` may use a
+// registered GPU device copy callback (e.g. WebGPU on older LiteRT pins).
 //
 // args:
 //   dst: destination tensor buffer updated in place.
 //   src: source tensor buffer to copy from.
 // returns: OK on success, or an error if tensor types, strides, or byte spans
-//   mismatch or if locking fails.
+//   mismatch or if copying fails.
 absl::Status CopyTensorBufferContents(litert::TensorBuffer& dst,
                                       const litert::TensorBuffer& src);
 
