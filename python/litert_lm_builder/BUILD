@@ -155,7 +155,6 @@ py_library(
         "//runtime/proto:text2image_metadata_py_pb2",
         "//runtime/proto:text2speech_metadata_py_pb2",
         "@com_google_protobuf//:protobuf_python",
-        requirement("tomli"),
     ],
 )
 
@@ -351,7 +350,6 @@ genrule(
         echo 'protobuf' > $@
         echo 'flatbuffers' >> $@
         echo 'absl-py' >> $@
-        echo 'tomli' >> $@
         echo 'numpy' >> $@
     """,
 )

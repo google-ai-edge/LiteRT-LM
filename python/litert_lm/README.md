@@ -14,7 +14,7 @@ execution.
 -   Windows (x86_64, ARM64)
 -   Android (ARM64, x86_64)
 
-Python 3.10 or later is required. On Windows ARM64 (e.g. Snapdragon), use a
+Python 3.11 or later is required. On Windows ARM64 (e.g. Snapdragon), use a
 native ARM64 Python, which is available for Python 3.11 or later. An x64 Python
 running under emulation installs the x86_64 wheel instead.
 
