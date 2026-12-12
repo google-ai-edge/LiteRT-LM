@@ -217,7 +217,8 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
 
   // Gets the runtime state: the current step, whether the last step was a
   // decode, and, for models with a ring buffer KV cache (sliding window
-  // layers), a host memory copy of the ring buffers as `local_state`.
+  // layers) or a recurrent state (`kv_cache_c_*`), a host memory copy of the
+  // ring buffers and the recurrent state as `local_state`.
   //
   // The resource manager stores the runtime state of a context handler when it
   // switches to another handler that shares the processed context (a clone and
@@ -225,8 +226,9 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
   // back. The global KV cache entries before the handler's step are position
   // indexed, so the other handler does not overwrite them, but it overwrites
   // ring buffer entries the handler still needs once the ring buffer wraps
-  // around, hence the copy. It is taken on every call, also when the ring
-  // buffer may never wrap around: copying a bit more keeps this simple.
+  // around, and the recurrent state (`kv_cache_c_*`) on every step, hence the
+  // copy (see `RingBufferState`). It is taken on every call, also when the
+  // ring buffer may never wrap around: copying a bit more keeps this simple.
   absl::StatusOr<RuntimeState> GetRuntimeState() const override;
 
   // Switches to the runtime state of another context handler that shares the
@@ -234,9 +236,10 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
   // step, backward or forward up to the processed tokens (which are rolled
   // back lazily by the next prefill or decode, so that the resource manager
   // can still tell which handler is the longest), and restores the ring
-  // buffers from `local_state`. Without `local_state` (e.g. a runtime state
-  // that another executor created), the next prefill or decode fails if the
-  // ring buffer may have wrapped around, like after `SetCurrentStep`.
+  // buffers and the recurrent state from `local_state`. Without `local_state`
+  // (e.g. a runtime state that another executor created), the next prefill or
+  // decode fails if the ring buffer may have wrapped around, like after
+  // `SetCurrentStep`.
   absl::Status UpdateRuntimeState(const RuntimeState& runtime_state) override;
 
   // Gets the current step of the executor.
@@ -275,11 +278,12 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
   absl::Status RestoreContext(
       std::unique_ptr<LlmContext> context_data) override;
 
-  // Saves the ring buffer KV cache of the sliding window layers (see
-  // npu/llm_litert_npu_ring_buffer_state.h) and the processed tokens in an
-  // `LlmProcessedContext`, like `LlmLiteRtCompiledModelExecutorBase`, so that
-  // rolling back more than one token after the ring buffer has wrapped around
-  // can be undone with `RestoreContext(ProcessedContext)`.
+  // Saves the ring buffer KV cache of the sliding window layers, the recurrent
+  // state of hybrid models (see npu/llm_litert_npu_ring_buffer_state.h) and the
+  // processed tokens in an `LlmProcessedContext`, like
+  // `LlmLiteRtCompiledModelExecutorBase`, so that rolling back more than one
+  // token after the ring buffer has wrapped around, or in a model with a
+  // recurrent state, can be undone with `RestoreContext(ProcessedContext)`.
   //
   // Used by Conversation with rewinding disabled
   // (`ConversationConfig::enable_rewinding()`), the default for the NPU
@@ -288,15 +292,16 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
   // rolls back the step with `SetCurrentStep`, which is enough as long as the
   // later steps did not overwrite the state of the earlier ones. With rewinding
   // disabled, `Session::SaveContext` / `RestoreContext` also save and restore
-  // the state that later steps overwrite (here the ring buffers):
+  // the state that later steps overwrite (here the ring buffers and the
+  // recurrent state):
   // `SessionAdvanced::RestoreContext` calls `SetCurrentStep` and then
   // `RestoreContext(ProcessedContext)`.
   absl::StatusOr<std::unique_ptr<ProcessedContext>> SaveContext()
       const override;
 
   // Restores a context saved by `SaveContext()`: the ring buffers, the
-  // processed tokens and the step after them. Changes no state if the saved
-  // ring buffers don't match the active context group's.
+  // recurrent state, the processed tokens and the step after them. Changes no
+  // state if the saved buffers don't match the active context group's.
   absl::Status RestoreContext(
       std::unique_ptr<ProcessedContext> processed_context) override;
 
