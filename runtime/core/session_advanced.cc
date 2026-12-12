@@ -611,6 +611,15 @@ absl::Status SessionAdvanced::RewindToCheckpoint(absl::string_view label) {
     return absl::NotFoundError(absl::StrCat("Checkpoint not found: ", label));
   }
   int target_step = it->second.step;
+
+  // Move the executor first so that a failure leaves the session state as is.
+  auto execution_manager_lock = execution_manager_.lock();
+  if (execution_manager_lock == nullptr) {
+    return absl::FailedPreconditionError("Execution manager is not available.");
+  }
+  ABSL_RETURN_IF_ERROR(
+      execution_manager_lock->SetCurrentStep(session_id_, target_step));
+
   session_state_ = it->second.state;
   // Restore the task dependencies. This is necessary to prevent task-dependency
   // errors when a task is failed before the rewind. Otherwise, if the task
@@ -622,13 +631,7 @@ absl::Status SessionAdvanced::RewindToCheckpoint(absl::string_view label) {
   absl::erase_if(checkpoint_map_, [target_step](const auto& pair) {
     return pair.second.step > target_step;
   });
-
-  // Get the execution manager and set the current step.
-  auto execution_manager_lock = execution_manager_.lock();
-  if (execution_manager_lock == nullptr) {
-    return absl::FailedPreconditionError("Execution manager is not available.");
-  }
-  return execution_manager_lock->SetCurrentStep(session_id_, target_step);
+  return absl::OkStatus();
 }
 
 absl::Status SessionAdvanced::SaveContext(absl::string_view label) {
@@ -665,6 +668,15 @@ absl::Status SessionAdvanced::RestoreContext(absl::string_view label) {
         absl::StrCat("Checkpoint does not contain context: ", label));
   }
   int target_step = it->second.step;
+
+  // Move the executor first so that a failure leaves the session state as is.
+  auto execution_manager_lock = execution_manager_.lock();
+  if (execution_manager_lock == nullptr) {
+    return absl::FailedPreconditionError("Execution manager is not available.");
+  }
+  ABSL_RETURN_IF_ERROR(
+      execution_manager_lock->SetCurrentStep(session_id_, target_step));
+
   session_state_ = it->second.state;
   // Restore the task dependencies. This is necessary to prevent task-dependency
   // errors when a task is failed before the rewind. Otherwise, if the task
@@ -680,13 +692,6 @@ absl::Status SessionAdvanced::RestoreContext(absl::string_view label) {
     return pair.second.step > target_step;
   });
 
-  // Get the execution manager, set the current step, and restore context.
-  auto execution_manager_lock = execution_manager_.lock();
-  if (execution_manager_lock == nullptr) {
-    return absl::FailedPreconditionError("Execution manager is not available.");
-  }
-  ABSL_RETURN_IF_ERROR(
-      execution_manager_lock->SetCurrentStep(session_id_, target_step));
   return execution_manager_lock->RestoreContext(session_id_,
                                                 std::move(processed_context));
 }
@@ -697,6 +702,9 @@ absl::Status SessionAdvanced::RewindToStep(int step) {
   if (execution_manager_lock == nullptr) {
     return absl::FailedPreconditionError("Execution manager is not available.");
   }
+  // Move the executor first so that a failure leaves the session state as is.
+  ABSL_RETURN_IF_ERROR(
+      execution_manager_lock->SetCurrentStep(session_id_, step));
   if (step > 0) {
     session_state_ = SessionState::kPrefilled;
   } else {
@@ -712,8 +720,7 @@ absl::Status SessionAdvanced::RewindToStep(int step) {
   // Remove all checkpoints after the current step.
   absl::erase_if(checkpoint_map_,
                  [step](const auto& pair) { return pair.second.step > step; });
-
-  return execution_manager_lock->SetCurrentStep(session_id_, step);
+  return absl::OkStatus();
 }
 
 absl::StatusOr<int> SessionAdvanced::GetCurrentStep() const {
