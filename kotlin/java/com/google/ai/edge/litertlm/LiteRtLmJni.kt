@@ -729,6 +729,7 @@ internal object LiteRtLmJni {
     maxInputLength: Int,
     visionTokensPerImage: Int,
     activationDataType: Int = -1,
+    minVisionTokensPerImage: Int? = null,
   ): Long
 
   /** Deletes the LiteRT-LM embedding engine. */

@@ -2450,7 +2450,7 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEmbeddingEngine)(
     jstring vision_npu_native_library_dir, jstring audio_npu_native_library_dir,
     jint main_backend_num_threads, jint audio_backend_num_threads,
     jint max_input_length, jint vision_tokens_per_image,
-    jint activation_data_type) {
+    jint activation_data_type, jobject min_vision_tokens_per_image) {
   ::litert::ScopedFile scoped_file;
   absl::StatusOr<litert::lm::ModelAssets> model_assets;
 
@@ -2651,6 +2651,11 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEmbeddingEngine)(
   }
   if (vision_tokens_per_image > 0) {
     settings->SetVisionTokensPerImage(vision_tokens_per_image);
+  }
+  if (std::optional<int> opt_min_vision_tokens =
+          GetOptionalInt(env, min_vision_tokens_per_image);
+      opt_min_vision_tokens.has_value()) {
+    settings->SetMinVisionTokensPerImage(*opt_min_vision_tokens);
   }
 
   if (activation_data_type >= 0) {

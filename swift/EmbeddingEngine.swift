@@ -114,6 +114,21 @@ public actor EmbeddingEngine {
         "litert_lm_embedding_engine_settings_set_vision_tokens_per_image", settingsError)
     }
 
+    if let minVisionTokensPerImage = config.minVisionTokensPerImage {
+      // The C setter takes an `int` and treats a negative value as "unset", so reject values
+      // outside `0...Int32.max` instead of trapping on conversion or changing their meaning.
+      guard minVisionTokensPerImage >= 0,
+        let minVisionTokens = Int32(exactly: minVisionTokensPerImage)
+      else {
+        throw settingsError(
+          "minVisionTokensPerImage must be in 0...\(Int32.max), got \(minVisionTokensPerImage)")
+      }
+      try LiteRTLMError.check(
+        litert_lm_embedding_engine_settings_set_min_vision_tokens_per_image(
+          settings, minVisionTokens),
+        "litert_lm_embedding_engine_settings_set_min_vision_tokens_per_image", settingsError)
+    }
+
     let engineHandle = try LiteRTLMError.create(
       "litert_lm_embedding_engine_create", { .embeddingEngine(.failedToCreateEngine($0)) }
     ) { out in

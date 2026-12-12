@@ -31,6 +31,13 @@ public struct EmbeddingEngineConfig: Hashable, Sendable {
   public let maxInputLength: Int?
   /// Desired number of vision tokens generated per image.
   public let visionTokensPerImage: Int?
+  /// Smallest vision signature, in tokens per image, to load.
+  ///
+  /// Vision encoder signatures that produce fewer vision tokens per image than this are not
+  /// loaded, which saves memory. When `nil`, NPU vision backends load only the single signature
+  /// for `visionTokensPerImage` (matching Web), while CPU and GPU load all signatures up to
+  /// `visionTokensPerImage`. Set to `0` to load all signatures up to `visionTokensPerImage`.
+  public let minVisionTokensPerImage: Int?
 
   /// - Parameters:
   ///   - modelPath: The file path to the LiteRT-LM embedding model.
@@ -41,6 +48,10 @@ public struct EmbeddingEngineConfig: Hashable, Sendable {
   ///   - cacheDir: The directory for placing cache files.
   ///   - maxInputLength: Maximum sequence length (in tokens) for text encoder signatures.
   ///   - visionTokensPerImage: Desired number of vision tokens generated per image.
+  ///   - minVisionTokensPerImage: Smallest vision signature, in tokens per image, to load. When
+  ///     `nil`, NPU loads only the single signature for `visionTokensPerImage`, while CPU and GPU
+  ///     load all signatures up to `visionTokensPerImage`. Set to `0` to load all signatures up to
+  ///     `visionTokensPerImage`.
   public init(
     modelPath: String,
     backend: Backend? = nil,
@@ -48,7 +59,8 @@ public struct EmbeddingEngineConfig: Hashable, Sendable {
     audioBackend: Backend? = nil,
     cacheDir: String? = nil,
     maxInputLength: Int? = nil,
-    visionTokensPerImage: Int? = nil
+    visionTokensPerImage: Int? = nil,
+    minVisionTokensPerImage: Int? = nil
   ) {
     self.modelPath = modelPath
     self.backend = backend
@@ -57,6 +69,7 @@ public struct EmbeddingEngineConfig: Hashable, Sendable {
     self.cacheDir = cacheDir
     self.maxInputLength = maxInputLength
     self.visionTokensPerImage = visionTokensPerImage
+    self.minVisionTokensPerImage = minVisionTokensPerImage
   }
 }
 

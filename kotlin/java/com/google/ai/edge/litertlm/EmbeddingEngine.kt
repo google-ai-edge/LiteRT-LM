@@ -79,6 +79,7 @@ class EmbeddingEngine(val config: EmbeddingEngineConfig) : AutoCloseable {
           config.maxInputLength ?: -1,
           config.visionTokensPerImage ?: -1,
           config.activationDataType?.value ?: -1,
+          config.minVisionTokensPerImage,
         )
     }
   }

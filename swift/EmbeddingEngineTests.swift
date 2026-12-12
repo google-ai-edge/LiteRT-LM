@@ -63,6 +63,7 @@ class EmbeddingEngineTests: XCTestCase {
 
     XCTAssertEqual(engineConfig.modelPath, modelPath)
     XCTAssertEqual(engineConfig.cacheDir, NSTemporaryDirectory())
+    XCTAssertNil(engineConfig.minVisionTokensPerImage)
     let isInit = await engine.isInitialized()
     XCTAssertFalse(isInit)
   }
@@ -72,7 +73,8 @@ class EmbeddingEngineTests: XCTestCase {
       modelPath: modelPath,
       backend: .cpu(),
       maxInputLength: 512,
-      visionTokensPerImage: 280
+      visionTokensPerImage: 280,
+      minVisionTokensPerImage: 70
     )
 
     let engine = EmbeddingEngine(config: config)
@@ -80,6 +82,7 @@ class EmbeddingEngineTests: XCTestCase {
 
     XCTAssertEqual(engineConfig.maxInputLength, 512)
     XCTAssertEqual(engineConfig.visionTokensPerImage, 280)
+    XCTAssertEqual(engineConfig.minVisionTokensPerImage, 70)
   }
 
   func testComputeEmbedding_withMaxInputLength_returnsNonEmptyEmbedding() async throws {
@@ -98,6 +101,113 @@ class EmbeddingEngineTests: XCTestCase {
 
     XCTAssertFalse(response.embedding.isEmpty)
     await engine.close()
+  }
+
+  func testInitialize_withMinVisionTokensPerImage_succeeds() async throws {
+    let config = EmbeddingEngineConfig(
+      modelPath: modelPath,
+      backend: .cpu(),
+      minVisionTokensPerImage: 70
+    )
+    let engine = EmbeddingEngine(config: config)
+    try await engine.initialize()
+
+    let response = try await engine.computeEmbedding(contents: [.text("'s")])
+
+    XCTAssertFalse(response.embedding.isEmpty)
+    await engine.close()
+  }
+
+  func testInitialize_withZeroMinVisionTokensPerImage_succeeds() async throws {
+    let config = EmbeddingEngineConfig(
+      modelPath: modelPath,
+      backend: .cpu(),
+      minVisionTokensPerImage: 0
+    )
+    let engine = EmbeddingEngine(config: config)
+    try await engine.initialize()
+
+    let response = try await engine.computeEmbedding(contents: [.text("'s")])
+
+    XCTAssertFalse(response.embedding.isEmpty)
+    await engine.close()
+  }
+
+  func testInitialize_withMinVisionTokensExceedingVisionTokens_throwsError() async throws {
+    let config = EmbeddingEngineConfig(
+      modelPath: modelPath,
+      backend: .cpu(),
+      visionTokensPerImage: 140,
+      minVisionTokensPerImage: 280
+    )
+    let engine = EmbeddingEngine(config: config)
+
+    do {
+      try await engine.initialize()
+      XCTFail("Expected initialization failure")
+    } catch let error as LiteRTLMError {
+      XCTAssertEqual(error, .embeddingEngine(.failedToCreateEngine))
+      guard case .embeddingEngine(.failedToCreateEngine(let message)) = error else {
+        XCTFail("Expected failedToCreateEngine error, got \(error)")
+        return
+      }
+      XCTAssertTrue(
+        message.contains(
+          "min_vision_tokens_per_image (280) cannot be greater than vision_tokens_per_image (140)"
+        ),
+        "Unexpected error message: \(message)"
+      )
+    }
+  }
+
+  func testInitialize_withNegativeMinVisionTokens_throwsError() async throws {
+    let config = EmbeddingEngineConfig(
+      modelPath: modelPath,
+      backend: .cpu(),
+      minVisionTokensPerImage: -1
+    )
+    let engine = EmbeddingEngine(config: config)
+
+    do {
+      try await engine.initialize()
+      XCTFail("Expected initialization failure")
+    } catch let error as LiteRTLMError {
+      XCTAssertEqual(error, .embeddingEngine(.failedToCreateSettings))
+      guard case .embeddingEngine(.failedToCreateSettings(let message)) = error else {
+        XCTFail("Expected failedToCreateSettings error, got \(error)")
+        return
+      }
+      XCTAssertTrue(
+        message.contains("minVisionTokensPerImage must be in 0...\(Int32.max), got -1"),
+        "Unexpected error message: \(message)"
+      )
+    }
+  }
+
+  func testInitialize_withMinVisionTokensAboveInt32Max_throwsError() async throws {
+    let aboveInt32Max = Int(Int32.max) + 1
+    let config = EmbeddingEngineConfig(
+      modelPath: modelPath,
+      backend: .cpu(),
+      minVisionTokensPerImage: aboveInt32Max
+    )
+    let engine = EmbeddingEngine(config: config)
+
+    do {
+      try await engine.initialize()
+      XCTFail("Expected initialization failure")
+    } catch let error as LiteRTLMError {
+      XCTAssertEqual(error, .embeddingEngine(.failedToCreateSettings))
+      guard case .embeddingEngine(.failedToCreateSettings(let message)) = error else {
+        XCTFail("Expected failedToCreateSettings error, got \(error)")
+        return
+      }
+      XCTAssertTrue(
+        message.contains(
+          "minVisionTokensPerImage must be in 0...\(Int32.max), got \(aboveInt32Max)"),
+        "Unexpected error message: \(message)"
+      )
+    }
   }
 
   func testComputeEmbedding_withoutBackend_returnsNonEmptyEmbedding() async throws {

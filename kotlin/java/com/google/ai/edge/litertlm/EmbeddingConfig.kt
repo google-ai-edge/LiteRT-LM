@@ -27,6 +27,11 @@ package com.google.ai.edge.litertlm
  * @property modelFd File descriptor for the model bundle. Supported on Android.
  * @property maxInputLength Maximum sequence length (in tokens) for text encoder signatures.
  * @property visionTokensPerImage Desired number of vision tokens generated per image.
+ * @property minVisionTokensPerImage Smallest vision signature, in tokens per image, to load. Vision
+ *   encoder signatures that produce fewer vision tokens per image than this are not loaded, which
+ *   saves memory. When `null`, NPU vision backends load only the single signature for
+ *   `visionTokensPerImage` (matching Web), while CPU and GPU load all signatures up to
+ *   `visionTokensPerImage`. Set to `0` to load all signatures up to `visionTokensPerImage`.
  */
 data class EmbeddingEngineConfig
 @JvmOverloads
@@ -40,6 +45,7 @@ constructor(
   val maxInputLength: Int? = null,
   val visionTokensPerImage: Int? = null,
   val activationDataType: ActivationDataType? = null,
+  val minVisionTokensPerImage: Int? = null,
 ) {
   init {
     val hasPath = !modelPath.isNullOrEmpty()
