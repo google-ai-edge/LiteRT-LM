@@ -2244,5 +2244,181 @@ INSTANTIATE_TEST_SUITE_P(
       return std::string(info.param.name);
     });
 
+
+TEST(NpuKVCacheCachedPlanTest,
+     Float32TransposedSingleTokenDecodeAndRingbuffer) {
+  constexpr int kOuter = 2;
+  constexpr int kHidden = 11;  // Non-multiple of 4 to cover NEON + scalar tail.
+  constexpr int kSeq = 8;
+
+  NpuGraphLayout layout;
+  layout.uses_ringbuffer = true;
+  layout.kv_cache_buffers["kv_cache_k_0"] = {/*sequence_axis=*/3, /*is_local=*/true};
+  layout.kv_cache_buffers["kv_cache_v_0"] = {/*sequence_axis=*/3, /*is_local=*/true};
+  layout.kv_cache_buffers["kv_slice_k_0"] = {/*sequence_axis=*/3, /*is_local=*/true};
+  layout.kv_cache_buffers["kv_slice_v_0"] = {/*sequence_axis=*/3, /*is_local=*/true};
+
+  auto make_f32_buf = [](std::initializer_list<int32_t> dims) {
+    ::litert::RankedTensorType type(::litert::ElementType::Float32,
+                                    ::litert::Layout(::litert::Dimensions(dims)));
+    auto bytes = type.Bytes();
+    auto buf = ::litert::TensorBuffer::CreateManagedHostMemory(type, *bytes);
+    buf->Clear();
+    return std::move(*buf);
+  };
+  auto make_pos_buf = []() {
+    ::litert::RankedTensorType type(::litert::ElementType::Int32,
+                                    ::litert::Layout(::litert::Dimensions({1})));
+    auto bytes = type.Bytes();
+    auto buf = ::litert::TensorBuffer::CreateManagedHostMemory(type, *bytes);
+    buf->Clear();
+    return std::move(*buf);
+  };
+  auto dup_buf = [](const ::litert::TensorBuffer& b) {
+    auto d = b.Duplicate();
+    return std::move(*d);
+  };
+
+  auto k_cache = make_f32_buf({1, kOuter, kHidden, kSeq});
+  auto v_cache = make_f32_buf({1, kOuter, kHidden, kSeq});
+  auto k_slice = make_f32_buf({1, kOuter, kHidden, 1});
+  auto v_slice = make_f32_buf({1, kOuter, kHidden, 1});
+
+  absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer> dec_in;
+  absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer> dec_out;
+  dec_in.insert_or_assign("kv_cache_k_0", dup_buf(k_cache));
+  dec_in.insert_or_assign("kv_cache_v_0", dup_buf(v_cache));
+  dec_in.insert_or_assign("kv_slice_k_0", dup_buf(k_slice));
+  dec_in.insert_or_assign("kv_slice_v_0", dup_buf(v_slice));
+  dec_in.insert_or_assign("input_pos", make_pos_buf());
+  dec_out.insert_or_assign("kv_cache_k_0", dup_buf(k_cache));
+  dec_out.insert_or_assign("kv_cache_v_0", dup_buf(v_cache));
+
+  InferenceContext ctx({}, {}, std::move(dec_in), std::move(dec_out));
+  auto cache_or = NpuKVCache::CreateForTest(KVCacheUpdateMethod::kWH, nullptr,
+                                            std::move(ctx), {}, &layout);
+  ASSERT_TRUE(cache_or.ok()) << cache_or.status();
+  NpuKVCache kv_cache = std::move(*cache_or);
+
+  // Run 12 decode steps (wrapping ringbuffer of length 8).
+  for (int step = 0; step < 12; ++step) {
+    std::vector<float> k_vals(kOuter * kHidden);
+    std::vector<float> v_vals(kOuter * kHidden);
+    for (int o = 0; o < kOuter; ++o) {
+      for (int h = 0; h < kHidden; ++h) {
+        k_vals[o * kHidden + h] = static_cast<float>(step * 100 + o * 20 + h);
+        v_vals[o * kHidden + h] = static_cast<float>(-(step * 100 + o * 20 + h));
+      }
+    }
+    ASSERT_TRUE(k_slice.Write<float>(absl::MakeConstSpan(k_vals)));
+    ASSERT_TRUE(v_slice.Write<float>(absl::MakeConstSpan(v_vals)));
+    ASSERT_TRUE(kv_cache.SetDecodePosition(step).ok());
+    ASSERT_TRUE(kv_cache.RunDecode().ok());
+  }
+
+  // Slots 0..3 hold steps 8..11; slots 4..7 hold steps 4..7.
+  std::vector<float> k_out(kOuter * kHidden * kSeq);
+  std::vector<float> v_out(kOuter * kHidden * kSeq);
+  ASSERT_TRUE(k_cache.Read<float>(absl::MakeSpan(k_out)));
+  ASSERT_TRUE(v_cache.Read<float>(absl::MakeSpan(v_out)));
+  for (int o = 0; o < kOuter; ++o) {
+    for (int h = 0; h < kHidden; ++h) {
+      for (int slot = 0; slot < kSeq; ++slot) {
+        int expected_step = (slot < 4) ? (8 + slot) : slot;
+        float expected_k = static_cast<float>(expected_step * 100 + o * 20 + h);
+        int idx = (o * kHidden + h) * kSeq + slot;
+        EXPECT_FLOAT_EQ(k_out[idx], expected_k);
+        EXPECT_FLOAT_EQ(v_out[idx], -expected_k);
+      }
+    }
+  }
+}
+
+TEST(NpuKVCacheCachedPlanTest,
+     InvalidatesCachedStagePlanOnUpdateKVCacheBuffersAndMove) {
+  NpuGraphLayout layout;
+  layout.kv_cache_buffers["kv_cache_k_0"] = {/*sequence_axis=*/2, /*is_local=*/false};
+  layout.kv_cache_buffers["kv_cache_v_0"] = {/*sequence_axis=*/2, /*is_local=*/false};
+  layout.kv_cache_buffers["kv_slice_k_0"] = {/*sequence_axis=*/2, /*is_local=*/false};
+  layout.kv_cache_buffers["kv_slice_v_0"] = {/*sequence_axis=*/2, /*is_local=*/false};
+
+  auto make_f32_buf = [](std::initializer_list<int32_t> dims) {
+    ::litert::RankedTensorType type(::litert::ElementType::Float32,
+                                    ::litert::Layout(::litert::Dimensions(dims)));
+    auto bytes = type.Bytes();
+    auto buf = ::litert::TensorBuffer::CreateManagedHostMemory(type, *bytes);
+    buf->Clear();
+    return std::move(*buf);
+  };
+  auto make_pos_buf = []() {
+    ::litert::RankedTensorType type(::litert::ElementType::Int32,
+                                    ::litert::Layout(::litert::Dimensions({1})));
+    auto bytes = type.Bytes();
+    auto buf = ::litert::TensorBuffer::CreateManagedHostMemory(type, *bytes);
+    buf->Clear();
+    return std::move(*buf);
+  };
+  auto dup_buf = [](const ::litert::TensorBuffer& b) {
+    auto d = b.Duplicate();
+    return std::move(*d);
+  };
+
+  auto old_k = make_f32_buf({1, 1, 4, 4});
+  auto old_v = make_f32_buf({1, 1, 4, 4});
+  auto old_ks = make_f32_buf({1, 1, 1, 4});
+  auto old_vs = make_f32_buf({1, 1, 1, 4});
+
+  absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer> dec_in;
+  absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer> dec_out;
+  dec_in.insert_or_assign("kv_cache_k_0", dup_buf(old_k));
+  dec_in.insert_or_assign("kv_cache_v_0", dup_buf(old_v));
+  dec_in.insert_or_assign("kv_slice_k_0", dup_buf(old_ks));
+  dec_in.insert_or_assign("kv_slice_v_0", dup_buf(old_vs));
+  dec_in.insert_or_assign("input_pos", make_pos_buf());
+  dec_out.insert_or_assign("kv_cache_k_0", dup_buf(old_k));
+  dec_out.insert_or_assign("kv_cache_v_0", dup_buf(old_v));
+
+  InferenceContext ctx({}, {}, std::move(dec_in), std::move(dec_out));
+  auto cache_or = NpuKVCache::CreateForTest(KVCacheUpdateMethod::kWH, nullptr,
+                                            std::move(ctx), {}, &layout);
+  ASSERT_TRUE(cache_or.ok()) << cache_or.status();
+  NpuKVCache kv_cache = std::move(*cache_or);
+
+  // Step 0 populates decode_plan_ against old buffers.
+  const std::vector<float> vals0 = {1.f, 2.f, 3.f, 4.f};
+  ASSERT_TRUE(old_ks.Write<float>(absl::MakeConstSpan(vals0)));
+  ASSERT_TRUE(old_vs.Write<float>(absl::MakeConstSpan(vals0)));
+  ASSERT_TRUE(kv_cache.SetDecodePosition(0).ok());
+  ASSERT_TRUE(kv_cache.RunDecode().ok());
+
+  // Rebind to larger new buffers (simulating dynamic context growth).
+  auto new_k = make_f32_buf({1, 1, 8, 4});
+  auto new_v = make_f32_buf({1, 1, 8, 4});
+  auto new_ks = make_f32_buf({1, 1, 1, 4});
+  auto new_vs = make_f32_buf({1, 1, 1, 4});
+  absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer> new_in_kv;
+  absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer> new_dec_slices;
+  new_in_kv.insert_or_assign("kv_cache_k_0", dup_buf(new_k));
+  new_in_kv.insert_or_assign("kv_cache_v_0", dup_buf(new_v));
+  new_dec_slices.insert_or_assign("kv_slice_k_0", dup_buf(new_ks));
+  new_dec_slices.insert_or_assign("kv_slice_v_0", dup_buf(new_vs));
+  ASSERT_TRUE(
+      kv_cache.UpdateKVCacheBuffers(new_in_kv, {}, new_dec_slices, {}).ok());
+
+  // Move NpuKVCache after plan creation/rebind and write step 5.
+  NpuKVCache moved_cache = std::move(kv_cache);
+  const std::vector<float> vals5 = {10.f, 20.f, 30.f, 40.f};
+  ASSERT_TRUE(new_ks.Write<float>(absl::MakeConstSpan(vals5)));
+  ASSERT_TRUE(new_vs.Write<float>(absl::MakeConstSpan(vals5)));
+  ASSERT_TRUE(moved_cache.SetDecodePosition(5).ok());
+  ASSERT_TRUE(moved_cache.RunDecode().ok());
+
+  std::vector<float> new_k_out(8 * 4);
+  ASSERT_TRUE(new_k.Read<float>(absl::MakeSpan(new_k_out)));
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_FLOAT_EQ(new_k_out[5 * 4 + i], vals5[i]);
+  }
+}
+
 }  // namespace
 }  // namespace litert::lm
