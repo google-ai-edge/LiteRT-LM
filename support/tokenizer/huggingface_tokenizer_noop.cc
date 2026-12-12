@@ -39,7 +39,7 @@ HuggingFaceTokenizer::CreateFromFile(absl::string_view json_path) {
 }
 
 ABSL_ATTRIBUTE_WEAK absl::StatusOr<std::unique_ptr<HuggingFaceTokenizer>>
-HuggingFaceTokenizer::CreateFromJson(const std::string& json) {
+HuggingFaceTokenizer::CreateFromJson(absl::string_view json) {
   return absl::UnimplementedError(
       "HuggingFace tokenizer is disabled in this build.");
 }
