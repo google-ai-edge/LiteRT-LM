@@ -27,9 +27,6 @@
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "runtime/components/constrained_decoding/constraint.h"
 #include "runtime/components/constrained_decoding/constraint_provider.h"
-#if defined(LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS)
-#include "runtime/components/constrained_decoding/gemma_model_constraint_provider.h"
-#endif  // LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS
 #include "runtime/components/constrained_decoding/tool_choice.h"
 #include "runtime/conversation/io_types.h"
 #include "runtime/conversation/model_data_processor/gemma3_data_processor_config.h"
@@ -85,18 +82,8 @@ class Gemma3DataProcessor
   bool PushDummyUserMessageToPreface() const override { return true; }
 
  private:
-#if defined(LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS)
-  // TODO(b/574011343): Remove the FST path once LLGuidance tool call
-  // constraints are validated and made the default.
-  using ConstraintProviderPtr =
-      std::unique_ptr<LiteRtLmGemmaModelConstraintProvider,
-                      decltype(&LiteRtLmGemmaModelConstraintProvider_Destroy)>;
-#else
-  using ConstraintProviderPtr = std::unique_ptr<ConstraintProvider>;
-#endif  // LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS
-
   explicit Gemma3DataProcessor(
-      ConstraintProviderPtr constraint_provider,
+      std::unique_ptr<ConstraintProvider> constraint_provider,
       const Gemma3DataProcessorConfig& config = Gemma3DataProcessorConfig(),
       std::optional<Preface> preface = std::nullopt,
       std::unique_ptr<ImagePreprocessor> image_preprocessor = nullptr,
@@ -121,7 +108,7 @@ class Gemma3DataProcessor
                                        Gemma3DataProcessorArguments>& other)
       override;
 
-  ConstraintProviderPtr constraint_provider_;
+  std::unique_ptr<ConstraintProvider> constraint_provider_;
   Gemma3DataProcessorConfig config_;
   std::optional<Preface> preface_;
   std::unique_ptr<ImagePreprocessor> image_preprocessor_;

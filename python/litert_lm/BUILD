@@ -264,12 +264,10 @@ py_test(
 # they can be resolved via $ORIGIN / @loader_path / same-directory lookup at
 # runtime.
 _PREBUILT_LIBS = [
-    "libGemmaModelConstraintProvider",
     "libwebgpu_dawn",
 ]
 
 _WINDOWS_PREBUILT_LIBS = [
-    "libGemmaModelConstraintProvider",
     "webgpu_dawn",
 ]
 

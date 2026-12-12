@@ -26,14 +26,6 @@ package(
     ],
 )
 
-# LLGuidance is the default (--//build_config:enable_llguidance=true).
-# Pass --//build_config:enable_fst_constraints=true
-# to opt in to the legacy FST constraint provider instead.
-alias(
-    name = "litert_lm_fst_constraints_disabled",
-    actual = "//build_config:disable_fst_constraints",
-)
-
 cc_library(
     name = "config_registry",
     hdrs = [
@@ -623,7 +615,6 @@ GEMMA3_DATA_PROCESSOR_COMMON_DEPS = [
     ":generic_data_processor_config",
     ":model_data_processor",
     ":multimodal_processor_helper",
-    "@com_google_absl//absl/log:absl_log",
     "@com_google_absl//absl/memory",
     "@com_google_absl//absl/status",
     "@com_google_absl//absl/status:status_macros",
@@ -646,7 +637,6 @@ GEMMA3_DATA_PROCESSOR_COMMON_DEPS = [
     "//support/preprocessor:image_preprocessor_impl",
     "//support/tokenizer",
     "@com_googlesource_code_re2//:re2",
-    "@sentencepiece//:sentencepiece_model_cc_proto",
 ]
 
 gemma_data_processor_libraries(
@@ -689,15 +679,11 @@ cc_library(
     name = "function_gemma_data_processor",
     srcs = ["function_gemma_data_processor.cc"],
     hdrs = ["function_gemma_data_processor.h"],
-    defines = ["ENABLE_FUNCTION_GEMMA_DATA_PROCESSOR"] + select({
-        ":litert_lm_fst_constraints_disabled": [],
-        "//conditions:default": ["LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS"],
-    }),
+    defines = ["ENABLE_FUNCTION_GEMMA_DATA_PROCESSOR"],
     deps = [
         ":data_utils",
         ":function_gemma_data_processor_config",
         ":model_data_processor",
-        "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -707,6 +693,9 @@ cc_library(
         "@nlohmann_json//:json",
         "//runtime/components/constrained_decoding:constraint",
         "//runtime/components/constrained_decoding:constraint_provider",
+        "//runtime/components/constrained_decoding:llg_constraint_config",
+        "//runtime/components/constrained_decoding:llg_constraint_provider_or_noop",
+        "//runtime/components/constrained_decoding:llguidance_schema_utils",
         "//runtime/components/constrained_decoding:tool_choice",
         "//runtime/components/tool_use:fc_tool_format_utils",
         "//runtime/components/tool_use:parser_utils",
@@ -714,17 +703,7 @@ cc_library(
         "//runtime/engine:io_types",
         "//runtime/util:litert_status_util",
         "//support/tokenizer",
-        "@sentencepiece//:sentencepiece_model_cc_proto",
-    ] + select({
-        ":litert_lm_fst_constraints_disabled": [
-            "//runtime/components/constrained_decoding:llg_constraint_config",
-            "//runtime/components/constrained_decoding:llg_constraint_provider_or_noop",
-            "//runtime/components/constrained_decoding:llguidance_schema_utils",
-        ],
-        "//conditions:default": [
-            "//runtime/components/constrained_decoding:gemma_model_constraint_provider_lib",
-        ],
-    }),
+    ],
 )
 
 cc_test(
@@ -848,7 +827,6 @@ GEMMA4_DATA_PROCESSOR_COMMON_DEPS = [
     "//support/preprocessor:stb_image_preprocessor",
     "//support/tokenizer",
     "@com_googlesource_code_re2//:re2",
-    "@sentencepiece//:sentencepiece_model_cc_proto",
 ]
 
 gemma_data_processor_libraries(
@@ -860,7 +838,7 @@ gemma_data_processor_libraries(
 )
 
 # Convenience bundle of lightweight Gemma data processors (Gemma3, Gemma4, and
-# TinyGemma) with FST constrained decoding and ANTLR Rust tool-use parsers
+# TinyGemma) with constrained decoding and ANTLR Rust tool-use parsers
 # excluded.
 cc_library(
     name = "gemma_data_processors_lite",
