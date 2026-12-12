@@ -884,6 +884,7 @@ cc_library(
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
+        "//third_party/gloop/util/gtl:c_memcpy",
         "@litert//litert/c:litert_common",
         "@litert//litert/c:litert_model_types",
         "@litert//litert/cc:litert_common",
