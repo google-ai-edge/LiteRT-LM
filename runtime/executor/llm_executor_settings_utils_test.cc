@@ -22,6 +22,16 @@
 #include <utility>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+#if !defined(__ANDROID__) && !defined(__EMSCRIPTEN__) && \
+    (!defined(__APPLE__) || TARGET_OS_OSX)
+#include <algorithm>
+#include <thread>
+#endif
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl

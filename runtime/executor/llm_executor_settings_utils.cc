@@ -21,6 +21,16 @@
 #include <variant>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+#if !defined(__ANDROID__) && !defined(__EMSCRIPTEN__) && \
+    (!defined(__APPLE__) || TARGET_OS_OSX)
+#include <algorithm>
+#include <thread>
+#endif
+
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -47,8 +57,33 @@ namespace litert::lm {
 namespace {
 
 // Default number of threads for WebGPU weight upload and kernel compilation.
-constexpr int kDefaultNumThreadsToUpload = 2;
-constexpr int kDefaultNumThreadsToCompile = 1;
+// Mobile and web preserve the 2 / 1 defaults. Desktop scales with
+// `std::thread::hardware_concurrency()` while bounding thread counts to
+// [2, 8] for upload and [1, 4] for compile so low-core hosts are not
+// oversubscribed and transient staging / shader compiler memory stays bounded
+// on high-core hosts.
+constexpr int kMinNumThreadsToUpload = 2;
+constexpr int kMinNumThreadsToCompile = 1;
+#if !defined(__ANDROID__) && !defined(__EMSCRIPTEN__) && \
+    (!defined(__APPLE__) || TARGET_OS_OSX)
+constexpr int kMaxDesktopNumThreadsToUpload = 8;
+constexpr int kMaxDesktopNumThreadsToCompile = 4;
+
+int DefaultNumThreadsToUpload() {
+  const unsigned int hw_threads = std::thread::hardware_concurrency();
+  return static_cast<int>(std::clamp<unsigned int>(
+      hw_threads, kMinNumThreadsToUpload, kMaxDesktopNumThreadsToUpload));
+}
+
+int DefaultNumThreadsToCompile() {
+  const unsigned int hw_threads = std::thread::hardware_concurrency();
+  return static_cast<int>(std::clamp<unsigned int>(
+      hw_threads / 2, kMinNumThreadsToCompile, kMaxDesktopNumThreadsToCompile));
+}
+#else
+int DefaultNumThreadsToUpload() { return kMinNumThreadsToUpload; }
+int DefaultNumThreadsToCompile() { return kMinNumThreadsToCompile; }
+#endif
 constexpr int kDefaultNumStepsOfCommandBufferPreparations = 2;
 
 // Only YnnpackMode::kAuto uses it, in builds that have YNNPACK.
@@ -267,11 +302,11 @@ absl::StatusOr<litert::Options> CreateCompilationOptions(
       gpu_compilation_options.SetNumThreadsToUpload(
           advanced_settings.num_threads_to_upload >= 0
               ? advanced_settings.num_threads_to_upload
-              : kDefaultNumThreadsToUpload);
+              : DefaultNumThreadsToUpload());
       gpu_compilation_options.SetNumThreadsToCompile(
           advanced_settings.num_threads_to_compile >= 0
               ? advanced_settings.num_threads_to_compile
-              : kDefaultNumThreadsToCompile);
+              : DefaultNumThreadsToCompile());
       compilation_options.SetHardwareAccelerators(HwAccelerators::kGpu);
       break;
     }
