@@ -23,6 +23,7 @@
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "runtime/components/sampler.h"
+#include "runtime/components/sampling_cpu_util.h"
 #include "runtime/proto/sampler_params.pb.h"
 
 namespace litert::lm {
@@ -86,6 +87,7 @@ class TopPSampler : public Sampler {
   // The logits data to be used for sampling. Having it as a member to avoid
   // re-allocating the vector for each sampling call.
   std::vector<float> logits_data_;
+  TopKTopPSamplingScratch sampling_scratch_;
 };
 
 }  // namespace litert::lm
