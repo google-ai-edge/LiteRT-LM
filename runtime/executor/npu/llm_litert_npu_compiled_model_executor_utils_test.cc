@@ -3595,5 +3595,26 @@ TEST_F(LlmLiteRtNpuDecodeStepTest,
               ElementsAre(1, 2, 3, 6, 7));
 }
 
+
+TEST(CanAllocateCpuCachedAhwbTest, ChecksAhwbSupportAndValidBufferSize) {
+  const std::vector<::litert::TensorBufferType> ahwb_types = {
+      ::litert::TensorBufferType::kHostMemory,
+      ::litert::TensorBufferType::kAhwb,
+  };
+  const std::vector<::litert::TensorBufferType> host_only = {
+      ::litert::TensorBufferType::kHostMemory,
+  };
+
+  EXPECT_TRUE(CanAllocateCpuCachedAhwb(ahwb_types, /*buffer_size=*/1048576));
+  EXPECT_FALSE(CanAllocateCpuCachedAhwb(ahwb_types, /*buffer_size=*/0));
+  EXPECT_FALSE(CanAllocateCpuCachedAhwb(host_only, /*buffer_size=*/1048576));
+  EXPECT_FALSE(CanAllocateCpuCachedAhwb({}, /*buffer_size=*/1048576));
+  if constexpr (sizeof(size_t) > sizeof(uint32_t)) {
+    const size_t too_large =
+        static_cast<size_t>(std::numeric_limits<uint32_t>::max()) + 1;
+    EXPECT_FALSE(CanAllocateCpuCachedAhwb(ahwb_types, too_large));
+  }
+}
+
 }  // namespace
 }  // namespace litert::lm
