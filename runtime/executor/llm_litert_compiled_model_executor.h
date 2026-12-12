@@ -174,8 +174,11 @@ class LlmLiteRtCompiledModelExecutorBase : public LlmExecutor {
   // `logits_data_type` is optional because the executor usually knows the
   // logits data type from initialization. If it is not provided, the executor
   // uses the internally stored `logits_data_type_`.
+  absl::Status InitializeSampler() override {
+    return InitializeSampler(std::nullopt);
+  }
   absl::Status InitializeSampler(
-      std::optional<ActivationDataType> logits_data_type = std::nullopt);
+      std::optional<ActivationDataType> logits_data_type);
 
   // Updates the sampler's config.
   absl::Status UpdateSamplerConfig();
