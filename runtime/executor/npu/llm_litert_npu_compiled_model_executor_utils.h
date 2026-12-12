@@ -553,13 +553,46 @@ struct NpuAuxiliaryContext {
 
   static absl::StatusOr<NpuAuxiliaryContext> Create(
       ::litert::Environment& env, const litert::Model& npu_auxiliary_model,
-      const LlmExecutorSettings& settings, bool is_dynamic_model = false);
+      const LlmExecutorSettings& settings, bool is_dynamic_model = false,
+      absl::Span<const std::string> selected_signatures = {});
 };
+
+// Returns the subset of auxiliary signature keys that must still be compiled
+// when handwritten mask and/or KV cache update paths bypass the corresponding
+// auxiliary model subgraphs. Returns an empty vector when all signatures should
+// be compiled (either nothing is skipped or no active signatures would remain).
+std::vector<std::string> SelectActiveAuxiliarySignatures(
+    absl::Span<const absl::string_view> all_signature_keys,
+    bool skip_mask_signatures, bool skip_cache_update_signatures);
+
+// Checks whether `signature` exists on the auxiliary model (via `model`
+// metadata when `use_model_metadata` is true, or `compiled_model` otherwise).
+bool HasAuxSignature(const ::litert::Model* model,
+                     const ::litert::CompiledModel& compiled_model,
+                     bool use_model_metadata, absl::string_view signature);
+
+// Returns signature input/output names via `model` metadata when
+// `use_model_metadata` is true, or `compiled_model` otherwise.
+absl::StatusOr<std::vector<absl::string_view>> GetAuxSignatureInputNames(
+    const ::litert::Model* model, const ::litert::CompiledModel& compiled_model,
+    bool use_model_metadata, absl::string_view signature);
+absl::StatusOr<std::vector<absl::string_view>> GetAuxSignatureOutputNames(
+    const ::litert::Model* model, const ::litert::CompiledModel& compiled_model,
+    bool use_model_metadata, absl::string_view signature);
+
+// Creates a host-memory input buffer from `model` tensor metadata when
+// `use_model_metadata` is true, or delegates to
+// `compiled_model.CreateInputBuffer` otherwise.
+absl::StatusOr<::litert::TensorBuffer> CreateAuxInputBuffer(
+    ::litert::Environment* env, const ::litert::Model* model,
+    const ::litert::CompiledModel& compiled_model, bool use_model_metadata,
+    absl::string_view signature, absl::string_view input_name);
 
 // Creates the context for the NPU auxiliary model.
 absl::StatusOr<NpuAuxiliaryContext> CreateNpuAuxiliaryContext(
     ::litert::Environment& env, const litert::Model& npu_auxiliary_model,
-    const LlmExecutorSettings& settings, bool is_dynamic_model = false);
+    const LlmExecutorSettings& settings, bool is_dynamic_model = false,
+    absl::Span<const std::string> selected_signatures = {});
 
 // Holds the context for the drafter model.
 //

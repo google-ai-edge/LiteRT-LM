@@ -1828,20 +1828,23 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::GrowDynamicKVCache(
   built.group.decode_aux_signatures = old_group.decode_aux_signatures;
   built.group.verify_aux_signatures = old_group.verify_aux_signatures;
 
-  // 2. Resize the auxiliary mask signatures to the new context size.
-  LITERT_RETURN_IF_ERROR(ResizeAuxiliaryMaskInputs(
-      npu_auxiliary_context_.npu_auxiliary_compiled_model, built.group,
-      built.resolved_context_size));
-  // Dynamic mask signatures take extra `local_context_length` /
-  // `global_context_length` inputs whose values are never read: they only carry
-  // the context size through their shape so that the mask outputs can be
-  // resized. After resizing the signatures above, the existing buffers no
-  // longer match the signature's expected shape, and the compiled model rejects
-  // them on Run(). Re-create only the ones whose shape changed.
-  LITERT_RETURN_IF_ERROR(main_mask_.RecreateContextLengthInputBuffers(
-      built.group.prefill_signatures.mask,
-      built.group.decode_aux_signatures.mask,
-      built.group.verify_aux_signatures.mask));
+  // 2. Resize the auxiliary mask signatures to the new context size when the
+  // compiled auxiliary mask subgraphs are active.
+  if (main_mask_.GetMethod() != MaskUpdateMethod::kWH) {
+    LITERT_RETURN_IF_ERROR(ResizeAuxiliaryMaskInputs(
+        npu_auxiliary_context_.npu_auxiliary_compiled_model, built.group,
+        built.resolved_context_size));
+    // Dynamic mask signatures take extra `local_context_length` /
+    // `global_context_length` inputs whose values are never read: they only
+    // carry the context size through their shape so that the mask outputs can
+    // be resized. After resizing the signatures above, the existing buffers no
+    // longer match the signature's expected shape, and the compiled model
+    // rejects them on Run(). Re-create only the ones whose shape changed.
+    LITERT_RETURN_IF_ERROR(main_mask_.RecreateContextLengthInputBuffers(
+        built.group.prefill_signatures.mask,
+        built.group.decode_aux_signatures.mask,
+        built.group.verify_aux_signatures.mask));
+  }
 
   // 3. Migrate the processed tokens into the new KV cache. The destination
   // buffers are fresh allocations rather than aliases, so every KV cache buffer
@@ -3865,18 +3868,6 @@ LlmLiteRtNpuCompiledModelExecutor::Create(
       auto npu_auxiliary_lrt_model,
       resources.GetTFLiteModel(proto::LlmMetadata::TF_LITE_AUX));
 
-  LITERT_ASSIGN_OR_RETURN(
-      auto npu_auxiliary_context,
-      CreateNpuAuxiliaryContext(env, *npu_auxiliary_lrt_model, mutable_settings,
-                                is_dynamic_model));
-
-  for (auto& group : context_groups) {
-    group.decode_aux_signatures = BuildResolvedDecodeAuxiliarySignatures(
-        npu_auxiliary_context.npu_auxiliary_compiled_model, group.context_size);
-    group.verify_aux_signatures = BuildResolvedVerifyAuxiliarySignatures(
-        npu_auxiliary_context.npu_auxiliary_compiled_model, group.context_size);
-  }
-
   MaskUpdateMethod mask_update_method = MaskUpdateMethod::kModel;
   // Models with a ringbuffer must use the handwritten KV cache update path
   // because they do not use dynamic_update_slice and reuse the same KV cache
@@ -3901,6 +3892,34 @@ LlmLiteRtNpuCompiledModelExecutor::Create(
     }
   }
 
+  std::vector<std::string> selected_aux_signatures;
+  if (mask_update_method == MaskUpdateMethod::kWH ||
+      cache_update_method == KVCacheUpdateMethod::kWH) {
+    if (auto all_keys = npu_auxiliary_lrt_model->GetSignatureKeys();
+        all_keys.HasValue()) {
+      std::vector<absl::string_view> key_views;
+      key_views.reserve(all_keys->size());
+      for (const auto& k : *all_keys) {
+        key_views.emplace_back(k.data(), k.size());
+      }
+      selected_aux_signatures = SelectActiveAuxiliarySignatures(
+          key_views, mask_update_method == MaskUpdateMethod::kWH,
+          cache_update_method == KVCacheUpdateMethod::kWH);
+    }
+  }
+
+  LITERT_ASSIGN_OR_RETURN(
+      auto npu_auxiliary_context,
+      CreateNpuAuxiliaryContext(env, *npu_auxiliary_lrt_model, mutable_settings,
+                                is_dynamic_model, selected_aux_signatures));
+
+  for (auto& group : context_groups) {
+    group.decode_aux_signatures = BuildResolvedDecodeAuxiliarySignatures(
+        npu_auxiliary_context.npu_auxiliary_compiled_model, group.context_size);
+    group.verify_aux_signatures = BuildResolvedVerifyAuxiliarySignatures(
+        npu_auxiliary_context.npu_auxiliary_compiled_model, group.context_size);
+  }
+
   // We create the auxiliary components and start out with the smallest context
   // size.
   const auto& first_prefill_sigs = context_groups[0].prefill_signatures;
@@ -3913,7 +3932,7 @@ LlmLiteRtNpuCompiledModelExecutor::Create(
   auto& first_verify_in =
       context_groups[0].text_decoder_inference_context.verify_input_buffers;
 
-  if (is_dynamic_model) {
+  if (is_dynamic_model && mask_update_method != MaskUpdateMethod::kWH) {
     LITERT_RETURN_IF_ERROR(ResizeAuxiliaryMaskInputs(
         npu_auxiliary_context.npu_auxiliary_compiled_model, context_groups[0],
         resolved_context_size));
@@ -3926,7 +3945,8 @@ LlmLiteRtNpuCompiledModelExecutor::Create(
                       first_prefill_sigs.mask, first_decode_aux_sigs.mask,
                       first_verify_aux_sigs.mask, first_prefill_in,
                       first_decode_in, first_verify_in,
-                      &context_groups[0].layout));
+                      &context_groups[0].layout, &env,
+                      npu_auxiliary_lrt_model));
 
   LITERT_ASSIGN_OR_RETURN(
       auto main_rope,
@@ -3949,7 +3969,8 @@ LlmLiteRtNpuCompiledModelExecutor::Create(
               .text_decoder_inference_context.decode_output_buffers,
           context_groups[0]
               .text_decoder_inference_context.verify_output_buffers,
-          kv_quant_params, &context_groups[0].layout, kv_cache_init_value));
+          kv_quant_params, &context_groups[0].layout, kv_cache_init_value, &env,
+          npu_auxiliary_lrt_model));
 
   // Initialize NpuEmbedder (encapsulating all PLE parsing and embedding lookup
   // manager).

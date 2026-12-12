@@ -3595,5 +3595,95 @@ TEST_F(LlmLiteRtNpuDecodeStepTest,
               ElementsAre(1, 2, 3, 6, 7));
 }
 
+TEST(SelectActiveAuxiliarySignaturesTest, SkipsUnusedMaskAndCacheSignatures) {
+  const std::vector<absl::string_view> all_sigs = {
+      "prefill_rope_128",         "decode_rope",
+      "prefill_mask_128",         "decode_mask",
+      "prefill_cache_update_128", "decode_cache_update",
+  };
+
+  // Neither skipped -> empty (compile all).
+  EXPECT_THAT(SelectActiveAuxiliarySignatures(all_sigs, false, false),
+              testing::IsEmpty());
+
+  // Skip mask only.
+  EXPECT_THAT(
+      SelectActiveAuxiliarySignatures(all_sigs, true, false),
+      testing::ElementsAre("prefill_rope_128", "decode_rope",
+                           "prefill_cache_update_128", "decode_cache_update"));
+
+  // Skip cache_update only.
+  EXPECT_THAT(SelectActiveAuxiliarySignatures(all_sigs, false, true),
+              testing::ElementsAre("prefill_rope_128", "decode_rope",
+                                   "prefill_mask_128", "decode_mask"));
+
+  // Skip both -> only RoPE signatures compiled.
+  EXPECT_THAT(SelectActiveAuxiliarySignatures(all_sigs, true, true),
+              testing::ElementsAre("prefill_rope_128", "decode_rope"));
+}
+
+TEST(SelectActiveAuxiliarySignaturesTest, ReturnsEmptyWhenAllOrNoneFiltered) {
+  const std::vector<absl::string_view> mask_only = {"prefill_mask_128",
+                                                    "decode_mask"};
+  // Would filter out all signatures -> return empty to avoid invalid empty
+  // SetSelectedSignatures call.
+  EXPECT_THAT(SelectActiveAuxiliarySignatures(mask_only, true, true),
+              testing::IsEmpty());
+
+  const std::vector<absl::string_view> rope_only = {"prefill_rope_128",
+                                                    "decode_rope"};
+  // Nothing filtered out -> return empty (default compile all).
+  EXPECT_THAT(SelectActiveAuxiliarySignatures(rope_only, true, true),
+              testing::IsEmpty());
+}
+
+TEST_F(DrafterContextTest, AuxMetadataHelpersWorkWithUnselectedSignatures) {
+  // Build an aux model with two signatures ("mask_cache_640" and "mask") and
+  // compile only "mask" via SetSelectedSignatures, then verify the model
+  // metadata helpers still inspect and allocate host input buffers for the
+  // unselected "mask_cache_640" signature.
+  const std::vector<uint8_t> aux_buffer =
+      BuildMtpAuxModelBuffer({{"mask_cache_640", 640}, {"mask", 640}});
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto model,
+      ::litert::Model::CreateFromBuffer(
+          ::litert::BufferRef<uint8_t>(aux_buffer.data(), aux_buffer.size())));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto options, ::litert::Options::Create());
+  options.SetHardwareAccelerators(::litert::HwAccelerators::kCpu);
+  LITERT_ASSERT_OK_AND_ASSIGN(auto& rt_opts, options.GetRuntimeOptions());
+  const std::vector<::litert::StringView> selected = {"mask"};
+  ASSERT_TRUE(rt_opts.SetSelectedSignatures(selected).HasValue());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto compiled_model,
+      ::litert::CompiledModel::Create(
+          *env_,
+          ::litert::BufferRef<uint8_t>(aux_buffer.data(), aux_buffer.size()),
+          options));
+
+  EXPECT_TRUE(HasAuxSignature(&model, compiled_model,
+                              /*use_model_metadata=*/true, "mask_cache_640"));
+  EXPECT_FALSE(HasAuxSignature(&model, compiled_model,
+                               /*use_model_metadata=*/true, ""));
+
+  auto in_names =
+      GetAuxSignatureInputNames(&model, compiled_model,
+                                /*use_model_metadata=*/true, "mask_cache_640");
+  ASSERT_TRUE(in_names.ok()) << in_names.status();
+  EXPECT_THAT(*in_names, testing::Contains(MaskSignatures::kMaskInputTimeStep));
+
+  auto out_names =
+      GetAuxSignatureOutputNames(&model, compiled_model,
+                                 /*use_model_metadata=*/true, "mask_cache_640");
+  ASSERT_TRUE(out_names.ok()) << out_names.status();
+  EXPECT_FALSE(out_names->empty());
+
+  auto host_buf = CreateAuxInputBuffer(
+      &*env_, &model, compiled_model, /*use_model_metadata=*/true,
+      "mask_cache_640", MaskSignatures::kMaskInputTimeStep);
+  ASSERT_TRUE(host_buf.ok()) << host_buf.status();
+  LITERT_ASSERT_OK_AND_ASSIGN(auto bytes, host_buf->Size());
+  EXPECT_GT(bytes, 0u);
+}
+
 }  // namespace
 }  // namespace litert::lm
