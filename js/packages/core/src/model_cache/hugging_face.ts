@@ -216,6 +216,35 @@ export async function resolveHuggingFaceModel(
   return {source, repo, revision, commit, path: file.path};
 }
 
+/** Where a Hugging Face download URL points. */
+export declare interface HuggingFaceResolveUrlParts {
+  repo: `${string}/${string}`;
+  /** The revision in the URL, e.g. the commit for a resolved model. */
+  revision: string;
+  path: string;
+}
+
+/**
+ * Parses a Hugging Face Hub download URL, like the ones
+ * `resolveHuggingFaceModel()` returns
+ * (`https://huggingface.co/<org>/<repo>/resolve/<revision>/<path>`), or
+ * returns undefined if it isn't one.
+ */
+export function parseHuggingFaceResolveUrl(url: string):
+    HuggingFaceResolveUrlParts|undefined {
+  if (!url.startsWith(`${ENDPOINT}/`)) return undefined;
+  const match = /^([^/]+)\/([^/]+)\/resolve\/([^/]+)\/(.+)$/.exec(
+      url.slice(ENDPOINT.length + 1).split(/[?#]/)[0]);
+  if (!match) return undefined;
+  try {
+    const [org, name, revision, path] =
+        match.slice(1).map(part => decodeURIComponent(part));
+    return {repo: `${org}/${name}`, revision, path};
+  } catch {
+    return undefined;
+  }
+}
+
 /** The fields used from a file's Git LFS info in the Hub API. */
 export declare interface HubFileLfs {
   sha256?: string;

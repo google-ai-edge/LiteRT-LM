@@ -15,7 +15,7 @@
  */
 
 import {setCacheEnvironmentForTesting} from './environment.js';
-import {HuggingFaceFile, HuggingFaceModelRef, parseHuggingFaceUri, resolveHuggingFaceModel, toHuggingFaceUri} from './hugging_face.js';
+import {HuggingFaceFile, HuggingFaceModelRef, parseHuggingFaceResolveUrl, parseHuggingFaceUri, resolveHuggingFaceModel, toHuggingFaceUri} from './hugging_face.js';
 
 describe('parseHuggingFaceUri', () => {
   const cases: Array<[string, HuggingFaceModelRef]> = [
@@ -463,6 +463,30 @@ describe('resolveHuggingFaceModel', () => {
 
     for (const [, init] of fetchSpy.calls.allArgs()) {
       expect(init!.signal).toBe(controller.signal);
+    }
+  });
+});
+
+describe('parseHuggingFaceResolveUrl', () => {
+  it('parses Hugging Face download URLs', () => {
+    const base = 'https://huggingface.co/org/repo/resolve';
+    expect(parseHuggingFaceResolveUrl(`${base}/c0ffee/model.litertlm`))
+        .toEqual(
+            {repo: 'org/repo', revision: 'c0ffee', path: 'model.litertlm'});
+    expect(parseHuggingFaceResolveUrl(
+               `${base}/main/dir/a%20b.litertlm?download=true`))
+        .toEqual(
+            {repo: 'org/repo', revision: 'main', path: 'dir/a b.litertlm'});
+  });
+
+  it('returns undefined for other URLs', () => {
+    for (const url of [
+           'https://example.com/org/repo/resolve/main/model.litertlm',
+           'https://huggingface.co/org/repo/blob/main/model.litertlm',
+           'https://huggingface.co/org/repo/resolve/main',
+           'https://huggingface.co/org/repo/resolve/main/%E0%A4%A.litertlm',
+         ]) {
+      expect(parseHuggingFaceResolveUrl(url)).withContext(url).toBeUndefined();
     }
   });
 });

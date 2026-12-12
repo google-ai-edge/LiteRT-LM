@@ -29,6 +29,23 @@ export function getModelLockName(key: string): string {
 }
 
 /**
+ * Returns the name of the Web Lock that guards a whole cache. Writes hold it
+ * shared, and garbage collection holds it exclusively, so that it doesn't
+ * delete sections that a write has stored but not referred to yet.
+ */
+export function getCacheLockName(cacheName: string): string {
+  return `litertlm-cache:${cacheName}`;
+}
+
+/**
+ * Returns the name of the Web Lock held exclusively while storing the section
+ * with this SHA-256, so that two tabs don't store it at the same time.
+ */
+export function getSectionLockName(sha256: string): string {
+  return `litertlm-section:${sha256}`;
+}
+
+/**
  * Runs `fn` while holding a Web Lock, and returns its result. The lock is
  * released when `fn` settles, including when it throws. Rejects with the
  * signal's reason if `signal` is aborted before the lock is acquired.
