@@ -199,10 +199,9 @@ def _parse_model_config(data: dict[str, Any]) -> ModelConfig:
 # NOTE: We intentionally implement a lightweight pure-Python schema validator
 # below rather than depending on the `jsonschema` library. `jsonschema` (via its
 # transitive dependency `referencing` / `rpds-py`) requires compiled Rust
-# C-extensions that are unsupported or fail to build on Python 3.10 and Android
-# environments. To maintain cross-platform compatibility across all LiteRT-LM
-# edge targets, keep this validation logic pure-Python without third-party
-# dependencies.
+# C-extensions that are unsupported or fail to build on Android environments.
+# To maintain cross-platform compatibility across all LiteRT-LM edge targets,
+# keep this validation logic pure-Python without third-party dependencies.
 
 
 class _SchemaValidationError(Exception):
@@ -316,7 +315,7 @@ def _validate_schema(
   """Validates config_data against schema in pure Python.
 
   Note: We intentionally do not use `jsonschema` here because `jsonschema`
-  depends on `rpds-py`, which does not support Python 3.10 and Android.
+  depends on `rpds-py`, which does not support Android.
 
   Args:
     config_data: The parsed JSON config dictionary to validate.
