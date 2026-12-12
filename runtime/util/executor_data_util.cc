@@ -125,8 +125,32 @@ absl::StatusOr<T> CombineExecutorDataImpl(std::vector<T>& executor_data) {
     combined_tensor_buffer_ptr += embeddings_size;
   }
   if constexpr (std::is_same_v<T, ExecutorVisionData>) {
-    return ExecutorVisionData(std::move(combined_tensor_buffer),
-                              /*per_layer_embeddings=*/std::nullopt);
+    ExecutorVisionData combined(std::move(combined_tensor_buffer),
+                                /*per_layer_embeddings=*/std::nullopt);
+    bool has_any_grids = false;
+    for (const auto& item : executor_data) {
+      if (!item.GetVisionGridSizes().empty()) {
+        has_any_grids = true;
+        break;
+      }
+    }
+    if (has_any_grids) {
+      std::vector<VisionGridSize> combined_grid_sizes;
+      for (const auto& item : executor_data) {
+        const auto& grids = item.GetVisionGridSizes();
+        if (!grids.empty()) {
+          combined_grid_sizes.insert(combined_grid_sizes.end(), grids.begin(),
+                                     grids.end());
+        } else {
+          // Keep 1:1 alignment with vision items so missing grid metadata on
+          // an earlier item never shifts later items' grids forward.
+          combined_grid_sizes.push_back(
+              VisionGridSize{.height = 0, .width = 0});
+        }
+      }
+      combined.SetVisionGridSizes(std::move(combined_grid_sizes));
+    }
+    return combined;
   } else if constexpr (std::is_same_v<T, ExecutorAudioData>) {
     int num_audio_tokens = 0;
     for (const auto& executor_data : executor_data) {

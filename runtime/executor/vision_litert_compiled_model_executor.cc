@@ -1000,8 +1000,58 @@ VisionLiteRtCompiledModelExecutor::EncodeInputMaps(
   AccumulateStat(latency_stats_, kVisionNumPatchesMetric,
                  static_cast<int64_t>(num_patches));
 
-  return ExecutorVisionData(std::move(output_tensor),
-                            /*per_layer_embeddings=*/std::nullopt);
+  ExecutorVisionData vision_data(std::move(output_tensor),
+                                 /*per_layer_embeddings=*/std::nullopt);
+  if (const auto positions_it = input_maps.find(kPositionsXy);
+      positions_it != input_maps.end()) {
+    if (auto grid = ExtractVisionGridSizeFromPositionsXy(
+            positions_it->second, output_rows, num_patches, source_output_rows,
+            vision_executor_properties_.patch_num_shrink_factor.value_or(1));
+        grid.has_value()) {
+      vision_data.SetVisionGridSizes({*grid});
+    }
+  }
+  return vision_data;
+}
+
+std::optional<VisionGridSize> ExtractVisionGridSizeFromPositionsXy(
+    const litert::TensorBuffer& positions_xy, int output_rows, int num_patches,
+    int source_output_rows, int patch_num_shrink_factor) {
+  if (output_rows <= 0 || num_patches > source_output_rows ||
+      patch_num_shrink_factor != 1) {
+    return std::nullopt;
+  }
+  auto positions_span = ReferTensorBufferAsSpan<int32_t>(positions_xy);
+  if (!positions_span.HasValue()) {
+    return std::nullopt;
+  }
+  const size_t total_pairs = positions_span->size() / 2;
+  if (total_pairs < static_cast<size_t>(output_rows)) {
+    return std::nullopt;
+  }
+  int max_x = -1;
+  int max_y = -1;
+  for (size_t i = 0; i < total_pairs; ++i) {
+    const int32_t x = (*positions_span)[i * 2 + 0];
+    const int32_t y = (*positions_span)[i * 2 + 1];
+    if (i < static_cast<size_t>(output_rows)) {
+      if (x < 0 || y < 0) {
+        return std::nullopt;
+      }
+      max_x = std::max(max_x, static_cast<int>(x));
+      max_y = std::max(max_y, static_cast<int>(y));
+    } else if (x >= 0 || y >= 0) {
+      // Trailing entries beyond `output_rows` must be padding (`< 0`);
+      // otherwise `positions_xy` is at unmerged/pooled patch resolution.
+      return std::nullopt;
+    }
+  }
+  if (max_x >= 0 && max_y >= 0 &&
+      (static_cast<int64_t>(max_y) + 1) * (static_cast<int64_t>(max_x) + 1) ==
+          output_rows) {
+    return VisionGridSize{.height = max_y + 1, .width = max_x + 1};
+  }
+  return std::nullopt;
 }
 
 absl::StatusOr<VisionExecutorProperties>

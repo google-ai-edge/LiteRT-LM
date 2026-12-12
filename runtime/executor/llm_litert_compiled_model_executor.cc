@@ -495,6 +495,19 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::CreatePrefillInputBuffers(
   prefill_input_buffers.insert_or_assign(prefill_signatures_.input_positions,
                                          std::move(positions_buffer));
 
+  if (prefill_signatures_.input_mrope_positions.has_value()) {
+    ABSL_RETURN_IF_ERROR(
+        dyn_shape_resolver(prefill_signatures_.input_mrope_positions.value()));
+    LITERT_ASSIGN_OR_RETURN(
+        auto mrope_positions_buffer,
+        compiled_model_->CreateInputBuffer(
+            prefill_signature,
+            prefill_signatures_.input_mrope_positions.value()));
+    prefill_input_buffers.insert_or_assign(
+        prefill_signatures_.input_mrope_positions.value(),
+        std::move(mrope_positions_buffer));
+  }
+
   if (prefill_signatures_.input_attn_mask.has_value()) {
     ABSL_ASSIGN_OR_RETURN(
         bool is_attn_dyn,
@@ -659,6 +672,69 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::LookupPendingTokenEmbeddings(
   return absl::OkStatus();
 }
 
+namespace {
+
+absl::StatusOr<size_t> ValidateMropeBuffer(const TensorBuffer& mrope_buf) {
+  LITERT_ASSIGN_OR_RETURN(auto tensor_type, mrope_buf.TensorType());
+  RET_CHECK(tensor_type.ElementType() == ElementType::Int32)
+      << "mrope_pos must have Int32 element type.";
+  const auto& dims = tensor_type.Layout().Dimensions();
+  RET_CHECK_EQ(dims.size(), 2) << "mrope_pos must have rank 2 ([3, T]).";
+  RET_CHECK_EQ(dims[0], 3) << "mrope_pos dim 0 must be 3 ([T, H, W]).";
+  RET_CHECK_GT(dims[1], 0) << "mrope_pos dim 1 must be positive.";
+  const size_t seq_stride = static_cast<size_t>(dims[1]);
+  LITERT_ASSIGN_OR_RETURN(auto mrope_size, mrope_buf.PackedSize());
+  RET_CHECK_GT(mrope_size, 0) << "mrope_pos packed size must be positive.";
+  const uint64_t expected_bytes =
+      uint64_t{3} * static_cast<uint64_t>(seq_stride) * sizeof(int32_t);
+  RET_CHECK_EQ(static_cast<uint64_t>(mrope_size), expected_bytes)
+      << "mrope_pos packed size does not match [3, T] int32.";
+  return seq_stride;
+}
+
+void CommitMropePrefix(RuntimeState& runtime_state,
+                       const MropePositionResult& mrope_result,
+                       int mrope_start_phys) {
+  const int committed =
+      std::clamp(runtime_state.current_step - mrope_start_phys, 0,
+                 static_cast<int>(mrope_result.positions.size()));
+  if (committed == 0) {
+    return;
+  }
+  while (static_cast<int>(runtime_state.mrope_delta_after_step.size()) <
+         mrope_start_phys) {
+    runtime_state.mrope_delta_after_step.push_back(
+        runtime_state.mrope_position_delta);
+  }
+  runtime_state.mrope_delta_after_step.resize(mrope_start_phys);
+  runtime_state.mrope_delta_after_step.insert(
+      runtime_state.mrope_delta_after_step.end(),
+      mrope_result.deltas_after_step.begin(),
+      mrope_result.deltas_after_step.begin() + committed);
+
+  while (static_cast<int>(runtime_state.mrope_pos_history.size()) <
+         mrope_start_phys) {
+    const int32_t p =
+        static_cast<int32_t>(runtime_state.mrope_pos_history.size()) +
+        runtime_state.mrope_position_delta;
+    runtime_state.mrope_pos_history.push_back(MropePosition{p, p, p});
+  }
+  runtime_state.mrope_pos_history.resize(mrope_start_phys);
+  runtime_state.mrope_pos_history.insert(
+      runtime_state.mrope_pos_history.end(), mrope_result.positions.begin(),
+      mrope_result.positions.begin() + committed);
+
+  if (committed == static_cast<int>(mrope_result.positions.size())) {
+    runtime_state.mrope_position_delta =
+        mrope_result.next_rope_pos - runtime_state.current_step;
+  } else {
+    runtime_state.mrope_position_delta =
+        mrope_result.deltas_after_step[committed - 1];
+  }
+}
+
+}  // namespace
+
 absl::Status LlmLiteRtCompiledModelExecutorBase::RollBackProcessedTokens() {
   int current_step = llm_context_->runtime_state().current_step;
   ProcessedTokens& processed_tokens =
@@ -666,11 +742,26 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::RollBackProcessedTokens() {
   if (current_step == processed_tokens.TokenCount()) {
     return absl::OkStatus();
   }
+  auto& runtime_state = llm_context_->runtime_state();
   if (current_step == 0) {
     ABSL_RETURN_IF_ERROR(processed_tokens.RollBackToStep(0));
+    runtime_state.mrope_position_delta = 0;
+    runtime_state.mrope_delta_after_step.clear();
+    runtime_state.mrope_pos_history.clear();
+    runtime_state.pending_mrope_pos.reset();
   } else {
     auto token_at_step = processed_tokens.GetTokenAtStep(current_step - 1);
     ABSL_RETURN_IF_ERROR(processed_tokens.RollBackToStep(current_step - 1));
+    if (current_step <=
+        static_cast<int>(runtime_state.mrope_delta_after_step.size())) {
+      runtime_state.mrope_position_delta =
+          runtime_state.mrope_delta_after_step[current_step - 1];
+      runtime_state.mrope_delta_after_step.resize(current_step);
+    }
+    if (current_step <=
+        static_cast<int>(runtime_state.mrope_pos_history.size())) {
+      runtime_state.mrope_pos_history.resize(current_step);
+    }
     if (!token_at_step.empty()) {
       RET_CHECK_EQ(token_at_step.size(), 1);
       // Multimodal input (negative sentinel token IDs) cannot become a pending
@@ -680,8 +771,16 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::RollBackProcessedTokens() {
         ABSL_RETURN_IF_ERROR(LookupPendingTokenEmbeddings(*pending_token));
         ABSL_RETURN_IF_ERROR(
             processed_tokens.AddPendingInputToken({std::move(pending_token)}));
+        if (current_step <=
+            static_cast<int>(runtime_state.mrope_pos_history.size())) {
+          runtime_state.pending_mrope_pos =
+              runtime_state.mrope_pos_history[current_step - 1];
+        } else {
+          runtime_state.pending_mrope_pos.reset();
+        }
       } else {
         processed_tokens.AddProcessedTokens({token_at_step.at(0)});
+        runtime_state.pending_mrope_pos.reset();
       }
     }
   }
@@ -766,7 +865,8 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::PrefillInternal(
     absl::flat_hash_map<absl::string_view, TensorBuffer>& prefill_input_buffers,
     absl::flat_hash_map<absl::string_view, TensorBuffer>&
         prefill_output_buffers,
-    Span<const int> ids, bool async, const ExecutorInputs* inputs) {
+    Span<const int> ids, bool async, const ExecutorInputs* inputs,
+    Span<const MropePosition> mrope_positions) {
   ABSL_RETURN_IF_ERROR(RollBackProcessedTokens());
 
   auto [internal_start_step_initial, pending_input_token_initial] =
@@ -845,6 +945,43 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::PrefillInternal(
                      prefill_input_pos_ptr, [&](int token) mutable {
                        return llm_context_->runtime_state().current_step++;
                      });
+      if (prefill_signatures_.input_mrope_positions.has_value()) {
+        auto& mrope_buf =
+            prefill_input_buffers[*prefill_signatures_.input_mrope_positions];
+        ABSL_ASSIGN_OR_RETURN(const size_t seq_stride,
+                              ValidateMropeBuffer(mrope_buf));
+        LITERT_ASSIGN_OR_RETURN(
+            auto mrope_lock_and_addr,
+            TensorBufferScopedLock::Create(mrope_buf,
+                                           TensorBuffer::LockMode::kWrite));
+        auto* mrope_ptr = static_cast<int32_t*>(mrope_lock_and_addr.second);
+        memset(mrope_ptr, 0, 3 * seq_stride * sizeof(int32_t));
+        auto write_mrope = [&](size_t slot, const MropePosition& pos) {
+          if (slot < seq_stride) {
+            mrope_ptr[0 * seq_stride + slot] = pos.t;
+            mrope_ptr[1 * seq_stride + slot] = pos.h;
+            mrope_ptr[2 * seq_stride + slot] = pos.w;
+          }
+        };
+        auto& runtime_state = llm_context_->runtime_state();
+        if (has_pending_input_token) {
+          const int32_t fallback_pos =
+              internal_start_step + runtime_state.mrope_position_delta;
+          const MropePosition pending_pos =
+              runtime_state.pending_mrope_pos.value_or(
+                  MropePosition{fallback_pos, fallback_pos, fallback_pos});
+          write_mrope(0, pending_pos);
+        }
+        for (int k = 0; k < prefill_length; ++k) {
+          if (k < static_cast<int>(mrope_positions.size())) {
+            write_mrope(input_idx + k, mrope_positions[k]);
+          } else {
+            const int32_t p =
+                start_step + input_idx + k + runtime_state.mrope_position_delta;
+            write_mrope(input_idx + k, MropePosition{p, p, p});
+          }
+        }
+      }
       std::vector<int> processed_input_tokens(ids.begin(),
                                               ids.begin() + prefill_length);
       llm_context_->processed_context().processed_tokens().AddProcessedTokens(
@@ -981,6 +1118,14 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::PrefillInternal(
             .processed_tokens()
             .AddPendingInputToken({std::move(last_input_token)}));
     ++llm_context_->runtime_state().current_step;
+    if (prefill_signatures_.input_mrope_positions.has_value()) {
+      if (!mrope_positions.empty()) {
+        llm_context_->runtime_state().pending_mrope_pos =
+            mrope_positions.back();
+      } else {
+        llm_context_->runtime_state().pending_mrope_pos.reset();
+      }
+    }
     if (skip_prefill) {
       return absl::OkStatus();
     }
@@ -1282,6 +1427,55 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::DecodeInternal(
     }
   }
 
+  {
+    auto& runtime_state = llm_context_->runtime_state();
+    const std::optional<MropePosition> pending_mrope =
+        runtime_state.pending_mrope_pos;
+    // Always clear pending_mrope_pos on decode so asymmetric prefill/decode
+    // signatures cannot leak stale pending positions.
+    runtime_state.pending_mrope_pos.reset();
+    if (signatures_.input_mrope_positions.has_value()) {
+      auto& mrope_buf =
+          decode_input_buffers_[*signatures_.input_mrope_positions];
+      ABSL_ASSIGN_OR_RETURN(const size_t stride,
+                            ValidateMropeBuffer(mrope_buf));
+      LITERT_ASSIGN_OR_RETURN(
+          auto mrope_lock_and_addr,
+          TensorBufferScopedLock::Create(mrope_buf,
+                                         TensorBuffer::LockMode::kWrite));
+      auto* mrope_ptr = static_cast<int32_t*>(mrope_lock_and_addr.second);
+      const int32_t default_pos = step + runtime_state.mrope_position_delta;
+      const MropePosition mrope_pos = pending_mrope.value_or(
+          MropePosition{default_pos, default_pos, default_pos});
+      for (size_t i = 0; i < stride; ++i) {
+        mrope_ptr[0 * stride + i] = mrope_pos.t;
+        mrope_ptr[1 * stride + i] = mrope_pos.h;
+        mrope_ptr[2 * stride + i] = mrope_pos.w;
+      }
+      if (step >= 0) {
+        while (static_cast<int>(runtime_state.mrope_pos_history.size()) <
+               step) {
+          const int32_t p =
+              static_cast<int32_t>(runtime_state.mrope_pos_history.size()) +
+              runtime_state.mrope_position_delta;
+          runtime_state.mrope_pos_history.push_back(MropePosition{p, p, p});
+        }
+        if (static_cast<int>(runtime_state.mrope_pos_history.size()) == step) {
+          runtime_state.mrope_pos_history.push_back(mrope_pos);
+        } else {
+          runtime_state.mrope_pos_history[step] = mrope_pos;
+        }
+        if (static_cast<int>(runtime_state.mrope_delta_after_step.size()) <=
+            step) {
+          runtime_state.mrope_delta_after_step.resize(
+              step + 1, runtime_state.mrope_position_delta);
+        }
+        runtime_state.mrope_delta_after_step[step] =
+            runtime_state.mrope_position_delta;
+      }
+    }
+  }
+
   ABSL_RETURN_IF_ERROR(
       PrepareAttentionMasks(decode_input_buffers_, step, /*steps=*/1,
                             RingBufferAttentionMaskMode::kDecode));
@@ -1526,6 +1720,11 @@ LlmLiteRtCompiledModelExecutorBase::Decode(
   // token. Near the end of the context window, decode plainly instead of going
   // past it. Such steps are not reported to the adaptive policy.
   if (speculation.speculate) {
+    if (signatures_.input_mrope_positions.has_value() ||
+        prefill_signatures_.input_mrope_positions.has_value()) {
+      return absl::UnimplementedError(
+          "Speculative decoding is not yet supported for 3D mRoPE models.");
+    }
     const int max_round_tokens =
         mtp_drafter_->num_draft_steps() + (drafter_is_primed ? 1 : 2);
     const int remaining_tokens =
@@ -1987,10 +2186,13 @@ absl::StatusOr<std::unique_ptr<ProcessedContext>>
 LlmLiteRtCompiledModelExecutorBase::SaveContext() const {
   std::optional<uint32_t> lora_id;
   ABSL_ASSIGN_OR_RETURN(auto state, CloneLocalOrRecurrentState());
+  const auto& runtime_state = llm_context_->runtime_state();
   return std::make_unique<LlmProcessedContext>(
       std::move(lora_id), std::move(state),
       llm_context_->processed_context().processed_tokens(),
-      llm_context_->runtime_state().ran_decode);
+      runtime_state.ran_decode, runtime_state.mrope_position_delta,
+      runtime_state.mrope_delta_after_step, runtime_state.mrope_pos_history,
+      runtime_state.pending_mrope_pos);
 }
 
 absl::Status LlmLiteRtCompiledModelExecutorBase::RestoreContext(
@@ -2017,6 +2219,14 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::RestoreContext(
   llm_context_->runtime_state().current_step = restored_step;
   llm_context_->runtime_state().ran_decode =
       llm_processed_context->ran_decode();
+  llm_context_->runtime_state().mrope_position_delta =
+      llm_processed_context->mrope_position_delta();
+  llm_context_->runtime_state().mrope_delta_after_step =
+      llm_processed_context->mrope_delta_after_step();
+  llm_context_->runtime_state().mrope_pos_history =
+      llm_processed_context->mrope_pos_history();
+  llm_context_->runtime_state().pending_mrope_pos =
+      llm_processed_context->pending_mrope_pos();
   force_prepare_needed_ = false;
 
   return absl::OkStatus();
@@ -2098,7 +2308,8 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::InitializeSampler(
                              skip_sampler_global_causal_mask;
   sampler_handles_input_ = sampler_handles_input &&
                            sampler_->CanHandleInput() && DecodeTakesTokens() &&
-                           speculative_decoding_off && local_mask_ok;
+                           speculative_decoding_off && local_mask_ok &&
+                           !signatures_.input_mrope_positions.has_value();
   ABSL_LOG(INFO) << "Sampler handles decode input: " << sampler_handles_input_
                  << " (can_handle_input=" << sampler_->CanHandleInput()
                  << ", decode_takes_tokens=" << DecodeTakesTokens()
@@ -2285,8 +2496,34 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::SetCurrentStep(int new_step) {
       << "New step cannot be greater than the max step: " << max_step;
   RET_CHECK_GE(new_step, 0).SetCode(absl::StatusCode::kInvalidArgument)
       << "New step cannot be negative.";
+  auto restore_mrope_state = [&](int target_step, bool restore_pending) {
+    auto& runtime_state = llm_context_->runtime_state();
+    if (target_step > 0 && !runtime_state.mrope_delta_after_step.empty()) {
+      const int delta_idx =
+          std::min(target_step,
+                   static_cast<int>(
+                       runtime_state.mrope_delta_after_step.size())) -
+          1;
+      runtime_state.mrope_position_delta =
+          runtime_state.mrope_delta_after_step[delta_idx];
+    }
+    // Keep `mrope_delta_after_step` and `mrope_pos_history` untrimmed here
+    // because `ProcessedTokens` rolls back lazily in
+    // `RollBackProcessedTokens()`.
+    if (restore_pending && target_step > 0 &&
+        target_step <=
+            static_cast<int>(runtime_state.mrope_pos_history.size())) {
+      runtime_state.pending_mrope_pos =
+          runtime_state.mrope_pos_history[target_step - 1];
+    } else {
+      runtime_state.pending_mrope_pos.reset();
+    }
+  };
   if (new_step == max_step) {
     llm_context_->runtime_state().current_step = new_step;
+    const bool has_pending_token =
+        !processed_tokens->GetNextUnprocessedToken().token.empty();
+    restore_mrope_state(new_step, /*restore_pending=*/has_pending_token);
     return absl::OkStatus();
   }
   if (new_step == 0) {
@@ -2302,6 +2539,7 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::SetCurrentStep(int new_step) {
     return Reset();
   }
   llm_context_->runtime_state().current_step = new_step;
+  restore_mrope_state(new_step, /*restore_pending=*/true);
 
   return absl::OkStatus();
 }
@@ -2309,6 +2547,10 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::SetCurrentStep(int new_step) {
 absl::Status LlmLiteRtCompiledModelExecutorBase::Reset() {
   llm_context_->runtime_state().current_step = 0;
   llm_context_->runtime_state().ran_decode = false;
+  llm_context_->runtime_state().mrope_position_delta = 0;
+  llm_context_->runtime_state().mrope_delta_after_step.clear();
+  llm_context_->runtime_state().mrope_pos_history.clear();
+  llm_context_->runtime_state().pending_mrope_pos.reset();
   llm_context_->processed_context().processed_tokens() = ProcessedTokens();
   force_prepare_needed_ = false;
   mtp_primed_ = false;
@@ -2503,6 +2745,27 @@ absl::Status LlmLiteRtCompiledModelExecutorStatic::Prefill(
                                               prefill_signature_map_,
                                               ids.size(), remaining_capacity,
                                               /*use_greedy_chunking=*/is_cpu));
+  std::optional<MropePositionResult> mrope_result;
+  int mrope_start_phys = 0;
+  if (prefill_signatures_.input_mrope_positions.has_value()) {
+    ABSL_RETURN_IF_ERROR(RollBackProcessedTokens());
+    mrope_start_phys = llm_context_->runtime_state().current_step;
+    const int start_rope =
+        mrope_start_phys + llm_context_->runtime_state().mrope_position_delta;
+    absl::Span<const VisionGridSize> vision_grids;
+    if (auto vision_data = inputs.GetVisionDataPtr(); vision_data.ok()) {
+      vision_grids = (*vision_data)->GetVisionGridSizes();
+    }
+    mrope_result =
+        ComputeMropePositions(ids, vision_grids, mrope_start_phys, start_rope);
+  }
+  absl::Cleanup commit_mrope = [&] {
+    if (mrope_result.has_value()) {
+      CommitMropePrefix(llm_context_->runtime_state(), *mrope_result,
+                        mrope_start_phys);
+    }
+  };
+  size_t mrope_offset = 0;
   for (int i = 0; i < work_groups.size(); ++i) {
     const auto& prefill_signature = work_groups[i].first;
     int prefill_length = work_groups[i].second;
@@ -2530,15 +2793,22 @@ absl::Status LlmLiteRtCompiledModelExecutorStatic::Prefill(
     }
     bool async = !*do_prefill_sync_ &&
                  (i < work_groups.size() - 1 || !params.GetWaitForCompletion());
+    absl::Span<const MropePosition> chunk_mrope;
+    if (mrope_result.has_value()) {
+      chunk_mrope = absl::MakeConstSpan(mrope_result->positions)
+                        .subspan(mrope_offset, prefill_length);
+      mrope_offset += prefill_length;
+    }
     ABSL_RETURN_IF_ERROR(PrefillInternal(
         prefill_signature, prefill_input_buffers_[prefill_signature],
         prefill_output_buffers_[prefill_signature],
-        ids.subspan(/*pos=*/0, prefill_length), async, &inputs));
+        ids.subspan(/*pos=*/0, prefill_length), async, &inputs, chunk_mrope));
     ids = ids.subspan(/*pos=*/prefill_length);
     params.RecordProgress();
   }
   RET_CHECK_EQ(ids.size(), 0).SetCode(absl::StatusCode::kInternal)
       << "Work groups not covering the entire prefill input.";
+  std::move(commit_mrope).Invoke();
 
   if (embedding_lookup_ != nullptr) {
     ABSL_RETURN_IF_ERROR(embedding_lookup_->CleanupMultiModalEmbeddings());
@@ -2823,6 +3093,11 @@ absl::Status LlmLiteRtCompiledModelExecutorStatic::UpdateExecutorSettings(
 
 absl::Status
 LlmLiteRtCompiledModelExecutorStatic::CheckDraftVerificationSupport() const {
+  if (signatures_.input_mrope_positions.has_value() ||
+      prefill_signatures_.input_mrope_positions.has_value()) {
+    return absl::UnimplementedError(
+        "Draft verification is not yet supported for 3D mRoPE models.");
+  }
   RET_CHECK(draft_verifier_ != nullptr);
   return draft_verifier_->CheckSupport();
 }
@@ -3026,25 +3301,60 @@ absl::Status LlmLiteRtCompiledModelExecutorDynamic::Prefill(
   LITERT_ASSIGN_OR_RETURN(absl::Span<int> ids,
                           ReferTensorBufferAsSpan<int32_t>(*token_ids_buffer));
 
+  std::optional<MropePositionResult> mrope_result;
+  int mrope_start_phys = 0;
+  if (prefill_signatures_.input_mrope_positions.has_value()) {
+    ABSL_RETURN_IF_ERROR(RollBackProcessedTokens());
+    mrope_start_phys = llm_context_->runtime_state().current_step;
+    const int start_rope =
+        mrope_start_phys + llm_context_->runtime_state().mrope_position_delta;
+    absl::Span<const VisionGridSize> vision_grids;
+    if (auto vision_data = inputs.GetVisionDataPtr(); vision_data.ok()) {
+      vision_grids = (*vision_data)->GetVisionGridSizes();
+    }
+    mrope_result =
+        ComputeMropePositions(ids, vision_grids, mrope_start_phys, start_rope);
+  }
+
+  absl::Cleanup commit_mrope = [&] {
+    if (mrope_result.has_value()) {
+      CommitMropePrefix(llm_context_->runtime_state(), *mrope_result,
+                        mrope_start_phys);
+    }
+  };
+
   if (prefill_chunk_size_ <= 0) {
-    ABSL_RETURN_IF_ERROR(PrefillInternal(ids, params));
+    absl::Span<const MropePosition> chunk_mrope =
+        mrope_result.has_value() ? absl::MakeConstSpan(mrope_result->positions)
+                                 : absl::Span<const MropePosition>{};
+    ABSL_RETURN_IF_ERROR(PrefillInternal(ids, params, chunk_mrope));
+    std::move(commit_mrope).Invoke();
     params.RecordProgress();
     return absl::OkStatus();
   }
 
+  size_t mrope_offset = 0;
   while (!ids.empty()) {
     int chunk_size =
         std::min(static_cast<int>(ids.size()), prefill_chunk_size_);
     absl::Span<int> chunk_ids = ids.first(chunk_size);
     ids = ids.subspan(chunk_size);
-    ABSL_RETURN_IF_ERROR(PrefillInternal(chunk_ids, params));
+    absl::Span<const MropePosition> chunk_mrope;
+    if (mrope_result.has_value()) {
+      chunk_mrope = absl::MakeConstSpan(mrope_result->positions)
+                        .subspan(mrope_offset, chunk_size);
+      mrope_offset += chunk_size;
+    }
+    ABSL_RETURN_IF_ERROR(PrefillInternal(chunk_ids, params, chunk_mrope));
     params.RecordProgress();
   }
+  std::move(commit_mrope).Invoke();
   return absl::OkStatus();
 }
 
 absl::Status LlmLiteRtCompiledModelExecutorDynamic::PrefillInternal(
-    absl::Span<int> ids, const ExecutorPrefillParams& params) {
+    absl::Span<int> ids, const ExecutorPrefillParams& params,
+    absl::Span<const MropePosition> mrope_positions) {
   ABSL_RETURN_IF_ERROR(RollBackProcessedTokens());
   // Check if have a pending input token. Note that 'internal_start_step' is
   // always equal to the number of processed tokens plus 1.
@@ -3062,6 +3372,16 @@ absl::Status LlmLiteRtCompiledModelExecutorDynamic::PrefillInternal(
     ABSL_RETURN_IF_ERROR(llm_context_->processed_context()
                              .processed_tokens()
                              .AddPendingInputToken({std::move(pending_token)}));
+    if (prefill_signatures_.input_mrope_positions.has_value()) {
+      auto& runtime_state = llm_context_->runtime_state();
+      if (!mrope_positions.empty()) {
+        runtime_state.pending_mrope_pos = mrope_positions[0];
+      } else {
+        const int32_t p =
+            runtime_state.current_step + runtime_state.mrope_position_delta;
+        runtime_state.pending_mrope_pos = MropePosition{p, p, p};
+      }
+    }
     ++llm_context_->runtime_state().current_step;
     return absl::OkStatus();
   }
@@ -3093,7 +3413,8 @@ absl::Status LlmLiteRtCompiledModelExecutorDynamic::PrefillInternal(
 
   bool async = !params.GetWaitForCompletion();
   return LlmLiteRtCompiledModelExecutorBase::PrefillInternal(
-      "prefill", prefill_input_buffers, prefill_output_buffers, ids, async);
+      "prefill", prefill_input_buffers, prefill_output_buffers, ids, async,
+      /*inputs=*/nullptr, mrope_positions);
 }
 
 absl::Status LlmLiteRtCompiledModelExecutorDynamic::DecodeInternal(

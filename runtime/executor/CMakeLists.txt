@@ -186,6 +186,7 @@ target_include_directories(runtime_executor_litert_compiled_model_executor_utils
 target_link_libraries(runtime_executor_litert_compiled_model_executor_utils
   PUBLIC
     LiteRTLM::Runtime::Executor::ExecutorSettingsBase
+    LiteRTLM::Runtime::Executor::LlmExecutorIoTypes
     LiteRTLM::Runtime::Components::ModelResourcesInterface
     LiteRTLM::Runtime::Components::ModelResourcesLitertLm
     LiteRTLM::Runtime::Components::ModelResourcesTask

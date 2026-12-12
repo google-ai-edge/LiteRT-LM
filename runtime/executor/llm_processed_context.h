@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/llm_executor_processed_tokens.h"
@@ -34,11 +35,18 @@ class LlmProcessedContext : public ProcessedContext {
   explicit LlmProcessedContext(
       std::optional<uint32_t> lora_id, std::unique_ptr<StateInterface> state,
       ::litert::lm::ProcessedTokens processed_tokens = {},
-      bool ran_decode = false)
+      bool ran_decode = false, int mrope_position_delta = 0,
+      std::vector<int> mrope_delta_after_step = {},
+      std::vector<MropePosition> mrope_pos_history = {},
+      std::optional<MropePosition> pending_mrope_pos = std::nullopt)
       : lora_id_(lora_id),
         processed_tokens_(std::move(processed_tokens)),
         state_(std::move(state)),
-        ran_decode_(ran_decode) {};
+        ran_decode_(ran_decode),
+        mrope_position_delta_(mrope_position_delta),
+        mrope_delta_after_step_(std::move(mrope_delta_after_step)),
+        mrope_pos_history_(std::move(mrope_pos_history)),
+        pending_mrope_pos_(pending_mrope_pos) {};
 
   std::optional<uint32_t> lora_id() const override { return lora_id_; }
   void set_lora_id(std::optional<uint32_t> lora_id) override {
@@ -48,12 +56,26 @@ class LlmProcessedContext : public ProcessedContext {
 
   std::unique_ptr<StateInterface>& state() { return state_; }
   bool ran_decode() const { return ran_decode_; }
+  int mrope_position_delta() const { return mrope_position_delta_; }
+  const std::vector<int>& mrope_delta_after_step() const {
+    return mrope_delta_after_step_;
+  }
+  const std::vector<MropePosition>& mrope_pos_history() const {
+    return mrope_pos_history_;
+  }
+  std::optional<MropePosition> pending_mrope_pos() const {
+    return pending_mrope_pos_;
+  }
 
  private:
   std::optional<uint32_t> lora_id_;
   ProcessedTokens processed_tokens_;
   std::unique_ptr<StateInterface> state_;
   bool ran_decode_ = false;
+  int mrope_position_delta_ = 0;
+  std::vector<int> mrope_delta_after_step_;
+  std::vector<MropePosition> mrope_pos_history_;
+  std::optional<MropePosition> pending_mrope_pos_;
 };
 
 }  // namespace litert::lm

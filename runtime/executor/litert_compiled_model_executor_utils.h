@@ -41,6 +41,7 @@
 #include "runtime/components/model_resources.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/executor_stats.h"
+#include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/proto/embedding_metadata.pb.h"
 #include "runtime/proto/executor_metadata.pb.h"
@@ -88,9 +89,31 @@ struct ModelSignatures {
   std::optional<std::string> input_per_layer_embeddings;
   // Input int32 param signature name. For both prefill and decode.
   std::optional<std::string> input_int32_param;
+  // Optional 3D Multimodal RoPE position signature name (`[3, seq_len]`).
+  std::optional<std::string> input_mrope_positions;
   // Output logits signature name. Necessary for decode.
   std::string output_logits;
 };
+
+// Result of computing 3D mRoPE positions for a prefill token sequence.
+struct MropePositionResult {
+  // Per-token 3D `(T, H, W)` logical positions, aligned 1-to-1 with input ids.
+  std::vector<MropePosition> positions;
+  // Cumulative mRoPE position delta (`running_max_pos - physical_step`) after
+  // each token.
+  std::vector<int> deltas_after_step;
+  // Next logical RoPE position after the last token in the sequence.
+  int next_rope_pos = 0;
+};
+
+// Computes 3D `(T, H, W)` Multimodal RoPE positions for `token_ids` starting at
+// `(start_physical_step, start_rope_pos)`.
+// Contiguous runs of `ExecutorVisionData::kSpecialToken` consume entries from
+// `vision_grid_sizes` in order; non-vision tokens advance all 3 axes by 1.
+MropePositionResult ComputeMropePositions(
+    absl::Span<const int> token_ids,
+    absl::Span<const VisionGridSize> vision_grid_sizes,
+    int start_physical_step, int start_rope_pos);
 
 // Get the corresponding ModelSignatures struct for the given model using
 // the signature runner. Returns an error if the runner's signature does not

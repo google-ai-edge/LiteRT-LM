@@ -394,7 +394,8 @@ class LlmLiteRtCompiledModelExecutorBase : public LlmExecutor {
       absl::flat_hash_map<absl::string_view /*output_name*/, TensorBuffer>&
           prefill_output_buffers,
       absl::Span<const int> ids, bool async,
-      const ExecutorInputs* inputs = nullptr);
+      const ExecutorInputs* inputs = nullptr,
+      absl::Span<const MropePosition> mrope_positions = {});
 
   // Helper function of PrefillInternal to bind input/output tensors for prefill
   // and run prefill signature.
@@ -811,8 +812,9 @@ class LlmLiteRtCompiledModelExecutorDynamic
         prefill_chunk_size_(prefill_chunk_size),
         kv_increament_size_(kv_increament_size) {}
 
-  absl::Status PrefillInternal(absl::Span<int> ids,
-                               const ExecutorPrefillParams& params);
+  absl::Status PrefillInternal(
+      absl::Span<int> ids, const ExecutorPrefillParams& params,
+      absl::Span<const MropePosition> mrope_positions = {});
 
   // Extends the base class DecodeInternal to handle KV cache buffers.
   absl::Status DecodeInternal(

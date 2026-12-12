@@ -21,6 +21,7 @@
 #include <ostream>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -106,6 +107,16 @@ void ExecutorVisionData::SetPerLayerEmbeddings(
   per_layer_embeddings_ = std::move(per_layer_embeddings);
 }
 
+const std::vector<VisionGridSize>& ExecutorVisionData::GetVisionGridSizes()
+    const {
+  return vision_grid_sizes_;
+}
+
+void ExecutorVisionData::SetVisionGridSizes(
+    std::vector<VisionGridSize> vision_grid_sizes) {
+  vision_grid_sizes_ = std::move(vision_grid_sizes);
+}
+
 // Helper function to print a field from StatusOr<const TensorBuffer*>
 static void PrintOptionalTensorBufferFieldFromStatusOr(
     std::ostream& os, const std::string& field_name,
@@ -138,6 +149,7 @@ absl::StatusOr<ExecutorVisionData> ExecutorVisionData::Duplicate() const {
     duplicated_vision_data.SetPerLayerEmbeddings(
         std::move(per_layer_embeddings_duplicate));
   }
+  duplicated_vision_data.SetVisionGridSizes(vision_grid_sizes_);
   return duplicated_vision_data;
 }
 

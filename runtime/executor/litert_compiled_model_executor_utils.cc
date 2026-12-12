@@ -122,6 +122,9 @@ constexpr std::array<absl::string_view, 1> kPerLayerEmbeddingNames = {
 // Possible input int32 param names:
 constexpr std::array<absl::string_view, 1> kInputInt32ParamNames = {
     "param_tensor"};
+// Possible 3D mRoPE position input names:
+constexpr std::array<absl::string_view, 1> kInputMropePositionsNames = {
+    "mrope_pos"};
 // Possible output logits names:
 constexpr std::array<absl::string_view, 1> kOutputLogitsNames = {"logits"};
 
@@ -418,6 +421,10 @@ absl::StatusOr<ModelSignatures> GetModelSignaturesFromInputOutputNames(
       model_signatures.input_int32_param = std::string(input_name);
       continue;
     }
+    if (absl::c_linear_search(kInputMropePositionsNames, input_name)) {
+      model_signatures.input_mrope_positions = std::string(input_name);
+      continue;
+    }
   }
 
   for (auto output_name : output_names) {
@@ -440,6 +447,82 @@ absl::StatusOr<ModelSignatures> GetModelSignaturesFromInputOutputNames(
         << "Output logits not found.";
   }
   return model_signatures;
+}
+
+MropePositionResult ComputeMropePositions(
+    absl::Span<const int> token_ids,
+    absl::Span<const VisionGridSize> vision_grid_sizes,
+    int start_physical_step, int start_rope_pos) {
+  MropePositionResult result;
+  result.positions.resize(token_ids.size());
+  result.deltas_after_step.resize(token_ids.size());
+
+  int32_t cur_pos = start_rope_pos;
+  int32_t running_max = start_rope_pos - 1;
+  size_t grid_idx = 0;
+  size_t i = 0;
+  while (i < token_ids.size()) {
+    if (token_ids[i] != ExecutorVisionData::kSpecialToken) {
+      result.positions[i] = MropePosition{cur_pos, cur_pos, cur_pos};
+      running_max = std::max(running_max, cur_pos);
+      result.deltas_after_step[i] =
+          running_max - (start_physical_step + static_cast<int>(i));
+      ++cur_pos;
+      ++i;
+      continue;
+    }
+    size_t run_end = i;
+    while (run_end < token_ids.size() &&
+           token_ids[run_end] == ExecutorVisionData::kSpecialToken) {
+      ++run_end;
+    }
+    while (i < run_end) {
+      if (grid_idx < vision_grid_sizes.size()) {
+        const int grid_h = vision_grid_sizes[grid_idx].height;
+        const int grid_w = vision_grid_sizes[grid_idx].width;
+        ++grid_idx;
+        if (grid_h > 0 && grid_w > 0) {
+          const uint64_t grid_tokens =
+              static_cast<uint64_t>(grid_h) * static_cast<uint64_t>(grid_w);
+          if (grid_tokens <= static_cast<uint64_t>(run_end - i)) {
+            for (int h = 0; h < grid_h; ++h) {
+              for (int w = 0; w < grid_w; ++w) {
+                const MropePosition pos{cur_pos, cur_pos + h, cur_pos + w};
+                result.positions[i] = pos;
+                running_max =
+                    std::max(running_max, std::max({pos.t, pos.h, pos.w}));
+                result.deltas_after_step[i] =
+                    running_max - (start_physical_step + static_cast<int>(i));
+                ++i;
+              }
+            }
+            cur_pos += std::max(grid_h, grid_w);
+            continue;
+          }
+        }
+        // Sentinel or mismatched grid entry: fall back to 1D for the rest of
+        // this vision run so subsequent runs stay aligned with their grids.
+        while (i < run_end) {
+          result.positions[i] = MropePosition{cur_pos, cur_pos, cur_pos};
+          running_max = std::max(running_max, cur_pos);
+          result.deltas_after_step[i] =
+              running_max - (start_physical_step + static_cast<int>(i));
+          ++cur_pos;
+          ++i;
+        }
+        break;
+      }
+      // Fallback to 1D sequential positions when grid metadata is unavailable.
+      result.positions[i] = MropePosition{cur_pos, cur_pos, cur_pos};
+      running_max = std::max(running_max, cur_pos);
+      result.deltas_after_step[i] =
+          running_max - (start_physical_step + static_cast<int>(i));
+      ++cur_pos;
+      ++i;
+    }
+  }
+  result.next_rope_pos = cur_pos;
+  return result;
 }
 
 absl::Status GetKVCacheRootNames(std::vector<absl::string_view> input_names,

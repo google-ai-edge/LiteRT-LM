@@ -339,6 +339,15 @@ class VisionLiteRtCompiledModelExecutor : public VisionExecutor {
   RunOptionsFactory run_options_factory_;
 };
 
+// Extracts the merged 2D vision token grid size `(height, width)` from a
+// `positions_xy` int32 tensor buffer when `patch_num_shrink_factor == 1` and
+// `positions_xy` contains `output_rows` valid `(x, y)` pairs followed only by
+// negative padding (`< 0`). Returns `std::nullopt` for pooled/unmerged,
+// truncated, or non-rectangular layouts.
+std::optional<VisionGridSize> ExtractVisionGridSizeFromPositionsXy(
+    const litert::TensorBuffer& positions_xy, int output_rows, int num_patches,
+    int source_output_rows, int patch_num_shrink_factor);
+
 }  // namespace litert::lm
 
 #endif  // THIRD_PARTY_ODML_LITERT_LM_RUNTIME_EXECUTOR_VISION_LITERT_COMPILED_MODEL_EXECUTOR_H_

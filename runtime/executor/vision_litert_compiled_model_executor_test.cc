@@ -1211,8 +1211,113 @@ TEST(VisionLiteRtCompiledModelExecutorTest,
                            output.GetMutableEmbeddingsPtr());
       EXPECT_THAT(ReadTensorBuffer<float>(*embeddings),
                   IsOkAndHolds(expected_vector));
+      EXPECT_TRUE(output.GetVisionGridSizes().empty());
     }
   }
+}
+
+TEST(VisionLiteRtCompiledModelExecutorTest,
+     EncodeInputMapsSkipsVisionGridSizeOnPooledEncoder) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Environment env, Environment::Create(std::vector<Environment::Option>()));
+  const std::string model_path =
+      (std::filesystem::path(::testing::SrcDir()) /
+       std::string(kTestVisionModelWithoutAdapterPath))
+          .string();
+  ASSERT_OK_AND_ASSIGN(ModelAssets model_assets,
+                       ModelAssets::Create(model_path));
+  ASSERT_OK_AND_ASSIGN(VisionExecutorSettings settings,
+                       VisionExecutorSettings::CreateDefault(
+                           model_assets,
+                           /*encoder_backend=*/Backend::CPU,
+                           /*adapter_backend=*/Backend::CPU));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VisionLiteRtCompiledModelExecutor> vision_executor,
+      VisionLiteRtCompiledModelExecutor::Create(settings, env));
+
+  RankedTensorType images_type(ElementType::Float32,
+                               Layout(litert::Dimensions{1, 10, 8}));
+  RankedTensorType positions_type(ElementType::Int32,
+                                  Layout(litert::Dimensions{1, 10, 2}));
+  std::vector<float> images_data(10 * 8, 1.0f);
+  // The dummy vision model pools 10 input patches down to 5 output rows
+  // (patch_num_shrink_factor > 1), so unmerged patch-level `positions_xy`
+  // must not be misread as merged token grid metadata.
+  std::vector<int32_t> positions_data(10 * 2, 0);
+  for (int y = 0; y < 2; ++y) {
+    for (int x = 0; x < 5; ++x) {
+      positions_data[(y * 5 + x) * 2 + 0] = x;
+      positions_data[(y * 5 + x) * 2 + 1] = y;
+    }
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      TensorBuffer images_buffer,
+      CreateTensorBuffer<float>(absl::MakeSpan(images_data), images_type));
+  ASSERT_OK_AND_ASSIGN(TensorBuffer positions_buffer,
+                       CreateTensorBuffer<int32_t>(
+                           absl::MakeSpan(positions_data), positions_type));
+  absl::flat_hash_map<std::string, TensorBuffer> input_maps;
+  input_maps.insert_or_assign("images", std::move(images_buffer));
+  input_maps.insert_or_assign("positions_xy", std::move(positions_buffer));
+
+  ASSERT_OK_AND_ASSIGN(ExecutorVisionData output,
+                       vision_executor->Encode(input_maps));
+  EXPECT_TRUE(output.GetVisionGridSizes().empty());
+}
+
+TEST(VisionLiteRtCompiledModelExecutorTest,
+     ExtractVisionGridSizeFromPositionsXyValidAndRejectedLayouts) {
+  auto make_positions = [](std::vector<int32_t>& data) {
+    RankedTensorType type(
+        ElementType::Int32,
+        Layout(litert::Dimensions{1, static_cast<int32_t>(data.size() / 2),
+                                  2}));
+    return CreateTensorBuffer<int32_t>(absl::MakeSpan(data), type);
+  };
+
+  // Valid 2x3 rectangular grid with -1 trailing padding (8 total slots).
+  std::vector<int32_t> valid_padded = {
+      0, 0, 1, 0, 2, 0, 0, 1, 1, 1, 2, 1, -1, -1, -1, -1,
+  };
+  ASSERT_OK_AND_ASSIGN(TensorBuffer valid_buf, make_positions(valid_padded));
+  auto grid = ExtractVisionGridSizeFromPositionsXy(
+      valid_buf, /*output_rows=*/6, /*num_patches=*/6,
+      /*source_output_rows=*/8, /*patch_num_shrink_factor=*/1);
+  ASSERT_TRUE(grid.has_value());
+  EXPECT_EQ(grid->height, 2);
+  EXPECT_EQ(grid->width, 3);
+
+  // Rejected when patch_num_shrink_factor != 1 or num_patches > source rows.
+  EXPECT_FALSE(ExtractVisionGridSizeFromPositionsXy(
+                   valid_buf, /*output_rows=*/6, /*num_patches=*/6,
+                   /*source_output_rows=*/8, /*patch_num_shrink_factor=*/4)
+                   .has_value());
+  EXPECT_FALSE(ExtractVisionGridSizeFromPositionsXy(
+                   valid_buf, /*output_rows=*/6, /*num_patches=*/9,
+                   /*source_output_rows=*/8, /*patch_num_shrink_factor=*/1)
+                   .has_value());
+
+  // Rejected when trailing entries beyond output_rows are non-padding (>= 0).
+  std::vector<int32_t> unpadded_trailing = valid_padded;
+  unpadded_trailing[12] = 0;
+  unpadded_trailing[13] = 2;
+  ASSERT_OK_AND_ASSIGN(TensorBuffer trailing_buf,
+                       make_positions(unpadded_trailing));
+  EXPECT_FALSE(ExtractVisionGridSizeFromPositionsXy(
+                   trailing_buf, /*output_rows=*/6, /*num_patches=*/6,
+                   /*source_output_rows=*/8, /*patch_num_shrink_factor=*/1)
+                   .has_value());
+
+  // Rejected when coordinates are non-rectangular (max_x=3, max_y=1 -> 8 != 6).
+  std::vector<int32_t> non_rect = {
+      0, 0, 1, 0, 2, 0, 3, 0, 0, 1, 1, 1,
+  };
+  ASSERT_OK_AND_ASSIGN(TensorBuffer non_rect_buf, make_positions(non_rect));
+  EXPECT_FALSE(ExtractVisionGridSizeFromPositionsXy(
+                   non_rect_buf, /*output_rows=*/6, /*num_patches=*/6,
+                   /*source_output_rows=*/6, /*patch_num_shrink_factor=*/1)
+                   .has_value());
 }
 
 TEST(VisionLiteRtCompiledModelExecutorTest,

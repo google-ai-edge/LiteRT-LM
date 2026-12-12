@@ -72,6 +72,24 @@ class AudioContext {
   AudioContext& operator=(AudioContext&&) noexcept = default;
 };
 
+// Spatial grid dimensions `(height, width)` of one encoded image or video frame
+// pair in LLM visual-token space (after spatial merging), used for 3D mRoPE.
+struct VisionGridSize {
+  int height = 0;
+  int width = 0;
+
+  bool operator==(const VisionGridSize& other) const = default;
+};
+
+// 3D Multimodal RoPE logical position `(T, H, W)` for a single token.
+struct MropePosition {
+  int32_t t = 0;
+  int32_t h = 0;
+  int32_t w = 0;
+
+  bool operator==(const MropePosition& other) const = default;
+};
+
 // Struct to host the internal state for the executor.
 // State will be changed by the executor while executing task.
 // Note: The states here are the per-context-handler internal states excluding
@@ -97,6 +115,22 @@ struct RuntimeState {
   // state of each handler that is not loaded. Immutable once taken, so that
   // copies of the runtime state (e.g. for clones) can share it.
   std::shared_ptr<const StateInterface> local_state;
+
+  // Cumulative 3D mRoPE position delta (`next_rope_pos - current_step`).
+  // Remains 0 for 1D models and text-only prompts.
+  int mrope_position_delta = 0;
+
+  // Per-step mRoPE delta history after each physical step (populated only for
+  // models with `mrope_pos`), used to restore `mrope_position_delta` on
+  // rewind/rollback.
+  std::vector<int> mrope_delta_after_step;
+
+  // Per-step 3D mRoPE position history (populated only for models with
+  // `mrope_pos`), used to restore `pending_mrope_pos` accurately on rollback.
+  std::vector<MropePosition> mrope_pos_history;
+
+  // Optional 3D mRoPE position of the held-back pending token.
+  std::optional<MropePosition> pending_mrope_pos;
 };
 
 // A resource interface to hold the llm context.
@@ -259,6 +293,11 @@ class ExecutorVisionData {
   void SetPerLayerEmbeddings(
       std::optional<::litert::TensorBuffer>&& per_layer_embeddings);
 
+  // Optional per-image / per-video-frame-pair `(height, width)` grid sizes in
+  // merged visual-token space for 3D mRoPE position calculation.
+  const std::vector<VisionGridSize>& GetVisionGridSizes() const;
+  void SetVisionGridSizes(std::vector<VisionGridSize> vision_grid_sizes);
+
   // Duplicates the ExecutorVisionData. This method relies on the
   // TensorBuffer::Duplicate method to duplicate the underlying TensorBuffers.
   // As such, the underlying buffers are shallow copied.
@@ -267,6 +306,7 @@ class ExecutorVisionData {
  private:
   std::optional<::litert::TensorBuffer> embeddings_;
   std::optional<::litert::TensorBuffer> per_layer_embeddings_;
+  std::vector<VisionGridSize> vision_grid_sizes_;
 };
 std::ostream& operator<<(std::ostream& os,
                          const ExecutorVisionData& vision_data);

@@ -287,5 +287,56 @@ TEST(ExecutorDataUtilTest, CombineExecutorVisionDataMultiSuccess) {
                           11.0, 12.0));
 }
 
+TEST(ExecutorDataUtilTest, CombineExecutorVisionDataPreservesVisionGridSizes) {
+  std::vector<ExecutorVisionData> executor_data;
+
+  ExecutorVisionData d1;
+  LITERT_ASSERT_OK_AND_ASSIGN(auto b1,
+                              CopyToTensorBuffer<float>({1.0, 2.0}, {1, 1, 2}));
+  d1.SetEmbeddings(std::move(b1));
+  d1.SetVisionGridSizes({{.height = 2, .width = 3}});
+  executor_data.push_back(std::move(d1));
+
+  ExecutorVisionData d2;
+  LITERT_ASSERT_OK_AND_ASSIGN(auto b2,
+                              CopyToTensorBuffer<float>({3.0, 4.0}, {1, 1, 2}));
+  d2.SetEmbeddings(std::move(b2));
+  d2.SetVisionGridSizes({{.height = 4, .width = 4}});
+  executor_data.push_back(std::move(d2));
+
+  ASSERT_OK_AND_ASSIGN(auto combined, CombineExecutorVisionData(executor_data));
+  EXPECT_THAT(combined.GetVisionGridSizes(),
+              ElementsAre(VisionGridSize{.height = 2, .width = 3},
+                          VisionGridSize{.height = 4, .width = 4}));
+
+  ASSERT_OK_AND_ASSIGN(auto dup, combined.Duplicate());
+  EXPECT_THAT(dup.GetVisionGridSizes(),
+              ElementsAre(VisionGridSize{.height = 2, .width = 3},
+                          VisionGridSize{.height = 4, .width = 4}));
+}
+
+TEST(ExecutorDataUtilTest, CombineExecutorVisionDataKeepsAlignmentWithMissing) {
+  std::vector<ExecutorVisionData> executor_data;
+
+  // First item lacks grid metadata; second item has 2x2 grid.
+  ExecutorVisionData d1;
+  LITERT_ASSERT_OK_AND_ASSIGN(auto b1,
+                              CopyToTensorBuffer<float>({1.0, 2.0}, {1, 1, 2}));
+  d1.SetEmbeddings(std::move(b1));
+  executor_data.push_back(std::move(d1));
+
+  ExecutorVisionData d2;
+  LITERT_ASSERT_OK_AND_ASSIGN(auto b2,
+                              CopyToTensorBuffer<float>({3.0, 4.0}, {1, 1, 2}));
+  d2.SetEmbeddings(std::move(b2));
+  d2.SetVisionGridSizes({{.height = 2, .width = 2}});
+  executor_data.push_back(std::move(d2));
+
+  ASSERT_OK_AND_ASSIGN(auto combined, CombineExecutorVisionData(executor_data));
+  EXPECT_THAT(combined.GetVisionGridSizes(),
+              ElementsAre(VisionGridSize{.height = 0, .width = 0},
+                          VisionGridSize{.height = 2, .width = 2}));
+}
+
 }  // namespace
 }  // namespace litert::lm

@@ -267,7 +267,143 @@ TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
   EXPECT_EQ(signatures.input_attn_mask, "mask");
   EXPECT_EQ(signatures.input_embeddings, "embeddings");
   EXPECT_FALSE(signatures.input_per_layer_embeddings.has_value());
+  EXPECT_FALSE(signatures.input_mrope_positions.has_value());
   EXPECT_EQ(signatures.output_logits, "logits");
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     GetModelSignaturesFromInputOutputNames_MropePos) {
+  std::vector<absl::string_view> input_names = {
+      "input_pos", "mrope_pos", "mask", "embeddings", "per_layer_embeddings"};
+  std::vector<absl::string_view> output_names = {"logits"};
+  ASSERT_OK_AND_ASSIGN(auto signatures, GetModelSignaturesFromInputOutputNames(
+                                            input_names, output_names));
+  EXPECT_EQ(signatures.input_positions, "input_pos");
+  EXPECT_EQ(signatures.input_mrope_positions, "mrope_pos");
+  EXPECT_EQ(signatures.input_embeddings, "embeddings");
+  EXPECT_EQ(signatures.input_per_layer_embeddings, "per_layer_embeddings");
+  EXPECT_EQ(signatures.output_logits, "logits");
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest, ComputeMropePositions_TextOnly) {
+  const std::vector<int> tokens = {10, 20, 30, 40};
+  const MropePositionResult res = ComputeMropePositions(
+      tokens, /*vision_grid_sizes=*/{}, /*start_physical_step=*/0,
+      /*start_rope_pos=*/0);
+  EXPECT_THAT(res.positions,
+              ElementsAre(MropePosition{0, 0, 0}, MropePosition{1, 1, 1},
+                          MropePosition{2, 2, 2}, MropePosition{3, 3, 3}));
+  EXPECT_THAT(res.deltas_after_step, ElementsAre(0, 0, 0, 0));
+  EXPECT_EQ(res.next_rope_pos, 4);
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     ComputeMropePositions_SingleImageMatchesHF) {
+  constexpr int kVis = ExecutorVisionData::kSpecialToken;
+  // 3 text + 1 image (merged 2x3 = 6 tokens) + 4 text = 13 tokens.
+  const std::vector<int> tokens = {1,    2,    3,    kVis, kVis, kVis, kVis,
+                                   kVis, kVis, 4,    5,    6,    7};
+  const std::vector<VisionGridSize> grids = {{.height = 2, .width = 3}};
+  const MropePositionResult res =
+      ComputeMropePositions(tokens, grids, /*start_physical_step=*/0,
+                            /*start_rope_pos=*/0);
+  EXPECT_THAT(
+      res.positions,
+      ElementsAre(MropePosition{0, 0, 0}, MropePosition{1, 1, 1},
+                  MropePosition{2, 2, 2}, MropePosition{3, 3, 3},
+                  MropePosition{3, 3, 4}, MropePosition{3, 3, 5},
+                  MropePosition{3, 4, 3}, MropePosition{3, 4, 4},
+                  MropePosition{3, 4, 5}, MropePosition{6, 6, 6},
+                  MropePosition{7, 7, 7}, MropePosition{8, 8, 8},
+                  MropePosition{9, 9, 9}));
+  // HF get_rope_index: llm_positions.max() + 1 - 13 = 10 - 13 = -3.
+  EXPECT_EQ(res.next_rope_pos, 10);
+  EXPECT_EQ(res.deltas_after_step.back(), -3);
+  // Before the image (step 2), delta is 0; at end of image (step 8), delta=-3.
+  EXPECT_EQ(res.deltas_after_step[2], 0);
+  EXPECT_EQ(res.deltas_after_step[8], -3);
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     ComputeMropePositions_MultiImageAndVideoFramePairs) {
+  constexpr int kVis = ExecutorVisionData::kSpecialToken;
+  // 2 text + Img1(2x3=6) + 2 text + VideoFrame0(2x2=4) + 1 text
+  // + VideoFrame1(2x2=4) + 3 text = 22 tokens.
+  const std::vector<int> tokens = {
+      1,    2,                                   // text (0..1)
+      kVis, kVis, kVis, kVis, kVis, kVis,        // img1 2x3 (2..7)
+      3,    4,                                   // text (8..9)
+      kVis, kVis, kVis, kVis,                    // video frame 0 2x2 (10..13)
+      5,                                         // text (14)
+      kVis, kVis, kVis, kVis,                    // video frame 1 2x2 (15..18)
+      6,    7,    8,                             // text (19..21)
+  };
+  const std::vector<VisionGridSize> grids = {
+      {.height = 2, .width = 3},
+      {.height = 2, .width = 2},
+      {.height = 2, .width = 2},
+  };
+  const MropePositionResult res =
+      ComputeMropePositions(tokens, grids, /*start_physical_step=*/0,
+                            /*start_rope_pos=*/0);
+  // Img1: -3, Frame0: -2, Frame1: -2 => total delta = -7; next_rope_pos = 15.
+  EXPECT_EQ(res.next_rope_pos, 15);
+  EXPECT_EQ(res.deltas_after_step.back(), -7);
+  // Check frame 0 starts at rope pos 2 + 3 + 2 = 7.
+  EXPECT_EQ(res.positions[10], (MropePosition{7, 7, 7}));
+  EXPECT_EQ(res.positions[13], (MropePosition{7, 8, 8}));
+  // Separator text at 14 gets rope pos 9; frame 1 starts at 10.
+  EXPECT_EQ(res.positions[14], (MropePosition{9, 9, 9}));
+  EXPECT_EQ(res.positions[15], (MropePosition{10, 10, 10}));
+  EXPECT_EQ(res.positions[18], (MropePosition{10, 11, 11}));
+  // Trailing text starts at 12.
+  EXPECT_EQ(res.positions[19], (MropePosition{12, 12, 12}));
+  EXPECT_EQ(res.positions[21], (MropePosition{14, 14, 14}));
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     ComputeMropePositions_MultiTurnContinuation) {
+  constexpr int kVis = ExecutorVisionData::kSpecialToken;
+  // Turn 1: 1 text + 2x2 image + 1 text = 6 tokens -> delta = -2.
+  const MropePositionResult turn1 = ComputeMropePositions(
+      {1, kVis, kVis, kVis, kVis, 2}, {{.height = 2, .width = 2}},
+      /*start_physical_step=*/0, /*start_rope_pos=*/0);
+  EXPECT_EQ(turn1.next_rope_pos, 4);
+  EXPECT_EQ(turn1.deltas_after_step.back(), -2);
+
+  // Suppose 2 decode tokens ran at physical steps 6 and 7 (rope pos 4 and 5).
+  // Turn 2 starts at physical step 8, rope pos 8 + (-2) = 6.
+  const MropePositionResult turn2 = ComputeMropePositions(
+      {10, kVis, kVis, kVis, kVis, 11}, {{.height = 2, .width = 2}},
+      /*start_physical_step=*/8, /*start_rope_pos=*/6);
+  EXPECT_THAT(turn2.positions,
+              ElementsAre(MropePosition{6, 6, 6}, MropePosition{7, 7, 7},
+                          MropePosition{7, 7, 8}, MropePosition{7, 8, 7},
+                          MropePosition{7, 8, 8}, MropePosition{9, 9, 9}));
+  EXPECT_EQ(turn2.next_rope_pos, 10);
+  // Total physical steps = 14, next_rope_pos = 10 => cumulative delta = -4.
+  EXPECT_EQ(turn2.deltas_after_step.back(), -4);
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     ComputeMropePositions_SentinelOrMismatchedGridDoesNotShiftLaterRuns) {
+  constexpr int kVis = ExecutorVisionData::kSpecialToken;
+  // Run 1: 2 vision tokens with sentinel {0, 0}; separator text; Run 2: 2x2
+  // image (4 vision tokens).
+  const std::vector<int> tokens = {kVis, kVis, 10, kVis, kVis, kVis, kVis};
+  const std::vector<VisionGridSize> grids = {
+      {.height = 0, .width = 0},
+      {.height = 2, .width = 2},
+  };
+  const MropePositionResult res =
+      ComputeMropePositions(tokens, grids, /*start_physical_step=*/0,
+                            /*start_rope_pos=*/0);
+  EXPECT_THAT(res.positions,
+              ElementsAre(MropePosition{0, 0, 0}, MropePosition{1, 1, 1},
+                          MropePosition{2, 2, 2}, MropePosition{3, 3, 3},
+                          MropePosition{3, 3, 4}, MropePosition{3, 4, 3},
+                          MropePosition{3, 4, 4}));
+  EXPECT_EQ(res.next_rope_pos, 5);
 }
 
 TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
