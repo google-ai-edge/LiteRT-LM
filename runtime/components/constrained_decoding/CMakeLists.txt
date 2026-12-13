@@ -110,19 +110,6 @@ target_include_directories(runtime_components_constrained_decoding_constraint_co
 )
 
 # ==============================================================================
-# FST Constraint Interface
-# ==============================================================================
-add_litertlm_library(runtime_components_constrained_decoding_fst_constraint INTERFACE)
-add_library(LiteRTLM::Runtime::Components::ConstrainedDecoding::FstConstraint
-  ALIAS runtime_components_constrained_decoding_fst_constraint)
-
-target_include_directories(runtime_components_constrained_decoding_fst_constraint
-  INTERFACE
-    ${PKG_ROOT}
-    ${LITERTLM_INCLUDE_PATHS}
-)
-
-# ==============================================================================
 # LiteRT Logit Mask Runner
 # ==============================================================================
 # LiteRT's tensor/backends/tflite sources include
@@ -645,7 +632,6 @@ target_link_libraries(runtime_components_constrained_decoding_libs INTERFACE
   LiteRTLM::Runtime::Components::ConstrainedDecoding::LiteRtLogitMaskRunner
   LiteRTLM::Runtime::Components::ConstrainedDecoding::ConstraintInterface
   LiteRTLM::Runtime::Components::ConstrainedDecoding::ConstraintConfig
-  LiteRTLM::Runtime::Components::ConstrainedDecoding::FstConstraint
   LiteRTLM::Runtime::Components::ConstrainedDecoding::Decoder
   LiteRTLM::Runtime::Components::ConstrainedDecoding::ExternalProvider
   LiteRTLM::Runtime::Components::ConstrainedDecoding::Factory

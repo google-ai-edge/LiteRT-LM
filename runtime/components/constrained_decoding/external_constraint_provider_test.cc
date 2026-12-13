@@ -25,7 +25,6 @@
 #include "runtime/components/constrained_decoding/constraint_provider_config.h"
 #include "runtime/components/constrained_decoding/external_constraint_config.h"
 #include "runtime/components/constrained_decoding/fake_constraint.h"
-#include "runtime/components/constrained_decoding/fst_constraint_config.h"
 #include "runtime/components/constrained_decoding/llg_constraint_config.h"
 #include "runtime/util/test_utils.h"  // NOLINT
 
@@ -60,12 +59,6 @@ TEST(ExternalConstraintProviderTest, CreateConstraintFailsWithWrongArg) {
 
   EXPECT_THAT(
       provider->CreateConstraint(LlGuidanceConstraintArg{}),
-      StatusIs(
-          absl::StatusCode::kInvalidArgument,
-          "ExternalConstraintProvider only supports ExternalConstraintArg."));
-
-  EXPECT_THAT(
-      provider->CreateConstraint(FstConstraintArg{}),
       StatusIs(
           absl::StatusCode::kInvalidArgument,
           "ExternalConstraintProvider only supports ExternalConstraintArg."));

@@ -305,7 +305,7 @@ cc_library(
 
 # Lightweight factory that links only Gemma3DataProcessor (lite),
 # Gemma4DataProcessor (lite), TinyGemmaDataProcessor, and GenericDataProcessor,
-# excluding non-Gemma model processors, FST constrained decoding, and ANTLR
+# excluding non-Gemma model processors, constrained decoding, and ANTLR
 # Rust tool-use parsers.
 cc_library(
     name = "model_data_processor_factory_lite",

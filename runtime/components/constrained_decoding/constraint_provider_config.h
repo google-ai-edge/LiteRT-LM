@@ -18,16 +18,15 @@
 #include <variant>
 
 #include "runtime/components/constrained_decoding/external_constraint_config.h"
-#include "runtime/components/constrained_decoding/fst_constraint_config.h"
 #include "runtime/components/constrained_decoding/llg_constraint_config.h"
 
 namespace litert::lm {
 
 using ConstraintProviderConfig =
-    std::variant<ExternalConstraintConfig, LlGuidanceConfig, FstConfig>;
+    std::variant<ExternalConstraintConfig, LlGuidanceConfig>;
 
-using ConstraintArg = std::variant<ExternalConstraintArg,
-                                   LlGuidanceConstraintArg, FstConstraintArg>;
+using ConstraintArg =
+    std::variant<ExternalConstraintArg, LlGuidanceConstraintArg>;
 
 }  // namespace litert::lm
 

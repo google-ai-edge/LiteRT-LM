@@ -19,13 +19,13 @@
 #include <functional>
 #include <memory>
 #include <numeric>
-#include <string>
 #include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_model_types.h"  // from @litert
 #include "litert/cc/litert_common.h"  // from @litert
@@ -37,17 +37,13 @@
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/test/matchers.h"  // from @litert
 #include "runtime/components/constrained_decoding/constraint.h"
-#include "runtime/components/constrained_decoding/constraint_provider.h"
 #include "runtime/components/constrained_decoding/fake_constraint.h"
-#include "runtime/components/constrained_decoding/fst_constraint_config.h"
-#include "runtime/components/constrained_decoding/fst_constraint_provider.h"
+#include "runtime/components/constrained_decoding/logit_mask.h"
 #include "runtime/util/convert_tensor_buffer.h"
-#include "sentencepiece_processor.h"  // from @sentencepiece
 
 namespace litert::lm {
 namespace {
 
-using ::sentencepiece::ModelProto;
 using ::testing::status::StatusIs;
 
 // The masking graphs express "disallowed" as a large negative bias rather than
@@ -55,26 +51,89 @@ using ::testing::status::StatusIs;
 // instead of for equality.
 constexpr float kDisallowedLogitThreshold = -1e8f;
 
-void AddToken(ModelProto& model, std::string token,
-              const ModelProto::SentencePiece::Type type) {
-  ModelProto::SentencePiece& piece = *model.add_pieces();
-  piece.set_piece(std::move(token));
-  piece.set_type(type);
-}
+// Token ids of a toy vocabulary: <pad>, <eos>, "a", "b", "c", <unk>.
+constexpr int kEosId = 1;
+constexpr int kTokenA = 2;
+constexpr int kTokenB = 3;
+constexpr int kTokenC = 4;
+constexpr int kVocabSize = 6;
 
-ModelProto MakeSpm(std::vector<std::string> tokens) {
-  ModelProto model;
-  model.mutable_trainer_spec()->set_pad_id(0);
-  model.mutable_trainer_spec()->set_eos_id(1);
-  AddToken(model, "<p>", ModelProto::SentencePiece::CONTROL);
-  AddToken(model, "<e>", ModelProto::SentencePiece::CONTROL);
-  for (std::string& token : tokens) {
-    AddToken(model, std::move(token),
-             sentencepiece::ModelProto::SentencePiece::NORMAL);
+// Test-only constraint accepting either ("a", "b", <eos>) or ("c", <eos>) so
+// batched tests can verify independent constraint state per batch row.
+class BranchingConstraint : public Constraint {
+ public:
+  enum class Step { kStart, kAfterA, kExpectEos, kEnded };
+
+  class BranchingState : public Constraint::State {
+   public:
+    explicit BranchingState(Step step) : step_(step) {}
+    Step step() const { return step_; }
+
+   private:
+    Step step_;
+  };
+
+  explicit BranchingConstraint(int vocabulary_size)
+      : vocabulary_size_(vocabulary_size) {}
+
+  std::unique_ptr<State> Start() const override {
+    return std::make_unique<BranchingState>(Step::kStart);
   }
-  AddToken(model, "<unk>", ModelProto::SentencePiece::UNKNOWN);
-  return model;
-}
+
+  bool IsEnded(const State& state) const override {
+    return static_cast<const BranchingState&>(state).step() == Step::kEnded;
+  }
+
+  int GetVocabularySize() const override { return vocabulary_size_; }
+
+  absl::StatusOr<std::unique_ptr<State>> ComputeNext(const State& state,
+                                                     int token) const override {
+    switch (static_cast<const BranchingState&>(state).step()) {
+      case Step::kStart:
+        if (token == kTokenA) {
+          return std::make_unique<BranchingState>(Step::kAfterA);
+        }
+        if (token == kTokenC) {
+          return std::make_unique<BranchingState>(Step::kExpectEos);
+        }
+        return absl::InvalidArgumentError("Unexpected first token");
+      case Step::kAfterA:
+        if (token == kTokenB) {
+          return std::make_unique<BranchingState>(Step::kExpectEos);
+        }
+        return absl::InvalidArgumentError("Expected token b");
+      case Step::kExpectEos:
+        if (token == kEosId) {
+          return std::make_unique<BranchingState>(Step::kEnded);
+        }
+        return absl::InvalidArgumentError("Expected <eos>");
+      case Step::kEnded:
+        return absl::InvalidArgumentError("Constraint already ended");
+    }
+    return absl::InternalError("Invalid state");
+  }
+
+  absl::StatusOr<std::unique_ptr<LogitMask>> ComputeMask(
+      const State& state) const override {
+    switch (static_cast<const BranchingState&>(state).step()) {
+      case Step::kStart:
+        return BitmapLogitMask::CreateFromAllowedTokens(vocabulary_size_,
+                                                        {kTokenA, kTokenC});
+      case Step::kAfterA:
+        return BitmapLogitMask::CreateSingleAllowedToken(vocabulary_size_,
+                                                         kTokenB);
+      case Step::kExpectEos:
+        return BitmapLogitMask::CreateSingleAllowedToken(vocabulary_size_,
+                                                         kEosId);
+      case Step::kEnded:
+        return BitmapLogitMask::CreateAllDisallowed(vocabulary_size_);
+    }
+    return absl::InternalError("Invalid state");
+  }
+
+ private:
+  const int vocabulary_size_;
+};
 
 template <typename T>
 Expected<TensorBuffer> CreateTokenIdsTensorBuffer(const Environment& env,
@@ -110,28 +169,23 @@ Expected<TensorBuffer> CreateTokenIdsTensorBuffer(const Environment& env,
 class ConstrainedDecoderTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    ModelProto model = MakeSpm({"a", "b", "c"});
-    ASSERT_OK(spm_processor_.Load(model));
-    ASSERT_OK_AND_ASSIGN(provider_,
-                         FstConstraintProvider::Create(
-                             model, FstConstraintProviderOptions{
-                                        .check_vocabulary_type = false}));
-    vocab_size_ = spm_processor_.GetPieceSize();
     auto env = litert::Environment::Create({});
     ASSERT_TRUE(env.HasValue());
     env_ = std::make_unique<litert::Environment>(std::move(*env));
   }
 
+  // Returns a constraint that only accepts the token sequence "a", "b", <eos>.
+  std::unique_ptr<Constraint> CreateAbConstraint() const {
+    return std::make_unique<FakeConstraint>(
+        std::vector<int>{kTokenA, kTokenB, kEosId}, vocab_size_);
+  }
+
   std::unique_ptr<litert::Environment> env_;
-  std::unique_ptr<ConstraintProvider> provider_;
-  sentencepiece::SentencePieceProcessor spm_processor_;
-  int vocab_size_;
+  const int vocab_size_ = kVocabSize;
 };
 
 TEST_F(ConstrainedDecoderTest, UpdateStateAndProcessLogitsBatchSize1) {
-  ASSERT_OK_AND_ASSIGN(
-      auto constraint,
-      provider_->CreateConstraint(FstConstraintArg{.constraint_string = "ab"}));
+  std::unique_ptr<Constraint> constraint = CreateAbConstraint();
   ASSERT_OK_AND_ASSIGN(
       auto constrained_decoder,
       ConstrainedDecoder::Create(constraint.get(), /*batch_size=*/1, *env_,
@@ -140,7 +194,7 @@ TEST_F(ConstrainedDecoderTest, UpdateStateAndProcessLogitsBatchSize1) {
 
   // Create a tensor buffer for the token ids for "a".
   const litert::Environment& env = *env_;
-  int32_t token_ids[] = {spm_processor_.PieceToId("a")};
+  int32_t token_ids[] = {kTokenA};
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto tokens_id_tensor_buffer,
       CreateTokenIdsTensorBuffer<int32_t>(env, token_ids, {1, 1}));
@@ -162,14 +216,14 @@ TEST_F(ConstrainedDecoderTest, UpdateStateAndProcessLogitsBatchSize1) {
       auto masked_logits_span,
       ReferTensorBufferAsSpan<float>(logits_tensor_buffer));
   for (int i = 0; i < vocab_size_; ++i) {
-    if (i == spm_processor_.PieceToId("b")) {
+    if (i == kTokenB) {
       EXPECT_EQ(masked_logits_span[i], 2.0f);
     } else {
       EXPECT_LT(masked_logits_span[i], kDisallowedLogitThreshold);
     }
   }
 
-  int32_t new_token_ids[] = {spm_processor_.PieceToId("b")};
+  int32_t new_token_ids[] = {kTokenB};
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto new_token_ids_tensor_buffer,
       CreateTokenIdsTensorBuffer<int32_t>(env, new_token_ids, {1, 1}));
@@ -187,12 +241,12 @@ TEST_F(ConstrainedDecoderTest, UpdateStateAndProcessLogitsBatchSize1) {
   // Update state with "b".
   ASSERT_OK(constrained_decoder->ProcessLogits(new_logits_tensor_buffer));
 
-  // Verify that only the "<e>" token is allowed.
+  // Verify that only the "<eos>" token is allowed.
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto new_masked_logits_span,
       ReferTensorBufferAsSpan<float>(new_logits_tensor_buffer));
   for (int i = 0; i < vocab_size_; ++i) {
-    if (i == spm_processor_.PieceToId("<e>")) {
+    if (i == kEosId) {
       EXPECT_EQ(new_masked_logits_span[i], 3.0f);
     } else {
       EXPECT_LT(new_masked_logits_span[i], kDisallowedLogitThreshold);
@@ -201,30 +255,25 @@ TEST_F(ConstrainedDecoderTest, UpdateStateAndProcessLogitsBatchSize1) {
 }
 
 TEST_F(ConstrainedDecoderTest, UpdateStateAndProcessLogitsBatchSize2) {
-  ASSERT_OK_AND_ASSIGN(auto constraint,
-                       provider_->CreateConstraint(
-                           FstConstraintArg{.constraint_string = "a|c"}));
+  // Accepts either ("a", "b", <eos>) or ("c", <eos>) so row 0 and row 1
+  // diverge into different expected next tokens after step 1.
+  auto constraint = std::make_unique<BranchingConstraint>(vocab_size_);
   ASSERT_OK_AND_ASSIGN(
       auto constrained_decoder,
       ConstrainedDecoder::Create(constraint.get(), /*batch_size=*/2, *env_,
                                  HwAccelerators::kCpu,
                                  /*force_graph_on_host=*/true));
 
-  // Create a tensor buffer for the token ids for "a" and "c".
+  // Feed different tokens ("a" and "c") to batch rows 0 and 1.
   const litert::Environment& env = *env_;
-  int32_t token_ids[] = {spm_processor_.PieceToId("a"),
-                         spm_processor_.PieceToId("c")};
+  int32_t token_ids[] = {kTokenA, kTokenC};
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto tokens_id_tensor_buffer,
       CreateTokenIdsTensorBuffer<int32_t>(env, token_ids, {2, 1}));
 
-  // Update state with "a" and "c".
   ASSERT_OK(constrained_decoder->UpdateState(tokens_id_tensor_buffer));
 
   std::vector<float> logits_data(vocab_size_ * 2, 1.0f);
-  RankedTensorType logits_tensor_type(
-      {/*.element_type=*/kLiteRtElementTypeFloat32,
-       BuildLayout({2, 1, vocab_size_})});
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto logits_tensor_buffer,
       CreateTokenIdsTensorBuffer<float>(env, logits_data.data(),
@@ -232,24 +281,25 @@ TEST_F(ConstrainedDecoderTest, UpdateStateAndProcessLogitsBatchSize2) {
 
   ASSERT_OK(constrained_decoder->ProcessLogits(logits_tensor_buffer));
 
-  // Verify that only "<e>" is allowed.
+  // Verify row 0 allows only "b" and row 1 allows only "<eos>".
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto masked_logits_span,
       ReferTensorBufferAsSpan<float>(logits_tensor_buffer));
-  for (int i = 0; i < masked_logits_span.size(); ++i) {
-    int token_id = i % vocab_size_;
-    if (token_id == spm_processor_.PieceToId("<e>")) {
-      EXPECT_EQ(masked_logits_span[i], 1.0f);
-    } else {
-      EXPECT_LT(masked_logits_span[i], kDisallowedLogitThreshold);
+  const int expected_allowed_tokens[] = {kTokenB, kEosId};
+  for (int row = 0; row < 2; ++row) {
+    for (int token_id = 0; token_id < vocab_size_; ++token_id) {
+      const float logit = masked_logits_span[row * vocab_size_ + token_id];
+      if (token_id == expected_allowed_tokens[row]) {
+        EXPECT_EQ(logit, 1.0f);
+      } else {
+        EXPECT_LT(logit, kDisallowedLogitThreshold);
+      }
     }
   }
 }
 
 TEST_F(ConstrainedDecoderTest, UpdateStateFailsWithWrongBatchSize) {
-  ASSERT_OK_AND_ASSIGN(
-      auto constraint,
-      provider_->CreateConstraint(FstConstraintArg{.constraint_string = "ab"}));
+  std::unique_ptr<Constraint> constraint = CreateAbConstraint();
   ASSERT_OK_AND_ASSIGN(
       auto constrained_decoder,
       ConstrainedDecoder::Create(constraint.get(), /*batch_size=*/2, *env_,
@@ -258,7 +308,7 @@ TEST_F(ConstrainedDecoderTest, UpdateStateFailsWithWrongBatchSize) {
 
   // Create a tensor buffer for the token ids for "a".
   const litert::Environment& env = *env_;
-  int32_t token_ids[] = {spm_processor_.PieceToId("a")};
+  int32_t token_ids[] = {kTokenA};
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto tokens_id_tensor_buffer,
       CreateTokenIdsTensorBuffer<int32_t>(env, token_ids, {1, 1}));
@@ -270,9 +320,7 @@ TEST_F(ConstrainedDecoderTest, UpdateStateFailsWithWrongBatchSize) {
 }
 
 TEST_F(ConstrainedDecoderTest, ProcessLogitsFailsWithWrongBatchSize) {
-  ASSERT_OK_AND_ASSIGN(
-      auto constraint,
-      provider_->CreateConstraint(FstConstraintArg{.constraint_string = "ab"}));
+  std::unique_ptr<Constraint> constraint = CreateAbConstraint();
   ASSERT_OK_AND_ASSIGN(
       auto constrained_decoder,
       ConstrainedDecoder::Create(constraint.get(), /*batch_size=*/1, *env_,
@@ -281,7 +329,7 @@ TEST_F(ConstrainedDecoderTest, ProcessLogitsFailsWithWrongBatchSize) {
 
   // Create a tensor buffer for the token ids for "a".
   const litert::Environment& env = *env_;
-  int32_t token_ids[] = {spm_processor_.PieceToId("a")};
+  int32_t token_ids[] = {kTokenA};
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto tokens_id_tensor_buffer,
       CreateTokenIdsTensorBuffer<int32_t>(env, token_ids, {1, 1}));
@@ -304,9 +352,7 @@ TEST_F(ConstrainedDecoderTest, ProcessLogitsFailsWithWrongBatchSize) {
 }
 
 TEST_F(ConstrainedDecoderTest, ProcessLogitsWithPaddedVocabSize) {
-  ASSERT_OK_AND_ASSIGN(
-      auto constraint,
-      provider_->CreateConstraint(FstConstraintArg{.constraint_string = "ab"}));
+  std::unique_ptr<Constraint> constraint = CreateAbConstraint();
   ASSERT_OK_AND_ASSIGN(
       auto constrained_decoder,
       ConstrainedDecoder::Create(constraint.get(), /*batch_size=*/1, *env_,
@@ -315,7 +361,7 @@ TEST_F(ConstrainedDecoderTest, ProcessLogitsWithPaddedVocabSize) {
 
   // Create a tensor buffer for the token ids for "a".
   const litert::Environment& env = *env_;
-  int32_t token_ids[] = {spm_processor_.PieceToId("a")};
+  int32_t token_ids[] = {kTokenA};
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto tokens_id_tensor_buffer,
       CreateTokenIdsTensorBuffer<int32_t>(env, token_ids, {1, 1}));
@@ -338,7 +384,7 @@ TEST_F(ConstrainedDecoderTest, ProcessLogitsWithPaddedVocabSize) {
       auto masked_logits_span,
       ReferTensorBufferAsSpan<float>(logits_tensor_buffer));
   for (int i = 0; i < padded_vocab_size; ++i) {
-    if (i == spm_processor_.PieceToId("b")) {
+    if (i == kTokenB) {
       EXPECT_EQ(masked_logits_span[i], 2.0f);
     } else {
       EXPECT_LT(masked_logits_span[i], kDisallowedLogitThreshold);
@@ -347,9 +393,7 @@ TEST_F(ConstrainedDecoderTest, ProcessLogitsWithPaddedVocabSize) {
 }
 
 TEST_F(ConstrainedDecoderTest, ProcessLogitsOnHostMemorySucceedsWithoutAccel) {
-  ASSERT_OK_AND_ASSIGN(
-      auto constraint,
-      provider_->CreateConstraint(FstConstraintArg{.constraint_string = "ab"}));
+  std::unique_ptr<Constraint> constraint = CreateAbConstraint();
   ASSERT_OK_AND_ASSIGN(
       auto constrained_decoder,
       ConstrainedDecoder::CreateForHost(constraint.get(), /*batch_size=*/1));
@@ -368,7 +412,7 @@ TEST_F(ConstrainedDecoderTest, ProcessLogitsOnHostMemorySucceedsWithoutAccel) {
       auto masked_logits_span,
       ReferTensorBufferAsSpan<float>(logits_tensor_buffer));
   for (int i = 0; i < vocab_size_; ++i) {
-    if (i == spm_processor_.PieceToId("a")) {
+    if (i == kTokenA) {
       EXPECT_EQ(masked_logits_span[i], 2.0f);
     } else {
       EXPECT_LT(masked_logits_span[i], kDisallowedLogitThreshold);

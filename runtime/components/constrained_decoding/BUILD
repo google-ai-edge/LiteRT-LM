@@ -128,16 +128,10 @@ cc_library(
 )
 
 cc_library(
-    name = "fst_constraint_config",
-    hdrs = ["fst_constraint_config.h"],
-)
-
-cc_library(
     name = "constraint_provider_config",
     hdrs = ["constraint_provider_config.h"],
     deps = [
         ":external_constraint_config",
-        ":fst_constraint_config",
         ":llg_constraint_config",
     ],
 )
@@ -505,7 +499,6 @@ cc_test(
         ":external_constraint_config",
         ":external_constraint_provider",
         ":fake_constraint",
-        ":fst_constraint_config",
         ":llg_constraint_config",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/status",
