@@ -5041,13 +5041,8 @@ TEST_P(ConversationTest, SendMessageWithInvalidToolChoiceFails) {
     // Without constrained decoding, the tool choice isn't used.
     EXPECT_OK(response);
   } else {
-#if defined(LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS)
-    // The FST constraints only support "auto".
-    EXPECT_THAT(response, StatusIs(absl::StatusCode::kFailedPrecondition));
-#else
     EXPECT_THAT(response, StatusIs(absl::StatusCode::kInvalidArgument,
                                    HasSubstr("unknown_function")));
-#endif  // LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS
   }
 }
 

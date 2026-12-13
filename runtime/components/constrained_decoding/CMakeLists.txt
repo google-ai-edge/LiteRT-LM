@@ -455,26 +455,6 @@ target_link_libraries(runtime_components_constrained_decoding_llguidance_schema_
     LiteRTLM::Runtime::Components::ConstrainedDecoding::ToolChoiceInterface
   )
 
-
-add_litertlm_library(runtime_components_constrained_decoding_gemma_model_constraint_provider STATIC
-  gemma_model_constraint_provider.cc
-)
-add_library(LiteRTLM::Runtime::Components::ConstrainedDecoding::GemmaModelConstraintProvider
-  ALIAS runtime_components_constrained_decoding_gemma_model_constraint_provider)
-
-target_include_directories(runtime_components_constrained_decoding_gemma_model_constraint_provider
-  PRIVATE
-    ${LITERTLM_INCLUDE_PATHS}
-    ${LITERTLM_LITERT_INCLUDE_PATHS}
-)
-
-target_link_libraries(runtime_components_constrained_decoding_gemma_model_constraint_provider
-  PUBLIC
-    LiteRTLM::Runtime::Util
-    LiteRTLM::Runtime::Components::ConstrainedDecoding::ConstraintInterface
-    LITERTLM_DEPS
-)
-
 # ==============================================================================
 # Thinking Budget Constraint
 # ==============================================================================
@@ -666,7 +646,6 @@ target_link_libraries(runtime_components_constrained_decoding_libs INTERFACE
   LiteRTLM::Runtime::Components::ConstrainedDecoding::ConstraintInterface
   LiteRTLM::Runtime::Components::ConstrainedDecoding::ConstraintConfig
   LiteRTLM::Runtime::Components::ConstrainedDecoding::FstConstraint
-  LiteRTLM::Runtime::Components::ConstrainedDecoding::GemmaModelConstraintProvider
   LiteRTLM::Runtime::Components::ConstrainedDecoding::Decoder
   LiteRTLM::Runtime::Components::ConstrainedDecoding::ExternalProvider
   LiteRTLM::Runtime::Components::ConstrainedDecoding::Factory

@@ -21,16 +21,12 @@
 #include <utility>
 #include <vector>
 
-#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "runtime/components/constrained_decoding/constraint.h"
 #include "runtime/components/constrained_decoding/constraint_provider.h"
-#if defined(LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS)
-#include "runtime/components/constrained_decoding/gemma_model_constraint_provider.h"
-#endif  // LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS
 #include "runtime/components/constrained_decoding/tool_choice.h"
 #include "runtime/conversation/io_types.h"
 #include "runtime/conversation/model_data_processor/gemma4_data_processor_config.h"
@@ -77,18 +73,8 @@ class Gemma4DataProcessor
   absl::string_view CodeFenceEnd() const override;
 
  private:
-#if defined(LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS)
-  // TODO(b/574011343): Remove the FST path once LLGuidance tool call
-  // constraints are validated and made the default.
-  using ConstraintProviderPtr =
-      std::unique_ptr<LiteRtLmGemmaModelConstraintProvider,
-                      decltype(&LiteRtLmGemmaModelConstraintProvider_Destroy)>;
-#else
-  using ConstraintProviderPtr = std::unique_ptr<ConstraintProvider>;
-#endif  // LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS
-
   explicit Gemma4DataProcessor(
-      ConstraintProviderPtr constraint_provider,
+      std::unique_ptr<ConstraintProvider> constraint_provider,
       const Gemma4DataProcessorConfig& config = Gemma4DataProcessorConfig(),
       std::optional<Preface> preface = std::nullopt,
       std::unique_ptr<ImagePreprocessor> image_preprocessor = nullptr,
@@ -111,7 +97,7 @@ class Gemma4DataProcessor
       const Responses& responses,
       const Gemma4DataProcessorArguments& args) const override;
 
-  ConstraintProviderPtr constraint_provider_;
+  std::unique_ptr<ConstraintProvider> constraint_provider_;
   Gemma4DataProcessorConfig config_;
   std::optional<Preface> preface_;
   std::unique_ptr<ImagePreprocessor> image_preprocessor_;

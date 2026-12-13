@@ -195,5 +195,4 @@ jobs:
                       -e LiteRtGetSignatureKey -e LiteRtGetSignatureOutputTensor \
                       -e LiteRtGetQuantizationTypeId -e LiteRtGetPerTensorQuantization \
                       -e LiteRtGetTensorBufferRegistry -e LiteRtRegisterTensorBufferHandlers \
-                      -e "LiteRtLmGemmaModelConstraintProvider_*" -e TensorBufferRequirements \
-                      -e ExternalLiteRtBufferContext
+                      -e TensorBufferRequirements -e ExternalLiteRtBufferContext

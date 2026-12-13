@@ -242,32 +242,6 @@ selects.config_setting_group(
 )
 
 bool_flag(
-    name = "enable_fst_constraints",
-    build_setting_default = False,
-    visibility = ["//visibility:public"],
-)
-
-config_setting(
-    name = "fst_constraints_disabled_by_flag",
-    flag_values = {":enable_fst_constraints": "false"},
-)
-
-config_setting(
-    name = "fst_constraints_disabled_by_define",
-    define_values = {"LITERT_LM_FST_CONSTRAINTS_DISABLED": "1"},
-)
-
-selects.config_setting_group(
-    name = "disable_fst_constraints",
-    match_any = [
-        ":disable_constrained_decoding",
-        ":fst_constraints_disabled_by_flag",
-        ":fst_constraints_disabled_by_define",
-    ],
-    visibility = ["//visibility:public"],
-)
-
-bool_flag(
     name = "enable_tool_use_parser",
     build_setting_default = True,
     visibility = ["//visibility:public"],

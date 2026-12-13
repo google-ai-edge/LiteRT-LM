@@ -89,10 +89,6 @@ struct Gemma4DataProcessorConfig {
   // kTextAndOr.
   ConstraintMode constraint_mode = ConstraintMode::kTextAndOr;
   // If non-empty, restricts tool calling strictly to these function names.
-  // Requires LLGuidance tool call constraints (the default); if FST
-  // constraints are enabled via
-  // --//build_config:enable_fst_constraints=true,
-  // CreateConstraint() returns FailedPreconditionError.
   std::vector<std::string> allowed_function_names = {};
 };
 

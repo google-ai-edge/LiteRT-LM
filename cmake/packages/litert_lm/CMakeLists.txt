@@ -263,9 +263,6 @@ option(LITERT_LM_ENABLE_CONSTRAINED_DECODING
 option(LITERT_LM_ENABLE_LLGUIDANCE
     "Enable LlGuidance constrained decoding backend"
     ON)
-option(LITERT_LM_ENABLE_FST_CONSTRAINTS
-    "Enable FST constraint provider"
-    OFF)
 option(LITERT_LM_ENABLE_TOOL_USE_PARSER
     "Enable tool-use expression parsers"
     ON)
@@ -457,11 +454,6 @@ if("${LITERTLM_ORCHESTRATION_PHASE}" STREQUAL "litert_lm")
         LiteRTLM::Generated::Protobuf
         litertlm_cxx_bridge)
 
-    if(NOT EXISTS "${LITERTLM_GENERATED_SRC_DIR}/runtime/components/constrained_decoding/gemma_model_constraint_provider.cc")
-      file(COPY "${LITERTLM_PATCHES_DIR}/stubs/gemma_model_constraint_provider.cc"
-        DESTINATION "${LITERTLM_GENERATED_SRC_DIR}/runtime/components/constrained_decoding")
-    endif()
-
     set(LITERTLM_TENSORFLOW_MISSING_SRCS
         "${LITERTLM_TENSORFLOW_SRC_DIR}/tensorflow/compiler/mlir/lite/allocation.cc"
         "${LITERTLM_TENSORFLOW_SRC_DIR}/tensorflow/compiler/mlir/lite/mmap_allocation.cc"
@@ -480,12 +472,7 @@ if("${LITERTLM_ORCHESTRATION_PHASE}" STREQUAL "litert_lm")
         add_compile_definitions(ENABLE_SENTENCEPIECE_TOKENIZER)
     endif()
     if(NOT LITERT_LM_ENABLE_CONSTRAINED_DECODING)
-        add_compile_definitions(
-            LITERT_LM_CONSTRAINED_DECODING_DISABLED
-            LITERT_LM_FST_CONSTRAINTS_DISABLED)
-    endif()
-    if(NOT LITERT_LM_ENABLE_FST_CONSTRAINTS)
-        add_compile_definitions(LITERT_LM_FST_CONSTRAINTS_DISABLED)
+        add_compile_definitions(LITERT_LM_CONSTRAINED_DECODING_DISABLED)
     endif()
     if(WIN32)
         # The ANTLR runtime is linked statically; without this its headers
