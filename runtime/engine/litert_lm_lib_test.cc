@@ -1714,8 +1714,8 @@ TEST(LiteRtLmLibTest, RunSingleTurnConversationWithAppendChunks) {
                        CreateEngine(base_settings, engine_settings));
   ASSERT_OK_AND_ASSIGN(
       const std::vector<int> closing_token_ids,
-      const_cast<support::Tokenizer&>(engine->GetTokenizer())
-          .TextToTokenIds("<end_of_turn>\n<start_of_turn>model\n"));
+      engine->GetTokenizer().TextToTokenIds(
+          "<end_of_turn>\n<start_of_turn>model\n"));
   std::vector<InputData> inputs;
   inputs.push_back(InputText(base_settings.input_prompt));
   ASSERT_OK_AND_ASSIGN(const json content_list,

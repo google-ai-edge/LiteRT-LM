@@ -19,6 +19,7 @@
 #include <filesystem>  // NOLINT: Required for path manipulation.
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <thread>  // NOLINT(build/c++11)
 #include <utility>
@@ -98,6 +99,18 @@ TEST(HuggingFaceTokenizerTest, TextToTokenIds) {
   ASSERT_OK(ids_or);
 
   EXPECT_THAT(ids_or.value(), ::testing::ElementsAre(2020, 506, 357, 2045, 47));
+}
+
+TEST(HuggingFaceTokenizerTest, TextToTokenIdsOnConstTokenizer) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HuggingFaceTokenizer> tokenizer,
+      HuggingFaceTokenizer::CreateFromFile(GetHuggingFaceModelPath()));
+  // Tokenizers are shared as `const Tokenizer&`, e.g. by
+  // `Engine::GetTokenizer()`, so encoding must work without mutable access.
+  const Tokenizer& const_tokenizer = *tokenizer;
+
+  EXPECT_THAT(const_tokenizer.TextToTokenIds("How's it going?"),
+              IsOkAndHolds(::testing::ElementsAre(2020, 506, 357, 2045, 47)));
 }
 
 TEST(HuggingFaceTokenizerTest, TokenToId) {

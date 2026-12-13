@@ -671,14 +671,14 @@ absl::StatusOr<DecodeConfig> Conversation::CreateDecodeConfig(
           *open_channel_name == thinking_channel->channel_name) {
         decode_config.SetThinkingStartTokenIds({});
       } else {
-        ABSL_ASSIGN_OR_RETURN(auto start_token_ids,
-                              const_cast<Tokenizer&>(engine_.GetTokenizer())
-                                  .TextToTokenIds(thinking_channel->start));
+        ABSL_ASSIGN_OR_RETURN(
+            auto start_token_ids,
+            engine_.GetTokenizer().TextToTokenIds(thinking_channel->start));
         decode_config.SetThinkingStartTokenIds(std::move(start_token_ids));
       }
-      ABSL_ASSIGN_OR_RETURN(auto end_token_ids,
-                            const_cast<Tokenizer&>(engine_.GetTokenizer())
-                                .TextToTokenIds(thinking_channel->end));
+      ABSL_ASSIGN_OR_RETURN(
+          auto end_token_ids,
+          engine_.GetTokenizer().TextToTokenIds(thinking_channel->end));
       decode_config.SetThinkingEndTokenIds(std::move(end_token_ids));
     }
   } else {
@@ -700,9 +700,9 @@ absl::StatusOr<DecodeConfig> Conversation::CreateDecodeConfig(
     if (open_channel != nullptr) {
       decode_config.SetThinkingTokenBudget(-1);  // Unlimited.
       decode_config.SetThinkingStartTokenIds({});
-      ABSL_ASSIGN_OR_RETURN(auto end_token_ids,
-                            const_cast<Tokenizer&>(engine_.GetTokenizer())
-                                .TextToTokenIds(open_channel->end));
+      ABSL_ASSIGN_OR_RETURN(
+          auto end_token_ids,
+          engine_.GetTokenizer().TextToTokenIds(open_channel->end));
       decode_config.SetThinkingEndTokenIds(std::move(end_token_ids));
     } else {
       decode_config.SetThinkingTokenBudget(0);

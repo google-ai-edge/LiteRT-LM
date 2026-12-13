@@ -115,7 +115,7 @@ class MockTokenizer : public Tokenizer {
               (absl::Span<const int> token_ids, bool skip_special_tokens),
               (override));
   MOCK_METHOD(absl::StatusOr<std::vector<int>>, TextToTokenIds,
-              (absl::string_view text), (override));
+              (absl::string_view text), (const, override));
   MOCK_METHOD(absl::StatusOr<int>, TokenToId, (absl::string_view token),
               (override));
   MOCK_METHOD(TokenizerType, GetTokenizerType, (), (const, override));

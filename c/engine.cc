@@ -1482,9 +1482,8 @@ LiteRtLmStatusCode litert_lm_engine_tokenize(
   }
   LITERT_LM_C_RETURN_IF_NULL(text);
   const auto& tokenizer = engine->engine->GetTokenizer();
-  LITERT_LM_C_ASSIGN_OR_RETURN(
-      std::vector<int> token_ids,
-      const_cast<litert::support::Tokenizer&>(tokenizer).TextToTokenIds(text));
+  LITERT_LM_C_ASSIGN_OR_RETURN(std::vector<int> token_ids,
+                               tokenizer.TextToTokenIds(text));
   *out_result = new LiteRtLmTokenizeResult{std::move(token_ids)};
   return kLiteRtLmStatusOk;
 }

@@ -4211,8 +4211,8 @@ TEST(ConversationBenchmarkTest,
   // holds the closing prompt template tokens.
   ASSERT_OK_AND_ASSIGN(
       const std::vector<int> closing_token_ids,
-      const_cast<Tokenizer&>(engine->GetTokenizer())
-          .TextToTokenIds("<end_of_turn>\n<start_of_turn>model\n"));
+      engine->GetTokenizer().TextToTokenIds(
+          "<end_of_turn>\n<start_of_turn>model\n"));
   ASSERT_OK_AND_ASSIGN(const BenchmarkInfo benchmark_info,
                        conversation->GetBenchmarkInfo());
   ASSERT_EQ(benchmark_info.GetTotalPrefillTurns(), 3);

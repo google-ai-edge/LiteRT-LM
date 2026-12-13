@@ -73,7 +73,7 @@ constexpr float kMaskedLogit = -1000.0f;
 class MockTokenizer : public support::Tokenizer {
  public:
   MOCK_METHOD(absl::StatusOr<std::vector<int>>, TextToTokenIds,
-              (absl::string_view text), (override));
+              (absl::string_view text), (const, override));
   MOCK_METHOD(absl::StatusOr<std::string>, TokenIdsToText,
               (absl::Span<const int> token_ids, bool skip_special_tokens),
               (override));
@@ -354,8 +354,7 @@ class ScriptedScoringFakeEngine : public Engine {
       const std::vector<float>& logits =
           parent_.prompt_logits_[parent_.prompt_index_];
       ABSL_ASSIGN_OR_RETURN(std::vector<int> ids,
-                            const_cast<support::Tokenizer&>(*parent_.tokenizer_)
-                                .TextToTokenIds(target_text[0]));
+                            parent_.tokenizer_->TextToTokenIds(target_text[0]));
       if (ids.size() != 1 || ids[0] < 0 ||
           static_cast<size_t>(ids[0]) >= logits.size()) {
         return absl::InvalidArgumentError("Expected one in-vocab token.");

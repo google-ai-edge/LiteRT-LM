@@ -86,7 +86,7 @@ class FakeNonSentencePieceTokenizer : public ::litert::support::Tokenizer {
     return ::litert::support::TokenizerType::kHuggingFace;
   }
   absl::StatusOr<std::vector<int>> TextToTokenIds(
-      absl::string_view text) override {
+      absl::string_view text) const override {
     return std::vector<int>{};
   }
   absl::StatusOr<int> TokenToId(absl::string_view token) override { return 0; }

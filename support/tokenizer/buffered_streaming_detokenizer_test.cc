@@ -38,7 +38,8 @@ class MockTokenizer : public Tokenizer {
     return TokenizerType::kUnspecified;
   }
 
-  absl::StatusOr<TokenIds> TextToTokenIds(absl::string_view text) override {
+  absl::StatusOr<TokenIds> TextToTokenIds(
+      absl::string_view text) const override {
     return absl::UnimplementedError("");
   }
 

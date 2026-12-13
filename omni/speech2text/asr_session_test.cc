@@ -282,7 +282,7 @@ class FakeWhisperTokenizer : public ::litert::support::Tokenizer {
     return ::litert::support::TokenizerType::kHuggingFace;
   }
   absl::StatusOr<std::vector<int>> TextToTokenIds(
-      absl::string_view /*text*/) override {
+      absl::string_view /*text*/) const override {
     return std::vector<int>{1};
   }
   absl::StatusOr<int> TokenToId(absl::string_view token) override {
@@ -715,7 +715,7 @@ class FakeTokenizer : public ::litert::support::Tokenizer {  // NOLINT
     return ::litert::support::TokenizerType::kSentencePiece;  // NOLINT
   }
   absl::StatusOr<std::vector<int>> TextToTokenIds(
-      absl::string_view /*text*/) override {
+      absl::string_view /*text*/) const override {
     return std::vector<int>{1};
   }
   absl::StatusOr<int> TokenToId(absl::string_view /*token*/) override {

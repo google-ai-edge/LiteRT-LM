@@ -62,7 +62,7 @@ HuggingFaceTokenizer::CreateFromJson(const std::string& json) {
 
 // Encodes the given text into a TensorBuffer of token ids.
 absl::StatusOr<std::vector<int>> HuggingFaceTokenizer::TextToTokenIds(
-    absl::string_view text) {
+    absl::string_view text) const {
   absl::MutexLock lock(mutex_);
   // Disable leak check as Google's default leak checker does not properly
   // support Rust's lazy_static initialization.

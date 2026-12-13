@@ -61,7 +61,7 @@ class FakeTokenizer : public support::Tokenizer {
   }
 
   absl::StatusOr<support::TokenIds> TextToTokenIds(
-      absl::string_view text) override {
+      absl::string_view text) const override {
     if (fail_on_text_ && text == *fail_on_text_) {
       return absl::InternalError("simulated TextToTokenIds failure");
     }

@@ -51,7 +51,7 @@ class HuggingFaceTokenizer : public Tokenizer {
 
   // Encodes the given text into a sequence of token ids.
   absl::StatusOr<std::vector<int>> TextToTokenIds(
-      absl::string_view text) override;
+      absl::string_view text) const override;
 
   absl::StatusOr<int> TokenToId(absl::string_view token) override;
 

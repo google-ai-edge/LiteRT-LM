@@ -81,7 +81,7 @@ class FakeTokenizer : public support::Tokenizer {
   }
 
   absl::StatusOr<support::TokenIds> TextToTokenIds(
-      absl::string_view text) override {
+      absl::string_view text) const override {
     if (forced_text_tokens_.has_value()) {
       return *forced_text_tokens_;
     }

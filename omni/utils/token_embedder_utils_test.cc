@@ -52,7 +52,7 @@ using ::testing::IsEmpty;
 class FakeTokenizer : public support::Tokenizer {
  public:
   absl::StatusOr<support::TokenIds> TextToTokenIds(
-      absl::string_view text) override {
+      absl::string_view text) const override {
     if (fail_on_text_to_ids_) {
       return absl::InternalError("tokenizer failure");
     }
@@ -90,7 +90,7 @@ class FakeTokenizer : public support::Tokenizer {
 
  private:
   bool fail_on_text_to_ids_ = false;
-  std::vector<std::string> recorded_chunks_;
+  mutable std::vector<std::string> recorded_chunks_;
 };
 
 std::vector<TensorBuffer> MakeInt32Buffer(Environment& env, int batch) {
