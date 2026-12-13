@@ -906,6 +906,41 @@ TEST(EngineSettingsTest, BenchmarkParams) {
   EXPECT_EQ(settings->GetBenchmarkParams()->num_prefill_tokens(), 100);
 }
 
+TEST(EngineSettingsTest, GenericGpuKernelBatchSizeRespectsOverride) {
+  ASSERT_OK_AND_ASSIGN(auto assets, ModelAssets::Create("test_model_path_1"));
+  auto metadata = CreateLlmMetadata();
+  metadata.mutable_llm_model_type()->mutable_generic_model();
+  for (const std::optional<int> size :
+       {std::optional<int>{}, std::optional<int>{0}, std::optional<int>{16}}) {
+    ASSERT_OK_AND_ASSIGN(auto settings,
+                         EngineSettings::CreateDefault(assets, Backend::GPU));
+    AdvancedSettings advanced;
+    advanced.hint_waiting_for_completion = false;
+    settings.GetMutableMainExecutorSettings().SetAdvancedSettings(advanced);
+    if (size.has_value()) {
+      ASSERT_OK(settings.SetExperimentalGpuKernelBatchSize(*size));
+    }
+    ASSERT_OK(settings.MaybeUpdateAndValidate(nullptr, &metadata));
+    const auto& resolved =
+        settings.GetMainExecutorSettings().GetAdvancedSettings();
+    ASSERT_TRUE(resolved.has_value());
+    EXPECT_EQ(resolved->hint_kernel_batch_size, size.value_or(4));
+    EXPECT_EQ(resolved->hint_waiting_for_completion, false);
+  }
+}
+
+TEST(EngineSettingsTest, RejectsInvalidGpuKernelBatchSizeOverrides) {
+  ASSERT_OK_AND_ASSIGN(auto assets, ModelAssets::Create("test_model_path_1"));
+  ASSERT_OK_AND_ASSIGN(auto gpu,
+                       EngineSettings::CreateDefault(assets, Backend::GPU));
+  EXPECT_THAT(gpu.SetExperimentalGpuKernelBatchSize(-1),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  ASSERT_OK_AND_ASSIGN(auto cpu,
+                       EngineSettings::CreateDefault(assets, Backend::CPU));
+  EXPECT_THAT(cpu.SetExperimentalGpuKernelBatchSize(0),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 TEST(EngineSettingsTest, BenchmarkParamsUpdateAdvancedSettings) {
   auto model_assets = ModelAssets::Create("test_model_path_1");
   ASSERT_OK(model_assets);

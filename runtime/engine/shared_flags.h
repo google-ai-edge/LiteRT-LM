@@ -111,6 +111,7 @@ ABSL_DECLARE_FLAG(std::optional<bool>, enable_npu_non_greedy_sampling);
 ABSL_DECLARE_FLAG(bool, enable_npu_debug_logging);
 ABSL_DECLARE_FLAG(bool, disable_input_prompt_as_hint);
 ABSL_DECLARE_FLAG(bool, gpu_enable_metal_residency_set);
+ABSL_DECLARE_FLAG(std::optional<int>, experimental_gpu_kernel_batch_size);
 ABSL_DECLARE_FLAG(std::string, gpu_use_ir_model);
 ABSL_DECLARE_FLAG(std::vector<std::string>, custom_backend_options);
 

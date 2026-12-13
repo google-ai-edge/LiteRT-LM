@@ -1159,6 +1159,70 @@ TEST(LiteRtLmLibTest, CreateEngineSettings_AdvancedSettings) {
   EXPECT_TRUE(advanced->enable_profiling);
 }
 
+TEST(LiteRtLmLibTest, CreateEngineSettings_GpuKernelBatchSize) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "gpu";
+  // Fields that CreateEngineSettings writes through SetAdvancedSettings first.
+  settings.num_output_candidates = 4;
+  settings.prefill_batch_sizes = {1, 4, 16};
+  settings.experimental_gpu_kernel_batch_size = 0;
+
+  ASSERT_OK_AND_ASSIGN(EngineSettings engine_settings,
+                       CreateEngineSettings(settings));
+  const auto& advanced =
+      engine_settings.GetMainExecutorSettings().GetAdvancedSettings();
+  ASSERT_TRUE(advanced.has_value());
+  EXPECT_THAT(advanced->hint_kernel_batch_size, Optional(0));
+  EXPECT_EQ(advanced->num_output_candidates, 4);
+  EXPECT_THAT(advanced->prefill_batch_sizes, ::testing::ElementsAre(1, 4, 16));
+
+  settings.experimental_gpu_kernel_batch_size = 16;
+  ASSERT_OK_AND_ASSIGN(engine_settings, CreateEngineSettings(settings));
+  const auto& advanced16 =
+      engine_settings.GetMainExecutorSettings().GetAdvancedSettings();
+  ASSERT_TRUE(advanced16.has_value());
+  EXPECT_THAT(advanced16->hint_kernel_batch_size, Optional(16));
+  EXPECT_EQ(advanced16->num_output_candidates, 4);
+}
+
+TEST(LiteRtLmLibTest, CreateEngineSettings_GpuKernelBatchSizeUnset) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "gpu";
+
+  ASSERT_OK_AND_ASSIGN(EngineSettings engine_settings,
+                       CreateEngineSettings(settings));
+  EXPECT_EQ(engine_settings.GetMainExecutorSettings()
+                .GetAdvancedSettings()
+                .value_or(AdvancedSettings())
+                .hint_kernel_batch_size,
+            AdvancedSettings().hint_kernel_batch_size);
+}
+
+TEST(LiteRtLmLibTest, CreateEngineSettings_GpuKernelBatchSizeInvalid) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "gpu";
+  settings.experimental_gpu_kernel_batch_size = -1;
+  EXPECT_THAT(CreateEngineSettings(settings),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  settings.backend = "cpu";
+  settings.experimental_gpu_kernel_batch_size = 0;
+  EXPECT_THAT(CreateEngineSettings(settings),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 TEST(LiteRtLmLibTest, CreateEngineSettings_SpeculativeDecoding) {
   const auto model_path =
       std::filesystem::path(::testing::SrcDir()) /

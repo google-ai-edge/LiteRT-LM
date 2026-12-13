@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -144,6 +145,12 @@ absl::Status MainHelper(int argc, char** argv) {
   const int visual_token_budget = absl::GetFlag(FLAGS_visual_token_budget);
   if (visual_token_budget > 0) {
     engine_settings.SetMaxVisionTokensPerImage(visual_token_budget);
+  }
+  const std::optional<int> experimental_gpu_kernel_batch_size =
+      absl::GetFlag(FLAGS_experimental_gpu_kernel_batch_size);
+  if (experimental_gpu_kernel_batch_size.has_value()) {
+    ABSL_RETURN_IF_ERROR(engine_settings.SetExperimentalGpuKernelBatchSize(
+        *experimental_gpu_kernel_batch_size));
   }
   ABSL_ASSIGN_OR_RETURN(auto use_ir_model,
                         litert::lm::GetUseIrModelFromString(

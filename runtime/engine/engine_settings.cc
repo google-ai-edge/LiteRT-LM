@@ -764,6 +764,21 @@ LlmExecutorSettings& EngineSettings::GetMutableMainExecutorSettings() {
   return main_executor_settings_;
 }
 
+absl::Status EngineSettings::SetExperimentalGpuKernelBatchSize(int size) {
+  if (size < 0) {
+    return absl::InvalidArgumentError("GPU kernel batch size must be >= 0.");
+  }
+  if (main_executor_settings_.GetBackend() != Backend::GPU) {
+    return absl::InvalidArgumentError(
+        "GPU kernel batch size requires the GPU backend.");
+  }
+  auto advanced = main_executor_settings_.GetAdvancedSettings().value_or(
+      AdvancedSettings{});
+  advanced.hint_kernel_batch_size = size;
+  main_executor_settings_.SetAdvancedSettings(advanced);
+  return absl::OkStatus();
+}
+
 const std::optional<VisionExecutorSettings>&
 EngineSettings::GetVisionExecutorSettings() const {
   return vision_executor_settings_;

@@ -115,6 +115,13 @@ class EngineSettings {
   // Returns the mutable LlmExecutorSettings.
   LlmExecutorSettings& GetMutableMainExecutorSettings();
 
+  // Experimental, for debugging only: overrides the main GPU executor's
+  // periodic flush interval, in kernels. 0 leaves flush scheduling to the GPU
+  // backend. If this is not called, the model's default interval applies.
+  // Returns InvalidArgumentError if `size` is negative or if the main
+  // executor's backend is not GPU.
+  absl::Status SetExperimentalGpuKernelBatchSize(int size);
+
   // Returns the VisionExecutorSettings for the vision model.
   const std::optional<VisionExecutorSettings>& GetVisionExecutorSettings()
       const;

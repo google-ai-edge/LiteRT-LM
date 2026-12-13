@@ -1214,6 +1214,11 @@ absl::StatusOr<EngineSettings> CreateEngineSettings(
         advanced_settings);
   }
 
+  if (settings.experimental_gpu_kernel_batch_size.has_value()) {
+    ABSL_RETURN_IF_ERROR(engine_settings.SetExperimentalGpuKernelBatchSize(
+        *settings.experimental_gpu_kernel_batch_size));
+  }
+
   ABSL_LOG(INFO) << "executor_settings: "
                  << engine_settings.GetMainExecutorSettings();
 

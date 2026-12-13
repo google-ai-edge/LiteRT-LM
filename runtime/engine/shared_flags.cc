@@ -301,6 +301,11 @@ ABSL_FLAG(bool, gpu_enable_metal_residency_set, false,
           "model weigths from being swapped out from memory. Note that it will "
           "increase the memory pressure for other applications and may cause "
           "others' crash with out-of-memory failures.");
+ABSL_FLAG(std::optional<int>, experimental_gpu_kernel_batch_size, std::nullopt,
+          "Experimental, for debugging only. Main GPU executor hint for the "
+          "number of kernels between periodic flushes. Omit to use the model "
+          "default (4 for generic models). Zero leaves flush scheduling to the "
+          "backend. Smaller batches can improve UI responsiveness.");
 ABSL_FLAG(std::string, gpu_use_ir_model, "default",
           "Whether to use the IR model path on the GPU backend. One of "
           "\"enabled\", \"disabled\", or \"default\". \"default\" is currently "
