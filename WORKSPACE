@@ -280,6 +280,30 @@ http_archive(
     url = "https://github.com/tensorflow/tensorflow/archive/" + TENSORFLOW_REF + ".tar.gz",
 )
 
+# Portable SIMD with runtime dispatch, used by the image preprocessor.
+# Dual-licensed Apache-2.0 / BSD-3-Clause.
+# Must be declared before `tf_workspace2()`: TensorFlow's `com_google_highway()`
+# already claims the `@highway` repo with its own `build.patch`, and a later
+# declaration in this file never takes effect (`tf_http_archive` only skips, it
+# never re-declares). Highway is linked statically under Windows monolithic
+# builds without `/arch:AVX2`, so its Bazel `BUILD` has to stop exporting
+# `HWY_SHARED_DEFINE` to consumers — otherwise `pixel_convert.cc` declares
+# `hwy::SupportedTargets` / `hwy::GetChosenTarget` as `__declspec(dllimport)`
+# and `//c:litert-lm` fails with LNK2019 on the `__imp_` symbols.
+# TF's patch is applied first (it owns the `include_prefix` / public-header
+# layout TF and XLA expect); ours removes the MSVC `DEFINES` block.
+http_archive(
+    name = "highway",
+    patch_args = ["-p1"],
+    patches = [
+        "@org_tensorflow//third_party/com_google_highway:build.patch",
+        "@//third_party/highway:highway.patch",
+    ],
+    sha256 = "e72241ac9524bb653ae52ced768b508045d4438726a303f10181a38f764a453c",
+    strip_prefix = "highway-1.4.0",
+    url = "https://github.com/google/highway/archive/refs/tags/1.4.0.tar.gz",
+)
+
 # Pre-declare a no-op `@local_config_android` before `tf_workspace1()` so
 # `tf_workspace0()`'s `android_workspace()` never instantiates legacy
 # `native.android_sdk_repository` / `native.android_ndk_repository` rules that
@@ -687,19 +711,6 @@ http_archive(
     sha256 = "119b9f3cca3e50225dc946ed1acd1b7a160943bc8bf549760109cea4e4e7c836",
     strip_prefix = "stb-f58f558c120e9b32c217290b80bad1a0729fbb2c",
     url = "https://github.com/nothings/stb/archive/f58f558c120e9b32c217290b80bad1a0729fbb2c.zip",
-)
-
-# Portable SIMD with runtime dispatch, used by the image preprocessor.
-# Dual-licensed Apache-2.0 / BSD-3-Clause.
-# Patch out HWY_SHARED_DEFINE on MSVC/clang-cl since LiteRT-LM links Highway
-# statically under Windows monolithic builds (avoids LNK2019 on __imp_hwy::*).
-http_archive(
-    name = "highway",
-    patch_args = ["-p1"],
-    patches = ["@//third_party/highway:highway.patch"],
-    sha256 = "e72241ac9524bb653ae52ced768b508045d4438726a303f10181a38f764a453c",
-    strip_prefix = "highway-1.4.0",
-    url = "https://github.com/google/highway/archive/refs/tags/1.4.0.tar.gz",
 )
 
 http_archive(
