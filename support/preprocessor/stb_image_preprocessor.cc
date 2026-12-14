@@ -14,9 +14,13 @@
 
 #include "support/preprocessor/stb_image_preprocessor.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -46,10 +50,223 @@ std::unique_ptr<ImagePreprocessor> ImagePreprocessor::Create() {
 
 namespace {
 
+constexpr int kDefaultExifOrientation = 1;
+
+// Parses the EXIF Orientation tag (0x0112) from a TIFF payload.
+int ParseTiffExifOrientation(absl::string_view tiff) {
+  if (tiff.size() < 8) {
+    return kDefaultExifOrientation;
+  }
+  bool little_endian = false;
+  if (tiff[0] == 'I' && tiff[1] == 'I') {
+    little_endian = true;
+  } else if (tiff[0] == 'M' && tiff[1] == 'M') {
+    little_endian = false;
+  } else {
+    return kDefaultExifOrientation;
+  }
+
+  auto byte_at = [tiff](size_t off) -> uint8_t {
+    return static_cast<uint8_t>(tiff[off]);
+  };
+  auto read_u16 = [byte_at, little_endian](size_t off) -> uint16_t {
+    return little_endian
+               ? static_cast<uint16_t>(byte_at(off) | (byte_at(off + 1) << 8))
+               : static_cast<uint16_t>((byte_at(off) << 8) | byte_at(off + 1));
+  };
+  auto read_u32 = [byte_at, little_endian](size_t off) -> uint32_t {
+    return little_endian ? (static_cast<uint32_t>(byte_at(off)) |
+                            (static_cast<uint32_t>(byte_at(off + 1)) << 8) |
+                            (static_cast<uint32_t>(byte_at(off + 2)) << 16) |
+                            (static_cast<uint32_t>(byte_at(off + 3)) << 24))
+                         : ((static_cast<uint32_t>(byte_at(off)) << 24) |
+                            (static_cast<uint32_t>(byte_at(off + 1)) << 16) |
+                            (static_cast<uint32_t>(byte_at(off + 2)) << 8) |
+                            static_cast<uint32_t>(byte_at(off + 3)));
+  };
+
+  // TIFF magic number must be 42.
+  if (read_u16(2) != 42) {
+    return kDefaultExifOrientation;
+  }
+  const uint32_t ifd0_offset = read_u32(4);
+  if (ifd0_offset < 8 || ifd0_offset > tiff.size() ||
+      tiff.size() - ifd0_offset < 2) {
+    return kDefaultExifOrientation;
+  }
+
+  const uint16_t entry_count = read_u16(ifd0_offset);
+  const size_t entries_offset = static_cast<size_t>(ifd0_offset) + 2;
+  const size_t max_entries = (tiff.size() - entries_offset) / 12;
+  const size_t bounded_count =
+      std::min<size_t>(static_cast<size_t>(entry_count), max_entries);
+
+  for (size_t i = 0; i < bounded_count; ++i) {
+    const size_t entry = entries_offset + i * 12;
+    if (read_u16(entry) == 0x0112) {
+      const uint16_t type = read_u16(entry + 2);
+      const uint32_t count = read_u32(entry + 4);
+      // EXIF Orientation is SHORT (type 3), count 1.
+      if (type == 3 && count == 1) {
+        const uint16_t orientation = read_u16(entry + 8);
+        if (orientation >= 1 && orientation <= 8) {
+          return static_cast<int>(orientation);
+        }
+      }
+      return kDefaultExifOrientation;
+    }
+  }
+  return kDefaultExifOrientation;
+}
+
+}  // namespace
+
+namespace internal {
+
+int ParseJpegExifOrientation(absl::string_view image_bytes) {
+  auto byte_at = [image_bytes](size_t off) -> uint8_t {
+    return static_cast<uint8_t>(image_bytes[off]);
+  };
+  const size_t size = image_bytes.size();
+  // JPEG must start with SOI (0xFF 0xD8).
+  if (size < 2 || byte_at(0) != 0xFF || byte_at(1) != 0xD8) {
+    return kDefaultExifOrientation;
+  }
+
+  size_t pos = 2;
+  while (pos < size) {
+    if (byte_at(pos) != 0xFF) {
+      return kDefaultExifOrientation;
+    }
+    while (pos < size && byte_at(pos) == 0xFF) {
+      ++pos;
+    }
+    if (pos >= size) {
+      return kDefaultExifOrientation;
+    }
+    const uint8_t marker = byte_at(pos++);
+    // Stop at Start of Scan (0xDA) or End of Image (0xD9).
+    if (marker == 0xDA || marker == 0xD9) {
+      break;
+    }
+    // Standalone markers without a length field (TEM, RST0..RST7, SOI).
+    if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) {
+      continue;
+    }
+    if (marker == 0x00 || size - pos < 2) {
+      return kDefaultExifOrientation;
+    }
+    const size_t seg_len = (static_cast<size_t>(byte_at(pos)) << 8) |
+                           static_cast<size_t>(byte_at(pos + 1));
+    if (seg_len < 2 || seg_len - 2 > size - (pos + 2)) {
+      return kDefaultExifOrientation;
+    }
+    const size_t payload_offset = pos + 2;
+    const size_t payload_len = seg_len - 2;
+    pos += seg_len;
+
+    if (marker != 0xE1) {
+      continue;
+    }
+    // APP1 EXIF segment starts with "Exif\0\0" followed by an 8-byte TIFF
+    // header. Skip non-EXIF APP1 segments (such as XMP) and keep scanning.
+    constexpr size_t kExifHeaderLen = 6;
+    if (payload_len < kExifHeaderLen + 8 ||
+        image_bytes.substr(payload_offset, kExifHeaderLen) !=
+            absl::string_view("Exif\0\0", kExifHeaderLen)) {
+      continue;
+    }
+
+    return ParseTiffExifOrientation(image_bytes.substr(
+        payload_offset + kExifHeaderLen, payload_len - kExifHeaderLen));
+  }
+
+  return kDefaultExifOrientation;
+}
+
+}  // namespace internal
+
+namespace {
+
 // The desired number of channels for the image encoder. If the input image has
 // a different number of channels, it will be converted to this number of
 // channels.
 constexpr int kDesiredChannels = 3;
+
+struct OrientedImage {
+  std::vector<unsigned char> pixels;
+  int width = 0;
+  int height = 0;
+};
+
+// Reorients an HWC uint8 pixel buffer according to EXIF `orientation` (1..8).
+// Returns std::nullopt without copying when `orientation == 1` (or invalid
+// inputs).
+std::optional<OrientedImage> ApplyExifOrientation(const unsigned char* src,
+                                                  int width, int height,
+                                                  int channels,
+                                                  int orientation) {
+  if (orientation <= 1 || orientation > 8 || width <= 0 || height <= 0 ||
+      channels <= 0) {
+    return std::nullopt;
+  }
+  const size_t w = static_cast<size_t>(width);
+  const size_t h = static_cast<size_t>(height);
+  const size_t c = static_cast<size_t>(channels);
+  if (w > std::numeric_limits<size_t>::max() / h ||
+      w * h > std::numeric_limits<size_t>::max() / c) {
+    return std::nullopt;
+  }
+
+  const bool swap_axes = orientation >= 5;
+  OrientedImage result;
+  result.width = swap_axes ? height : width;
+  result.height = swap_axes ? width : height;
+  const size_t dst_w = static_cast<size_t>(result.width);
+  result.pixels.resize(w * h * c);
+
+  for (size_t y = 0; y < h; ++y) {
+    for (size_t x = 0; x < w; ++x) {
+      size_t dst_x = x;
+      size_t dst_y = y;
+      switch (orientation) {
+        case 2:  // Flip horizontal.
+          dst_x = w - 1 - x;
+          dst_y = y;
+          break;
+        case 3:  // Rotate 180.
+          dst_x = w - 1 - x;
+          dst_y = h - 1 - y;
+          break;
+        case 4:  // Flip vertical.
+          dst_x = x;
+          dst_y = h - 1 - y;
+          break;
+        case 5:  // Transpose (mirror + rotate 270 CW).
+          dst_x = y;
+          dst_y = x;
+          break;
+        case 6:  // Rotate 90 CW.
+          dst_x = h - 1 - y;
+          dst_y = x;
+          break;
+        case 7:  // Transverse (mirror + rotate 90 CW).
+          dst_x = h - 1 - y;
+          dst_y = w - 1 - x;
+          break;
+        case 8:  // Rotate 270 CW (90 CCW).
+          dst_x = y;
+          dst_y = w - 1 - x;
+          break;
+        default:
+          ABSL_LOG(FATAL) << "Unexpected EXIF orientation: " << orientation;
+      }
+      std::memcpy(result.pixels.data() + (dst_y * dst_w + dst_x) * c,
+                  src + (y * w + x) * c, c);
+    }
+  }
+  return result;
+}
 
 // Resizes `image_data` (an HWC uint8 image of the size in the target
 // dimensions of `parameter`) so it fits the patchify constraints, preserving
@@ -280,7 +497,21 @@ absl::StatusOr<InputImage> StbImagePreprocessor::Preprocess(
   std::unique_ptr<unsigned char[], void (*)(void*)> decoded_image_ptr(
       decoded_image, stbi_image_free);
 
-  return PreprocessDecodedPixels(decoded_image, original_width, original_height,
+  const int orientation = internal::ParseJpegExifOrientation(input_image_bytes);
+  std::optional<OrientedImage> oriented_image =
+      ApplyExifOrientation(decoded_image, original_width, original_height,
+                           desired_channels, orientation);
+  int upright_width = original_width;
+  int upright_height = original_height;
+  const unsigned char* pixels = decoded_image;
+  if (oriented_image.has_value()) {
+    pixels = oriented_image->pixels.data();
+    upright_width = oriented_image->width;
+    upright_height = oriented_image->height;
+    decoded_image_ptr.reset();
+  }
+
+  return PreprocessDecodedPixels(pixels, upright_width, upright_height,
                                  desired_channels, parameter);
 }
 
@@ -347,12 +578,21 @@ absl::StatusOr<DecodedImage> StbImagePreprocessor::Decode(
   std::unique_ptr<unsigned char[], void (*)(void*)> decoded_image_ptr(
       decoded_image, stbi_image_free);
 
+  const int orientation = internal::ParseJpegExifOrientation(image_bytes);
   DecodedImage image;
-  image.width = width;
-  image.height = height;
-  image.pixels.assign(
-      decoded_image,
-      decoded_image + static_cast<size_t>(width) * height * kDesiredChannels);
+  if (std::optional<OrientedImage> oriented_image = ApplyExifOrientation(
+          decoded_image, width, height, kDesiredChannels, orientation);
+      oriented_image.has_value()) {
+    image.width = oriented_image->width;
+    image.height = oriented_image->height;
+    image.pixels = std::move(oriented_image->pixels);
+  } else {
+    image.width = width;
+    image.height = height;
+    image.pixels.assign(
+        decoded_image,
+        decoded_image + static_cast<size_t>(width) * height * kDesiredChannels);
+  }
   return image;
 }
 
@@ -375,6 +615,11 @@ absl::StatusOr<ImageSize> StbImagePreprocessor::GetResizedImageSize(
           &original_height, &original_channels) == 0) {
     return absl::InvalidArgumentError(absl::StrCat(
         "Failed to read image header. Reason: ", stbi_failure_reason()));
+  }
+
+  const int orientation = internal::ParseJpegExifOrientation(input_image_bytes);
+  if (orientation >= 5 && orientation <= 8) {
+    std::swap(original_width, original_height);
   }
 
   // Mirrors the sizing in PreprocessDecodedPixels(): a patchify config resizes
