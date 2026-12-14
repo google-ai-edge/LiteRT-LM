@@ -414,9 +414,14 @@ class StatsFakeLlmExecutor : public FakeLlmExecutor {
     stats_ = ExecutorStats{.module_name = std::string(kLlmModuleName)};
     stats_.AccumulatePlainStep(absl::Milliseconds(10));
   }
+  absl::Status InitializeSampler() override {
+    ++num_sampler_inits_;
+    return absl::OkStatus();
+  }
 
   ExecutorStats stats_{.module_name = "stale"};
   int num_resets_ = 0;
+  int num_sampler_inits_ = 0;
 };
 
 TEST_F(TasksTest, DecodeWithBenchmarkResetsAndReportsExecutorStats) {
@@ -450,6 +455,7 @@ TEST_F(TasksTest, DecodeWithBenchmarkResetsAndReportsExecutorStats) {
   run_turn({2, 90, 547, 58, 735, 210, 466, 2294});
   // The stale stats from before the first decode turn are discarded.
   EXPECT_EQ(executor.num_resets_, 1);
+  EXPECT_EQ(executor.num_sampler_inits_, 1);
   ASSERT_TRUE(benchmark_info->GetExecutorStats().has_value());
   EXPECT_EQ(benchmark_info->GetExecutorStats()->module_name, kLlmModuleName);
   EXPECT_EQ(benchmark_info->GetExecutorStats()->plain_steps(), 1);
@@ -458,6 +464,7 @@ TEST_F(TasksTest, DecodeWithBenchmarkResetsAndReportsExecutorStats) {
   executor.stats_.AccumulatePlainStep(absl::Milliseconds(10));
   run_turn({2, 90});
   EXPECT_EQ(executor.num_resets_, 1);
+  EXPECT_EQ(executor.num_sampler_inits_, 2);
   ASSERT_TRUE(benchmark_info->GetExecutorStats().has_value());
   EXPECT_EQ(benchmark_info->GetExecutorStats()->plain_steps(), 2);
 }

@@ -487,6 +487,10 @@ class LockedLlmExecutor : public LlmExecutor {
     return llm_executor_->GetCumulativeExecutorStats();
   }
 
+  absl::Status InitializeSampler() override {
+    return llm_executor_->InitializeSampler();
+  }
+
   absl::Status CheckDraftVerificationSupport() const override {
     return llm_executor_->CheckDraftVerificationSupport();
   }

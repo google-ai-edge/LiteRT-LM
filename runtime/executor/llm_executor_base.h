@@ -316,6 +316,10 @@ class LlmExecutorBase {
   virtual std::optional<ExecutorStats> GetCumulativeExecutorStats() const {
     return std::nullopt;
   }
+
+  // Initializes the sampler early if supported by the underlying
+  // executor/backend.
+  virtual absl::Status InitializeSampler() { return absl::OkStatus(); }
 };
 
 }  // namespace litert::lm
