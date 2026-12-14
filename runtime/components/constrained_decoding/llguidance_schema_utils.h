@@ -66,6 +66,18 @@ struct LlgConstraintsOptions {
   // the provided tools. If empty, all provided tools are available. Applies to
   // every mode that allows tool calls; kTextOnly ignores it.
   std::vector<std::string> allowed_function_names;
+
+  // If true, `code_fence_start` and `code_fence_end` are LLGuidance special
+  // tokens (e.g. "<|tool_call_start|>" / "<|tool_call_end|>") and are emitted
+  // unquoted in the Lark grammar.
+  bool use_special_token_fences = false;
+
+  // For FuncallFormat::kPython: if true, formats tool call blocks as a
+  // bracketed, comma-separated Python list (e.g.
+  // `<|tool_call_start|>[fn1(k=v), fn2(k2=v2)]<|tool_call_end|>`) using
+  // `code_fence_start` and `code_fence_end` instead of newline-separated calls
+  // inside markdown ```tool_code fences.
+  bool use_bracketed_list = false;
 };
 
 // Converts tools to a Lark grammar string.

@@ -231,12 +231,17 @@ absl::StatusOr<DataProcessorConfig> CreateQwen3DataProcessorConfig(
 }
 
 absl::StatusOr<DataProcessorConfig> CreateLfm2DataProcessorConfig(
-    const proto::LlmModelType& model_type) {
+    const proto::LlmModelType& model_type,
+    const std::vector<Channel>& channels = {}) {
   if (!model_type.has_lfm2()) {
     return absl::InvalidArgumentError(
         "Lfm2 LlmModelType is required to create Lfm2DataProcessorConfig.");
   }
   Lfm2DataProcessorConfig config;
+  if (!channels.empty()) {
+    config.channel_start = channels.front().start;
+    config.channel_end = channels.front().end;
+  }
   const proto::Lfm2& lfm2 = model_type.lfm2();
   const auto& default_lfm2 = proto::Lfm2::default_instance();
   if (lfm2.has_start_of_image_token()) {
@@ -342,7 +347,7 @@ absl::StatusOr<DataProcessorConfig> CreateDataProcessorConfigFromLlmModelType(
     case proto::LlmModelType::kGemma3N:
       return CreateGemma3DataProcessorConfig(model_type);
     case proto::LlmModelType::kLfm2:
-      return CreateLfm2DataProcessorConfig(model_type);
+      return CreateLfm2DataProcessorConfig(model_type, channels);
     case proto::LlmModelType::kMinicpm5:
       return CreateMiniCpm5DataProcessorConfig(model_type);
     case proto::LlmModelType::kMinicpmv4:
