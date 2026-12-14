@@ -964,7 +964,10 @@ filegroup(
 cc_import(
     name = "webgpu_dawn_dll_import",
     interface_library = ":webgpu_dawn_interface_lib",
-    system_provided = 1,
+    shared_library = select({
+        "//build_config:windows_arm64": "//prebuilt/windows_arm64:webgpu_dawn.dll",
+        "//conditions:default": "//prebuilt/windows_x86_64:webgpu_dawn.dll",
+    }),
     target_compatible_with = ["@platforms//os:windows"],
 )
 
