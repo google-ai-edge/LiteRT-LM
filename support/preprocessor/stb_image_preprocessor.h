@@ -16,6 +16,7 @@
 #define THIRD_PARTY_ODML_LITERT_LM_SUPPORT_PREPROCESSOR_STB_IMAGE_PREPROCESSOR_H_
 
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "support/preprocessor/image_preprocessor.h"
 #include "support/util/io_types.h"
 
@@ -29,7 +30,8 @@ class StbImagePreprocessor : public ImagePreprocessor {
   // Preprocess the base class declares, so pull them all back into scope.
   using ImagePreprocessor::Preprocess;
 
-  // Preprocesses the raw image bytes into a resized image TensorBuffer.
+  // Preprocesses the raw image bytes into a resized image TensorBuffer,
+  // applying JPEG EXIF orientation (if present) so the output is upright.
   //
   // If PatchifyConfig is set, the image will be patchified, with the image
   // resized to the largest possible size that fits the max_num_patches limit
@@ -45,16 +47,25 @@ class StbImagePreprocessor : public ImagePreprocessor {
       const DecodedImage& decoded_image,
       const ImagePreprocessParameter& parameter) override;
 
-  // Decodes the raw image bytes into 8-bit RGB pixels using stb_image.
+  // Decodes the raw image bytes into upright 8-bit RGB pixels using stb_image
+  // (honoring JPEG EXIF orientation if present).
   absl::StatusOr<DecodedImage> Decode(
       absl::string_view image_bytes) const override;
 
   // Returns the size Preprocess() resizes the raw image to, reading only the
-  // image header via stb_image.
+  // image header (via stb_image) and JPEG EXIF orientation.
   absl::StatusOr<ImageSize> GetResizedImageSize(
       const InputImage& input_image,
       const ImagePreprocessParameter& parameter) const override;
 };
+
+namespace internal {
+
+// Parses the EXIF Orientation tag (0x0112) from a JPEG APP1 segment.
+// Returns a value in [1, 8], or 1 for non-JPEG inputs or absent/malformed EXIF.
+int ParseJpegExifOrientation(absl::string_view image_bytes);
+
+}  // namespace internal
 
 }  // namespace litert::support
 
