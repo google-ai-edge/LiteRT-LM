@@ -14,6 +14,8 @@
 
 #include "support/preprocessor/stb_image_preprocessor.h"
 
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>  // NOLINT: Required for path manipulation.
@@ -21,6 +23,7 @@
 #include <ios>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -700,6 +703,502 @@ TEST(StbImagePreprocessorTest, DryRunFixedSizeImageIsNotDecoded) {
   EXPECT_THAT(preprocessor.Preprocess(
                   InputImage(std::string("invalid_image_bytes")), parameter),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+// Minimal valid 32x16 4:4:4 baseline JPEG with 4 solid 16x8 color quadrants:
+//   top-left = Red (255,0,0),     top-right = Green (0,255,0)
+//   bottom-left = Blue (0,0,255), bottom-right = Yellow (255,255,0)
+std::string MakeQuadColorJpeg32x16() {
+  static constexpr uint8_t kJpegBytes[] = {
+      0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01,
+      0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+      0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+      0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+      0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+      0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0xff,
+      0xc0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x20, 0x03, 0x01, 0x11, 0x00,
+      0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xff, 0xc4, 0x00, 0x1f, 0x00, 0x00,
+      0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+      0x09, 0x0a, 0x0b, 0xff, 0xc4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00,
+      0x00, 0x3f, 0x00, 0x93, 0x0a, 0x54, 0xea, 0xff, 0x00, 0x00, 0x00, 0x2a,
+      0x4b, 0x4a, 0xcd, 0x62, 0xb4, 0x00, 0x02, 0x83, 0xb5, 0xea, 0x05, 0x56,
+      0x00, 0x00, 0x17, 0x89, 0x96, 0x01, 0xd3, 0x4c, 0x00, 0x00, 0xff, 0xd9,
+  };
+  return std::string(std::begin(kJpegBytes), std::end(kJpegBytes));
+}
+
+void AppendU16(std::string& out, uint16_t v, bool little_endian) {
+  if (little_endian) {
+    out.push_back(static_cast<char>(v & 0xFF));
+    out.push_back(static_cast<char>((v >> 8) & 0xFF));
+  } else {
+    out.push_back(static_cast<char>((v >> 8) & 0xFF));
+    out.push_back(static_cast<char>(v & 0xFF));
+  }
+}
+
+void AppendU32(std::string& out, uint32_t v, bool little_endian) {
+  if (little_endian) {
+    out.push_back(static_cast<char>(v & 0xFF));
+    out.push_back(static_cast<char>((v >> 8) & 0xFF));
+    out.push_back(static_cast<char>((v >> 16) & 0xFF));
+    out.push_back(static_cast<char>((v >> 24) & 0xFF));
+  } else {
+    out.push_back(static_cast<char>((v >> 24) & 0xFF));
+    out.push_back(static_cast<char>((v >> 16) & 0xFF));
+    out.push_back(static_cast<char>((v >> 8) & 0xFF));
+    out.push_back(static_cast<char>(v & 0xFF));
+  }
+}
+
+std::string WrapApp1(absl::string_view payload) {
+  std::string seg;
+  seg.push_back(static_cast<char>(0xFF));
+  seg.push_back(static_cast<char>(0xE1));
+  const uint16_t len = static_cast<uint16_t>(payload.size() + 2);
+  seg.push_back(static_cast<char>((len >> 8) & 0xFF));
+  seg.push_back(static_cast<char>(len & 0xFF));
+  seg.append(payload.data(), payload.size());
+  return seg;
+}
+
+std::string MakeExifApp1(uint16_t orientation, bool little_endian,
+                         bool include_preceding_tag = false,
+                         uint16_t tag_type = 3, uint32_t tag_count = 1) {
+  std::string payload("Exif\0\0", 6);
+  payload.append(little_endian ? "II" : "MM", 2);
+  AppendU16(payload, 42, little_endian);
+  AppendU32(payload, 8, little_endian);  // IFD0 offset.
+  AppendU16(payload, include_preceding_tag ? 2 : 1, little_endian);
+  if (include_preceding_tag) {
+    // Unrelated tag (0x010F Make) preceding Orientation.
+    AppendU16(payload, 0x010F, little_endian);
+    AppendU16(payload, 3, little_endian);
+    AppendU32(payload, 1, little_endian);
+    AppendU16(payload, 0, little_endian);
+    AppendU16(payload, 0, little_endian);
+  }
+  AppendU16(payload, 0x0112, little_endian);
+  AppendU16(payload, tag_type, little_endian);
+  AppendU32(payload, tag_count, little_endian);
+  AppendU16(payload, orientation, little_endian);
+  AppendU16(payload, 0, little_endian);
+  AppendU32(payload, 0, little_endian);  // Next IFD offset.
+  return WrapApp1(payload);
+}
+
+std::string InjectAfterSoi(absl::string_view jpeg, absl::string_view segments) {
+  std::string out;
+  out.reserve(jpeg.size() + segments.size());
+  out.append(jpeg, 0, 2);
+  out.append(segments);
+  out.append(jpeg, 2, jpeg.size() - 2);
+  return out;
+}
+
+MATCHER_P3(HasPixelNear, x, y, expected, "") {
+  if (x < 0 || y < 0 || x >= arg.width || y >= arg.height) {
+    *result_listener << "pixel (" << x << "," << y << ") is out of bounds for "
+                     << arg.width << "x" << arg.height;
+    return false;
+  }
+  const size_t idx = (static_cast<size_t>(y) * arg.width + x) * 3;
+  if (idx + 2 >= arg.pixels.size()) {
+    *result_listener << "pixel buffer too small: size=" << arg.pixels.size();
+    return false;
+  }
+  constexpr int kTolerance = 6;
+  const int r = static_cast<int>(arg.pixels[idx + 0]);
+  const int g = static_cast<int>(arg.pixels[idx + 1]);
+  const int b = static_cast<int>(arg.pixels[idx + 2]);
+  if (std::abs(r - expected[0]) > kTolerance ||
+      std::abs(g - expected[1]) > kTolerance ||
+      std::abs(b - expected[2]) > kTolerance) {
+    *result_listener << "pixel at (" << x << "," << y << ") is (" << r << ","
+                     << g << "," << b << "), expected (" << expected[0] << ","
+                     << expected[1] << "," << expected[2] << ") +/- "
+                     << kTolerance;
+    return false;
+  }
+  return true;
+}
+
+TEST(StbImagePreprocessorTest, DecodeAndPreprocessHonorAllExifOrientations) {
+  StbImagePreprocessor preprocessor;
+  const std::string base_jpeg = MakeQuadColorJpeg32x16();
+
+  constexpr std::array<int, 3> kRed = {255, 0, 0};
+  constexpr std::array<int, 3> kGreen = {0, 255, 0};
+  constexpr std::array<int, 3> kBlue = {0, 0, 255};
+  constexpr std::array<int, 3> kYellow = {255, 255, 0};
+
+  struct OrientationCase {
+    uint16_t orientation;
+    int expected_w;
+    int expected_h;
+    std::array<int, 3> tl;
+    std::array<int, 3> tr;
+    std::array<int, 3> bl;
+    std::array<int, 3> br;
+  };
+
+  const std::vector<OrientationCase> cases = {
+      {1, 32, 16, kRed, kGreen, kBlue, kYellow},
+      {2, 32, 16, kGreen, kRed, kYellow, kBlue},
+      {3, 32, 16, kYellow, kBlue, kGreen, kRed},
+      {4, 32, 16, kBlue, kYellow, kRed, kGreen},
+      {5, 16, 32, kRed, kBlue, kGreen, kYellow},
+      {6, 16, 32, kBlue, kRed, kYellow, kGreen},
+      {7, 16, 32, kYellow, kGreen, kBlue, kRed},
+      {8, 16, 32, kGreen, kYellow, kRed, kBlue},
+  };
+
+  for (bool little_endian : {true, false}) {
+    for (const auto& c : cases) {
+      SCOPED_TRACE(testing::Message() << "orientation=" << c.orientation
+                                      << " little_endian=" << little_endian);
+      const std::string jpeg =
+          InjectAfterSoi(base_jpeg, MakeExifApp1(c.orientation, little_endian));
+
+      ASSERT_OK_AND_ASSIGN(const DecodedImage decoded,
+                           preprocessor.Decode(jpeg));
+      EXPECT_EQ(decoded.width, c.expected_w);
+      EXPECT_EQ(decoded.height, c.expected_h);
+      EXPECT_THAT(decoded, HasPixelNear(0, 0, c.tl));
+      EXPECT_THAT(decoded, HasPixelNear(c.expected_w - 1, 0, c.tr));
+      EXPECT_THAT(decoded, HasPixelNear(0, c.expected_h - 1, c.bl));
+      EXPECT_THAT(decoded,
+                  HasPixelNear(c.expected_w - 1, c.expected_h - 1, c.br));
+
+      // Verify Preprocess() also applies EXIF orientation to the output tensor.
+      ImagePreprocessParameter param;
+      param.SetTargetDimensions({1, c.expected_h, c.expected_w, 3});
+      ASSERT_OK_AND_ASSIGN(InputImage processed,
+                           preprocessor.Preprocess(InputImage(jpeg), param));
+      ASSERT_OK_AND_ASSIGN(auto tensor, processed.GetPreprocessedImageTensor());
+      auto lock = ::litert::TensorBufferScopedLock::Create(
+          *tensor, ::litert::TensorBuffer::LockMode::kRead);
+      ASSERT_TRUE(lock.HasValue());
+      const float* data = static_cast<const float*>(lock->second);
+      auto expect_tensor_corner = [&](int x, int y,
+                                      std::array<int, 3> expected) {
+        const size_t idx = (static_cast<size_t>(y) * c.expected_w + x) * 3;
+        EXPECT_NEAR(data[idx + 0], expected[0] / 255.0f, 0.03f);
+        EXPECT_NEAR(data[idx + 1], expected[1] / 255.0f, 0.03f);
+        EXPECT_NEAR(data[idx + 2], expected[2] / 255.0f, 0.03f);
+      };
+      expect_tensor_corner(0, 0, c.tl);
+      expect_tensor_corner(c.expected_w - 1, 0, c.tr);
+      expect_tensor_corner(0, c.expected_h - 1, c.bl);
+      expect_tensor_corner(c.expected_w - 1, c.expected_h - 1, c.br);
+    }
+  }
+}
+
+TEST(StbImagePreprocessorTest,
+     ExifParsingSkipsXmpAndHandlesMultipleIfdTagsAndPadding) {
+  StbImagePreprocessor preprocessor;
+  const std::string base_jpeg = MakeQuadColorJpeg32x16();
+  const std::string xmp_app1 =
+      WrapApp1(absl::string_view("http://ns.adobe.com/xap/1.0/\0<x/>", 33));
+  // Extra 0xFF padding byte before XMP APP1 + EXIF APP1 with a preceding IFD0
+  // tag.
+  std::string segments;
+  segments.push_back(static_cast<char>(0xFF));
+  segments.append(xmp_app1);
+  segments.append(MakeExifApp1(/*orientation=*/6, /*little_endian=*/false,
+                               /*include_preceding_tag=*/true));
+
+  const std::string jpeg = InjectAfterSoi(base_jpeg, segments);
+  ASSERT_OK_AND_ASSIGN(const DecodedImage decoded, preprocessor.Decode(jpeg));
+  EXPECT_EQ(decoded.width, 16);
+  EXPECT_EQ(decoded.height, 32);
+  EXPECT_THAT(decoded,
+              HasPixelNear(0, 0, (std::array<int, 3>{0, 0, 255})));  // Blue TL.
+  EXPECT_THAT(decoded,
+              HasPixelNear(15, 0, (std::array<int, 3>{255, 0, 0})));  // Red TR.
+  EXPECT_THAT(
+      decoded,
+      HasPixelNear(0, 31, (std::array<int, 3>{255, 255, 0})));  // Yellow BL.
+  EXPECT_THAT(
+      decoded,
+      HasPixelNear(15, 31, (std::array<int, 3>{0, 255, 0})));  // Green BR.
+}
+
+TEST(StbImagePreprocessorTest, GetResizedImageSizeAndDryRunHonorExifSwap) {
+  StbImagePreprocessor preprocessor;
+  const std::string base_jpeg = MakeQuadColorJpeg32x16();
+
+  ImagePreprocessParameter param;
+  param.SetPatchifyConfig({.patch_width = 16,
+                           .patch_height = 16,
+                           .max_num_patches = 2,
+                           .pooling_kernel_size = 1});
+
+  const std::string upright_jpeg =
+      InjectAfterSoi(base_jpeg, MakeExifApp1(1, /*little_endian=*/true));
+  ASSERT_OK_AND_ASSIGN(
+      ImageSize upright_size,
+      preprocessor.GetResizedImageSize(InputImage(upright_jpeg), param));
+  EXPECT_EQ(upright_size.width, 32);
+  EXPECT_EQ(upright_size.height, 16);
+
+  ASSERT_OK_AND_ASSIGN(
+      InputImage upright_prep,
+      preprocessor.Preprocess(InputImage(upright_jpeg), param));
+  ASSERT_OK_AND_ASSIGN(auto upright_prep_map,
+                       upright_prep.GetPreprocessedImageTensorMap());
+  auto upright_pos_lock = ::litert::TensorBufferScopedLock::Create(
+      upright_prep_map->at("positions_xy"),
+      ::litert::TensorBuffer::LockMode::kRead);
+  ASSERT_TRUE(upright_pos_lock.HasValue());
+  const int32_t* upright_pos =
+      static_cast<const int32_t*>(upright_pos_lock->second);
+  // 32x16 with 16x16 patches -> 2 columns x 1 row: (0,0) and (1,0).
+  EXPECT_EQ(upright_pos[0], 0);
+  EXPECT_EQ(upright_pos[1], 0);
+  EXPECT_EQ(upright_pos[2], 1);
+  EXPECT_EQ(upright_pos[3], 0);
+
+  for (uint16_t orientation : {5, 6, 7, 8}) {
+    const std::string rotated_jpeg = InjectAfterSoi(
+        base_jpeg, MakeExifApp1(orientation, /*little_endian=*/true));
+    ASSERT_OK_AND_ASSIGN(
+        ImageSize rotated_size,
+        preprocessor.GetResizedImageSize(InputImage(rotated_jpeg), param));
+    EXPECT_EQ(rotated_size.width, 16);
+    EXPECT_EQ(rotated_size.height, 32);
+
+    ASSERT_OK_AND_ASSIGN(
+        InputImage preprocessed,
+        preprocessor.Preprocess(InputImage(rotated_jpeg), param));
+    ASSERT_OK_AND_ASSIGN(auto prep_map,
+                         preprocessed.GetPreprocessedImageTensorMap());
+    auto prep_pos_type = prep_map->at("positions_xy").TensorType();
+    ASSERT_TRUE(prep_pos_type.HasValue());
+    auto pos_lock = ::litert::TensorBufferScopedLock::Create(
+        prep_map->at("positions_xy"), ::litert::TensorBuffer::LockMode::kRead);
+    ASSERT_TRUE(pos_lock.HasValue());
+    const int32_t* pos = static_cast<const int32_t*>(pos_lock->second);
+    // 16x32 with 16x16 patches -> 1 column x 2 rows: (0,0) and (0,1).
+    EXPECT_EQ(pos[0], 0);
+    EXPECT_EQ(pos[1], 0);
+    EXPECT_EQ(pos[2], 0);
+    EXPECT_EQ(pos[3], 1);
+
+    ImagePreprocessParameter dry_param = param;
+    dry_param.SetDryRun(true);
+    ASSERT_OK_AND_ASSIGN(
+        InputImage dry_run,
+        preprocessor.Preprocess(InputImage(rotated_jpeg), dry_param));
+    ASSERT_OK_AND_ASSIGN(auto dry_map, dry_run.GetPreprocessedImageTensorMap());
+    auto dry_pos_type = dry_map->at("positions_xy").TensorType();
+    ASSERT_TRUE(dry_pos_type.HasValue());
+    EXPECT_THAT(dry_pos_type.Value().Layout().Dimensions(),
+                ElementsAreArray(prep_pos_type.Value().Layout().Dimensions()));
+    EXPECT_THAT(dry_pos_type.Value().Layout().Dimensions(),
+                ElementsAre(1, 2, 2));
+  }
+}
+
+TEST(StbImagePreprocessorTest, PreprocessRotatedJpegWithNonThreeChannels) {
+  StbImagePreprocessor preprocessor;
+  const std::string rotated_jpeg = InjectAfterSoi(
+      MakeQuadColorJpeg32x16(), MakeExifApp1(6, /*little_endian=*/true));
+
+  for (int channels : {1, 4}) {
+    SCOPED_TRACE(testing::Message() << "channels=" << channels);
+    ImagePreprocessParameter param;
+    param.SetTargetDimensions({1, 32, 16, channels});
+    ASSERT_OK_AND_ASSIGN(
+        InputImage processed,
+        preprocessor.Preprocess(InputImage(rotated_jpeg), param));
+    ASSERT_OK_AND_ASSIGN(auto tensor, processed.GetPreprocessedImageTensor());
+    auto tensor_type = tensor->TensorType();
+    ASSERT_TRUE(tensor_type.HasValue());
+    EXPECT_THAT(tensor_type.Value().Layout().Dimensions(),
+                ElementsAre(1, 32, 16, channels));
+
+    auto lock = ::litert::TensorBufferScopedLock::Create(
+        *tensor, ::litert::TensorBuffer::LockMode::kRead);
+    ASSERT_TRUE(lock.HasValue());
+    const float* data = static_cast<const float*>(lock->second);
+    if (channels == 4) {
+      // Orientation 6 places Blue (0,0,255) at top-left and Red (255,0,0) at
+      // top-right, with opaque alpha = 1.0.
+      EXPECT_NEAR(data[0], 0.0f, 0.03f);
+      EXPECT_NEAR(data[1], 0.0f, 0.03f);
+      EXPECT_NEAR(data[2], 1.0f, 0.03f);
+      EXPECT_NEAR(data[3], 1.0f, 0.03f);
+      const size_t tr_idx = 15 * 4;
+      EXPECT_NEAR(data[tr_idx + 0], 1.0f, 0.03f);
+      EXPECT_NEAR(data[tr_idx + 1], 0.0f, 0.03f);
+      EXPECT_NEAR(data[tr_idx + 2], 0.0f, 0.03f);
+      EXPECT_NEAR(data[tr_idx + 3], 1.0f, 0.03f);
+    } else {
+      // Grayscale: Blue (0,0,255) at TL has much lower luminance than Yellow
+      // (255,255,0) at BL.
+      const float tl_luma = data[0];
+      const float bl_luma = data[31 * 16];
+      EXPECT_LT(tl_luma, 0.25f);
+      EXPECT_GT(bl_luma, 0.75f);
+    }
+  }
+}
+
+TEST(StbImagePreprocessorTest, ParseJpegExifOrientationSecurityGuards) {
+  // Non-JPEG / truncated SOI.
+  EXPECT_EQ(internal::ParseJpegExifOrientation(""), 1);
+  EXPECT_EQ(internal::ParseJpegExifOrientation("\xFF"), 1);
+  EXPECT_EQ(internal::ParseJpegExifOrientation("\x89PNG"), 1);
+
+  // Non-0xFF junk byte immediately after SOI.
+  EXPECT_EQ(internal::ParseJpegExifOrientation(
+                absl::string_view("\xFF\xD8\x00\xE1", 4)),
+            1);
+
+  // 0xFF fill bytes reaching EOF (pos >= size).
+  EXPECT_EQ(internal::ParseJpegExifOrientation(
+                absl::string_view("\xFF\xD8\xFF\xFF\xFF", 5)),
+            1);
+
+  // Standalone markers (0x01 TEM, 0xD0 RST0, 0xD8 SOI) before valid EXIF APP1.
+  {
+    std::string bytes = "\xFF\xD8\xFF\x01\xFF\xD0\xFF\xD8";
+    bytes.append(MakeExifApp1(6, /*little_endian=*/true));
+    EXPECT_EQ(internal::ParseJpegExifOrientation(bytes), 6);
+  }
+
+  // Stop at EOI (0xD9) or SOS (0xDA) before any EXIF APP1.
+  {
+    std::string eoi_bytes = "\xFF\xD8\xFF\xD9";
+    eoi_bytes.append(MakeExifApp1(6, /*little_endian=*/true));
+    EXPECT_EQ(internal::ParseJpegExifOrientation(eoi_bytes), 1);
+
+    std::string sos_bytes = "\xFF\xD8\xFF\xDA";
+    sos_bytes.append(MakeExifApp1(6, /*little_endian=*/true));
+    EXPECT_EQ(internal::ParseJpegExifOrientation(sos_bytes), 1);
+  }
+
+  // 0xFF 0x00 stuffed byte outside entropy scan.
+  EXPECT_EQ(internal::ParseJpegExifOrientation(
+                absl::string_view("\xFF\xD8\xFF\x00\x00\x04", 6)),
+            1);
+
+  // Truncated segment length (size - pos < 2).
+  EXPECT_EQ(internal::ParseJpegExifOrientation(
+                absl::string_view("\xFF\xD8\xFF\xE1\x00", 5)),
+            1);
+
+  // Invalid segment length (seg_len < 2).
+  EXPECT_EQ(internal::ParseJpegExifOrientation(
+                absl::string_view("\xFF\xD8\xFF\xE1\x00\x01", 6)),
+            1);
+
+  // Segment length exceeding remaining buffer (seg_len - 2 > size - (pos + 2)).
+  EXPECT_EQ(internal::ParseJpegExifOrientation(
+                absl::string_view("\xFF\xD8\xFF\xE1\x00\x20\x00\x00", 8)),
+            1);
+
+  // IFD0 offset == 0xFFFFFFFF (overflow guard).
+  {
+    std::string payload("Exif\0\0II", 8);
+    AppendU16(payload, 42, true);
+    AppendU32(payload, 0xFFFFFFFFu, true);
+    std::string bytes = "\xFF\xD8";
+    bytes.append(WrapApp1(payload));
+    EXPECT_EQ(internal::ParseJpegExifOrientation(bytes), 1);
+  }
+
+  // Huge entry_count == 0xFFFF clamped to available bytes in TIFF payload.
+  {
+    std::string payload("Exif\0\0II", 8);
+    AppendU16(payload, 42, true);
+    AppendU32(payload, 8, true);
+    AppendU16(payload, 0xFFFFu, true);
+    std::string bytes = "\xFF\xD8";
+    bytes.append(WrapApp1(payload));
+    EXPECT_EQ(internal::ParseJpegExifOrientation(bytes), 1);
+  }
+
+  // Exact boundary ifd0_offset == tiff_len - 2 (fits 2-byte entry count = 0)
+  // and ifd0_offset == tiff_len - 1 (rejected by tiff_len - ifd0_offset < 2).
+  {
+    std::string payload_exact("Exif\0\0II", 8);
+    AppendU16(payload_exact, 42, true);
+    AppendU32(payload_exact, 8, true);
+    AppendU16(payload_exact, 0, true);  // tiff_len == 10, ifd0_offset == 8.
+    std::string bytes_exact = "\xFF\xD8";
+    bytes_exact.append(WrapApp1(payload_exact));
+    EXPECT_EQ(internal::ParseJpegExifOrientation(bytes_exact), 1);
+
+    std::string payload_short("Exif\0\0II", 8);
+    AppendU16(payload_short, 42, true);
+    AppendU32(payload_short, 8, true);
+    payload_short.push_back(0);  // tiff_len == 9, ifd0_offset == 8.
+    std::string bytes_short = "\xFF\xD8";
+    bytes_short.append(WrapApp1(payload_short));
+    EXPECT_EQ(internal::ParseJpegExifOrientation(bytes_short), 1);
+  }
+}
+
+TEST(StbImagePreprocessorTest, MalformedExifFallsBackToOrientationOne) {
+  StbImagePreprocessor preprocessor;
+  const std::string base_jpeg = MakeQuadColorJpeg32x16();
+
+  std::vector<std::string> bad_segments;
+  // 1. Out-of-range orientation values (0 and 9).
+  bad_segments.push_back(MakeExifApp1(0, true));
+  bad_segments.push_back(MakeExifApp1(9, false));
+  // 2. Wrong EXIF tag type (LONG instead of SHORT) and count (2 instead of 1).
+  bad_segments.push_back(MakeExifApp1(6, true, false, /*tag_type=*/4, 1));
+  bad_segments.push_back(MakeExifApp1(6, true, false, /*tag_type=*/3, 2));
+  // 3. Invalid TIFF byte order ("XX").
+  {
+    std::string p("Exif\0\0XX\x2a\0\x08\0\0\0", 14);
+    bad_segments.push_back(WrapApp1(p));
+  }
+  // 4. Invalid TIFF magic (43 instead of 42).
+  {
+    std::string p("Exif\0\0II", 8);
+    AppendU16(p, 43, true);
+    AppendU32(p, 8, true);
+    bad_segments.push_back(WrapApp1(p));
+  }
+  // 5. Out-of-bounds IFD0 offset.
+  {
+    std::string p("Exif\0\0II", 8);
+    AppendU16(p, 42, true);
+    AppendU32(p, 9999, true);
+    bad_segments.push_back(WrapApp1(p));
+  }
+  // 6. Valid EXIF APP1 without an Orientation tag.
+  {
+    std::string p("Exif\0\0II", 8);
+    AppendU16(p, 42, true);
+    AppendU32(p, 8, true);
+    AppendU16(p, 1, true);
+    AppendU16(p, 0x010F, true);
+    AppendU16(p, 3, true);
+    AppendU32(p, 1, true);
+    AppendU16(p, 0, true);
+    AppendU16(p, 0, true);
+    bad_segments.push_back(WrapApp1(p));
+  }
+  // 7. Truncated EXIF APP1 payload (too short for TIFF header).
+  bad_segments.push_back(WrapApp1(absl::string_view("Exif\0\0II", 8)));
+
+  for (size_t i = 0; i < bad_segments.size(); ++i) {
+    SCOPED_TRACE(testing::Message() << "bad_segment_index=" << i);
+    const std::string jpeg = InjectAfterSoi(base_jpeg, bad_segments[i]);
+    ASSERT_OK_AND_ASSIGN(const DecodedImage decoded, preprocessor.Decode(jpeg));
+    EXPECT_EQ(decoded.width, 32);
+    EXPECT_EQ(decoded.height, 16);
+    EXPECT_THAT(decoded, HasPixelNear(0, 0, (std::array<int, 3>{255, 0, 0})));
+  }
 }
 
 }  // namespace
