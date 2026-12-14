@@ -15,13 +15,17 @@
  */
 
 import {ModelInput} from './model_input.js';
+import {ModelLoadSettings} from './model_load_settings.js';
 import {Backend, EmbeddingEngineSettings as WasmEmbeddingEngineSettings} from './wasm_binding_types.js';
 
 /**
  * LiteRT-LM EmbeddingEngineConfig
  */
-export interface EmbeddingEngineConfig {
-  /** The model: a URL, a `hf://` URI, a `ModelSource`, or the model's data. */
+export interface EmbeddingEngineConfig extends ModelLoadSettings {
+  /**
+   * The model: a URL, a `hf://` URI, a `ModelSource`, or the model's data.
+   * Models that are downloaded are cached (see `modelCache`).
+   */
   model: ModelInput;
   /**
    * Backend for the text encoder and embedder. Defaults to `Backend.GPU`. For

@@ -37,6 +37,15 @@ import {Backend} from './wasm_binding_types.js';
  *
  * A `ModelSource` can have a `hf://` URI as its `url`, e.g. to give an access
  * token or to check the file's SHA-256.
+ *
+ * Models that are downloaded are cached (see `ModelLoadSettings.modelCache`).
+ * A model from a `hf://` URI is cached by its SHA-256, so it's only downloaded
+ * again if the file changes, and then only the sections that changed.
+ *
+ * A `Blob` (including a `File`, e.g. from the File System Access API) or a
+ * `ReadableStream` is never cached or hashed: it's loaded as is. To copy a
+ * local file into the cache, so that it's then loaded from there by URL, use
+ * `importModel()` from `@litert-lm/core/model-cache`.
  */
 export type ModelInput = string|ModelSource|Blob|ReadableStream<Uint8Array>;
 

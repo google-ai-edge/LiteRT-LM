@@ -16,6 +16,7 @@
 
 import {getGlobalLiteRtLm} from './global_litertlm.js';
 import {ModelInput} from './model_input.js';
+import {ModelLoadSettings} from './model_load_settings.js';
 import {SpeculativeDecodingConfig, speculativeDecodingConfigToWasm, wasmSpeculativeDecodingConfigToConfig} from './speculative_decoding_config.js';
 import {RecursiveRequired} from './types.js';
 import {ActivationDataType, type AdvancedSettings, Backend, type CpuConfig, EngineSettings as WasmEngineSettings, GpuArtisanConfig as WasmGpuArtisanConfig, type GpuConfig, KvCacheType, unwrapWasmResult} from './wasm_binding_types.js';
@@ -38,8 +39,11 @@ export interface GpuArtisanConfig extends
 /**
  * LiteRT-LM EngineConfig
  */
-export interface EngineConfig {
-  /** The model: a URL, a `hf://` URI, a `ModelSource`, or the model's data. */
+export interface EngineConfig extends ModelLoadSettings {
+  /**
+   * The model: a URL, a `hf://` URI, a `ModelSource`, or the model's data.
+   * Models that are downloaded are cached (see `modelCache`).
+   */
   model: ModelInput;
   /**
    * Backend for the model. Defaults to `Backend.GPU`. For a model loaded from
@@ -166,10 +170,12 @@ type OptionalEngineConfigKeys =
 
 /**
  * EngineConfig with all defaults resolved. Fields that have no default
- * (e.g. vision settings when vision is disabled) remain optional.
+ * (e.g. vision settings when vision is disabled) remain optional. Settings
+ * that only affect loading the model are omitted.
  */
-export type ResolvedEngineConfig =
-    RecursiveRequired<Omit<EngineConfig, OptionalEngineConfigKeys|'model'>>&
+export type ResolvedEngineConfig = RecursiveRequired<Omit<
+    EngineConfig,
+    OptionalEngineConfigKeys|'model'|keyof ModelLoadSettings>>&
     Pick<EngineConfig, OptionalEngineConfigKeys|'model'>;
 
 /** @deprecated Use `ResolvedEngineConfig` instead. */

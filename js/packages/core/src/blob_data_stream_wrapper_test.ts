@@ -55,4 +55,25 @@ describe('BlobDataStreamWrapper', () => {
             new Blob([data]), () => heap, {maxBytesPerRead: 0}))
         .toThrowError(/maxBytesPerRead/);
   });
+
+  it('does not write to the Wasm heap if closed while a read is in flight',
+     async () => {
+       const blob = new Blob([data]);
+       let resolveBuffer!: (buf: ArrayBuffer) => void;
+       spyOn(blob, 'slice').and.returnValue({
+         arrayBuffer: () => new Promise<ArrayBuffer>(resolve => {
+           resolveBuffer = resolve;
+         }),
+       } as Blob);
+       const wrapper = new BlobDataStreamWrapper(blob, () => heap);
+
+       const pendingRead = wrapper.readAndDiscard(0, 0, 10);
+       wrapper.close();
+       resolveBuffer(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).buffer);
+
+       expect((await pendingRead).error?.message).toMatch(/closed/);
+       expect(heap.subarray(0, 10)).toEqual(new Uint8Array(10));
+       expect((await wrapper.readAndPreserve(0, 0, 10)).error?.message)
+           .toMatch(/closed/);
+     });
 });

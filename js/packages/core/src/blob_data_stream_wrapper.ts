@@ -40,6 +40,7 @@ export class BlobDataStreamWrapper implements
   private readonly discarded = new RangeSet();
   private readonly maxBytesPerRead: number;
   private isReading = false;
+  private closed = false;
 
   constructor(
       private readonly blob: Blob,
@@ -78,12 +79,17 @@ export class BlobDataStreamWrapper implements
     }
   }
 
-  close(): void {}
+  close(): void {
+    this.closed = true;
+  }
 
   private async read(
       destAddress: number, offset: number|bigint, count: number|bigint,
       discard: boolean): Promise<ReadableStreamDataStreamResult> {
     try {
+      if (this.closed) {
+        throw new Error('BlobDataStreamWrapper is closed');
+      }
       const dest = destAddress >>> 0;
       const start = toNumber(offset);
       const end = start + toNumber(count);
@@ -104,6 +110,9 @@ export class BlobDataStreamWrapper implements
           const chunkEnd = Math.min(position + this.maxBytesPerRead, end);
           const bytes = new Uint8Array(
               await this.blob.slice(position, chunkEnd).arrayBuffer());
+          if (this.closed) {
+            throw new Error('BlobDataStreamWrapper was closed');
+          }
           if (bytes.length !== chunkEnd - position) {
             throw new Error(`Read of [${position}, ${chunkEnd}) returned ${
                 bytes.length} bytes`);

@@ -34,11 +34,24 @@ describe('EmbeddingEngine', () => {
       model: TEST_EMBEDDING_MODEL_PATH,
       backend: Backend.CPU,
       maxInputLength: MAX_INPUT_LENGTH,
+      modelCache: false,
+      persistentStorage: false,
+      onModelLoadProgress: () => {},
+      signal: new AbortController().signal,
     });
   }, 300_000);
 
   afterAll(async () => {
     await engine?.close();
+  });
+
+  it('omits ModelLoadSettings fields from settings', () => {
+    const stored = engine.settings as Record<string, unknown>;
+    expect('modelCache' in stored).toBeFalse();
+    expect('persistentStorage' in stored).toBeFalse();
+    expect('onModelLoadProgress' in stored).toBeFalse();
+    expect('signal' in stored).toBeFalse();
+    expect(engine.settings.backend).toBe(Backend.CPU);
   });
 
   describe('inputOverflowStrategy', () => {

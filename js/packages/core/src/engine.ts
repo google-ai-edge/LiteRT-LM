@@ -26,7 +26,7 @@ import {EngineModelInput, resolveModelInput} from './model_input.js';
 import {Mutex} from './mutex.js';
 import {Session} from './session.js';
 import {SessionConfig, sessionConfigToWasmSessionConfig} from './session_config.js';
-import {createStreamingModelAssets} from './stream_utils.js';
+import {withModelAssets} from './stream_utils.js';
 import {normalizeTools} from './tool_calling.js';
 import {Backend, Conversation as WasmConversation, ConversationConfig as WasmConversationConfig, Engine as WasmEngine, LiteRtLmWasm, SessionConfig as WasmSessionConfig, unwrapWasmResult, WasmResult} from './wasm_binding_types.js';
 
@@ -60,13 +60,16 @@ export class Engine {
 
   static async create(engineConfig: EngineConfig, inputPromptAsHint = ''):
       Promise<Engine> {
+    engineConfig.signal?.throwIfAborted();
     // Resolve a hf:// URI, which chooses the file before anything is
     // downloaded, outside the engine creation mutex: it makes network requests
     // but doesn't use Wasm, so it shouldn't hold up other engines.
     const [litertlm, model] = await Promise.all([
       getOrLoadGlobalLiteRtLm(),
-      resolveModelInput(engineConfig.model, engineConfig.backend),
+      resolveModelInput(
+          engineConfig.model, engineConfig.backend, engineConfig.signal),
     ]);
+    engineConfig.signal?.throwIfAborted();
     return runExclusiveEngineCreation(
         litertlm.liteRtLmWasm,
         () => Engine.createExclusive(
@@ -80,6 +83,7 @@ export class Engine {
   private static async createExclusive(
       litertlm: LiteRtLm, engineSettings: EngineConfig,
       model: EngineModelInput, inputPromptAsHint: string): Promise<Engine> {
+    engineSettings.signal?.throwIfAborted();
     const wasm = litertlm.liteRtLmWasm;
     // Default to GPU if not specified.
     const backend = engineSettings.backend ?? Backend.GPU;
@@ -98,52 +102,62 @@ export class Engine {
 
     const cleanup = new Cleanup();
 
-    let engine: WasmEngine;
     try {
-      const {modelAssets, cleanupModelAssets} =
-          await createStreamingModelAssets(model.model, wasm, cleanup);
+      // Creating the engine reads the model, so it runs while the model's
+      // cache lock is held.
+      const engine = await withModelAssets(
+          model.model, wasm, cleanup, engineSettings,
+          async ({modelAssets, cleanupModelAssets}) => {
+            const wasmEngineSettingsResult =
+                visionBackend === undefined && audioBackend === undefined ?
+                await wasm.EngineSettings.createDefault(
+                    modelAssets, {value: backend}) :
+                await wasm.EngineSettings.createDefaultMultimodal(
+                    modelAssets, {value: backend},
+                    visionBackend === undefined ? undefined :
+                                                  {value: visionBackend},
+                    audioBackend === undefined ? undefined :
+                                                 {value: audioBackend});
+            // Delete our copy of the ModelAssets object (not the underlying
+            // file).
+            cleanupModelAssets();
+            const wasmEngineSettings =
+                unwrapWasmResult(wasmEngineSettingsResult);
 
-      const wasmEngineSettingsResult =
-          visionBackend === undefined && audioBackend === undefined ?
-          await wasm.EngineSettings.createDefault(
-              modelAssets, {value: backend}) :
-          await wasm.EngineSettings.createDefaultMultimodal(
-              modelAssets, {value: backend},
-              visionBackend === undefined ? undefined : {value: visionBackend},
-              audioBackend === undefined ? undefined : {value: audioBackend});
-      // Delete our copy of the ModelAssets object (not the underlying file).
-      cleanupModelAssets();
-      const wasmEngineSettings = unwrapWasmResult(wasmEngineSettingsResult);
+            const cleanupWasmEngineSettings = cleanup.add(() => {
+              wasmEngineSettings.delete();
+            });
 
-      const cleanupWasmEngineSettings = cleanup.add(() => {
-        wasmEngineSettings.delete();
-      });
+            const resolvedBackend = wasmEngineSettings
+                                        .getMutableMainExecutorSettings()
+                                        .getBackend()
+                                        .value;
+            model.checkBackend(resolvedBackend);
 
-      const resolvedBackend =
-          wasmEngineSettings.getMutableMainExecutorSettings().getBackend().value;
-      model.checkBackend(resolvedBackend);
+            fillWasmEngineSettingsFromEngineConfig(
+                wasmEngineSettings, engineSettings, resolvedBackend, wasm);
+            wasmEngineSettings.setParallelFileSectionLoading(false);
+            wasmEngineSettings.setSingleThreadedExecution(true);
 
-      fillWasmEngineSettingsFromEngineConfig(
-          wasmEngineSettings, engineSettings, resolvedBackend, wasm);
-      wasmEngineSettings.setParallelFileSectionLoading(false);
-      wasmEngineSettings.setSingleThreadedExecution(true);
+            const wasmEngine = resolvedBackend === Backend.GPU_ARTISAN ?
+                unwrapWasmResult(await wasm.Engine.createLegacyEngine(
+                    wasmEngineSettings, inputPromptAsHint)) :
+                unwrapWasmResult(await wasm.Engine.createEngine(
+                    wasmEngineSettings, inputPromptAsHint));
+            cleanupWasmEngineSettings();
 
-      if (resolvedBackend === Backend.GPU_ARTISAN) {
-        engine = unwrapWasmResult(await wasm.Engine.createLegacyEngine(
-            wasmEngineSettings, inputPromptAsHint));
-      } else {
-        engine = unwrapWasmResult(await wasm.Engine.createEngine(
-            wasmEngineSettings, inputPromptAsHint));
-      }
-      cleanupWasmEngineSettings();
-
-      cleanup.add(() => {
-        engine.delete();
-      });
+            cleanup.add(() => {
+              wasmEngine.delete();
+            });
+            return wasmEngine;
+          });
+      engineSettings.signal?.throwIfAborted();
       return new Engine(
           wasm, engine, engineSettings.model, () => cleanup.run());
     } catch (e) {
       cleanup.run();
+      // Report an abort as such, rather than as the read error it causes.
+      engineSettings.signal?.throwIfAborted();
       throw e;
     }
   }

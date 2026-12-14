@@ -16,10 +16,13 @@
 
 import {resetWebGlRendererCacheForTesting, WasmModule} from '@litertjs/utils';
 
+import {EmbeddingEngine} from './embedding_engine.js';
+import {Engine} from './engine.js';
+import {runExclusiveEngineCreation} from './engine_creation.js';
 import {getGlobalLiteRtLm, getGlobalLiteRtLmPromise, hasGlobalLiteRtLm, hasGlobalLiteRtLmPromise, setGlobalLiteRtLm, setGlobalLiteRtLmPromise} from './global_litertlm.js';
 import {LiteRtLm, setupDefaultWebGpuDevice} from './litertlm_web.js';
 import {unloadLiteRtLm} from './load_litertlm.js';
-import {LiteRtLmWasm} from './wasm_binding_types.js';
+import {Backend, LiteRtLmWasm} from './wasm_binding_types.js';
 
 const ANGLE_M5_MAX_RENDERER =
     'ANGLE (Apple, ANGLE Metal Renderer: Apple M5 Max, Unspecified Version)';
@@ -248,5 +251,151 @@ describe('setupDefaultWebGpuDevice', () => {
 
        expect(requestAdapter).toHaveBeenCalledTimes(1);
        expect(device.adapterInfo.device).toBe('');
+     });
+});
+
+describe('Engine and EmbeddingEngine abort handling', () => {
+  let hadPreviousGlobal: boolean;
+  let previousGlobal: LiteRtLm|undefined;
+  let previousGlobalPromise: Promise<LiteRtLm>|undefined;
+
+  beforeEach(() => {
+    hadPreviousGlobal = hasGlobalLiteRtLm();
+    previousGlobal = hadPreviousGlobal ? getGlobalLiteRtLm() : undefined;
+    previousGlobalPromise = getGlobalLiteRtLmPromise();
+    setGlobalLiteRtLm(undefined);
+    setGlobalLiteRtLmPromise(undefined);
+  });
+
+  afterEach(() => {
+    setGlobalLiteRtLm(previousGlobal);
+    setGlobalLiteRtLmPromise(previousGlobalPromise);
+  });
+
+  it('rejects Engine.create immediately when already aborted without loading Wasm',
+     async () => {
+       const controller = new AbortController();
+       controller.abort(new Error('already aborted'));
+
+       await expectAsync(Engine.create({
+         model: 'https://example.com/model.litertlm',
+         signal: controller.signal,
+       })).toBeRejectedWithError('already aborted');
+       expect(hasGlobalLiteRtLmPromise()).toBeFalse();
+     });
+
+  it('rejects EmbeddingEngine.create immediately when already aborted without loading Wasm',
+     async () => {
+       const controller = new AbortController();
+       controller.abort(new Error('already aborted'));
+
+       await expectAsync(EmbeddingEngine.create({
+         model: 'https://example.com/model.litertlm',
+         signal: controller.signal,
+       })).toBeRejectedWithError('already aborted');
+       expect(hasGlobalLiteRtLmPromise()).toBeFalse();
+     });
+
+  it('skips WebGPU setup if aborted while waiting for engine creation mutex',
+     async () => {
+       const fakeWasm = createFakeWasm();
+       const fakeLiteRtLm = new LiteRtLm(fakeWasm as unknown as WasmModule);
+       const setupGpuSpy = spyOn(fakeLiteRtLm, 'setupDefaultWebGpuDevice');
+       setGlobalLiteRtLm(fakeLiteRtLm);
+       setGlobalLiteRtLmPromise(Promise.resolve(fakeLiteRtLm));
+
+       const controller = new AbortController();
+       let releaseMutex!: () => void;
+       const blocker = runExclusiveEngineCreation(
+           fakeWasm,
+           () => new Promise<void>(resolve => {
+             releaseMutex = resolve;
+           }));
+
+       const enginePromise = Engine.create({
+         model: new Blob([]),
+         signal: controller.signal,
+       });
+       const embeddingPromise = EmbeddingEngine.create({
+         model: new Blob([]),
+         signal: controller.signal,
+       });
+       await Promise.resolve();
+       controller.abort(new Error('aborted in queue'));
+       releaseMutex();
+       await blocker;
+
+       await expectAsync(enginePromise)
+           .toBeRejectedWithError('aborted in queue');
+       await expectAsync(embeddingPromise)
+           .toBeRejectedWithError('aborted in queue');
+       expect(setupGpuSpy).not.toHaveBeenCalled();
+     });
+
+  it('cleans up and rejects if aborted after model reads during engine creation',
+     async () => {
+       const engineController = new AbortController();
+       const embeddingController = new AbortController();
+       const deleteEngineSpy = jasmine.createSpy('deleteEngine');
+       const deleteEmbeddingSpy = jasmine.createSpy('deleteEmbedding');
+       const executorSettings = {
+         setCacheDir: jasmine.createSpy('setCacheDir'),
+         getBackend: () => ({value: Backend.CPU}),
+       };
+       const fakeWasm = {
+         ...createFakeWasm(),
+         HEAPU8: new Uint8Array(0),
+         ReadableStreamDataStream: {
+           create: () => ({delete: jasmine.createSpy('deleteDataStream')}),
+         },
+         ModelAssets: {
+           createStreaming: () => ({delete: jasmine.createSpy('deleteAssets')}),
+         },
+         EngineSettings: {
+           createDefault: async () => ({
+             getMutableMainExecutorSettings: () => executorSettings,
+             setParallelFileSectionLoading: () => {},
+             setSingleThreadedExecution: () => {},
+             delete: jasmine.createSpy('deleteEngineSettings'),
+           }),
+         },
+         Engine: {
+           createEngine: async () => {
+             engineController.abort(new Error('aborted during compile'));
+             return {delete: deleteEngineSpy};
+           },
+         },
+         EmbeddingEngineSettings: {
+           createDefaultMultimodal: () => ({
+             getMutableMainExecutorSettings: () => executorSettings,
+             setMaxInputLength: () => {},
+             setMinInputLength: () => {},
+             delete: jasmine.createSpy('deleteEmbeddingSettings'),
+           }),
+         },
+         EmbeddingEngine: {
+           createEngine: async () => {
+             embeddingController.abort(new Error('aborted embedding compile'));
+             return {delete: deleteEmbeddingSpy};
+           },
+         },
+       } as unknown as LiteRtLmWasm;
+       const fakeLiteRtLm = new LiteRtLm(fakeWasm as unknown as WasmModule);
+       setGlobalLiteRtLm(fakeLiteRtLm);
+       setGlobalLiteRtLmPromise(Promise.resolve(fakeLiteRtLm));
+
+       await expectAsync(Engine.create({
+         model: new Blob([]),
+         backend: Backend.CPU,
+         signal: engineController.signal,
+       })).toBeRejectedWithError('aborted during compile');
+       expect(deleteEngineSpy).toHaveBeenCalledTimes(1);
+
+       await expectAsync(EmbeddingEngine.create({
+         model: new Blob([]),
+         backend: Backend.CPU,
+         signal: embeddingController.signal,
+       })).toBeRejectedWithError('aborted embedding compile');
+       expect(deleteEmbeddingSpy).toHaveBeenCalledTimes(1);
      });
 });

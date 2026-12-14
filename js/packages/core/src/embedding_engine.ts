@@ -22,8 +22,9 @@ import {runExclusiveEngineCreation} from './engine_creation.js';
 import type {LiteRtLm} from './litertlm_web.js';
 import {getOrLoadGlobalLiteRtLm} from './load_litertlm.js';
 import {EngineModelInput, resolveModelInput} from './model_input.js';
+import {ModelLoadSettings} from './model_load_settings.js';
 import {Mutex} from './mutex.js';
-import {createStreamingModelAssets} from './stream_utils.js';
+import {withModelAssets} from './stream_utils.js';
 import {Backend, EmbeddingEngine as WasmEmbeddingEngine, InputOverflowStrategy, unwrapWasmResult, WasmEmbeddingOptions} from './wasm_binding_types.js';
 import {consumeEmscriptenVectorToArray} from './wasm_utils.js';
 
@@ -131,7 +132,7 @@ const CLOSED_MESSAGE = 'EmbeddingEngine is closed.';
  * LiteRT-LM Embedding Engine
  */
 export class EmbeddingEngine {
-  readonly settings: EmbeddingEngineConfig;
+  readonly settings: Omit<EmbeddingEngineConfig, keyof ModelLoadSettings>;
   private isClosed = false;
   private readonly mutex = new Mutex();
 
@@ -140,18 +141,27 @@ export class EmbeddingEngine {
       settings: EmbeddingEngineConfig,
       private readonly deleteCallback: () => void,
   ) {
-    this.settings = settings;
+    const {
+      modelCache: _modelCache,
+      persistentStorage: _persistentStorage,
+      onModelLoadProgress: _onModelLoadProgress,
+      signal: _signal,
+      ...storedSettings
+    } = settings;
+    this.settings = storedSettings;
   }
 
   static async create(settings: EmbeddingEngineConfig):
       Promise<EmbeddingEngine> {
+    settings.signal?.throwIfAborted();
     // Resolve a hf:// URI, which chooses the file before anything is
     // downloaded, outside the engine creation mutex: it makes network requests
     // but doesn't use Wasm, so it shouldn't hold up other engines.
     const [litertlm, model] = await Promise.all([
       getOrLoadGlobalLiteRtLm(),
-      resolveModelInput(settings.model, settings.backend),
+      resolveModelInput(settings.model, settings.backend, settings.signal),
     ]);
+    settings.signal?.throwIfAborted();
     return runExclusiveEngineCreation(
         litertlm.liteRtLmWasm,
         () => EmbeddingEngine.createExclusive(litertlm, settings, model));
@@ -164,6 +174,7 @@ export class EmbeddingEngine {
   private static async createExclusive(
       litertlm: LiteRtLm, settings: EmbeddingEngineConfig,
       model: EngineModelInput): Promise<EmbeddingEngine> {
+    settings.signal?.throwIfAborted();
     const wasm = litertlm.liteRtLmWasm;
     const backend = settings.backend ?? Backend.GPU;
     settings = {...settings, backend};
@@ -176,47 +187,55 @@ export class EmbeddingEngine {
     }
 
     const cleanup = new Cleanup();
-    let engine: WasmEmbeddingEngine;
     try {
-      const {modelAssets, cleanupModelAssets} =
-          await createStreamingModelAssets(model.model, wasm, cleanup);
+      // Creating the engine reads the model, so it runs while the model's
+      // cache lock is held.
+      const engine = await withModelAssets(
+          model.model, wasm, cleanup, settings,
+          async ({modelAssets, cleanupModelAssets}) => {
+            const wasmSettingsResult =
+                wasm.EmbeddingEngineSettings.createDefaultMultimodal(
+                    modelAssets, {value: backend},
+                    settings.visionBackend !== undefined ?
+                        {value: settings.visionBackend} :
+                        undefined,  // Skip vision backend if not set.
+                    settings.audioBackend !== undefined ?
+                        {value: settings.audioBackend} :
+                        undefined);  // Skip audio backend if not set.
+            cleanupModelAssets();
+            const wasmSettings = unwrapWasmResult(wasmSettingsResult);
 
-      const wasmSettingsResult =
-          wasm.EmbeddingEngineSettings.createDefaultMultimodal(
-              modelAssets, {value: backend},
-              settings.visionBackend !== undefined ?
-                  {value: settings.visionBackend} :
-                  undefined,  // Skip vision backend if not set.
-              settings.audioBackend !== undefined ?
-                  {value: settings.audioBackend} :
-                  undefined);  // Skip audio backend if not set.
-      cleanupModelAssets();
-      const wasmSettings = unwrapWasmResult(wasmSettingsResult);
+            const cleanupWasmSettings = cleanup.add(() => {
+              wasmSettings.delete();
+            });
 
-      const cleanupWasmSettings = cleanup.add(() => {
-        wasmSettings.delete();
-      });
+            const resolvedBackend = wasmSettings
+                                        .getMutableMainExecutorSettings()
+                                        .getBackend()
+                                        .value;
+            model.checkBackend(resolvedBackend);
+            // Report the backend the engine uses, like `Engine.settings` does.
+            settings = {...settings, backend: resolvedBackend};
 
-      const resolvedBackend =
-          wasmSettings.getMutableMainExecutorSettings().getBackend().value;
-      model.checkBackend(resolvedBackend);
-      // Report the backend the engine uses, like `Engine.settings` does.
-      settings = {...settings, backend: resolvedBackend};
+            fillWasmEmbeddingEngineSettingsFromEmbeddingEngineConfig(
+                wasmSettings, settings);
 
-      fillWasmEmbeddingEngineSettingsFromEmbeddingEngineConfig(
-          wasmSettings, settings);
+            const wasmEngine = unwrapWasmResult(
+                await wasm.EmbeddingEngine.createEngine(wasmSettings));
+            cleanupWasmSettings();
 
-      engine = unwrapWasmResult(
-          await wasm.EmbeddingEngine.createEngine(wasmSettings));
-      cleanupWasmSettings();
-
-      cleanup.add(() => {
-        engine.delete();
-      });
+            cleanup.add(() => {
+              wasmEngine.delete();
+            });
+            return wasmEngine;
+          });
+      settings.signal?.throwIfAborted();
       return new EmbeddingEngine(
           engine, settings, () => cleanup.run());
     } catch (e) {
       cleanup.run();
+      // Report an abort as such, rather than as the read error it causes.
+      settings.signal?.throwIfAborted();
       throw e;
     }
   }
