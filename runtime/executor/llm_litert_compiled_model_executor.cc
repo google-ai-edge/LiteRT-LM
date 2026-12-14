@@ -2558,16 +2558,19 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::Reset() {
   if (sampler_ != nullptr && sampler_->HandlesInput()) {
     ABSL_RETURN_IF_ERROR(SetSamplerInputHandling(/*reset=*/true));
   }
-  // Zero out every state buffer, so that a new sequence does not continue from
-  // the previous one. The KV cache alone could be kept, since its entries past
-  // the current step are masked by position, but a linear attention state is a
-  // running summary of every token processed so far.
-  if (state_ != nullptr) {
-    ABSL_RETURN_IF_ERROR(state_->Clear());
-  }
-  if (decode_state_ != nullptr) {
-    ABSL_RETURN_IF_ERROR(decode_state_->Clear());
-  }
+  // Reset state for a new sequence.
+  auto reset_state = [](StateInterface* state) -> absl::Status {
+    if (state == nullptr) {
+      return absl::OkStatus();
+    }
+    if (auto* litert_state = dynamic_cast<LitertState*>(state);
+        litert_state != nullptr) {
+      return litert_state->Reset();
+    }
+    return state->Clear();
+  };
+  ABSL_RETURN_IF_ERROR(reset_state(state_.get()));
+  ABSL_RETURN_IF_ERROR(reset_state(decode_state_.get()));
   return absl::OkStatus();
 }
 

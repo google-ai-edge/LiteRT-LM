@@ -543,6 +543,87 @@ TEST_P(FakeLmExecutorTest, ResetExecutorStatsKeepsTheCumulativeStats) {
   EXPECT_EQ(cumulative_stats->plain_steps(), 3);
 }
 
+TEST_P(FakeLmExecutorTest,
+       ResetClearsOnlyRecurrentStateAndStartsNewSequenceCleanly) {
+  // Populate more than RING_SIZE (16) non-zero positions so every slot in both
+  // the local ring buffer and the initial global KV cache holds stale non-zero
+  // values before Reset().
+  ASSERT_OK(Prefill({9, 2, 4, 1, 5, 6, 3, 8, 7, 3, 5, 2, 6, 4, 9, 1, 7}));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/4));
+
+  ASSERT_OK(executor_->Reset());
+  context_.clear();
+
+  bool inspected_prefill = false;
+  std::vector<float> key_cache_before_prefill;
+  std::vector<float> value_cache_before_prefill;
+  std::vector<float> local_key_cache_before_prefill;
+  std::vector<float> local_value_cache_before_prefill;
+  std::vector<float> recurrent_state_before_prefill;
+  auto read_floats =
+      [](const absl::flat_hash_map<absl::string_view, TensorBuffer>& buffers,
+         absl::string_view name, std::vector<float>& out) {
+        auto it = buffers.find(name);
+        if (it == buffers.end()) return;
+        LITERT_ASSERT_OK_AND_ASSIGN(auto span,
+                                    ReferTensorBufferAsSpan<float>(it->second));
+        out.assign(span.begin(), span.end());
+      };
+  executor_->UpdatePreGraphRunCallback(
+      [&](absl::string_view signature_name, int /*current_step*/,
+          absl::flat_hash_map<absl::string_view, TensorBuffer>&
+              tensor_buffers) {
+        if (!inspected_prefill && absl::StartsWith(signature_name, "prefill")) {
+          inspected_prefill = true;
+          read_floats(tensor_buffers, "kv_cache_k_0", key_cache_before_prefill);
+          read_floats(tensor_buffers, "kv_cache_v_0",
+                      value_cache_before_prefill);
+          read_floats(tensor_buffers, "kv_cache_local_k_0",
+                      local_key_cache_before_prefill);
+          read_floats(tensor_buffers, "kv_cache_local_v_0",
+                      local_value_cache_before_prefill);
+          read_floats(tensor_buffers, "kv_cache_r_0",
+                      recurrent_state_before_prefill);
+        }
+      });
+
+  ASSERT_OK(Prefill({2, 7, 1}));
+  executor_->UpdatePreGraphRunCallback(nullptr);
+  ASSERT_TRUE(inspected_prefill);
+
+  // Global KV cache entries are masked by position and must not be zeroed on
+  // Reset().
+  EXPECT_THAT(key_cache_before_prefill,
+              ::testing::Contains(::testing::Ne(0.0f)));
+  EXPECT_THAT(value_cache_before_prefill,
+              ::testing::Contains(::testing::Ne(0.0f)));
+
+  if (GetParam().variant == FakeLmVariant::kRing) {
+    // Local sliding-window KV cache entries are also masked by position from
+    // step 0 and must not be zeroed on Reset().
+    EXPECT_THAT(local_key_cache_before_prefill,
+                ::testing::Contains(::testing::Ne(0.0f)));
+    EXPECT_THAT(local_value_cache_before_prefill,
+                ::testing::Contains(::testing::Ne(0.0f)));
+  } else if (GetParam().variant == FakeLmVariant::kRecurrent) {
+    // Linear-attention / recurrent state accumulates without position masking
+    // and must be zeroed on Reset().
+    ASSERT_FALSE(recurrent_state_before_prefill.empty());
+    EXPECT_THAT(recurrent_state_before_prefill, ::testing::Each(0.0f));
+  }
+
+  // Decode past RING_SIZE (16) so both pre-wrap (with stale non-zero entries
+  // remaining in slots 8..15) and post-wrap ring positions are exercised.
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/16));
+
+  // Also test a 1-token prefill after Reset(), which skips prefill_8 padding
+  // writes and leaves slots 1..15 stale during early decode steps.
+  ASSERT_OK(executor_->Reset());
+  context_.clear();
+  ASSERT_OK(Prefill({5}));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(/*num_steps=*/10));
+}
+
 // Draft verification on a model whose verify signatures can verify drafts.
 class FakeLmDraftVerificationTest : public FakeLmExecutorTest {
  protected:

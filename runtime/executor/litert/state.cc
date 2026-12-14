@@ -479,6 +479,27 @@ absl::Status LitertState::Clear() {
   return absl::OkStatus();
 }
 
+absl::Status LitertState::Reset() {
+  // Only recurrent (linear/conv attention) state buffers need zeroing for a new
+  // sequence; global and local sliding-window KV caches are masked by position
+  // from step 0. For kPingPong, only the active input bank is read next.
+  for (auto& [_, state_buffer] : ActiveInputBank()) {
+    switch (state_buffer.type) {
+      case proto::StateBuffer::TYPE_GLOBAL_KEY_CACHE:
+      case proto::StateBuffer::TYPE_GLOBAL_VALUE_CACHE:
+      case proto::StateBuffer::TYPE_LOCAL_KEY_CACHE:
+      case proto::StateBuffer::TYPE_LOCAL_VALUE_CACHE:
+      case proto::StateBuffer::TYPE_UNSPECIFIED:
+        break;
+      case proto::StateBuffer::TYPE_LINEAR_ATTENTION:
+      default:
+        LITERT_RETURN_IF_ERROR(state_buffer.buffer.Clear());
+        break;
+    }
+  }
+  return absl::OkStatus();
+}
+
 bool LitertState::IsRewindable() const {
   for (const auto& [name, state_buffer] : bank_1_state_buffers_) {
     if (IsLocalOrRecurrentStateBuffer(state_buffer.type)) {

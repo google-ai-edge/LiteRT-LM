@@ -93,6 +93,13 @@ class LitertState : public StateInterface {
 
   absl::Status Clear() override;
 
+  // Prepares the state for a new sequence by zeroing only recurrent buffers
+  // (`TYPE_LINEAR_ATTENTION`) in the active input bank. Prefer this over
+  // `Clear()` between sequences: global and local KV caches are already masked
+  // by position from step 0, so zeroing them adds avoidable device-buffer write
+  // overhead, and inactive ping-pong banks are overwritten on the next step.
+  absl::Status Reset();
+
   bool IsRewindable() const override;
 
   // Returns true if all state buffers are backed by host memory.

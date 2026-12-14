@@ -2413,9 +2413,9 @@ void CopyTensorBufferContents(
 }
 
 // Tests that a new sequence (Reset(), a new context, or a rewind to step 0)
-// starts from zeroed state buffers, which a linear attention state needs. The
-// magic test models have one layer of KV cache: kv_cache_k_0 is
-// [1, batch, context_length, 64] and kv_cache_v_0 is
+// starts from zeroed linear attention state buffers while keeping KV cache
+// buffers untouched. The magic test models have one layer of KV cache:
+// kv_cache_k_0 is [1, batch, context_length, 64] and kv_cache_v_0 is
 // [1, batch, 64, context_length]. Most tests declare kv_cache_k_0 as a linear
 // attention state in the executor metadata. They check the contents of the
 // state buffers when the prefill graph runs.
@@ -2527,7 +2527,7 @@ TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
   ASSERT_OK(Prefill());
 
   EXPECT_THAT(key_cache_, Each(0));
-  EXPECT_THAT(value_cache_, Each(0));
+  EXPECT_THAT(value_cache_, Contains(Ne(0)));
 }
 
 TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
@@ -2547,7 +2547,7 @@ TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
   ASSERT_OK(Prefill());
 
   EXPECT_THAT(key_cache_, Each(0));
-  EXPECT_THAT(value_cache_, Each(0));
+  EXPECT_THAT(value_cache_, Contains(Ne(0)));
 }
 
 TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
@@ -2568,7 +2568,7 @@ TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
   ASSERT_OK(Prefill());
 
   EXPECT_THAT(key_cache_, Each(0));
-  EXPECT_THAT(value_cache_, Each(0));
+  EXPECT_THAT(value_cache_, Contains(Ne(0)));
 }
 
 TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
@@ -2584,7 +2584,7 @@ TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
   ASSERT_OK(Prefill());
 
   EXPECT_THAT(key_cache_, Each(0));
-  EXPECT_THAT(value_cache_, Each(0));
+  EXPECT_THAT(value_cache_, Contains(Ne(0)));
 }
 
 TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
@@ -2603,7 +2603,7 @@ TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
 }
 
 TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
-       PrefillAfterResetStartsFromZeroKvCacheWithoutLinearAttentionState) {
+       PrefillAfterResetKeepsKvCacheWithoutLinearAttentionState) {
   ASSERT_NO_FATAL_FAILURE(
       CreateExecutor("magic_test_none.tflite",
                      /*with_linear_attention_state=*/false));
@@ -2615,8 +2615,8 @@ TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
   RecordStateBuffersBeforeEachGraphRun();
   ASSERT_OK(Prefill());
 
-  EXPECT_THAT(key_cache_, Each(0));
-  EXPECT_THAT(value_cache_, Each(0));
+  EXPECT_THAT(key_cache_, Contains(Ne(0)));
+  EXPECT_THAT(value_cache_, Contains(Ne(0)));
 }
 
 TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
@@ -2631,12 +2631,37 @@ TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
 
   ASSERT_OK(executor_->Reset());
   RecordStateBuffersBeforeEachGraphRun();
-  // The prefill copies the state of the first output head back from the decode
-  // state, which Reset() zeroed too.
   ASSERT_OK(Prefill());
 
   EXPECT_THAT(key_cache_, Each(0));
-  EXPECT_THAT(value_cache_, Each(0));
+  EXPECT_THAT(value_cache_, Contains(Ne(0)));
+}
+
+TEST_F(LlmLiteRtCompiledModelExecutorLinearAttentionTest,
+       PrefillAfterRestoreContextAtStepZeroWithDecodeBatch) {
+  ASSERT_NO_FATAL_FAILURE(CreateExecutor("magic_test_decode_batch.tflite",
+                                         /*with_linear_attention_state=*/true));
+  FillStateBuffersBeforeEachGraphRun();
+  ASSERT_OK(Prefill());
+  // Decode runs on the decode state, with one batch entry per output head.
+  ASSERT_OK_AND_ASSIGN(auto output_tokens, executor_->Decode());
+  ASSERT_EQ(output_tokens.size(), kMaxDecodeBatchSize);
+
+  // Restoring a step-0 context with output_heads > 1 resets both state_ and
+  // decode_state_ and triggers SelectAndCopyFrom(*decode_state_, 0) on the next
+  // Prefill(), verifying decode_state_ itself had its linear-attention buffer
+  // zeroed while keeping KV caches intact.
+  RuntimeConfig runtime_config;
+  runtime_config.output_heads = kMaxDecodeBatchSize;
+  ASSERT_OK_AND_ASSIGN(
+      auto context,
+      executor_->CreateNewContext(/*lora_id=*/std::nullopt, runtime_config));
+  ASSERT_OK(executor_->RestoreContext(std::move(context)));
+  RecordStateBuffersBeforeEachGraphRun();
+  ASSERT_OK(Prefill());
+
+  EXPECT_THAT(key_cache_, Each(0));
+  EXPECT_THAT(value_cache_, Contains(Ne(0)));
 }
 
 absl::StatusOr<

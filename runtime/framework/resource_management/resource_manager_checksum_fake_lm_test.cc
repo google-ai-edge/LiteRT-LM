@@ -456,6 +456,26 @@ TEST_P(SharedContextFakeLmTest, ASessionRestoresAWholeContextNextToAClone) {
   ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(clone, 2));
 }
 
+// Closing the sole session calls ResetCurrentHandler() and starting the next
+// session calls RestoreContext() at step 0. Both global/local KV cache and
+// recurrent-state models must start the new sequence cleanly.
+TEST_P(SharedContextFakeLmTest, SequentialSessionsAfterResetCurrentHandler) {
+  TestSession first;
+  ASSERT_NO_FATAL_FAILURE(CreateSession(&first));
+  // Fill beyond RING_SIZE (16) so stale non-zero entries remain in the ring
+  // buffer and global KV cache when the second session runs.
+  ASSERT_OK(
+      Prefill(first, {9, 2, 4, 1, 5, 6, 3, 8, 7, 3, 5, 2, 6, 4, 9, 1, 7}));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(first, 4));
+  first.handler.reset();
+  resource_manager_->ResetCurrentHandler();
+
+  TestSession second;
+  ASSERT_NO_FATAL_FAILURE(CreateSession(&second));
+  ASSERT_OK(Prefill(second, {2, 7, 1}));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(second, 16));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     FakeLms, SharedContextFakeLmTest,
     ::testing::Values(

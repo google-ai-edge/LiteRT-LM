@@ -430,5 +430,196 @@ TEST_F(LitertStateTest, DeepCopyToHostMemoryPreservesPingPongBanksAndContents) {
   }
 }
 
+TEST_F(LitertStateTest, ResetClearsOnlyLinearAttentionInplace) {
+  proto::ExecutorMetadata metadata;
+  auto* llm_metadata = metadata.mutable_llm_executor_metadata();
+
+  auto* linear_attention = llm_metadata->add_state_buffers();
+  linear_attention->set_decode_input_name("kv_cache_k_0");
+  linear_attention->set_type(proto::StateBuffer::TYPE_LINEAR_ATTENTION);
+
+  auto* global_value_cache = llm_metadata->add_state_buffers();
+  global_value_cache->set_decode_input_name("kv_cache_v_0");
+  global_value_cache->set_type(proto::StateBuffer::TYPE_GLOBAL_VALUE_CACHE);
+  global_value_cache->set_sequence_axis(3);
+
+  ASSERT_NO_FATAL_FAILURE(SetUpKV(kTestStaticModelPath,
+                                  LitertState::AllocationPolicy::kInplace,
+                                  /*batch_size=*/1, &metadata));
+
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto buffers,
+        kv_cache_->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+    ASSERT_NO_FATAL_FAILURE(
+        FillBuffer(buffers.input_buffers.at("kv_cache_k_0"), 11));
+    ASSERT_NO_FATAL_FAILURE(
+        FillBuffer(buffers.input_buffers.at("kv_cache_v_0"), 22));
+  }
+
+  ASSERT_OK(kv_cache_->Reset());
+
+  ASSERT_OK_AND_ASSIGN(
+      auto after,
+      kv_cache_->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(after.input_buffers.at("kv_cache_k_0"), 0));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(after.input_buffers.at("kv_cache_v_0"), 22));
+}
+
+TEST_F(LitertStateTest, ResetLeavesLocalKvCacheUntouched) {
+  proto::ExecutorMetadata metadata;
+  auto* llm_metadata = metadata.mutable_llm_executor_metadata();
+
+  auto* local_key_cache = llm_metadata->add_state_buffers();
+  local_key_cache->set_decode_input_name("kv_cache_k_0");
+  local_key_cache->set_type(proto::StateBuffer::TYPE_LOCAL_KEY_CACHE);
+  local_key_cache->set_sequence_axis(2);
+
+  auto* local_value_cache = llm_metadata->add_state_buffers();
+  local_value_cache->set_decode_input_name("kv_cache_v_0");
+  local_value_cache->set_type(proto::StateBuffer::TYPE_LOCAL_VALUE_CACHE);
+  local_value_cache->set_sequence_axis(3);
+
+  ASSERT_NO_FATAL_FAILURE(SetUpKV(kTestStaticModelPath,
+                                  LitertState::AllocationPolicy::kInplace,
+                                  /*batch_size=*/1, &metadata));
+
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto buffers,
+        kv_cache_->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+    ASSERT_NO_FATAL_FAILURE(
+        FillBuffer(buffers.input_buffers.at("kv_cache_k_0"), 31));
+    ASSERT_NO_FATAL_FAILURE(
+        FillBuffer(buffers.input_buffers.at("kv_cache_v_0"), 41));
+  }
+
+  ASSERT_OK(kv_cache_->Reset());
+
+  ASSERT_OK_AND_ASSIGN(
+      auto after,
+      kv_cache_->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(after.input_buffers.at("kv_cache_k_0"), 31));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(after.input_buffers.at("kv_cache_v_0"), 41));
+}
+
+TEST_F(LitertStateTest, ResetHeuristicKvOnlyLeavesBuffersUntouched) {
+  ASSERT_NO_FATAL_FAILURE(SetUpKV(kTestStaticModelPath,
+                                  LitertState::AllocationPolicy::kInplace,
+                                  /*batch_size=*/1));
+
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto buffers,
+        kv_cache_->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+    ASSERT_NO_FATAL_FAILURE(
+        FillBuffer(buffers.input_buffers.at("kv_cache_k_0"), 17));
+    ASSERT_NO_FATAL_FAILURE(
+        FillBuffer(buffers.input_buffers.at("kv_cache_v_0"), 27));
+  }
+
+  ASSERT_OK(kv_cache_->Reset());
+
+  ASSERT_OK_AND_ASSIGN(
+      auto after,
+      kv_cache_->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(after.input_buffers.at("kv_cache_k_0"), 17));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(after.input_buffers.at("kv_cache_v_0"), 27));
+}
+
+TEST_F(LitertStateTest, ResetPingPongClearsOnlyActiveInputBank) {
+  proto::ExecutorMetadata metadata;
+  auto* llm_metadata = metadata.mutable_llm_executor_metadata();
+
+  auto* linear_attention = llm_metadata->add_state_buffers();
+  linear_attention->set_decode_input_name("kv_cache_k_0");
+  linear_attention->set_type(proto::StateBuffer::TYPE_LINEAR_ATTENTION);
+
+  auto* global_value_cache = llm_metadata->add_state_buffers();
+  global_value_cache->set_decode_input_name("kv_cache_v_0");
+  global_value_cache->set_type(proto::StateBuffer::TYPE_GLOBAL_VALUE_CACHE);
+  global_value_cache->set_sequence_axis(3);
+
+  ASSERT_NO_FATAL_FAILURE(SetUpKV(kTestStaticModelPath,
+                                  LitertState::AllocationPolicy::kPingPong,
+                                  /*batch_size=*/1, &metadata));
+
+  // Step 1 makes bank 2 the active input bank and bank 1 the inactive output
+  // bank.
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto step1,
+        kv_cache_->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+    ASSERT_NO_FATAL_FAILURE(
+        FillBuffer(step1.input_buffers.at("kv_cache_k_0"), 33));
+    ASSERT_NO_FATAL_FAILURE(
+        FillBuffer(step1.input_buffers.at("kv_cache_v_0"), 44));
+    ASSERT_NO_FATAL_FAILURE(
+        FillBuffer(step1.output_buffers.at("kv_cache_k_0"), 11));
+    ASSERT_NO_FATAL_FAILURE(
+        FillBuffer(step1.output_buffers.at("kv_cache_v_0"), 22));
+  }
+
+  ASSERT_OK(kv_cache_->Reset());
+
+  ASSERT_OK_AND_ASSIGN(
+      auto step2,
+      kv_cache_->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+  // Active input bank (bank 2): only the linear-attention buffer was cleared.
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(step2.input_buffers.at("kv_cache_k_0"), 0));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(step2.input_buffers.at("kv_cache_v_0"), 22));
+  // Inactive output bank (bank 1): untouched.
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(step2.output_buffers.at("kv_cache_k_0"), 33));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(step2.output_buffers.at("kv_cache_v_0"), 44));
+}
+
+TEST_F(LitertStateTest, ResetGpuOptimizedInplaceClearsOnlyLinearAttention) {
+  proto::ExecutorMetadata metadata;
+  auto* llm_metadata = metadata.mutable_llm_executor_metadata();
+
+  auto* linear_attention = llm_metadata->add_state_buffers();
+  linear_attention->set_decode_input_name("kv_cache_k_0");
+  linear_attention->set_type(proto::StateBuffer::TYPE_LINEAR_ATTENTION);
+
+  auto* local_value_cache = llm_metadata->add_state_buffers();
+  local_value_cache->set_decode_input_name("kv_cache_v_0");
+  local_value_cache->set_type(proto::StateBuffer::TYPE_LOCAL_VALUE_CACHE);
+  local_value_cache->set_sequence_axis(3);
+
+  ASSERT_NO_FATAL_FAILURE(SetUpKV(
+      kTestStaticModelPath, LitertState::AllocationPolicy::kGpuOptimizedInplace,
+      /*batch_size=*/1, &metadata));
+
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto buffers,
+        kv_cache_->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+    ASSERT_NO_FATAL_FAILURE(
+        FillBuffer(buffers.output_buffers.at("kv_cache_k_0"), 15));
+    ASSERT_NO_FATAL_FAILURE(
+        FillBuffer(buffers.output_buffers.at("kv_cache_v_0"), 25));
+  }
+
+  ASSERT_OK(kv_cache_->Reset());
+
+  ASSERT_OK_AND_ASSIGN(
+      auto after,
+      kv_cache_->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(after.output_buffers.at("kv_cache_k_0"), 0));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectBufferFilledWith(after.output_buffers.at("kv_cache_v_0"), 25));
+}
+
 }  // namespace
 }  // namespace litert::lm
