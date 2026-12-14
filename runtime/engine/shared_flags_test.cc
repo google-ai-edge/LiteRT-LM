@@ -124,5 +124,66 @@ TEST(ApplyLiteRtLibDirFlagsTest, AppliesNonEmptyDispatchAndCompilerDirs) {
   absl::SetFlag(&FLAGS_litert_compiler_lib_dir, "");
 }
 
+TEST(ParseSpeculativeAndGatingFlagsTest, ResolvesAndValidatesSpeculativeFlags) {
+  absl::SetFlag(&FLAGS_speculative_decoding, "");
+  absl::SetFlag(&FLAGS_enable_speculative_decoding, false);
+  absl::SetFlag(&FLAGS_speculative_lenience, std::nullopt);
+  ASSERT_OK_AND_ASSIGN(SpeculativeDecodingConfig defaults,
+                       ParseSpeculativeDecodingFlags());
+  EXPECT_EQ(defaults.mode, std::nullopt);
+  EXPECT_EQ(defaults.lenience, std::nullopt);
+
+  // Deprecated boolean maps to kOn when mode is unset; explicit mode wins.
+  absl::SetFlag(&FLAGS_enable_speculative_decoding, true);
+  absl::SetFlag(&FLAGS_speculative_lenience, 0.25);
+  ASSERT_OK_AND_ASSIGN(SpeculativeDecodingConfig legacy_on,
+                       ParseSpeculativeDecodingFlags());
+  EXPECT_EQ(legacy_on.mode, SpeculativeDecodingMode::kOn);
+  EXPECT_THAT(legacy_on.lenience, testing::Optional(testing::FloatEq(0.25f)));
+
+  absl::SetFlag(&FLAGS_speculative_decoding, "adaptive");
+  ASSERT_OK_AND_ASSIGN(SpeculativeDecodingConfig explicit_mode,
+                       ParseSpeculativeDecodingFlags());
+  EXPECT_EQ(explicit_mode.mode, SpeculativeDecodingMode::kAdaptive);
+
+  // Out-of-range lenience fails closed.
+  for (double bad_lenience : {-0.01, 1.01}) {
+    absl::SetFlag(&FLAGS_speculative_lenience, bad_lenience);
+    EXPECT_THAT(ParseSpeculativeDecodingFlags(),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Restore clean flag defaults before leaving test.
+  absl::SetFlag(&FLAGS_speculative_decoding, "");
+  absl::SetFlag(&FLAGS_enable_speculative_decoding, false);
+  absl::SetFlag(&FLAGS_speculative_lenience, std::nullopt);
+}
+
+TEST(ParseSpeculativeAndGatingFlagsTest, ResolvesAndValidatesMtpGatingFlags) {
+  absl::SetFlag(&FLAGS_mtp_gating_half_life, std::nullopt);
+  absl::SetFlag(&FLAGS_mtp_gating_deadband, std::nullopt);
+  absl::SetFlag(&FLAGS_mtp_gating_margin, std::nullopt);
+  absl::SetFlag(&FLAGS_mtp_gating_probe_interval, std::nullopt);
+  absl::SetFlag(&FLAGS_mtp_gating_probe_length, std::nullopt);
+  absl::SetFlag(&FLAGS_mtp_gating_forced_switch_period, std::nullopt);
+  EXPECT_THAT(ParseMtpGatingFlags(), IsOkAndHolds(std::nullopt));
+
+  absl::SetFlag(&FLAGS_mtp_gating_half_life, 8.0);
+  absl::SetFlag(&FLAGS_mtp_gating_forced_switch_period, 16);
+  ASSERT_OK_AND_ASSIGN(std::optional<MtpGatingConfig> gating,
+                       ParseMtpGatingFlags());
+  ASSERT_TRUE(gating.has_value());
+  EXPECT_EQ(gating->ema_half_life_steps, 8.0);
+  EXPECT_EQ(gating->forced_switch_period, 16);
+
+  absl::SetFlag(&FLAGS_mtp_gating_probe_length, 0);
+  EXPECT_THAT(ParseMtpGatingFlags(),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  absl::SetFlag(&FLAGS_mtp_gating_half_life, std::nullopt);
+  absl::SetFlag(&FLAGS_mtp_gating_forced_switch_period, std::nullopt);
+  absl::SetFlag(&FLAGS_mtp_gating_probe_length, std::nullopt);
+}
+
 }  // namespace
 }  // namespace litert::lm
