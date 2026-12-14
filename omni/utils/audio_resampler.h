@@ -15,19 +15,19 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LM_OMNI_UTILS_AUDIO_RESAMPLER_H_
 #define THIRD_PARTY_ODML_LITERT_LM_OMNI_UTILS_AUDIO_RESAMPLER_H_
 
+#include <memory>
 #include <vector>
 
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
-#include "miniaudio.h"  // from @miniaudio
 
 namespace litert::omni {
 
 // Resamples mono 32-bit float PCM audio between sample rates using miniaudio.
 class AudioResampler {
  public:
-  AudioResampler() = default;
+  AudioResampler();
   ~AudioResampler();
 
   AudioResampler(const AudioResampler&) = delete;
@@ -57,9 +57,10 @@ class AudioResampler {
                                               int target_sample_rate_hz);
 
  private:
+  struct Impl;
   absl::Status EnsureInitialized(int in_rate, int out_rate);
 
-  ma_resampler resampler_{};
+  std::unique_ptr<Impl> impl_;
   int input_sample_rate_hz_ = 0;
   int target_sample_rate_hz_ = 0;
   bool is_initialized_ = false;

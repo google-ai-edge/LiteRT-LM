@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "absl/status/status.h"  // from @com_google_absl
@@ -24,19 +25,55 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+
+// Compile a private copy of miniaudio with internal linkage and device I/O
+// disabled so Objective-C `ma_ios_notification_handler` is omitted and no
+// external `ma_*` symbols clash with other miniaudio users.
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
+#define MA_API static
+#define MA_NO_DEVICE_IO
+#define MINIAUDIO_IMPLEMENTATION
+// miniaudio defines `ma_atomic_global_lock` without `MA_API` and (in <=0.11.22)
+// `ma_android_sdk_version()` without `static` under `MA_ANDROID`; rename both
+// to avoid duplicate symbols when linked with another `MINIAUDIO_IMPLEMENTATION`
+// translation unit.
+#define ma_atomic_global_lock ma_atomic_global_lock_litert_lm_resampler_private
+#define ma_android_sdk_version ma_android_sdk_version_litert_lm_resampler_private
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
+#endif
 #include "miniaudio.h"  // from @miniaudio
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+#undef ma_android_sdk_version
+#undef ma_atomic_global_lock
 
 namespace litert::omni {
 
+struct AudioResampler::Impl {
+  ma_resampler resampler{};
+};
+
+AudioResampler::AudioResampler() : impl_(std::make_unique<Impl>()) {}
+
 AudioResampler::~AudioResampler() {
   if (is_initialized_) {
-    ma_resampler_uninit(&resampler_, /*pAllocationCallbacks=*/nullptr);
+    ma_resampler_uninit(&impl_->resampler, /*pAllocationCallbacks=*/nullptr);
   }
 }
 
 void AudioResampler::Reset() {
   if (is_initialized_) {
-    ma_resampler_reset(&resampler_);
+    ma_resampler_reset(&impl_->resampler);
   }
 }
 
@@ -52,15 +89,15 @@ absl::Status AudioResampler::EnsureInitialized(int in_rate, int out_rate) {
   }
 
   if (is_initialized_) {
-    ma_resampler_uninit(&resampler_, /*pAllocationCallbacks=*/nullptr);
+    ma_resampler_uninit(&impl_->resampler, /*pAllocationCallbacks=*/nullptr);
     is_initialized_ = false;
   }
 
   ma_resampler_config config =
       ma_resampler_config_init(ma_format_f32, /*channels=*/1, in_rate, out_rate,
                                ma_resample_algorithm_linear);
-  ma_result res =
-      ma_resampler_init(&config, /*pAllocationCallbacks=*/nullptr, &resampler_);
+  ma_result res = ma_resampler_init(
+      &config, /*pAllocationCallbacks=*/nullptr, &impl_->resampler);
   if (res != MA_SUCCESS) {
     return absl::InternalError(absl::StrCat(
         "Failed to initialize miniaudio resampler (error ", res, ")"));
@@ -92,7 +129,7 @@ absl::StatusOr<std::vector<float>> AudioResampler::Resample(
 
   ma_uint64 expected_out = 0;
   ma_result len_res = ma_resampler_get_expected_output_frame_count(
-      &resampler_, input_pcm.size(), &expected_out);
+      &impl_->resampler, input_pcm.size(), &expected_out);
   if (len_res != MA_SUCCESS || expected_out == 0) {
     expected_out = static_cast<ma_uint64>(std::max<int64_t>(
         1, std::llround(static_cast<double>(input_pcm.size()) *
@@ -111,7 +148,7 @@ absl::StatusOr<std::vector<float>> AudioResampler::Resample(
       out_capacity = output_pcm.size() - frames_out_processed;
     }
     ma_result res = ma_resampler_process_pcm_frames(
-        &resampler_, input_pcm.data() + frames_in_processed, &in_count,
+        &impl_->resampler, input_pcm.data() + frames_in_processed, &in_count,
         output_pcm.data() + frames_out_processed, &out_capacity);
     if (res != MA_SUCCESS) {
       return absl::InternalError(absl::StrCat(
