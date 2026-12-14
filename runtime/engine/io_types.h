@@ -48,6 +48,7 @@ using InputAudioEnd = ::litert::support::InputAudioEnd;
 using InputData = ::litert::support::InputData;
 using VisionExecutorProperties = ::litert::support::VisionExecutorProperties;
 using AudioExecutorProperties = ::litert::support::AudioExecutorProperties;
+using LlmExecutorProperties = ::litert::support::LlmExecutorProperties;
 
 using ::litert::support::CreateInputDataCopy;
 using ::litert::support::CreateInputDataVectorCopy;

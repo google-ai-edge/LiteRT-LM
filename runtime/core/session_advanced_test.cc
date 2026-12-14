@@ -226,11 +226,11 @@ class SessionAdvancedTest : public testing::Test {
   }
 
   // Creates a session that prefills "Hello World!" and decodes "How's it
-  // going?". If set, `draft_verification_support` is what the executor
-  // reports about draft verification.
+  // going?". If `supports_draft_verification` is true, the executor enables
+  // draft verification.
   absl::StatusOr<std::unique_ptr<SessionAdvanced>> CreateTestSession(
       const Engine* engine = nullptr,
-      std::optional<absl::Status> draft_verification_support = std::nullopt) {
+      bool supports_draft_verification = false) {
     const std::vector<std::vector<int>> stop_token_ids = {{2294}};
     SessionConfig session_config = SessionConfig::CreateDefault();
     session_config.GetMutableSamplerParams() = sampler_params_;
@@ -244,9 +244,8 @@ class SessionAdvancedTest : public testing::Test {
         // "How's it going?"
         /*decode_tokens=*/{
             {224}, {24}, {8}, {66}, {246}, {18}, {2295}, {2294}});
-    if (draft_verification_support.has_value()) {
-      executor->SetDraftVerificationSupport(*draft_verification_support);
-    }
+    executor->SetLlmExecutorProperties(LlmExecutorProperties{
+        .supports_draft_verification = supports_draft_verification});
     fake_executor_ = executor.get();
     ABSL_ASSIGN_OR_RETURN(
         execution_manager_,
@@ -444,10 +443,9 @@ TEST_F(SessionAdvancedTest, RunDecodeWithMaxOutputTokens) {
 }
 
 TEST_F(SessionAdvancedTest, RunDecodeVerifiesTheDraft) {
-  ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<SessionAdvanced> session,
-      CreateTestSession(/*engine=*/nullptr,
-                        /*draft_verification_support=*/absl::OkStatus()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<SessionAdvanced> session,
+                       CreateTestSession(/*engine=*/nullptr,
+                                         /*supports_draft_verification=*/true));
   std::vector<InputData> inputs;
   inputs.emplace_back(InputText("Hello World!"));
   ASSERT_OK(session->RunPrefill(inputs));
@@ -462,10 +460,9 @@ TEST_F(SessionAdvancedTest, RunDecodeVerifiesTheDraft) {
 }
 
 TEST_F(SessionAdvancedTest, RunDecodeVerifiesTheDraftTokensThatFit) {
-  ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<SessionAdvanced> session,
-      CreateTestSession(/*engine=*/nullptr,
-                        /*draft_verification_support=*/absl::OkStatus()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<SessionAdvanced> session,
+                       CreateTestSession(/*engine=*/nullptr,
+                                         /*supports_draft_verification=*/true));
   std::vector<InputData> inputs;
   inputs.emplace_back(InputText("Hello World!"));
   ASSERT_OK(session->RunPrefill(inputs));
@@ -484,8 +481,7 @@ TEST_F(SessionAdvancedTest, RunDecodeFailsIfTheDraftCantBeVerified) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<SessionAdvanced> session,
       CreateTestSession(/*engine=*/nullptr,
-                        /*draft_verification_support=*/
-                        absl::FailedPreconditionError("No verify signature.")));
+                        /*supports_draft_verification=*/false));
   std::vector<InputData> inputs;
   inputs.emplace_back(InputText("Hello World!"));
   ASSERT_OK(session->RunPrefill(inputs));
@@ -494,7 +490,7 @@ TEST_F(SessionAdvancedTest, RunDecodeFailsIfTheDraftCantBeVerified) {
   decode_config.SetDraftTokenIds({224, 24});
   EXPECT_THAT(session->RunDecode(decode_config),
               StatusIs(absl::StatusCode::kFailedPrecondition,
-                       testing::HasSubstr("No verify signature.")));
+                       testing::HasSubstr("not supported")));
 }
 
 TEST_F(SessionAdvancedTest, RunDecodeWithExternalSampler) {
@@ -2943,6 +2939,11 @@ class FakeEngineForEnvironmentTest : public Engine {
   }
 
   absl::StatusOr<VisionExecutorProperties> GetVisionExecutorProperties()
+      const override {
+    return absl::UnimplementedError("Not needed for test.");
+  }
+
+  absl::StatusOr<LlmExecutorProperties> GetLlmExecutorProperties()
       const override {
     return absl::UnimplementedError("Not needed for test.");
   }

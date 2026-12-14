@@ -792,7 +792,7 @@ absl::StatusOr<Responses> Decode(
       return absl::FailedPreconditionError(
           "Draft verification supports a single output candidate only.");
     }
-    ABSL_RETURN_IF_ERROR(executor.CheckDraftVerificationSupport());
+    ABSL_RETURN_IF_ERROR(CheckSupportsDraftVerification(executor));
     ABSL_ASSIGN_OR_RETURN(const int vocab_size, executor.GetVocabSize());
     ABSL_RETURN_IF_ERROR(ValidateDraftTokenIds(draft_token_ids, vocab_size));
   }

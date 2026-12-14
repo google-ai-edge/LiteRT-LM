@@ -42,6 +42,7 @@
 #include "runtime/components/embedding_lookup/windowed_cast_embedder_test_util.h"
 #include "runtime/components/sampler_params_util.h"
 #include "runtime/executor/executor_settings_base.h"
+#include "runtime/executor/llm_executor_base.h"
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_executor_settings_utils.h"
@@ -368,7 +369,10 @@ TEST_F(LlmLiteRtCompiledModelExecutorMropeTest,
   EXPECT_THAT(runs_[0].mrope_pos, ElementsAre(7, 7, 7));
 
   // Speculative draft verification is explicitly guarded for mRoPE models.
-  EXPECT_EQ(executor_->CheckDraftVerificationSupport().code(),
+  ASSERT_OK_AND_ASSIGN(LlmExecutorProperties properties,
+                       executor_->GetLlmExecutorProperties());
+  EXPECT_FALSE(properties.supports_draft_verification);
+  EXPECT_EQ(executor_->VerifyDraft({1}, ExecutorDecodeParams()).status().code(),
             absl::StatusCode::kUnimplemented);
 
   // Reset clears mrope_position_delta back to 0.

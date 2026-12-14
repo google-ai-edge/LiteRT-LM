@@ -1091,13 +1091,13 @@ std::vector<std::vector<int>> HowsItGoingDecodeTokens() {
 // `decode_tokens`, after a prefill of "Hello World!".
 absl::StatusOr<std::unique_ptr<FakeLlmExecutor>> CreatePrefilledDraftExecutor(
     Tokenizer& tokenizer, const std::vector<std::vector<int>>& decode_tokens,
-    absl::Status draft_verification_support = absl::OkStatus(),
-    int max_num_tokens = 1024) {
+    bool supports_draft_verification = true, int max_num_tokens = 1024) {
   // The vocabulary covers the token ids of the tests.
   auto executor = std::make_unique<FakeLlmExecutor>(
       /*vocab_size=*/2560, std::vector<std::vector<int>>{HelloWorldTokenIds()},
       decode_tokens);
-  executor->SetDraftVerificationSupport(std::move(draft_verification_support));
+  executor->SetLlmExecutorProperties(LlmExecutorProperties{
+      .supports_draft_verification = supports_draft_verification});
   ABSL_ASSIGN_OR_RETURN(LlmExecutorSettings * settings,
                         executor->GetMutableExecutorSettings());
   settings->SetMaxNumTokens(max_num_tokens);
@@ -1221,7 +1221,7 @@ TEST_F(TasksTest, DecodeStreamsTheVerifiedTokensAsOneStep) {
 TEST_F(TasksTest, DecodeFailsIfTheDraftCantBeVerified) {
   struct TestCase {
     std::string name;
-    absl::Status draft_verification_support = absl::OkStatus();
+    bool supports_draft_verification = true;
     bool external_sampling = false;
     int num_output_candidates = 1;
     std::vector<int> draft = {224, 24, 8};
@@ -1230,10 +1230,9 @@ TEST_F(TasksTest, DecodeFailsIfTheDraftCantBeVerified) {
     absl::StatusCode expected_code = absl::StatusCode::kFailedPrecondition;
   };
   const std::vector<TestCase> test_cases = {
-      {.name = "Unsupported",
-       .draft_verification_support = absl::FailedPreconditionError("No.")},
+      {.name = "Unsupported", .supports_draft_verification = false},
       {.name = "UnsupportedWithoutRoomForTheDraft",
-       .draft_verification_support = absl::FailedPreconditionError("No."),
+       .supports_draft_verification = false,
        .max_output_tokens = 1},
       {.name = "ExternalSampling", .external_sampling = true},
       {.name = "MultipleOutputCandidates", .num_output_candidates = 2},
@@ -1253,7 +1252,7 @@ TEST_F(TasksTest, DecodeFailsIfTheDraftCantBeVerified) {
     ASSERT_OK_AND_ASSIGN(
         std::unique_ptr<FakeLlmExecutor> executor,
         CreatePrefilledDraftExecutor(*tokenizer_, HowsItGoingDecodeTokens(),
-                                     test_case.draft_verification_support));
+                                     test_case.supports_draft_verification));
     std::optional<BenchmarkInfo> benchmark_info;
     StopTokenDetector stop_token_detector(test_case.num_output_candidates);
     ASSERT_OK(stop_token_detector.AddStopTokenSequence({2294}));
@@ -1321,10 +1320,11 @@ TEST_F(TasksTest, DecodeVerifiesTheDraftTokensThatFitIntoTheBudgets) {
   };
   for (const TestCase& test_case : test_cases) {
     SCOPED_TRACE(test_case.name);
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FakeLlmExecutor> executor,
-                         CreatePrefilledDraftExecutor(
-                             *tokenizer_, HowsItGoingDecodeTokens(),
-                             absl::OkStatus(), test_case.max_num_tokens));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<FakeLlmExecutor> executor,
+        CreatePrefilledDraftExecutor(*tokenizer_, HowsItGoingDecodeTokens(),
+                                     /*supports_draft_verification=*/true,
+                                     test_case.max_num_tokens));
     ASSERT_OK_AND_ASSIGN(Responses responses,
                          DecodeWithDraft(*executor, *tokenizer_, {224, 24, 8},
                                          test_case.max_output_tokens));

@@ -489,6 +489,9 @@ class LlmLiteRtDraftVerifier {
       const proto::ExecutorMetadata* executor_metadata = nullptr,
       LlmLiteRtVerifier::PassRunner pass_runner = nullptr);
 
+  // Returns whether at least one verify signature is usable.
+  bool IsSupported() const { return !widths_.empty(); }
+
   // Returns OK if a verify signature is usable, else FAILED_PRECONDITION with
   // the reasons why none is.
   absl::Status CheckSupport() const;

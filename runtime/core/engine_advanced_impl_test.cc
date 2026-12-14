@@ -113,6 +113,10 @@ TEST(EngineTest, CreateEngine_RegisteredBackendSkipsUnusedLitertEnvironment) {
     absl::string_view ExecutorBackendName() const override {
       return "MinimalCustomLlmExecutor";
     }
+    absl::StatusOr<LlmExecutorProperties> GetLlmExecutorProperties()
+        const override {
+      return LlmExecutorProperties{};
+    }
     absl::StatusOr<LlmExecutorSettings> GetExecutorSettings() const override {
       return settings_;
     }
@@ -145,6 +149,92 @@ TEST(EngineTest, CreateEngine_RegisteredBackendSkipsUnusedLitertEnvironment) {
                        CreateEngine(std::move(engine_settings)));
   EXPECT_THAT(engine->GetEnvironment(),
               testing::status::StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST(EngineTest, GetLlmExecutorPropertiesReflectsRegisteredBackend) {
+  class PropertiesCustomLlmExecutor : public LlmExecutor {
+   public:
+    PropertiesCustomLlmExecutor(
+        LlmExecutorSettings settings,
+        absl::StatusOr<LlmExecutorProperties> properties)
+        : settings_(std::move(settings)), properties_(std::move(properties)) {}
+    absl::Status Prefill(const ExecutorInputs&) override {
+      return absl::OkStatus();
+    }
+    absl::StatusOr<std::vector<std::vector<int>>> Decode() override {
+      return std::vector<std::vector<int>>{};
+    }
+    absl::string_view ExecutorBackendName() const override {
+      return "PropertiesCustomLlmExecutor";
+    }
+    absl::StatusOr<LlmExecutorSettings> GetExecutorSettings() const override {
+      return settings_;
+    }
+    absl::StatusOr<LlmExecutorProperties> GetLlmExecutorProperties()
+        const override {
+      return properties_;
+    }
+
+   private:
+    LlmExecutorSettings settings_;
+    absl::StatusOr<LlmExecutorProperties> properties_;
+  };
+
+  auto task_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm_new_metadata.task";
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create(task_path.string()));
+
+  for (const bool supports_draft_verification : {false, true}) {
+    SCOPED_TRACE(absl::StrCat("supports_draft_verification=",
+                              supports_draft_verification));
+    ASSERT_OK_AND_ASSIGN(
+        const Backend backend,
+        ExecutorBackendRegistry::Instance().TryRegister(
+            absl::StrCat("engine_test_props_backend_",
+                         supports_draft_verification),
+            [supports_draft_verification](const LlmExecutorSettings& settings,
+                                          ModelResources&)
+                -> absl::StatusOr<std::unique_ptr<LlmExecutor>> {
+              return std::make_unique<PropertiesCustomLlmExecutor>(
+                  settings,
+                  LlmExecutorProperties{.supports_draft_verification =
+                                            supports_draft_verification});
+            }));
+    absl::Cleanup unregister = [backend] {
+      ExecutorBackendRegistry::Instance().Unregister(backend).IgnoreError();
+    };
+
+    ASSERT_OK_AND_ASSIGN(auto engine_settings,
+                         EngineSettings::CreateDefault(model_assets, backend));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Engine> engine,
+                         CreateEngine(std::move(engine_settings)));
+    EXPECT_THAT(
+        engine->GetLlmExecutorProperties(),
+        testing::status::IsOkAndHolds(LlmExecutorProperties{
+            .supports_draft_verification = supports_draft_verification}));
+  }
+
+  // An error from GetLlmExecutorProperties() fails engine creation.
+  ASSERT_OK_AND_ASSIGN(
+      const Backend error_backend,
+      ExecutorBackendRegistry::Instance().TryRegister(
+          "engine_test_props_error_backend",
+          [](const LlmExecutorSettings& settings,
+             ModelResources&) -> absl::StatusOr<std::unique_ptr<LlmExecutor>> {
+            return std::make_unique<PropertiesCustomLlmExecutor>(
+                settings, absl::UnimplementedError("no properties"));
+          }));
+  absl::Cleanup unregister_error = [error_backend] {
+    ExecutorBackendRegistry::Instance().Unregister(error_backend).IgnoreError();
+  };
+
+  ASSERT_OK_AND_ASSIGN(auto error_settings, EngineSettings::CreateDefault(
+                                                model_assets, error_backend));
+  EXPECT_THAT(CreateEngine(std::move(error_settings)),
+              testing::status::StatusIs(absl::StatusCode::kUnimplemented,
+                                        "no properties"));
 }
 #endif  // ENGINE_ADVANCED
 
@@ -839,6 +929,44 @@ TEST(EngineTest, CreateEngine_StreamedModelLoading_AudioWithoutAudioModel) {
   EXPECT_OK(llm->CreateSession(SessionConfig::CreateDefault()));
 }
 
+TEST(EngineTest, GetLlmExecutorPropertiesWorksWithStreamedModel) {
+  struct TestCase {
+    std::string filename;
+    bool expected_supports_draft_verification;
+  };
+  const std::vector<TestCase> test_cases = {
+      {.filename = "test_lm.litertlm",
+       .expected_supports_draft_verification = false},
+      {.filename = "test_lm_tflite_weights.litertlm",
+       .expected_supports_draft_verification = true},
+  };
+  for (const TestCase& test_case : test_cases) {
+    SCOPED_TRACE(test_case.filename);
+    auto model_path =
+        std::filesystem::path(::testing::SrcDir()) /
+        "litert_lm/runtime/testdata" /
+        test_case.filename;
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileDataStream> file_stream,
+                         FileDataStream::Create(model_path.string()));
+    ASSERT_OK_AND_ASSIGN(ModelAssets model_assets,
+                         ModelAssets::Create(std::move(file_stream)));
+    ASSERT_OK_AND_ASSIGN(
+        EngineSettings engine_settings,
+        EngineSettings::CreateDefault(std::move(model_assets), Backend::CPU));
+    engine_settings.GetMutableMainExecutorSettings().SetMaxNumTokens(
+        kMaxNumTokens);
+    engine_settings.GetMutableMainExecutorSettings().SetCacheDir(":nocache");
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Engine> engine,
+                         CreateEngine(std::move(engine_settings)));
+    EXPECT_THAT(engine->GetLlmExecutorProperties(),
+                testing::status::IsOkAndHolds(LlmExecutorProperties{
+                    .supports_draft_verification =
+                        test_case.expected_supports_draft_verification}));
+  }
+}
+
 #ifdef ENABLE_HUGGINGFACE_TOKENIZER
 TEST(EngineTest, CreateEngine_StreamedModelLoading_HfTokenizer) {
   auto model_path =
@@ -1041,6 +1169,57 @@ TEST(EngineTest, ClonedSessionContinuesItsOriginalsRandomState) {
   ASSERT_EQ(responses.GetTexts().size(), 1);
   ASSERT_EQ(clone_responses.GetTexts().size(), 1);
   EXPECT_EQ(clone_responses.GetTexts()[0], responses.GetTexts()[0]);
+}
+
+TEST(EngineTest, GetLlmExecutorPropertiesWorksDuringDecodeCallback) {
+  auto task_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm_new_metadata.task";
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create(task_path.string()));
+
+  for (const bool single_threaded : {false, true}) {
+    SCOPED_TRACE(absl::StrCat("single_threaded=", single_threaded));
+    ASSERT_OK_AND_ASSIGN(auto engine_settings, EngineSettings::CreateDefault(
+                                                   model_assets, Backend::CPU));
+    engine_settings.GetMutableMainExecutorSettings().SetMaxNumTokens(
+        kMaxNumTokens);
+    engine_settings.GetMutableMainExecutorSettings().SetCacheDir(":nocache");
+    engine_settings.SetSingleThreadedExecution(single_threaded);
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Engine> engine,
+                         CreateEngine(std::move(engine_settings)));
+    EXPECT_THAT(engine->GetLlmExecutorProperties(),
+                testing::status::IsOkAndHolds(LlmExecutorProperties{
+                    .supports_draft_verification = false}));
+
+    // Verify GetLlmExecutorProperties() does not acquire the executor lock
+    // (which would deadlock if called from a streaming decode callback).
+    ASSERT_OK_AND_ASSIGN(auto session,
+                         engine->CreateSession(SessionConfig::CreateDefault()));
+    std::vector<InputData> inputs;
+    inputs.emplace_back(InputText("Hello world!"));
+    ASSERT_OK(session->RunPrefill(inputs));
+
+    bool checked_in_callback = false;
+    absl::StatusOr<LlmExecutorProperties> callback_props =
+        absl::InternalError("callback not invoked");
+    ASSERT_OK_AND_ASSIGN(auto task_controller,
+                         session->RunDecodeAsync(
+                             [&engine, &checked_in_callback, &callback_props](
+                                 absl::StatusOr<Responses> responses) {
+                               if (responses.ok() && !checked_in_callback) {
+                                 checked_in_callback = true;
+                                 callback_props =
+                                     engine->GetLlmExecutorProperties();
+                               }
+                             }));
+    ASSERT_OK(task_controller->WaitUntilDone(absl::Seconds(30)));
+    EXPECT_TRUE(checked_in_callback);
+    EXPECT_THAT(callback_props,
+                testing::status::IsOkAndHolds(LlmExecutorProperties{
+                    .supports_draft_verification = false}));
+  }
 }
 
 }  // namespace

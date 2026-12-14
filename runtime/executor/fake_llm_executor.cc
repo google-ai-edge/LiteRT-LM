@@ -305,17 +305,10 @@ absl::Status FakeLlmExecutor::Reset() {
   return absl::OkStatus();
 }
 
-absl::Status FakeLlmExecutor::CheckDraftVerificationSupport() const {
-  if (draft_verification_support_.has_value()) {
-    return *draft_verification_support_;
-  }
-  return LlmExecutor::CheckDraftVerificationSupport();
-}
-
 absl::StatusOr<DraftVerificationResult> FakeLlmExecutor::VerifyDraft(
     absl::Span<const int> draft_token_ids,
     const ExecutorDecodeParams& decode_params) {
-  ABSL_RETURN_IF_ERROR(CheckDraftVerificationSupport());
+  ABSL_RETURN_IF_ERROR(CheckSupportsDraftVerification(*this));
   verified_drafts_.emplace_back(draft_token_ids.begin(), draft_token_ids.end());
   TryDecodeDelay();
   ABSL_RETURN_IF_ERROR(decode_status_);

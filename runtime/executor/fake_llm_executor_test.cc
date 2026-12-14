@@ -31,6 +31,7 @@
 #include "runtime/components/constrained_decoding/constrained_decoder.h"
 #include "runtime/components/constrained_decoding/constraint.h"
 #include "runtime/components/constrained_decoding/fake_constraint.h"
+#include "runtime/executor/llm_executor_base.h"
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/util/convert_tensor_buffer.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
@@ -433,7 +434,8 @@ std::unique_ptr<FakeLlmExecutor> CreatePrefilledDraftExecutor() {
   auto executor = std::make_unique<FakeLlmExecutor>(
       /*vocab_size=*/10, std::vector<std::vector<int>>{{1, 2, 3}},
       std::vector<std::vector<int>>{{4}, {5}, {6}, {7}});
-  executor->SetDraftVerificationSupport(absl::OkStatus());
+  executor->SetLlmExecutorProperties(
+      LlmExecutorProperties{.supports_draft_verification = true});
   ExecutorInputs inputs;
   const std::vector<int> input_tokens = {1, 2, 3};
   auto input_tokens_buffer =
@@ -446,11 +448,22 @@ std::unique_ptr<FakeLlmExecutor> CreatePrefilledDraftExecutor() {
 
 TEST(FakeLlmExecutorTest, DoesntVerifyDraftsByDefault) {
   FakeLlmExecutor fake_llm_executor(/*vocab_size=*/10, {{1, 2, 3}}, {{4}});
-  EXPECT_THAT(fake_llm_executor.CheckDraftVerificationSupport(),
-              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(fake_llm_executor.GetLlmExecutorProperties(),
+              IsOkAndHolds(
+                  LlmExecutorProperties{.supports_draft_verification = false}));
   EXPECT_THAT(fake_llm_executor.VerifyDraft({4}, ExecutorDecodeParams()),
               StatusIs(absl::StatusCode::kFailedPrecondition));
   EXPECT_THAT(fake_llm_executor.verified_drafts(), IsEmpty());
+}
+
+TEST(FakeLlmExecutorTest,
+     GetLlmExecutorPropertiesReflectsDraftVerificationSupport) {
+  FakeLlmExecutor fake_llm_executor(/*vocab_size=*/10, {{1, 2, 3}}, {{4}});
+  fake_llm_executor.SetLlmExecutorProperties(
+      LlmExecutorProperties{.supports_draft_verification = true});
+  EXPECT_THAT(
+      fake_llm_executor.GetLlmExecutorProperties(),
+      IsOkAndHolds(LlmExecutorProperties{.supports_draft_verification = true}));
 }
 
 TEST(FakeLlmExecutorTest, VerifyDraftAcceptsThePredictedTokens) {

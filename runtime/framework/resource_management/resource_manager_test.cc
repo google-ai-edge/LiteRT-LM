@@ -101,17 +101,15 @@ TEST(ResourceManagerTest, AcquiredExecutorForwardsExecutorStats) {
   EXPECT_EQ(num_resets, 1);
 }
 
-// A fake executor that reports a given draft verification support and accepts
-// every draft that it verifies.
+// A fake executor that reports given executor properties and accepts every
+// draft that it verifies.
 class DraftVerificationFakeLlmExecutor : public FakeLlmExecutor {
  public:
-  explicit DraftVerificationFakeLlmExecutor(absl::Status support)
+  explicit DraftVerificationFakeLlmExecutor(
+      absl::StatusOr<LlmExecutorProperties> properties)
       : FakeLlmExecutor(/*vocab_size=*/16, /*prefill_tokens_set=*/{},
-                        /*decode_tokens_set=*/{}),
-        support_(std::move(support)) {}
-
-  absl::Status CheckDraftVerificationSupport() const override {
-    return support_;
+                        /*decode_tokens_set=*/{}) {
+    SetLlmExecutorProperties(std::move(properties));
   }
 
   absl::StatusOr<DraftVerificationResult> VerifyDraft(
@@ -122,25 +120,41 @@ class DraftVerificationFakeLlmExecutor : public FakeLlmExecutor {
             std::vector<int>(draft_token_ids.begin(), draft_token_ids.end()),
         .num_accepted = static_cast<int>(draft_token_ids.size())};
   }
-
- private:
-  absl::Status support_;
 };
 
-TEST(ResourceManagerTest, AcquiredExecutorForwardsDraftVerificationSupport) {
-  for (const absl::Status& support :
-       {absl::OkStatus(), absl::FailedPreconditionError("No verify.")}) {
-    SCOPED_TRACE(support.ToString());
+TEST(ResourceManagerTest, AcquiredExecutorForwardsGetLlmExecutorProperties) {
+  for (const bool supports_draft_verification : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "supports_draft_verification="
+                                      << supports_draft_verification);
     ASSERT_OK_AND_ASSIGN(
         auto resource_manager,
         ResourceManager::Create(
             /*model_resources=*/nullptr,
-            std::make_unique<DraftVerificationFakeLlmExecutor>(support),
+            std::make_unique<DraftVerificationFakeLlmExecutor>(
+                LlmExecutorProperties{.supports_draft_verification =
+                                          supports_draft_verification}),
             /*vision_executor_settings=*/nullptr,
             /*audio_executor_settings=*/nullptr, /*litert_env=*/nullptr));
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> executor,
                          resource_manager->AcquireExecutor());
-    EXPECT_EQ(executor->CheckDraftVerificationSupport(), support);
+    EXPECT_THAT(
+        executor->GetLlmExecutorProperties(),
+        IsOkAndHolds(LlmExecutorProperties{.supports_draft_verification =
+                                               supports_draft_verification}));
+  }
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto resource_manager,
+        ResourceManager::Create(
+            /*model_resources=*/nullptr,
+            std::make_unique<DraftVerificationFakeLlmExecutor>(
+                absl::UnimplementedError("no properties")),
+            /*vision_executor_settings=*/nullptr,
+            /*audio_executor_settings=*/nullptr, /*litert_env=*/nullptr));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> executor,
+                         resource_manager->AcquireExecutor());
+    EXPECT_THAT(executor->GetLlmExecutorProperties(),
+                StatusIs(absl::StatusCode::kUnimplemented, "no properties"));
   }
 }
 
@@ -149,7 +163,8 @@ TEST(ResourceManagerTest, AcquiredExecutorForwardsDraftVerification) {
       auto resource_manager,
       ResourceManager::Create(
           /*model_resources=*/nullptr,
-          std::make_unique<DraftVerificationFakeLlmExecutor>(absl::OkStatus()),
+          std::make_unique<DraftVerificationFakeLlmExecutor>(
+              LlmExecutorProperties{.supports_draft_verification = true}),
           /*vision_executor_settings=*/nullptr,
           /*audio_executor_settings=*/nullptr, /*litert_env=*/nullptr));
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> executor,
@@ -205,9 +220,10 @@ TEST(ResourceManagerTest, AcquiredExecutorForwardsRunOptions) {
 TEST(ResourceManagerTest, ExecutorsDontSupportDraftVerificationByDefault) {
   FakeLlmExecutor executor(/*vocab_size=*/16, /*prefill_tokens_set=*/{},
                            /*decode_tokens_set=*/{});
-  // The defaults of `LlmExecutor`.
-  EXPECT_THAT(executor.LlmExecutor::CheckDraftVerificationSupport(),
-              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(executor.GetLlmExecutorProperties(),
+              IsOkAndHolds(
+                  LlmExecutorProperties{.supports_draft_verification = false}));
+  // The default `VerifyDraft()` of `LlmExecutor`.
   EXPECT_THAT(
       executor.LlmExecutor::VerifyDraft({3, 1, 4}, ExecutorDecodeParams()),
       StatusIs(absl::StatusCode::kFailedPrecondition));
@@ -216,7 +232,8 @@ TEST(ResourceManagerTest, ExecutorsDontSupportDraftVerificationByDefault) {
 TEST(ResourceManagerTest, ExecutorsDontVerifyDraftsByDefault) {
   FakeLlmExecutor executor(/*vocab_size=*/16, /*prefill_tokens_set=*/{},
                            /*decode_tokens_set=*/{});
-  executor.SetDraftVerificationSupport(absl::OkStatus());
+  executor.SetLlmExecutorProperties(
+      LlmExecutorProperties{.supports_draft_verification = true});
   // The default of `LlmExecutor` for an executor that claims support.
   EXPECT_THAT(
       executor.LlmExecutor::VerifyDraft({3, 1, 4}, ExecutorDecodeParams()),

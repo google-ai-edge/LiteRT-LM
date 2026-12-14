@@ -144,6 +144,11 @@ class FakeEngineForAudioTest : public Engine {
     return absl::UnimplementedError("Not needed for test.");
   }
 
+  absl::StatusOr<LlmExecutorProperties> GetLlmExecutorProperties()
+      const override {
+    return absl::UnimplementedError("Not needed for test.");
+  }
+
   absl::StatusOr<std::unique_ptr<SessionInterface>> CreateSession(
       const SessionConfig& session_config) override {
     return absl::UnimplementedError("Not needed for test.");

@@ -626,6 +626,7 @@ cc_test(
     deps = [
         ":executor_settings_base",
         ":executor_stats",
+        ":llm_executor_base",
         ":llm_executor_io_types",
         ":llm_executor_settings",
         ":llm_litert_compiled_model_executor",
@@ -772,6 +773,7 @@ cc_test(
     tags = ["requires-mac-inputs:hard"],  # Required for running on Forge on Mac.
     deps = [
         ":fake_llm_executor",
+        ":llm_executor_base",
         ":llm_executor_io_types",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/status",
@@ -813,6 +815,7 @@ cc_library(
         "@com_google_absl//absl/types:span",
         "@litert//litert/cc:litert_environment",
         "@litert//litert/cc:litert_tensor_buffer",
+        "//support/util:io_types",
     ],
 )
 

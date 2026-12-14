@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <variant>
@@ -555,6 +556,24 @@ TEST(CreateInputDataCopyTest, InputImageEnd) {
   ASSERT_OK_AND_ASSIGN(InputData copied_data,
                        CreateInputDataCopy(original_data));
   ASSERT_TRUE(std::holds_alternative<InputImageEnd>(copied_data));
+}
+
+TEST(LlmExecutorPropertiesTest, DefaultAndEquality) {
+  LlmExecutorProperties default_properties;
+  EXPECT_FALSE(default_properties.supports_draft_verification);
+  EXPECT_EQ(default_properties,
+            (LlmExecutorProperties{.supports_draft_verification = false}));
+  EXPECT_NE(default_properties,
+            (LlmExecutorProperties{.supports_draft_verification = true}));
+}
+
+TEST(LlmExecutorPropertiesTest, OperatorOutput) {
+  LlmExecutorProperties properties;
+  properties.supports_draft_verification = true;
+
+  std::stringstream ss;
+  ss << properties;
+  EXPECT_THAT(ss.str(), ::testing::HasSubstr("supports_draft_verification: 1"));
 }
 
 }  // namespace

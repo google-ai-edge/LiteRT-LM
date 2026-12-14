@@ -24,12 +24,12 @@
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
-#include "support/util/status_macros.h"
 
 namespace litert::support {
 
@@ -272,7 +272,8 @@ inline absl::StatusOr<std::vector<InputData>> CreateInputDataVectorCopy(
   std::vector<InputData> copy;
   copy.reserve(data.size());
   for (const auto& input_data : data) {
-    ASSIGN_OR_RETURN(auto input_data_copy, CreateInputDataCopy(input_data));
+    ABSL_ASSIGN_OR_RETURN(auto input_data_copy,
+                          CreateInputDataCopy(input_data));
     copy.push_back(std::move(input_data_copy));
   }
   return copy;
@@ -336,6 +337,23 @@ inline std::ostream& operator<<(std::ostream& os,
   os << "streaming_chunk_overlap_size: "
      << properties.streaming_chunk_overlap_size << std::endl;
   os << "audio_shrink_factor: " << properties.audio_shrink_factor << std::endl;
+  return os;
+}
+
+// Properties of the LLM executor, describing runtime-verified model and
+// backend capabilities that remain fixed for the executor's lifetime.
+struct LlmExecutorProperties {
+  // Whether the executor can verify draft tokens in parallel via
+  // `DecodeConfig::SetDraftTokenIds()`.
+  bool supports_draft_verification = false;
+
+  bool operator==(const LlmExecutorProperties&) const = default;
+};
+
+inline std::ostream& operator<<(std::ostream& os,
+                                const LlmExecutorProperties& properties) {
+  os << "supports_draft_verification: "
+     << properties.supports_draft_verification << std::endl;
   return os;
 }
 

@@ -34,8 +34,19 @@
 #include "runtime/executor/llm_executor_processed_tokens.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/run_options.h"
+#include "support/util/io_types.h"
 
 namespace litert::lm {
+
+using LlmExecutorProperties = ::litert::support::LlmExecutorProperties;
+
+class LlmExecutorBase;
+
+// Returns OK if `executor` reports draft verification support, or
+// FailedPrecondition otherwise (propagating any error from
+// `GetLlmExecutorProperties()`).
+inline absl::Status CheckSupportsDraftVerification(
+    const LlmExecutorBase& executor);
 
 // The LLM Executor serves as a lightweight and portable wrapper around various
 // converted LLM model formats, i.e. LiteRT. It aims to provide a general,
@@ -98,27 +109,24 @@ class LlmExecutorBase {
                      ExecutorBackendName()));
   };
 
-  // Returns OK if the executor can verify draft tokens, i.e. run them through
-  // the model in parallel and keep the longest prefix that decoding would have
-  // produced. Otherwise returns FailedPrecondition with the reason why it
-  // can't. The result doesn't change over the executor's lifetime.
-  virtual absl::Status CheckDraftVerificationSupport() const {
-    return absl::FailedPreconditionError(
-        absl::StrCat("Draft verification is not supported by backend: ",
-                     ExecutorBackendName()));
-  }
+  // Returns the immutable properties of this executor. The result does not
+  // change over the executor's lifetime. Returning an error fails `Engine`
+  // creation.
+  virtual absl::StatusOr<LlmExecutorProperties> GetLlmExecutorProperties()
+      const = 0;
 
   // Verifies `draft_token_ids`, draft tokens that follow the pending token:
   // runs them through the model in parallel, accepts their longest prefix that
   // `Decode(decode_params)` steps would have produced, and decodes the token
   // after it, as these steps would have. With a speculative lenience c > 0 in
   // `decode_params`, a draft token that disagrees with them is still accepted
-  // with probability c (see `SpeculativeDecodingConfig::lenience`). Fails if
-  // `CheckDraftVerificationSupport()` fails.
+  // with probability c (see `SpeculativeDecodingConfig::lenience`). Fails with
+  // FailedPrecondition if `GetLlmExecutorProperties()` reports that draft
+  // verification is not supported.
   virtual absl::StatusOr<DraftVerificationResult> VerifyDraft(
       absl::Span<const int> draft_token_ids,
       const ExecutorDecodeParams& decode_params) {
-    ABSL_RETURN_IF_ERROR(CheckDraftVerificationSupport());
+    ABSL_RETURN_IF_ERROR(CheckSupportsDraftVerification(*this));
     return absl::UnimplementedError(absl::StrCat(
         "VerifyDraft not implemented for backend: ", ExecutorBackendName()));
   }
@@ -317,6 +325,18 @@ class LlmExecutorBase {
     return std::nullopt;
   }
 };
+
+inline absl::Status CheckSupportsDraftVerification(
+    const LlmExecutorBase& executor) {
+  ABSL_ASSIGN_OR_RETURN(const LlmExecutorProperties properties,
+                        executor.GetLlmExecutorProperties());
+  if (!properties.supports_draft_verification) {
+    return absl::FailedPreconditionError(
+        absl::StrCat("Draft verification is not supported by backend: ",
+                     executor.ExecutorBackendName()));
+  }
+  return absl::OkStatus();
+}
 
 }  // namespace litert::lm
 

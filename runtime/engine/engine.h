@@ -440,6 +440,12 @@ class EngineT {
   virtual absl::StatusOr<VisionExecutorProperties> GetVisionExecutorProperties()
       const = 0;
 
+  // Returns the immutable properties of the LLM executor, captured at engine
+  // creation. Lock-free and safe to call during active decode turns or
+  // streaming callbacks.
+  virtual absl::StatusOr<LlmExecutorProperties> GetLlmExecutorProperties()
+      const = 0;
+
   // Updates whether to enable Metal residency set on GPU at runtime.
   //
   // To configure this setting during initialization, configure

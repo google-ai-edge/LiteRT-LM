@@ -277,13 +277,15 @@ class EngineAdvancedImpl : public Engine {
                      std::unique_ptr<OwnedEnvironment> owned_env,
                      std::unique_ptr<Tokenizer> tokenizer,
                      std::unique_ptr<ExecutionManager> execution_manager,
-                     std::optional<BenchmarkInfo> benchmark_info)
+                     std::optional<BenchmarkInfo> benchmark_info,
+                     LlmExecutorProperties llm_executor_properties)
       : engine_settings_(std::move(engine_settings)),
         litert_model_resources_(std::move(litert_model_resources)),
         owned_env_(std::move(owned_env)),
         tokenizer_(std::move(tokenizer)),
         execution_manager_(std::move(execution_manager)),
-        benchmark_info_(std::move(benchmark_info)) {}
+        benchmark_info_(std::move(benchmark_info)),
+        llm_executor_properties_(llm_executor_properties) {}
 
   // Method to create the Session.
   absl::StatusOr<std::unique_ptr<Session>> CreateSession(
@@ -369,6 +371,11 @@ class EngineAdvancedImpl : public Engine {
         *litert_model_resources_);
   }
 
+  absl::StatusOr<LlmExecutorProperties> GetLlmExecutorProperties()
+      const override {
+    return llm_executor_properties_;
+  }
+
   absl::Status UpdateGpuEnableMetalResidencySet(
       bool enable_metal_residency_set) override {
     return execution_manager_->UpdateGpuEnableMetalResidencySet(
@@ -405,6 +412,9 @@ class EngineAdvancedImpl : public Engine {
 
   // Benchmark info for the engine.
   std::optional<BenchmarkInfo> benchmark_info_;
+
+  // Immutable LLM executor properties captured at engine creation.
+  LlmExecutorProperties llm_executor_properties_;
 };
 
 // Method to create Engine.
@@ -598,6 +608,9 @@ absl::StatusOr<std::unique_ptr<Engine>> EngineAdvancedImpl::Create(
       }
     }
   };
+  if (executor == nullptr) {
+    return absl::InternalError("Failed to create engine: null llm_executor.");
+  }
   if (engine_settings.GetEnableDebugger() && runtime_debugger == nullptr) {
     ABSL_LOG(WARNING)
         << "AI Edge Debugger is only supported on CPU and GPU LiteRT "
@@ -658,6 +671,8 @@ absl::StatusOr<std::unique_ptr<Engine>> EngineAdvancedImpl::Create(
     ABSL_RETURN_IF_ERROR(benchmark_info->InitPhaseRecord(
         BenchmarkInfo::InitPhase::kTokenizer, tokenizer_duration));
   }
+  ABSL_ASSIGN_OR_RETURN(LlmExecutorProperties llm_executor_properties,
+                        executor->GetLlmExecutorProperties());
   std::unique_ptr<ExecutionManager> execution_manager;
   ::litert::Environment* const litert_env =
       owned_env != nullptr ? &owned_env->env : nullptr;
@@ -687,7 +702,7 @@ absl::StatusOr<std::unique_ptr<Engine>> EngineAdvancedImpl::Create(
   auto llm_impl = std::make_unique<EngineAdvancedImpl>(
       std::move(engine_settings), std::move(model_resources),
       std::move(owned_env), std::move(tokenizer), std::move(execution_manager),
-      std::move(benchmark_info));
+      std::move(benchmark_info), llm_executor_properties);
 
   return llm_impl;
 };
@@ -1158,6 +1173,9 @@ EngineAdvancedImpl::CreateStreamingWeights(
           /*per_layer_embedding_lookup=*/nullptr,
           std::move(compiled_drafter_model)));
 
+  ABSL_ASSIGN_OR_RETURN(LlmExecutorProperties llm_executor_properties,
+                        executor->GetLlmExecutorProperties());
+
   std::unique_ptr<ExecutionManager> execution_manager;
   std::unique_ptr<VisionExecutorSettings> vision_executor_settings_ptr;
   std::unique_ptr<VisionExecutor> vision_executor;
@@ -1271,7 +1289,7 @@ EngineAdvancedImpl::CreateStreamingWeights(
   auto llm_impl = std::make_unique<EngineAdvancedImpl>(
       std::move(engine_settings), std::move(streaming_model_resources),
       std::move(owned_env), std::move(tokenizer), std::move(execution_manager),
-      std::move(benchmark_info));
+      std::move(benchmark_info), llm_executor_properties);
   return llm_impl;
 }
 
