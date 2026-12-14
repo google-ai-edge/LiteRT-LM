@@ -807,7 +807,7 @@ describe('litert-chat-window', () => {
 
            await submit(form, 'litert-community/SmolLM3-3B');
            expect(mockModelLoader.addRemoteModel)
-               .toHaveBeenCalledOnceWith('litert-community/SmolLM3-3B', 'gpu');
+               .toHaveBeenCalledOnceWith('litert-community/SmolLM3-3B');
            expect(mockSettings.customModels).toEqual([remoteModel]);
            expect(mockSettings.selectedModelPath).toBe(remoteModel.path);
            expect(

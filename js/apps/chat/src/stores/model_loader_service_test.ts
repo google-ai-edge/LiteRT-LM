@@ -17,7 +17,7 @@
 import {ActivationDataType, Backend, Engine, getOrLoadGlobalLiteRtLm, GpuArtisanConfig, LiteRtLm, ResolvedModelInput, resolveModel, SpeculativeDecodingMode} from '@litert-lm/core';
 import {EngineFake} from '@litert-lm/core/testing';
 
-import {buildGpuBackendConfig, CORE_GPU_ARTISAN_DEFAULTS, formatModelLoadError, inferBuiltInHfBackendSlot, inferCustomModelFromCacheKey, ModelLoaderService, suppressKnownWasmWarnings} from './model_loader_service.js';
+import {buildGpuBackendConfig, CORE_GPU_ARTISAN_DEFAULTS, formatModelLoadError, inferCustomModelFromCacheKey, ModelLoaderService, suppressKnownWasmWarnings} from './model_loader_service.js';
 import {getModelKey, SettingsStore} from './settings_store.js';
 
 /** Returns a fake cache that has a 3-byte model. */
@@ -111,31 +111,6 @@ describe('ModelLoaderService', () => {
     expect(modelLoader.cachedModels.get('https://example.com/model2.litertlm'))
         .toBe(2048);
     expect(updateCalled).toBeTrue();
-  });
-
-  it('adds up the cached GPU and CPU variants of a model', async () => {
-    window.localStorage.setItem('litertlm-hf-model-urls', JSON.stringify({
-      'hf://org/model': 'https://hf.co/model-gpu.litertlm',
-      'hf://org/model#backend=cpu': 'https://hf.co/model-cpu.litertlm',
-    }));
-    const mockCache = {
-      keys: jasmine.createSpy().and.resolveTo([
-        {url: 'https://hf.co/model-gpu.litertlm'},
-        {url: 'https://hf.co/model-cpu.litertlm'},
-      ]),
-      match: jasmine.createSpy().and.callFake(
-          async (req: {url: string}) => ({
-            headers: new Headers({
-              'content-length': req.url.includes('cpu') ? '200' : '100',
-            }),
-          })),
-    };
-    spyOn(window.caches, 'open').and.resolveTo(mockCache as unknown as Cache);
-
-    await modelLoader.updateCacheSize();
-
-    expect(modelLoader.cachedModels.get('hf://org/model')).toBe(300);
-    window.localStorage.removeItem('litertlm-hf-model-urls');
   });
 
   it('deletes model from cache when confirmed', async () => {
@@ -604,6 +579,9 @@ describe('ModelLoaderService', () => {
 
       expect(await modelLoader.deleteModelFromCache(HF_URI)).toBeTrue();
       expect(mockCache.delete).toHaveBeenCalledOnceWith(NEW_URL);
+      expect(JSON.parse(
+                 window.localStorage.getItem('litertlm-hf-model-urls') ?? '{}'))
+          .toEqual({});
     });
 
     it('deletes the default models\' old files', async () => {
@@ -682,19 +660,8 @@ describe('ModelLoaderService', () => {
          expect(modelLoader.cachedModels).toEqual(new Map([[HF_URI, 6]]));
        });
 
-    it('classifies built-in hf:// GPU vs CPU backend slots based on the built-in filename',
+    it('maps a cached built-in hf:// file to its URI regardless of filename when localStorage is empty',
        async () => {
-         expect(inferBuiltInHfBackendSlot(
-                    'gemma-4-E2B-it-gpu.litertlm',
-                    'gemma-4-E2B-it-gpu.litertlm'))
-             .toBe('gpu');
-         expect(inferBuiltInHfBackendSlot(
-                    'gemma-4-E2B-it-gpu.litertlm', 'gemma-4-E2B-it.litertlm'))
-             .toBe('cpu');
-         expect(inferBuiltInHfBackendSlot(
-                    'gemma-3-1b-it.litertlm', 'gemma-3-1b-it.litertlm'))
-             .toBe('gpu');
-
          const cpuUrl =
              'https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/new/gemma-4-E2B-it.litertlm';
          window.localStorage.removeItem('litertlm-hf-model-urls');
@@ -707,8 +674,7 @@ describe('ModelLoaderService', () => {
                                     window.localStorage.getItem(
                                         'litertlm-hf-model-urls') ??
                                     '{}') as Record<string, string>;
-         expect(restoredHfUrls[`${HF_URI}#backend=cpu`]).toBe(cpuUrl);
-         expect(restoredHfUrls[HF_URI]).toBeUndefined();
+         expect(restoredHfUrls[HF_URI]).toBe(cpuUrl);
          expect(modelLoader.cachedModels).toEqual(new Map([[HF_URI, 3]]));
        });
 

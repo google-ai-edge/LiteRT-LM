@@ -203,13 +203,18 @@ describe('resolveHuggingFaceSource', () => {
     expect(source.sha256).toBe(SHA256);
   });
 
-  it('says what the filter selects if no file matches', async () => {
-    await expectAsync(
-      resolveHuggingFaceSource(
-        {url: 'hf://org/repo'},
-        {filter: () => false, filterDescription: 'Backend.NPU'},
-      ),
-    ).toBeRejectedWithError(/no suitable model file for Backend.NPU/);
+  it('returns the repo listing if it chose the file', async () => {
+    const chosen = await resolveHuggingFaceSource({url: 'hf://org/repo'});
+    const given = await resolveHuggingFaceSource({
+      url: 'hf://org/repo/model.litertlm',
+    });
+
+    expect(chosen.files!.map((file) => file.path)).toEqual([
+      'model.litertlm',
+      'model-gpu.litertlm',
+    ]);
+    expect(given.files).toBeUndefined();
+    expect('files' in given).toBeFalse();
   });
 
   it('rejects when a repo has no .litertlm files', async () => {
@@ -227,12 +232,6 @@ describe('resolveHuggingFaceSource', () => {
     await expectAsync(
       resolveHuggingFaceSource({url: 'hf://org/empty'}),
     ).toBeRejectedWithError(/has no \.litertlm model file$/);
-    await expectAsync(
-      resolveHuggingFaceSource(
-        {url: 'hf://org/empty'},
-        {filterDescription: 'Backend.NPU'},
-      ),
-    ).toBeRejectedWithError(/has no \.litertlm model file for Backend\.NPU$/);
   });
 
   it('rejects an invalid URI', async () => {

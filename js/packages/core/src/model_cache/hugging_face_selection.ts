@@ -56,19 +56,14 @@ export declare interface ModelFileChoice {
   others: HuggingFaceFile[];
 }
 
-/** Options for `selectModelFile()` and `resolveHuggingFaceSource()`. */
+/** Options for `selectModelFile()`. */
 export declare interface ModelFileSelectionOptions {
   /**
-   * Restricts the files that can be chosen, e.g. to the files for a backend.
-   * By default, a `-gpu.litertlm` file is chosen if there is one, and any
-   * other model file otherwise.
+   * Restricts the files that can be chosen, e.g. to suggest a file for a
+   * backend. By default, a `-gpu.litertlm` file is chosen if there is one, and
+   * any other model file otherwise.
    */
   filter?: (file: HuggingFaceFile) => boolean;
-  /**
-   * Describes what `filter` selects, for error messages, e.g.
-   * 'Backend.GPU_ARTISAN'.
-   */
-  filterDescription?: string;
 }
 
 /**
@@ -142,27 +137,21 @@ function sortModelFiles(
   return sorted.map(({file}) => file);
 }
 
-function getNoModelFileMessage(
-  uri: string,
-  files: HuggingFaceFile[],
-  filterDescription: string | undefined,
-): string {
+function getNoModelFileMessage(uri: string, files: HuggingFaceFile[]): string {
   const modelFiles = files
     .map((file) => file.path)
     .filter((path) => /\.litertlm$/i.test(path));
-  const forWhat = filterDescription ? ` for ${filterDescription}` : '';
   if (modelFiles.length === 0) {
-    return `${uri} has no .litertlm model file${forWhat}`;
+    return `${uri} has no .litertlm model file`;
   }
   return (
-    `${uri} has no suitable model file${forWhat}. Add one of ` +
+    `${uri} has no suitable model file. Add one of ` +
     `${modelFiles.join(', ')} to the URI, e.g. ${uri}/${modelFiles[0]}`
   );
 }
 
 /** Options for `resolveHuggingFaceSource()`. */
-export declare interface ResolveHuggingFaceSourceOptions
-  extends ModelFileSelectionOptions {
+export declare interface ResolveHuggingFaceSourceOptions {
   signal?: AbortSignal;
 }
 
@@ -174,12 +163,18 @@ export declare interface ResolvedHuggingFaceSource {
    */
   source: ModelSource;
   huggingFace: ResolvedHuggingFaceModel;
+  /**
+   * The files at the top level of the repo, if the URI had no path and the
+   * file was chosen from them.
+   */
+  files?: HuggingFaceFile[];
 }
 
 /**
  * Resolves a `ModelSource` whose URL is a `hf://` URI to a download of the
  * file at the revision's current commit, choosing the file with
- * `selectModelFile()` if the URI has no path.
+ * `selectModelFile()`'s default selection if the URI has no path. The choice
+ * doesn't depend on the backend the model is loaded with.
  *
  * `litert-community` repos are looked up on a `web` branch before `main`. The
  * source's `sha256` and `size`, if given, must match the file's, and its
@@ -201,14 +196,14 @@ export async function resolveHuggingFaceSource(
     );
   }
 
+  let topLevelFiles: HuggingFaceFile[] | undefined;
   const resolveOptions: ResolveHuggingFaceModelOptions = {
     selectFile: (files, revision) => {
+      topLevelFiles = files;
       const uri = toHuggingFaceUri({repo: ref.repo, revision});
-      const choice = selectModelFile(files, ref.repo, options);
+      const choice = selectModelFile(files, ref.repo);
       if (!choice) {
-        throw new Error(
-          getNoModelFileMessage(uri, files, options.filterDescription),
-        );
+        throw new Error(getNoModelFileMessage(uri, files));
       }
       if (choice.others.length > 0) {
         console.warn(
@@ -248,5 +243,7 @@ export async function resolveHuggingFaceSource(
   if (source.cacheKey !== undefined) {
     resolved.cacheKey = source.cacheKey;
   }
-  return {source: resolved, huggingFace};
+  return topLevelFiles
+    ? {source: resolved, huggingFace, files: topLevelFiles}
+    : {source: resolved, huggingFace};
 }

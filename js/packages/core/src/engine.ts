@@ -108,6 +108,29 @@ export class Engine {
       const engine = await withModelAssets(
           model.model, wasm, cleanup, engineSettings,
           async ({modelAssets, cleanupModelAssets}) => {
+            if (model.huggingFace && backend !== Backend.GPU) {
+              // EngineSettings.createDefault() only inspects the header for
+              // TF_LITE_ARTISAN_TEXT_DECODER when backend is GPU. Probe with
+              // GPU first (reading only the header with preserve_stream=true)
+              // so explicit Backend.CPU / Backend.GPU_ARTISAN mismatches are
+              // caught before downloading weights.
+              const probe = unwrapWasmResult(
+                  await wasm.EngineSettings.createDefault(
+                      modelAssets, {value: Backend.GPU}));
+              let probedBackend: Backend;
+              try {
+                probedBackend = probe.getMutableMainExecutorSettings()
+                                    .getBackend()
+                                    .value;
+              } finally {
+                probe.delete();
+              }
+              if (probedBackend === Backend.GPU_ARTISAN) {
+                model.checkBackend(Backend.GPU_ARTISAN);
+              } else if (backend === Backend.GPU_ARTISAN) {
+                model.checkBackend(undefined);
+              }
+            }
             const wasmEngineSettingsResult =
                 visionBackend === undefined && audioBackend === undefined ?
                 await wasm.EngineSettings.createDefault(

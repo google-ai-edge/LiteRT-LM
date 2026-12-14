@@ -70,9 +70,7 @@ async function loadHuggingFaceModel(
     model = builtIn;
   } else {
     try {
-      model = settings.textBackend === 'cpu' ?
-          await modelLoader.addRemoteModel(reference, 'cpu') :
-          await modelLoader.addRemoteModel(reference);
+      model = await modelLoader.addRemoteModel(reference);
     } catch {
       // The model loader shows the error in the status.
       return;

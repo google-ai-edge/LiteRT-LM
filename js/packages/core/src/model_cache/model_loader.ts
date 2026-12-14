@@ -270,11 +270,11 @@ export declare interface PrefetchModelOptions {
  * already cached. Rejects if the model couldn't be stored.
  *
  * `model` can be a `hf://` URI, or a `ModelSource` with one. Without a path,
- * the file is chosen like `Engine.create()` does when no backend is given (a
- * `-gpu.litertlm` file if there is one; see `ModelInput` in
- * `@litert-lm/core`), so creating an engine with the same URI and no backend
- * then loads it from the cache. For exact control over the file, give its
- * commit and path, e.g. `hf://org/repo@<commit>/<path>`, or use a plain URL.
+ * the file is chosen like `Engine.create()` does (a `-gpu.litertlm` file if
+ * there is one; see `ModelInput` in `@litert-lm/core`), so creating an engine
+ * with the same URI then loads it from the cache. For exact control over the
+ * file, give its commit and path, e.g. `hf://org/repo@<commit>/<path>`, or use
+ * a plain URL.
  */
 export async function prefetchModel(
     model: string|ModelSource,

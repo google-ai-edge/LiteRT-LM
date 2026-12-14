@@ -557,8 +557,7 @@ export async function addRemoteModelFromInput(
     customModel = builtIn;
   } else {
     try {
-      customModel = await state.modelLoader.addRemoteModel(
-          text, state.settings.textBackend);
+      customModel = await state.modelLoader.addRemoteModel(text);
     } catch {
       return false;
     }

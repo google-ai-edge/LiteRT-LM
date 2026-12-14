@@ -28,9 +28,9 @@ export interface EmbeddingEngineConfig extends ModelLoadSettings {
    */
   model: ModelInput;
   /**
-   * Backend for the text encoder and embedder. Defaults to `Backend.GPU`. For
-   * a model loaded from a `hf://` URI, it also chooses the model file, and the
-   * model must use it if it's set (see `ModelInput`).
+   * Backend for the text encoder and embedder. Defaults to `Backend.GPU`. It
+   * doesn't affect which file a `hf://` URI loads, but if it's set, that file
+   * must run on it (see `ModelInput`).
    */
   backend?: Backend;
   /**

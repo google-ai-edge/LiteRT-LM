@@ -15,20 +15,24 @@
  */
 
 import {setCacheEnvironmentForTesting} from './model_cache/environment.js';
-import {resolveHuggingFaceSource} from './model_cache/hugging_face_selection.js';
+import {resolveHuggingFaceSource, selectModelFile} from './model_cache/hugging_face_selection.js';
 import {getCacheKey, HuggingFaceFile, ResolvedHuggingFaceModel} from './model_cache/index.js';
-import {checkModelBackend, resolveModel, resolveModelInput, selectModelFile} from './model_input.js';
+import {checkModelBackend, findModelFileForBackend, resolveModel, resolveModelInput} from './model_input.js';
 import {Backend} from './wasm_binding_types.js';
 
 function files(...paths: string[]): HuggingFaceFile[] {
   return paths.map(path => ({path, size: 1}));
 }
 
-describe('selectModelFile', () => {
+// The file chosen by default (no backend), and the file suggested for a
+// backend when the default one doesn't run on it.
+describe('model file selection', () => {
   function select(
       paths: string[], backend: Backend|undefined,
       repo = 'org/repo'): string|undefined {
-    return selectModelFile(files(...paths), repo, backend)?.file.path;
+    return backend === undefined ?
+        selectModelFile(files(...paths), repo)?.file.path :
+        findModelFileForBackend(files(...paths), repo, backend)?.path;
   }
 
   it('uses the only model file for any backend but GPU_ARTISAN', () => {
@@ -133,7 +137,7 @@ describe('selectModelFile', () => {
         files(
             'name_int8.litertlm', 'name-gpu.litertlm', 'name_int4.litertlm',
             'model.litertlm'),
-        'org/repo', Backend.GPU);
+        'org/repo', {filter: file => !file.path.endsWith('-gpu.litertlm')});
 
     expect(choice?.file.path).toBe('model.litertlm');
     expect(choice?.others.map(file => file.path)).toEqual([
@@ -234,25 +238,27 @@ describe('resolveModelInput', () => {
 
   it('resolves a hf:// URI to a download at the current commit', async () => {
     const {model, huggingFace} =
-        await resolveModelInput('hf://org/repo', Backend.GPU);
+        await resolveModelInput('hf://org/repo', undefined);
 
     expect(model).toEqual({
-      url: `https://huggingface.co/org/repo/resolve/${COMMIT}/model.litertlm`,
-      size: 1000,
-      sha256: SHA256,
+      url: `https://huggingface.co/org/repo/resolve/${
+          COMMIT}/model-gpu.litertlm`,
+      size: 2000,
+      sha256: GPU_SHA256,
     });
     expect(huggingFace).toEqual(jasmine.objectContaining({
       repo: 'org/repo',
       revision: 'main',
       commit: COMMIT,
-      path: 'model.litertlm',
+      path: 'model-gpu.litertlm',
     }));
     // Other orgs' models are never looked up on a web branch.
     expect(requestedUrls()).toEqual([revisionUrl('org/repo', 'main')]);
   });
 
-  it('chooses the file by backend', async () => {
-    for (const backend of [Backend.GPU_ARTISAN, undefined]) {
+  it('chooses the same file whatever the backend', async () => {
+    for (const backend of
+             [Backend.GPU_ARTISAN, Backend.GPU, Backend.CPU, undefined]) {
       const {model} = await resolveModelInput('hf://org/repo', backend);
 
       expect(model).toEqual(jasmine.objectContaining({
@@ -344,32 +350,54 @@ describe('resolveModelInput', () => {
         'hf://litert-community/repo@web/a_int8.litertlm');
   });
 
-  it('checks the backend of a hf:// model', async () => {
+  it('names the file to load if the default one does not run on the backend',
+     async () => {
+       const {checkBackend} =
+           await resolveModelInput('hf://org/repo', Backend.CPU);
+
+       expect(() => {
+         checkBackend(Backend.CPU);
+       }).not.toThrow();
+       expect(() => {
+         checkBackend(Backend.GPU_ARTISAN);
+       })
+           .toThrowError(
+               'model-gpu.litertlm only runs on WebGPU. To run on CPU, or to ' +
+               'switch between CPU and GPU, load ' +
+               'hf://org/repo@main/model.litertlm instead.');
+     });
+
+  it('says to give a path if no file runs on the backend', async () => {
+    routes.set(revisionUrl('org/repo', 'main'), () => json({
+      sha: COMMIT,
+      siblings: [lfsFile('model-gpu.litertlm', 2000, GPU_SHA256)],
+    }));
     const {checkBackend} =
-        await resolveModelInput('hf://org/repo', Backend.GPU);
+        await resolveModelInput('hf://org/repo', Backend.CPU);
 
     expect(() => {
-      checkBackend(Backend.GPU);
-    }).not.toThrow();
-    expect(() => {
       checkBackend(Backend.GPU_ARTISAN);
-    }).toThrowError(/is a Backend.GPU_ARTISAN model, but Backend.GPU was/);
+    })
+        .toThrowError(
+            'model-gpu.litertlm only runs on WebGPU. To run on CPU, load a ' +
+            'model file for it by giving its path in the URI, e.g. ' +
+            'hf://org/repo@main/<file>.litertlm, or leave `backend` unset.');
   });
 
   it('throws before downloading if no file matches', async () => {
     routes.set(revisionUrl('org/repo', 'main'), () => json({
       sha: COMMIT,
       siblings: [
-        {rfilename: 'a-gpu.litertlm', size: 1},
+        {rfilename: 'a-web.litertlm', size: 1},
         {rfilename: 'a_intel_LNL.litertlm', size: 1},
       ],
     }));
 
     await expectAsync(resolveModelInput('hf://org/repo', Backend.GPU))
         .toBeRejectedWithError(
-            'hf://org/repo@main has no suitable model file for Backend.GPU. ' +
-            'Add one of a-gpu.litertlm, a_intel_LNL.litertlm to the URI, ' +
-            'e.g. hf://org/repo@main/a-gpu.litertlm');
+            'hf://org/repo@main has no suitable model file. ' +
+            'Add one of a-web.litertlm, a_intel_LNL.litertlm to the URI, ' +
+            'e.g. hf://org/repo@main/a-web.litertlm');
     expect(requestedUrls()).toEqual([revisionUrl('org/repo', 'main')]);
   });
 
@@ -415,9 +443,8 @@ describe('resolveModelInput', () => {
   });
 
   describe('resolveModel', () => {
-    it('resolves a hf:// URI for a backend', async () => {
-      const resolved =
-          await resolveModel('hf://org/repo', {backend: Backend.GPU_ARTISAN});
+    it('resolves a hf:// URI to the default file', async () => {
+      const resolved = await resolveModel('hf://org/repo');
 
       expect(resolved).toEqual({
         model: {
@@ -433,12 +460,6 @@ describe('resolveModelInput', () => {
           path: 'model-gpu.litertlm',
         }),
       });
-    });
-
-    it('chooses the file like Engine.create() without a backend', async () => {
-      const {huggingFace} = await resolveModel('hf://org/repo');
-
-      expect(huggingFace?.path).toBe('model-gpu.litertlm');
     });
 
     it('passes the signal to the requests', async () => {
@@ -492,13 +513,48 @@ describe('checkModelBackend', () => {
     }).not.toThrow();
   });
 
-  it('rejects a different backend', () => {
+  it('rejects a different backend, naming a file that runs on it', () => {
+    expect(() => {
+      checkModelBackend(
+          huggingFace, Backend.GPU, Backend.GPU_ARTISAN,
+          files('m.litertlm', 'm_int4.litertlm'));
+    })
+        .toThrowError(
+            'm.litertlm requires Backend.GPU_ARTISAN, not Backend.GPU. Leave ' +
+            '`backend` unset to use it, or load ' +
+            'hf://org/repo@main/m_int4.litertlm to run on Backend.GPU (or to ' +
+            'switch between CPU and GPU).');
+  });
+
+  it('suggests a -gpu.litertlm file for GPU_ARTISAN', () => {
+    expect(() => {
+      checkModelBackend(
+          huggingFace, Backend.GPU_ARTISAN, undefined,
+          files('m.litertlm', 'm-gpu.litertlm'));
+    })
+        .toThrowError(
+            'm.litertlm is not a Backend.GPU_ARTISAN model. To run on ' +
+            'Backend.GPU_ARTISAN, load hf://org/repo@main/m-gpu.litertlm ' +
+            'instead.');
+    expect(() => {
+      checkModelBackend(
+          huggingFace, Backend.GPU_ARTISAN, Backend.CPU,
+          files('m.litertlm', 'm-gpu.litertlm'));
+    })
+        .toThrowError(
+            'm.litertlm is a Backend.CPU model. To run on ' +
+            'Backend.GPU_ARTISAN, load hf://org/repo@main/m-gpu.litertlm ' +
+            'instead.');
+  });
+
+  it('says to give a path without a repo listing', () => {
     expect(() => {
       checkModelBackend(huggingFace, Backend.GPU, Backend.GPU_ARTISAN);
     })
         .toThrowError(
-            'hf://org/repo@main/m.litertlm is a Backend.GPU_ARTISAN model, ' +
-            'but Backend.GPU was requested. Choose another file, or leave ' +
-            '`backend` unset to use the model\'s backend.');
+            'm.litertlm requires Backend.GPU_ARTISAN, not Backend.GPU. Leave ' +
+            '`backend` unset to use it, or load a Backend.GPU model file by ' +
+            'giving its path in the URI, e.g. ' +
+            'hf://org/repo@main/<file>.litertlm.');
   });
 });

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {isGpuModelFile, type ModelFileChoice, type ModelFileSelectionOptions, resolveHuggingFaceSource, selectModelFile as selectDefaultModelFile} from './model_cache/hugging_face_selection.js';
+import {isGpuModelFile, resolveHuggingFaceSource, selectModelFile} from './model_cache/hugging_face_selection.js';
 import {HuggingFaceFile, ModelSource, ResolvedHuggingFaceModel, toHuggingFaceUri} from './model_cache/index.js';
 import {Backend} from './wasm_binding_types.js';
 
@@ -23,21 +23,20 @@ import {Backend} from './wasm_binding_types.js';
  *
  * A `hf://<org>/<repo>[@<revision>][/<path>]` URI loads a model from the
  * Hugging Face Hub. Without a path, the file is chosen from the `.litertlm`
- * files at the top level of the repo by the engine's `backend`:
+ * files at the top level of the repo, whatever the engine's `backend` is: a
+ * `-gpu.litertlm` file if there is one, else any other. Hardware-specific
+ * files (e.g. for NPUs) are never chosen. If more than one file matches, the
+ * first is chosen of: the one matching a `-gpu.litertlm` file, the one named
+ * after the repo, `model.litertlm`, an int4 model, and then the shortest
+ * name. A warning lists the others, which can be chosen by giving their path
+ * in the URI. If no file matches, creating the engine fails before anything is
+ * downloaded. `prefetchModel()` from `@litert-lm/core/model-cache` chooses the
+ * same file, so a model it caches is then loaded from the cache.
  *
- * - `Backend.GPU_ARTISAN`: a `-gpu.litertlm` file.
- * - Any other backend: a `.litertlm` file other than `-gpu.litertlm`.
- * - No backend: a `-gpu.litertlm` file if there is one, else any other.
- *
- * Hardware-specific files (e.g. for NPUs) are never chosen. If more than one
- * file matches, the first is chosen of: the one matching a `-gpu.litertlm`
- * file, the one named after the repo, `model.litertlm`, an int4 model, and
- * then the shortest name. A warning lists the others, which can be chosen by
- * giving their path in the URI. If no file matches, creating the engine fails
- * before anything is downloaded. `prefetchModel()` from
- * `@litert-lm/core/model-cache` chooses the same file as no backend does, so
- * a model it caches is then loaded from the cache by an engine created with
- * the same URI and no backend.
+ * If a `backend` is given and the chosen file doesn't run on it (a
+ * `-gpu.litertlm` file only runs on WebGPU, with `Backend.GPU_ARTISAN`),
+ * creating the engine fails with an error that names a file in the repo that
+ * does, if there is one.
  *
  * For exact control over the file, give its commit and path, e.g.
  * `hf://org/repo@<commit>/<path>`, or use a plain URL.
@@ -71,11 +70,6 @@ export declare interface ResolvedModelInput {
 
 /** Options for `resolveModel()`. */
 export declare interface ResolveModelOptions {
-  /**
-   * The backend the model will be loaded with. For a `hf://` URI without a
-   * path, it chooses the file like `Engine.create()` does (see `ModelInput`).
-   */
-  backend?: Backend;
   /** Aborts resolving. */
   signal?: AbortSignal;
 }
@@ -93,7 +87,7 @@ export async function resolveModel(
     model: ModelInput, options: ResolveModelOptions = {}):
     Promise<ResolvedModelInput> {
   const {model: resolved, huggingFace} =
-      await resolveModelInput(model, options.backend, options.signal);
+      await resolveModelInput(model, undefined, options.signal);
   return huggingFace ? {model: resolved, huggingFace} : {model: resolved};
 }
 
@@ -104,13 +98,14 @@ export declare interface EngineModelInput extends ResolvedModelInput {
    * the model's header. Throws if the model came from a `hf://` URI and isn't
    * for the requested backend (see `checkModelBackend()`).
    */
-  checkBackend: (resolvedBackend: Backend) => void;
+  checkBackend: (resolvedBackend: Backend|undefined) => void;
 }
 
 /**
- * Resolves a `hf://` URI in a model input to a download URL for the file
- * chosen by `backend`, which is the backend the user asked for, if any. Other
- * inputs are returned unchanged.
+ * Resolves a `hf://` URI in a model input to a download URL for the default
+ * file (see `ModelInput`). Other inputs are returned unchanged. `backend` is
+ * the backend the user asked for, if any, which `checkBackend` checks the
+ * model against.
  *
  * This makes network requests for `hf://` URIs, but doesn't use Wasm.
  */
@@ -124,57 +119,88 @@ export async function resolveModelInput(
   if (!source?.url.startsWith('hf://')) {
     return {model, checkBackend: () => {}};
   }
-  const {source: resolved, huggingFace} = await resolveHuggingFaceSource(
-      source, {...getBackendFileSelection(backend), signal});
+  const {source: resolved, huggingFace, files} =
+      await resolveHuggingFaceSource(source, {signal});
   return {
     model: resolved,
     huggingFace,
     checkBackend: resolvedBackend => {
-      checkModelBackend(huggingFace, backend, resolvedBackend);
+      checkModelBackend(huggingFace, backend, resolvedBackend, files);
     },
   };
 }
 
 /**
- * Returns how to choose a `hf://` model file for a backend: a `-gpu.litertlm`
- * file for `Backend.GPU_ARTISAN`, and any other model file for other backends.
- * Without a backend, the default selection is used, which `prefetchModel()`
- * also uses.
+ * Returns the model file in a Hugging Face repo that runs on a backend, to
+ * suggest when the default file doesn't: a `-gpu.litertlm` file for
+ * `Backend.GPU_ARTISAN`, and any other model file for other backends. Returns
+ * undefined if there's none.
  */
-function getBackendFileSelection(backend: Backend|undefined):
-    ModelFileSelectionOptions {
-  if (backend === undefined) return {};
-  const gpu = backend === Backend.GPU_ARTISAN;
-  return {
-    filter: file => isGpuModelFile(file.path) === gpu,
-    filterDescription: getBackendName(backend),
-  };
-}
-
-/**
- * Chooses the model file for a backend from the files at the top level of a
- * Hugging Face repo, as described in `ModelInput`. Returns undefined if no
- * file matches.
- */
-export function selectModelFile(
+export function findModelFileForBackend(
     files: HuggingFaceFile[], repo: string,
-    backend: Backend|undefined): ModelFileChoice|undefined {
-  return selectDefaultModelFile(files, repo, getBackendFileSelection(backend));
+    backend: Backend): HuggingFaceFile|undefined {
+  const gpu = backend === Backend.GPU_ARTISAN;
+  return selectModelFile(
+             files, repo, {filter: file => isGpuModelFile(file.path) === gpu})
+      ?.file;
 }
 
 /**
  * Throws if a model loaded from a `hf://` URI resolved to a different backend
  * than the one the user asked for. An explicit backend is binding, so that a
  * model file meant for another backend isn't silently used instead.
+ *
+ * @param files The files at the top level of the repo, if the file was chosen
+ *     from them. The error suggests the one that runs on `requested`.
  */
 export function checkModelBackend(
     huggingFace: ResolvedHuggingFaceModel, requested: Backend|undefined,
-    resolved: Backend): void {
+    resolved: Backend|undefined, files?: HuggingFaceFile[]): void {
   if (requested === undefined || requested === resolved) return;
+  const {repo, revision, path} = huggingFace;
+  const fileName = path.slice(path.lastIndexOf('/') + 1);
+  const artisanVsGpu =
+      resolved === Backend.GPU_ARTISAN && requested === Backend.GPU;
+  const problem = artisanVsGpu ?
+      `${fileName} requires Backend.GPU_ARTISAN, not Backend.GPU.` :
+      resolved === Backend.GPU_ARTISAN ?
+      `${fileName} only runs on WebGPU.` :
+      resolved === undefined ?
+      `${fileName} is not a ${getBackendName(requested)} model.` :
+      `${fileName} is a ${getBackendName(resolved)} model.`;
+  const target = artisanVsGpu ? 'Backend.GPU' : getBackendLabel(requested);
+  const found = files && findModelFileForBackend(files, repo, requested);
+  const alternative = found?.path === path ? undefined : found;
+  if (alternative) {
+    const uri = toHuggingFaceUri({repo, revision, path: alternative.path});
+    if (artisanVsGpu) {
+      throw new Error(
+          `${problem} Leave \`backend\` unset to use it, or load ${uri} to ` +
+          'run on Backend.GPU (or to switch between CPU and GPU).');
+    }
+    const choice = isGpuModelFile(alternative.path) ?
+        `To run on ${target}` :
+        `To run on ${target}, or to switch between CPU and GPU`;
+    throw new Error(`${problem} ${choice}, load ${uri} instead.`);
+  }
+  const repoUri = toHuggingFaceUri({repo, revision});
+  if (artisanVsGpu) {
+    throw new Error(
+        `${problem} Leave \`backend\` unset to use it, or load a ` +
+        'Backend.GPU model file by giving its path in the URI, e.g. ' +
+        `${repoUri}/<file>.litertlm.`);
+  }
   throw new Error(
-      `${toHuggingFaceUri(huggingFace)} is a ${getBackendName(resolved)} ` +
-      `model, but ${getBackendName(requested)} was requested. Choose ` +
-      'another file, or leave `backend` unset to use the model\'s backend.');
+      `${problem} To run on ${target}, load a model file for it by giving ` +
+      `its path in the URI, e.g. ${repoUri}/<file>.litertlm, or leave ` +
+      '`backend` unset.');
+}
+
+/** Returns a backend's name for messages, e.g. 'CPU'. */
+function getBackendLabel(backend: Backend): string {
+  return backend === Backend.CPU ? 'CPU' :
+      backend === Backend.GPU    ? 'GPU' :
+                                   getBackendName(backend);
 }
 
 /** Returns a backend's name, e.g. 'Backend.GPU'. */

@@ -104,9 +104,13 @@ await engine.close();
 ### Load Models from Hugging Face
 
 A `hf://<org>/<repo>[@<revision>][/<path>]` URI loads a model from the Hugging
-Face Hub. Without a path, LiteRT-LM chooses the model file in the repo for the
-engine's backend. If several files match, it loads one and logs a warning that
-lists the others, which you can load by giving their path:
+Face Hub. Without a path, LiteRT-LM loads the repo's default model file, the
+same whatever the engine's backend is: its `-gpu.litertlm` file if it has one,
+which runs on WebGPU, and otherwise its other model file. If several files
+match, it loads one and logs a warning that lists the others, which you can
+load by giving their path. If you set a `backend` that the default file
+doesn't run on, creating the engine fails with an error that names the file to
+load instead:
 
 ```ts
 // The repo's web model file.
@@ -117,7 +121,9 @@ model: 'hf://litert-community/gemma-4-E4B-it-litert-lm@main/gemma-4-E4B-it-gpu.l
 ```
 
 The revision is resolved to its current commit before anything is downloaded,
-so the file that's downloaded always matches its SHA-256.
+so the file that's downloaded always matches its SHA-256. For exact control,
+give the commit and the path (`hf://<org>/<repo>@<commit>/<path>`), or use a
+plain URL.
 
 ### Gated Models
 

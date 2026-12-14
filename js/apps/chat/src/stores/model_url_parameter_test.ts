@@ -127,7 +127,7 @@ describe('loadModelFromUrl', () => {
     expect(modelLoader.loadModelWeights).not.toHaveBeenCalled();
   });
 
-  it('passes cpu backend to addRemoteModel when textBackend is cpu and preserves cpu for standard .litertlm',
+  it('preserves cpu textBackend for standard .litertlm without backend-specific resolution',
      async () => {
        settings.textBackend = 'cpu';
 
@@ -135,7 +135,7 @@ describe('loadModelFromUrl', () => {
        await flush();
 
        expect(modelLoader.addRemoteModel)
-           .toHaveBeenCalledOnceWith('hf://litert-community/SmolLM3-3B', 'cpu');
+           .toHaveBeenCalledOnceWith('hf://litert-community/SmolLM3-3B');
        expect(settings.textBackend).toBe('cpu');
        expect(modelLoader.loadModelWeights)
            .toHaveBeenCalledOnceWith(
@@ -194,7 +194,7 @@ describe('loadModelFromUrl', () => {
        await flush();
 
        expect(modelLoader.addRemoteModel)
-           .toHaveBeenCalledOnceWith('hf://org/custom-gpu-model', 'cpu');
+           .toHaveBeenCalledOnceWith('hf://org/custom-gpu-model');
        expect(settings.customModels).toEqual([gpuOnlyModel]);
        expect(settings.textBackend).toBe('gpu');
        expect(modelLoader.loadModelWeights)

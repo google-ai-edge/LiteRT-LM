@@ -124,7 +124,7 @@ describe('Engine with a hf:// model', () => {
     });
   }
 
-  it('loads the file for the backend', async () => {
+  it('loads the file given by path for a backend', async () => {
     skipUnlessAvailable(/* needsWebGpu= */ false);
     repoFiles = new Map([
       ['model.litertlm', CPU_MODEL_PATH],
@@ -132,14 +132,13 @@ describe('Engine with a hf:// model', () => {
     ]);
 
     const engine = await Engine.create({
-      model: 'hf://org/repo',
+      model: 'hf://org/repo@main/model.litertlm',
       backend: Backend.CPU,
       maxNumTokens: 128,
     });
     await engine.close();
 
     expect(downloads).toEqual(['model.litertlm']);
-    expect(engine.settings.model).toBe('hf://org/repo');
     expect(engine.settings.backend).toBe(Backend.CPU);
   });
 
@@ -161,10 +160,52 @@ describe('Engine with a hf:// model', () => {
     expect(engine.settings.backend).toBe(Backend.GPU_ARTISAN);
   });
 
-  it('rejects a model for a different backend than the one requested',
+  it('names the file to load if the default does not run on CPU', async () => {
+    skipUnlessAvailable(/* needsWebGpu= */ false);
+    repoFiles = new Map([
+      ['model.litertlm', CPU_MODEL_PATH],
+      ['model-gpu.litertlm', GPU_ARTISAN_MODEL_PATH],
+    ]);
+
+    await expectAsync(Engine.create({
+      model: 'hf://org/repo',
+      backend: Backend.CPU,
+      maxNumTokens: 128,
+    }))
+        .toBeRejectedWithError(
+            'model-gpu.litertlm only runs on WebGPU. To run on CPU, or to ' +
+            'switch between CPU and GPU, load ' +
+            'hf://org/repo@main/model.litertlm instead.');
+    // The download is stopped once the model's header has been read.
+    expect(downloadCancelled).toBeTrue();
+  });
+
+  it('names the file to load if the default does not run on the backend',
      async () => {
        // Requesting Backend.GPU sets up WebGPU before the model's header is
        // read.
+       skipUnlessAvailable(/* needsWebGpu= */ true);
+       repoFiles = new Map([
+         ['model.litertlm', CPU_MODEL_PATH],
+         ['model-gpu.litertlm', GPU_ARTISAN_MODEL_PATH],
+       ]);
+
+       await expectAsync(Engine.create({
+         model: 'hf://org/repo',
+         backend: Backend.GPU,
+         maxNumTokens: 128,
+       }))
+           .toBeRejectedWithError(
+               'model-gpu.litertlm requires Backend.GPU_ARTISAN, not ' +
+               'Backend.GPU. Leave `backend` unset to use it, or load ' +
+               'hf://org/repo@main/model.litertlm to run on Backend.GPU (or ' +
+               'to switch between CPU and GPU).');
+       // The download is stopped once the model's header has been read.
+       expect(downloadCancelled).toBeTrue();
+     });
+
+  it('says to give a path if no file in the repo runs on the backend',
+     async () => {
        skipUnlessAvailable(/* needsWebGpu= */ true);
        repoFiles = new Map([['model.litertlm', GPU_ARTISAN_MODEL_PATH]]);
 
@@ -174,20 +215,19 @@ describe('Engine with a hf:// model', () => {
          maxNumTokens: 128,
        }))
            .toBeRejectedWithError(
-               'hf://org/repo@main/model.litertlm is a Backend.GPU_ARTISAN ' +
-               'model, but Backend.GPU was requested. Choose another file, ' +
-               'or leave `backend` unset to use the model\'s backend.');
-       // The download is stopped once the model's header has been read.
-       expect(downloadCancelled).toBeTrue();
+               'model.litertlm requires Backend.GPU_ARTISAN, not ' +
+               'Backend.GPU. Leave `backend` unset to use it, or load a ' +
+               'Backend.GPU model file by giving its path in the URI, e.g. ' +
+               'hf://org/repo@main/<file>.litertlm.');
      });
 
   it('fails before downloading if no file matches', async () => {
-    repoFiles = new Map([['model-gpu.litertlm', GPU_ARTISAN_MODEL_PATH]]);
+    repoFiles = new Map([['model_npu.litertlm', GPU_ARTISAN_MODEL_PATH]]);
 
     await expectAsync(Engine.create({
       model: 'hf://org/repo',
       backend: Backend.CPU,
-    })).toBeRejectedWithError(/has no suitable model file for Backend.CPU/);
+    })).toBeRejectedWithError(/has no suitable model file/);
     expect(downloads).toEqual([]);
   });
 });

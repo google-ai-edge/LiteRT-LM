@@ -17,10 +17,9 @@
 import {ActivationDataType, Backend, Engine, type EngineConfig, getOrLoadGlobalLiteRtLm, GpuArtisanConfig, KvCacheType, type ModelInput, resolveModel, SpeculativeDecodingMode} from '@litert-lm/core';
 
 import {teeStream} from '../tee_stream.js';
-
 import {LocalDirectoryService} from './local_directory_service.js';
 import {parseModelReference} from './model_reference.js';
-import {CPU_TEXT_WASM_WARNING_LABEL, CustomModel, DEFAULT_EXPERIMENTAL_CONFIG, DEFAULT_MODEL_CONFIG, EXPERIMENTAL_SETTING_KEYS, formatCachedBytes, getModalityConfigs, getModelKey, LEGACY_MODEL_PATHS, MODALITIES, ModalityBackend, ModalityConfig, type ModelLists, MODELS, ModelSettings} from './settings_store.js';
+import {CPU_TEXT_WASM_WARNING_LABEL, CustomModel, DEFAULT_EXPERIMENTAL_CONFIG, DEFAULT_MODEL_CONFIG, EXPERIMENTAL_SETTING_KEYS, formatCachedBytes, getModalityConfigs, getModelKey, LEGACY_MODEL_PATHS, MODALITIES, ModalityConfig, type ModelLists, MODELS, ModelSettings} from './settings_store.js';
 
 export {getModelKey};
 
@@ -239,23 +238,6 @@ const BUILT_IN_HF_MODELS = new Map(MODELS.map(m => [m.path, m]));
 const HF_RESOLVE_URL_PATTERN =
     /^https:\/\/huggingface\.co\/([^/]+\/[^/]+)\/resolve\/[^/]+\/([^/?#]+)$/;
 
-/**
- * Infers which `hf://` backend slot (`'gpu'` or `'cpu'`) a cached Hugging Face
- * file belongs to for a built-in model.
- *
- * Built-in repos whose default filename ends in `-gpu.litertlm` map
- * `-gpu.litertlm` to `'gpu'` and plain `.litertlm` to `'cpu'`. Built-in repos
- * whose default file is a plain `.litertlm` map plain `.litertlm` to `'gpu'` so
- * offline `getCacheUrl(path, 'gpu')` / `resolveModelUrl` finds it.
- */
-export function inferBuiltInHfBackendSlot(
-    builtInFilename: string, cachedFilename: string): ModalityBackend {
-  if (/-gpu\.litertlm$/i.test(builtInFilename)) {
-    return /-gpu\.litertlm$/i.test(cachedFilename) ? 'gpu' : 'cpu';
-  }
-  return 'gpu';
-}
-
 function safeDecodeUriComponent(raw: string): string {
   try {
     return decodeURIComponent(raw);
@@ -418,8 +400,7 @@ export class ModelLoaderService {
       const initialStoredHfUrls = {...this.getHfModelUrls()};
       // hf:// models are cached under the URL they were loaded from.
       const hfModels = new Map(
-          Object.entries(initialStoredHfUrls)
-              .map(([uri, url]) => [url, uri.replace(/#backend=cpu$/, '')]));
+          Object.entries(initialStoredHfUrls).map(([uri, url]) => [url, uri]));
 
       for (const request of keys) {
         if (LEGACY_MODEL_PATHS.has(request.url)) {
@@ -436,10 +417,8 @@ export class ModelLoaderService {
           const builtInModel =
               candidateUri ? BUILT_IN_HF_MODELS.get(candidateUri) : undefined;
           if (candidateUri && builtInModel && /\.litertlm$/i.test(filePart)) {
-            const slot =
-                inferBuiltInHfBackendSlot(builtInModel.filename, filePart);
-            const slotKey = this.getHfStorageKey(candidateUri, slot);
-            const initialCurrentUrl = initialStoredHfUrls[slotKey];
+            const storageKey = getModelKey(candidateUri);
+            const initialCurrentUrl = initialStoredHfUrls[storageKey];
             if (initialCurrentUrl && initialCurrentUrl !== request.url &&
                 cachedUrlSet.has(initialCurrentUrl)) {
               // Superseded revision of a built-in hf:// model whose current
@@ -447,7 +426,7 @@ export class ModelLoaderService {
               await cache.delete(request);
               continue;
             }
-            this.setHfModelUrl(candidateUri, request.url, slot);
+            this.setHfModelUrl(candidateUri, request.url);
             mappedHfUri = candidateUri;
           }
         }
@@ -457,7 +436,6 @@ export class ModelLoaderService {
           const contentLength = response.headers.get('content-length');
           const size = contentLength ? Number(contentLength) :
                                        (await response.blob()).size;
-          // A model's GPU and CPU variants share a key, so add up their sizes.
           newCachedModels.set(key, (newCachedModels.get(key) ?? 0) + size);
         }
       }
@@ -508,19 +486,13 @@ export class ModelLoaderService {
 
     try {
       const cache = await window.caches.open('litertlm-models');
-      const gpuUrl = this.getCacheUrl(modelPath, 'gpu');
-      const cpuHfUrl = modelPath.startsWith('hf://') ?
-          this.getHfModelUrls()[this.getHfStorageKey(modelPath, 'cpu')] :
-          undefined;
-      let deletedGpu = await cache.delete(gpuUrl);
+      const cacheUrl = this.getCacheUrl(modelPath);
+      let deleted = await cache.delete(cacheUrl);
       const normalizedKey = getModelKey(modelPath);
-      if (!deletedGpu && !modelPath.startsWith('hf://') &&
-          normalizedKey !== gpuUrl) {
-        deletedGpu = await cache.delete(normalizedKey);
+      if (!deleted && !modelPath.startsWith('hf://') &&
+          normalizedKey !== cacheUrl) {
+        deleted = await cache.delete(normalizedKey);
       }
-      const deletedCpu =
-          cpuHfUrl && cpuHfUrl !== gpuUrl ? await cache.delete(cpuHfUrl) : false;
-      const deleted = deletedGpu || deletedCpu;
       if (deleted) {
         if (modelPath.startsWith('hf://')) {
           this.deleteHfModelUrls(modelPath);
@@ -600,8 +572,6 @@ export class ModelLoaderService {
     const modelPath = settings.selectedModelPath;
     const modelFilename = modelPath.split('/').pop() || modelPath;
     const modelKey = getModelKey(modelPath);
-    const modalities = getModalityConfigs(settings);
-    const textBackend = modalities.text.backend;
 
     this.isModelLoading = true;
     this.isDownloadAborted = false;
@@ -665,7 +635,7 @@ export class ModelLoaderService {
           throw new Error(
               'Local model file not found in cache. Please re-upload the file.');
         } else {
-          const modelUrl = await this.resolveModelUrl(modelPath, textBackend);
+          const modelUrl = await this.resolveModelUrl(modelPath);
           this.downloadProgresses.set(modelKey, 0);
           this.downloadSpeeds.set(modelKey, '0 MB / 0 MB');
           this.updateCallback();
@@ -689,12 +659,11 @@ export class ModelLoaderService {
         }
       } else {
         const cache = await window.caches.open('litertlm-models');
-        const hfStorageKey = this.getHfStorageKey(modelPath, textBackend);
-        const previousUrl = this.getHfModelUrls()[hfStorageKey];
-        const modelUrl = await this.resolveModelUrl(modelPath, textBackend);
+        const previousUrl = this.getHfModelUrls()[modelKey];
+        const modelUrl = await this.resolveModelUrl(modelPath);
         const cachedResponse = await cache.match(modelUrl);
         if (cachedResponse) {
-          this.setHfModelUrl(modelPath, modelUrl, textBackend);
+          this.setHfModelUrl(modelPath, modelUrl);
         }
 
         this.downloadProgresses.set(modelKey, 0);
@@ -746,7 +715,7 @@ export class ModelLoaderService {
           const fetchAbortController = abortController;
           void cache.put(modelUrl, cacheResponse)
               .then(async () => {
-                this.setHfModelUrl(modelPath, modelUrl, textBackend);
+                this.setHfModelUrl(modelPath, modelUrl);
                 if (previousUrl && previousUrl !== modelUrl) {
                   // The hf:// model's previous file, which it was updated from.
                   await cache.delete(previousUrl);
@@ -861,9 +830,7 @@ export class ModelLoaderService {
    * now, so it keeps loading the same file (from the cache, once downloaded)
    * until it's added again.
    */
-  async addRemoteModel(
-      text: string,
-      textBackend: ModalityBackend = 'gpu'): Promise<CustomModel> {
+  async addRemoteModel(text: string): Promise<CustomModel> {
     try {
       const reference = parseModelReference(text);
       if (!reference) {
@@ -871,7 +838,7 @@ export class ModelLoaderService {
             `"${text.trim()}" isn't a URL or a Hugging Face repo (org/repo)`);
       }
       this.updateStatus(`Looking up ${reference}...`);
-      const {huggingFace} = await this.resolveFor(reference, textBackend);
+      const {huggingFace} = await this.resolve(reference);
       let model: CustomModel;
       if (huggingFace) {
         const {repo, path, source} = huggingFace;
@@ -911,13 +878,12 @@ export class ModelLoaderService {
    * offline, the URL it was last loaded from is used, so that it still loads
    * from the cache.
    */
-  private async resolveModelUrl(
-      modelPath: string, textBackend: ModalityBackend = 'gpu'): Promise<string> {
+  private async resolveModelUrl(modelPath: string): Promise<string> {
     if (!modelPath.startsWith('hf://')) return modelPath;
     this.updateStatus(`Looking up ${modelPath}...`);
-    const storageKey = this.getHfStorageKey(modelPath, textBackend);
+    const storageKey = getModelKey(modelPath);
     try {
-      const {huggingFace} = await this.resolveFor(modelPath, textBackend);
+      const {huggingFace} = await this.resolve(modelPath);
       if (huggingFace) return huggingFace.source.url;
     } catch (e) {
       const lastUrl = this.getHfModelUrls()[storageKey];
@@ -929,26 +895,9 @@ export class ModelLoaderService {
     throw new Error(`${modelPath} isn't a Hugging Face model`);
   }
 
-  /** Resolves a model to the file that `textBackend` can run. */
-  private resolveFor(reference: string, textBackend: ModalityBackend) {
-    // Without a backend, resolveModel prefers -gpu.litertlm and falls back to
-    // .litertlm, which Engine.create() also does.
-    return textBackend === 'cpu' ?
-        this.resolve(reference, {backend: Backend.CPU}) :
-        this.resolve(reference);
-  }
-
-  private getHfStorageKey(
-      modelPath: string, textBackend: ModalityBackend = 'gpu'): string {
-    const base = getModelKey(modelPath);
-    return textBackend === 'cpu' ? `${base}#backend=cpu` : base;
-  }
-
   /** Returns the URL a model is cached under. */
-  private getCacheUrl(
-      modelPath: string, textBackend: ModalityBackend = 'gpu'): string {
-    return this.getHfModelUrls()[this.getHfStorageKey(modelPath, textBackend)] ??
-        modelPath;
+  private getCacheUrl(modelPath: string): string {
+    return this.getHfModelUrls()[getModelKey(modelPath)] ?? modelPath;
   }
 
   /** Returns the URLs that `hf://` models were last loaded from. */
@@ -964,19 +913,17 @@ export class ModelLoaderService {
     }
   }
 
-  private setHfModelUrl(
-      modelPath: string, url: string, textBackend: ModalityBackend = 'gpu') {
+  private setHfModelUrl(modelPath: string, url: string) {
     if (!modelPath.startsWith('hf://')) return;
     const urls = this.getHfModelUrls();
-    urls[this.getHfStorageKey(modelPath, textBackend)] = url;
+    urls[getModelKey(modelPath)] = url;
     window.localStorage.setItem(HF_MODEL_URLS_KEY, JSON.stringify(urls));
   }
 
   private deleteHfModelUrls(modelPath: string) {
     if (!modelPath.startsWith('hf://')) return;
     const urls = this.getHfModelUrls();
-    delete urls[this.getHfStorageKey(modelPath, 'gpu')];
-    delete urls[this.getHfStorageKey(modelPath, 'cpu')];
+    delete urls[getModelKey(modelPath)];
     window.localStorage.setItem(HF_MODEL_URLS_KEY, JSON.stringify(urls));
   }
 
