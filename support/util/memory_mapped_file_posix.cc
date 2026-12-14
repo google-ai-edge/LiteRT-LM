@@ -129,13 +129,22 @@ absl::StatusOr<std::unique_ptr<MemoryMappedFile>> MemoryMappedFile::Create(
     length = file_size - offset;
   }
 
+#ifdef __APPLE__
+  const int prot =
+      access == Access::kRead ? PROT_READ : (PROT_READ | PROT_WRITE);
+  const int flags = access == Access::kRead ? MAP_SHARED : MAP_PRIVATE;
+  void* data = mmap(nullptr, length, prot, flags, file, offset);
+#else
   void* data =
       mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE, file, offset);
+#endif
   RET_CHECK_NE(data, MAP_FAILED) << "Failed to map, error: " << strerror(errno);
   RET_CHECK_NE(data, nullptr) << "Failed to map.";
 #ifdef __APPLE__
   // Mark it not needed to avoid unnecessary page loading on MacOS or iOS.
-  if (madvise(data, length, MADV_DONTNEED) != 0) {
+  // Skip MADV_DONTNEED for read-only mappings (e.g., host-mapped GPU weights)
+  // so existing warm page-table entries are not evicted.
+  if (access != Access::kRead && madvise(data, length, MADV_DONTNEED) != 0) {
     ABSL_LOG(WARNING) << "madvise failed: " << strerror(errno);
   }
 #else

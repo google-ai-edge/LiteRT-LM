@@ -62,6 +62,26 @@ TEST(MemoryMappedFile, SucceedsMapping) {
   CheckContents(**file, "foo bar");
 }
 
+TEST(MemoryMappedFile, SucceedsMappingReadOnlyAccess) {
+  size_t offset = MemoryMappedFile::GetOffsetAlignment();
+  auto path = std::filesystem::path(::testing::TempDir()) / "file_ro.txt";
+  std::string file_contents(offset, ' ');
+  file_contents += "foo bar";
+  WriteFile(path.string(), file_contents);
+
+  auto full_file =
+      MemoryMappedFile::Create(path.string(), MemoryMappedFile::Access::kRead);
+  ASSERT_OK(full_file);
+  CheckContents(**full_file, file_contents);
+
+  auto scoped_file = ScopedFile::Open(path.string());
+  ASSERT_OK(scoped_file);
+  auto slice = MemoryMappedFile::Create(scoped_file->file(), offset, 7, "ro",
+                                        MemoryMappedFile::Access::kRead);
+  ASSERT_OK(slice);
+  CheckContents(**slice, "foo bar");
+}
+
 TEST(MemoryMappedFile, SucceedsMappingOpenFile) {
   auto path = std::filesystem::path(::testing::TempDir()) / "file.txt";
   WriteFile(path.string(), "foo bar");
