@@ -15,7 +15,8 @@
  */
 
 import {setCacheEnvironmentForTesting} from './model_cache/environment.js';
-import {HuggingFaceFile, ResolvedHuggingFaceModel} from './model_cache/index.js';
+import {resolveHuggingFaceSource} from './model_cache/hugging_face_selection.js';
+import {getCacheKey, HuggingFaceFile, ResolvedHuggingFaceModel} from './model_cache/index.js';
 import {checkModelBackend, resolveModel, resolveModelInput, selectModelFile} from './model_input.js';
 import {Backend} from './wasm_binding_types.js';
 
@@ -219,6 +220,16 @@ describe('resolveModelInput', () => {
       }).not.toThrow();
     }
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('resolves like prefetchModel() if no backend is given', async () => {
+    for (const uri of ['hf://org/repo', 'hf://litert-community/repo']) {
+      const {model} = await resolveModelInput(uri, undefined);
+      const {source} = await resolveHuggingFaceSource({url: uri});
+
+      expect(model).toEqual(source);
+      expect(getCacheKey(model as typeof source)).toBe(getCacheKey(source));
+    }
   });
 
   it('resolves a hf:// URI to a download at the current commit', async () => {

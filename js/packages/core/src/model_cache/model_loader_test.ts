@@ -1249,4 +1249,54 @@ describe('prefetchModel', () => {
       /No model cache is available/,
     );
   });
+
+  it('stores a hf:// model under the key the engine uses', async () => {
+    const digest = await crypto.subtle.digest('SHA-256', model);
+    const sha256 = Array.from(new Uint8Array(digest), (b) =>
+      b.toString(16).padStart(2, '0'),
+    ).join('');
+    const commit = 'c0ffee'.padEnd(40, '0');
+    const requested: string[] = [];
+    setCacheEnvironmentForTesting({
+      caches,
+      storage: new FakeStorageManager(),
+      locks: new FakeLockManager(),
+      storageBuckets: undefined,
+      fetch: async (url, init) => {
+        requested.push(url);
+        if (url.includes('/api/models/')) {
+          return new Response(
+            JSON.stringify({
+              sha: commit,
+              siblings: [
+                {
+                  rfilename: 'model.litertlm',
+                  lfs: {sha256: 'ab'.repeat(32), size: 1},
+                },
+                {
+                  rfilename: 'model-gpu.litertlm',
+                  lfs: {sha256, size: model.length},
+                },
+              ],
+            }),
+          );
+        }
+        return server.fetch(url, init);
+      },
+      baseUrl: 'https://example.com/',
+    });
+    const cache = createCacheApiModelCache();
+
+    await prefetchModel('hf://org/repo', {cache});
+
+    // The default file, -gpu.litertlm, downloaded from the resolved commit.
+    expect(requested).toContain(
+      `https://huggingface.co/org/repo/resolve/${commit}/model-gpu.litertlm`,
+    );
+    // Cached by the file's SHA-256, which is what a resolved hf:// source is
+    // keyed by.
+    expect(await cache.list!()).toEqual([
+      jasmine.objectContaining({key: sha256, sha256, size: model.length}),
+    ]);
+  });
 });
