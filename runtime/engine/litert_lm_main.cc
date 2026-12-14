@@ -52,6 +52,8 @@
 #include "runtime/engine/shared_flags.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/llm_executor_settings.h"
+#include "runtime/executor/mtp_gating_policy.h"
+#include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/util/status_macros.h"
 
 ABSL_FLAG(std::string, backend, "gpu",
@@ -175,6 +177,21 @@ absl::Status MainHelper(int argc, char** argv) {
     ABSL_RETURN_IF_ERROR(engine_settings.GetMutableMainExecutorSettings()
                              .SetCustomBackendOptionsFromStrings(
                                  absl::GetFlag(FLAGS_custom_backend_options)));
+  }
+  ABSL_ASSIGN_OR_RETURN(
+      const litert::lm::SpeculativeDecodingConfig speculative_config,
+      litert::lm::ParseSpeculativeDecodingFlags());
+  engine_settings.SetSpeculativeDecodingConfig(speculative_config);
+  ABSL_ASSIGN_OR_RETURN(
+      const std::optional<litert::lm::MtpGatingConfig> mtp_gating_config,
+      litert::lm::ParseMtpGatingFlags());
+  if (mtp_gating_config.has_value()) {
+    auto& executor_settings = engine_settings.GetMutableMainExecutorSettings();
+    litert::lm::AdvancedSettings advanced =
+        executor_settings.GetAdvancedSettings().value_or(
+            litert::lm::AdvancedSettings{});
+    advanced.mtp_gating_config = *mtp_gating_config;
+    executor_settings.SetAdvancedSettings(advanced);
   }
 
   // Create the engine.

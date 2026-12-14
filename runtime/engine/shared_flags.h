@@ -27,6 +27,7 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "runtime/executor/executor_settings_base.h"
+#include "runtime/executor/mtp_gating_policy.h"
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/executor/ynnpack_mode.h"
 
@@ -128,6 +129,17 @@ namespace litert::lm {
 // Returns an InvalidArgument error for any other value.
 absl::StatusOr<std::optional<SpeculativeDecodingMode>>
 ParseSpeculativeDecodingFlag(absl::string_view value);
+
+// Parses `--speculative_decoding`, `--enable_speculative_decoding`
+// (deprecated), and `--speculative_lenience` flags into a validated
+// `SpeculativeDecodingConfig`. Returns an InvalidArgument error if
+// `--speculative_decoding` is invalid or `--speculative_lenience` is outside
+// `[0, 1]`.
+absl::StatusOr<SpeculativeDecodingConfig> ParseSpeculativeDecodingFlags();
+
+// Parses `--mtp_gating_*` override flags into a validated `MtpGatingConfig`,
+// or returns `std::nullopt` when no `--mtp_gating_*` override is set.
+absl::StatusOr<std::optional<MtpGatingConfig>> ParseMtpGatingFlags();
 
 // Applies non-empty `--litert_dispatch_lib_dir` and `--litert_compiler_lib_dir`
 // flag values to `executor_settings`.

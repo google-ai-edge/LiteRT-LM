@@ -14,18 +14,22 @@
 
 #include "runtime/engine/shared_flags.h"
 
+#include <cmath>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "absl/flags/flag.h"  // from @com_google_absl
+#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "runtime/executor/executor_settings_base.h"
+#include "runtime/executor/mtp_gating_policy.h"
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/executor/ynnpack_mode.h"
 
@@ -334,6 +338,54 @@ ParseSpeculativeDecodingFlag(absl::string_view value) {
   return absl::InvalidArgumentError(
       absl::StrCat("Invalid --speculative_decoding: \"", value,
                    "\". Expected on, off or adaptive."));
+}
+
+absl::StatusOr<SpeculativeDecodingConfig> ParseSpeculativeDecodingFlags() {
+  ABSL_ASSIGN_OR_RETURN(
+      std::optional<SpeculativeDecodingMode> mode,
+      ParseSpeculativeDecodingFlag(absl::GetFlag(FLAGS_speculative_decoding)));
+  if (absl::GetFlag(FLAGS_enable_speculative_decoding)) {
+    ABSL_LOG(WARNING) << "--enable_speculative_decoding is deprecated; use "
+                         "--speculative_decoding=on instead.";
+    if (!mode.has_value()) {
+      mode = SpeculativeDecodingMode::kOn;
+    }
+  }
+  std::optional<float> lenience;
+  if (const std::optional<double> raw =
+          absl::GetFlag(FLAGS_speculative_lenience);
+      raw.has_value()) {
+    if (!std::isfinite(*raw) || *raw < 0.0 || *raw > 1.0) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Invalid --speculative_lenience: ", *raw,
+                       ". Expected a finite value in [0, 1]."));
+    }
+    lenience = static_cast<float>(*raw);
+  }
+  return SpeculativeDecodingConfig{.mode = mode, .lenience = lenience};
+}
+
+absl::StatusOr<std::optional<MtpGatingConfig>> ParseMtpGatingFlags() {
+  MtpGatingConfig config;
+  bool overridden = false;
+  auto apply = [&overridden](const auto& flag_val, auto& field) {
+    if (flag_val.has_value()) {
+      field = *flag_val;
+      overridden = true;
+    }
+  };
+  apply(absl::GetFlag(FLAGS_mtp_gating_half_life), config.ema_half_life_steps);
+  apply(absl::GetFlag(FLAGS_mtp_gating_deadband), config.deadband);
+  apply(absl::GetFlag(FLAGS_mtp_gating_margin), config.profit_margin);
+  apply(absl::GetFlag(FLAGS_mtp_gating_probe_interval), config.probe_interval);
+  apply(absl::GetFlag(FLAGS_mtp_gating_probe_length), config.probe_length);
+  apply(absl::GetFlag(FLAGS_mtp_gating_forced_switch_period),
+        config.forced_switch_period);
+  if (!overridden) {
+    return std::nullopt;
+  }
+  ABSL_RETURN_IF_ERROR(ValidateMtpGatingConfig(config));
+  return config;
 }
 
 void ApplyLiteRtLibDirFlags(ExecutorSettingsBase& executor_settings) {
