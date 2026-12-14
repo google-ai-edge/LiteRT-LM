@@ -165,6 +165,9 @@ class FakeLlmExecutor : public LlmExecutor {
   }
 
   absl::Status SetCurrentStep(int current_step) override {
+    if (!set_current_step_status_.ok()) {
+      return set_current_step_status_;
+    }
     current_step_ = current_step;
     if (current_step >= prefill_tokens_total_) {
       decode_times_ = current_step - prefill_tokens_total_;
@@ -186,6 +189,11 @@ class FakeLlmExecutor : public LlmExecutor {
 
   // Sets the status to be returned by the Decode function.
   void SetDecodeStatus(const absl::Status& status) { decode_status_ = status; }
+
+  // Sets the status to be returned by the SetCurrentStep function.
+  void SetSetCurrentStepStatus(const absl::Status& status) {
+    set_current_step_status_ = status;
+  }
 
   // Sets the delay before decoding. Useful for testing the cancellation
   // logic. The default value is 0, which means no delay.
@@ -248,6 +256,8 @@ class FakeLlmExecutor : public LlmExecutor {
   absl::Status prefill_status_ = absl::OkStatus();
   // The status to be returned by the Decode function.
   absl::Status decode_status_ = absl::OkStatus();
+  // The status to be returned by the SetCurrentStep function.
+  absl::Status set_current_step_status_ = absl::OkStatus();
 
   // The delay before decoding. Useful for testing the cancellation logic.
   // The default value is 0, which means no delay.
