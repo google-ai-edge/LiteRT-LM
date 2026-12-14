@@ -73,3 +73,20 @@ export function resolveModelUrl(url: string): string {
 export function getCacheKey(source: ModelSource): string {
   return source.cacheKey ?? source.sha256 ?? resolveModelUrl(source.url);
 }
+
+/**
+ * Strips query parameters, fragments, and embedded credentials from `url` so
+ * pre-signed tokens or user parameters are not written to logs or errors.
+ */
+export function redactUrlForLogging(url: string): string {
+  try {
+    const parsed = new URL(url, getCacheEnvironment().baseUrl);
+    parsed.username = '';
+    parsed.password = '';
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.href;
+  } catch {
+    return url.split(/[?#]/)[0];
+  }
+}

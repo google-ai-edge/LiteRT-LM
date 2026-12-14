@@ -22,4 +22,5 @@ export {type CacheApiModelCacheOptions, createCacheApiModelCache, getDefaultMode
 export {type HuggingFaceFile, type HuggingFaceModelRef, type HuggingFaceUri, parseHuggingFaceUri, type ResolvedHuggingFaceModel, resolveHuggingFaceModel, type ResolveHuggingFaceModelOptions, toHuggingFaceUri} from './hugging_face.js';
 export {getModelLockName} from './locks.js';
 export {type CachedModelInfo, type ModelCache, type ModelCachePutOptions} from './model_cache.js';
+export {type CacheWriteResult, type LoadedModel, prefetchModel, type PrefetchModelOptions, withModel, type WithModelOptions, type WithModelResult} from './model_loader.js';
 export {getCacheKey, type ModelLoadProgress, type ModelSource} from './model_source.js';
