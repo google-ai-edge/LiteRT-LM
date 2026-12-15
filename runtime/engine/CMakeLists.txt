@@ -173,6 +173,7 @@ target_include_directories(runtime_engine_shared_flags
 
 target_link_libraries(runtime_engine_shared_flags
   PUBLIC
+    LiteRTLM::Runtime::Executor::MtpGatingPolicy
     LiteRTLM::Runtime::Executor::SpeculativeDecodingMode
     LiteRTLM::Runtime::Executor::YnnpackMode
     LITERTLM_DEPS
@@ -218,6 +219,30 @@ target_link_libraries(runtime_engine_decision_engine
 )
 
 # ==============================================================================
+# LiteRT-LM Main Flags
+# ==============================================================================
+add_litertlm_library(runtime_engine_litert_lm_main_flags STATIC
+  litert_lm_main_flags.cc
+)
+add_library(LiteRTLM::Runtime::Engine::LitertLmMainFlags ALIAS runtime_engine_litert_lm_main_flags)
+
+target_include_directories(runtime_engine_litert_lm_main_flags
+  PUBLIC
+    ${LITERTLM_GENERATED_SRC_DIR}
+    ${LITERTLM_INCLUDE_PATHS}
+)
+
+target_link_libraries(runtime_engine_litert_lm_main_flags
+  PUBLIC
+    LiteRTLM::Runtime::Engine::Settings
+    LiteRTLM::Runtime::Engine::SharedFlags
+    LiteRTLM::Runtime::Executor::LlmExecutorSettings
+    LiteRTLM::Runtime::Executor::MtpGatingPolicy
+    LiteRTLM::Runtime::Executor::SpeculativeDecodingMode
+    LITERTLM_DEPS
+)
+
+# ==============================================================================
 # Folder Facade
 # ==============================================================================
 add_library(runtime_engine_libs INTERFACE)
@@ -233,5 +258,6 @@ target_link_libraries(runtime_engine_libs INTERFACE
   LiteRTLM::Runtime::Engine::EmbeddingEngineSettings
   LiteRTLM::Runtime::Engine::IoTypes
   LiteRTLM::Runtime::Engine::Lib
+  LiteRTLM::Runtime::Engine::LitertLmMainFlags
   LiteRTLM::Runtime::Engine::SharedFlags
 )

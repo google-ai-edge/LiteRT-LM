@@ -50,6 +50,7 @@
 #include "runtime/engine/shared_flags.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/llm_executor_settings.h"
+#include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/proto/litert_lm_metrics.pb.h"
 #include "runtime/util/logging.h"
 #include "runtime/util/metrics_util.h"
@@ -374,11 +375,11 @@ absl::Status MainHelper(int argc, char** argv) {
       GetSuppressTokensConfig(absl::GetFlag(FLAGS_suppress_tokens));
   settings.constraint_regex = absl::GetFlag(FLAGS_constraint_regex);
   settings.use_submodel = absl::GetFlag(FLAGS_use_submodel);
-  ABSL_ASSIGN_OR_RETURN(settings.speculative_decoding_mode,
-                        litert::lm::ParseSpeculativeDecodingFlag(
-                            absl::GetFlag(FLAGS_speculative_decoding)));
-  settings.enable_speculative_decoding =
-      absl::GetFlag(FLAGS_enable_speculative_decoding);
+  ABSL_ASSIGN_OR_RETURN(
+      const litert::lm::SpeculativeDecodingConfig speculative_config,
+      litert::lm::ParseSpeculativeDecodingFlags());
+  settings.speculative_decoding_mode = speculative_config.mode;
+  settings.speculative_lenience = speculative_config.lenience;
   settings.mtp_gating_half_life = absl::GetFlag(FLAGS_mtp_gating_half_life);
   settings.mtp_gating_deadband = absl::GetFlag(FLAGS_mtp_gating_deadband);
   settings.mtp_gating_margin = absl::GetFlag(FLAGS_mtp_gating_margin);
@@ -389,11 +390,6 @@ absl::Status MainHelper(int argc, char** argv) {
   settings.mtp_gating_forced_switch_period =
       absl::GetFlag(FLAGS_mtp_gating_forced_switch_period);
   settings.mtp_num_draft_tokens = absl::GetFlag(FLAGS_mtp_num_draft_tokens);
-  if (const std::optional<double> lenience =
-          absl::GetFlag(FLAGS_speculative_lenience);
-      lenience.has_value()) {
-    settings.speculative_lenience = static_cast<float>(*lenience);
-  }
   settings.sampler_top_k = absl::GetFlag(FLAGS_sampler_top_k);
   settings.sampler_top_p = absl::GetFlag(FLAGS_sampler_top_p);
   settings.sampler_temperature = absl::GetFlag(FLAGS_sampler_temperature);

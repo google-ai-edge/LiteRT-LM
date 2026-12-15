@@ -49,6 +49,7 @@
 #include "runtime/engine/engine_factory.h"
 #include "runtime/engine/engine_settings.h"
 #include "runtime/engine/io_types.h"
+#include "runtime/engine/litert_lm_main_flags.h"
 #include "runtime/engine/shared_flags.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/llm_executor_settings.h"
@@ -176,6 +177,8 @@ absl::Status MainHelper(int argc, char** argv) {
                              .SetCustomBackendOptionsFromStrings(
                                  absl::GetFlag(FLAGS_custom_backend_options)));
   }
+  ABSL_RETURN_IF_ERROR(
+      litert::lm::ApplySpeculativeDecodingAndMtpGatingFlags(engine_settings));
 
   // Create the engine.
   ABSL_ASSIGN_OR_RETURN(auto engine, litert::lm::EngineFactory::CreateDefault(
