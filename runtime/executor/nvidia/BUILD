@@ -26,6 +26,30 @@ package(
 licenses(["notice"])
 
 cc_library(
+    name = "executor_internals",
+    hdrs = ["executor_internals.h"],
+    deps = [
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@litert//litert/cc:litert_compiled_model",
+        "//runtime/components:random_state",
+        "//runtime/components/embedding_lookup:embedding_lookup_manager",
+        "//runtime/executor:executor_stats",
+        "//runtime/executor:litert_compiled_model_executor_utils",
+        "//runtime/executor:llm_executor_io_types",
+        "//runtime/executor:llm_executor_processed_tokens",
+        "//runtime/executor:llm_executor_settings",
+        "//runtime/executor:llm_litert_compiled_model_executor",
+        "//runtime/executor:llm_litert_verifier",
+        "//runtime/executor:run_options",
+        "//runtime/executor:state_interface",
+        "//runtime/proto:executor_metadata_cc_proto",
+        "//runtime/proto:sampler_params_cc_proto",
+    ],
+)
+
+cc_library(
     name = "nvidia_tensor_buffer_copier",
     srcs = ["nvidia_tensor_buffer_copier.cc"],
     hdrs = ["nvidia_tensor_buffer_copier.h"],
@@ -65,6 +89,50 @@ cc_test(
         "//runtime/util:convert_tensor_buffer",
         "//runtime/util:test_utils",
     ],
+)
+
+cc_library(
+    name = "speculative_drafter",
+    hdrs = ["speculative_drafter.h"],
+    deps = [
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "//runtime/components:random_state",
+        "//runtime/components/constrained_decoding:constrained_decoder",
+        "//runtime/executor:run_options",
+        "//runtime/executor:state_interface",
+        "//runtime/proto:sampler_params_cc_proto",
+    ],
+)
+
+cc_library(
+    name = "speculative_drafter_kind",
+    hdrs = ["speculative_drafter_kind.h"],
+    deps = [
+        ":speculative_drafter",
+        ":tensor_buffer_copier",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@litert//litert/cc:litert_compiled_model",
+        "@litert//litert/cc:litert_environment",
+        "//runtime/components:model_resources",
+        "//runtime/components/embedding_lookup:embedding_lookup_manager",
+        "//runtime/executor:llm_executor_settings",
+        "//runtime/executor:llm_litert_verifier",
+        "//runtime/executor:state_interface",
+        "//runtime/proto:executor_metadata_cc_proto",
+    ],
+)
+
+cc_library(
+    name = "positional_drafter",
+    hdrs = ["positional_drafter.h"],
 )
 
 cc_library(
