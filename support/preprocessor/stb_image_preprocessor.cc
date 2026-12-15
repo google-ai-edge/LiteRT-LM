@@ -184,6 +184,64 @@ int ParseJpegExifOrientation(absl::string_view image_bytes) {
   return kDefaultExifOrientation;
 }
 
+int ParsePngExifOrientation(absl::string_view image_bytes) {
+  constexpr absl::string_view kPngSignature("\x89PNG\r\n\x1a\n", 8);
+  if (image_bytes.size() < kPngSignature.size() ||
+      image_bytes.substr(0, kPngSignature.size()) != kPngSignature) {
+    return kDefaultExifOrientation;
+  }
+  auto byte_at = [image_bytes](size_t off) -> uint8_t {
+    return static_cast<uint8_t>(image_bytes[off]);
+  };
+  // PNG chunk layout: 4-byte big-endian length + 4-byte ASCII type + payload +
+  // 4-byte CRC. Per the PNG eXIf extension spec, eXIf may appear before or
+  // after IDAT and its payload is a raw TIFF structure (no "Exif\0\0" prefix).
+  // Cap chunk iterations so pathological empty-chunk streams stay bounded while
+  // still covering large PNGs with post-IDAT eXIf chunks (~512 MiB of default
+  // 8 KiB libpng IDAT chunks).
+  constexpr size_t kChunkHeaderBytes = 8;
+  constexpr size_t kChunkCrcBytes = 4;
+  constexpr size_t kMaxChunksToScan = 65536;
+  size_t pos = kPngSignature.size();
+  for (size_t chunks = 0; chunks < kMaxChunksToScan; ++chunks) {
+    if (image_bytes.size() - pos < kChunkHeaderBytes + kChunkCrcBytes) {
+      return kDefaultExifOrientation;
+    }
+    const uint32_t chunk_len = (static_cast<uint32_t>(byte_at(pos)) << 24) |
+                               (static_cast<uint32_t>(byte_at(pos + 1)) << 16) |
+                               (static_cast<uint32_t>(byte_at(pos + 2)) << 8) |
+                               static_cast<uint32_t>(byte_at(pos + 3));
+    // PNG specification caps chunk lengths at 2^31 - 1.
+    if (chunk_len > 0x7FFFFFFFu) {
+      return kDefaultExifOrientation;
+    }
+    const absl::string_view chunk_type = image_bytes.substr(pos + 4, 4);
+    const size_t payload_offset = pos + kChunkHeaderBytes;
+    const size_t remaining = image_bytes.size() - payload_offset;
+    if (static_cast<size_t>(chunk_len) > remaining ||
+        remaining - static_cast<size_t>(chunk_len) < kChunkCrcBytes) {
+      return kDefaultExifOrientation;
+    }
+    if (chunk_type == "eXIf") {
+      return ParseTiffExifOrientation(
+          image_bytes.substr(payload_offset, chunk_len));
+    }
+    if (chunk_type == "IEND") {
+      break;
+    }
+    pos = payload_offset + static_cast<size_t>(chunk_len) + kChunkCrcBytes;
+  }
+  return kDefaultExifOrientation;
+}
+
+int ParseExifOrientation(absl::string_view image_bytes) {
+  if (image_bytes.size() >= 2 && static_cast<uint8_t>(image_bytes[0]) == 0xFF &&
+      static_cast<uint8_t>(image_bytes[1]) == 0xD8) {
+    return ParseJpegExifOrientation(image_bytes);
+  }
+  return ParsePngExifOrientation(image_bytes);
+}
+
 }  // namespace internal
 
 namespace {
@@ -522,7 +580,7 @@ absl::StatusOr<InputImage> StbImagePreprocessor::Preprocess(
   std::unique_ptr<unsigned char[], void (*)(void*)> decoded_image_ptr(
       decoded_image, stbi_image_free);
 
-  const int orientation = internal::ParseJpegExifOrientation(input_image_bytes);
+  const int orientation = internal::ParseExifOrientation(input_image_bytes);
   std::optional<OrientedImage> oriented_image =
       ApplyExifOrientation(decoded_image, original_width, original_height,
                            desired_channels, orientation);
@@ -603,7 +661,7 @@ absl::StatusOr<DecodedImage> StbImagePreprocessor::Decode(
   std::unique_ptr<unsigned char[], void (*)(void*)> decoded_image_ptr(
       decoded_image, stbi_image_free);
 
-  const int orientation = internal::ParseJpegExifOrientation(image_bytes);
+  const int orientation = internal::ParseExifOrientation(image_bytes);
   DecodedImage image;
   if (std::optional<OrientedImage> oriented_image = ApplyExifOrientation(
           decoded_image, width, height, kDesiredChannels, orientation);
@@ -642,7 +700,7 @@ absl::StatusOr<ImageSize> StbImagePreprocessor::GetResizedImageSize(
         "Failed to read image header. Reason: ", stbi_failure_reason()));
   }
 
-  const int orientation = internal::ParseJpegExifOrientation(input_image_bytes);
+  const int orientation = internal::ParseExifOrientation(input_image_bytes);
   if (orientation >= 5 && orientation <= 8) {
     std::swap(original_width, original_height);
   }

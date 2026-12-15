@@ -31,7 +31,7 @@ class StbImagePreprocessor : public ImagePreprocessor {
   using ImagePreprocessor::Preprocess;
 
   // Preprocesses the raw image bytes into a resized image TensorBuffer,
-  // applying JPEG EXIF orientation (if present) so the output is upright.
+  // applying JPEG/PNG EXIF orientation (if present) so the output is upright.
   //
   // If PatchifyConfig is set, the image will be patchified, with the image
   // resized to the largest possible size that fits the max_num_patches limit
@@ -48,12 +48,12 @@ class StbImagePreprocessor : public ImagePreprocessor {
       const ImagePreprocessParameter& parameter) override;
 
   // Decodes the raw image bytes into upright 8-bit RGB pixels using stb_image
-  // (honoring JPEG EXIF orientation if present).
+  // (honoring JPEG/PNG EXIF orientation if present).
   absl::StatusOr<DecodedImage> Decode(
       absl::string_view image_bytes) const override;
 
   // Returns the size Preprocess() resizes the raw image to, reading only the
-  // image header (via stb_image) and JPEG EXIF orientation.
+  // image header (via stb_image) and JPEG/PNG EXIF orientation.
   absl::StatusOr<ImageSize> GetResizedImageSize(
       const InputImage& input_image,
       const ImagePreprocessParameter& parameter) const override;
@@ -64,6 +64,14 @@ namespace internal {
 // Parses the EXIF Orientation tag (0x0112) from a JPEG APP1 segment.
 // Returns a value in [1, 8], or 1 for non-JPEG inputs or absent/malformed EXIF.
 int ParseJpegExifOrientation(absl::string_view image_bytes);
+
+// Parses the EXIF Orientation tag (0x0112) from a PNG eXIf chunk.
+// Returns a value in [1, 8], or 1 for non-PNG inputs or absent/malformed eXIf.
+int ParsePngExifOrientation(absl::string_view image_bytes);
+
+// Parses the EXIF Orientation tag (0x0112) from supported encoded image bytes
+// (JPEG APP1 EXIF or PNG eXIf). Returns a value in [1, 8], defaulting to 1.
+int ParseExifOrientation(absl::string_view image_bytes);
 
 }  // namespace internal
 

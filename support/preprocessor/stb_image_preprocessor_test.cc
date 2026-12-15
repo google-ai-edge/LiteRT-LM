@@ -1202,5 +1202,259 @@ TEST(StbImagePreprocessorTest, MalformedExifFallsBackToOrientationOne) {
   }
 }
 
+uint32_t ComputePngCrc32(absl::string_view data) {
+  uint32_t crc = 0xFFFFFFFFu;
+  for (char ch : data) {
+    crc ^= static_cast<uint8_t>(ch);
+    for (int bit = 0; bit < 8; ++bit) {
+      crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+    }
+  }
+  return ~crc;
+}
+
+std::string MakePngChunk(absl::string_view type, absl::string_view payload) {
+  std::string chunk;
+  chunk.reserve(12 + payload.size());
+  AppendU32(chunk, static_cast<uint32_t>(payload.size()),
+            /*little_endian=*/false);
+  chunk.append(type.data(), 4);
+  chunk.append(payload.data(), payload.size());
+  const uint32_t crc = ComputePngCrc32(
+      absl::string_view(chunk).substr(4, 4 + payload.size()));
+  AppendU32(chunk, crc, /*little_endian=*/false);
+  return chunk;
+}
+
+std::string MakeTiffExifPayload(uint16_t orientation, bool little_endian) {
+  std::string tiff;
+  tiff.append(little_endian ? "II" : "MM", 2);
+  AppendU16(tiff, 42, little_endian);
+  AppendU32(tiff, 8, little_endian);
+  AppendU16(tiff, 1, little_endian);
+  AppendU16(tiff, 0x0112, little_endian);
+  AppendU16(tiff, 3, little_endian);
+  AppendU32(tiff, 1, little_endian);
+  AppendU16(tiff, orientation, little_endian);
+  AppendU16(tiff, 0, little_endian);
+  AppendU32(tiff, 0, little_endian);
+  return tiff;
+}
+
+// Builds a valid uncompressed-zlib 4x2 RGB PNG with 4 solid 2x1 quadrants:
+//   top-left = Red (255,0,0),     top-right = Green (0,255,0)
+//   bottom-left = Blue (0,0,255), bottom-right = Yellow (255,255,0)
+// Optionally inserts an `eXIf` chunk before or after `IDAT`.
+std::string MakeQuadColorPng4x2(absl::string_view exif_tiff = "",
+                                bool exif_after_idat = false) {
+  std::string png = "\x89PNG\r\n\x1a\n";
+
+  std::string ihdr;
+  AppendU32(ihdr, 4, /*little_endian=*/false);  // width
+  AppendU32(ihdr, 2, /*little_endian=*/false);  // height
+  ihdr.push_back(8);                            // bit depth
+  ihdr.push_back(2);                            // color type = RGB
+  ihdr.push_back(0);                            // compression
+  ihdr.push_back(0);                            // filter
+  ihdr.push_back(0);                            // interlace
+  png.append(MakePngChunk("IHDR", ihdr));
+
+  if (!exif_tiff.empty() && !exif_after_idat) {
+    png.append(MakePngChunk("eXIf", exif_tiff));
+  }
+
+  // Two scanlines: filter byte (0) + 4 RGB pixels per row = 13 bytes/row.
+  const uint8_t raw_scanlines[] = {
+      0, 255, 0, 0,   255, 0, 0,   0, 255, 0,   0, 255, 0,
+      0, 0,   0, 255, 0,   0, 255, 255, 255, 0, 255, 255, 0,
+  };
+  constexpr uint16_t kRawLen = sizeof(raw_scanlines);
+  std::string zlib;
+  zlib.push_back(static_cast<char>(0x78));  // CMF
+  zlib.push_back(static_cast<char>(0x01));  // FLG
+  zlib.push_back(static_cast<char>(0x01));  // BFINAL=1, BTYPE=00 (stored)
+  AppendU16(zlib, kRawLen, /*little_endian=*/true);
+  AppendU16(zlib, static_cast<uint16_t>(~kRawLen), /*little_endian=*/true);
+  zlib.append(reinterpret_cast<const char*>(raw_scanlines), kRawLen);
+  uint32_t s1 = 1;
+  uint32_t s2 = 0;
+  for (uint8_t b : raw_scanlines) {
+    s1 = (s1 + b) % 65521u;
+    s2 = (s2 + s1) % 65521u;
+  }
+  AppendU32(zlib, (s2 << 16) | s1, /*little_endian=*/false);
+  png.append(MakePngChunk("IDAT", zlib));
+
+  if (!exif_tiff.empty() && exif_after_idat) {
+    png.append(MakePngChunk("eXIf", exif_tiff));
+  }
+  png.append(MakePngChunk("IEND", ""));
+  return png;
+}
+
+TEST(StbImagePreprocessorTest, DecodeAndPreprocessHonorPngExifOrientations) {
+  StbImagePreprocessor preprocessor;
+
+  constexpr std::array<int, 3> kRed = {255, 0, 0};
+  constexpr std::array<int, 3> kGreen = {0, 255, 0};
+  constexpr std::array<int, 3> kBlue = {0, 0, 255};
+  constexpr std::array<int, 3> kYellow = {255, 255, 0};
+
+  struct OrientationCase {
+    uint16_t orientation;
+    int expected_w;
+    int expected_h;
+    std::array<int, 3> tl;
+    std::array<int, 3> tr;
+    std::array<int, 3> bl;
+    std::array<int, 3> br;
+  };
+
+  const std::vector<OrientationCase> cases = {
+      {1, 4, 2, kRed, kGreen, kBlue, kYellow},
+      {2, 4, 2, kGreen, kRed, kYellow, kBlue},
+      {3, 4, 2, kYellow, kBlue, kGreen, kRed},
+      {4, 4, 2, kBlue, kYellow, kRed, kGreen},
+      {5, 2, 4, kRed, kBlue, kGreen, kYellow},
+      {6, 2, 4, kBlue, kRed, kYellow, kGreen},
+      {7, 2, 4, kYellow, kGreen, kBlue, kRed},
+      {8, 2, 4, kGreen, kYellow, kRed, kBlue},
+  };
+
+  for (bool little_endian : {true, false}) {
+    for (bool after_idat : {false, true}) {
+      for (const auto& c : cases) {
+        SCOPED_TRACE(testing::Message()
+                     << "orientation=" << c.orientation
+                     << " little_endian=" << little_endian
+                     << " after_idat=" << after_idat);
+        const std::string png = MakeQuadColorPng4x2(
+            MakeTiffExifPayload(c.orientation, little_endian), after_idat);
+
+        ASSERT_OK_AND_ASSIGN(const DecodedImage decoded,
+                             preprocessor.Decode(png));
+        EXPECT_EQ(decoded.width, c.expected_w);
+        EXPECT_EQ(decoded.height, c.expected_h);
+        EXPECT_THAT(decoded, HasPixelNear(0, 0, c.tl));
+        EXPECT_THAT(decoded, HasPixelNear(c.expected_w - 1, 0, c.tr));
+        EXPECT_THAT(decoded, HasPixelNear(0, c.expected_h - 1, c.bl));
+        EXPECT_THAT(decoded,
+                    HasPixelNear(c.expected_w - 1, c.expected_h - 1, c.br));
+
+        ImagePreprocessParameter param;
+        param.SetTargetDimensions({1, c.expected_h, c.expected_w, 3});
+        ASSERT_OK_AND_ASSIGN(InputImage processed,
+                             preprocessor.Preprocess(InputImage(png), param));
+        ASSERT_OK_AND_ASSIGN(auto tensor,
+                             processed.GetPreprocessedImageTensor());
+        auto lock = ::litert::TensorBufferScopedLock::Create(
+            *tensor, ::litert::TensorBuffer::LockMode::kRead);
+        ASSERT_TRUE(lock.HasValue());
+        const float* data = static_cast<const float*>(lock->second);
+        auto expect_tensor_corner = [&](int x, int y,
+                                        std::array<int, 3> expected) {
+          const size_t idx = (static_cast<size_t>(y) * c.expected_w + x) * 3;
+          EXPECT_NEAR(data[idx + 0], expected[0] / 255.0f, 0.01f);
+          EXPECT_NEAR(data[idx + 1], expected[1] / 255.0f, 0.01f);
+          EXPECT_NEAR(data[idx + 2], expected[2] / 255.0f, 0.01f);
+        };
+        expect_tensor_corner(0, 0, c.tl);
+        expect_tensor_corner(c.expected_w - 1, 0, c.tr);
+        expect_tensor_corner(0, c.expected_h - 1, c.bl);
+        expect_tensor_corner(c.expected_w - 1, c.expected_h - 1, c.br);
+      }
+    }
+  }
+}
+
+TEST(StbImagePreprocessorTest, GetResizedImageSizeHonorsPngExifSwap) {
+  StbImagePreprocessor preprocessor;
+  ImagePreprocessParameter param;
+  param.SetPatchifyConfig({.patch_width = 2,
+                           .patch_height = 2,
+                           .max_num_patches = 2,
+                           .pooling_kernel_size = 1});
+
+  const std::string upright_png = MakeQuadColorPng4x2();
+  ASSERT_OK_AND_ASSIGN(
+      ImageSize upright_size,
+      preprocessor.GetResizedImageSize(InputImage(upright_png), param));
+  EXPECT_EQ(upright_size.width, 4);
+  EXPECT_EQ(upright_size.height, 2);
+
+  const std::string rotated_png =
+      MakeQuadColorPng4x2(MakeTiffExifPayload(6, /*little_endian=*/true));
+  ASSERT_OK_AND_ASSIGN(
+      ImageSize rotated_size,
+      preprocessor.GetResizedImageSize(InputImage(rotated_png), param));
+  EXPECT_EQ(rotated_size.width, 2);
+  EXPECT_EQ(rotated_size.height, 4);
+}
+
+TEST(StbImagePreprocessorTest, ParsePngExifOrientationSecurityGuards) {
+  // Non-PNG / truncated signature.
+  EXPECT_EQ(internal::ParsePngExifOrientation(""), 1);
+  EXPECT_EQ(internal::ParsePngExifOrientation("\x89PNG\r\n"), 1);
+  EXPECT_EQ(internal::ParsePngExifOrientation("\xFF\xD8\xFF\xE0"), 1);
+
+  // Truncated chunk header / missing CRC.
+  EXPECT_EQ(internal::ParsePngExifOrientation(
+                absl::string_view("\x89PNG\r\n\x1a\n\x00\x00\x00", 11)),
+            1);
+
+  // Chunk length > 2^31 - 1 (high bit set).
+  EXPECT_EQ(internal::ParsePngExifOrientation(absl::string_view(
+                "\x89PNG\r\n\x1a\n\x80\x00\x00\x00" "eXIf\x00\x00\x00\x00",
+                20)),
+            1);
+
+  // Chunk length exceeding remaining buffer.
+  EXPECT_EQ(internal::ParsePngExifOrientation(absl::string_view(
+                "\x89PNG\r\n\x1a\n\x00\x00\x00\x40" "eXIfII*\x00", 20)),
+            1);
+
+  // Malformed TIFF inside eXIf falls back to 1.
+  {
+    std::string bad_png = "\x89PNG\r\n\x1a\n";
+    bad_png.append(MakePngChunk("eXIf", "not_a_tiff"));
+    bad_png.append(MakePngChunk("IEND", ""));
+    EXPECT_EQ(internal::ParsePngExifOrientation(bad_png), 1);
+  }
+
+  // eXIf chunk placed after IEND is ignored.
+  {
+    std::string trailing_exif = MakeQuadColorPng4x2();
+    trailing_exif.append(
+        MakePngChunk("eXIf", MakeTiffExifPayload(6, /*little_endian=*/true)));
+    EXPECT_EQ(internal::ParsePngExifOrientation(trailing_exif), 1);
+  }
+
+  // Large PNGs (>1024 chunks, e.g. >8 MiB of 8 KiB libpng IDAT chunks) still
+  // find post-IDAT eXIf chunks, while pathological streams beyond 65536 chunks
+  // remain bounded and fall back to orientation 1.
+  {
+    const std::string empty_ancillary = MakePngChunk("tEXt", "");
+    std::string large_png = "\x89PNG\r\n\x1a\n";
+    large_png.reserve(8 + 2000 * empty_ancillary.size() + 64);
+    for (int i = 0; i < 2000; ++i) {
+      large_png.append(empty_ancillary);
+    }
+    large_png.append(
+        MakePngChunk("eXIf", MakeTiffExifPayload(6, /*little_endian=*/true)));
+    large_png.append(MakePngChunk("IEND", ""));
+    EXPECT_EQ(internal::ParsePngExifOrientation(large_png), 6);
+
+    std::string many_chunks = "\x89PNG\r\n\x1a\n";
+    many_chunks.reserve(8 + 65537 * empty_ancillary.size() + 64);
+    for (int i = 0; i < 65537; ++i) {
+      many_chunks.append(empty_ancillary);
+    }
+    many_chunks.append(
+        MakePngChunk("eXIf", MakeTiffExifPayload(6, /*little_endian=*/true)));
+    many_chunks.append(MakePngChunk("IEND", ""));
+    EXPECT_EQ(internal::ParsePngExifOrientation(many_chunks), 1);
+  }
+}
+
 }  // namespace
 }  // namespace litert::support
