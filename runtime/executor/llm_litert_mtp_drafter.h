@@ -129,7 +129,8 @@ class LlmLiteRtMtpDrafter {
   absl::StatusOr<std::vector<std::vector<int>>> Draft(
       int position, int token_id, std::optional<TensorBuffer> activations,
       StateInterface& state, RandomState* absl_nullable random_state,
-      ConstrainedDecoder* constrained_decoder = nullptr);
+      ConstrainedDecoder* constrained_decoder = nullptr,
+      absl::Span<const int> preceding_tokens = {});
 
   // Reconfigures the verifier sampler to sample from `sampler_params`
   // (typically the session sampler's configuration), recreating the sampler

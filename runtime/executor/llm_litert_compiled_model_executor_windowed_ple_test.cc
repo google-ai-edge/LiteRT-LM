@@ -65,6 +65,8 @@ using ::testing::SizeIs;
 constexpr int kWindowSize = 3;
 // Sequence length of the prefill signature of the fake LM.
 constexpr int kPrefillLength = 4;
+// Sequence length of the verify signature of the fake LM.
+constexpr int kVerifyWidth = 4;
 // KV cache size of the fake LM.
 constexpr int kContextSize = 16;
 
@@ -94,10 +96,12 @@ std::vector<uint8_t> BuildFakePerLayerEmbeddingLmBuffer() {
   const std::vector<std::pair<std::string, int32_t>> signatures = {
       {"prefill_" + std::to_string(kPrefillLength), kPrefillLength},
       {"decode", 1},
+      {"verify_" + std::to_string(kVerifyWidth), kVerifyWidth},
   };
   for (int32_t i = 0; i < signatures.size(); ++i) {
     const auto& [signature_name, seq_len] = signatures[i];
-    const bool is_decode = signature_name == "decode";
+    const bool has_logits =
+        signature_name == "decode" || absl::StartsWith(signature_name, "verify");
     auto tensor = [&](const std::vector<int32_t>& dims, tflite::TensorType type,
                       absl::string_view name) {
       return tflite::CreateTensor(builder, builder.CreateVector(dims), type,
@@ -132,9 +136,9 @@ std::vector<uint8_t> BuildFakePerLayerEmbeddingLmBuffer() {
         tflite::CreateTensorMap(builder, builder.CreateString("kv_cache_v_0"),
                                 kVCacheOut),
     };
-    if (is_decode) {
-      tensors.push_back(
-          tensor({1, 1, kWindowSize}, tflite::TensorType_FLOAT32, "logits"));
+    if (has_logits) {
+      tensors.push_back(tensor({1, seq_len, kWindowSize},
+                               tflite::TensorType_FLOAT32, "logits"));
       ops.push_back(add(kPerLayerEmbeddings, kEmbeddings, kLogits));
       sg_outputs.push_back(kLogits);
       output_maps.push_back(tflite::CreateTensorMap(
@@ -366,6 +370,59 @@ TEST_F(WindowedPerLayerEmbeddingExecutorTest,
   // Decoding continues from the pending token 21.
   ASSERT_OK(Decode().status());
   EXPECT_THAT(LastRunRows("decode", 1), ElementsAreArray(Window({12, 20, 21})));
+}
+
+TEST_F(WindowedPerLayerEmbeddingExecutorTest,
+       VerifyDraftContinuesTheWindowAcrossPassesAndSubsequentDecode) {
+  // Prefills {0, 1}, holding back 2 as the pending token (vocabulary is {0..2}).
+  ASSERT_OK(Prefill({0, 1, 2}));
+  ASSERT_THAT(runs_, SizeIs(1));
+
+  // Pass 1 (verify_4 over [2, 2, 1, 0]) accepts all 4 drafts {2, 1, 0, 0}
+  // (the 4th draft 0 becomes the new pending token), and Pass 2 (verify_4 over
+  // [0, 1]) rejects draft 1 in favor of greedy argmax 0 (from window {1, 0, 0},
+  // which would wrongly sample 2 if preceding_tokens were omitted and padded
+  // with -1 to {-1, -1, 0}).
+  ASSERT_OK_AND_ASSIGN(
+      DraftVerificationResult res,
+      executor_->VerifyDraft({2, 1, 0, 0, 1}, ExecutorDecodeParams()));
+  EXPECT_EQ(res.num_accepted, 4);
+  EXPECT_THAT(res.tokens, ElementsAreArray({2, 1, 0, 0, 0}));
+  ASSERT_THAT(runs_, SizeIs(3));
+
+  EXPECT_TRUE(absl::StartsWith(runs_[1].signature_name, "verify"));
+  EXPECT_THAT(absl::MakeConstSpan(runs_[1].per_layer_embeddings)
+                  .subspan(0, 4 * kWindowSize),
+              ElementsAreArray(Rows({Window({0, 1, 2}), Window({1, 2, 2}),
+                                     Window({2, 2, 1}), Window({2, 1, 0})})));
+
+  EXPECT_THAT(
+      LastRunRows("verify", 4),
+      ElementsAreArray(Rows({Window({1, 0, 0}), Window({0, 0, 1}),
+                             {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}})));
+
+  // Subsequent single-token decode continues seamlessly from pending token 0
+  // after committed tail {..., 0, 0}.
+  ASSERT_OK(Decode().status());
+  EXPECT_THAT(LastRunRows("decode", 1), ElementsAreArray(Window({0, 0, 0})));
+}
+
+TEST_F(WindowedPerLayerEmbeddingExecutorTest,
+       VerifyDraftAfterRewindUsesTheKeptPrecedingWindow) {
+  ASSERT_OK(Prefill({0, 1, 2, 1}));
+  ASSERT_OK(Decode().status());
+
+  // Rewind to 3 tokens: {0, 1} remain committed and 2 becomes pending again.
+  ASSERT_OK(executor_->SetCurrentStep(3));
+  ASSERT_OK_AND_ASSIGN(
+      DraftVerificationResult res,
+      executor_->VerifyDraft({2, 0}, ExecutorDecodeParams()));
+  EXPECT_EQ(res.num_accepted, 1);
+  EXPECT_THAT(res.tokens, ElementsAreArray({2, 1}));
+  EXPECT_THAT(
+      LastRunRows("verify", 3),
+      ElementsAreArray(
+          Rows({Window({0, 1, 2}), Window({1, 2, 2}), Window({2, 2, 0})})));
 }
 
 }  // namespace

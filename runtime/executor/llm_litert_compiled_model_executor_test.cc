@@ -3289,5 +3289,221 @@ TEST(LlmLiteRtCompiledModelExecutorDynamicTest,
   EXPECT_EQ(captured_prefill_first_token, 9);
 }
 
+TEST(LlmLiteRtCompiledModelExecutorStaticTest,
+     VerifyDraftPropagatesWindowedPerLayerEmbeddingPrecedingTokensTest) {
+  constexpr int kPleWindowSize = 3;
+  constexpr int kFakePrefillLen = 4;
+  constexpr int kFakeVerifyWidth = 4;
+  constexpr int kFakeContextSize = 16;
+
+  auto build_cast_embedder = [](int32_t window_size) {
+    flatbuffers::FlatBufferBuilder builder;
+    auto opcodes = builder.CreateVector(
+        {tflite::CreateOperatorCode(builder, tflite::BuiltinOperator_CAST)});
+    auto buffers = builder.CreateVector({tflite::CreateBuffer(builder)});
+    const std::vector<int32_t> dims = {1, 1, window_size};
+    auto in_t = tflite::CreateTensor(
+        builder, builder.CreateVector(dims), tflite::TensorType_INT32,
+        /*buffer=*/0, builder.CreateString("tokens"));
+    auto out_t = tflite::CreateTensor(
+        builder, builder.CreateVector(dims), tflite::TensorType_FLOAT32,
+        /*buffer=*/0, builder.CreateString("embeddings"));
+    auto cast_opts = tflite::CreateCastOptions(builder, tflite::TensorType_INT32,
+                                               tflite::TensorType_FLOAT32);
+    auto op = tflite::CreateOperator(
+        builder, /*opcode_index=*/0, builder.CreateVector<int32_t>({0}),
+        builder.CreateVector<int32_t>({1}), tflite::BuiltinOptions_CastOptions,
+        cast_opts.Union());
+    auto sg = tflite::CreateSubGraph(
+        builder, builder.CreateVector({in_t, out_t}),
+        builder.CreateVector<int32_t>({0}), builder.CreateVector<int32_t>({1}),
+        builder.CreateVector({op}), builder.CreateString("main"));
+    auto sig = tflite::CreateSignatureDef(
+        builder,
+        builder.CreateVector(
+            {tflite::CreateTensorMap(builder, builder.CreateString("tokens"), 0)}),
+        builder.CreateVector({tflite::CreateTensorMap(
+            builder, builder.CreateString("embeddings"), 1)}),
+        builder.CreateString("serving_default"), /*subgraph_index=*/0);
+    builder.Finish(
+        tflite::CreateModel(builder, /*version=*/3, opcodes,
+                            builder.CreateVector({sg}),
+                            builder.CreateString("cast_embedder"), buffers,
+                            /*metadata_buffer=*/0, /*metadata=*/0,
+                            builder.CreateVector({sig})),
+        "TFL3");
+    return std::vector<uint8_t>(
+        builder.GetBufferPointer(),
+        builder.GetBufferPointer() + builder.GetSize());
+  };
+
+  auto build_fake_ple_lm = [&]() {
+    flatbuffers::FlatBufferBuilder builder;
+    auto opcodes = builder.CreateVector(
+        {tflite::CreateOperatorCode(builder, tflite::BuiltinOperator_ADD)});
+    auto buffers = builder.CreateVector({tflite::CreateBuffer(builder)});
+    constexpr int32_t kEmb = 0, kPle = 1, kPos = 2, kKC = 3, kVC = 4,
+                      kKCOut = 5, kVCOut = 6, kLogits = 7;
+    std::vector<flatbuffers::Offset<tflite::SubGraph>> subgraphs;
+    std::vector<flatbuffers::Offset<tflite::SignatureDef>> sig_defs;
+    const std::vector<std::pair<std::string, int32_t>> sigs = {
+        {"prefill_" + std::to_string(kFakePrefillLen), kFakePrefillLen},
+        {"decode", 1},
+        {"verify_" + std::to_string(kFakeVerifyWidth), kFakeVerifyWidth},
+    };
+    for (int32_t i = 0; i < static_cast<int32_t>(sigs.size()); ++i) {
+      const auto& [sig_name, seq_len] = sigs[i];
+      const bool has_logits = sig_name != "prefill_4";
+      auto tensor = [&](const std::vector<int32_t>& dims,
+                        tflite::TensorType type, absl::string_view name) {
+        return tflite::CreateTensor(builder, builder.CreateVector(dims), type,
+                                    /*buffer=*/0,
+                                    builder.CreateString(std::string(name)));
+      };
+      const std::vector<int32_t> kv_dims = {1, 1, kFakeContextSize, 1};
+      std::vector<flatbuffers::Offset<tflite::Tensor>> tensors = {
+          tensor({1, seq_len, 1}, tflite::TensorType_FLOAT32, "embeddings"),
+          tensor({1, seq_len, kPleWindowSize}, tflite::TensorType_FLOAT32,
+                 "per_layer_embeddings"),
+          tensor({seq_len}, tflite::TensorType_INT32, "input_pos"),
+          tensor(kv_dims, tflite::TensorType_FLOAT32, "kv_cache_k_0"),
+          tensor(kv_dims, tflite::TensorType_FLOAT32, "kv_cache_v_0"),
+          tensor(kv_dims, tflite::TensorType_FLOAT32, "kv_cache_k_0_out"),
+          tensor(kv_dims, tflite::TensorType_FLOAT32, "kv_cache_v_0_out"),
+      };
+      auto add = [&](int32_t lhs, int32_t rhs, int32_t out) {
+        return tflite::CreateOperator(
+            builder, /*opcode_index=*/0, builder.CreateVector({lhs, rhs}),
+            builder.CreateVector({out}), tflite::BuiltinOptions_AddOptions,
+            tflite::CreateAddOptions(builder).Union());
+      };
+      std::vector<flatbuffers::Offset<tflite::Operator>> ops = {
+          add(kKC, kKC, kKCOut),
+          add(kVC, kVC, kVCOut),
+      };
+      std::vector<int32_t> sg_outputs = {kKCOut, kVCOut};
+      std::vector<flatbuffers::Offset<tflite::TensorMap>> out_maps = {
+          tflite::CreateTensorMap(builder, builder.CreateString("kv_cache_k_0"),
+                                  kKCOut),
+          tflite::CreateTensorMap(builder, builder.CreateString("kv_cache_v_0"),
+                                  kVCOut),
+      };
+      if (has_logits) {
+        tensors.push_back(tensor({1, seq_len, kPleWindowSize},
+                                 tflite::TensorType_FLOAT32, "logits"));
+        ops.push_back(add(kPle, kEmb, kLogits));
+        sg_outputs.push_back(kLogits);
+        out_maps.push_back(tflite::CreateTensorMap(
+            builder, builder.CreateString("logits"), kLogits));
+      }
+      const std::vector<int32_t> sg_inputs = {kEmb, kPle, kPos, kKC, kVC};
+      subgraphs.push_back(tflite::CreateSubGraph(
+          builder, builder.CreateVector(tensors),
+          builder.CreateVector(sg_inputs), builder.CreateVector(sg_outputs),
+          builder.CreateVector(ops), builder.CreateString(sig_name)));
+      static constexpr absl::string_view kInNames[] = {
+          "embeddings", "per_layer_embeddings", "input_pos", "kv_cache_k_0",
+          "kv_cache_v_0"};
+      std::vector<flatbuffers::Offset<tflite::TensorMap>> in_maps;
+      for (int32_t in_idx : sg_inputs) {
+        in_maps.push_back(tflite::CreateTensorMap(
+            builder, builder.CreateString(std::string(kInNames[in_idx])),
+            in_idx));
+      }
+      sig_defs.push_back(tflite::CreateSignatureDef(
+          builder, builder.CreateVector(in_maps),
+          builder.CreateVector(out_maps), builder.CreateString(sig_name),
+          /*subgraph_index=*/i));
+    }
+    builder.Finish(
+        tflite::CreateModel(builder, /*version=*/3, opcodes,
+                            builder.CreateVector(subgraphs),
+                            builder.CreateString("fake_ple_lm"), buffers,
+                            /*metadata_buffer=*/0, /*metadata=*/0,
+                            builder.CreateVector(sig_defs)),
+        "TFL3");
+    return std::vector<uint8_t>(
+        builder.GetBufferPointer(),
+        builder.GetBufferPointer() + builder.GetSize());
+  };
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, Environment::Create(std::vector<Environment::Option>()));
+  auto emb_buf = build_cast_embedder(/*window_size=*/1);
+  auto ple_buf = build_cast_embedder(kPleWindowSize);
+  auto lm_buf = build_fake_ple_lm();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto emb_model, Model::CreateFromBuffer(litert::BufferRef<uint8_t>(
+                          emb_buf.data(), emb_buf.size())));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto ple_model, Model::CreateFromBuffer(litert::BufferRef<uint8_t>(
+                          ple_buf.data(), ple_buf.size())));
+  ASSERT_OK_AND_ASSIGN(auto emb_lookup,
+                       EmbeddingLookupManager::Create(
+                           env, &emb_model, /*fully_supports_multi_modal=*/false));
+  ASSERT_OK_AND_ASSIGN(auto ple_lookup,
+                       EmbeddingLookupManager::Create(
+                           env, &ple_model, /*fully_supports_multi_modal=*/false));
+
+  ASSERT_OK_AND_ASSIGN(auto model_assets, ModelAssets::Create("fake_ple_lm"));
+  ASSERT_OK_AND_ASSIGN(auto settings, LlmExecutorSettings::CreateDefault(
+                                          model_assets, Backend::CPU));
+  settings.SetCacheDir(":nocache");
+  settings.SetMaxNumTokens(kFakeContextSize);
+  CpuConfig cpu_cfg;
+  cpu_cfg.number_of_threads = 1;
+  settings.SetBackendConfig(cpu_cfg);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto comp_opts, CreateCompilationOptions(
+                          settings, ActivationDataType::FLOAT32, std::nullopt));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto compiled_model,
+      CompiledModel::Create(
+          env, litert::BufferRef<uint8_t>(lm_buf.data(), lm_buf.size()),
+          comp_opts));
+  ASSERT_OK_AND_ASSIGN(
+      auto executor,
+      LlmLiteRtCompiledModelExecutorStatic::Create(
+          settings, env,
+          std::make_unique<CompiledModel>(std::move(compiled_model)),
+          /*resources=*/nullptr, std::move(emb_lookup), std::move(ple_lookup)));
+
+  std::vector<std::pair<std::string, std::vector<float>>> ple_runs;
+  executor->UpdatePreGraphRunCallback(
+      [&](absl::string_view sig_name, int /*step*/,
+          absl::flat_hash_map<absl::string_view, TensorBuffer>& bufs) {
+        auto it = bufs.find("per_layer_embeddings");
+        ASSERT_NE(it, bufs.end()) << sig_name;
+        auto vals = CopyFromTensorBuffer<float>(it->second);
+        ASSERT_TRUE(vals.HasValue());
+        ple_runs.emplace_back(std::string(sig_name), std::move(*vals));
+      });
+  absl::Cleanup clear_cb = [&] { executor->UpdatePreGraphRunCallback(nullptr); };
+
+  // Prefills {0, 1} and holds back 2 as pending token.
+  ASSERT_OK(executor->Prefill(MakeTextInputs({0, 1, 2})));
+  ASSERT_EQ(ple_runs.size(), 1);
+
+  // Two verify_4 passes: Pass 1 accepts all 4 drafts {2, 1, 0, 0} (4th draft 0
+  // becomes pending token), and Pass 2 over [0, 1] uses preceding window {1, 0}
+  // so row 0 window {1, 0, 0} argmaxes to 0 (rejecting draft 1). Without
+  // preceding_tokens propagation, Pass 2 row 0 would zero-pad to {-1, -1, 0}
+  // and wrongly sample token 2.
+  ASSERT_OK_AND_ASSIGN(
+      DraftVerificationResult res,
+      executor->VerifyDraft({2, 1, 0, 0, 1}, ExecutorDecodeParams()));
+  EXPECT_EQ(res.num_accepted, 4);
+  EXPECT_THAT(res.tokens, ::testing::ElementsAre(2, 1, 0, 0, 0));
+  ASSERT_EQ(ple_runs.size(), 3);
+  EXPECT_THAT(
+      ple_runs[1].second,
+      ::testing::ElementsAre(0.0f, 1.0f, 2.0f, 1.0f, 2.0f, 2.0f, 2.0f, 2.0f,
+                             1.0f, 2.0f, 1.0f, 0.0f));
+  EXPECT_THAT(
+      ple_runs[2].second,
+      ::testing::ElementsAre(1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+                             0.0f, 0.0f, 0.0f, 0.0f));
+}
+
 }  // namespace
 }  // namespace litert::lm
