@@ -20,7 +20,7 @@ setup_external_install_structure("${LITERTLM_TFLITE_INSTALL_PREFIX}")
 # Keep in sync with `TENSORFLOW_REF` in the Bazel WORKSPACE so CMake and Bazel
 # build against the same TFLite delegate and XNNPACK microkernels (including
 # ARM64 I8MM kernels for qs8_qc4w).
-set(LITERTLM_TFLITE_TAG "58d09c9b00caf90ddfc1ad7cfd712550eb9788b9" CACHE STRING "TFLite git tag")
+set(LITERTLM_TFLITE_TAG "2b1a2b68725aa6363c5d6c31ab131eb489a9e124" CACHE STRING "TFLite git tag")
 
 # TFLite's CMake build fetches Eigen by cloning gitlab.com, which is frequently
 # rate limited on CI ("GitLab is currently unable to handle this request due to
@@ -32,10 +32,10 @@ set(LITERTLM_TFLITE_TAG "58d09c9b00caf90ddfc1ad7cfd712550eb9788b9" CACHE STRING 
 # commit. Otherwise the module is left unchanged, so bumping
 # LITERTLM_TFLITE_TAG can't silently build against stale archives.
 set(LITERTLM_TFLITE_EIGEN_URL
-    "https://storage.googleapis.com/mirror.tensorflow.org/gitlab.com/libeigen/eigen/-/archive/ea13a98decd497a8c5588fb5de71b57bcf10d864/eigen-ea13a98decd497a8c5588fb5de71b57bcf10d864.tar.gz"
+    "https://storage.googleapis.com/mirror.tensorflow.org/gitlab.com/libeigen/eigen/-/archive/48f0b66cb2c41a392f88be7485205f71b97b1a16/eigen-48f0b66cb2c41a392f88be7485205f71b97b1a16.tar.gz"
     CACHE STRING "Eigen archive URL used by the TFLite build")
 set(LITERTLM_TFLITE_EIGEN_URL_HASH
-    "SHA256=35c6126e246585d9cf6600b65471582c2701aae64b784a6fd19168a90cfc841e"
+    "SHA256=08d6c23c6c935cf4828500df08b2c09316f9a3848a5592f37ba8cf3a96c74641"
     CACHE STRING "Eigen archive hash used by the TFLite build")
 set(LITERTLM_TFLITE_ML_DTYPES_URL
     "https://storage.googleapis.com/mirror.tensorflow.org/github.com/jax-ml/ml_dtypes/archive/00d98cd92ade342fef589c0470379abb27baebe9/ml_dtypes-00d98cd92ade342fef589c0470379abb27baebe9.tar.gz"
