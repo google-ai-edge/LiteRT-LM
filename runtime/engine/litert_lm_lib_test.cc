@@ -1395,6 +1395,47 @@ TEST(LiteRtLmLibTest, CreateEngineSettings_InvalidSpeculativeLenience) {
   }
 }
 
+TEST(LiteRtLmLibTest, CreateEngineSettings_MtpNumDraftTokens) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "gpu_artisan";
+
+  // Unset leaves GpuArtisanConfig::num_draft_tokens at 0 (model/runtime
+  // default).
+  ASSERT_OK_AND_ASSIGN(EngineSettings engine_settings,
+                       CreateEngineSettings(settings));
+  ASSERT_OK_AND_ASSIGN(GpuArtisanConfig gpu_artisan_config,
+                       engine_settings.GetMainExecutorSettings()
+                           .GetBackendConfig<GpuArtisanConfig>());
+  EXPECT_EQ(gpu_artisan_config.num_draft_tokens, 0);
+
+  constexpr int kMaxDraftTokens =
+      static_cast<int>(GpuArtisanConfig::kMaxNumDraftTokens);
+  for (const int num_draft_tokens : {1, 4, kMaxDraftTokens}) {
+    settings.mtp_num_draft_tokens = num_draft_tokens;
+    ASSERT_OK_AND_ASSIGN(engine_settings, CreateEngineSettings(settings));
+    ASSERT_OK_AND_ASSIGN(gpu_artisan_config,
+                         engine_settings.GetMainExecutorSettings()
+                             .GetBackendConfig<GpuArtisanConfig>());
+    EXPECT_EQ(gpu_artisan_config.num_draft_tokens, num_draft_tokens);
+  }
+
+  for (const int num_draft_tokens : {-1, 0, kMaxDraftTokens + 1}) {
+    settings.mtp_num_draft_tokens = num_draft_tokens;
+    EXPECT_THAT(CreateEngineSettings(settings),
+                StatusIs(absl::StatusCode::kInvalidArgument))
+        << num_draft_tokens;
+  }
+
+  // Non-GPU_ARTISAN backends ignore valid overrides rather than failing.
+  settings.backend = "cpu";
+  settings.mtp_num_draft_tokens = 4;
+  EXPECT_OK(CreateEngineSettings(settings));
+}
+
 TEST(LiteRtLmLibTest, CreateEngineSettings_BenchmarkParams) {
   const auto model_path =
       std::filesystem::path(::testing::SrcDir()) /

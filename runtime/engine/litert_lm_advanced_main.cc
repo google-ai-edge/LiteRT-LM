@@ -265,6 +265,7 @@ absl::Status MainHelper(int argc, char** argv) {
            "[--suppress_tokens=<token1,token2,...>] "
            "[--constraint_regex=<constraint_regex>] "
            "[--speculative_decoding=<on|off|adaptive>] "
+           "[--mtp_num_draft_tokens=<n in [1, 16]>] "
            "[--speculative_lenience=<c in [0, 1]>] "
            "[--sampler_top_k=<k>] [--sampler_top_p=<p>] "
            "[--sampler_temperature=<t>] [--sampler_seed=<seed>]";
@@ -387,6 +388,7 @@ absl::Status MainHelper(int argc, char** argv) {
       absl::GetFlag(FLAGS_mtp_gating_probe_length);
   settings.mtp_gating_forced_switch_period =
       absl::GetFlag(FLAGS_mtp_gating_forced_switch_period);
+  settings.mtp_num_draft_tokens = absl::GetFlag(FLAGS_mtp_num_draft_tokens);
   if (const std::optional<double> lenience =
           absl::GetFlag(FLAGS_speculative_lenience);
       lenience.has_value()) {

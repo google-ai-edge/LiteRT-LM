@@ -375,8 +375,10 @@ class SessionConfig {
   //   first session request that requires it (CPU/GPU only). This may incur a
   //   one-time initialization latency and requires that the model asset
   //   package contains MTP drafter artifacts. Lazy loading is not available
-  //   on the NPU executor (the session decodes plainly) or when the engine
-  //   streams the model weights at creation, which skips the drafter weights.
+  //   on the GPU_ARTISAN executor (kOn fails and kAdaptive falls back to plain
+  //   decoding unless the engine's mode is kOn or kAdaptive), on the NPU
+  //   executor (the session decodes plainly), or when the engine streams the
+  //   model weights at creation, which skips the drafter weights.
   // - Batching: Speculative decoding (MTP) only supports a single output head
   //   (batch size 1).
   //

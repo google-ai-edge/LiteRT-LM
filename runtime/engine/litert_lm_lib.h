@@ -183,6 +183,11 @@ struct LiteRtLmSettings {
   std::optional<int> mtp_gating_probe_interval;
   std::optional<int> mtp_gating_probe_length;
   std::optional<int> mtp_gating_forced_switch_period;
+  // Number of draft tokens per MTP speculative decoding round on GPU_ARTISAN,
+  // in [1, GpuArtisanConfig::kMaxNumDraftTokens]. Unset uses the model's
+  // configured draft count when present, otherwise
+  // GpuArtisanConfig::kDefaultNumDraftTokens.
+  std::optional<int> mtp_num_draft_tokens;
   // Lenience factor of the speculative acceptance test.
   std::optional<float> speculative_lenience;
   // Session sampler overrides. If any of top-k, top-p or temperature is set,

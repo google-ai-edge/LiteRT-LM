@@ -133,8 +133,13 @@ struct GpuArtisanConfig {
   // when static range quantization is not used.
   KvCacheType kv_cache_type = KvCacheType::DEFAULT;
 
-  // Number of draft tokens for speculative decoding, in [1, 16].
-  // 0 uses the model's configured draft count when present, otherwise 3.
+  // Default and maximum number of draft tokens for speculative decoding.
+  static constexpr uint32_t kDefaultNumDraftTokens = 3;
+  static constexpr uint32_t kMaxNumDraftTokens = 16;
+
+  // Number of draft tokens for speculative decoding, in
+  // [1, kMaxNumDraftTokens]. 0 uses the model's configured draft count when
+  // present, otherwise kDefaultNumDraftTokens.
   uint32_t num_draft_tokens = 0;
 };
 

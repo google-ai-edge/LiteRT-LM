@@ -259,6 +259,10 @@ ABSL_FLAG(std::optional<int>, mtp_gating_forced_switch_period, std::nullopt,
           "Diagnostic: if > 0, the adaptive speculative decoding policy "
           "ignores its estimates and alternates between speculative and plain "
           "decoding every this many steps.");
+ABSL_FLAG(std::optional<int>, mtp_num_draft_tokens, std::nullopt,
+          "Number of draft tokens per MTP speculative decoding round on "
+          "GPU_ARTISAN, in [1, 16]. Unset uses the model's configured draft "
+          "count when present, otherwise 3.");
 ABSL_FLAG(std::optional<double>, speculative_lenience, std::nullopt,
           "Lenience factor c in [0, 1] of the speculative decoding acceptance "
           "test. With c > 0, drafted tokens are also accepted with probability "

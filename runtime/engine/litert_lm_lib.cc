@@ -1087,6 +1087,23 @@ absl::StatusOr<EngineSettings> CreateEngineSettings(
     }
     executor_settings.SetBackendConfig(gpu_settings);
   }
+  if (settings.mtp_num_draft_tokens.has_value()) {
+    if (*settings.mtp_num_draft_tokens < 1 ||
+        *settings.mtp_num_draft_tokens >
+            static_cast<int>(
+                litert::lm::GpuArtisanConfig::kMaxNumDraftTokens)) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Invalid mtp_num_draft_tokens: ", *settings.mtp_num_draft_tokens,
+          ". Expected a value in [1, ",
+          litert::lm::GpuArtisanConfig::kMaxNumDraftTokens, "]."));
+    }
+    if (backend != Backend::GPU_ARTISAN) {
+      ABSL_LOG(WARNING) << "Ignoring --mtp_num_draft_tokens for backend '"
+                        << GetBackendString(backend)
+                        << "'; only GPU_ARTISAN supports overriding the MTP "
+                           "draft count.";
+    }
+  }
   if (backend == Backend::GPU_ARTISAN) {
     auto& executor_settings = engine_settings.GetMutableMainExecutorSettings();
     // A non-positive max_num_images keeps the default.
@@ -1103,6 +1120,10 @@ absl::StatusOr<EngineSettings> CreateEngineSettings(
     if (settings.benchmark) {
       gpu_artisan_settings.wait_for_weight_uploads =
           settings.wait_for_weights_conversion_complete_in_benchmark;
+    }
+    if (settings.mtp_num_draft_tokens.has_value()) {
+      gpu_artisan_settings.num_draft_tokens =
+          static_cast<uint32_t>(*settings.mtp_num_draft_tokens);
     }
     // The GPU artisan runner fixes its top-k capacity at creation and rejects
     // a larger session k, so make room for `--sampler_top_k`.

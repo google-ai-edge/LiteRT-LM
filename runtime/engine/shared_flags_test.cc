@@ -91,6 +91,14 @@ TEST(EnableThinkingFlagTest, DefaultsToNulloptAndSupportsOverride) {
   EXPECT_EQ(absl::GetFlag(FLAGS_enable_thinking), std::nullopt);
 }
 
+TEST(MtpNumDraftTokensFlagTest, DefaultsToNulloptAndSupportsOverride) {
+  EXPECT_EQ(absl::GetFlag(FLAGS_mtp_num_draft_tokens), std::nullopt);
+  absl::SetFlag(&FLAGS_mtp_num_draft_tokens, 4);
+  EXPECT_THAT(absl::GetFlag(FLAGS_mtp_num_draft_tokens), testing::Optional(4));
+  absl::SetFlag(&FLAGS_mtp_num_draft_tokens, std::nullopt);
+  EXPECT_EQ(absl::GetFlag(FLAGS_mtp_num_draft_tokens), std::nullopt);
+}
+
 TEST(ApplyLiteRtLibDirFlagsTest, PreservesExistingDirsWhenFlagsEmpty) {
   ASSERT_OK_AND_ASSIGN(ModelAssets model_assets, ModelAssets::Create("/model"));
   ASSERT_OK_AND_ASSIGN(LlmExecutorSettings settings,

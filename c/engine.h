@@ -453,8 +453,9 @@ void litert_lm_speculative_decoding_config_delete(
 // `kLiteRtLmSpeculativeDecodingModeAdaptive` load the speculative decoding
 // drafter (e.g. MTP) when the engine is created. On a session of an engine
 // whose mode is `kLiteRtLmSpeculativeDecodingModeOff`, they load the drafter
-// lazily on the first request that needs it (CPU and GPU only; the NPU backend
-// decodes without speculation).
+// lazily on the first request that needs it (CPU and GPU only; the Artisan GPU
+// backend requires enabling speculative decoding on the engine settings, and
+// the NPU backend decodes without speculation).
 //
 // @param config The config to modify.
 // @param mode The speculative decoding mode.
@@ -481,8 +482,8 @@ LiteRtLmStatusCode litert_lm_speculative_decoding_config_set_mode(
 // acceptable price for speed; c = 1 accepts every drafted token.
 //
 // If unset, the session inherits the engine's lenience, and the engine's
-// lenience defaults to 0. The NPU backend does not support lenience: it logs a
-// warning and stays exact.
+// lenience defaults to 0. The NPU and Artisan GPU backends do not support
+// lenience: they log a warning and stay exact.
 //
 // @param config The config to modify.
 // @param lenience The lenience factor, in [0, 1].
