@@ -15,7 +15,7 @@
  */
 
 import {setCacheEnvironmentForTesting} from './environment.js';
-import {getModelLockName, withLock} from './locks.js';
+import {getModelLockName, tryWithLock, withLock} from './locks.js';
 
 /** A promise that the test resolves. */
 class Deferred {
@@ -128,6 +128,27 @@ describe('locks', () => {
     expect(fn).not.toHaveBeenCalled();
   });
 
+  it('runs immediately with tryWithLock when uncontended and skips when held',
+     async () => {
+       let modesWhileRunning: LockMode[] = [];
+       const ran = await tryWithLock(name, 'exclusive', async () => {
+         modesWhileRunning = await heldModes();
+       });
+       expect(ran).toBeTrue();
+       expect(modesWhileRunning).toEqual(['exclusive']);
+
+       const done = new Deferred();
+       const holder = withLock(name, 'shared', () => done.promise);
+       const skippedFn = jasmine.createSpy('skippedFn');
+       const acquiredWhileHeld =
+           await tryWithLock(name, 'exclusive', skippedFn);
+       expect(acquiredWhileHeld).toBeFalse();
+       expect(skippedFn).not.toHaveBeenCalled();
+
+       done.resolve();
+       await holder;
+     });
+
   describe('without Web Locks', () => {
     beforeEach(() => {
       setCacheEnvironmentForTesting({locks: undefined});
@@ -143,6 +164,9 @@ describe('locks', () => {
 
       expect(result).toBe(42);
       expect(modesWhileRunning).toEqual([]);
+      const tryFn = jasmine.createSpy('tryFn');
+      expect(await tryWithLock(name, 'exclusive', tryFn)).toBeTrue();
+      expect(tryFn).toHaveBeenCalledTimes(1);
     });
 
     it('rejects if the signal is already aborted', async () => {

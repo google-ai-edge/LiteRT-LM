@@ -16,10 +16,10 @@
 
 import {CacheLike, getCacheEnvironment, StorageBucketLike} from './environment.js';
 import {parseHuggingFaceResolveUrl} from './hugging_face.js';
-import {getCacheLockName, getModelLockName, getSectionLockName, withLock} from './locks.js';
+import {getCacheLockName, getModelLockName, getSectionLockName, tryWithLock, withLock} from './locks.js';
 import {CachedModelInfo, ModelCache, ModelCachePutOptions} from './model_cache.js';
 import {type LitertlmSection} from './model_cache_wasm.js';
-import {composeModelBlob, createUnkeyedSectionUrl, encodeBase64, getCachedModelInfo, getKeyFromManifestUrl, getManifestUrl, getSectionUrl, getSha256FromSectionUrl, isSectionUrl, type ManifestSection, MANIFEST_FORMAT, MANIFEST_VERSION, type ModelManifest, parseManifest} from './model_manifest.js';
+import {composeModelBlob, createUnkeyedSectionUrl, encodeBase64, getCachedModelInfo, getKeyFromManifestUrl, getManifestUrl, getSectionUrl, getSha256FromSectionUrl, isSectionUrl, isUnkeyedSectionUrl, type ManifestSection, MANIFEST_FORMAT, MANIFEST_VERSION, type ModelManifest, parseManifest} from './model_manifest.js';
 import {getCacheKey, ModelSource, resolveModelUrl, toModelSource} from './model_source.js';
 import {ModelStreamReader} from './model_stream_reader.js';
 import {SectionHasher} from './section_hasher.js';
@@ -136,6 +136,7 @@ class CacheApiModelCache implements ModelCache {
       monitored.abort(signal?.reason);
     };
     let cache: CacheLike;
+    let cleanedOrphans = false;
     let replacedUnusedSections = false;
     try {
       signal?.throwIfAborted();
@@ -144,6 +145,9 @@ class CacheApiModelCache implements ModelCache {
       const resolvedUrl = resolveModelUrl(source.url);
       signal?.addEventListener('abort', onAbort);
       ({cache} = await this.open());
+      // Reclaim unkeyed sections left behind by closed tabs before checking
+      // quota, without blocking if another tab is currently writing.
+      cleanedOrphans = await this.collectUnkeyedOrphans(cache);
       // Hold the cache's lock shared, so that garbage collection doesn't
       // delete sections this write stores before its manifest refers to them.
       const writer = new ModelWriter(
@@ -169,6 +173,8 @@ class CacheApiModelCache implements ModelCache {
     }
     if (replacedUnusedSections) {
       await this.collectGarbage(cache);
+    } else if (!cleanedOrphans) {
+      await this.collectUnkeyedOrphans(cache);
     }
     await this.requestPersistentStorage(
       options.persistentStorage ?? this.persistentStorage,
@@ -202,12 +208,27 @@ class CacheApiModelCache implements ModelCache {
   }
 
   /**
-   * Deletes the sections that no model refers to, e.g. the model just
-   * deleted, or a download that was interrupted.
+   * Deletes sections that no model refers to, e.g. the model just deleted, or
+   * a download that was interrupted. Returns whether garbage collection ran.
+   *
+   * When `unkeyedOnly` is true, only `/section/u/` entries (which can't be
+   * found again without a manifest) are deleted, keeping keyed
+   * `/section/<sha256>` entries for partial download resumption.
+   *
+   * When `ifAvailable` is true, skips garbage collection and returns false if
+   * another tab currently holds the cache lock (e.g. a write is in progress)
+   * instead of waiting for it.
    */
-  private async collectGarbage(cache: CacheLike): Promise<void> {
-    await withLock(getCacheLockName(this.name), 'exclusive', async () => {
+  private async collectGarbage(
+    cache: CacheLike,
+    options: {unkeyedOnly?: boolean; ifAvailable?: boolean} = {},
+  ): Promise<boolean> {
+    const matchSection = options.unkeyedOnly
+      ? isUnkeyedSectionUrl
+      : isSectionUrl;
+    const sweep = async () => {
       const keys = await cache.keys();
+      if (!keys.some((request) => matchSection(request.url))) return;
       const referenced = new Set<string>();
       for (const request of keys) {
         if (getKeyFromManifestUrl(request.url) === undefined) continue;
@@ -228,11 +249,29 @@ class CacheApiModelCache implements ModelCache {
         }
       }
       for (const request of keys) {
-        if (isSectionUrl(request.url) && !referenced.has(request.url)) {
+        if (matchSection(request.url) && !referenced.has(request.url)) {
           await cache.delete(request.url);
         }
       }
-    });
+    };
+    if (options.ifAvailable) {
+      return tryWithLock(getCacheLockName(this.name), 'exclusive', sweep);
+    }
+    await withLock(getCacheLockName(this.name), 'exclusive', sweep);
+    return true;
+  }
+
+  /**
+   * Opportunistically deletes unreferenced `/section/u/` entries left behind
+   * by closed or crashed tabs, without blocking if another write is in
+   * progress.
+   */
+  private async collectUnkeyedOrphans(cache: CacheLike): Promise<boolean> {
+    const keys = await cache.keys();
+    if (!keys.some((request) => isUnkeyedSectionUrl(request.url))) {
+      return true;
+    }
+    return this.collectGarbage(cache, {unkeyedOnly: true, ifAvailable: true});
   }
 
   private open(): Promise<OpenedCache> {

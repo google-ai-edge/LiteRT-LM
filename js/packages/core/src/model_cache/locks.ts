@@ -68,3 +68,27 @@ export async function withLock<T>(
   });
   return result;
 }
+
+/**
+ * Runs `fn` while holding a Web Lock if the lock is immediately available, and
+ * returns whether it was acquired. Does nothing and returns false if another
+ * caller holds a conflicting lock.
+ *
+ * Just runs `fn` and returns true if Web Locks aren't available.
+ */
+export async function tryWithLock(
+    name: string, mode: LockMode,
+    fn: () => Promise<void>|void): Promise<boolean> {
+  const locks = getCacheEnvironment().locks;
+  if (!locks) {
+    await fn();
+    return true;
+  }
+  let acquired = false;
+  await locks.request(name, {mode, ifAvailable: true}, async lock => {
+    if (!lock) return;
+    acquired = true;
+    await fn();
+  });
+  return acquired;
+}

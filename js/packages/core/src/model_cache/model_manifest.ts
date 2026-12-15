@@ -86,6 +86,14 @@ export function isSectionUrl(url: string): boolean {
 }
 
 /**
+ * Returns whether `url` is the URL of an unkeyed section entry
+ * (`section/u/<id>`), which can only be found through a model manifest.
+ */
+export function isUnkeyedSectionUrl(url: string): boolean {
+  return url.startsWith(UNKEYED_SECTION_URL_PREFIX);
+}
+
+/**
  * Returns the SHA-256 that a section entry's URL is keyed by, or undefined if
  * it isn't keyed by one.
  */

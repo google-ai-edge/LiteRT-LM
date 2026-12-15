@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-import {composeModelBlob, createUnkeyedSectionUrl, decodeBase64, encodeBase64, getCachedModelInfo, getKeyFromManifestUrl, getManifestUrl, getSectionUrl, getSha256FromSectionUrl, isSectionUrl, MANIFEST_FORMAT, MANIFEST_VERSION, type ModelManifest, parseManifest} from './model_manifest.js';
+import {composeModelBlob, createUnkeyedSectionUrl, decodeBase64, encodeBase64, getCachedModelInfo, getKeyFromManifestUrl, getManifestUrl, getSectionUrl, getSha256FromSectionUrl, isSectionUrl, isUnkeyedSectionUrl, MANIFEST_FORMAT, MANIFEST_VERSION, type ModelManifest, parseManifest} from './model_manifest.js';
 
 const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);
@@ -73,14 +73,17 @@ describe('model manifest', () => {
 
   it('keys section URLs by SHA-256, if known', () => {
     expect(getSha256FromSectionUrl(getSectionUrl(SHA_A))).toBe(SHA_A);
+    expect(isUnkeyedSectionUrl(getSectionUrl(SHA_A))).toBeFalse();
     const unkeyed = createUnkeyedSectionUrl();
     expect(isSectionUrl(unkeyed)).toBeTrue();
+    expect(isUnkeyedSectionUrl(unkeyed)).toBeTrue();
     expect(unkeyed).toMatch(
       /^https:\/\/litertlm-model-cache\.invalid\/section\/u\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
     );
     expect(getSha256FromSectionUrl(unkeyed)).toBeUndefined();
     expect(createUnkeyedSectionUrl()).not.toBe(unkeyed);
     expect(isSectionUrl(getManifestUrl(SHA_A))).toBeFalse();
+    expect(isUnkeyedSectionUrl(getManifestUrl(SHA_A))).toBeFalse();
   });
 
   it('parses a valid manifest', () => {

@@ -19,7 +19,7 @@ import {setCacheEnvironmentForTesting} from './environment.js';
 import {getCacheLockName, getModelLockName, getSectionLockName} from './locks.js';
 import {type LitertlmSection} from './model_cache_wasm.js';
 import {readModelLayout} from './model_layout.js';
-import {getManifestUrl, getSectionUrl, isSectionUrl, type ModelManifest} from './model_manifest.js';
+import {createUnkeyedSectionUrl, getManifestUrl, getSectionUrl, isSectionUrl, type ModelManifest} from './model_manifest.js';
 import {buildTestLitertlm, ControlledSource, FakeCache, FakeCacheStorage, FakeLockManager, FakeStorageBucketManager, FakeStorageManager, flush, streamOf} from './testing/fakes.js';
 
 const FIXTURE_URL = '/testdata/test_embedding_external_weights.litertlm';
@@ -1028,5 +1028,86 @@ describe('createCacheApiModelCache', () => {
     await importPromise;
     expect(imported).toBeTrue();
     expect(await readBlob(await cache.get({url: MODEL_URL}))).toEqual(model);
+  });
+
+  it('reclaims orphaned unkeyed sections on put while keeping keyed sections', async () => {
+    const cache = createCacheApiModelCache();
+    const rawCache = await caches.open('litertlm-models');
+    const orphanUnkeyed = createUnkeyedSectionUrl();
+    const partialKeyed = getSectionUrl('ab'.repeat(32));
+    await rawCache.put(orphanUnkeyed, new Response(new Uint8Array([1, 2, 3])));
+    await rawCache.put(partialKeyed, new Response(new Uint8Array([4, 5, 6])));
+    let orphanPresentAtQuotaCheck: boolean | undefined;
+    spyOn(storage, 'estimate').and.callFake(async () => {
+      orphanPresentAtQuotaCheck =
+        (await rawCache.match(orphanUnkeyed)) !== undefined;
+      return {quota: storage.quota, usage: storage.usage};
+    });
+
+    await cache.put({url: MODEL_URL}, new Blob([legacyModel]));
+
+    expect(orphanPresentAtQuotaCheck).toBeFalse();
+    expect(await rawCache.match(orphanUnkeyed)).toBeUndefined();
+    expect(await rawCache.match(partialKeyed)).toBeDefined();
+    expect(await readBlob(await cache.get({url: MODEL_URL}))).toEqual(
+      legacyModel,
+    );
+  });
+
+  it('skips orphan cleanup while another write holds the cache lock and retries after write', async () => {
+    const cache = createCacheApiModelCache();
+    const rawCache = await caches.open('litertlm-models');
+    const inFlightUnkeyed = createUnkeyedSectionUrl();
+    await rawCache.put(
+      inFlightUnkeyed,
+      new Response(new Uint8Array([9, 8, 7])),
+    );
+
+    let releaseOtherWriter!: () => void;
+    const otherWriter = locks.request(
+      getCacheLockName('litertlm-models'),
+      {mode: 'shared'},
+      () =>
+        new Promise<void>((resolve) => {
+          releaseOtherWriter = resolve;
+        }),
+    );
+
+    // While the other writer holds the shared lock, put() does not block and
+    // leaves the other writer's in-flight unkeyed entry intact.
+    await cache.put({url: MODEL_URL}, new Blob([model]));
+    expect(await rawCache.match(inFlightUnkeyed)).toBeDefined();
+
+    // If the other writer releases its shared lock (e.g. tab closes) during a
+    // concurrent put(), the post-write fallback reclaims the orphan.
+    const anotherOrphan = createUnkeyedSectionUrl();
+    await rawCache.put(anotherOrphan, new Response(new Uint8Array([3, 2, 1])));
+    let releaseDyingWriter!: () => void;
+    const dyingWriter = locks.request(
+      getCacheLockName('litertlm-models'),
+      {mode: 'shared'},
+      () =>
+        new Promise<void>((resolve) => {
+          releaseDyingWriter = resolve;
+        }),
+    );
+    releaseOtherWriter();
+    await otherWriter;
+
+    const fakeCache = await caches.open('litertlm-models');
+    let released = false;
+    fakeCache.beforePutChunk = async () => {
+      if (!released) {
+        released = true;
+        releaseDyingWriter();
+        await dyingWriter;
+      }
+    };
+    await cache.put({url: OTHER_URL}, new Blob([legacyModel]));
+    expect(await rawCache.match(inFlightUnkeyed)).toBeUndefined();
+    expect(await rawCache.match(anotherOrphan)).toBeUndefined();
+    expect(await readBlob(await cache.get({url: OTHER_URL}))).toEqual(
+      legacyModel,
+    );
   });
 });

@@ -144,6 +144,15 @@ export class FakeLockManager implements LockManagerLike {
     const mode = options.mode ?? 'exclusive';
     const signal = options.signal;
     this.requests.push({name, mode});
+    if (options.ifAvailable) {
+      const held = this.held.get(name);
+      const busy =
+          (held && (held.mode === 'exclusive' || mode === 'exclusive')) ||
+          this.pending.some(p => p.name === name);
+      if (busy) {
+        return callback(null);
+      }
+    }
     return new Promise<void>((resolve, reject) => {
       if (signal?.aborted) {
         reject(signal.reason);
