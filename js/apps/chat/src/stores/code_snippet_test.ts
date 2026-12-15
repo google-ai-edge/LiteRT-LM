@@ -409,21 +409,6 @@ describe('buildModelCodeSnippet', () => {
 
   it('keeps effective Engine.create and createConversation options identical between ModelLoaderService/ChatSessionStore and the generated snippet',
      async () => {
-       const fakeCache = {
-         match: jasmine.createSpy().and.callFake(
-             async () => ({
-               headers: new Headers({'content-length': '3'}),
-               body: new Blob([new Uint8Array([1, 2, 3])]).stream(),
-             })),
-       } as unknown as Cache;
-       if (!(window as unknown as Record<string, unknown>)['caches']) {
-         (window as unknown as Record<string, unknown>)['caches'] = {
-           open: async () => fakeCache,
-           delete: async () => true,
-         };
-       }
-       spyOn(window.caches, 'open').and.resolveTo(fakeCache);
-
        const scenarios: Array<{name: string; configure: (s: SettingsStore) => void}> =
            [
              {
@@ -490,7 +475,7 @@ describe('buildModelCodeSnippet', () => {
                      async (opts, hint) => await EngineFake.create(opts, hint));
          const loader = new ModelLoaderService(
              () => {}, () => {}, undefined, createEngineSpy,
-             async () => ({} as LiteRtLm));
+             async () => ({} as LiteRtLm), undefined, () => undefined);
          await loader.loadModelWeights(settings.modelSettings, async () => {});
 
          const appEngineCall = createEngineSpy.calls.mostRecent().args[0];

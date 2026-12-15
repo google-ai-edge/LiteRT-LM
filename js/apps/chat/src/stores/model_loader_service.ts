@@ -14,9 +14,9 @@
  * limitations under the License.
  */
 
-import {ActivationDataType, Backend, Engine, type EngineConfig, getOrLoadGlobalLiteRtLm, GpuArtisanConfig, KvCacheType, type ModelInput, resolveModel, SpeculativeDecodingMode} from '@litert-lm/core';
+import {ActivationDataType, Backend, type CachedModelInfo, Engine, type EngineConfig, getOrLoadGlobalLiteRtLm, GpuArtisanConfig, KvCacheType, type ModelCache, type ModelInput, type ModelLoadProgress, type ModelSource, parseHuggingFaceUri, resolveModel, SpeculativeDecodingMode} from '@litert-lm/core';
+import {getCacheKey, getDefaultModelCache, importModel} from '@litert-lm/core/model-cache';
 
-import {teeStream} from '../tee_stream.js';
 import {LocalDirectoryService} from './local_directory_service.js';
 import {parseModelReference} from './model_reference.js';
 import {CPU_TEXT_WASM_WARNING_LABEL, CustomModel, DEFAULT_EXPERIMENTAL_CONFIG, DEFAULT_MODEL_CONFIG, EXPERIMENTAL_SETTING_KEYS, formatCachedBytes, getModalityConfigs, getModelKey, LEGACY_MODEL_PATHS, MODALITIES, ModalityConfig, type ModelLists, MODELS, ModelSettings} from './settings_store.js';
@@ -228,15 +228,27 @@ export function buildUserEngineConfig(
   };
 }
 
-/**
- * Local storage key for the URLs that `hf://` models (keyed by `getModelKey()`)
- * were last loaded from, which are also their keys in the cache.
- */
-const HF_MODEL_URLS_KEY = 'litertlm-hf-model-urls';
+/** Legacy localStorage key removed after migrating to the SDK's `ModelCache`. */
+const LEGACY_HF_MODEL_URLS_KEY = 'litertlm-hf-model-urls';
+/** Legacy Cache API cache name used before migrating to the SDK's `ModelCache`. */
+const LEGACY_CACHE_NAME = 'litertlm-models';
+/** Entry URL prefix used by `@litert-lm/core/model-cache` manifests/sections. */
+const MODEL_CACHE_ENTRY_URL_PREFIX = 'https://litertlm-model-cache.invalid/';
 
 const BUILT_IN_HF_MODELS = new Map(MODELS.map(m => [m.path, m]));
 const HF_RESOLVE_URL_PATTERN =
-    /^https:\/\/huggingface\.co\/([^/]+\/[^/]+)\/resolve\/[^/]+\/([^/?#]+)$/;
+    /^https:\/\/huggingface\.co\/([^/]+\/[^/]+)\/resolve\/([^/]+)\/([^?#]+)$/;
+
+function parseHfResolveUrl(
+    url: string): {repo: string; revision: string; path: string}|undefined {
+  const match = HF_RESOLVE_URL_PATTERN.exec(url);
+  if (!match) return undefined;
+  return {
+    repo: match[1]!,
+    revision: safeDecodeUriComponent(match[2]!),
+    path: safeDecodeUriComponent(match[3]!),
+  };
+}
 
 function safeDecodeUriComponent(raw: string): string {
   try {
@@ -266,7 +278,7 @@ export function inferCustomModelFromCacheKey(
   const hfMatch = HF_RESOLVE_URL_PATTERN.exec(cacheKey);
   if (hfMatch) {
     const repo = hfMatch[1] ?? '';
-    const filename = safeDecodeUriComponent(hfMatch[2] ?? 'model.litertlm');
+    const filename = safeDecodeUriComponent(hfMatch[3] ?? 'model.litertlm');
     const repoName = repo.split('/').pop() || repo;
     const stem = filename.replace(/\.litertlm$/i, '');
     return {
@@ -371,6 +383,7 @@ export class ModelLoaderService {
   /** Invoked whenever `cachedModels` is refreshed by `updateCacheSize()`. */
   onCacheUpdated: (() => void)|null = null;
   private readonly inMemoryModels = new Map<string, File>();
+  private legacyCacheCleaned = false;
 
   constructor(
       private readonly updateCallback: () => void,
@@ -379,10 +392,74 @@ export class ModelLoaderService {
       private readonly createEngine: typeof Engine.create = Engine.create,
       private readonly loadWasm:
           typeof getOrLoadGlobalLiteRtLm = getOrLoadGlobalLiteRtLm,
-      private readonly resolve: typeof resolveModel = resolveModel) {}
+      private readonly resolve: typeof resolveModel = resolveModel,
+      private readonly getModelCache:
+          () => ModelCache|undefined = getDefaultModelCache) {}
+
+  /**
+   * Deletes the legacy whole-file `'litertlm-models'` cache in the default
+   * Cache Storage and the legacy `localStorage` URL map left over from before
+   * migrating to `@litert-lm/core`'s `ModelCache`.
+   *
+   * Safe even if `CacheApiModelCache` fell back to the default Cache Storage:
+   * managed entries (under `MODEL_CACHE_ENTRY_URL_PREFIX`) are never deleted.
+   */
+  private async cleanupLegacyCache(): Promise<void> {
+    if (this.legacyCacheCleaned) return;
+    this.legacyCacheCleaned = true;
+    try {
+      window.localStorage.removeItem(LEGACY_HF_MODEL_URLS_KEY);
+    } catch {
+      // Ignore storage access errors.
+    }
+    if (!window.caches || typeof window.caches.has !== 'function') return;
+    try {
+      if (!(await window.caches.has(LEGACY_CACHE_NAME))) return;
+      const legacyCache = await window.caches.open(LEGACY_CACHE_NAME);
+      const keys = await legacyCache.keys();
+      const legacyKeys = keys.filter(
+          req => !req.url.startsWith(MODEL_CACHE_ENTRY_URL_PREFIX));
+      if (legacyKeys.length === 0) return;
+      // Delete only individual legacy entries rather than deleting the cache
+      // itself, which could invalidate an open CacheApiModelCache handle if it
+      // fell back to the default Cache Storage bucket.
+      for (const req of legacyKeys) {
+        await legacyCache.delete(req);
+      }
+    } catch (e) {
+      console.warn('[LiteRT-LM] Failed to clean up legacy model cache:', e);
+    }
+  }
+
+  /**
+   * Returns the built-in `hf://` URI that `entry` corresponds to, or
+   * `undefined` if it is a pinned custom model or not a built-in repo.
+   */
+  private getBuiltInHfUri(entry: CachedModelInfo): string|undefined {
+    if (entry.url && this.isPinnedCustomUrl?.(entry.url)) {
+      return undefined;
+    }
+    const parsedUrl = entry.url ? parseHfResolveUrl(entry.url) : undefined;
+    const hfRepo = entry.hfRepo ?? parsedUrl?.repo;
+    const hfPath = entry.hfPath ?? parsedUrl?.path;
+    if (!hfRepo || !hfPath || !/\.litertlm$/i.test(hfPath)) {
+      return undefined;
+    }
+    const candidateUri = `hf://${hfRepo}`;
+    return BUILT_IN_HF_MODELS.has(candidateUri) ? candidateUri : undefined;
+  }
+
+  /** Returns the `cachedModels` UI key for a `CachedModelInfo` entry. */
+  private getUiModelKey(entry: CachedModelInfo): string {
+    const builtInUri = this.getBuiltInHfUri(entry);
+    if (builtInUri) return builtInUri;
+    return entry.url ? getModelKey(entry.url) : entry.key;
+  }
 
   async updateCacheSize() {
-    if (!window.caches) {
+    await this.cleanupLegacyCache();
+    const cache = this.getModelCache();
+    if (!cache?.list) {
       this.cachedModels = new Map(Array.from(
           this.inMemoryModels, ([path, file]) => [getModelKey(path), file.size]));
       this.onCacheUpdated?.();
@@ -390,54 +467,16 @@ export class ModelLoaderService {
       return;
     }
     try {
-      const cache = await window.caches.open('litertlm-models');
-      const keys = await cache.keys();
-      const cachedUrlSet = new Set(keys.map(req => req.url));
+      const entries = await cache.list();
       const newCachedModels = new Map<string, number>();
-      // Snapshot the persisted URL map before scanning so lost-map recovery
-      // never prunes newer revisions against a URL recorded earlier in this
-      // same loop.
-      const initialStoredHfUrls = {...this.getHfModelUrls()};
-      // hf:// models are cached under the URL they were loaded from.
-      const hfModels = new Map(
-          Object.entries(initialStoredHfUrls).map(([uri, url]) => [url, uri]));
-
-      for (const request of keys) {
-        if (LEGACY_MODEL_PATHS.has(request.url)) {
+      for (const entry of entries) {
+        if (entry.url && LEGACY_MODEL_PATHS.has(entry.url)) {
           // A default model's old file, which was replaced by its hf:// URI.
-          await cache.delete(request);
+          await cache.delete?.(entry.key);
           continue;
         }
-        let mappedHfUri = hfModels.get(request.url);
-        if (mappedHfUri === undefined &&
-            !this.isPinnedCustomUrl?.(request.url)) {
-          const hfMatch = HF_RESOLVE_URL_PATTERN.exec(request.url);
-          const candidateUri = hfMatch ? `hf://${hfMatch[1]}` : undefined;
-          const filePart = hfMatch?.[2] ?? '';
-          const builtInModel =
-              candidateUri ? BUILT_IN_HF_MODELS.get(candidateUri) : undefined;
-          if (candidateUri && builtInModel && /\.litertlm$/i.test(filePart)) {
-            const storageKey = getModelKey(candidateUri);
-            const initialCurrentUrl = initialStoredHfUrls[storageKey];
-            if (initialCurrentUrl && initialCurrentUrl !== request.url &&
-                cachedUrlSet.has(initialCurrentUrl)) {
-              // Superseded revision of a built-in hf:// model whose current
-              // revision is already cached.
-              await cache.delete(request);
-              continue;
-            }
-            this.setHfModelUrl(candidateUri, request.url);
-            mappedHfUri = candidateUri;
-          }
-        }
-        const response = await cache.match(request);
-        if (response) {
-          const key = mappedHfUri ?? request.url;
-          const contentLength = response.headers.get('content-length');
-          const size = contentLength ? Number(contentLength) :
-                                       (await response.blob()).size;
-          newCachedModels.set(key, (newCachedModels.get(key) ?? 0) + size);
-        }
+        const key = this.getUiModelKey(entry);
+        newCachedModels.set(key, (newCachedModels.get(key) ?? 0) + entry.size);
       }
 
       this.cachedModels = newCachedModels;
@@ -474,7 +513,8 @@ export class ModelLoaderService {
     });
     if (!confirmDelete) return false;
 
-    if (!window.caches) {
+    const cache = this.getModelCache();
+    if (!cache) {
       const removed = this.inMemoryModels.delete(modelPath) ||
           this.inMemoryModels.delete(getModelKey(modelPath));
       if (removed) {
@@ -485,18 +525,28 @@ export class ModelLoaderService {
     }
 
     try {
-      const cache = await window.caches.open('litertlm-models');
-      const cacheUrl = this.getCacheUrl(modelPath);
-      let deleted = await cache.delete(cacheUrl);
-      const normalizedKey = getModelKey(modelPath);
-      if (!deleted && !modelPath.startsWith('hf://') &&
-          normalizedKey !== cacheUrl) {
-        deleted = await cache.delete(normalizedKey);
+      const targetKey = getModelKey(modelPath);
+      let deleted = false;
+      if (cache.list && cache.delete) {
+        const entries = await cache.list();
+        const matching = entries.filter(
+            entry => this.getUiModelKey(entry) === targetKey ||
+                entry.key === modelPath || entry.key === targetKey ||
+                (entry.url !== undefined &&
+                 getModelKey(entry.url) === targetKey));
+        for (const entry of matching) {
+          if (await cache.delete(entry.key)) {
+            deleted = true;
+          }
+        }
+      }
+      if (!deleted && cache.delete) {
+        deleted = await cache.delete(targetKey);
+        if (!deleted && targetKey !== modelPath) {
+          deleted = await cache.delete(modelPath);
+        }
       }
       if (deleted) {
-        if (modelPath.startsWith('hf://')) {
-          this.deleteHfModelUrls(modelPath);
-        }
         this.updateStatus('Model cache removed successfully.');
         await this.updateCacheSize();
       }
@@ -517,9 +567,11 @@ export class ModelLoaderService {
     });
     if (!confirmClear) return;
 
-    if (!window.caches) {
+    const cache = this.getModelCache();
+    if (!cache) {
       this.inMemoryModels.clear();
-      window.localStorage.removeItem(HF_MODEL_URLS_KEY);
+      this.legacyCacheCleaned = false;
+      await this.cleanupLegacyCache();
       this.updateStatus('Model cache cleared successfully.');
       if (onDeleted) onDeleted();
       await this.updateCacheSize();
@@ -528,40 +580,18 @@ export class ModelLoaderService {
 
     try {
       this.updateStatus('Clearing all cache...');
-
-      const deleted = await window.caches.delete('litertlm-models');
-      if (deleted) {
-        window.localStorage.removeItem(HF_MODEL_URLS_KEY);
-        this.updateStatus('Model cache cleared successfully.');
-        if (onDeleted) onDeleted();
-        await this.updateCacheSize();
+      const entries = (await cache.list?.()) ?? [];
+      for (const entry of entries) {
+        await cache.delete?.(entry.key);
       }
+      this.legacyCacheCleaned = false;
+      await this.cleanupLegacyCache();
+      this.updateStatus('Model cache cleared successfully.');
+      if (onDeleted) onDeleted();
+      await this.updateCacheSize();
     } catch (e) {
       console.error('[LiteRT-LM] Failed to clear cache:', e);
     }
-  }
-
-  private makeProgressStream(
-      source: ReadableStream<Uint8Array>, onProgress: (bytes: number) => void) {
-    const reader = source.getReader();
-    return new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        try {
-          const {done, value} = await reader.read();
-          if (done) {
-            controller.close();
-            return;
-          }
-          onProgress(value.length);
-          controller.enqueue(value);
-        } catch (e) {
-          controller.error(e);
-        }
-      },
-      cancel(reason) {
-        reader.cancel(reason);
-      }
-    });
   }
 
   async loadModelWeights(
@@ -578,26 +608,8 @@ export class ModelLoaderService {
     this.updateStatus('Preparing runtime & model...');
 
     const startTime = performance.now();
-    let abortController: AbortController|null = null;
-
-    const makeTrackedProgressStream =
-        (source: ReadableStream<Uint8Array>, totalBytes: number) => {
-          let bytesRead = 0;
-          return this.makeProgressStream(source, (chunkLength) => {
-            if (generation !== this.loadGeneration || !this.isModelLoading) {
-              return;
-            }
-            bytesRead += chunkLength;
-            const percent =
-                totalBytes > 0 ? (bytesRead / totalBytes) * 100 : 0;
-            this.downloadProgresses.set(modelKey, Math.round(percent));
-            this.downloadSpeeds.set(
-                modelKey,
-                `${(bytesRead / 1e6).toFixed(1)} MB / ${
-                    (totalBytes / 1e6).toFixed(1)} MB`);
-            this.updateCallback();
-          });
-        };
+    const abortController = new AbortController();
+    this.downloadAbortController = abortController;
 
     try {
       if (!this.isWasmLoaded) {
@@ -616,133 +628,93 @@ export class ModelLoaderService {
         this.engine = null;
       }
 
-      let modelInput: ReadableStream<Uint8Array>;
+      const cache = this.getModelCache();
+      let modelInput: ModelInput;
+      let loadedCacheKey: string|undefined;
 
       if (modelPath.startsWith('local-dir://')) {
         if (!this.localDirService) {
           throw new Error('Local directory service not available.');
         }
         this.updateStatus(`Loading local directory model ${modelFilename}...`);
-        const file = await this.localDirService.getFile(modelPath);
-        modelInput = file.stream();
-      } else if (!window.caches) {
-        const memFile = this.inMemoryModels.get(modelPath) ??
-            this.inMemoryModels.get(modelKey);
-        if (memFile) {
+        modelInput = await this.localDirService.getFile(modelPath);
+      } else if (modelPath.startsWith('https://local-model/')) {
+        if (!cache) {
+          const memFile = this.inMemoryModels.get(modelPath) ??
+              this.inMemoryModels.get(modelKey);
+          if (!memFile) {
+            throw new Error(
+                'Local model file not found in cache. Please re-upload the file.');
+          }
           this.updateStatus(`Loading imported model (${modelFilename})...`);
-          modelInput = memFile.stream();
-        } else if (modelPath.startsWith('https://local-model/')) {
-          throw new Error(
-              'Local model file not found in cache. Please re-upload the file.');
+          modelInput = memFile;
         } else {
-          const modelUrl = await this.resolveModelUrl(modelPath);
-          this.downloadProgresses.set(modelKey, 0);
-          this.downloadSpeeds.set(modelKey, '0 MB / 0 MB');
-          this.updateCallback();
-          this.updateStatus(`Downloading weights (${modelFilename})...`);
-
-          abortController = new AbortController();
-          this.downloadAbortController = abortController;
-          const response = await fetch(modelUrl, {
-            signal: abortController.signal,
-          });
-          if (!response.ok) {
-            throw new Error(`Failed to fetch model: ${response.statusText}`);
+          const cached = await cache.get({url: modelPath});
+          if (!cached) {
+            throw new Error(
+                'Local model file not found in cache. Please re-upload the file.');
           }
-          if (!response.body) {
-            throw new Error('Model response body is empty.');
-          }
-
-          const totalBytes =
-              Number(response.headers.get('content-length') || '0');
-          modelInput = makeTrackedProgressStream(response.body, totalBytes);
+          this.updateStatus(`Loading cached weights (${modelFilename})...`);
+          modelInput = modelPath;
         }
+      } else if (modelPath.startsWith('hf://')) {
+        const resolved = await this.resolveHfModelForLoad(
+            modelPath, cache, abortController.signal);
+        modelInput = resolved;
+        loadedCacheKey = getCacheKey(resolved);
       } else {
-        const cache = await window.caches.open('litertlm-models');
-        const previousUrl = this.getHfModelUrls()[modelKey];
-        const modelUrl = await this.resolveModelUrl(modelPath);
-        const cachedResponse = await cache.match(modelUrl);
-        if (cachedResponse) {
-          this.setHfModelUrl(modelPath, modelUrl);
-        }
+        modelInput = modelPath;
+      }
 
+      if (!(modelInput instanceof Blob)) {
         this.downloadProgresses.set(modelKey, 0);
         this.downloadSpeeds.set(modelKey, '0 MB / 0 MB');
         this.updateCallback();
-
-        if (cachedResponse) {
-          if (!cachedResponse.body) {
-            throw new Error('Cached model response body is null.');
-          }
-          this.updateStatus(`Loading cached weights (${modelFilename})...`);
-
-          const totalBytes =
-              Number(cachedResponse.headers.get('content-length') || '0');
-          modelInput =
-              makeTrackedProgressStream(cachedResponse.body, totalBytes);
-        } else if (modelPath.startsWith('https://local-model/')) {
-          throw new Error('Local model file not found in cache. Please re-upload the file.');
-        } else {
-          this.updateStatus(`Downloading weights (${modelFilename})...`);
-
-          abortController = new AbortController();
-          this.downloadAbortController = abortController;
-
-          const response = await fetch(modelUrl, {
-            signal: abortController.signal,
-          });
-          if (!response.ok) {
-            throw new Error(`Failed to fetch model: ${response.statusText}`);
-          }
-          if (!response.body) {
-            throw new Error('Model response body is empty.');
-          }
-
-          const totalBytes =
-              Number(response.headers.get('content-length') || '0');
-          const progressStream =
-              makeTrackedProgressStream(response.body, totalBytes);
-
-          const [loaderStream, cacheStream] = teeStream(progressStream);
-
-          const cacheResponse = new Response(cacheStream, {
-            headers: {
-              'Content-Type': 'application/octet-stream',
-              'Content-Length': totalBytes.toString(),
-            }
-          });
-
-          const fetchAbortController = abortController;
-          void cache.put(modelUrl, cacheResponse)
-              .then(async () => {
-                this.setHfModelUrl(modelPath, modelUrl);
-                if (previousUrl && previousUrl !== modelUrl) {
-                  // The hf:// model's previous file, which it was updated from.
-                  await cache.delete(previousUrl);
-                }
-                await this.updateCacheSize();
-              })
-              .catch(err => {
-                if (this.isDownloadAborted ||
-                    fetchAbortController.signal.aborted) {
-                  console.log('[LiteRT-LM] Cache write aborted.');
-                  return;
-                }
-                console.error('[LiteRT-LM] Cache write failed:', err);
-                if (generation === this.loadGeneration) {
-                  this.updateStatus(
-                      '⚠ Cache Failed: Disk quota exceeded. (Running from memory)');
-                }
-              });
-
-          modelInput = loaderStream;
-        }
       }
 
-      this.updateStatus(`Compiling Model (${modelFilename})...`);
+      let progressPhase: 'none'|'cache'|'network'|'compiling' = 'none';
+      const onModelLoadProgress = (progress: ModelLoadProgress) => {
+        if (generation !== this.loadGeneration || !this.isModelLoading) {
+          return;
+        }
+        const totalBytes = progress.totalBytes ?? 0;
+        const percent = totalBytes > 0 ?
+            Math.min(
+                100, Math.round((progress.loadedBytes / totalBytes) * 100)) :
+            0;
+        this.downloadProgresses.set(modelKey, percent);
+        const loadedMb = (progress.loadedBytes / 1e6).toFixed(1);
+        this.downloadSpeeds.set(
+            modelKey,
+            totalBytes > 0 ?
+                `${loadedMb} MB / ${(totalBytes / 1e6).toFixed(1)} MB` :
+                `${loadedMb} MB`);
+        if (totalBytes > 0 && progress.loadedBytes >= totalBytes) {
+          if (progressPhase !== 'compiling') {
+            progressPhase = 'compiling';
+            this.updateStatus(`Compiling Model (${modelFilename})...`);
+          }
+        } else if (progress.source === 'cache' && progressPhase !== 'cache') {
+          progressPhase = 'cache';
+          this.updateStatus(`Loading cached weights (${modelFilename})...`);
+        } else if (
+            progress.source === 'network' && progressPhase !== 'network') {
+          progressPhase = 'network';
+          this.updateStatus(`Downloading weights (${modelFilename})...`);
+        }
+        this.updateCallback();
+      };
+
+      if (!modelPath.startsWith('local-dir://') &&
+          !modelPath.startsWith('https://local-model/')) {
+        this.updateStatus(`Loading model (${modelFilename})...`);
+      }
 
       this.engine = await this.createEngine({
         ...buildUserEngineConfig(modelInput, settings),
+        modelCache: cache ?? false,
+        onModelLoadProgress,
+        signal: abortController.signal,
         benchmarkEnabled: true,
       });
 
@@ -750,6 +722,14 @@ export class ModelLoaderService {
 
       const loadTimeSec = (performance.now() - startTime) / 1000;
       this.metricLoadTime = `${loadTimeSec.toFixed(2)}s`;
+
+      if (cache) {
+        if (modelPath.startsWith('hf://') && loadedCacheKey) {
+          await this.pruneSupersededHfRevisions(
+              cache, modelPath, loadedCacheKey);
+        }
+        await this.updateCacheSize();
+      }
 
       await onModelLoaded();
 
@@ -760,7 +740,7 @@ export class ModelLoaderService {
 
     } catch (err: unknown) {
       console.error(err);
-      if (abortController && !abortController.signal.aborted) {
+      if (!abortController.signal.aborted) {
         abortController.abort();
       }
       this.isModelLoading = false;
@@ -785,7 +765,8 @@ export class ModelLoaderService {
       size: formatCachedBytes(file.size)
     };
 
-    if (!window.caches) {
+    const cache = this.getModelCache();
+    if (!cache) {
       this.inMemoryModels.set(path, file);
       this.cachedModels.set(getModelKey(path), file.size);
       this.updateStatus(`Local model ${file.name} imported.`);
@@ -793,20 +774,12 @@ export class ModelLoaderService {
       return customModel;
     }
 
-    const cache = await window.caches.open('litertlm-models');
-
     this.updateStatus(`Importing local model ${file.name}...`);
     this.isModelLoading = true;
     this.updateCallback();
 
     try {
-      const response = new Response(file, {
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'Content-Length': file.size.toString(),
-        }
-      });
-      await cache.put(path, response);
+      await importModel(path, file, {cache});
 
       await this.updateCacheSize();
       this.updateStatus(`Local model ${file.name} imported.`);
@@ -872,59 +845,93 @@ export class ModelLoaderService {
   }
 
   /**
-   * Returns the URL to download and cache a model from. A `hf://` model is
-   * resolved to the file it points to now, e.g. on its repo's `web` branch, so
-   * a new version is downloaded when the repo is updated. If that fails, e.g.
-   * offline, the URL it was last loaded from is used, so that it still loads
-   * from the cache.
+   * Resolves a `hf://` URI to the `ModelSource` to load, falling back to the
+   * most recently cached revision of that repo if the lookup fails (e.g.
+   * offline).
    */
-  private async resolveModelUrl(modelPath: string): Promise<string> {
-    if (!modelPath.startsWith('hf://')) return modelPath;
+  private async resolveHfModelForLoad(
+      modelPath: string, cache: ModelCache|undefined,
+      signal: AbortSignal): Promise<ModelSource> {
     this.updateStatus(`Looking up ${modelPath}...`);
-    const storageKey = getModelKey(modelPath);
     try {
-      const {huggingFace} = await this.resolve(modelPath);
-      if (huggingFace) return huggingFace.source.url;
+      const {huggingFace} = await this.resolve(modelPath, {signal});
+      if (huggingFace) return huggingFace.source;
     } catch (e) {
-      const lastUrl = this.getHfModelUrls()[storageKey];
-      if (!lastUrl) throw e;
+      if (signal.aborted) throw e;
+      const cached = cache ?
+          await this.findCachedModelForHfUri(cache, modelPath) :
+          undefined;
+      if (!cached) throw e;
       console.warn(
-          `[LiteRT-LM] Failed to look up ${modelPath}, loading ${lastUrl}:`, e);
-      return lastUrl;
+          `[LiteRT-LM] Failed to look up ${modelPath}, loading cached ` +
+              `${cached.url}:`,
+          e);
+      return cached;
     }
     throw new Error(`${modelPath} isn't a Hugging Face model`);
   }
 
-  /** Returns the URL a model is cached under. */
-  private getCacheUrl(modelPath: string): string {
-    return this.getHfModelUrls()[getModelKey(modelPath)] ?? modelPath;
-  }
-
-  /** Returns the URLs that `hf://` models were last loaded from. */
-  private getHfModelUrls(): Record<string, string> {
-    try {
-      const urls: unknown =
-          JSON.parse(window.localStorage.getItem(HF_MODEL_URLS_KEY) ?? '{}');
-      return typeof urls === 'object' && urls !== null ?
-          urls as Record<string, string> :
-          {};
-    } catch {
-      return {};
+  /**
+   * Finds the most recently stored cached model matching `hfUri`, for offline
+   * fallback when Hugging Face cannot be reached.
+   */
+  private async findCachedModelForHfUri(
+      cache: ModelCache, hfUri: string): Promise<ModelSource|undefined> {
+    if (!cache.list) return undefined;
+    const parsed = parseHuggingFaceUri(hfUri);
+    if (!parsed) return undefined;
+    const entries = await cache.list();
+    let best: CachedModelInfo|undefined;
+    for (const entry of entries) {
+      if (!entry.url) continue;
+      const parsedUrl = parseHfResolveUrl(entry.url);
+      const repo = entry.hfRepo ?? parsedUrl?.repo;
+      const path = entry.hfPath ?? parsedUrl?.path;
+      const revision = entry.hfRevision ?? parsedUrl?.revision;
+      if (repo !== parsed.repo) continue;
+      if (parsed.path !== undefined && path !== parsed.path) continue;
+      if (parsed.revision !== undefined && revision !== parsed.revision) {
+        continue;
+      }
+      if (parsed.path === undefined && (!path || !/\.litertlm$/i.test(path))) {
+        continue;
+      }
+      const entryTime = entry.storedAt?.getTime() ?? 0;
+      const bestTime = best?.storedAt?.getTime() ?? -1;
+      if (!best || entryTime >= bestTime) {
+        best = entry;
+      }
     }
+    if (!best?.url) return undefined;
+    return {
+      url: best.url,
+      ...(best.sha256 ? {sha256: best.sha256} : {}),
+      size: best.size,
+      cacheKey: best.key,
+    };
   }
 
-  private setHfModelUrl(modelPath: string, url: string) {
-    if (!modelPath.startsWith('hf://')) return;
-    const urls = this.getHfModelUrls();
-    urls[getModelKey(modelPath)] = url;
-    window.localStorage.setItem(HF_MODEL_URLS_KEY, JSON.stringify(urls));
-  }
-
-  private deleteHfModelUrls(modelPath: string) {
-    if (!modelPath.startsWith('hf://')) return;
-    const urls = this.getHfModelUrls();
-    delete urls[getModelKey(modelPath)];
-    window.localStorage.setItem(HF_MODEL_URLS_KEY, JSON.stringify(urls));
+  /**
+   * Deletes older cached revisions of a built-in `hf://` model once
+   * `activeKey` is present in the cache. Explicitly pinned custom model URLs
+   * are preserved.
+   */
+  private async pruneSupersededHfRevisions(
+      cache: ModelCache, hfUri: string, activeKey: string): Promise<void> {
+    if (!BUILT_IN_HF_MODELS.has(hfUri) || !cache.list || !cache.delete) return;
+    try {
+      const entries = await cache.list();
+      if (!entries.some(entry => entry.key === activeKey)) return;
+      for (const entry of entries) {
+        if (entry.key === activeKey) continue;
+        if (this.getBuiltInHfUri(entry) === hfUri) {
+          await cache.delete(entry.key);
+        }
+      }
+    } catch (err) {
+      console.warn(
+          'Failed to prune superseded Hugging Face model revisions:', err);
+    }
   }
 
   cancelDownload() {

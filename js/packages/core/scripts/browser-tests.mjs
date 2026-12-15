@@ -119,10 +119,13 @@ async function runUnitTests() {
         `No Wasm files found in ${path.join(packageDir, 'wasm')}. Build or ` +
         'download them first.');
   }
-  // Tests import the library as `@litert-lm/core`. Resolve it to the sources
-  // so that tests and sources share the same modules.
-  await bundleTests(
-      packageDir, 'src/**/*_test.ts', {'@litert-lm/core': './src'});
+  // Tests import the library as `@litert-lm/core` and
+  // `@litert-lm/core/model-cache`. Resolve both to the sources so that tests
+  // and sources share the same modules.
+  await bundleTests(packageDir, 'src/**/*_test.ts', {
+    '@litert-lm/core': './src',
+    '@litert-lm/core/model-cache': './src/model_cache',
+  });
   runTests({});
 }
 

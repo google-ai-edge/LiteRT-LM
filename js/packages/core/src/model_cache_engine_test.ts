@@ -15,7 +15,7 @@
  */
 
 import {Backend, Engine, LiteRtLm, loadLiteRtLm, ModelLoadProgress, unloadLiteRtLm} from '@litert-lm/core';
-import {createCacheApiModelCache, getDefaultModelCache, ModelCache} from '@litert-lm/core/model_cache';
+import {createCacheApiModelCache, getDefaultModelCache, ModelCache} from '@litert-lm/core/model-cache';
 // Placeholder for internal dependency on trusted resource url
 
 const MODEL_PATH = '/models/tiny_gemma.litertlm';

@@ -15,7 +15,7 @@
  */
 
 
-import {AutoToolChat, Engine} from '@litert-lm/core';
+import {AutoToolChat, Engine, type ModelCache} from '@litert-lm/core';
 
 import {devHooks, LlmChatStateController} from './state_controller.js';
 import {ModelLoaderService} from './stores/model_loader_service.js';
@@ -128,41 +128,32 @@ describe('LlmChatStateController', () => {
   it('restores uploaded local-model entries from cachedModels only after updateCacheSize',
      async () => {
        let triggerLoaderUpdate = () => {};
+       const uploadedUrl = 'https://local-model/uploaded%20gemma.litertlm';
+       const fakeModelCache: ModelCache = {
+         name: 'litertlm-models',
+         get: async () => undefined,
+         put: async () => {},
+         list: jasmine.createSpy('list').and.resolveTo([
+           {key: uploadedUrl, url: uploadedUrl, size: 6_910_000_000},
+         ]),
+         delete: async () => true,
+       };
        devHooks.createModelLoader = (onUpdate, updateStatus, localDirService) => {
          triggerLoaderUpdate = onUpdate;
-         return new ModelLoaderService(onUpdate, updateStatus, localDirService);
+         return new ModelLoaderService(
+             onUpdate, updateStatus, localDirService, undefined, undefined,
+             undefined, () => fakeModelCache);
        };
        controller = createController();
        expect(controller.settings.customModels).toEqual([]);
 
-       const uploadedUrl = 'https://local-model/uploaded%20gemma.litertlm';
        controller.modelLoader.cachedModels.set(uploadedUrl, 6_910_000_000);
        // Routine UI updates (e.g. download progress ticks) must not run
        // cache-to-settings sync.
        triggerLoaderUpdate();
        expect(controller.settings.customModels).toEqual([]);
 
-       const win = window as unknown as Record<string, unknown>;
-       const addedCachesStub = !win['caches'];
-       if (addedCachesStub) {
-         win['caches'] = {open: async () => {}};
-       }
-       const mockCache = {
-         keys: jasmine.createSpy().and.resolveTo([new Request(uploadedUrl)]),
-         match: jasmine.createSpy().and.resolveTo({
-           headers: new Headers({'content-length': '6910000000'}),
-         }),
-         delete: jasmine.createSpy().and.resolveTo(true),
-       };
-       spyOn(window.caches, 'open').and.resolveTo(mockCache as unknown as Cache);
-
-       try {
-         await controller.modelLoader.updateCacheSize();
-       } finally {
-         if (addedCachesStub) {
-           delete win['caches'];
-         }
-       }
+       await controller.modelLoader.updateCacheSize();
 
        expect(controller.settings.customModels).toEqual([{
          name: 'uploaded gemma',
