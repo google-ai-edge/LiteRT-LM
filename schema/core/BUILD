@@ -110,6 +110,7 @@ cc_test(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
         "@flatbuffers",
         "//runtime/proto:llm_metadata_cc_proto",
         "//runtime/util:memory_mapped_file",
@@ -119,6 +120,43 @@ cc_test(
         "@litert//tflite:framework_stable",
         "@litert//tflite/c:common",
         "@litert//tflite/kernels:builtin_ops",
+    ],
+)
+
+cc_library(
+    name = "litertlm_writer",
+    srcs = ["litertlm_writer.cc"],
+    hdrs = ["litertlm_writer.h"],
+    deps = [
+        ":litertlm_header",
+        ":litertlm_header_schema",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@flatbuffers",
+        "//runtime/util:scoped_file",
+        "//runtime/util:scoped_file_io",
+    ],
+)
+
+cc_test(
+    name = "litertlm_writer_test",
+    srcs = ["litertlm_writer_test.cc"],
+    deps = [
+        ":litertlm_header",
+        ":litertlm_header_schema",
+        ":litertlm_read",
+        ":litertlm_writer",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings:string_view",
+        "@litert//litert/cc:litert_buffer_ref",
+        "//runtime/util:litert_lm_loader",
+        "//runtime/util:scoped_file",
+        "//runtime/util:test_utils",
     ],
 )
 

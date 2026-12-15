@@ -60,6 +60,11 @@ inline constexpr size_t kLitertlmHeaderBeginByteOffset = 32;
 // '0' characters is a placeholder that means no hash was recorded.
 inline constexpr char kSectionSha256Key[] = "sha256";
 
+// The alignment of sections in a LiteRT-LM file: every section starts at a
+// multiple of this many bytes. The fixed-size prefix and the header flatbuffer
+// must fit in the first block.
+inline constexpr uint64_t kLitertlmBlockSizeBytes = 16 * 1024;
+
 // Alias for a fully constructed KeyValuePair for LiteRTLM metadata.
 // Users of the CreateKeyValuePair function (see below) will get
 // back one of these during the creation of their metadata

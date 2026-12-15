@@ -24,7 +24,9 @@
 #include <iosfwd>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -81,7 +83,8 @@ LitertlmHeader::LitertlmHeader(LitertlmHeader&& other) noexcept
       metadata(std::exchange(other.metadata, nullptr)),
       major_version(std::exchange(other.major_version, 0)),
       minor_version(std::exchange(other.minor_version, 0)),
-      patch_version(std::exchange(other.patch_version, 0)) {}
+      patch_version(std::exchange(other.patch_version, 0)),
+      header_end_offset(std::exchange(other.header_end_offset, 0)) {}
 
 LitertlmHeader& LitertlmHeader::operator=(LitertlmHeader&& other) noexcept {
   if (this != &other) {
@@ -90,6 +93,7 @@ LitertlmHeader& LitertlmHeader::operator=(LitertlmHeader&& other) noexcept {
     major_version = std::exchange(other.major_version, 0);
     minor_version = std::exchange(other.minor_version, 0);
     patch_version = std::exchange(other.patch_version, 0);
+    header_end_offset = std::exchange(other.header_end_offset, 0);
   }
   return *this;
 }
@@ -103,8 +107,78 @@ void LitertlmHeader::reset(std::unique_ptr<uint8_t[]> buffer_) {
   }
 }
 
+namespace {
+
+// Returns the error for a read from `stream` that failed. A file that is being
+// verified and ends early is invalid input. Every other failure is an internal
+// error, as it always is for a file that is not verified.
+absl::Status ReadError(const std::istream& stream,
+                       const ReadHeaderOptions& options,
+                       absl::string_view message) {
+  if (options.verify && stream.eof()) {
+    return absl::InvalidArgumentError(message);
+  }
+  return absl::InternalError(message);
+}
+
+// Checks that the sections in `metadata` are non-overlapping ranges after the
+// header (which ends at `header_end_offset`), and inside the file if
+// `file_size` is known. `metadata` must be verified and have section metadata.
+absl::Status VerifySectionRanges(const LiteRTLMMetaData& metadata,
+                                 uint64_t header_end_offset,
+                                 std::optional<uint64_t> file_size) {
+  // `objects` is a required field, so the verifier already checked that it is
+  // present.
+  const auto& sections = *metadata.section_metadata()->objects();
+  struct SectionBounds {
+    flatbuffers::uoffset_t index;
+    uint64_t begin_offset;
+    uint64_t end_offset;
+  };
+  std::vector<SectionBounds> ordered_sections;
+  ordered_sections.reserve(sections.size());
+  for (flatbuffers::uoffset_t i = 0; i < sections.size(); ++i) {
+    const SectionObject* section = sections.Get(i);
+    if (section->begin_offset() > section->end_offset() ||
+        section->begin_offset() < header_end_offset ||
+        (file_size.has_value() && section->end_offset() > *file_size)) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Invalid LiteRT-LM header: section %d covers [%d, %d), which is not "
+          "a range after the header (ending at %d)%s.",
+          i, section->begin_offset(), section->end_offset(), header_end_offset,
+          file_size.has_value()
+              ? absl::StrFormat(" and inside the file (%d bytes)", *file_size)
+              : ""));
+    }
+    ordered_sections.push_back(
+        {i, section->begin_offset(), section->end_offset()});
+  }
+  // Break ties by end offset so that an empty section [x, x) next to [x, y) is
+  // accepted regardless of their order in the header.
+  std::sort(ordered_sections.begin(), ordered_sections.end(),
+            [](const SectionBounds& a, const SectionBounds& b) {
+              return std::tie(a.begin_offset, a.end_offset, a.index) <
+                     std::tie(b.begin_offset, b.end_offset, b.index);
+            });
+  for (size_t i = 1; i < ordered_sections.size(); ++i) {
+    const SectionBounds& prev = ordered_sections[i - 1];
+    const SectionBounds& curr = ordered_sections[i];
+    if (curr.begin_offset < prev.end_offset) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Invalid LiteRT-LM header: section %d [%d, %d) overlaps section %d "
+          "[%d, %d).",
+          curr.index, curr.begin_offset, curr.end_offset, prev.index,
+          prev.begin_offset, prev.end_offset));
+    }
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
 absl::Status ReadHeaderFromLiteRTLM(std::istream& litertlm_stream,
-                                    LitertlmHeader* header) {
+                                    LitertlmHeader* header,
+                                    const ReadHeaderOptions& options) {
   // 0. Read magic number and version.
   char magic_number[8];
   litertlm_stream.read(magic_number, 8);
@@ -123,7 +197,7 @@ absl::Status ReadHeaderFromLiteRTLM(std::istream& litertlm_stream,
                        sizeof(uint32_t));
 
   if (!litertlm_stream) {
-    return absl::InternalError("Failed to read version bytes.");
+    return ReadError(litertlm_stream, options, "Failed to read version bytes.");
   }
 
   // If major version doesn't match our current major version,
@@ -138,7 +212,8 @@ absl::Status ReadHeaderFromLiteRTLM(std::istream& litertlm_stream,
   // 1. Skip 4 bytes of padding.
   litertlm_stream.ignore(4);
   if (!litertlm_stream) {
-    return absl::InternalError("Failed to skip padding after version.");
+    return ReadError(litertlm_stream, options,
+                     "Failed to skip padding after version.");
   }
 
   // 2. Read the header end offset.
@@ -146,7 +221,8 @@ absl::Status ReadHeaderFromLiteRTLM(std::istream& litertlm_stream,
   litertlm_stream.read(reinterpret_cast<char*>(&header_end_offset),
                        sizeof(uint64_t));
   if (!litertlm_stream) {
-    return absl::InternalError("Failed to read header end offset.");
+    return ReadError(litertlm_stream, options,
+                     "Failed to read header end offset.");
   }
 
   // Calculate the header size.
@@ -158,6 +234,23 @@ absl::Status ReadHeaderFromLiteRTLM(std::istream& litertlm_stream,
   if (header_end_offset < static_cast<uint64_t>(current_position)) {
     return absl::InvalidArgumentError(
         "Invalid header end offset: smaller than current position.");
+  }
+  if (options.verify) {
+    // The loaders read no more than the first block to find the header, and
+    // the bound keeps the allocation below small whatever the file claims.
+    if (header_end_offset > kLitertlmBlockSizeBytes) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Invalid LiteRT-LM header: it ends at offset %d, but a header must "
+          "end within the first %d bytes of the file.",
+          header_end_offset, kLitertlmBlockSizeBytes));
+    }
+    if (options.file_size.has_value() &&
+        header_end_offset > *options.file_size) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Invalid LiteRT-LM header: it ends at offset %d, which is past the "
+          "end of the file (%d bytes).",
+          header_end_offset, *options.file_size));
+    }
   }
   uint64_t header_size =
       header_end_offset - static_cast<uint64_t>(current_position);
@@ -184,9 +277,11 @@ absl::Status ReadHeaderFromLiteRTLM(std::istream& litertlm_stream,
     litertlm_stream.read(
         reinterpret_cast<char*>(header_bytes.data() + read_offset), read_size);
     if (!litertlm_stream) {
-      return absl::InternalError("Failed to read header data.");
+      return ReadError(litertlm_stream, options, "Failed to read header data.");
     }
   }
+  // Memory from `new[]` is aligned for every scalar type, which the flatbuffer
+  // verifier requires.
   auto header_buffer = std::make_unique<uint8_t[]>(header_size);
   absl::c_copy(header_bytes, header_buffer.get());
 
@@ -201,39 +296,62 @@ absl::Status ReadHeaderFromLiteRTLM(std::istream& litertlm_stream,
   }
   // The schema does not require `section_metadata`, so the verifier accepts a
   // header without it, but the readers of the header dereference it.
-  if (GetLiteRTLMMetaData(header_buffer.get())->section_metadata() == nullptr) {
+  const LiteRTLMMetaData* metadata = GetLiteRTLMMetaData(header_buffer.get());
+  if (metadata->section_metadata() == nullptr) {
     return absl::InvalidArgumentError(
         "Invalid LiteRT-LM header: the section metadata is missing.");
   }
+  if (options.verify) {
+    ABSL_RETURN_IF_ERROR(VerifySectionRanges(*metadata, header_end_offset,
+                                             options.file_size));
+  }
 
   header->reset(std::move(header_buffer));
+  header->header_end_offset = header_end_offset;
   return absl::OkStatus();
 }
 
 // The public function that takes a file path.
 absl::Status ReadHeaderFromLiteRTLM(const std::string& litertlm_path,
-                                    LitertlmHeader* header) {
+                                    LitertlmHeader* header,
+                                    const ReadHeaderOptions& options) {
   std::ifstream input_file_stream(litertlm_path, std::ios::binary);
   if (!input_file_stream.is_open()) {
     return absl::InternalError(
         absl::StrFormat("Could not open file: %s", litertlm_path));
   }
 
-  absl::Status status = ReadHeaderFromLiteRTLM(input_file_stream, header);
+  ReadHeaderOptions stream_options = options;
+  if (options.verify && !options.file_size.has_value()) {
+    // Verify the sections against the size that the file has now.
+    input_file_stream.seekg(0, std::ios::end);
+    const std::streamoff file_size = input_file_stream.tellg();
+    input_file_stream.seekg(0, std::ios::beg);
+    if (!input_file_stream || file_size < 0) {
+      return absl::InternalError(
+          absl::StrFormat("Could not get the size of file: %s", litertlm_path));
+    }
+    stream_options.file_size = static_cast<uint64_t>(file_size);
+  }
+
+  absl::Status status =
+      ReadHeaderFromLiteRTLM(input_file_stream, header, stream_options);
 
   return status;
 }
 
 // The public function that takes a pointer and a length.
-absl::Status ReadHeaderFromLiteRTLM(void* data, std::size_t length,
-                                    LitertlmHeader* header) {
-  char* char_data = static_cast<char*>(data);
+absl::Status ReadHeaderFromLiteRTLM(const void* data, std::size_t length,
+                                    LitertlmHeader* header,
+                                    const ReadHeaderOptions& options) {
+  // The stream buffer takes a pointer to non-const, but it only reads.
+  char* char_data = const_cast<char*>(static_cast<const char*>(data));
   // Create a streambuf instance based on the given buffer info.
   MemoryStreamBuf sbuf(char_data, length);
   // Create an istream using the custom streambuf.
   std::istream input_stream(&sbuf);
 
-  absl::Status status = ReadHeaderFromLiteRTLM(input_stream, header);
+  absl::Status status = ReadHeaderFromLiteRTLM(input_stream, header, options);
   // Cleanup of the streambuf and istream is automatic upon exit.
   return status;
 }

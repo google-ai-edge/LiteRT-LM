@@ -117,6 +117,29 @@ target_link_libraries(schema_core_litertlm_read
 )
 
 # ==============================================================================
+# Writer
+# ==============================================================================
+add_litertlm_library(schema_core_litertlm_writer STATIC
+  litertlm_writer.cc
+)
+add_library(LiteRTLM::Schema::Core::Writer ALIAS schema_core_litertlm_writer)
+
+target_include_directories(schema_core_litertlm_writer
+  PRIVATE
+    ${LITERTLM_GENERATED_SRC_DIR}
+    ${LITERTLM_INCLUDE_PATHS}
+)
+
+target_link_libraries(schema_core_litertlm_writer
+  PUBLIC
+    LiteRTLM::Runtime::Util::ScopedFile
+    LiteRTLM::Runtime::Util::ScopedFileIo
+    LiteRTLM::Schema::Core::Header
+    LiteRTLM::Schema::Core::HeaderSchema
+    LITERTLM_DEPS
+)
+
+# ==============================================================================
 # Section
 # ==============================================================================
 add_litertlm_library(schema_core_litertlm_section INTERFACE)
@@ -171,4 +194,5 @@ target_link_libraries(schema_core_libs INTERFACE
   LiteRTLM::Schema::Core::Section
   LiteRTLM::Schema::Core::SectionInfo
   LiteRTLM::Schema::Core::Utils
+  LiteRTLM::Schema::Core::Writer
 )

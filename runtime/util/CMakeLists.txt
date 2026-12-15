@@ -94,6 +94,26 @@ target_include_directories(runtime_util_scoped_file
 )
 
 # ==============================================================================
+# Scoped File IO
+# ==============================================================================
+add_litertlm_library(runtime_util_scoped_file_io STATIC
+  scoped_file_io.cc
+)
+add_library(LiteRTLM::Runtime::Util::ScopedFileIo ALIAS runtime_util_scoped_file_io)
+
+target_include_directories(runtime_util_scoped_file_io
+  PRIVATE
+    ${LITERTLM_GENERATED_SRC_DIR}
+    ${LITERTLM_INCLUDE_PATHS}
+)
+
+target_link_libraries(runtime_util_scoped_file_io
+  PUBLIC
+    LiteRTLM::Runtime::Util::ScopedFile
+    LITERTLM_DEPS
+)
+
+# ==============================================================================
 # File Util
 # ==============================================================================
 add_litertlm_library(runtime_util_file_util STATIC
@@ -562,6 +582,7 @@ target_link_libraries(runtime_util_libs INTERFACE
   LiteRTLM::Runtime::Util::ModelTypeUtils
   LiteRTLM::Runtime::Util::SafetensorsUtil
   LiteRTLM::Runtime::Util::ScopedFile
+  LiteRTLM::Runtime::Util::ScopedFileIo
   LiteRTLM::Runtime::Util::StreamedWeightsUploader
   LiteRTLM::Runtime::Util::TensorBufferUtil
   LiteRTLM::Runtime::Util::ZipReadonlyMemFile
