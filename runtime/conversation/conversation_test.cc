@@ -5130,6 +5130,160 @@ TEST_P(ConversationTest, Clone) {
   EXPECT_EQ(cloned_conversation->GetHistory().size(), 4);
 }
 
+TEST_P(ConversationTest, CloneWithThinkingConfig) {
+  auto mock_session = CreateMockSession();
+  MockSession* mock_session_ptr = mock_session.get();
+  auto mock_engine = CreateMockEngine(std::move(mock_session));
+  EXPECT_CALL(*mock_engine, GetTokenizer())
+      .WillRepeatedly(testing::ReturnRef(*tokenizer_));
+
+  absl::string_view prompt_template = R"jinja(
+{%- if enable_thinking -%}
+<start_of_turn>system
+Thinking enabled.<end_of_turn>
+{% else %}
+<start_of_turn>system
+Thinking disabled.<end_of_turn>
+{%- endif -%}
+{%- for message in messages -%}
+  {{- '<start_of_turn>' + message.role + '\n' -}}
+  {%- if message.content is string -%}
+    {{- message.content + '<end_of_turn>\n' -}}
+  {%- else -%}
+    {{- message.content[0].text + '<end_of_turn>\n' -}}
+  {%- endif -%}
+{%- endfor -%}
+)jinja";
+
+  std::vector<Channel> channels = {{.channel_name = "thought",
+                                    .start = "<|thought_start|>",
+                                    .end = "<|thought_end|>"}};
+  constexpr int kThinkingBudget = 64;
+  ASSERT_OK_AND_ASSIGN(
+      auto conversation_config,
+      ConversationConfig::Builder()
+          .SetSessionConfig(session_config_)
+          .SetOverwritePromptTemplate(PromptTemplate(prompt_template))
+          .SetChannels(channels)
+          .SetThinkingConfig(
+              ThinkingConfig(/*enable_thinking=*/true, kThinkingBudget))
+          .SetEnableConstrainedDecoding(enable_constrained_decoding_)
+          .SetPrefillPrefaceOnInit(prefill_preface_on_init_)
+          .Build(*mock_engine));
+  ASSERT_OK_AND_ASSIGN(auto conversation,
+                       Conversation::Create(*mock_engine, conversation_config));
+
+  ASSERT_OK_AND_ASSIGN(std::vector<int> expected_start_token_ids,
+                       tokenizer_->TextToTokenIds("<|thought_start|>"));
+  ASSERT_OK_AND_ASSIGN(std::vector<int> expected_end_token_ids,
+                       tokenizer_->TextToTokenIds("<|thought_end|>"));
+
+  auto thinking_decode_config_matcher = testing::AllOf(
+      testing::Property(&DecodeConfig::GetThinkingTokenBudget,
+                        std::make_optional(kThinkingBudget)),
+      testing::Property(&DecodeConfig::GetThinkingStartTokenIds,
+                        testing::Eq(expected_start_token_ids)),
+      testing::Property(&DecodeConfig::GetThinkingEndTokenIds,
+                        testing::Eq(expected_end_token_ids)));
+
+  // Send a first turn with thinking enabled on the original conversation.
+  // With thought channel filtering enabled (default), Conversation re-prefills
+  // the thought-stripped assistant response after decoding.
+  Message user_message1 = {{"role", "user"}, {"content", "Hello"}};
+  auto complete_prefill =
+      [](const std::vector<InputData>& contents,
+         absl::AnyInvocable<void(absl::StatusOr<Responses>)> user_callback) {
+        user_callback(Responses(TaskState::kDone));
+        return nullptr;
+      };
+  {
+    testing::InSequence seq;
+    EXPECT_CALL(*mock_session_ptr, RunPrefillAsync(testing::_, testing::_))
+        .WillOnce(complete_prefill);
+    EXPECT_CALL(*mock_session_ptr,
+                RunDecodeAsync(testing::_, thinking_decode_config_matcher))
+        .WillOnce(
+            [](absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                   user_callback,
+               const DecodeConfig& decode_config) {
+              user_callback(Responses(
+                  TaskState::kProcessing,
+                  {"<|thought_start|>thinking 1<|thought_end|>Answer 1."}));
+              user_callback(Responses(TaskState::kDone));
+              return nullptr;
+            });
+    EXPECT_CALL(
+        *mock_session_ptr,
+        RunPrefillAsync(
+            testing::ElementsAre(testing::VariantWith<InputText>(
+                testing::Property(
+                    &InputText::GetRawTextString,
+                    testing::status::IsOkAndHolds(testing::AllOf(
+                        testing::HasSubstr("Answer 1."),
+                        testing::Not(testing::HasSubstr("thinking 1"))))))),
+            testing::_))
+        .WillOnce(complete_prefill);
+  }
+  ASSERT_OK_AND_ASSIGN(const Message response1,
+                       conversation->SendMessage(user_message1));
+  EXPECT_EQ(response1["channels"]["thought"], "thinking 1");
+  EXPECT_EQ(response1["content"][0]["text"], "Answer 1.");
+
+  // Clone the conversation.
+  auto cloned_mock_session = std::make_unique<MockSession>();
+  MockSession* cloned_mock_session_ptr = cloned_mock_session.get();
+  EXPECT_CALL(*cloned_mock_session_ptr, GetSessionConfig())
+      .WillRepeatedly(testing::ReturnRef(session_config_));
+  EXPECT_CALL(*mock_session_ptr, Clone())
+      .WillOnce(testing::Return(std::move(cloned_mock_session)));
+
+  ASSERT_OK_AND_ASSIGN(auto cloned_conversation, conversation->Clone());
+  EXPECT_EQ(cloned_conversation->GetHistory().size(), 2);
+
+  // Send a follow-up turn on the cloned conversation and verify ThinkingConfig,
+  // thought-channel parsing, and KV-cache thought filtering are preserved after
+  // Clone().
+  Message user_message2 = {{"role", "user"}, {"content", "Follow up"}};
+  {
+    testing::InSequence seq;
+    EXPECT_CALL(*cloned_mock_session_ptr,
+                RunPrefillAsync(testing::_, testing::_))
+        .WillOnce(complete_prefill);
+    EXPECT_CALL(*cloned_mock_session_ptr,
+                RunDecodeAsync(testing::_, thinking_decode_config_matcher))
+        .WillOnce(
+            [](absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                   user_callback,
+               const DecodeConfig& decode_config) {
+              user_callback(Responses(
+                  TaskState::kProcessing,
+                  {"<|thought_start|>thinking 2<|thought_end|>Answer 2."}));
+              user_callback(Responses(TaskState::kDone));
+              return nullptr;
+            });
+    EXPECT_CALL(
+        *cloned_mock_session_ptr,
+        RunPrefillAsync(
+            testing::ElementsAre(testing::VariantWith<InputText>(
+                testing::Property(
+                    &InputText::GetRawTextString,
+                    testing::status::IsOkAndHolds(testing::AllOf(
+                        testing::HasSubstr("Answer 2."),
+                        testing::Not(testing::HasSubstr("thinking 2"))))))),
+            testing::_))
+        .WillOnce(complete_prefill);
+  }
+
+  ASSERT_OK_AND_ASSIGN(const Message response2,
+                       cloned_conversation->SendMessage(user_message2));
+  EXPECT_EQ(response2["channels"]["thought"], "thinking 2");
+  EXPECT_EQ(response2["content"][0]["text"], "Answer 2.");
+
+  // Verify the original conversation's history is unaffected.
+  EXPECT_EQ(conversation->GetHistory().size(), 2);
+  EXPECT_EQ(cloned_conversation->GetHistory().size(), 4);
+}
+
 TEST_P(ConversationTest, SendMessageWithMaxOutputTokens) {
   // Set up mock Session.
   auto mock_session = std::make_unique<MockSession>();
