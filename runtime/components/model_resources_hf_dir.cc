@@ -63,6 +63,17 @@ constexpr int kDefaultMaxNumTokens = 4096;
 // `generation_config.json`, `chat_template.jinja`) read into memory.
 constexpr uint64_t kMaxMetadataFileBytes = 16ULL * 1024 * 1024;
 
+// Subdirectory where some Hugging Face checkpoints (e.g. Qwen4) place
+// compatibility tokenizer and chat-template files.
+constexpr absl::string_view kTokenizerCompatDir = "tokenizer-compat";
+
+bool IsQwen4ModelType(absl::string_view model_type) {
+  return model_type == "qwen4" || model_type == "qwen4_text" ||
+         model_type == "qwen4_moe" || model_type == "qwen4_moe_text" ||
+         model_type == "qwen4moe" || model_type == "qwen4_exp" ||
+         model_type == "qwen4_exp_text" || model_type == "qwen4exp";
+}
+
 absl::StatusOr<std::string> ReadFile(absl::string_view path) {
   if (!FileExists(path)) {
     return absl::NotFoundError(absl::StrCat("Cannot open ", path));
@@ -76,9 +87,9 @@ absl::StatusOr<std::string> ReadFile(absl::string_view path) {
         absl::StrCat("Cannot stat ", path, ": ", ec.message()));
   }
   if (size > kMaxMetadataFileBytes) {
-    return absl::ResourceExhaustedError(absl::StrCat(
-        path, " exceeds maximum metadata file size (", size, " > ",
-        kMaxMetadataFileBytes, " bytes)"));
+    return absl::ResourceExhaustedError(
+        absl::StrCat(path, " exceeds maximum metadata file size (", size, " > ",
+                     kMaxMetadataFileBytes, " bytes)"));
   }
   std::ifstream file(path_str, std::ios::binary);
   if (!file.is_open()) {
@@ -116,15 +127,47 @@ absl::StatusOr<json> ReadRequiredJsonObject(absl::string_view model_dir,
   return ParseJsonObject(path, contents);
 }
 
-absl::StatusOr<json> ReadOptionalJsonObject(absl::string_view model_dir,
-                                            absl::string_view name) {
-  ABSL_ASSIGN_OR_RETURN(const std::string path, JoinPath(model_dir, name));
-  absl::StatusOr<std::string> contents = ReadFile(path);
+// Reads `model_dir/name`, optionally falling back to
+// `model_dir/tokenizer-compat/name` when the root file does not exist.
+// Non-NotFound errors propagate immediately. Returns `{resolved_path,
+// contents}` or `std::nullopt` if absent.
+absl::StatusOr<std::optional<std::pair<std::string, std::string>>>
+ReadOptionalFile(absl::string_view model_dir, absl::string_view name,
+                 bool check_tokenizer_compat) {
+  ABSL_ASSIGN_OR_RETURN(std::string root_path, JoinPath(model_dir, name));
+  absl::StatusOr<std::string> contents = ReadFile(root_path);
+  if (contents.ok()) {
+    return std::make_pair(std::move(root_path), *std::move(contents));
+  }
+  if (!absl::IsNotFound(contents.status())) {
+    return contents.status();
+  }
+  if (!check_tokenizer_compat) {
+    return std::nullopt;
+  }
+  ABSL_ASSIGN_OR_RETURN(const std::string compat_dir,
+                        JoinPath(model_dir, kTokenizerCompatDir));
+  ABSL_ASSIGN_OR_RETURN(std::string compat_path, JoinPath(compat_dir, name));
+  contents = ReadFile(compat_path);
+  if (contents.ok()) {
+    return std::make_pair(std::move(compat_path), *std::move(contents));
+  }
   if (absl::IsNotFound(contents.status())) {
+    return std::nullopt;
+  }
+  return contents.status();
+}
+
+absl::StatusOr<json> ReadOptionalJsonObject(
+    absl::string_view model_dir, absl::string_view name,
+    bool check_tokenizer_compat = false) {
+  ABSL_ASSIGN_OR_RETURN(
+      const auto file,
+      ReadOptionalFile(model_dir, name, check_tokenizer_compat));
+  if (!file.has_value()) {
     return json::object();
   }
-  ABSL_RETURN_IF_ERROR(contents.status());
-  return ParseJsonObject(path, *contents);
+  return ParseJsonObject(file->first, file->second);
 }
 
 absl::StatusOr<std::string> OptionalStringField(const json& obj,
@@ -205,22 +248,7 @@ int PositiveInt(const json& config, const std::string& key) {
   return value.has_value() && *value > 0 ? *value : 0;
 }
 
-// Extracts the raw Jinja chat template string from `chat_template.jinja` (as
-// recent `transformers` versions save it) or from `chat_template` in
-// `tokenizer_config.json` (either a string or named templates, using
-// `"default"`). Stored into `LlmMetadata::jinja_prompt_template`, where
-// LiteRT-LM's `PromptTemplate` compiles and renders it.
-absl::StatusOr<std::optional<std::string>> ChatTemplate(
-    absl::string_view model_dir, const json& tokenizer_config) {
-  ABSL_ASSIGN_OR_RETURN(const std::string jinja_path,
-                        JoinPath(model_dir, "chat_template.jinja"));
-  absl::StatusOr<std::string> jinja = ReadFile(jinja_path);
-  if (jinja.ok()) {
-    return *std::move(jinja);
-  }
-  if (!absl::IsNotFound(jinja.status())) {
-    return jinja.status();
-  }
+std::optional<std::string> ExtractChatTemplate(const json& tokenizer_config) {
   const auto it = tokenizer_config.find("chat_template");
   if (it == tokenizer_config.end()) {
     return std::nullopt;
@@ -242,6 +270,43 @@ absl::StatusOr<std::optional<std::string>> ChatTemplate(
     }
   }
   return std::nullopt;
+}
+
+// Extracts the raw Jinja chat template string, preferring the checkpoint root
+// (`chat_template.jinja`, then `tokenizer_config.json`) before falling back to
+// `tokenizer-compat/` (`chat_template.jinja`, then `tokenizer_config.json`).
+// Stored into `LlmMetadata::jinja_prompt_template`, where LiteRT-LM's
+// `PromptTemplate` compiles and renders it.
+absl::StatusOr<std::optional<std::string>> ChatTemplate(
+    absl::string_view model_dir, const json& root_tokenizer_config,
+    const std::optional<json>& cached_compat_tokenizer_config) {
+  ABSL_ASSIGN_OR_RETURN(auto root_jinja,
+                        ReadOptionalFile(model_dir, "chat_template.jinja",
+                                         /*check_tokenizer_compat=*/false));
+  if (root_jinja.has_value()) {
+    return std::move(root_jinja->second);
+  }
+  if (std::optional<std::string> root_tmpl =
+          ExtractChatTemplate(root_tokenizer_config);
+      root_tmpl.has_value()) {
+    return root_tmpl;
+  }
+  ABSL_ASSIGN_OR_RETURN(const std::string compat_dir,
+                        JoinPath(model_dir, kTokenizerCompatDir));
+  ABSL_ASSIGN_OR_RETURN(auto compat_jinja,
+                        ReadOptionalFile(compat_dir, "chat_template.jinja",
+                                         /*check_tokenizer_compat=*/false));
+  if (compat_jinja.has_value()) {
+    return std::move(compat_jinja->second);
+  }
+  if (cached_compat_tokenizer_config.has_value()) {
+    return ExtractChatTemplate(*cached_compat_tokenizer_config);
+  }
+  ABSL_ASSIGN_OR_RETURN(
+      const json compat_tokenizer_config,
+      ReadOptionalJsonObject(compat_dir, "tokenizer_config.json",
+                             /*check_tokenizer_compat=*/false));
+  return ExtractChatTemplate(compat_tokenizer_config);
 }
 
 }  // namespace
@@ -275,8 +340,27 @@ ModelResourcesHfDir::Create(const ModelAssets& model_assets) {
 
   ABSL_ASSIGN_OR_RETURN(const json config,
                         ReadRequiredJsonObject(path, "config.json"));
-  ABSL_ASSIGN_OR_RETURN(const json tokenizer_config,
-                        ReadOptionalJsonObject(path, "tokenizer_config.json"));
+  ABSL_ASSIGN_OR_RETURN(
+      const auto root_tokenizer_config_file,
+      ReadOptionalFile(path, "tokenizer_config.json",
+                       /*check_tokenizer_compat=*/false));
+  json root_tokenizer_config = json::object();
+  std::optional<json> compat_tokenizer_config;
+  if (root_tokenizer_config_file.has_value()) {
+    ABSL_ASSIGN_OR_RETURN(root_tokenizer_config,
+                          ParseJsonObject(root_tokenizer_config_file->first,
+                                          root_tokenizer_config_file->second));
+  } else {
+    ABSL_ASSIGN_OR_RETURN(const std::string compat_dir,
+                          JoinPath(path, kTokenizerCompatDir));
+    ABSL_ASSIGN_OR_RETURN(
+        compat_tokenizer_config,
+        ReadOptionalJsonObject(compat_dir, "tokenizer_config.json",
+                               /*check_tokenizer_compat=*/false));
+  }
+  const json& tokenizer_config = root_tokenizer_config_file.has_value()
+                                     ? root_tokenizer_config
+                                     : *compat_tokenizer_config;
   ABSL_ASSIGN_OR_RETURN(const json generation_config,
                         ReadOptionalJsonObject(path, "generation_config.json"));
 
@@ -345,15 +429,40 @@ ModelResourcesHfDir::Create(const ModelAssets& model_assets) {
                                  : kDefaultMaxNumTokens;
   metadata.set_max_num_tokens(max_num_tokens);
 
-  ABSL_ASSIGN_OR_RETURN(std::optional<std::string> chat_template,
-                        ChatTemplate(path, tokenizer_config));
+  ABSL_ASSIGN_OR_RETURN(
+      std::optional<std::string> chat_template,
+      ChatTemplate(path, root_tokenizer_config, compat_tokenizer_config));
   if (chat_template.has_value()) {
     metadata.set_jinja_prompt_template(*std::move(chat_template));
   }
-  metadata.mutable_llm_model_type()->mutable_generic_model();
+  PopulateLlmMetadataForModelType(model_type, metadata);
 
   return absl::WrapUnique(new ModelResourcesHfDir(
       std::string(path), std::move(model_type), std::move(metadata)));
+}
+
+void PopulateLlmMetadataForModelType(absl::string_view model_type,
+                                     proto::LlmMetadata& metadata) {
+  if (IsQwen4ModelType(model_type)) {
+    metadata.mutable_llm_model_type()->mutable_qwen4();
+    metadata.set_supports_thinking(true);
+    auto* thought = metadata.add_channels();
+    thought->set_channel_name("thought");
+    thought->set_start("<think>");
+    thought->set_end("</think>");
+    thought->set_is_reasoning_channel(true);
+    metadata.set_supports_function_calling(true);
+    auto* tool_call = metadata.mutable_tool_call_config();
+    tool_call->set_fence_start("<tool_call>");
+    tool_call->set_fence_end("</tool_call>");
+    auto* regex_syntax = tool_call->mutable_regex_syntax();
+    regex_syntax->set_tool_call_regex(
+        "(?s)<function=([^>\\n]+)>(.*?)</function>");
+    regex_syntax->set_argument_regex(
+        "(?s)<parameter=([^>\\n]+)>\\n?(.*?)\\n?</parameter>");
+    return;
+  }
+  metadata.mutable_llm_model_type()->mutable_generic_model();
 }
 
 ModelResourcesHfDir::ModelResourcesHfDir(std::string model_dir,
@@ -364,12 +473,19 @@ ModelResourcesHfDir::ModelResourcesHfDir(std::string model_dir,
       llm_metadata_(std::move(llm_metadata)) {}
 
 absl::StatusOr<std::unique_ptr<Tokenizer>> ModelResourcesHfDir::GetTokenizer() {
+  ABSL_ASSIGN_OR_RETURN(const std::string compat_dir,
+                        JoinPath(model_dir_, kTokenizerCompatDir));
   ABSL_ASSIGN_OR_RETURN(const std::string hf_tok_path,
                         JoinPath(model_dir_, "tokenizer.json"));
+  ABSL_ASSIGN_OR_RETURN(const std::string compat_hf_tok_path,
+                        JoinPath(compat_dir, "tokenizer.json"));
   absl::Status hf_unimplemented_status;
-  if (FileExists(hf_tok_path)) {
+  for (const std::string& candidate : {hf_tok_path, compat_hf_tok_path}) {
+    if (!FileExists(candidate)) {
+      continue;
+    }
     absl::StatusOr<std::unique_ptr<Tokenizer>> tokenizer =
-        litert::support::HuggingFaceTokenizer::CreateFromFile(hf_tok_path);
+        litert::support::HuggingFaceTokenizer::CreateFromFile(candidate);
     if (tokenizer.ok()) {
       return std::move(*tokenizer);
     }
@@ -377,15 +493,21 @@ absl::StatusOr<std::unique_ptr<Tokenizer>> ModelResourcesHfDir::GetTokenizer() {
       return tokenizer.status();
     }
     hf_unimplemented_status = tokenizer.status();
+    break;
   }
 
   ABSL_ASSIGN_OR_RETURN(const std::string spm_tok_path,
                         JoinPath(model_dir_, "tokenizer.model"));
-  if (FileExists(spm_tok_path)) {
+  ABSL_ASSIGN_OR_RETURN(const std::string compat_spm_tok_path,
+                        JoinPath(compat_dir, "tokenizer.model"));
+  for (const std::string& candidate : {spm_tok_path, compat_spm_tok_path}) {
+    if (!FileExists(candidate)) {
+      continue;
+    }
 #ifdef ENABLE_SENTENCEPIECE_TOKENIZER
     ABSL_ASSIGN_OR_RETURN(
         std::unique_ptr<Tokenizer> tokenizer,
-        litert::support::SentencePieceTokenizer::CreateFromFile(spm_tok_path));
+        litert::support::SentencePieceTokenizer::CreateFromFile(candidate));
     return tokenizer;
 #else
     return absl::UnimplementedError(

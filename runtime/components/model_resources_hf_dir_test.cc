@@ -239,9 +239,8 @@ TEST(ModelResourcesHfDirTest, RegistersWithModelResourcesRegistryAndCanLoad) {
   EXPECT_FALSE(ModelResourcesRegistry::Instance().CanLoad(empty_assets));
 
   const std::string model_dir = WriteModelDir("registry_valid");
-  ASSERT_OK_AND_ASSIGN(
-      ModelAssets dir_assets,
-      ModelAssets::Create(absl::StrCat(model_dir, "/")));
+  ASSERT_OK_AND_ASSIGN(ModelAssets dir_assets,
+                       ModelAssets::Create(absl::StrCat(model_dir, "/")));
   EXPECT_TRUE(ModelResourcesHfDir::CanLoad(dir_assets));
   EXPECT_TRUE(ModelResourcesRegistry::Instance().CanLoad(dir_assets));
 
@@ -353,6 +352,147 @@ TEST(ModelResourcesHfDirTest, RejectsOversizedMetadataFiles) {
   ASSERT_FALSE(ec) << ec.message();
   EXPECT_THAT(CreateResources(oversized_jinja_dir),
               StatusIs(absl::StatusCode::kResourceExhausted));
+
+  // Oversized tokenizer-compat/chat_template.jinja also propagates
+  // ResourceExhaustedError rather than silently falling back.
+  const std::string oversized_compat_dir =
+      WriteModelDir("oversized_compat_jinja");
+  const std::filesystem::path compat_dir =
+      std::filesystem::path(oversized_compat_dir) / "tokenizer-compat";
+  std::filesystem::create_directories(compat_dir, ec);
+  ASSERT_FALSE(ec) << ec.message();
+  WriteFile(compat_dir.string(), "chat_template.jinja", "x");
+  std::filesystem::resize_file(compat_dir / "chat_template.jinja",
+                               kTooLargeBytes, ec);
+  ASSERT_FALSE(ec) << ec.message();
+  EXPECT_THAT(CreateResources(oversized_compat_dir),
+              StatusIs(absl::StatusCode::kResourceExhausted));
+}
+
+TEST(ModelResourcesHfDirTest, FallsBackToTokenizerCompatDirectory) {
+  const std::string model_dir = WriteModelDir("tokenizer_compat");
+  const std::filesystem::path compat_dir =
+      std::filesystem::path(model_dir) / "tokenizer-compat";
+  std::error_code ec;
+  std::filesystem::create_directories(compat_dir, ec);
+  ASSERT_FALSE(ec) << ec.message();
+  WriteFile(compat_dir.string(), "tokenizer_config.json", R"({
+    "bos_token": null,
+    "eos_token": "<|im_end|>"
+  })");
+  WriteFile(compat_dir.string(), "chat_template.jinja",
+            "from tokenizer-compat");
+  WriteFile(compat_dir.string(), "tokenizer.json", WordLevelTokenizerJson(16));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<ModelResourcesHfDir> resources,
+                       CreateResources(model_dir));
+  ASSERT_OK_AND_ASSIGN(const proto::LlmMetadata* metadata,
+                       resources->GetLlmMetadata());
+  EXPECT_FALSE(metadata->has_start_token());
+  ASSERT_EQ(metadata->stop_tokens_size(), 1);
+  EXPECT_EQ(metadata->stop_tokens(0).token_str(), "<|im_end|>");
+  EXPECT_EQ(metadata->jinja_prompt_template(), "from tokenizer-compat");
+#ifdef ENABLE_HUGGINGFACE_TOKENIZER
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<litert::support::Tokenizer> tokenizer,
+                       resources->GetTokenizer());
+  EXPECT_EQ(tokenizer->GetVocabSize(), 16);
+  EXPECT_THAT(tokenizer->TextToTokenIds("t3 t4"),
+              IsOkAndHolds(ElementsAre(3, 4)));
+#endif  // ENABLE_HUGGINGFACE_TOKENIZER
+
+  // Root files take precedence over tokenizer-compat/.
+  WriteFile(model_dir, "chat_template.jinja", "from root");
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<ModelResourcesHfDir> root_pref,
+                       CreateResources(model_dir));
+  ASSERT_OK_AND_ASSIGN(const proto::LlmMetadata* root_meta,
+                       root_pref->GetLlmMetadata());
+  EXPECT_EQ(root_meta->jinja_prompt_template(), "from root");
+}
+
+TEST(ModelResourcesHfDirTest, ChatTemplateRootPrecedenceOverTokenizerCompat) {
+  // Root tokenizer_config.json chat_template beats
+  // tokenizer-compat/chat_template.jinja.
+  const std::string root_cfg_dir = WriteModelDir("chat_tmpl_root_cfg_wins");
+  const std::filesystem::path root_cfg_compat =
+      std::filesystem::path(root_cfg_dir) / "tokenizer-compat";
+  std::error_code ec;
+  std::filesystem::create_directories(root_cfg_compat, ec);
+  ASSERT_FALSE(ec) << ec.message();
+  WriteFile(root_cfg_dir, "tokenizer_config.json",
+            R"({"chat_template": "from root tokenizer_config"})");
+  WriteFile(root_cfg_compat.string(), "chat_template.jinja",
+            "from compat jinja");
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<ModelResourcesHfDir> root_cfg_res,
+                       CreateResources(root_cfg_dir));
+  ASSERT_OK_AND_ASSIGN(const proto::LlmMetadata* root_cfg_meta,
+                       root_cfg_res->GetLlmMetadata());
+  EXPECT_EQ(root_cfg_meta->jinja_prompt_template(),
+            "from root tokenizer_config");
+
+  // When root tokenizer_config.json omits chat_template, falls back to
+  // tokenizer-compat/tokenizer_config.json's chat_template.
+  const std::string compat_cfg_dir = WriteModelDir("chat_tmpl_compat_cfg");
+  const std::filesystem::path compat_cfg_compat =
+      std::filesystem::path(compat_cfg_dir) / "tokenizer-compat";
+  std::filesystem::create_directories(compat_cfg_compat, ec);
+  ASSERT_FALSE(ec) << ec.message();
+  WriteFile(compat_cfg_dir, "tokenizer_config.json", R"({"bos_token": null})");
+  WriteFile(compat_cfg_compat.string(), "tokenizer_config.json",
+            R"({"chat_template": "from compat tokenizer_config"})");
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<ModelResourcesHfDir> compat_cfg_res,
+                       CreateResources(compat_cfg_dir));
+  ASSERT_OK_AND_ASSIGN(const proto::LlmMetadata* compat_cfg_meta,
+                       compat_cfg_res->GetLlmMetadata());
+  EXPECT_EQ(compat_cfg_meta->jinja_prompt_template(),
+            "from compat tokenizer_config");
+}
+
+#ifdef ENABLE_SENTENCEPIECE_TOKENIZER
+TEST(ModelResourcesHfDirTest, FallsBackToTokenizerCompatSentencePieceModel) {
+  const std::string model_dir = WriteModelDir("compat_spm_fallback");
+  const std::filesystem::path compat_dir =
+      std::filesystem::path(model_dir) / "tokenizer-compat";
+  std::error_code ec;
+  std::filesystem::create_directories(compat_dir, ec);
+  ASSERT_FALSE(ec) << ec.message();
+  const std::filesystem::path src_spm =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/support/tokenizer/testdata/sentencepiece.model";
+  ASSERT_TRUE(
+      std::filesystem::copy_file(src_spm, compat_dir / "tokenizer.model", ec))
+      << ec.message();
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<ModelResourcesHfDir> resources,
+                       CreateResources(model_dir));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<litert::support::Tokenizer> tokenizer,
+                       resources->GetTokenizer());
+  EXPECT_GT(tokenizer->GetVocabSize(), 0);
+}
+#endif  // ENABLE_SENTENCEPIECE_TOKENIZER
+
+TEST(ModelResourcesHfDirTest, PopulatesQwen4MetadataForQwen4ModelTypes) {
+  for (const absl::string_view model_type :
+       {"qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text", "qwen4moe",
+        "qwen4_exp", "qwen4_exp_text", "qwen4exp"}) {
+    const std::string dir = MakeTempDir(absl::StrCat("qwen4_", model_type));
+    WriteFile(dir, "config.json",
+              absl::StrCat(R"({"model_type": ")", model_type, R"("})"));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<ModelResourcesHfDir> resources,
+                         CreateResources(dir));
+    ASSERT_OK_AND_ASSIGN(const proto::LlmMetadata* metadata,
+                         resources->GetLlmMetadata());
+    EXPECT_TRUE(metadata->llm_model_type().has_qwen4()) << model_type;
+    EXPECT_TRUE(metadata->supports_thinking()) << model_type;
+    EXPECT_TRUE(metadata->supports_function_calling()) << model_type;
+    ASSERT_EQ(metadata->channels_size(), 1) << model_type;
+    EXPECT_EQ(metadata->channels(0).channel_name(), "thought");
+    EXPECT_EQ(metadata->channels(0).start(), "<think>");
+    EXPECT_EQ(metadata->channels(0).end(), "</think>");
+    EXPECT_TRUE(metadata->channels(0).is_reasoning_channel());
+    EXPECT_EQ(metadata->tool_call_config().fence_start(), "<tool_call>");
+    EXPECT_EQ(metadata->tool_call_config().fence_end(), "</tool_call>");
+    EXPECT_TRUE(metadata->tool_call_config().has_regex_syntax());
+  }
 }
 
 }  // namespace

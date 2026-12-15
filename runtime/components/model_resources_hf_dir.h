@@ -29,7 +29,8 @@ namespace litert::lm {
 // `ModelResources` implementation for unconverted Hugging Face checkpoint
 // directories (`config.json` plus optional `*.safetensors`, `tokenizer.json` or
 // `tokenizer.model`, `tokenizer_config.json`, `generation_config.json`, and
-// `chat_template.jinja`).
+// `chat_template.jinja`, with `tokenizer-compat/` fallback for tokenizer and
+// chat-template files).
 //
 // Registers itself with `ModelResourcesRegistry` under `kFormatName` using
 // `CanLoad` as a predicate matcher (local filesystem directory paths containing
@@ -57,9 +58,10 @@ class ModelResourcesHfDir : public ModelResources {
 
   using ModelResources::GetTokenizer;
 
-  // Loads `tokenizer.json` (Hugging Face) from `model_dir()`, falling back to
-  // `tokenizer.model` (SentencePiece, when enabled) if `tokenizer.json` is
-  // absent.
+  // Loads `tokenizer.json` (Hugging Face) from `model_dir()` (or
+  // `tokenizer-compat/`), falling back to `tokenizer.model` (SentencePiece,
+  // when enabled) in `model_dir()` (or `tokenizer-compat/`) if `tokenizer.json`
+  // is absent.
   absl::StatusOr<std::unique_ptr<Tokenizer>> GetTokenizer() override;
 
   absl::StatusOr<const proto::LlmMetadata*> GetLlmMetadata() override {
@@ -80,6 +82,14 @@ class ModelResourcesHfDir : public ModelResources {
   std::string model_type_;
   proto::LlmMetadata llm_metadata_;
 };
+
+// Populates model-family-specific fields of `metadata` (`llm_model_type`,
+// reasoning channels, and tool-call config) from a Hugging Face or GGUF
+// `model_type` string. Recognized Qwen4 variants configure
+// `LlmModelType::qwen4`, the `<think>` reasoning channel, and XML tool calling;
+// unrecognized or empty model types default to `LlmModelType::generic_model`.
+void PopulateLlmMetadataForModelType(absl::string_view model_type,
+                                     proto::LlmMetadata& metadata);
 
 }  // namespace litert::lm
 
