@@ -14,6 +14,7 @@
 
 #include "runtime/framework/resource_management/resource_manager.h"
 
+#include <filesystem>  // NOLINT: Required for path manipulation.
 #include <memory>
 #include <optional>
 #include <string>
@@ -23,11 +24,14 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_options.h"  // from @litert
 #include "runtime/engine/engine_settings.h"
+#include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/executor_stats.h"
 #include "runtime/executor/fake_llm_executor.h"
 #include "runtime/executor/llm_executor.h"
@@ -36,6 +40,7 @@
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/run_options.h"
 #include "runtime/executor/state_interface.h"
+#include "runtime/executor/vision/vision_executor_settings.h"
 #include "runtime/framework/resource_management/context_handler/context_handler.h"
 #include "runtime/util/convert_tensor_buffer.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
@@ -585,6 +590,65 @@ TEST(ResourceManagerTest,
 
   EXPECT_THAT(counts.prefill_start_steps, ElementsAre(0, 2, 4));
   EXPECT_EQ(counts.cloned_contexts, 0);
+}
+
+constexpr absl::string_view kTestLmModelPath =
+    "litert_lm/runtime/testdata/test_lm.litertlm";
+constexpr absl::string_view kTestVisionModelWithAdapterPath =
+    "litert_lm/runtime/testdata/dummy_vision_with_adapter.litertlm";
+
+absl::StatusOr<std::unique_ptr<ResourceManager>> CreateWithVisionSettings(
+    absl::string_view model_rel_path, bool warmup_on_create) {
+  const std::string model_path = (std::filesystem::path(::testing::SrcDir()) /
+                                  std::string(model_rel_path))
+                                     .string();
+  ABSL_ASSIGN_OR_RETURN(ModelAssets model_assets,
+                        ModelAssets::Create(model_path));
+  ABSL_ASSIGN_OR_RETURN(
+      VisionExecutorSettings settings,
+      VisionExecutorSettings::CreateDefault(model_assets,
+                                            /*encoder_backend=*/Backend::CPU,
+                                            /*adapter_backend=*/Backend::CPU));
+  settings.SetWarmupOnCreate(warmup_on_create);
+  return ResourceManager::Create(
+      /*model_resources=*/nullptr,
+      std::make_unique<FakeLlmExecutor>(
+          /*vocab_size=*/16,
+          /*prefill_tokens_set=*/std::vector<std::vector<int>>{},
+          /*decode_tokens_set=*/std::vector<std::vector<int>>{}),
+      std::make_unique<VisionExecutorSettings>(std::move(settings)),
+      /*audio_executor_settings=*/nullptr, /*litert_env=*/nullptr);
+}
+
+TEST(ResourceManagerTest, WarmupOnCreateLoadsVisionExecutorAtCreate) {
+  ASSERT_OK_AND_ASSIGN(
+      auto resource_manager,
+      CreateWithVisionSettings(kTestVisionModelWithAdapterPath,
+                               /*warmup_on_create=*/true));
+  // No TryLoadingVisionExecutor() call: it must already be loaded.
+  EXPECT_OK(resource_manager->AcquireVisionExecutor());
+}
+
+TEST(ResourceManagerTest, NoWarmupOnCreateDoesNotLoadVisionExecutor) {
+  ASSERT_OK_AND_ASSIGN(
+      auto resource_manager,
+      CreateWithVisionSettings(kTestVisionModelWithAdapterPath,
+                               /*warmup_on_create=*/false));
+  EXPECT_THAT(resource_manager->AcquireVisionExecutor(),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  // Lazy loading still works.
+  EXPECT_OK(resource_manager->TryLoadingVisionExecutor());
+  EXPECT_OK(resource_manager->AcquireVisionExecutor());
+}
+
+TEST(ResourceManagerTest, WarmupOnCreateVisionLoadFailureDoesNotFailCreate) {
+  // test_lm.litertlm has no vision encoder, so loading the vision executor
+  // fails with NotFound; Create must still succeed.
+  ASSERT_OK_AND_ASSIGN(auto resource_manager,
+                       CreateWithVisionSettings(kTestLmModelPath,
+                                                /*warmup_on_create=*/true));
+  EXPECT_THAT(resource_manager->AcquireVisionExecutor(),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace
