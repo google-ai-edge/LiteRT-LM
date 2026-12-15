@@ -101,6 +101,7 @@ class LiteRTLMServer(http.server.HTTPServer):
     super().__init__(server_address, RequestHandlerClass)
     self.allowed_origins = allowed_origins
     self.litert_lm_engine: litert_lm.Engine | None = None
+    self.sampling_top_k: int | None = None
     self.model_id: str | None = None
     self.backend: litert_lm.Backend | None = None
     self.max_num_tokens: int | None = None
@@ -319,6 +320,7 @@ def get_or_initialize_server_engine(
     )
   engine.__enter__()
   server.litert_lm_engine = engine
+  server.sampling_top_k = None
   server.model_id = model_id
   server.backend = resolved_backend
   server.max_num_tokens = resolved_max_num_tokens

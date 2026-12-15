@@ -20,6 +20,7 @@ from collections.abc import Mapping, Sequence
 import dataclasses
 import datetime
 import json
+import logging
 import traceback
 from typing import Any
 
@@ -30,9 +31,15 @@ import litert_lm
 from litert_lm_cli.commands.serve import openai_common
 from litert_lm_cli.commands.serve import util
 
+try:
+  from litert_lm_builder.runtime.proto import sampler_params_pb2
+except ImportError:
+  from runtime.proto import sampler_params_pb2
+
 
 _MIN_PENALTY = -2.0
 _MAX_PENALTY = 2.0
+_DEFAULT_TOP_K = sampler_params_pb2.SamplerParameters.DEFAULT_TOP_K
 
 
 def _parse_penalty_param(body: Mapping[str, Any], name: str) -> float | None:
@@ -76,8 +83,34 @@ def parse_repetition_penalty_config(
   )
 
 
+def _sampling_top_k(server: util.LiteRTLMServer | None) -> int:
+  if server is None or server.litert_lm_engine is None:
+    return _DEFAULT_TOP_K
+
+  if server.sampling_top_k is not None:
+    return server.sampling_top_k
+
+  top_k = None
+  try:
+    with litert_lm.ModelInfo(server.litert_lm_engine.model_path) as info:
+      if info.llm is not None:
+        top_k = info.llm.default_sampler_params.top_k
+  except (OSError, RuntimeError, ValueError) as e:
+    logging.warning(
+        "Cannot read sampler metadata (%s), using top_k=%d",
+        type(e).__name__,
+        _DEFAULT_TOP_K,
+    )
+
+  server.sampling_top_k = (
+      top_k if top_k is not None and top_k > 1 else _DEFAULT_TOP_K
+  )
+  return server.sampling_top_k
+
+
 def parse_sampler_config(
     body: dict[str, Any],
+    server: util.LiteRTLMServer | None = None,
 ) -> litert_lm.SamplerConfig | None:
   """Parses and validates sampler parameters from the request body."""
   temperature = body.get("temperature")
@@ -89,6 +122,9 @@ def parse_sampler_config(
 
   if all(v is None for v in (temperature, top_p, top_k, seed)):
     return None
+
+  if top_k is None and temperature != 0:
+    top_k = _sampling_top_k(server)
 
   return litert_lm.SamplerConfig(
       temperature=temperature,
@@ -456,7 +492,7 @@ def handle_post_chat_completions(handler: Any) -> None:
     return
 
   try:
-    sampler_config = parse_sampler_config(body)
+    sampler_config = parse_sampler_config(body, handler.server)
   except ValueError as e:
     handler.send_error(
         400,
