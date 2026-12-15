@@ -15,6 +15,7 @@
 #include "runtime/components/constrained_decoding/llg_constraint_provider.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -48,15 +49,73 @@ namespace {
 // SentencePiece stores a space as U+2581 ("▁").
 constexpr absl::string_view kSentencePieceSpace = "\xe2\x96\x81";
 
-// Returns the bytes that the vocabulary entry `token` decodes to. LLGuidance
-// matches grammars against these bytes, and they must also agree with the
-// tokens that `tokenize_fn` returns. SentencePiece-style entries differ from
-// their bytes in two ways, which this undoes like LLGuidance's own
+// Maps a GPT-2 byte-level BPE Unicode code point back to its raw byte, or
+// returns -1 if `codepoint` is outside the 256-character GPT-2 byte alphabet
+// (matching OpenAI's `bytes_to_unicode` and HuggingFace's `ByteLevel` decoder).
+int ByteLevelCodepointToByte(uint32_t codepoint) {
+  if ((codepoint >= 0x21 && codepoint <= 0x7E) ||
+      (codepoint >= 0xA1 && codepoint <= 0xAC) ||
+      (codepoint >= 0xAE && codepoint <= 0xFF)) {
+    return static_cast<int>(codepoint);
+  }
+  if (codepoint >= 0x0100 && codepoint <= 0x0120) {
+    return static_cast<int>(codepoint - 0x0100);
+  }
+  if (codepoint >= 0x0121 && codepoint <= 0x0142) {
+    return static_cast<int>(codepoint - 0x0121 + 0x7F);
+  }
+  if (codepoint == 0x0143) {
+    return 0xAD;
+  }
+  return -1;
+}
+
+// Decodes a GPT-2 byte-level BPE vocabulary entry into its raw bytes.
+// Matches HuggingFace's `ByteLevel::decode_chain`: if any code point in `token`
+// is not in the GPT-2 byte alphabet (or `token` is not valid UTF-8), returns
+// `token` unchanged.
+std::string DecodeByteLevelToken(absl::string_view token) {
+  std::string decoded;
+  decoded.reserve(token.size());
+  size_t i = 0;
+  while (i < token.size()) {
+    const uint8_t first = static_cast<uint8_t>(token[i]);
+    uint32_t codepoint = 0;
+    if (first < 0x80) {
+      codepoint = first;
+      ++i;
+    } else if (first >= 0xC2 && first <= 0xC5 && i + 1 < token.size()) {
+      // Every non-ASCII code point in the GPT-2 byte alphabet lies in
+      // [U+00A1, U+0143], which is always a 2-byte UTF-8 sequence starting with
+      // 0xC2..0xC5.
+      const uint8_t second = static_cast<uint8_t>(token[i + 1]);
+      if ((second & 0xC0) != 0x80) {
+        return std::string(token);
+      }
+      codepoint = (static_cast<uint32_t>(first & 0x1F) << 6) | (second & 0x3F);
+      i += 2;
+    } else {
+      return std::string(token);
+    }
+
+    const int byte = ByteLevelCodepointToByte(codepoint);
+    if (byte < 0) {
+      return std::string(token);
+    }
+    decoded.push_back(static_cast<char>(static_cast<uint8_t>(byte)));
+  }
+  return decoded;
+}
+
+// Returns the bytes that a SentencePiece-style vocabulary entry `token` decodes
+// to. LLGuidance matches grammars against these bytes, and they must also agree
+// with the tokens that `tokenize_fn` returns. SentencePiece-style entries
+// differ from their bytes in two ways, which this undoes like LLGuidance's own
 // tokenizer.json loader does:
 //   - A byte-fallback piece "<0xXX>" is the single byte 0xXX.
 //   - "▁" is a space.
 // Not for special tokens, which keep their name.
-std::string TokenToBytes(absl::string_view token) {
+std::string DecodeSentencePieceToken(absl::string_view token) {
   uint32_t byte = 0;
   if (token.size() == 6 && absl::StartsWith(token, "<0x") && token[5] == '>' &&
       absl::ascii_isxdigit(token[3]) && absl::ascii_isxdigit(token[4]) &&
@@ -66,28 +125,79 @@ std::string TokenToBytes(absl::string_view token) {
   return absl::StrReplaceAll(token, {{kSentencePieceSpace, " "}});
 }
 
-// Returns whether the tokens `tokenizer` returns for a text decode to exactly
-// that text, which LLGuidance assumes when it forces tokens. Some SentencePiece
-// models break this: add_dummy_prefix adds a leading "▁", and
-// remove_extra_whitespaces or NFKC normalization change the text. Probes the
-// tokenizer can't encode are skipped. `token_bytes` are the tokens' bytes as
-// LLGuidance stores them (special tokens start with 0xFF).
-// TODO: Remove once LLGuidance checks tokenize_fn results itself.
-bool TokenizesVerbatim(const Tokenizer& tokenizer,
-                       absl::Span<const std::string> token_bytes) {
-  for (absl::string_view probe : {"a", "1", "x y", "a  b", " a", "\n"}) {
+struct TokenizationProbe {
+  absl::string_view text;
+  std::vector<int> token_ids;
+};
+
+// Encodes representative ASCII probes once so we can both detect GPT-2
+// byte-level BPE vocabularies and verify that `tokenizer` round-trips text
+// verbatim for LLGuidance token forcing. Probes the tokenizer can't encode are
+// omitted.
+std::vector<TokenizationProbe> RunTokenizationProbes(
+    const Tokenizer& tokenizer) {
+  constexpr std::array<absl::string_view, 7> kProbes = {
+      "a", "1", "a b", "x y", "a  b", " a", "\n"};
+  std::vector<TokenizationProbe> results;
+  results.reserve(kProbes.size());
+  for (absl::string_view probe : kProbes) {
     absl::StatusOr<std::vector<int>> ids = tokenizer.TextToTokenIds(probe);
     if (!ids.ok() || ids->empty()) {
       continue;
     }
+    results.push_back(
+        TokenizationProbe{.text = probe, .token_ids = std::move(*ids)});
+  }
+  return results;
+}
+
+// Returns whether the probed tokenizations use GPT-2 byte-level BPE encoding
+// (e.g., spaces as "Ġ" U+0120 or newlines as "Ċ" U+010A).
+bool IsByteLevelBpe(absl::Span<const TokenizationProbe> probes,
+                    absl::Span<const std::string> raw_tokens) {
+  for (const TokenizationProbe& probe : probes) {
+    std::string raw_decoded;
+    std::string byte_level_decoded;
+    bool in_range = true;
+    for (int id : probe.token_ids) {
+      if (id < 0 || static_cast<size_t>(id) >= raw_tokens.size()) {
+        in_range = false;
+        break;
+      }
+      absl::StrAppend(&raw_decoded, raw_tokens[id]);
+      absl::StrAppend(&byte_level_decoded,
+                      DecodeByteLevelToken(raw_tokens[id]));
+    }
+    if (!in_range || byte_level_decoded == raw_decoded) {
+      continue;
+    }
+    if (byte_level_decoded == probe.text ||
+        (!absl::StartsWith(probe.text, " ") &&
+         byte_level_decoded == absl::StrCat(" ", probe.text))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Returns whether the probed tokenizations decode to their exact input text,
+// which LLGuidance assumes when it forces tokens. Some tokenizers break this:
+// SentencePiece's add_dummy_prefix or ByteLevel's add_prefix_space adds a
+// leading space, and remove_extra_whitespaces or NFKC normalization change the
+// text. `token_bytes` are the tokens' bytes as LLGuidance stores them (special
+// tokens start with 0xFF).
+// TODO: Remove once LLGuidance checks tokenize_fn results itself.
+bool TokenizesVerbatim(absl::Span<const TokenizationProbe> probes,
+                       absl::Span<const std::string> token_bytes) {
+  for (const TokenizationProbe& probe : probes) {
     std::string decoded;
-    for (int id : *ids) {
-      if (id < 0 || id >= token_bytes.size()) {
+    for (int id : probe.token_ids) {
+      if (id < 0 || static_cast<size_t>(id) >= token_bytes.size()) {
         return false;
       }
       absl::StrAppend(&decoded, token_bytes[id]);
     }
-    if (decoded != probe) {
+    if (decoded != probe.text) {
       return false;
     }
   }
@@ -143,14 +253,20 @@ LlgConstraintProvider::Create(const Tokenizer& tokenizer,
     is_special[eos_id] = true;
   }
 
+  const std::vector<TokenizationProbe> probes =
+      RunTokenizationProbes(tokenizer);
+  const bool is_byte_level_bpe = IsByteLevelBpe(probes, tokens);
+
   // `tokens` becomes the bytes LLGuidance stores for each token.
   for (size_t i = 0; i < tokens.size(); ++i) {
     if (is_special[i]) {
       // Special tokens need to be prefixed with 0xFF.
       // https://github.com/guidance-ai/llguidance/blob/main/docs/special_tokens.md
       tokens[i].insert(0, 1, '\xff');
+    } else if (is_byte_level_bpe) {
+      tokens[i] = DecodeByteLevelToken(tokens[i]);
     } else {
-      tokens[i] = TokenToBytes(tokens[i]);
+      tokens[i] = DecodeSentencePieceToken(tokens[i]);
     }
   }
 
@@ -209,7 +325,7 @@ LlgConstraintProvider::Create(const Tokenizer& tokenizer,
   };
   // Without a tokenize_fn, LLGuidance doesn't force tokens. The masks still
   // allow exactly the tokens that match the constraint.
-  if (!TokenizesVerbatim(tokenizer, tokens)) {
+  if (!TokenizesVerbatim(probes, tokens)) {
     ABSL_LOG(WARNING) << "The tokenizer changes the text it encodes (e.g. adds "
                          "a leading space), so constrained decoding won't "
                          "force canonical tokens.";

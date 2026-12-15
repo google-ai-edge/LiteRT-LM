@@ -468,7 +468,12 @@ cc_test(
         "//support/tokenizer",
         "//support/tokenizer:sentencepiece_tokenizer",
         "@crate_index__llguidance-1.9.1//:llguidance_cc"
-    ],
+    ] + select({
+        "//build_config:disable_huggingface_tokenizer": [],
+        "//conditions:default": [
+            "//support/tokenizer:huggingface_tokenizer",
+        ],
+    }),
 )
 
 cc_test(
