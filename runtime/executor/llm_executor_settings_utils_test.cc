@@ -69,11 +69,12 @@ using ::testing::StrEq;
 using ::testing::status::IsOkAndHolds;
 using ::testing::status::StatusIs;
 
-// YnnpackMode::kAuto enables YNNPACK only in builds that have it.
-#if defined(LITERT_HAS_YNNPACK)
-constexpr bool kHasYnnpack = true;
+// YnnpackMode::kAuto enables YNNPACK only in builds that have it, and never on
+// iOS.
+#if defined(LITERT_HAS_YNNPACK) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
+constexpr bool kAutoEnablesYnnpack = true;
 #else
-constexpr bool kHasYnnpack = false;
+constexpr bool kAutoEnablesYnnpack = false;
 #endif
 
 }  // namespace

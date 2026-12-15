@@ -105,7 +105,8 @@ ABSL_FLAG(litert::lm::YnnpackMode, enable_ynnpack,
           "Supported values: true, false, auto. Auto enables YNNPACK for "
           "non-Gemma models that have SDPA ops and no "
           "odml.fused_sdpa_cache_update op, and only in builds that have "
-          "YNNPACK (--define=litert_enable_ynnpack=true).");
+          "YNNPACK (--define=litert_enable_ynnpack=true). Auto keeps YNNPACK "
+          "off on iOS.");
 ABSL_FLAG(bool, gpu_external_tensor_mode, false,
           "If false (by default), the GPU backend will use no external tensor "
           "mode which runs slightly faster during decode. It should be set "

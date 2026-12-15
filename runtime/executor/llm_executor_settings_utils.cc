@@ -86,8 +86,17 @@ int DefaultNumThreadsToCompile() { return kMinNumThreadsToCompile; }
 #endif
 constexpr int kDefaultNumStepsOfCommandBufferPreparations = 2;
 
-// Only YnnpackMode::kAuto uses it, in builds that have YNNPACK.
+// Only YnnpackMode::kAuto uses these, in builds that have YNNPACK.
 #if defined(LITERT_HAS_YNNPACK)
+// Whether YnnpackMode::kAuto may enable YNNPACK on this platform. It is off on
+// iOS. An explicit YnnpackMode::kOn still enables YNNPACK there.
+// TODO: b/592028658 - Enable on iOS once the YNNPACK failures there are fixed.
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+constexpr bool kAutoYnnpackOnThisPlatform = false;
+#else
+constexpr bool kAutoYnnpackOnThisPlatform = true;
+#endif
+
 // Best-effort executor-level guard for direct executor callers: only returns
 // true when LlmMetadata explicitly marks the model as Gemma. Missing metadata
 // or unset llm_model_type intentionally fails open here; the engine-level
@@ -348,9 +357,10 @@ absl::StatusOr<litert::Options> CreateCompilationOptions(
         // linked, so auto mode enables YNNPACK only in builds that have it.
 #if defined(LITERT_HAS_YNNPACK)
         // Without the model resources, the model can't be inspected, so leave
-        // YNNPACK disabled. Also keep YNNPACK disabled for Gemma models and
-        // models containing odml.fused_sdpa_cache_update.
-        if (resources != nullptr && !IsGemmaModelResources(*resources)) {
+        // YNNPACK disabled. Also keep YNNPACK disabled on iOS, for Gemma models
+        // and for models containing odml.fused_sdpa_cache_update.
+        if (kAutoYnnpackOnThisPlatform && resources != nullptr &&
+            !IsGemmaModelResources(*resources)) {
           const ModelSdpaOps sdpa_ops = GetModelResourcesSdpaOps(*resources);
           enable_ynnpack =
               sdpa_ops.has_sdpa && !sdpa_ops.has_fused_sdpa_cache_update;
