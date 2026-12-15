@@ -832,6 +832,7 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::PrepareFirstPrefillAfterDecode(
 }
 
 absl::Status LlmLiteRtCompiledModelExecutorBase::OnContextSwitch() {
+  cached_decode_exec_.Clear();
   // The drafter's activations and the adaptive policy's content estimates come
   // from the previous context's decode steps.
   mtp_primed_ = false;
@@ -1539,13 +1540,6 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::PrepareAttentionMasks(
 
 absl::Status LlmLiteRtCompiledModelExecutorBase::BindTensorsAndRunDecode(
     TensorBuffer* output_logits) {
-  absl::flat_hash_map<absl::string_view, TensorBuffer> decode_input_buffers;
-  for (const auto& [input_name, input_buffer] : decode_input_buffers_) {
-    LITERT_ASSIGN_OR_RETURN(auto input_buffer_dup, input_buffer.Duplicate());
-    decode_input_buffers.insert_or_assign(input_name,
-                                          std::move(input_buffer_dup));
-  }
-
   int output_heads = 1;
   if (llm_context_->runtime_config().output_heads.has_value()) {
     output_heads = llm_context_->runtime_config().output_heads.value();
@@ -1556,6 +1550,130 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::BindTensorsAndRunDecode(
 
   auto* litert_state = dynamic_cast<LitertState*>(active_state);
   RET_CHECK(litert_state != nullptr);
+
+  const bool residency_enabled =
+      gpu_enable_metal_residency_set_.load(std::memory_order_relaxed);
+  const bool can_use_positional_cache =
+      !pre_graph_run_callback_ && !post_graph_run_callback_ &&
+      !run_options_factory_ && !sampler_handles_input_ &&
+      !llm_context_->processed_context().lora_id().has_value() &&
+      litert_state->GetAllocationPolicy() !=
+          LitertState::AllocationPolicy::kPingPong;
+
+  if (can_use_positional_cache) {
+    if (!cached_decode_exec_.valid ||
+        cached_decode_exec_.state_ptr != litert_state ||
+        cached_decode_exec_.state_num_entries !=
+            litert_state->GetNumEntries() ||
+        cached_decode_exec_.output_heads != output_heads) {
+      cached_decode_exec_.Clear();
+
+      absl::flat_hash_map<absl::string_view, TensorBuffer> in_map;
+      for (const auto& [name, buf] : decode_input_buffers_) {
+        LITERT_ASSIGN_OR_RETURN(auto dup, buf.Duplicate());
+        in_map.insert_or_assign(name, std::move(dup));
+      }
+      ABSL_RETURN_IF_ERROR(BindZeroLoRABuffers(kDecodeSignatureRunner, in_map));
+
+      absl::flat_hash_map<absl::string_view, TensorBuffer> out_map;
+      for (const auto& [name, buf] : decode_output_buffers_) {
+        LITERT_ASSIGN_OR_RETURN(auto dup, buf.Duplicate());
+        out_map.insert_or_assign(name, std::move(dup));
+      }
+      LITERT_ASSIGN_OR_RETURN(
+          auto state_buffers,
+          litert_state->GetStateBuffers(*compiled_model_,
+                                        kDecodeSignatureRunner));
+      for (auto& [name, buf] : state_buffers.input_buffers) {
+        in_map.insert_or_assign(name, std::move(buf));
+      }
+      for (auto& [name, buf] : state_buffers.output_buffers) {
+        out_map.insert_or_assign(name, std::move(buf));
+      }
+
+      LITERT_ASSIGN_OR_RETURN(
+          size_t sig_idx,
+          compiled_model_->GetSignatureIndex(kDecodeSignatureRunner));
+      LITERT_ASSIGN_OR_RETURN(auto in_names,
+                              compiled_model_->GetSignatureInputNames(sig_idx));
+      LITERT_ASSIGN_OR_RETURN(
+          auto out_names, compiled_model_->GetSignatureOutputNames(sig_idx));
+
+      cached_decode_exec_.c_inputs.resize(in_names.size(), nullptr);
+      cached_decode_exec_.c_outputs.resize(out_names.size(), nullptr);
+      cached_decode_exec_.owned_buffers.reserve(in_names.size() +
+                                                out_names.size());
+      for (size_t i = 0; i < in_names.size(); ++i) {
+        auto it = in_map.find(in_names[i]);
+        if (it != in_map.end()) {
+          cached_decode_exec_.c_inputs[i] = it->second.Get();
+          cached_decode_exec_.owned_buffers.push_back(std::move(it->second));
+        }
+      }
+      int logits_slot = -1;
+      for (size_t i = 0; i < out_names.size(); ++i) {
+        auto it = out_map.find(out_names[i]);
+        RET_CHECK(it != out_map.end())
+            << "Missing decode output TensorBuffer: " << out_names[i];
+        if (out_names[i] == signatures_.output_logits) {
+          logits_slot = static_cast<int>(i);
+          cached_decode_exec_.default_logits_handle = it->second.Get();
+        }
+        cached_decode_exec_.c_outputs[i] = it->second.Get();
+        cached_decode_exec_.owned_buffers.push_back(std::move(it->second));
+      }
+
+      litert::Options opts = GetRunOptions();
+      LITERT_ASSIGN_OR_RETURN(
+          cached_decode_exec_.c_run_options,
+          litert::CompiledModel::BuildOptions(opts, compiled_model_->env_));
+      cached_decode_exec_.sig_index = sig_idx;
+      cached_decode_exec_.logits_output_slot = logits_slot;
+      cached_decode_exec_.state_ptr = litert_state;
+      cached_decode_exec_.state_num_entries = litert_state->GetNumEntries();
+      cached_decode_exec_.output_heads = output_heads;
+      cached_decode_exec_.residency_enabled = residency_enabled;
+      cached_decode_exec_.valid = true;
+    } else if (cached_decode_exec_.residency_enabled != residency_enabled) {
+      litert::Options opts = GetRunOptions();
+      LITERT_ASSIGN_OR_RETURN(
+          cached_decode_exec_.c_run_options,
+          litert::CompiledModel::BuildOptions(opts, compiled_model_->env_));
+      cached_decode_exec_.residency_enabled = residency_enabled;
+    }
+
+    if (cached_decode_exec_.logits_output_slot >= 0) {
+      cached_decode_exec_.c_outputs[cached_decode_exec_.logits_output_slot] =
+          (output_logits != nullptr)
+              ? output_logits->Get()
+              : cached_decode_exec_.default_logits_handle;
+    }
+    auto* runtime = compiled_model_->env_.runtime;
+    for (LiteRtTensorBuffer out_buf : cached_decode_exec_.c_outputs) {
+      bool has_event = false;
+      if (runtime->HasTensorBufferEvent(out_buf, &has_event) ==
+              kLiteRtStatusOk &&
+          has_event) {
+        (void)runtime->ClearTensorBufferEvent(out_buf);
+      }
+    }
+    bool async = true;
+    LITERT_RETURN_IF_ERROR(compiled_model_->RunCApiHelper(
+        cached_decode_exec_.sig_index, cached_decode_exec_.c_inputs.size(),
+        cached_decode_exec_.c_inputs.data(),
+        cached_decode_exec_.c_outputs.size(),
+        cached_decode_exec_.c_outputs.data(), async,
+        cached_decode_exec_.c_run_options.get(),
+        /*scheduling_info=*/nullptr));
+    return absl::OkStatus();
+  }
+
+  absl::flat_hash_map<absl::string_view, TensorBuffer> decode_input_buffers;
+  for (const auto& [input_name, input_buffer] : decode_input_buffers_) {
+    LITERT_ASSIGN_OR_RETURN(auto input_buffer_dup, input_buffer.Duplicate());
+    decode_input_buffers.insert_or_assign(input_name,
+                                          std::move(input_buffer_dup));
+  }
 
   absl::flat_hash_map<absl::string_view, TensorBuffer> decode_output_buffers;
   for (const auto& [output_name, output_buffer] : decode_output_buffers_) {
@@ -2048,6 +2166,7 @@ LlmLiteRtCompiledModelExecutorBase::CloneState() const {
 
 absl::Status LlmLiteRtCompiledModelExecutorBase::RestoreState(
     std::unique_ptr<StateInterface> state) {
+  cached_decode_exec_.Clear();
   mtp_primed_ = false;
   if (sampler_ != nullptr && sampler_->HandlesInput()) {
     ABSL_RETURN_IF_ERROR(SetSamplerInputHandling(/*reset=*/true));
@@ -2113,6 +2232,7 @@ LlmLiteRtCompiledModelExecutorBase::CloneLocalOrRecurrentState() const {
 
 absl::Status LlmLiteRtCompiledModelExecutorBase::RestoreLocalOrRecurrentState(
     std::unique_ptr<StateInterface> state) {
+  cached_decode_exec_.Clear();
   mtp_primed_ = false;
   if (sampler_ != nullptr && sampler_->HandlesInput()) {
     ABSL_RETURN_IF_ERROR(SetSamplerInputHandling(/*reset=*/true));
@@ -2371,6 +2491,7 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::UpdateSamplerConfig() {
 }
 
 absl::Status LlmLiteRtCompiledModelExecutorBase::SwapSamplerInputTensors() {
+  cached_decode_exec_.Clear();
   // Move the input_pos and mask to previous ones.
   std::swap(decode_prev_input_pos_,
             decode_input_buffers_[signatures_.input_positions]);
@@ -2546,6 +2667,7 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::SetCurrentStep(int new_step) {
 }
 
 absl::Status LlmLiteRtCompiledModelExecutorBase::Reset() {
+  cached_decode_exec_.Clear();
   llm_context_->runtime_state().current_step = 0;
   llm_context_->runtime_state().ran_decode = false;
   llm_context_->runtime_state().mrope_position_delta = 0;
