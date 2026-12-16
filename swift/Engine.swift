@@ -442,25 +442,41 @@ private func makeCSessionConfig(
   }
   do {
     if let samplerConfig = samplerConfig {
+      // Only the fields that are set are sent, with an unspecified sampler type, so that the
+      // runtime keeps the model's default sampler values for the others.
       let cSamplerParams = try LiteRTLMError.create(
         "litert_lm_sampler_params_create", sessionConfigError
       ) { out in
-        litert_lm_sampler_params_create(kLiteRtLmSamplerTypeTopP, out)
+        litert_lm_sampler_params_create(kLiteRtLmSamplerTypeUnspecified, out)
       }
       defer { litert_lm_sampler_params_delete(cSamplerParams) }
 
-      try LiteRTLMError.check(
-        litert_lm_sampler_params_set_top_k(cSamplerParams, Int32(samplerConfig.topK)),
-        "litert_lm_sampler_params_set_top_k", sessionConfigError)
-      try LiteRTLMError.check(
-        litert_lm_sampler_params_set_top_p(cSamplerParams, samplerConfig.topP),
-        "litert_lm_sampler_params_set_top_p", sessionConfigError)
-      try LiteRTLMError.check(
-        litert_lm_sampler_params_set_temperature(cSamplerParams, samplerConfig.temperature),
-        "litert_lm_sampler_params_set_temperature", sessionConfigError)
-      try LiteRTLMError.check(
-        litert_lm_sampler_params_set_seed(cSamplerParams, Int32(samplerConfig.seed)),
-        "litert_lm_sampler_params_set_seed", sessionConfigError)
+      if let topK = samplerConfig.topK {
+        guard let cTopK = Int32(exactly: topK) else {
+          throw LiteRTLMError.config(.invalidTopK)
+        }
+        try LiteRTLMError.check(
+          litert_lm_sampler_params_set_top_k(cSamplerParams, cTopK),
+          "litert_lm_sampler_params_set_top_k", sessionConfigError)
+      }
+      if let topP = samplerConfig.topP {
+        try LiteRTLMError.check(
+          litert_lm_sampler_params_set_top_p(cSamplerParams, topP),
+          "litert_lm_sampler_params_set_top_p", sessionConfigError)
+      }
+      if let temperature = samplerConfig.temperature {
+        try LiteRTLMError.check(
+          litert_lm_sampler_params_set_temperature(cSamplerParams, temperature),
+          "litert_lm_sampler_params_set_temperature", sessionConfigError)
+      }
+      if let seed = samplerConfig.seed {
+        guard let cSeed = Int32(exactly: seed) else {
+          throw sessionConfigError("seed must be in \(Int32.min)...\(Int32.max)")
+        }
+        try LiteRTLMError.check(
+          litert_lm_sampler_params_set_seed(cSamplerParams, cSeed),
+          "litert_lm_sampler_params_set_seed", sessionConfigError)
+      }
 
       try LiteRTLMError.check(
         litert_lm_session_config_set_sampler_params(cSessionConfig, cSamplerParams),

@@ -144,40 +144,48 @@ public struct EngineConfig: Hashable, Sendable {
 }
 
 /// Configuration for the sampling process.
+///
+/// Each property left `nil` keeps the model's default sampler value (from the model metadata); each
+/// property that is set overrides only that value. For example,
+/// `try SamplerConfig(temperature: 0.8)` samples like the model's default sampler with temperature
+/// 0.8, and `try SamplerConfig()` keeps the model's default sampler.
 public struct SamplerConfig {
 
-  /// The number of most likely tokens (top logits) to consider at each step of sampling.
-  public let topK: Int
+  /// The number of most likely tokens (top logits) to consider at each step of sampling, or `nil`
+  /// for the model's default.
+  public let topK: Int?
 
-  /// The cumulative probability threshold for nucleus sampling.
-  public let topP: Float
+  /// The cumulative probability threshold for nucleus sampling, or `nil` for the model's default.
+  public let topP: Float?
 
-  /// The temperature to use for sampling.
-  public let temperature: Float
+  /// The temperature to use for sampling, or `nil` for the model's default.
+  public let temperature: Float?
 
-  /// The seed to use for randomization. Default to 0 (same default as engine code).
-  public let seed: Int
+  /// The seed to use for randomization, or `nil` for the model's default.
+  public let seed: Int?
 
   /// - Parameters:
-  ///   - topK: The number of most likely tokens (top logits) to consider at each step of sampling.
-  ///   - topP: The cumulative probability threshold for nucleus sampling.
-  ///   - temperature: The temperature to use for sampling.
-  ///   - seed: The seed to use for randomization. Default to 0 (same default as engine code).
-  /// - Throws: `LiteRTLMError` if `topK` is less than or equal to 0, `topP` is not in [0, 1], or
-  ///   `temperature` is less than 0.
+  ///   - topK: The number of most likely tokens (top logits) to consider at each step of sampling,
+  ///     or `nil` for the model's default.
+  ///   - topP: The cumulative probability threshold for nucleus sampling, or `nil` for the model's
+  ///     default.
+  ///   - temperature: The temperature to use for sampling, or `nil` for the model's default.
+  ///   - seed: The seed to use for randomization, or `nil` for the model's default.
+  /// - Throws: `LiteRTLMError` if `topK` is set and less than or equal to 0, `topP` is set and not
+  ///   in [0, 1], or `temperature` is set and less than 0.
   public init(
-    topK: Int,
-    topP: Float,
-    temperature: Float,
-    seed: Int = 0
+    topK: Int? = nil,
+    topP: Float? = nil,
+    temperature: Float? = nil,
+    seed: Int? = nil
   ) throws {
-    if topK <= 0 {
+    if let topK, topK <= 0 || Int32(exactly: topK) == nil {
       throw LiteRTLMError.config(.invalidTopK)
     }
-    if topP < 0 || topP > 1 {
+    if let topP, !(topP >= 0 && topP <= 1) {
       throw LiteRTLMError.config(.invalidTopP)
     }
-    if temperature < 0 {
+    if let temperature, !(temperature >= 0 && temperature.isFinite) {
       throw LiteRTLMError.config(.invalidTemperature)
     }
 

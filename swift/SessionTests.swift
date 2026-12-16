@@ -184,6 +184,80 @@ class SessionTests: XCTestCase {
     XCTAssertFalse(response.isEmpty)
   }
 
+  // MARK: - SamplerConfig
+
+  func testSamplerConfigDefaultsAreUnset() throws {
+    let config = try SamplerConfig()
+    XCTAssertNil(config.topK)
+    XCTAssertNil(config.topP)
+    XCTAssertNil(config.temperature)
+    XCTAssertNil(config.seed)
+  }
+
+  func testSamplerConfigWithOneFieldLeavesOthersUnset() throws {
+    let config = try SamplerConfig(temperature: 0.8)
+    XCTAssertEqual(config.temperature, 0.8)
+    XCTAssertNil(config.topK)
+    XCTAssertNil(config.topP)
+    XCTAssertNil(config.seed)
+  }
+
+  func testSamplerConfigValidatesSetFields() {
+    for topK in [0, -1, Int(Int32.max) + 1] {
+      XCTAssertThrowsError(try SamplerConfig(topK: topK)) { error in
+        XCTAssertEqual(error as? LiteRTLMError, .config(.invalidTopK))
+      }
+    }
+    for topP: Float in [-0.1, 1.1, .nan, .infinity] {
+      XCTAssertThrowsError(try SamplerConfig(topP: topP)) { error in
+        XCTAssertEqual(error as? LiteRTLMError, .config(.invalidTopP))
+      }
+    }
+    for temperature: Float in [-0.1, .nan, .infinity] {
+      XCTAssertThrowsError(try SamplerConfig(temperature: temperature)) { error in
+        XCTAssertEqual(error as? LiteRTLMError, .config(.invalidTemperature))
+      }
+    }
+  }
+
+  func testCreateSessionRejectsOutOfRangeSeed() async throws {
+    let config = try SessionConfig(samplerConfig: try SamplerConfig(seed: Int(Int32.max) + 1))
+    await assertThrowsAsync(try await engine.createSession(with: config))
+  }
+
+  /// Returns the response of a new session with `samplerConfig` to "Hello". The test model's
+  /// default sampler is top-p with topK = 1 (temperature 0, topP 0.7), so the response is
+  /// deterministic as long as topK = 1 is kept.
+  private func generate(samplerConfig: SamplerConfig?) async throws -> String {
+    let session = try await engine.createSession(
+      with: try SessionConfig(samplerConfig: samplerConfig))
+    return try await session.generateContent([.text("Hello")])
+  }
+
+  func testSamplerConfigWithOneFieldKeepsOtherFieldsFromModel() async throws {
+    let modelSamplerResponse = try await generate(samplerConfig: nil)
+
+    // topK = 1 comes from the model, so a higher temperature doesn't change the response.
+    let response = try await generate(samplerConfig: try SamplerConfig(temperature: 0.8))
+
+    XCTAssertEqual(response, modelSamplerResponse)
+  }
+
+  func testEmptySamplerConfigKeepsModelSampler() async throws {
+    let modelSamplerResponse = try await generate(samplerConfig: nil)
+
+    let response = try await generate(samplerConfig: try SamplerConfig())
+
+    XCTAssertEqual(response, modelSamplerResponse)
+  }
+
+  func testSamplerConfigWithAllFieldsOverridesModelSampler() async throws {
+    let response = try await generate(
+      samplerConfig: try SamplerConfig(topK: 10, topP: 0.95, temperature: 0.8, seed: 1))
+
+    XCTAssertFalse(response.isEmpty)
+  }
+
   func testMaxOutputTokensLimitsTheResponse() async throws {
     let shortSession = try await makeSession(maxOutputTokens: 1)
     let longSession = try await makeSession(maxOutputTokens: 4)
