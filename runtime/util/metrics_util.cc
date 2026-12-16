@@ -51,6 +51,14 @@ proto::BenchmarkTurnData TurnDataToProto(
   return proto_data;
 }
 
+proto::MemorySplitMb MemorySplitToProto(const MemorySplitMb& split) {
+  proto::MemorySplitMb proto_split;
+  proto_split.set_total_mb(split.total_mb);
+  proto_split.set_cpu_mb(split.cpu_mb);
+  proto_split.set_accelerator_mb(split.accelerator_mb);
+  return proto_split;
+}
+
 }  // namespace
 
 absl::StatusOr<proto::LitertLmMetrics> ToProto(const LitertLmMetrics& metrics) {
@@ -58,6 +66,14 @@ absl::StatusOr<proto::LitertLmMetrics> ToProto(const LitertLmMetrics& metrics) {
 
   proto_metrics.set_peak_mem_mb(metrics.peak_mem_mb);
   proto_metrics.set_peak_private_mb(metrics.peak_private_mb);
+  if (metrics.peak_resident_ram_mb.has_value()) {
+    *proto_metrics.mutable_peak_resident_ram_mb() =
+        MemorySplitToProto(*metrics.peak_resident_ram_mb);
+  }
+  if (metrics.peak_os_attributed_mb.has_value()) {
+    *proto_metrics.mutable_peak_os_attributed_mb() =
+        MemorySplitToProto(*metrics.peak_os_attributed_mb);
+  }
   if (metrics.peak_accelerator_mb.has_value()) {
     proto_metrics.set_peak_accelerator_mb(*metrics.peak_accelerator_mb);
   }

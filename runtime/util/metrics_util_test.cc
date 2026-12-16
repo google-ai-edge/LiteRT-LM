@@ -73,6 +73,61 @@ TEST(MetricsUtilTest, ZeroAcceleratorMemoryIsDistinctFromUnsupported) {
   EXPECT_THAT(proto.peak_accelerator_mb(), FloatEq(0.0f));
 }
 
+TEST(MetricsUtilTest, PopulatedMemorySplitsAreSerialized) {
+  LitertLmMetrics metrics;
+  metrics.peak_mem_mb = 1548.0f;
+  metrics.peak_private_mb = 783.5f;
+  metrics.peak_resident_ram_mb = MemorySplitMb{
+      .total_mb = 1548.0f,
+      .cpu_mb = 352.5f,
+      .accelerator_mb = 1195.5f,
+  };
+  metrics.peak_os_attributed_mb = MemorySplitMb{
+      .total_mb = 783.5f,
+      .cpu_mb = 353.0f,
+      .accelerator_mb = 430.5f,
+  };
+
+  ASSERT_OK_AND_ASSIGN(proto::LitertLmMetrics proto, ToProto(metrics));
+
+  ASSERT_TRUE(proto.has_peak_resident_ram_mb());
+  EXPECT_THAT(proto.peak_resident_ram_mb().total_mb(), FloatEq(1548.0f));
+  EXPECT_THAT(proto.peak_resident_ram_mb().cpu_mb(), FloatEq(352.5f));
+  EXPECT_THAT(proto.peak_resident_ram_mb().accelerator_mb(), FloatEq(1195.5f));
+  ASSERT_TRUE(proto.has_peak_os_attributed_mb());
+  EXPECT_THAT(proto.peak_os_attributed_mb().total_mb(), FloatEq(783.5f));
+  EXPECT_THAT(proto.peak_os_attributed_mb().cpu_mb(), FloatEq(353.0f));
+  EXPECT_THAT(proto.peak_os_attributed_mb().accelerator_mb(), FloatEq(430.5f));
+  EXPECT_THAT(proto.peak_mem_mb(), FloatEq(1548.0f));
+  EXPECT_THAT(proto.peak_private_mb(), FloatEq(783.5f));
+}
+
+TEST(MetricsUtilTest, UnsetMemorySplitsRemainUnsetInProto) {
+  LitertLmMetrics metrics;
+
+  ASSERT_OK_AND_ASSIGN(proto::LitertLmMetrics proto, ToProto(metrics));
+
+  EXPECT_FALSE(proto.has_peak_resident_ram_mb());
+  EXPECT_FALSE(proto.has_peak_os_attributed_mb());
+}
+
+TEST(MetricsUtilTest, ZeroMemorySplitsAreDistinctFromUnset) {
+  LitertLmMetrics metrics;
+  metrics.peak_resident_ram_mb = MemorySplitMb{0.0f, 0.0f, 0.0f};
+  metrics.peak_os_attributed_mb = MemorySplitMb{0.0f, 0.0f, 0.0f};
+
+  ASSERT_OK_AND_ASSIGN(proto::LitertLmMetrics proto, ToProto(metrics));
+
+  ASSERT_TRUE(proto.has_peak_resident_ram_mb());
+  EXPECT_THAT(proto.peak_resident_ram_mb().total_mb(), FloatEq(0.0f));
+  EXPECT_THAT(proto.peak_resident_ram_mb().cpu_mb(), FloatEq(0.0f));
+  EXPECT_THAT(proto.peak_resident_ram_mb().accelerator_mb(), FloatEq(0.0f));
+  ASSERT_TRUE(proto.has_peak_os_attributed_mb());
+  EXPECT_THAT(proto.peak_os_attributed_mb().total_mb(), FloatEq(0.0f));
+  EXPECT_THAT(proto.peak_os_attributed_mb().cpu_mb(), FloatEq(0.0f));
+  EXPECT_THAT(proto.peak_os_attributed_mb().accelerator_mb(), FloatEq(0.0f));
+}
+
 TEST(MetricsUtilTest, WithBenchmarkInfo) {
   proto::BenchmarkParams params;
   params.set_num_prefill_tokens(128);

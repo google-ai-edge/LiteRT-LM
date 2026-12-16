@@ -36,6 +36,7 @@
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
+#include "litert/core/util/memory_profiling/memory_monitor.h"  // from @litert
 #include "runtime/components/constrained_decoding/no_repeat_ngram_config.h"
 #include "runtime/components/constrained_decoding/repetition_penalty_config.h"
 #include "runtime/components/constrained_decoding/suppress_tokens_config.h"
@@ -214,21 +215,48 @@ struct LiteRtLmSettings {
   absl::flat_hash_map<std::string, std::string> custom_backend_options;
 };
 
+// Memory usage in megabytes (MiB), split into CPU and accelerator (GPU / NPU)
+// shares. For a single sample, `total_mb == cpu_mb + accelerator_mb`.
+struct MemorySplitMb {
+  float total_mb = 0.0f;
+  float cpu_mb = 0.0f;
+  float accelerator_mb = 0.0f;
+};
+
 struct LitertLmMetrics {
   std::optional<BenchmarkInfo> benchmark_info;
+  // All peak memory fields below are cumulative high-water marks measured from
+  // before engine creation through the end of the current iteration (so across
+  // iterations of a multi-iteration run they are monotonically non-decreasing,
+  // and the final iteration reflects the overall peak of the run).
+
+  // Deprecated: use `peak_resident_ram_mb` instead. Populated with
+  // `peak_resident_ram_mb->total_mb` (CPU + accelerator) when available.
   float peak_mem_mb = 0.0f;
+  // Deprecated: use `peak_os_attributed_mb` instead. Populated with
+  // `peak_os_attributed_mb->total_mb` (CPU + accelerator) when available.
   float peak_private_mb = 0.0f;
-  // Peak accelerator (GPU / NPU) memory used by the process, in MB. Unset when
-  // peak memory reporting is disabled or accelerator memory is not reported
-  // for this run.
+  // Cumulative peak physical memory resident in RAM (CPU + accelerator), in MB,
+  // kept as the whole split from the sample where total resident RAM peaked.
+  // Unset when peak memory reporting is disabled or unsupported.
+  std::optional<MemorySplitMb> peak_resident_ram_mb;
+  // Cumulative peak memory attributed to the process by the OS (CPU +
+  // accelerator), in MB, kept as the whole split from the sample where total
+  // OS-attributed memory peaked. Unset when peak memory reporting is disabled
+  // or unsupported.
+  std::optional<MemorySplitMb> peak_os_attributed_mb;
+  // Cumulative peak accelerator (GPU / NPU) memory used by the process, in MB.
+  // Unset when peak memory reporting is disabled or accelerator memory is not
+  // reported for this run.
   std::optional<float> peak_accelerator_mb;
-  // Breakdown of `peak_accelerator_mb` into platform-specific categories, in
-  // MB.
+  // Breakdown of `peak_accelerator_mb` into platform-specific categories from
+  // the sample where accelerator memory peaked, in MB.
   std::vector<std::pair<std::string, float>> peak_accelerator_breakdown_mb;
 };
 
-// Aggregated (median) statistics of the metrics collected over multiple
-// iterations of the same benchmark. Metrics which were not reported by any
+// Aggregated statistics of the metrics collected over multiple iterations of
+// the same benchmark: medians for timing/throughput metrics and maxima for
+// cumulative peak memory metrics. Metrics which were not reported by any
 // iteration are left empty / unset.
 struct AggregatedLitertLmMetrics {
   // The number of iterations the statistics are computed from.
@@ -246,20 +274,33 @@ struct AggregatedLitertLmMetrics {
   // index within an iteration.
   std::vector<double> prefill_tokens_per_sec;
   std::vector<double> decode_tokens_per_sec;
-  // Median peak memory usage, in MB.
+  // Deprecated: use `peak_resident_ram_mb` and `peak_os_attributed_mb` instead.
+  // Maximum peak memory usage across iterations, in MB.
   std::optional<float> peak_mem_mb;
   std::optional<float> peak_private_mb;
+  // Maximum peak physical memory resident in RAM (CPU + accelerator) across
+  // iterations, in MB. Selected as the whole `MemorySplitMb` from the iteration
+  // with the highest `total_mb` so `total_mb == cpu_mb + accelerator_mb` is
+  // preserved.
+  std::optional<MemorySplitMb> peak_resident_ram_mb;
+  // Maximum peak memory attributed to the process by the OS (CPU + accelerator)
+  // across iterations, in MB. Selected as the whole `MemorySplitMb` from the
+  // iteration with the highest `total_mb` so `total_mb == cpu_mb +
+  // accelerator_mb` is preserved.
+  std::optional<MemorySplitMb> peak_os_attributed_mb;
+  // Maximum peak accelerator (GPU / NPU) memory across iterations, in MB.
   std::optional<float> peak_accelerator_mb;
-  // Median of each peak accelerator memory breakdown category, in MB, keyed by
-  // the category name. Like `init_phases`, each category is aggregated
-  // independently, so unlike a single iteration's breakdown the medians do not
-  // necessarily sum to `peak_accelerator_mb`.
+  // Breakdown of `peak_accelerator_mb` into platform-specific categories, in
+  // MB, keyed by category name, taken from the iteration with the highest
+  // `peak_accelerator_mb`.
   absl::btree_map<std::string, float> peak_accelerator_breakdown_mb;
 };
 
-// Computes the median of each benchmark metric across the per-iteration
-// metrics collected by RunLiteRtLm. For an even number of values, the median is
-// the average of the two middle values.
+// Aggregates per-iteration benchmark metrics collected by RunLiteRtLm.
+// Timing and throughput metrics are aggregated by median (for an even number of
+// values, the average of the two middle values). Cumulative peak memory metrics
+// are aggregated by maximum across iterations (for a monotonically
+// non-decreasing series this equals the final iteration / overall run peak).
 AggregatedLitertLmMetrics ComputeMedianMetrics(
     const std::vector<LitertLmMetrics>& metrics);
 
@@ -267,6 +308,12 @@ AggregatedLitertLmMetrics ComputeMedianMetrics(
 // sinks, e.g. when `settings.log_sink_file` is set).
 void LogBenchmarkInfo(const BenchmarkInfo& benchmark_info,
                       const LiteRtLmSettings& settings);
+
+// Logs aggregated benchmark metrics (medians for timing/throughput and maxima
+// for peak memory) to INFO (and any registered log sinks, e.g. when
+// `settings.log_sink_file` is set).
+void LogAggregatedMetrics(const AggregatedLitertLmMetrics& aggregated,
+                          const LiteRtLmSettings& settings);
 
 // Builds the content list from the input data.
 absl::StatusOr<nlohmann::json> BuildContentList(
@@ -324,6 +371,14 @@ absl::Status PrintMessage(const nlohmann::ordered_json& message,
                           std::stringstream& captured_output,
                           std::string* active_channel = nullptr,
                           bool streaming = false);
+
+namespace internal {
+
+// Populates the peak memory fields of `metric` from `peaks`.
+void PopulateMemoryMetrics(const litert::profiling::MemoryPeaks& peaks,
+                           LitertLmMetrics& metric);
+
+}  // namespace internal
 
 }  // namespace lm
 }  // namespace litert

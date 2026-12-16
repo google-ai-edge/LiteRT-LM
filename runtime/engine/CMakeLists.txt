@@ -131,6 +131,43 @@ target_link_libraries(runtime_engine_io_types
 )
 
 # ==============================================================================
+# Memory Usage Formatter
+# ==============================================================================
+add_litertlm_library(runtime_engine_memory_usage_formatter STATIC
+  memory_usage_formatter.cc
+)
+add_library(LiteRTLM::Runtime::Engine::MemoryUsageFormatter ALIAS runtime_engine_memory_usage_formatter)
+
+target_include_directories(runtime_engine_memory_usage_formatter
+  PUBLIC
+    ${LITERTLM_GENERATED_SRC_DIR}
+    ${LITERTLM_INCLUDE_PATHS}
+)
+
+target_link_libraries(runtime_engine_memory_usage_formatter
+  PUBLIC
+    LITERTLM_DEPS
+)
+
+# The memory monitor and formatting helpers come from LiteRT
+# (litert/core/util/memory_profiling, litert_memory_profiling), linked through
+# the LiteRT aggregate in LITERTLM_DEPS. The aggregate links LiteRT's archives
+# by path, which drops the system libraries that library needs, so they are
+# repeated here (and inherited PUBLIC by runtime_engine_litert_lm_lib). Keep in
+# sync with litert/core/util/memory_profiling/CMakeLists.txt in LiteRT.
+if(WIN32)
+  # dxgi: IDXGIAdapter3::QueryVideoMemoryInfo; gdi32: D3DKMTQueryStatistics.
+  target_link_libraries(runtime_engine_memory_usage_formatter PUBLIC dxgi gdi32)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # dlopen() of libnvidia-ml.so at run time.
+  target_link_libraries(runtime_engine_memory_usage_formatter PUBLIC ${CMAKE_DL_LIBS})
+elseif(APPLE)
+  # Metal: MTLDevice.currentAllocatedSize. Foundation: NSArray / NSString.
+  target_link_libraries(runtime_engine_memory_usage_formatter
+    PUBLIC "-framework Metal" "-framework Foundation")
+endif()
+
+# ==============================================================================
 # Engine Lib
 # ==============================================================================
 add_litertlm_library(runtime_engine_litert_lm_lib STATIC
@@ -148,6 +185,7 @@ target_link_libraries(runtime_engine_litert_lm_lib
     LiteRTLM::Runtime::Engine::Interface
     LiteRTLM::Runtime::Engine::Settings
     LiteRTLM::Runtime::Engine::IoTypes
+    LiteRTLM::Runtime::Engine::MemoryUsageFormatter
     LiteRTLM::Runtime::Components
     LiteRTLM::Runtime::Conversation
     LiteRTLM::Runtime::Core
@@ -259,5 +297,6 @@ target_link_libraries(runtime_engine_libs INTERFACE
   LiteRTLM::Runtime::Engine::IoTypes
   LiteRTLM::Runtime::Engine::Lib
   LiteRTLM::Runtime::Engine::LitertLmMainFlags
+  LiteRTLM::Runtime::Engine::MemoryUsageFormatter
   LiteRTLM::Runtime::Engine::SharedFlags
 )

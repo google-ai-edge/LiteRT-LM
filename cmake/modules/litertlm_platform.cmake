@@ -21,6 +21,8 @@ set(LITERTLM_WINDOWS_SYSTEM_LIBS
     advapi32.lib
     bcrypt.lib
     dbghelp.lib
+    dxgi.lib
+    gdi32.lib
     iphlpapi.lib
     ntdll.lib
     ole32.lib

@@ -23,8 +23,6 @@
 
 #include "runtime/engine/litert_lm_lib.h"
 
-#include "runtime/util/memory_profiling/accelerator_memory_monitor.h"
-
 #if defined(_WIN32)
 #include <io.h>
 #else
@@ -67,6 +65,9 @@
 #include "absl/time/time.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "litert/cc/internal/scoped_file.h"  // from @litert
+#include "litert/core/util/memory_profiling/accelerator_memory_monitor.h"  // from @litert
+#include "litert/core/util/memory_profiling/memory_monitor.h"  // from @litert
+#include "litert/core/util/memory_profiling/memory_snapshot.h"  // from @litert
 #include "runtime/components/constrained_decoding/constraint.h"
 #include "runtime/components/constrained_decoding/constraint_provider_factory.h"
 #include "runtime/components/constrained_decoding/llg_constraint_config.h"
@@ -80,6 +81,7 @@
 #include "runtime/engine/engine_factory.h"
 #include "runtime/engine/engine_settings.h"
 #include "runtime/engine/io_types.h"
+#include "runtime/engine/memory_usage_formatter.h"
 #include "runtime/executor/executor_backend_registry.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/llm_executor_settings.h"
@@ -90,8 +92,6 @@
 #include "runtime/util/scoped_file.h"
 #include "runtime/util/status_macros.h"  // NOLINT
 #include "re2/re2.h"  // from @com_googlesource_code_re2
-#include "tflite/profiling/memory_info.h"  // from @litert
-#include "tflite/profiling/memory_usage_monitor.h"  // from @litert
 
 namespace litert {
 namespace lm {
@@ -106,10 +106,14 @@ using ::litert::lm::InputText;
 using ::litert::lm::LlmExecutorSettings;
 using ::litert::lm::Message;
 using ::litert::lm::ModelAssets;
+using ::litert::profiling::AcceleratorMemoryBytesToMb;
+using ::litert::profiling::MemoryMonitor;
+using ::litert::profiling::MemoryPeaks;
+using ::litert::profiling::MemorySplit;
 using ::nlohmann::json;
 
-// Memory check interval in milliseconds.
-constexpr int kMemoryCheckIntervalMs = 50;
+// Memory check interval.
+constexpr absl::Duration kMemoryCheckInterval = absl::Milliseconds(50);
 
 namespace {
 
@@ -641,62 +645,21 @@ void LogBenchmarkInfo(const litert::lm::BenchmarkInfo& benchmark_info,
 
 namespace {
 
-// Logs the peak accelerator memory usage: the headline total, the per-category
-// breakdown and the largest individual allocations.
-void LogAcceleratorMemoryUsage(const LiteRtLmSettings& settings,
-                               const AcceleratorMemoryUsage& peak_accelerator) {
-  const float peak_accelerator_mb =
-      AcceleratorMemoryBytesToMb(peak_accelerator.total_bytes);
-  if (!settings.log_sink_file.has_value()) {
-    ABSL_LOG(INFO) << "Peak accelerator memory usage: " << peak_accelerator_mb
-                   << "MB.";
-  } else {
-    ABSL_LOG(INFO) << absl::StrFormat("Peak accelerator memory usage: %.2f MB",
-                                      peak_accelerator_mb);
-  }
-  // The lines below are diagnostic only. They deliberately avoid the
-  // "<name>: <value> <unit>" shape so that they are not picked up as metrics
-  // by the log parsers.
-  if (!peak_accelerator.breakdown.empty()) {
-    ABSL_LOG(INFO) << "Peak accelerator memory usage breakdown: "
-                   << FormatAcceleratorMemoryBreakdown(peak_accelerator);
-  }
-  for (const std::string& line :
-       FormatAcceleratorMemoryAllocations(peak_accelerator)) {
-    ABSL_LOG(INFO) << line;
-  }
+MemorySplitMb ToMemorySplitMb(const MemorySplit& split) {
+  return MemorySplitMb{
+      .total_mb = AcceleratorMemoryBytesToMb(split.total_bytes),
+      .cpu_mb = AcceleratorMemoryBytesToMb(split.cpu_bytes),
+      .accelerator_mb = AcceleratorMemoryBytesToMb(split.accelerator_bytes),
+  };
 }
 
-void LogMemoryUsage(const LiteRtLmSettings& settings, float peak_mem_mb,
-                    float peak_private_mb,
-                    const AcceleratorMemoryUsage* peak_accelerator = nullptr) {
-  if (!settings.log_sink_file.has_value()) {
-    ABSL_LOG(INFO) << "Peak system ram usage: " << peak_mem_mb << "MB.";
-    ABSL_LOG(INFO) << "Memory usage: "
-                   << tflite::profiling::memory::GetMemoryUsage();
-    ABSL_LOG(INFO) << "Peak private footprint: " << peak_private_mb << "MB.";
-  } else {
-    ABSL_LOG(INFO) << absl::StrFormat("Peak system ram usage: %.2f MB",
-                                      peak_mem_mb);
-    ABSL_LOG(INFO) << absl::StrFormat("Peak private footprint: %.2f MB",
-                                      peak_private_mb);
-    auto memory_usage = tflite::profiling::memory::GetMemoryUsage();
-    if (memory_usage.IsSupported()) {
-      ABSL_LOG(INFO) << absl::StrFormat("Physical footprint: %.2f MB",
-                                        memory_usage.mem_footprint_kb / 1000.0);
-      ABSL_LOG(INFO) << absl::StrFormat(
-          "Total non-mmapped heap size: %.2f MB",
-          memory_usage.total_allocated_bytes / 1000.0 / 1000.0);
-      ABSL_LOG(INFO) << absl::StrFormat(
-          "In-use heap size: %.2f MB",
-          memory_usage.in_use_allocated_bytes / 1000.0 / 1000.0);
-      ABSL_LOG(INFO) << absl::StrFormat(
-          "Private footprint: %.2f MB",
-          memory_usage.private_footprint_bytes / 1000.0 / 1000.0);
-    }
-  }
-  if (peak_accelerator != nullptr) {
-    LogAcceleratorMemoryUsage(settings, *peak_accelerator);
+void LogMemoryUsage(const LiteRtLmSettings& settings,
+                    const MemoryPeaks& peaks) {
+  const PeakMemoryLineFormat format = settings.log_sink_file.has_value()
+                                          ? PeakMemoryLineFormat::kStandard
+                                          : PeakMemoryLineFormat::kLegacyStdout;
+  for (const std::string& line : FormatPeakMemoryUsageLines(peaks, format)) {
+    ABSL_LOG(INFO) << line;
   }
 }
 
@@ -749,6 +712,29 @@ absl::Duration MedianDuration(std::vector<absl::Duration> values) {
   return (values[middle - 1] + values[middle]) / 2;
 }
 
+// Updates `max_split` with `candidate` when `candidate` is set, non-NaN, and
+// strictly larger than the current max (or when `max_split` is unset).
+void UpdateMaxMemorySplit(const std::optional<MemorySplitMb>& candidate,
+                          std::optional<MemorySplitMb>& max_split) {
+  if (!candidate.has_value() || std::isnan(candidate->total_mb)) {
+    return;
+  }
+  if (!max_split.has_value() || candidate->total_mb > max_split->total_mb) {
+    max_split = candidate;
+  }
+}
+
+// Updates `max_mb` with `candidate_mb` when it is non-NaN and strictly larger
+// than the current max (or when `max_mb` is unset).
+void UpdateMaxMemoryMb(float candidate_mb, std::optional<float>& max_mb) {
+  if (std::isnan(candidate_mb)) {
+    return;
+  }
+  if (!max_mb.has_value() || candidate_mb > *max_mb) {
+    max_mb = candidate_mb;
+  }
+}
+
 // Formats the aggregated accelerator memory breakdown as
 // "name=1.00 MB, other=2.00 MB", matching the per-iteration format produced by
 // FormatAcceleratorMemoryBreakdown().
@@ -760,12 +746,40 @@ std::string FormatAggregatedAcceleratorMemoryBreakdown(
       });
 }
 
-// Logs the aggregated (median) metrics of a multi-iteration benchmark run.
+}  // namespace
+
+namespace internal {
+
+void PopulateMemoryMetrics(const MemoryPeaks& peaks, LitertLmMetrics& metric) {
+  if (peaks.resident_in_ram.has_value()) {
+    metric.peak_resident_ram_mb = ToMemorySplitMb(*peaks.resident_in_ram);
+    metric.peak_mem_mb = metric.peak_resident_ram_mb->total_mb;
+  }
+  if (peaks.attributed_by_os.has_value()) {
+    metric.peak_os_attributed_mb = ToMemorySplitMb(*peaks.attributed_by_os);
+    metric.peak_private_mb = metric.peak_os_attributed_mb->total_mb;
+  }
+  if (peaks.accelerator.has_value()) {
+    metric.peak_accelerator_mb =
+        AcceleratorMemoryBytesToMb(peaks.accelerator->total_bytes);
+    metric.peak_accelerator_breakdown_mb.clear();
+    metric.peak_accelerator_breakdown_mb.reserve(
+        peaks.accelerator->breakdown.size());
+    for (const auto& [category, bytes] : peaks.accelerator->breakdown) {
+      metric.peak_accelerator_breakdown_mb.emplace_back(
+          category, AcceleratorMemoryBytesToMb(bytes));
+    }
+  }
+}
+
+}  // namespace internal
+
+// Logs the aggregated metrics of a multi-iteration benchmark run (medians for
+// timing/throughput metrics, maxima for cumulative peak memory metrics).
 //
 // The metric labels are deliberately identical to the ones used by
 // LogBenchmarkInfo() and LogMemoryUsage() so that the log parsers, which keep
-// the last occurrence of each metric, report the median of all the iterations
-// rather than the values of the last one.
+// the last occurrence of each metric, pick up the aggregated summary.
 void LogAggregatedMetrics(const AggregatedLitertLmMetrics& aggregated,
                           const LiteRtLmSettings& settings) {
   if (!settings.log_sink_file.has_value()) {
@@ -817,6 +831,22 @@ void LogAggregatedMetrics(const AggregatedLitertLmMetrics& aggregated,
     if (aggregated.peak_private_mb.has_value()) {
       ss << "  Peak private footprint: " << *aggregated.peak_private_mb << "MB."
          << std::endl;
+    }
+    if (aggregated.peak_resident_ram_mb.has_value()) {
+      ss << "  Resident RAM peak: " << aggregated.peak_resident_ram_mb->total_mb
+         << " MB\n";
+      ss << "  Resident RAM at peak (CPU): "
+         << aggregated.peak_resident_ram_mb->cpu_mb << " MB\n";
+      ss << "  Resident RAM at peak (accelerator): "
+         << aggregated.peak_resident_ram_mb->accelerator_mb << " MB\n";
+    }
+    if (aggregated.peak_os_attributed_mb.has_value()) {
+      ss << "  OS-attributed memory peak: "
+         << aggregated.peak_os_attributed_mb->total_mb << " MB\n";
+      ss << "  OS-attributed memory at peak (CPU): "
+         << aggregated.peak_os_attributed_mb->cpu_mb << " MB\n";
+      ss << "  OS-attributed memory at peak (accelerator): "
+         << aggregated.peak_os_attributed_mb->accelerator_mb << " MB\n";
     }
     if (aggregated.peak_accelerator_mb.has_value()) {
       ss << "  Peak accelerator memory usage: "
@@ -873,6 +903,28 @@ void LogAggregatedMetrics(const AggregatedLitertLmMetrics& aggregated,
       ABSL_LOG(INFO) << absl::StrFormat("Peak private footprint: %.2f MB",
                                         *aggregated.peak_private_mb);
     }
+    if (aggregated.peak_resident_ram_mb.has_value()) {
+      ABSL_LOG(INFO) << absl::StrFormat(
+          "Resident RAM peak: %.2f MB",
+          aggregated.peak_resident_ram_mb->total_mb);
+      ABSL_LOG(INFO) << absl::StrFormat(
+          "Resident RAM at peak (CPU): %.2f MB",
+          aggregated.peak_resident_ram_mb->cpu_mb);
+      ABSL_LOG(INFO) << absl::StrFormat(
+          "Resident RAM at peak (accelerator): %.2f MB",
+          aggregated.peak_resident_ram_mb->accelerator_mb);
+    }
+    if (aggregated.peak_os_attributed_mb.has_value()) {
+      ABSL_LOG(INFO) << absl::StrFormat(
+          "OS-attributed memory peak: %.2f MB",
+          aggregated.peak_os_attributed_mb->total_mb);
+      ABSL_LOG(INFO) << absl::StrFormat(
+          "OS-attributed memory at peak (CPU): %.2f MB",
+          aggregated.peak_os_attributed_mb->cpu_mb);
+      ABSL_LOG(INFO) << absl::StrFormat(
+          "OS-attributed memory at peak (accelerator): %.2f MB",
+          aggregated.peak_os_attributed_mb->accelerator_mb);
+    }
     if (aggregated.peak_accelerator_mb.has_value()) {
       ABSL_LOG(INFO) << absl::StrFormat(
           "Peak accelerator memory usage: %.2f MB",
@@ -885,6 +937,8 @@ void LogAggregatedMetrics(const AggregatedLitertLmMetrics& aggregated,
     }
   }
 }
+
+namespace {
 
 // Checks that `benchmark_append_chunks`, which enables the multi-prefill
 // benchmark, is consistent with the other settings.
@@ -1381,26 +1435,40 @@ AggregatedLitertLmMetrics ComputeMedianMetrics(
   // Prefill / decode speeds, grouped by the turn index within an iteration.
   std::vector<std::vector<double>> prefill_tokens_per_sec;
   std::vector<std::vector<double>> decode_tokens_per_sec;
-  std::vector<double> peak_mem_mb;
-  std::vector<double> peak_private_mb;
-  std::vector<double> peak_accelerator_mb;
-  absl::flat_hash_map<std::string, std::vector<double>>
-      peak_accelerator_breakdown_mb;
 
   for (const LitertLmMetrics& metric : metrics) {
     // Memory usage is only reported when --report_peak_memory_footprint is set.
-    if (metric.peak_mem_mb > 0.0f) {
-      peak_mem_mb.push_back(metric.peak_mem_mb);
+    // Per-iteration memory metrics are cumulative high-water marks, so
+    // aggregate by maximum across iterations (preserving split and breakdown
+    // consistency from the peak iteration). When the structured split is
+    // present, even an explicit 0.0 MB reading is a real measurement and is
+    // used as the authoritative total for the deprecated legacy field too.
+    if (metric.peak_resident_ram_mb.has_value()) {
+      UpdateMaxMemorySplit(metric.peak_resident_ram_mb,
+                           aggregated.peak_resident_ram_mb);
+      UpdateMaxMemoryMb(metric.peak_resident_ram_mb->total_mb,
+                        aggregated.peak_mem_mb);
+    } else if (metric.peak_mem_mb > 0.0f) {
+      UpdateMaxMemoryMb(metric.peak_mem_mb, aggregated.peak_mem_mb);
     }
-    if (metric.peak_private_mb > 0.0f) {
-      peak_private_mb.push_back(metric.peak_private_mb);
+    if (metric.peak_os_attributed_mb.has_value()) {
+      UpdateMaxMemorySplit(metric.peak_os_attributed_mb,
+                           aggregated.peak_os_attributed_mb);
+      UpdateMaxMemoryMb(metric.peak_os_attributed_mb->total_mb,
+                        aggregated.peak_private_mb);
+    } else if (metric.peak_private_mb > 0.0f) {
+      UpdateMaxMemoryMb(metric.peak_private_mb, aggregated.peak_private_mb);
     }
     // Unset when accelerator memory tracking is unsupported. A supported
     // platform reporting zero is a real measurement and is aggregated.
-    if (metric.peak_accelerator_mb.has_value()) {
-      peak_accelerator_mb.push_back(*metric.peak_accelerator_mb);
+    if (metric.peak_accelerator_mb.has_value() &&
+        !std::isnan(*metric.peak_accelerator_mb) &&
+        (!aggregated.peak_accelerator_mb.has_value() ||
+         *metric.peak_accelerator_mb > *aggregated.peak_accelerator_mb)) {
+      aggregated.peak_accelerator_mb = *metric.peak_accelerator_mb;
+      aggregated.peak_accelerator_breakdown_mb.clear();
       for (const auto& [category, mb] : metric.peak_accelerator_breakdown_mb) {
-        peak_accelerator_breakdown_mb[category].push_back(mb);
+        aggregated.peak_accelerator_breakdown_mb[category] = mb;
       }
     }
     if (!metric.benchmark_info.has_value()) {
@@ -1460,20 +1528,6 @@ AggregatedLitertLmMetrics ComputeMedianMetrics(
   aggregated.decode_tokens_per_sec.reserve(decode_tokens_per_sec.size());
   for (const std::vector<double>& speeds : decode_tokens_per_sec) {
     aggregated.decode_tokens_per_sec.push_back(Median(speeds));
-  }
-  if (!peak_mem_mb.empty()) {
-    aggregated.peak_mem_mb = static_cast<float>(Median(peak_mem_mb));
-  }
-  if (!peak_private_mb.empty()) {
-    aggregated.peak_private_mb = static_cast<float>(Median(peak_private_mb));
-  }
-  if (!peak_accelerator_mb.empty()) {
-    aggregated.peak_accelerator_mb =
-        static_cast<float>(Median(peak_accelerator_mb));
-    for (const auto& [category, values] : peak_accelerator_breakdown_mb) {
-      aggregated.peak_accelerator_breakdown_mb[category] =
-          static_cast<float>(Median(values));
-    }
   }
   return aggregated;
 }
@@ -1571,33 +1625,36 @@ absl::Status RunLiteRtLm(const LiteRtLmSettings& settings,
 
   ABSL_ASSIGN_OR_RETURN(EngineSettings engine_settings,
                         CreateEngineSettings(settings));
+
+  // Started before the engine is created so that the peak covers model loading
+  // as well as inference. Only query the accelerator when the engine uses one
+  // (a CPU-only run holds no accelerator memory, and querying a sleeping
+  // discrete GPU can wake it and slow down the run; b/581640795).
+  std::unique_ptr<MemoryMonitor> mem_monitor;
+  if (settings.report_peak_memory_footprint) {
+    const MemoryMonitor::Scope scope =
+        UsesAccelerator(engine_settings)
+            ? MemoryMonitor::Scope::kHostAndAccelerator
+            : MemoryMonitor::Scope::kHostOnly;
+    mem_monitor = std::make_unique<MemoryMonitor>(scope, kMemoryCheckInterval);
+    mem_monitor->Start();
+  }
+
   ABSL_ASSIGN_OR_RETURN(auto engine, CreateEngine(settings, engine_settings));
 
   // Get the session config.
   SessionConfig session_config = CreateSessionConfig(settings);
 
-  // Metrics of each iteration. They are always collected so that the median
-  // over all the iterations can be reported at the end of the run.
+  // Metrics of each iteration. They are always collected so that aggregated
+  // statistics over all iterations can be reported at the end of the run.
   std::vector<LitertLmMetrics> iteration_metrics;
   iteration_metrics.reserve(settings.num_iterations);
 
-  // Accelerator memory is only tracked when the engine uses an accelerator.
-  const bool track_accelerator_memory = UsesAccelerator(engine_settings);
-
   for (int i = 0; i < settings.num_iterations; ++i) {
-    std::unique_ptr<tflite::profiling::memory::MemoryUsageMonitor> mem_monitor;
-    std::unique_ptr<AcceleratorMemoryMonitor> accelerator_mem_monitor;
-    if (settings.report_peak_memory_footprint) {
-      mem_monitor =
-          std::make_unique<tflite::profiling::memory::MemoryUsageMonitor>(
-              kMemoryCheckIntervalMs);
+    if (i > 0 && mem_monitor != nullptr) {
+      // Resume accumulating into the monitor's peaks after any inter-iteration
+      // cooldown sleep.
       mem_monitor->Start();
-      if (track_accelerator_memory) {
-        // No-op on platforms where accelerator memory tracking is unsupported.
-        accelerator_mem_monitor = std::make_unique<AcceleratorMemoryMonitor>(
-            absl::Milliseconds(kMemoryCheckIntervalMs));
-        accelerator_mem_monitor->Start();
-      }
     }
 
     // Session and Conversation are mutually exclusive. Only when
@@ -1670,41 +1727,18 @@ absl::Status RunLiteRtLm(const LiteRtLmSettings& settings,
       }
     }
 
-    // Manually resetting the session to ensure that memory usage from
-    // `GetMemoryUsage()` is reporting idle engine state without active
-    // sessions.
+    if (mem_monitor != nullptr) {
+      // Stop before tearing down the session/conversation so that Stop()'s
+      // final sample captures active KV-cache and session memory even on fast
+      // runs shorter than the sampling interval.
+      mem_monitor->Stop();
+      const MemoryPeaks peaks = mem_monitor->GetPeaks();
+      internal::PopulateMemoryMetrics(peaks, metric);
+      LogMemoryUsage(settings, peaks);
+    }
+
     conversation.reset();
     session.reset();
-
-    if (settings.report_peak_memory_footprint) {
-      float peak_mem_mb = 0.0f;
-      float peak_private_mb = 0.0f;
-      if (mem_monitor != nullptr) {
-        mem_monitor->Stop();
-        peak_mem_mb = mem_monitor->GetPeakMemUsageInMB();
-        peak_private_mb = mem_monitor->GetPeakPrivateFootprintInMB();
-        metric.peak_mem_mb = peak_mem_mb;
-        metric.peak_private_mb = peak_private_mb;
-      }
-      std::optional<AcceleratorMemoryUsage> peak_accelerator;
-      if (accelerator_mem_monitor != nullptr) {
-        accelerator_mem_monitor->Stop();
-        peak_accelerator = accelerator_mem_monitor->GetPeakUsage();
-      }
-      if (peak_accelerator.has_value()) {
-        metric.peak_accelerator_mb =
-            AcceleratorMemoryBytesToMb(peak_accelerator->total_bytes);
-        metric.peak_accelerator_breakdown_mb.reserve(
-            peak_accelerator->breakdown.size());
-        for (const auto& [category, bytes] : peak_accelerator->breakdown) {
-          metric.peak_accelerator_breakdown_mb.emplace_back(
-              category, AcceleratorMemoryBytesToMb(bytes));
-        }
-      }
-      LogMemoryUsage(
-          settings, peak_mem_mb, peak_private_mb,
-          peak_accelerator.has_value() ? &*peak_accelerator : nullptr);
-    }
     iteration_metrics.push_back(std::move(metric));
     if (i + 1 < settings.num_iterations &&
         settings.sleep_between_iterations > absl::ZeroDuration()) {
@@ -1715,8 +1749,9 @@ absl::Status RunLiteRtLm(const LiteRtLmSettings& settings,
     }
   }
 
-  // Report the median of the per-iteration metrics. A single iteration is
-  // already fully reported by the logs above.
+  // Report the aggregated per-iteration metrics (medians for timing/throughput
+  // and maxima for cumulative peak memory). A single iteration is already fully
+  // reported by the logs above.
   if (iteration_metrics.size() > 1) {
     LogAggregatedMetrics(ComputeMedianMetrics(iteration_metrics), settings);
   }

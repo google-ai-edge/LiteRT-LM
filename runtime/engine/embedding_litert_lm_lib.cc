@@ -52,22 +52,22 @@
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
+#include "litert/core/util/memory_profiling/memory_monitor.h"  // from @litert
 #include "runtime/components/model_resources.h"
 #include "runtime/core/embedding_engine_impl.h"
 #include "runtime/engine/embedding_engine.h"
 #include "runtime/engine/embedding_engine_settings.h"
 #include "runtime/engine/io_types.h"
+#include "runtime/engine/memory_usage_formatter.h"
 #include "runtime/executor/embedding/embedding_executor_base.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
 #include "runtime/proto/embedding_metadata.pb.h"
 #include "runtime/util/litert_util.h"
 #include "runtime/util/memory_mapped_file.h"
-#include "runtime/util/memory_profiling/accelerator_memory_monitor.h"
 #include "runtime/util/scoped_file.h"
 #include "runtime/util/status_macros.h"
 #include "support/tokenizer/tokenizer.h"
-#include "tflite/profiling/memory_usage_monitor.h"  // from @litert
 
 namespace litert::lm {
 namespace {
@@ -87,8 +87,9 @@ using ::litert::lm::MemoryMappedFile;
 using ::litert::lm::ModelAssets;
 using ::litert::lm::OwnedEnvironment;
 using ::litert::lm::ScopedFile;
+using ::litert::profiling::MemoryMonitor;
 
-constexpr int kMemoryCheckIntervalMs = 50;
+constexpr absl::Duration kMemoryCheckInterval = absl::Milliseconds(50);
 
 EmbeddingLiteRtLmSettings& DefaultSettings() {
   static absl::NoDestructor<EmbeddingLiteRtLmSettings> default_settings;
@@ -208,72 +209,39 @@ bool ParseBool(absl::string_view value) {
   return value == "true" || value == "True" || value == "1";
 }
 
-// Returns true if any executor (main, vision or audio) runs on an accelerator
-// rather than the CPU. Accelerator memory is only tracked for such engines: a
-// CPU-only run holds none, and sampling it is not free (b/581640795).
-bool UsesAccelerator(const EmbeddingEngineSettings& settings) {
-  if (!IsCpuBackend(settings.GetMainExecutorSettings().GetBackend())) {
-    return true;
-  }
-  if (const auto& vision = settings.GetVisionExecutorSettings();
-      vision.has_value() && !IsCpuBackend(vision->GetBackend())) {
-    return true;
-  }
-  if (const auto& audio = settings.GetAudioExecutorSettings();
-      audio.has_value() && !IsCpuBackend(audio->GetBackend())) {
-    return true;
-  }
-  return false;
-}
-
-void StopAndReportPeakMemoryUsage(
-    tflite::profiling::memory::MemoryUsageMonitor* mem_monitor,
-    AcceleratorMemoryMonitor* accelerator_mem_monitor,
-    bool report_peak_memory_footprint, std::string* report_out) {
-  if (!report_peak_memory_footprint) {
+void StopAndReportPeakMemoryUsage(MemoryMonitor* mem_monitor,
+                                  std::string* report_out) {
+  if (mem_monitor == nullptr) {
     return;
   }
-  if (mem_monitor != nullptr) {
-    mem_monitor->Stop();
-    const float peak_ram_mb = mem_monitor->GetPeakPrivateFootprintInMB();
-    if (peak_ram_mb !=
-        tflite::profiling::memory::MemoryUsageMonitor::kInvalidMemUsageMB) {
-      ABSL_LOG(INFO) << absl::StrFormat("Peak system ram usage: %.2f MB",
-                                        peak_ram_mb);
-      Emit(report_out,
-           absl::StrFormat("Peak system ram usage: %.2f MB", peak_ram_mb));
-    }
-  }
-
-  if (accelerator_mem_monitor == nullptr) {
-    return;
-  }
-  accelerator_mem_monitor->Stop();
-  const std::optional<AcceleratorMemoryUsage> peak_accelerator =
-      accelerator_mem_monitor->GetPeakUsage();
-  if (!peak_accelerator.has_value()) {
-    return;
-  }
-  std::vector<std::string> lines;
-  lines.push_back(absl::StrFormat(
-      "Peak accelerator memory usage: %.2f MB",
-      AcceleratorMemoryBytesToMb(peak_accelerator->total_bytes)));
-  if (!peak_accelerator->breakdown.empty()) {
-    lines.push_back(
-        absl::StrCat("Peak accelerator memory usage breakdown: ",
-                     FormatAcceleratorMemoryBreakdown(*peak_accelerator)));
-  }
-  for (std::string& line :
-       FormatAcceleratorMemoryAllocations(*peak_accelerator)) {
-    lines.push_back(std::move(line));
-  }
-  for (const std::string& line : lines) {
+  mem_monitor->Stop();
+  for (const std::string& line : FormatPeakMemoryUsageLines(
+           mem_monitor->GetPeaks(), PeakMemoryLineFormat::kStandard)) {
     ABSL_LOG(INFO) << line;
     Emit(report_out, line);
   }
 }
 
 }  // namespace
+
+namespace internal {
+
+bool UsesAccelerator(Backend main_backend,
+                     std::optional<Backend> vision_backend,
+                     std::optional<Backend> audio_backend) {
+  if (!IsCpuBackend(main_backend)) {
+    return true;
+  }
+  if (vision_backend.has_value() && !IsCpuBackend(*vision_backend)) {
+    return true;
+  }
+  if (audio_backend.has_value() && !IsCpuBackend(*audio_backend)) {
+    return true;
+  }
+  return false;
+}
+
+}  // namespace internal
 
 absl::Status SetEmbeddingFlag(EmbeddingLiteRtLmSettings* settings,
                               absl::string_view name, absl::string_view value) {
@@ -386,6 +354,21 @@ absl::Status RunEmbedding(const EmbeddingLiteRtLmSettings& run_settings,
   const std::string backend_str = run_settings.backend;
   LITERT_ASSIGN_OR_RETURN(Backend backend,
                           ::litert::lm::GetBackendFromString(backend_str));
+
+  std::optional<Backend> vision_backend = std::nullopt;
+  if (const auto& vision_backend_str = run_settings.vision_backend;
+      vision_backend_str.has_value() && !vision_backend_str->empty()) {
+    LITERT_ASSIGN_OR_RETURN(vision_backend, ::litert::lm::GetBackendFromString(
+                                                *vision_backend_str));
+  }
+
+  std::optional<Backend> audio_backend = std::nullopt;
+  if (const auto& audio_backend_str = run_settings.audio_backend;
+      audio_backend_str.has_value() && !audio_backend_str->empty()) {
+    LITERT_ASSIGN_OR_RETURN(
+        audio_backend, ::litert::lm::GetBackendFromString(*audio_backend_str));
+  }
+
   const bool enable_file_backed_model_loading = (backend == Backend::NPU);
 
   bool use_mmap = run_settings.use_mmap;
@@ -396,16 +379,15 @@ absl::Status RunEmbedding(const EmbeddingLiteRtLmSettings& run_settings,
     use_mmap = false;
   }
 
-  std::unique_ptr<tflite::profiling::memory::MemoryUsageMonitor> mem_monitor;
+  std::unique_ptr<MemoryMonitor> mem_monitor;
   if (run_settings.report_peak_memory_footprint) {
-    mem_monitor =
-        std::make_unique<tflite::profiling::memory::MemoryUsageMonitor>(
-            kMemoryCheckIntervalMs);
+    const MemoryMonitor::Scope scope =
+        internal::UsesAccelerator(backend, vision_backend, audio_backend)
+            ? MemoryMonitor::Scope::kHostAndAccelerator
+            : MemoryMonitor::Scope::kHostOnly;
+    mem_monitor = std::make_unique<MemoryMonitor>(scope, kMemoryCheckInterval);
     mem_monitor->Start();
   }
-  // Accelerator memory tracking starts further down, once the engine settings
-  // say whether the engine uses an accelerator at all.
-  std::unique_ptr<AcceleratorMemoryMonitor> accelerator_mem_monitor;
 
   LITERT_ASSIGN_OR_RETURN(auto model_assets,
                           CreateModelAssets(use_mmap, model_path, report_out));
@@ -433,31 +415,20 @@ absl::Status RunEmbedding(const EmbeddingLiteRtLmSettings& run_settings,
             return tokenizer;
           });
 
-  std::optional<Backend> vision_backend = std::nullopt;
-  if (const auto vision_backend_str = run_settings.vision_backend;
-      vision_backend_str.has_value() && !vision_backend_str->empty()) {
-    LITERT_ASSIGN_OR_RETURN(vision_backend, ::litert::lm::GetBackendFromString(
-                                                *vision_backend_str));
-  } else if (resources
-                 ->GetTFLiteModel(
-                     proto::EmbeddingMetadata::TF_LITE_VISION_ENCODER)
-                 .ok()) {
+  if (!vision_backend.has_value() &&
+      resources
+          ->GetTFLiteModel(proto::EmbeddingMetadata::TF_LITE_VISION_ENCODER)
+          .ok()) {
     vision_backend = backend;
   }
 
-  std::optional<Backend> audio_backend = std::nullopt;
-  if (const auto audio_backend_str = run_settings.audio_backend;
-      audio_backend_str.has_value() && !audio_backend_str->empty()) {
-    LITERT_ASSIGN_OR_RETURN(
-        audio_backend, ::litert::lm::GetBackendFromString(*audio_backend_str));
-  } else if (resources
-                 ->GetTFLiteModel(
-                     proto::EmbeddingMetadata::TF_LITE_AUDIO_ENCODER_HW)
-                 .ok() ||
-             resources
-                 ->GetTFLiteModel(
-                     proto::EmbeddingMetadata::TF_LITE_AUDIO_FRONTEND)
-                 .ok()) {
+  if (!audio_backend.has_value() &&
+      (resources
+           ->GetTFLiteModel(proto::EmbeddingMetadata::TF_LITE_AUDIO_ENCODER_HW)
+           .ok() ||
+       resources
+           ->GetTFLiteModel(proto::EmbeddingMetadata::TF_LITE_AUDIO_FRONTEND)
+           .ok())) {
     audio_backend = backend;
   }
 
@@ -564,15 +535,6 @@ absl::Status RunEmbedding(const EmbeddingLiteRtLmSettings& run_settings,
       settings.GetMutableAudioExecutorSettings()->SetActivationDataType(
           act_type);
     }
-  }
-
-  // Started before the engine is created so that the peak covers model
-  // loading. No-op on platforms where accelerator memory tracking is
-  // unsupported.
-  if (run_settings.report_peak_memory_footprint && UsesAccelerator(settings)) {
-    accelerator_mem_monitor = std::make_unique<AcceleratorMemoryMonitor>(
-        absl::Milliseconds(kMemoryCheckIntervalMs));
-    accelerator_mem_monitor->Start();
   }
 
   LITERT_ASSIGN_OR_RETURN(auto owned_env,
@@ -731,9 +693,7 @@ absl::Status RunEmbedding(const EmbeddingLiteRtLmSettings& run_settings,
         absl::StrFormat("Average Latency: %.2f ms (min: %.2f ms, max: %.2f ms)",
                         avg_ms, min_ms, max_ms));
 
-    StopAndReportPeakMemoryUsage(
-        mem_monitor.get(), accelerator_mem_monitor.get(),
-        run_settings.report_peak_memory_footprint, report_out);
+    StopAndReportPeakMemoryUsage(mem_monitor.get(), report_out);
     Emit(report_out, absl::StrCat("Embedding vector dimension: ",
                                   last_response.embedding.size()));
     if (const std::string compare_path = run_settings.compare_embedding_path;
@@ -759,9 +719,7 @@ absl::Status RunEmbedding(const EmbeddingLiteRtLmSettings& run_settings,
   EmbeddingResponse response = *std::move(response_result);
 
   Emit(report_out, "\n================ RESULT ================");
-  StopAndReportPeakMemoryUsage(mem_monitor.get(), accelerator_mem_monitor.get(),
-                               run_settings.report_peak_memory_footprint,
-                               report_out);
+  StopAndReportPeakMemoryUsage(mem_monitor.get(), report_out);
   ABSL_LOG(INFO) << absl::StrFormat("Init Time: %.2f ms", init_time_ms);
   Emit(report_out, absl::StrFormat("Init Time: %.2f ms", init_time_ms));
   Emit(report_out, absl::StrCat("Input length: ", response.input_length));

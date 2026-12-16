@@ -50,4 +50,5 @@ set(LITERTLM_LITERT_TARGET_MAP
     "litert::litert_core=${LITERTLM_LITERT_BUILD_DIR}/core/liblitert_core.a"
     "litert::litert_core_cache=${LITERTLM_LITERT_BUILD_DIR}/core/cache/liblitert_core_cache.a"
     "litert::litert_core_model=${LITERTLM_LITERT_BUILD_DIR}/core/model/liblitert_core_model.a"
+    "litert::litert_memory_profiling=${LITERTLM_LITERT_BUILD_DIR}/core/util/memory_profiling/liblitert_memory_profiling.a"
 )

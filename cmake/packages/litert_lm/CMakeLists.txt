@@ -576,7 +576,7 @@ if("${LITERTLM_ORCHESTRATION_PHASE}" STREQUAL "litert_lm")
             set(_LITERTLM_LINK_MULTIDEF "-Wl,-multiply_defined,suppress")
             set(_LITERTLM_LINK_WHOLE_START "-Wl,-all_load")
             set(_LITERTLM_LINK_WHOLE_END "")
-            set(_LITERTLM_SYSLIBS "-lz" "-lpthread" "-ldl") # No librt on macOS
+            set(_LITERTLM_SYSLIBS "-lz" "-lpthread" "-ldl" "-framework Metal" "-framework Foundation") # No librt on macOS
         elseif(ANDROID)
             # Android / Bionic (NO standalone rt or pthread)
             set(_LITERTLM_LINK_MULTIDEF "-Wl,--allow-multiple-definition")

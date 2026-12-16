@@ -179,6 +179,31 @@ cc_test(
 )
 
 cc_library(
+    name = "memory_usage_formatter",
+    srcs = ["memory_usage_formatter.cc"],
+    hdrs = ["memory_usage_formatter.h"],
+    deps = [
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@litert//litert/core/util/memory_profiling:accelerator_memory_monitor",
+        "@litert//litert/core/util/memory_profiling:memory_monitor",
+    ],
+)
+
+cc_test(
+    name = "memory_usage_formatter_test",
+    srcs = ["memory_usage_formatter_test.cc"],
+    deps = [
+        ":memory_usage_formatter",
+        "@com_google_googletest//:gtest_main",
+        "@litert//litert/core/util/memory_profiling:accelerator_memory_monitor",
+        "@litert//litert/core/util/memory_profiling:memory_monitor",
+        "@litert//litert/core/util/memory_profiling:memory_snapshot",
+    ],
+)
+
+cc_library(
     name = "litert_lm_lib",
     srcs = ["litert_lm_lib.cc"],
     hdrs = ["litert_lm_lib.h"],
@@ -188,6 +213,7 @@ cc_library(
         ":engine_interface",
         ":engine_settings",
         ":io_types",
+        ":memory_usage_formatter",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:log_severity",
         "@com_google_absl//absl/container:btree",
@@ -207,6 +233,9 @@ cc_library(
         "@com_google_absl//absl/time",
         "@nlohmann_json//:json",
         "@litert//litert/cc/internal:scoped_file",
+        "@litert//litert/core/util/memory_profiling:accelerator_memory_monitor",
+        "@litert//litert/core/util/memory_profiling:memory_monitor",
+        "@litert//litert/core/util/memory_profiling:memory_snapshot",
         "//runtime/components/constrained_decoding:constraint",
         "//runtime/components/constrained_decoding:constraint_provider_factory",
         "//runtime/components/constrained_decoding:llg_constraint_config",
@@ -228,10 +257,7 @@ cc_library(
         "//runtime/proto:sampler_params_cc_proto",
         "//runtime/util:litert_status_util",
         "//runtime/util:scoped_file",
-        "//runtime/util/memory_profiling:accelerator_memory_monitor",
         "@com_googlesource_code_re2//:re2",
-        "@litert//tflite/profiling:memory_info",
-        "@litert//tflite/profiling:memory_usage_monitor",
     ] + select({
         "@platforms//os:linux": [
         ],
@@ -455,6 +481,7 @@ cc_library(
         ":embedding_engine",
         ":embedding_engine_settings",
         ":io_types",
+        ":memory_usage_formatter",
         "@com_google_absl//absl/base:log_severity",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/log:absl_log",
@@ -467,6 +494,7 @@ cc_library(
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@nlohmann_json//:json",
+        "@litert//litert/core/util/memory_profiling:memory_monitor",
         "//runtime/components:model_resources",
         "//runtime/core:embedding_engine_impl",
         "//runtime/executor:embedding_executor_base",
@@ -477,21 +505,29 @@ cc_library(
         "//runtime/util:litert_util",
         "//runtime/util:memory_mapped_file",
         "//runtime/util:scoped_file",
-        "//runtime/util/memory_profiling:accelerator_memory_monitor",
         "//support/preprocessor:audio_preprocessor_miniaudio",  # buildcleaner: keep
         "//support/preprocessor:image_preprocessor_impl",  # buildcleaner: keep
         "//support/tokenizer",
-        "@litert//tflite/profiling:memory_usage_monitor",
     ],
 )
 
 cc_test(
     name = "embedding_litert_lm_lib_test",
     srcs = ["embedding_litert_lm_lib_test.cc"],
+    data = [
+        "//runtime/testdata:test_embedding.litertlm",
+    ],
     deps = [
         ":embedding_litert_lm_lib",
         "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/base:log_severity",
+        "@com_google_absl//absl/log:globals",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/util:test_utils",
+        "@com_googlesource_code_re2//:re2",
     ],
 )
 

@@ -15,6 +15,7 @@
 #include "runtime/engine/litert_lm_lib.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>  // NOLINT
 #include <fstream>
@@ -33,14 +34,22 @@
 #include <gtest/gtest.h>
 #include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
+#include "absl/log/log_entry.h"  // from @com_google_absl
+#include "absl/log/log_sink.h"  // from @com_google_absl
 #include "absl/log/log_sink_registry.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/escaping.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
+#include "litert/core/util/memory_profiling/accelerator_memory_monitor.h"  // from @litert
+#include "litert/core/util/memory_profiling/memory_monitor.h"  // from @litert
+#include "litert/core/util/memory_profiling/memory_snapshot.h"  // from @litert
 #include "runtime/components/model_resources.h"
 #include "runtime/components/prompt_template.h"
 #include "runtime/conversation/conversation.h"
@@ -61,14 +70,25 @@
 #include "runtime/util/status_macros.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 #include "support/tokenizer/tokenizer.h"
+#include "re2/re2.h"  // from @com_googlesource_code_re2
 
 namespace litert {
 namespace lm {
 namespace {
 
+using ::litert::profiling::AcceleratorMemoryUsage;
+using ::litert::profiling::MemoryPeaks;
+using ::litert::profiling::MemorySplit;
 using ::nlohmann::json;
+using ::testing::ElementsAre;
+using ::testing::FloatEq;
+using ::testing::IsEmpty;
 using ::testing::Optional;
+using ::testing::Pair;
 using ::testing::status::StatusIs;
+
+constexpr uint64_t kBytesPerMb = 1024 * 1024;
+
 class CooptStdout {
  public:
   CooptStdout() : old_buf_(std::cout.rdbuf(buffer_.rdbuf())) {}
@@ -328,6 +348,8 @@ TEST(ComputeMedianMetricsTest, NoMetrics) {
   EXPECT_FALSE(aggregated.init_to_first_token_sec.has_value());
   EXPECT_FALSE(aggregated.peak_mem_mb.has_value());
   EXPECT_FALSE(aggregated.peak_private_mb.has_value());
+  EXPECT_FALSE(aggregated.peak_resident_ram_mb.has_value());
+  EXPECT_FALSE(aggregated.peak_os_attributed_mb.has_value());
   EXPECT_FALSE(aggregated.peak_accelerator_mb.has_value());
   EXPECT_THAT(aggregated.peak_accelerator_breakdown_mb, testing::IsEmpty());
 }
@@ -350,9 +372,9 @@ TEST(ComputeMedianMetricsTest, OddNumberOfIterations) {
       testing::ElementsAre(testing::Pair(
           BenchmarkInfo::InitPhaseToString(BenchmarkInfo::InitPhase::kExecutor),
           absl::Milliseconds(200))));
-  EXPECT_EQ(aggregated.peak_mem_mb, 200.0f);
-  EXPECT_EQ(aggregated.peak_private_mb, 20.0f);
-  EXPECT_EQ(aggregated.peak_accelerator_mb, 20.0f);
+  EXPECT_EQ(aggregated.peak_mem_mb, 300.0f);
+  EXPECT_EQ(aggregated.peak_private_mb, 30.0f);
+  EXPECT_EQ(aggregated.peak_accelerator_mb, 30.0f);
 
   std::vector<double> prefill_speeds;
   std::vector<double> decode_speeds;
@@ -398,9 +420,9 @@ TEST(ComputeMedianMetricsTest, EvenNumberOfIterationsAveragesMiddleValues) {
       testing::ElementsAre(testing::Pair(
           BenchmarkInfo::InitPhaseToString(BenchmarkInfo::InitPhase::kExecutor),
           absl::Milliseconds(250))));
-  EXPECT_EQ(aggregated.peak_mem_mb, 250.0f);
-  EXPECT_EQ(aggregated.peak_private_mb, 25.0f);
-  EXPECT_EQ(aggregated.peak_accelerator_mb, 25.0f);
+  EXPECT_EQ(aggregated.peak_mem_mb, 400.0f);
+  EXPECT_EQ(aggregated.peak_private_mb, 40.0f);
+  EXPECT_EQ(aggregated.peak_accelerator_mb, 40.0f);
 
   std::vector<double> init_to_first_tokens;
   for (const LitertLmMetrics& metric : metrics) {
@@ -432,6 +454,8 @@ TEST(ComputeMedianMetricsTest, MetricsWithoutBenchmarkInfoAreSkipped) {
   // Peak memory is not reported unless --report_peak_memory_footprint is set.
   EXPECT_FALSE(aggregated.peak_mem_mb.has_value());
   EXPECT_FALSE(aggregated.peak_private_mb.has_value());
+  EXPECT_FALSE(aggregated.peak_resident_ram_mb.has_value());
+  EXPECT_FALSE(aggregated.peak_os_attributed_mb.has_value());
   EXPECT_FALSE(aggregated.peak_accelerator_mb.has_value());
   EXPECT_THAT(aggregated.peak_accelerator_breakdown_mb, testing::IsEmpty());
 }
@@ -446,64 +470,740 @@ LitertLmMetrics CreateAcceleratorMetrics(float peak_accelerator_mb,
   return metrics;
 }
 
-TEST(ComputeMedianMetricsTest, AcceleratorMemoryMedianIncludesBreakdown) {
-  const std::vector<LitertLmMetrics> metrics = {
-      CreateAcceleratorMetrics(/*peak_accelerator_mb=*/300.0f,
-                               /*local_mb=*/250.0f, /*non_local_mb=*/50.0f),
-      CreateAcceleratorMetrics(/*peak_accelerator_mb=*/100.0f,
-                               /*local_mb=*/80.0f, /*non_local_mb=*/20.0f),
-      CreateAcceleratorMetrics(/*peak_accelerator_mb=*/200.0f,
-                               /*local_mb=*/150.0f, /*non_local_mb=*/50.0f),
-  };
+TEST(ComputeMedianMetricsTest,
+     AcceleratorMemoryMaxSelectsBreakdownFromPeakIteration) {
+  LitertLmMetrics iter0 = CreateAcceleratorMetrics(
+      /*peak_accelerator_mb=*/200.0f, /*local_mb=*/120.0f,
+      /*non_local_mb=*/80.0f);
+  iter0.peak_accelerator_breakdown_mb.emplace_back("stale", 10.0f);
+  // Iter 1 has the highest total accelerator memory even though its non-local
+  // share is smaller than iter 0's and it omits "stale".
+  const LitertLmMetrics iter1 = CreateAcceleratorMetrics(
+      /*peak_accelerator_mb=*/300.0f, /*local_mb=*/280.0f,
+      /*non_local_mb=*/20.0f);
+  // Tie on peak_accelerator_mb: keeps the first peak iteration's breakdown.
+  const LitertLmMetrics iter2 = CreateAcceleratorMetrics(
+      /*peak_accelerator_mb=*/300.0f, /*local_mb=*/200.0f,
+      /*non_local_mb=*/100.0f);
 
-  const AggregatedLitertLmMetrics aggregated = ComputeMedianMetrics(metrics);
+  const AggregatedLitertLmMetrics aggregated =
+      ComputeMedianMetrics({iter0, iter1, iter2});
 
   EXPECT_EQ(aggregated.num_iterations, 3);
-  EXPECT_EQ(aggregated.peak_accelerator_mb, 200.0f);
-  // Each category is aggregated independently.
+  EXPECT_THAT(aggregated.peak_accelerator_mb, Optional(FloatEq(300.0f)));
   EXPECT_THAT(aggregated.peak_accelerator_breakdown_mb,
-              testing::ElementsAre(testing::Pair("local", 150.0f),
-                                   testing::Pair("non-local", 50.0f)));
+              ElementsAre(Pair("local", FloatEq(280.0f)),
+                          Pair("non-local", FloatEq(20.0f))));
+}
+
+TEST(ComputeMedianMetricsTest,
+     AcceleratorMemoryMaxClearsBreakdownWhenPeakIterationHasNone) {
+  const LitertLmMetrics iter0 = CreateAcceleratorMetrics(
+      /*peak_accelerator_mb=*/100.0f, /*local_mb=*/80.0f,
+      /*non_local_mb=*/20.0f);
+  LitertLmMetrics iter1;
+  iter1.peak_accelerator_mb = 200.0f;
+
+  const AggregatedLitertLmMetrics aggregated =
+      ComputeMedianMetrics({iter0, iter1});
+
+  EXPECT_THAT(aggregated.peak_accelerator_mb, Optional(FloatEq(200.0f)));
+  EXPECT_THAT(aggregated.peak_accelerator_breakdown_mb, IsEmpty());
 }
 
 TEST(ComputeMedianMetricsTest, AcceleratorMemoryIgnoresUnsupportedIterations) {
   std::vector<LitertLmMetrics> metrics = {
-      CreateAcceleratorMetrics(/*peak_accelerator_mb=*/400.0f,
-                               /*local_mb=*/400.0f, /*non_local_mb=*/0.0f),
+      LitertLmMetrics(),
       CreateAcceleratorMetrics(/*peak_accelerator_mb=*/200.0f,
-                               /*local_mb=*/200.0f, /*non_local_mb=*/0.0f),
+                               /*local_mb=*/150.0f, /*non_local_mb=*/50.0f),
+      CreateAcceleratorMetrics(/*peak_accelerator_mb=*/400.0f,
+                               /*local_mb=*/350.0f, /*non_local_mb=*/50.0f),
+      LitertLmMetrics(),
   };
-  // An iteration on which accelerator memory tracking was unsupported leaves
-  // the metric unset and must not drag the median down.
-  metrics.push_back(LitertLmMetrics());
 
   const AggregatedLitertLmMetrics aggregated = ComputeMedianMetrics(metrics);
 
-  EXPECT_EQ(aggregated.num_iterations, 3);
-  EXPECT_EQ(aggregated.peak_accelerator_mb, 300.0f);
+  EXPECT_EQ(aggregated.num_iterations, 4);
+  EXPECT_THAT(aggregated.peak_accelerator_mb, Optional(FloatEq(400.0f)));
   EXPECT_THAT(aggregated.peak_accelerator_breakdown_mb,
-              testing::ElementsAre(testing::Pair("local", 300.0f),
-                                   testing::Pair("non-local", 0.0f)));
+              ElementsAre(Pair("local", FloatEq(350.0f)),
+                          Pair("non-local", FloatEq(50.0f))));
 }
 
 TEST(ComputeMedianMetricsTest, AcceleratorMemoryAggregatesSupportedZero) {
   // Zero is a real measurement on a supported platform (e.g. a CPU-only run)
-  // and must be aggregated rather than treated as unsupported.
-  const std::vector<LitertLmMetrics> metrics = {
+  // and must remain set rather than being dropped as unsupported.
+  const std::vector<LitertLmMetrics> all_zero_metrics = {
+      LitertLmMetrics(),
       CreateAcceleratorMetrics(/*peak_accelerator_mb=*/0.0f,
                                /*local_mb=*/0.0f, /*non_local_mb=*/0.0f),
+      CreateAcceleratorMetrics(/*peak_accelerator_mb=*/0.0f,
+                               /*local_mb=*/0.0f, /*non_local_mb=*/0.0f),
+  };
+
+  const AggregatedLitertLmMetrics all_zero_aggregated =
+      ComputeMedianMetrics(all_zero_metrics);
+
+  EXPECT_THAT(all_zero_aggregated.peak_accelerator_mb, Optional(FloatEq(0.0f)));
+  EXPECT_THAT(all_zero_aggregated.peak_accelerator_breakdown_mb,
+              ElementsAre(Pair("local", FloatEq(0.0f)),
+                          Pair("non-local", FloatEq(0.0f))));
+
+  // When a later iteration allocates accelerator memory, max picks the peak.
+  const std::vector<LitertLmMetrics> rising_metrics = {
       CreateAcceleratorMetrics(/*peak_accelerator_mb=*/0.0f,
                                /*local_mb=*/0.0f, /*non_local_mb=*/0.0f),
       CreateAcceleratorMetrics(/*peak_accelerator_mb=*/90.0f,
                                /*local_mb=*/90.0f, /*non_local_mb=*/0.0f),
   };
 
+  const AggregatedLitertLmMetrics rising_aggregated =
+      ComputeMedianMetrics(rising_metrics);
+
+  EXPECT_THAT(rising_aggregated.peak_accelerator_mb, Optional(FloatEq(90.0f)));
+  EXPECT_THAT(rising_aggregated.peak_accelerator_breakdown_mb,
+              ElementsAre(Pair("local", FloatEq(90.0f)),
+                          Pair("non-local", FloatEq(0.0f))));
+}
+
+LitertLmMetrics CreateMemorySplitMetrics(MemorySplitMb resident,
+                                         MemorySplitMb os_attributed) {
+  LitertLmMetrics metrics;
+  metrics.peak_resident_ram_mb = resident;
+  metrics.peak_os_attributed_mb = os_attributed;
+  metrics.peak_mem_mb = resident.total_mb;
+  metrics.peak_private_mb = os_attributed.total_mb;
+  return metrics;
+}
+
+TEST(ComputeMedianMetricsTest, MemorySplitMaxCumulativeSequenceEqualsLast) {
+  const std::vector<LitertLmMetrics> metrics = {
+      CreateMemorySplitMetrics({100.0f, 40.0f, 60.0f}, {90.0f, 40.0f, 50.0f}),
+      CreateMemorySplitMetrics({200.0f, 70.0f, 130.0f}, {120.0f, 60.0f, 60.0f}),
+      CreateMemorySplitMetrics({300.0f, 100.0f, 200.0f},
+                               {180.0f, 80.0f, 100.0f}),
+  };
+
   const AggregatedLitertLmMetrics aggregated = ComputeMedianMetrics(metrics);
 
-  EXPECT_EQ(aggregated.peak_accelerator_mb, 0.0f);
+  ASSERT_TRUE(aggregated.peak_resident_ram_mb.has_value());
+  EXPECT_FLOAT_EQ(aggregated.peak_resident_ram_mb->total_mb, 300.0f);
+  EXPECT_FLOAT_EQ(aggregated.peak_resident_ram_mb->cpu_mb, 100.0f);
+  EXPECT_FLOAT_EQ(aggregated.peak_resident_ram_mb->accelerator_mb, 200.0f);
+  ASSERT_TRUE(aggregated.peak_os_attributed_mb.has_value());
+  EXPECT_FLOAT_EQ(aggregated.peak_os_attributed_mb->total_mb, 180.0f);
+  EXPECT_FLOAT_EQ(aggregated.peak_os_attributed_mb->cpu_mb, 80.0f);
+  EXPECT_FLOAT_EQ(aggregated.peak_os_attributed_mb->accelerator_mb, 100.0f);
+  EXPECT_THAT(aggregated.peak_mem_mb, Optional(FloatEq(300.0f)));
+  EXPECT_THAT(aggregated.peak_private_mb, Optional(FloatEq(180.0f)));
+}
+
+TEST(ComputeMedianMetricsTest, MemorySplitMaxPreservesSplitConsistencyAndTies) {
+  // Resident RAM peaks in iteration 1 (while CPU share was larger in iter 0
+  // and accelerator share was larger in iter 2). OS-attributed memory peaks in
+  // iteration 0. Iteration 3 ties on resident total_mb with a different split.
+  const std::vector<LitertLmMetrics> metrics = {
+      CreateMemorySplitMetrics({200.0f, 180.0f, 20.0f},
+                               {150.0f, 140.0f, 10.0f}),
+      CreateMemorySplitMetrics({300.0f, 100.0f, 200.0f},
+                               {120.0f, 40.0f, 80.0f}),
+      CreateMemorySplitMetrics({250.0f, 30.0f, 220.0f}, {110.0f, 20.0f, 90.0f}),
+      CreateMemorySplitMetrics({300.0f, 120.0f, 180.0f},
+                               {150.0f, 100.0f, 50.0f}),
+  };
+
+  const AggregatedLitertLmMetrics aggregated = ComputeMedianMetrics(metrics);
+
+  ASSERT_TRUE(aggregated.peak_resident_ram_mb.has_value());
+  EXPECT_FLOAT_EQ(aggregated.peak_resident_ram_mb->total_mb, 300.0f);
+  EXPECT_FLOAT_EQ(aggregated.peak_resident_ram_mb->cpu_mb, 100.0f);
+  EXPECT_FLOAT_EQ(aggregated.peak_resident_ram_mb->accelerator_mb, 200.0f);
+  ASSERT_TRUE(aggregated.peak_os_attributed_mb.has_value());
+  EXPECT_FLOAT_EQ(aggregated.peak_os_attributed_mb->total_mb, 150.0f);
+  EXPECT_FLOAT_EQ(aggregated.peak_os_attributed_mb->cpu_mb, 140.0f);
+  EXPECT_FLOAT_EQ(aggregated.peak_os_attributed_mb->accelerator_mb, 10.0f);
+  EXPECT_THAT(aggregated.peak_mem_mb, Optional(FloatEq(300.0f)));
+  EXPECT_THAT(aggregated.peak_private_mb, Optional(FloatEq(150.0f)));
+}
+
+TEST(ComputeMedianMetricsTest, MemorySplitIgnoresUnsetIterations) {
+  std::vector<LitertLmMetrics> metrics = {
+      LitertLmMetrics(),
+      CreateMemorySplitMetrics({200.0f, 60.0f, 140.0f}, {100.0f, 40.0f, 60.0f}),
+      CreateMemorySplitMetrics({400.0f, 100.0f, 300.0f},
+                               {200.0f, 80.0f, 120.0f}),
+      LitertLmMetrics(),
+  };
+
+  const AggregatedLitertLmMetrics aggregated = ComputeMedianMetrics(metrics);
+
+  ASSERT_TRUE(aggregated.peak_resident_ram_mb.has_value());
+  EXPECT_FLOAT_EQ(aggregated.peak_resident_ram_mb->total_mb, 400.0f);
+  EXPECT_FLOAT_EQ(aggregated.peak_resident_ram_mb->cpu_mb, 100.0f);
+  EXPECT_FLOAT_EQ(aggregated.peak_resident_ram_mb->accelerator_mb, 300.0f);
+  ASSERT_TRUE(aggregated.peak_os_attributed_mb.has_value());
+  EXPECT_FLOAT_EQ(aggregated.peak_os_attributed_mb->total_mb, 200.0f);
+  EXPECT_FLOAT_EQ(aggregated.peak_os_attributed_mb->cpu_mb, 80.0f);
+  EXPECT_FLOAT_EQ(aggregated.peak_os_attributed_mb->accelerator_mb, 120.0f);
+  EXPECT_THAT(aggregated.peak_mem_mb, Optional(FloatEq(400.0f)));
+  EXPECT_THAT(aggregated.peak_private_mb, Optional(FloatEq(200.0f)));
+}
+
+TEST(ComputeMedianMetricsTest, MemorySplitAggregatesExplicitZero) {
+  const std::vector<LitertLmMetrics> all_zero_metrics = {
+      LitertLmMetrics(),
+      CreateMemorySplitMetrics({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}),
+      CreateMemorySplitMetrics({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}),
+  };
+
+  const AggregatedLitertLmMetrics all_zero_aggregated =
+      ComputeMedianMetrics(all_zero_metrics);
+
+  ASSERT_TRUE(all_zero_aggregated.peak_resident_ram_mb.has_value());
+  EXPECT_FLOAT_EQ(all_zero_aggregated.peak_resident_ram_mb->total_mb, 0.0f);
+  EXPECT_FLOAT_EQ(all_zero_aggregated.peak_resident_ram_mb->cpu_mb, 0.0f);
+  EXPECT_FLOAT_EQ(all_zero_aggregated.peak_resident_ram_mb->accelerator_mb,
+                  0.0f);
+  ASSERT_TRUE(all_zero_aggregated.peak_os_attributed_mb.has_value());
+  EXPECT_FLOAT_EQ(all_zero_aggregated.peak_os_attributed_mb->total_mb, 0.0f);
+  EXPECT_FLOAT_EQ(all_zero_aggregated.peak_os_attributed_mb->cpu_mb, 0.0f);
+  EXPECT_FLOAT_EQ(all_zero_aggregated.peak_os_attributed_mb->accelerator_mb,
+                  0.0f);
+  // Legacy peak fields must aggregate explicit-zero measurements rather than
+  // leaving them unset.
+  EXPECT_THAT(all_zero_aggregated.peak_mem_mb, Optional(FloatEq(0.0f)));
+  EXPECT_THAT(all_zero_aggregated.peak_private_mb, Optional(FloatEq(0.0f)));
+
+  // When a later iteration reports non-zero memory, max selects it.
+  const std::vector<LitertLmMetrics> rising_metrics = {
+      CreateMemorySplitMetrics({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}),
+      CreateMemorySplitMetrics({90.0f, 90.0f, 0.0f}, {60.0f, 60.0f, 0.0f}),
+  };
+
+  const AggregatedLitertLmMetrics rising_aggregated =
+      ComputeMedianMetrics(rising_metrics);
+
+  ASSERT_TRUE(rising_aggregated.peak_resident_ram_mb.has_value());
+  EXPECT_FLOAT_EQ(rising_aggregated.peak_resident_ram_mb->total_mb, 90.0f);
+  EXPECT_FLOAT_EQ(rising_aggregated.peak_resident_ram_mb->cpu_mb, 90.0f);
+  EXPECT_FLOAT_EQ(rising_aggregated.peak_resident_ram_mb->accelerator_mb, 0.0f);
+  ASSERT_TRUE(rising_aggregated.peak_os_attributed_mb.has_value());
+  EXPECT_FLOAT_EQ(rising_aggregated.peak_os_attributed_mb->total_mb, 60.0f);
+  EXPECT_FLOAT_EQ(rising_aggregated.peak_os_attributed_mb->cpu_mb, 60.0f);
+  EXPECT_FLOAT_EQ(rising_aggregated.peak_os_attributed_mb->accelerator_mb,
+                  0.0f);
+  EXPECT_THAT(rising_aggregated.peak_mem_mb, Optional(FloatEq(90.0f)));
+  EXPECT_THAT(rising_aggregated.peak_private_mb, Optional(FloatEq(60.0f)));
+}
+
+TEST(ComputeMedianMetricsTest,
+     MemorySplitWithoutLegacyFieldsPopulatesLegacyPeakMax) {
+  LitertLmMetrics iter0;
+  iter0.peak_resident_ram_mb = MemorySplitMb{100.0f, 40.0f, 60.0f};
+  iter0.peak_os_attributed_mb = MemorySplitMb{80.0f, 30.0f, 50.0f};
+  LitertLmMetrics iter1;
+  iter1.peak_resident_ram_mb = MemorySplitMb{250.0f, 90.0f, 160.0f};
+  iter1.peak_os_attributed_mb = MemorySplitMb{175.0f, 75.0f, 100.0f};
+
+  const AggregatedLitertLmMetrics aggregated =
+      ComputeMedianMetrics({iter0, iter1});
+
+  ASSERT_TRUE(aggregated.peak_resident_ram_mb.has_value());
+  EXPECT_FLOAT_EQ(aggregated.peak_resident_ram_mb->total_mb, 250.0f);
+  ASSERT_TRUE(aggregated.peak_os_attributed_mb.has_value());
+  EXPECT_FLOAT_EQ(aggregated.peak_os_attributed_mb->total_mb, 175.0f);
+  EXPECT_THAT(aggregated.peak_mem_mb, Optional(FloatEq(250.0f)));
+  EXPECT_THAT(aggregated.peak_private_mb, Optional(FloatEq(175.0f)));
+}
+
+TEST(ComputeMedianMetricsTest, MemoryMaxIgnoresNaNValues) {
+  const float kNaN = std::numeric_limits<float>::quiet_NaN();
+  LitertLmMetrics nan_iter;
+  nan_iter.peak_mem_mb = kNaN;
+  nan_iter.peak_private_mb = kNaN;
+  nan_iter.peak_resident_ram_mb = MemorySplitMb{kNaN, kNaN, kNaN};
+  nan_iter.peak_os_attributed_mb = MemorySplitMb{kNaN, kNaN, kNaN};
+  nan_iter.peak_accelerator_mb = kNaN;
+  nan_iter.peak_accelerator_breakdown_mb = {{"bad", kNaN}};
+
+  LitertLmMetrics valid_iter =
+      CreateMemorySplitMetrics({200.0f, 80.0f, 120.0f}, {150.0f, 70.0f, 80.0f});
+  valid_iter.peak_accelerator_mb = 120.0f;
+  valid_iter.peak_accelerator_breakdown_mb = {{"local", 120.0f}};
+
+  const AggregatedLitertLmMetrics aggregated =
+      ComputeMedianMetrics({nan_iter, valid_iter, nan_iter});
+
+  ASSERT_TRUE(aggregated.peak_resident_ram_mb.has_value());
+  EXPECT_FLOAT_EQ(aggregated.peak_resident_ram_mb->total_mb, 200.0f);
+  EXPECT_FLOAT_EQ(aggregated.peak_resident_ram_mb->cpu_mb, 80.0f);
+  EXPECT_FLOAT_EQ(aggregated.peak_resident_ram_mb->accelerator_mb, 120.0f);
+  ASSERT_TRUE(aggregated.peak_os_attributed_mb.has_value());
+  EXPECT_FLOAT_EQ(aggregated.peak_os_attributed_mb->total_mb, 150.0f);
+  EXPECT_FLOAT_EQ(aggregated.peak_os_attributed_mb->cpu_mb, 70.0f);
+  EXPECT_FLOAT_EQ(aggregated.peak_os_attributed_mb->accelerator_mb, 80.0f);
+  EXPECT_THAT(aggregated.peak_mem_mb, Optional(FloatEq(200.0f)));
+  EXPECT_THAT(aggregated.peak_private_mb, Optional(FloatEq(150.0f)));
+  EXPECT_THAT(aggregated.peak_accelerator_mb, Optional(FloatEq(120.0f)));
   EXPECT_THAT(aggregated.peak_accelerator_breakdown_mb,
-              testing::ElementsAre(testing::Pair("local", 0.0f),
-                                   testing::Pair("non-local", 0.0f)));
+              ElementsAre(Pair("local", FloatEq(120.0f))));
+}
+
+class ScopedCapturingLogSink : public absl::LogSink {
+ public:
+  ScopedCapturingLogSink() { absl::AddLogSink(this); }
+  ~ScopedCapturingLogSink() override { absl::RemoveLogSink(this); }
+
+  ScopedCapturingLogSink(const ScopedCapturingLogSink&) = delete;
+  ScopedCapturingLogSink& operator=(const ScopedCapturingLogSink&) = delete;
+
+  void Send(const absl::LogEntry& entry) override {
+    absl::MutexLock lock(mu_);
+    absl::StrAppend(&output_, entry.text_message_with_prefix_and_newline());
+  }
+
+  std::string Output() const {
+    absl::MutexLock lock(mu_);
+    return output_;
+  }
+
+ private:
+  mutable absl::Mutex mu_;
+  std::string output_;
+};
+
+// Asserts that `text` contains full lines matching each regex in
+// `line_patterns` in strictly increasing line order.
+void ExpectOrderedLineMatches(absl::string_view text,
+                              const std::vector<std::string>& line_patterns) {
+  size_t search_offset = 0;
+  for (const std::string& pattern : line_patterns) {
+    absl::string_view remaining = text.substr(search_offset);
+    absl::string_view matched_line;
+    const RE2 re(absl::StrCat("(?m)^(", pattern, ")$"));
+    ASSERT_TRUE(RE2::PartialMatch(remaining, re, &matched_line))
+        << "Expected full line matching /" << pattern << "/ after offset "
+        << search_offset << " in:\n"
+        << text;
+    search_offset = static_cast<size_t>(matched_line.data() - text.data()) +
+                    matched_line.size();
+  }
+}
+
+TEST(LiteRtLmLibTest, RunLiteRtLmPeakMemoryReportingLogSinkFile) {
+  const std::filesystem::path model_path =
+      std::filesystem::path(testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  const std::filesystem::path log_sink_path =
+      std::filesystem::path(testing::TempDir()) / "peak_memory_sink.log";
+  std::filesystem::remove(log_sink_path);
+
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "cpu";
+  settings.disable_cache = true;
+  settings.benchmark = true;
+  settings.benchmark_prefill_tokens = 8;
+  settings.benchmark_decode_tokens = 2;
+  settings.max_num_tokens = 32;
+  settings.num_iterations = 2;
+  settings.sleep_between_iterations = absl::Milliseconds(10);
+  settings.report_peak_memory_footprint = true;
+  settings.log_sink_file = log_sink_path.string();
+
+  std::vector<LitertLmMetrics> metrics;
+  ASSERT_OK(RunLiteRtLm(settings, &metrics));
+  ASSERT_EQ(metrics.size(), 2);
+
+  for (const LitertLmMetrics& metric : metrics) {
+    ASSERT_TRUE(metric.peak_resident_ram_mb.has_value());
+    EXPECT_GT(metric.peak_resident_ram_mb->total_mb, 0.0f);
+    EXPECT_GT(metric.peak_resident_ram_mb->cpu_mb, 0.0f);
+    EXPECT_FLOAT_EQ(metric.peak_resident_ram_mb->accelerator_mb, 0.0f);
+    EXPECT_FLOAT_EQ(metric.peak_mem_mb, metric.peak_resident_ram_mb->total_mb);
+
+    ASSERT_TRUE(metric.peak_os_attributed_mb.has_value());
+    EXPECT_GT(metric.peak_os_attributed_mb->total_mb, 0.0f);
+    EXPECT_GT(metric.peak_os_attributed_mb->cpu_mb, 0.0f);
+    EXPECT_FLOAT_EQ(metric.peak_os_attributed_mb->accelerator_mb, 0.0f);
+    EXPECT_FLOAT_EQ(metric.peak_private_mb,
+                    metric.peak_os_attributed_mb->total_mb);
+
+    // CPU-only run uses Scope::kHostOnly so accelerator detail is unset.
+    EXPECT_FALSE(metric.peak_accelerator_mb.has_value());
+  }
+  // Peaks accumulate monotonically across iterations of the same run.
+  EXPECT_GE(metrics[1].peak_resident_ram_mb->total_mb,
+            metrics[0].peak_resident_ram_mb->total_mb);
+  EXPECT_GE(metrics[1].peak_os_attributed_mb->total_mb,
+            metrics[0].peak_os_attributed_mb->total_mb);
+
+  std::ifstream log_file(log_sink_path);
+  ASSERT_TRUE(log_file.is_open());
+  const std::string log_contents((std::istreambuf_iterator<char>(log_file)),
+                                 std::istreambuf_iterator<char>());
+
+  const size_t agg_pos = log_contents.find("] Aggregated metrics (median of 2");
+  ASSERT_NE(agg_pos, std::string::npos) << log_contents;
+  const absl::string_view per_iter_section =
+      absl::string_view(log_contents).substr(0, agg_pos);
+  const absl::string_view agg_section =
+      absl::string_view(log_contents).substr(agg_pos);
+
+  // Both per-iteration and aggregated sections must independently match the
+  // log-sink scalar metric format (`^.*:[\d]+\] (.*): ([\.\d]+) (.*)$`) in
+  // exact dual-print order, preceded by `Benchmark flags:`.
+  const std::vector<std::string> log_sink_memory_lines = {
+      R"(.*:[0-9]+\] Peak system ram usage: [0-9]+\.[0-9]{2} MB)",
+      R"(.*:[0-9]+\] Peak private footprint: [0-9]+\.[0-9]{2} MB)",
+      R"(.*:[0-9]+\] Resident RAM peak: [0-9]+\.[0-9]{2} MB)",
+      R"(.*:[0-9]+\] Resident RAM at peak \(CPU\): [0-9]+\.[0-9]{2} MB)",
+      R"(.*:[0-9]+\] Resident RAM at peak \(accelerator\): 0\.00 MB)",
+      R"(.*:[0-9]+\] OS-attributed memory peak: [0-9]+\.[0-9]{2} MB)",
+      R"(.*:[0-9]+\] OS-attributed memory at peak \(CPU\): [0-9]+\.[0-9]{2} MB)",
+      R"(.*:[0-9]+\] OS-attributed memory at peak \(accelerator\): 0\.00 MB)",
+  };
+  std::vector<std::string> per_iter_expected = {
+      R"(.*:[0-9]+\] Benchmark flags: benchmark_prefill_tokens=8,benchmark_decode_tokens=2,backend=cpu)",
+  };
+  per_iter_expected.insert(per_iter_expected.end(),
+                           log_sink_memory_lines.begin(),
+                           log_sink_memory_lines.end());
+  ExpectOrderedLineMatches(per_iter_section, per_iter_expected);
+  ExpectOrderedLineMatches(agg_section, log_sink_memory_lines);
+  // Aggregated memory values must match the overall run peak (final cumulative
+  // iteration) rather than an intermediate median.
+  EXPECT_THAT(agg_section, testing::HasSubstr(absl::StrFormat(
+                               "Resident RAM peak: %.2f MB",
+                               metrics[1].peak_resident_ram_mb->total_mb)));
+  EXPECT_THAT(agg_section, testing::HasSubstr(absl::StrFormat(
+                               "OS-attributed memory peak: %.2f MB",
+                               metrics[1].peak_os_attributed_mb->total_mb)));
+
+  // Dropped legacy post-session lines must not be emitted.
+  EXPECT_THAT(log_contents,
+              testing::Not(testing::HasSubstr("] Physical footprint:")));
+  EXPECT_THAT(
+      log_contents,
+      testing::Not(testing::HasSubstr("] Total non-mmapped heap size:")));
+  EXPECT_THAT(log_contents,
+              testing::Not(testing::HasSubstr("] In-use heap size:")));
+  EXPECT_THAT(log_contents,
+              testing::Not(testing::HasSubstr("] Private footprint:")));
+  EXPECT_THAT(log_contents, testing::Not(testing::HasSubstr("Memory usage:")));
+  EXPECT_THAT(
+      log_contents,
+      testing::Not(testing::HasSubstr("Peak accelerator memory usage:")));
+}
+
+TEST(LiteRtLmLibTest, RunLiteRtLmPeakMemoryReportingStdoutFormat) {
+  const std::filesystem::path model_path =
+      std::filesystem::path(testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "cpu";
+  settings.disable_cache = true;
+  settings.max_num_tokens = 32;
+  settings.max_output_tokens = 2;
+  settings.num_iterations = 2;
+  settings.report_peak_memory_footprint = true;
+
+  std::string output;
+  {
+    ScopedCapturingLogSink sink;
+    ASSERT_OK(RunLiteRtLm(settings));
+    output = sink.Output();
+  }
+
+  const size_t agg_pos = output.find("Aggregated BenchmarkInfo (median of 2");
+  ASSERT_NE(agg_pos, std::string::npos) << output;
+  const absl::string_view per_iter_section =
+      absl::string_view(output).substr(0, agg_pos);
+  const absl::string_view agg_section =
+      absl::string_view(output).substr(agg_pos);
+
+  // Per-iteration stdout lines have standard absl log prefixes; legacy lines
+  // use "%.2fMB." and new flat scalar lines use "%.2f MB".
+  ExpectOrderedLineMatches(
+      per_iter_section,
+      {
+          R"(.*:[0-9]+\] Peak system ram usage: [0-9]+\.[0-9]{2}MB\.)",
+          R"(.*:[0-9]+\] Peak private footprint: [0-9]+\.[0-9]{2}MB\.)",
+          R"(.*:[0-9]+\] Resident RAM peak: [0-9]+\.[0-9]{2} MB)",
+          R"(.*:[0-9]+\] Resident RAM at peak \(CPU\): [0-9]+\.[0-9]{2} MB)",
+          R"(.*:[0-9]+\] Resident RAM at peak \(accelerator\): 0\.00 MB)",
+          R"(.*:[0-9]+\] OS-attributed memory peak: [0-9]+\.[0-9]{2} MB)",
+          R"(.*:[0-9]+\] OS-attributed memory at peak \(CPU\): [0-9]+\.[0-9]{2} MB)",
+          R"(.*:[0-9]+\] OS-attributed memory at peak \(accelerator\): 0\.00 MB)",
+      });
+
+  // Aggregated stdout lines are emitted with NoPrefix() and two-space indent.
+  ExpectOrderedLineMatches(
+      agg_section,
+      {
+          R"(  Peak system ram usage: [0-9]+\.[0-9]{2}MB\.)",
+          R"(  Peak private footprint: [0-9]+\.[0-9]{2}MB\.)",
+          R"(  Resident RAM peak: [0-9]+\.[0-9]{2} MB)",
+          R"(  Resident RAM at peak \(CPU\): [0-9]+\.[0-9]{2} MB)",
+          R"(  Resident RAM at peak \(accelerator\): 0\.00 MB)",
+          R"(  OS-attributed memory peak: [0-9]+\.[0-9]{2} MB)",
+          R"(  OS-attributed memory at peak \(CPU\): [0-9]+\.[0-9]{2} MB)",
+          R"(  OS-attributed memory at peak \(accelerator\): 0\.00 MB)",
+      });
+
+  // Dropped line must not appear.
+  EXPECT_THAT(output, testing::Not(testing::HasSubstr("Memory usage:")));
+}
+
+TEST(LiteRtLmLibTest, RunLiteRtLmWithoutPeakMemoryFlagOmitsMemoryMetrics) {
+  const std::filesystem::path model_path =
+      std::filesystem::path(testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "cpu";
+  settings.disable_cache = true;
+  settings.max_num_tokens = 32;
+  settings.max_output_tokens = 2;
+  settings.report_peak_memory_footprint = false;
+
+  std::vector<LitertLmMetrics> metrics;
+  std::string output;
+  {
+    ScopedCapturingLogSink sink;
+    ASSERT_OK(RunLiteRtLm(settings, &metrics));
+    output = sink.Output();
+  }
+
+  ASSERT_EQ(metrics.size(), 1);
+  EXPECT_FLOAT_EQ(metrics[0].peak_mem_mb, 0.0f);
+  EXPECT_FLOAT_EQ(metrics[0].peak_private_mb, 0.0f);
+  EXPECT_FALSE(metrics[0].peak_resident_ram_mb.has_value());
+  EXPECT_FALSE(metrics[0].peak_os_attributed_mb.has_value());
+  EXPECT_FALSE(metrics[0].peak_accelerator_mb.has_value());
+  EXPECT_THAT(output,
+              testing::Not(testing::HasSubstr("Peak system ram usage:")));
+  EXPECT_THAT(output, testing::Not(testing::HasSubstr("Resident RAM peak:")));
+  EXPECT_THAT(output,
+              testing::Not(testing::HasSubstr("OS-attributed memory peak:")));
+}
+
+TEST(LogAggregatedMetricsTest, WithAcceleratorSplitsLogSinkFile) {
+  AggregatedLitertLmMetrics aggregated;
+  aggregated.num_iterations = 3;
+  aggregated.peak_mem_mb = 400.25f;
+  aggregated.peak_private_mb = 250.50f;
+  aggregated.peak_resident_ram_mb =
+      MemorySplitMb{/*total_mb=*/400.25f, /*cpu_mb=*/150.25f,
+                    /*accelerator_mb=*/250.00f};
+  aggregated.peak_os_attributed_mb =
+      MemorySplitMb{/*total_mb=*/250.50f, /*cpu_mb=*/100.50f,
+                    /*accelerator_mb=*/150.00f};
+  aggregated.peak_accelerator_mb = 250.00f;
+  aggregated.peak_accelerator_breakdown_mb = {{"local", 200.25f},
+                                              {"non-local", 49.75f}};
+
+  LiteRtLmSettings settings;
+  settings.log_sink_file = "unused_in_direct_call.log";
+
+  std::string output;
+  {
+    ScopedCapturingLogSink sink;
+    LogAggregatedMetrics(aggregated, settings);
+    output = sink.Output();
+  }
+
+  ExpectOrderedLineMatches(
+      output,
+      {
+          R"(.*:[0-9]+\] Aggregated metrics \(median of 3 runs\))",
+          R"(.*:[0-9]+\] Peak system ram usage: 400\.25 MB)",
+          R"(.*:[0-9]+\] Peak private footprint: 250\.50 MB)",
+          R"(.*:[0-9]+\] Resident RAM peak: 400\.25 MB)",
+          R"(.*:[0-9]+\] Resident RAM at peak \(CPU\): 150\.25 MB)",
+          R"(.*:[0-9]+\] Resident RAM at peak \(accelerator\): 250\.00 MB)",
+          R"(.*:[0-9]+\] OS-attributed memory peak: 250\.50 MB)",
+          R"(.*:[0-9]+\] OS-attributed memory at peak \(CPU\): 100\.50 MB)",
+          R"(.*:[0-9]+\] OS-attributed memory at peak \(accelerator\): 150\.00 MB)",
+          R"(.*:[0-9]+\] Peak accelerator memory usage: 250\.00 MB)",
+          R"(.*:[0-9]+\] Peak accelerator memory usage breakdown: local=200\.25 MB, non-local=49\.75 MB)",
+      });
+
+  // Verify the breakdown line does NOT match the log-sink scalar metric regex
+  // (`^.*:[\d]+\] (.*): ([\.\d]+) (.*)$`), which would otherwise fail float
+  // parsing or emit a malformed metric name.
+  const size_t breakdown_pos =
+      output.find("Peak accelerator memory usage breakdown:");
+  ASSERT_NE(breakdown_pos, std::string::npos);
+  const size_t line_start = output.rfind('\n', breakdown_pos);
+  const size_t line_end = output.find('\n', breakdown_pos);
+  ASSERT_NE(line_end, std::string::npos);
+  const size_t start = line_start == std::string::npos ? 0 : line_start + 1;
+  const absl::string_view breakdown_line =
+      absl::string_view(output).substr(start, line_end - start);
+  EXPECT_FALSE(
+      RE2::FullMatch(breakdown_line, R"(^.*:[0-9]+\] (.*): ([0-9.]+) (.*)$)"))
+      << breakdown_line;
+}
+
+TEST(LogAggregatedMetricsTest, WithAcceleratorSplitsStdout) {
+  AggregatedLitertLmMetrics aggregated;
+  aggregated.num_iterations = 3;
+  aggregated.peak_mem_mb = 400.25f;
+  aggregated.peak_private_mb = 250.50f;
+  aggregated.peak_resident_ram_mb =
+      MemorySplitMb{/*total_mb=*/400.25f, /*cpu_mb=*/150.25f,
+                    /*accelerator_mb=*/250.00f};
+  aggregated.peak_os_attributed_mb =
+      MemorySplitMb{/*total_mb=*/250.50f, /*cpu_mb=*/100.50f,
+                    /*accelerator_mb=*/150.00f};
+  aggregated.peak_accelerator_mb = 250.00f;
+  aggregated.peak_accelerator_breakdown_mb = {{"local", 200.25f},
+                                              {"non-local", 49.75f}};
+
+  LiteRtLmSettings settings;
+
+  std::string output;
+  {
+    ScopedCapturingLogSink sink;
+    LogAggregatedMetrics(aggregated, settings);
+    output = sink.Output();
+  }
+
+  ExpectOrderedLineMatches(
+      output,
+      {
+          R"(.*:[0-9]+\] Aggregated BenchmarkInfo \(median of 3 iterations\):)",
+          R"(  Peak system ram usage: 400\.25MB\.)",
+          R"(  Peak private footprint: 250\.50MB\.)",
+          R"(  Resident RAM peak: 400\.25 MB)",
+          R"(  Resident RAM at peak \(CPU\): 150\.25 MB)",
+          R"(  Resident RAM at peak \(accelerator\): 250\.00 MB)",
+          R"(  OS-attributed memory peak: 250\.50 MB)",
+          R"(  OS-attributed memory at peak \(CPU\): 100\.50 MB)",
+          R"(  OS-attributed memory at peak \(accelerator\): 150\.00 MB)",
+          R"(  Peak accelerator memory usage: 250\.00 MB\.)",
+          R"(  Peak accelerator memory usage breakdown: local=200\.25 MB, non-local=49\.75 MB)",
+      });
+}
+
+TEST(LogAggregatedMetricsTest, OmitsUnsetMemoryFields) {
+  AggregatedLitertLmMetrics aggregated;
+  aggregated.num_iterations = 2;
+
+  for (const bool use_log_sink : {false, true}) {
+    SCOPED_TRACE(use_log_sink ? "log_sink_file" : "stdout");
+    LiteRtLmSettings settings;
+    if (use_log_sink) {
+      settings.log_sink_file = "unused_in_direct_call.log";
+    }
+    std::string output;
+    {
+      ScopedCapturingLogSink sink;
+      LogAggregatedMetrics(aggregated, settings);
+      output = sink.Output();
+    }
+    EXPECT_THAT(output,
+                testing::Not(testing::HasSubstr("Peak system ram usage:")));
+    EXPECT_THAT(output,
+                testing::Not(testing::HasSubstr("Peak private footprint:")));
+    EXPECT_THAT(output, testing::Not(testing::HasSubstr("Resident RAM peak:")));
+    EXPECT_THAT(output,
+                testing::Not(testing::HasSubstr("OS-attributed memory peak:")));
+    EXPECT_THAT(
+        output,
+        testing::Not(testing::HasSubstr("Peak accelerator memory usage:")));
+  }
+}
+
+TEST(PopulateMemoryMetricsTest, PopulatesHostAndAcceleratorWithBreakdown) {
+  MemoryPeaks peaks;
+  peaks.resident_in_ram = MemorySplit{
+      .total_bytes = 300 * kBytesPerMb + 512 * 1024,
+      .cpu_bytes = 100 * kBytesPerMb,
+      .accelerator_bytes = 200 * kBytesPerMb + 512 * 1024,
+  };
+  peaks.attributed_by_os = MemorySplit{
+      .total_bytes = 250 * kBytesPerMb,
+      .cpu_bytes = 150 * kBytesPerMb,
+      .accelerator_bytes = 100 * kBytesPerMb,
+  };
+  peaks.accelerator = AcceleratorMemoryUsage{
+      .total_bytes = 200 * kBytesPerMb + 512 * 1024,
+      .breakdown = {{"local", 150 * kBytesPerMb},
+                    {"non-local", 50 * kBytesPerMb + 512 * 1024}},
+  };
+
+  LitertLmMetrics metric;
+  internal::PopulateMemoryMetrics(peaks, metric);
+
+  EXPECT_FLOAT_EQ(metric.peak_mem_mb, 300.5f);
+  EXPECT_FLOAT_EQ(metric.peak_private_mb, 250.0f);
+  ASSERT_TRUE(metric.peak_resident_ram_mb.has_value());
+  EXPECT_FLOAT_EQ(metric.peak_resident_ram_mb->total_mb, 300.5f);
+  EXPECT_FLOAT_EQ(metric.peak_resident_ram_mb->cpu_mb, 100.0f);
+  EXPECT_FLOAT_EQ(metric.peak_resident_ram_mb->accelerator_mb, 200.5f);
+  ASSERT_TRUE(metric.peak_os_attributed_mb.has_value());
+  EXPECT_FLOAT_EQ(metric.peak_os_attributed_mb->total_mb, 250.0f);
+  EXPECT_FLOAT_EQ(metric.peak_os_attributed_mb->cpu_mb, 150.0f);
+  EXPECT_FLOAT_EQ(metric.peak_os_attributed_mb->accelerator_mb, 100.0f);
+  EXPECT_THAT(metric.peak_accelerator_mb, Optional(FloatEq(200.5f)));
+  EXPECT_THAT(metric.peak_accelerator_breakdown_mb,
+              ElementsAre(Pair("local", FloatEq(150.0f)),
+                          Pair("non-local", FloatEq(50.5f))));
+}
+
+TEST(PopulateMemoryMetricsTest, OverwritesExistingBreakdown) {
+  LitertLmMetrics metric;
+  metric.peak_accelerator_mb = 999.0f;
+  metric.peak_accelerator_breakdown_mb = {{"stale", 999.0f}};
+
+  MemoryPeaks peaks;
+  peaks.accelerator = AcceleratorMemoryUsage{
+      .total_bytes = 64 * kBytesPerMb,
+      .breakdown = {{"local", 64 * kBytesPerMb}},
+  };
+  internal::PopulateMemoryMetrics(peaks, metric);
+
+  EXPECT_THAT(metric.peak_accelerator_mb, Optional(FloatEq(64.0f)));
+  EXPECT_THAT(metric.peak_accelerator_breakdown_mb,
+              ElementsAre(Pair("local", FloatEq(64.0f))));
+
+  peaks.accelerator = AcceleratorMemoryUsage{.total_bytes = 32 * kBytesPerMb};
+  internal::PopulateMemoryMetrics(peaks, metric);
+
+  EXPECT_THAT(metric.peak_accelerator_mb, Optional(FloatEq(32.0f)));
+  EXPECT_THAT(metric.peak_accelerator_breakdown_mb, IsEmpty());
+}
+
+TEST(PopulateMemoryMetricsTest, PopulatesAcceleratorZeroWithoutBreakdown) {
+  MemoryPeaks peaks;
+  peaks.accelerator = AcceleratorMemoryUsage{.total_bytes = 0};
+
+  LitertLmMetrics metric;
+  internal::PopulateMemoryMetrics(peaks, metric);
+
+  EXPECT_FLOAT_EQ(metric.peak_mem_mb, 0.0f);
+  EXPECT_FLOAT_EQ(metric.peak_private_mb, 0.0f);
+  EXPECT_FALSE(metric.peak_resident_ram_mb.has_value());
+  EXPECT_FALSE(metric.peak_os_attributed_mb.has_value());
+  EXPECT_THAT(metric.peak_accelerator_mb, Optional(FloatEq(0.0f)));
+  EXPECT_THAT(metric.peak_accelerator_breakdown_mb, IsEmpty());
+}
+
+TEST(PopulateMemoryMetricsTest, LeavesFieldsUnsetWhenPeaksEmpty) {
+  LitertLmMetrics metric;
+  internal::PopulateMemoryMetrics(MemoryPeaks{}, metric);
+
+  EXPECT_FLOAT_EQ(metric.peak_mem_mb, 0.0f);
+  EXPECT_FLOAT_EQ(metric.peak_private_mb, 0.0f);
+  EXPECT_FALSE(metric.peak_resident_ram_mb.has_value());
+  EXPECT_FALSE(metric.peak_os_attributed_mb.has_value());
+  EXPECT_FALSE(metric.peak_accelerator_mb.has_value());
+  EXPECT_THAT(metric.peak_accelerator_breakdown_mb, IsEmpty());
 }
 
 // Following tests are for various model file metadata and tokenizer types.

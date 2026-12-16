@@ -28,6 +28,17 @@ message BenchmarkTurnData {
   double tokens_per_second = 3;
 }
 
+// Memory usage in megabytes (MiB), split into CPU and accelerator (GPU / NPU)
+// shares. For a single sample, `total_mb == cpu_mb + accelerator_mb`.
+message MemorySplitMb {
+  // Combined CPU + accelerator memory in megabytes (MiB).
+  float total_mb = 1;
+  // Host (CPU) share of the memory in megabytes (MiB).
+  float cpu_mb = 2;
+  // Accelerator (GPU / NPU) share of the memory in megabytes (MiB).
+  float accelerator_mb = 3;
+}
+
 // Metrics for LiteRtLm. This is a proto version of the LitertLmMetrics struct
 // in ../engine/litert_lm_lib.h.
 message LitertLmMetrics {
@@ -54,11 +65,16 @@ message LitertLmMetrics {
   // Time to first token in seconds.
   double time_to_first_token_seconds = 7;
 
-  // Peak memory usage in megabytes.
-  float peak_mem_mb = 8;
+  // Deprecated: use `peak_resident_ram_mb` instead.
+  // Cumulative high-water mark of physical memory resident in RAM (CPU +
+  // accelerator) in megabytes (MiB), from engine creation through the current
+  // iteration.
+  float peak_mem_mb = 8 [deprecated = true];
 
-  // Peak private memory usage in megabytes.
-  float peak_private_mb = 9;
+  // Deprecated: use `peak_os_attributed_mb` instead.
+  // Cumulative high-water mark of OS-attributed memory (CPU + accelerator) in
+  // megabytes (MiB), from engine creation through the current iteration.
+  float peak_private_mb = 9 [deprecated = true];
 
   // Fields 10 and 11 were the DMA-BUF specific `peak_dmabuf_mb` and
   // `dmabuf_buffer_count`, which are now reported through
@@ -66,18 +82,33 @@ message LitertLmMetrics {
   reserved 10, 11;
   reserved "peak_dmabuf_mb", "dmabuf_buffer_count";
 
-  // Peak accelerator (GPU / NPU) memory used by the process in megabytes. Unset
-  // when accelerator memory tracking is not supported on the platform or peak
-  // memory reporting is disabled.
+  // Cumulative high-water mark of accelerator (GPU / NPU) memory used by the
+  // process in megabytes (MiB), from engine creation through the current
+  // iteration. Unset when accelerator memory tracking is not supported on the
+  // platform or peak memory reporting is disabled.
   optional float peak_accelerator_mb = 12;
 
-  // Breakdown of peak_accelerator_mb into platform-specific categories, in
-  // megabytes, keyed by the category name.
+  // Breakdown of `peak_accelerator_mb` into platform-specific categories from
+  // the sample where accelerator memory peaked, in megabytes (MiB), keyed by
+  // the category name.
   map<string, float> peak_accelerator_breakdown_mb = 13;
 
   // Elapsed time from engine initialization start to first decoded token, in
   // seconds.
   double init_to_first_token_seconds = 14;
+
+  // Cumulative high-water mark of physical memory resident in RAM (CPU +
+  // accelerator) in megabytes (MiB), from engine creation through the current
+  // iteration, kept as the whole split from the sample where total resident RAM
+  // peaked. Unset when peak memory reporting is disabled or unsupported.
+  MemorySplitMb peak_resident_ram_mb = 15;
+
+  // Cumulative high-water mark of memory attributed to the process by the OS
+  // (CPU + accelerator) in megabytes (MiB), from engine creation through the
+  // current iteration, kept as the whole split from the sample where total
+  // OS-attributed memory peaked. Unset when peak memory reporting is disabled
+  // or unsupported.
+  MemorySplitMb peak_os_attributed_mb = 16;
 }
 
 message LitertLmMetricsList {

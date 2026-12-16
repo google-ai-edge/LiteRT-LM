@@ -20,6 +20,7 @@
 
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "runtime/executor/executor_settings_base.h"
 
 namespace litert::lm {
 
@@ -92,6 +93,17 @@ absl::Status RunEmbedding(std::string* report_out = nullptr);
 absl::Status SetEmbeddingFlag(EmbeddingLiteRtLmSettings* settings,
                               absl::string_view name, absl::string_view value);
 absl::Status SetEmbeddingFlag(absl::string_view name, absl::string_view value);
+
+namespace internal {
+
+// Returns true if any executor (main, vision or audio) runs on an accelerator
+// rather than the CPU. Accelerator memory is only tracked for such engines: a
+// CPU-only run holds none, and sampling it is not free (b/581640795).
+bool UsesAccelerator(Backend main_backend,
+                     std::optional<Backend> vision_backend,
+                     std::optional<Backend> audio_backend);
+
+}  // namespace internal
 
 }  // namespace litert::lm
 

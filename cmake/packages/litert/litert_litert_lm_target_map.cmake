@@ -11,6 +11,7 @@ set(LITERTLM_LITERT_TARGET_MAP
     "litert::litert_core_cache=${LITERTLM_LITERT_BUILD_DIR}/core/cache/liblitert_core_cache${CMAKE_STATIC_LIBRARY_SUFFIX}"
     "litert::litert_core=${LITERTLM_LITERT_BUILD_DIR}/core/liblitert_core${CMAKE_STATIC_LIBRARY_SUFFIX}"
     "litert::litert_core_model=${LITERTLM_LITERT_BUILD_DIR}/core/model/liblitert_core_model${CMAKE_STATIC_LIBRARY_SUFFIX}"
+    "litert::litert_memory_profiling=${LITERTLM_LITERT_BUILD_DIR}/core/util/memory_profiling/liblitert_memory_profiling${CMAKE_STATIC_LIBRARY_SUFFIX}"
     "litert::litert_runtime=${LITERTLM_LITERT_BUILD_DIR}/runtime/liblitert_runtime${CMAKE_STATIC_LIBRARY_SUFFIX}"
     "litert::litert_tool_flags_apply_plugin=${LITERTLM_LITERT_BUILD_DIR}/tools/flags/liblitert_tool_flags_apply_plugin${CMAKE_STATIC_LIBRARY_SUFFIX}"
     "litert::litert_tool_flags_common=${LITERTLM_LITERT_BUILD_DIR}/tools/flags/liblitert_tool_flags_common${CMAKE_STATIC_LIBRARY_SUFFIX}"

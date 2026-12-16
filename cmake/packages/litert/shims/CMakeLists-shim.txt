@@ -297,7 +297,7 @@ if(WIN32)
   # Build only the static LiteRT runtime archives LiteRT-LM links (plus the
   # Qualcomm dispatch DLL when enabled) and exclude unused DLLs/CLI tools.
   set(LITERTLM_LITERT_WINDOWS_TARGETS
-      "^(litert_c_api|litert_logging|litert_cc_api|litert_cc_internal|litert_cc_internal_extra|litert_cc_options|litert_compiler_plugin|litert_core|litert_core_cache|litert_core_model|litert_runtime|gated_delta_net)$"
+      "^(litert_c_api|litert_logging|litert_cc_api|litert_cc_internal|litert_cc_internal_extra|litert_cc_options|litert_compiler_plugin|litert_core|litert_core_cache|litert_core_model|litert_memory_profiling|litert_runtime|gated_delta_net)$"
       CACHE STRING "Regex of the LiteRT targets built on Windows")
 
   function(_litertlm_exclude_unused_litert_targets dir)
