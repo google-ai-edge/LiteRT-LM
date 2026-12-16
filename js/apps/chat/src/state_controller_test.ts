@@ -68,6 +68,19 @@ describe('LlmChatStateController', () => {
     expect(controller.errorMessage).toBeNull();
   });
 
+  it('surfaces gated Hugging Face addRemoteModel and fetch errors in errorMessage',
+     () => {
+       const addError =
+           'Failed to add model: Access denied (HTTP 401): this Hugging Face model may be gated or private and requires authentication or access approval. Sign in on Hugging Face to download the .litertlm file and load it via Upload or Local Folder.';
+       emitLoaderStatus(addError);
+       expect(controller.errorMessage).toBe(addError);
+
+       const fetchError =
+           'Failed to load model: Access denied (HTTP 401): this Hugging Face model may be gated or private and requires authentication or access approval. Sign in on Hugging Face to download the .litertlm file and load it via Upload or Local Folder.';
+       emitLoaderStatus(fetchError);
+       expect(controller.errorMessage).toBe(fetchError);
+     });
+
   it('clears the error when the user starts a new conversation', async () => {
     emitLoaderStatus('Failed to load model: out of memory');
 

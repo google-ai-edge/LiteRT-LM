@@ -48,6 +48,47 @@ const WASM_OOM_ERROR_PATTERN =
 const WASM_ABORT_TRAP_PATTERN =
     /\b(?:RuntimeError:\s*)?(?:Aborted\([^)]*\)|(?:unreachable|memory access out of bounds)\b)/i;
 
+const CORE_FETCH_ERROR_PATTERN =
+    /^Failed to fetch model file from (.+):\s+(\d{3})(?:\s+(.*))?$/;
+
+const CORE_HF_ACCESS_ERROR_PATTERN =
+    /^Couldn't access (hf:\/\/.+?):\s+(?:(401|403)(?:\s+([^.]*))?|.+?)\.\s+The repo may not exist/;
+
+const CORE_HF_RESOLVE_ERROR_PATTERN =
+    /^Couldn't resolve (hf:\/\/.+?):\s+(\d{3})(?:\s+(.*))?$/;
+
+function formatHuggingFaceAccessDenied(status?: number): string {
+  const prefix =
+      status !== undefined ? `Access denied (HTTP ${status})` : 'Access denied';
+  return `${prefix}: this Hugging Face model may be gated or private and requires authentication or access approval. Sign in on Hugging Face to download the .litertlm file and load it via Upload or Local Folder.`;
+}
+
+function formatCoreHttpError(firstLine: string): string|undefined {
+  const fetchMatch = CORE_FETCH_ERROR_PATTERN.exec(firstLine);
+  if (fetchMatch) {
+    const modelUrl = fetchMatch[1] ?? '';
+    const status = Number(fetchMatch[2]);
+    const statusText = fetchMatch[3] ?? '';
+    if (status >= 200 && status < 300) {
+      return 'Model response body is empty.';
+    }
+    return formatFetchModelError(status, statusText, modelUrl);
+  }
+  const hfAccessMatch = CORE_HF_ACCESS_ERROR_PATTERN.exec(firstLine);
+  if (hfAccessMatch) {
+    const status = hfAccessMatch[2] ? Number(hfAccessMatch[2]) : undefined;
+    return formatHuggingFaceAccessDenied(status);
+  }
+  const hfResolveMatch = CORE_HF_RESOLVE_ERROR_PATTERN.exec(firstLine);
+  if (hfResolveMatch) {
+    const modelUrl = hfResolveMatch[1] ?? '';
+    const status = Number(hfResolveMatch[2]);
+    const statusText = hfResolveMatch[3] ?? '';
+    return formatFetchModelError(status, statusText, modelUrl);
+  }
+  return undefined;
+}
+
 /**
  * Formats an error thrown while loading or compiling a model into an actionable
  * status message without dumping raw multi-line WASM stack traces.
@@ -78,7 +119,48 @@ export function formatModelLoadError(
     return `Failed to load model: WASM aborted while loading on CPU (likely out of WASM memory). Switch backend to GPU in Experimental settings or try a smaller model (${
         CPU_TEXT_WASM_WARNING_LABEL} or less).`;
   }
+  const httpError = formatCoreHttpError(firstLine);
+  if (httpError) {
+    return `Failed to load model: ${httpError}`;
+  }
   return `Failed to load model: ${firstLine || rawMessage}`;
+}
+
+function isHuggingFaceUrl(modelUrl: string): boolean {
+  if (modelUrl.startsWith('hf://')) return true;
+  try {
+    const hostname = new URL(modelUrl).hostname.toLowerCase();
+    return hostname === 'huggingface.co' ||
+        hostname.endsWith('.huggingface.co') || hostname === 'hf.co' ||
+        hostname.endsWith('.hf.co');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Formats a non-OK HTTP model download response into a concise, actionable
+ * error message, handling empty HTTP/2 `statusText` and 401/403 gated or
+ * private model access errors.
+ */
+export function formatFetchModelError(
+    status: number, statusText: string, modelUrl: string): string {
+  const trimmedStatusText = statusText.trim();
+
+  if (status === 401 || status === 403) {
+    if (isHuggingFaceUrl(modelUrl)) {
+      return formatHuggingFaceAccessDenied(status);
+    }
+    return `Access denied (HTTP ${
+        status}): authentication or permission is required to download this model. Download the .litertlm file and load it locally via Upload or Local Folder.`;
+  }
+
+  if (status === 404) {
+    return 'Model file not found (HTTP 404). Check that the URL or repository path is valid.';
+  }
+
+  return trimmedStatusText ? `HTTP ${status} ${trimmedStatusText}` :
+                             `HTTP ${status}`;
 }
 
 /**
@@ -843,7 +925,11 @@ export class ModelLoaderService {
       return model;
     } catch (e) {
       console.error('[LiteRT-LM] Failed to add model:', e);
-      this.updateStatus(`Failed to add model: ${(e as Error).message}`);
+      const rawReason = e instanceof Error && e.message ? e.message : String(e);
+      const [firstLine = ''] = rawReason.split('\n');
+      const trimmed = firstLine.trim();
+      const reason = formatCoreHttpError(trimmed) ?? (trimmed || rawReason);
+      this.updateStatus(`Failed to add model: ${reason}`);
       throw e;
     }
   }

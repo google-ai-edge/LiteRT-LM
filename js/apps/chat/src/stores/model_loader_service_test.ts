@@ -17,7 +17,7 @@
 import {ActivationDataType, Backend, type CachedModelInfo, Engine, type EngineConfig, getOrLoadGlobalLiteRtLm, GpuArtisanConfig, LiteRtLm, type ModelCache, type ModelSource, ResolvedModelInput, resolveModel, SpeculativeDecodingMode} from '@litert-lm/core';
 import {EngineFake} from '@litert-lm/core/testing';
 
-import {buildGpuBackendConfig, CORE_GPU_ARTISAN_DEFAULTS, formatModelLoadError, inferCustomModelFromCacheKey, ModelLoaderService, suppressKnownWasmWarnings} from './model_loader_service.js';
+import {buildGpuBackendConfig, CORE_GPU_ARTISAN_DEFAULTS, formatFetchModelError, formatModelLoadError, inferCustomModelFromCacheKey, ModelLoaderService, suppressKnownWasmWarnings} from './model_loader_service.js';
 import {getModelKey, SettingsStore} from './settings_store.js';
 
 interface FakeModelCache extends ModelCache {
@@ -540,6 +540,102 @@ describe('ModelLoaderService', () => {
     expect(latestStatus).toBe('Failed to load model: HTTP 404 Not Found');
   });
 
+  it('surfaces actionable Hugging Face gated/private access error when Engine.create() fails with HTTP 401 and empty HTTP/2 statusText',
+     async () => {
+       const hfUrl =
+           'https://huggingface.co/google/gemma-gated/resolve/main/model.litertlm';
+       settingsStore.selectedModelPath = hfUrl;
+       const updateStatus =
+           jasmine.createSpy<(msg: string) => void>('updateStatus');
+       const createEngine = jasmine.createSpy('createEngine')
+                                .and.rejectWith(new Error(
+                                    `Failed to fetch model file from ${hfUrl}: 401 `));
+       modelLoader = new ModelLoaderService(
+           () => {}, updateStatus, undefined, createEngine, fakeLoadWasm,
+           resolveModel, () => fakeModelCache);
+       spyOn(console, 'error');
+
+       await modelLoader.loadModelWeights(
+           settingsStore.modelSettings, async () => {});
+
+       const status = updateStatus.calls.mostRecent().args[0];
+       expect(modelLoader.engine).toBeNull();
+       expect(modelLoader.isModelLoading).toBeFalse();
+       expect(status).toContain('Failed to load model: Access denied (HTTP 401)');
+       expect(status).toContain('Hugging Face');
+       expect(status).toContain('gated or private');
+       expect(status).toContain('Upload or Local Folder');
+       expect(status).not.toContain('Failed to fetch model file from');
+     });
+
+  it('surfaces actionable Hugging Face gated/private access error when ModelCache is unavailable and Engine.create() fails with HTTP 401',
+     async () => {
+       const hfUrl =
+           'https://huggingface.co/google/gemma-gated/resolve/main/model.litertlm';
+       settingsStore.selectedModelPath = hfUrl;
+       const updateStatus =
+           jasmine.createSpy<(msg: string) => void>('updateStatus');
+       const createEngine = jasmine.createSpy('createEngine')
+                                .and.rejectWith(new Error(
+                                    `Failed to fetch model file from ${hfUrl}: 401 `));
+       modelLoader = new ModelLoaderService(
+           () => {}, updateStatus, undefined, createEngine, fakeLoadWasm,
+           resolveModel, () => undefined);
+       spyOn(console, 'error');
+
+       await modelLoader.loadModelWeights(
+           settingsStore.modelSettings, async () => {});
+
+       const status = updateStatus.calls.mostRecent().args[0];
+       expect(createEngine.calls.mostRecent().args[0].modelCache).toBeFalse();
+       expect(modelLoader.engine).toBeNull();
+       expect(modelLoader.isModelLoading).toBeFalse();
+       expect(status).toContain('Failed to load model: Access denied (HTTP 401)');
+       expect(status).toContain('Hugging Face');
+       expect(status).toContain('Upload or Local Folder');
+     });
+
+  it('formats core fetchModel 404, 500, 503, and empty-body errors cleanly in loadModelWeights',
+     async () => {
+       settingsStore.selectedModelPath = 'https://example.com/model.litertlm';
+       const updateStatus =
+           jasmine.createSpy<(msg: string) => void>('updateStatus');
+       const createEngine = jasmine.createSpy('createEngine');
+       modelLoader = new ModelLoaderService(
+           () => {}, updateStatus, undefined, createEngine, fakeLoadWasm,
+           resolveModel, () => fakeModelCache);
+       spyOn(console, 'error');
+
+       createEngine.and.rejectWith(new Error(
+           'Failed to fetch model file from https://example.com/model.litertlm: 404 '));
+       await modelLoader.loadModelWeights(
+           settingsStore.modelSettings, async () => {});
+       expect(updateStatus.calls.mostRecent().args[0])
+           .toBe(
+               'Failed to load model: Model file not found (HTTP 404). Check that the URL or repository path is valid.');
+
+       createEngine.and.rejectWith(new Error(
+           'Failed to fetch model file from https://example.com/model.litertlm: 500 '));
+       await modelLoader.loadModelWeights(
+           settingsStore.modelSettings, async () => {});
+       expect(updateStatus.calls.mostRecent().args[0])
+           .toBe('Failed to load model: HTTP 500');
+
+       createEngine.and.rejectWith(new Error(
+           'Failed to fetch model file from https://example.com/model.litertlm: 503 Service Unavailable'));
+       await modelLoader.loadModelWeights(
+           settingsStore.modelSettings, async () => {});
+       expect(updateStatus.calls.mostRecent().args[0])
+           .toBe('Failed to load model: HTTP 503 Service Unavailable');
+
+       createEngine.and.rejectWith(new Error(
+           'Failed to fetch model file from https://example.com/model.litertlm: 200 OK'));
+       await modelLoader.loadModelWeights(
+           settingsStore.modelSettings, async () => {});
+       expect(updateStatus.calls.mostRecent().args[0])
+           .toBe('Failed to load model: Model response body is empty.');
+     });
+
   it('loadModelWeights handles user cancellation via AbortSignal', async () => {
     settingsStore.selectedModelPath = 'https://example.com/model.litertlm';
     spyOn(console, 'error');
@@ -917,6 +1013,27 @@ describe('ModelLoaderService', () => {
          expect(modelLoader.isModelLoading).toBeFalse();
        });
 
+    it('surfaces gated hf:// resolution and download access errors cleanly',
+       async () => {
+         const updateStatus =
+             jasmine.createSpy<(msg: string) => void>('updateStatus');
+         modelLoader = new ModelLoaderService(
+             () => {}, updateStatus, undefined, createEngineSpy, fakeLoadWasm,
+             fakeResolve, () => fakeModelCache);
+         spyOn(console, 'error');
+         const hfAccessError = new Error(
+             'Couldn\'t access hf://litert-community/gemma-4-E2B-it-litert-lm@web: 403 . The repo may not exist, or it may be private or gated, which needs the access token of a user who can access it (e.g. from Sign in with Hugging Face).');
+         fakeResolve.and.rejectWith(hfAccessError);
+
+         await modelLoader.loadModelWeights(
+             settingsStore.modelSettings, async () => {});
+
+         expect(modelLoader.engine).toBeNull();
+         expect(updateStatus.calls.mostRecent().args[0])
+             .toBe(
+                 'Failed to load model: Access denied (HTTP 403): this Hugging Face model may be gated or private and requires authentication or access approval. Sign in on Hugging Face to download the .litertlm file and load it via Upload or Local Folder.');
+       });
+
     it('deletes the cached entry of a hf:// model by its cache key',
        async () => {
          fakeModelCache = createFakeModelCache([{
@@ -1126,6 +1243,53 @@ describe('ModelLoaderService', () => {
       expect(latestStatus)
           .toBe('Failed to add model: no revision named main exists');
     });
+
+    it('maps gated Hugging Face 401/403 and HTTP resolution errors to actionable status',
+       async () => {
+         spyOn(console, 'error');
+         const hfAccessError = new Error(
+             'Couldn\'t access hf://google/gated-model@main: 401 . The repo may not exist, or it may be private or gated, which needs the access token of a user who can access it (e.g. from Sign in with Hugging Face).');
+         fakeResolve.and.rejectWith(hfAccessError);
+
+         await expectAsync(modelLoader.addRemoteModel('google/gated-model'))
+             .toBeRejectedWithError(
+                 /Couldn't access hf:\/\/google\/gated-model@main/);
+         expect(latestStatus)
+             .toBe(
+                 'Failed to add model: Access denied (HTTP 401): this Hugging Face model may be gated or private and requires authentication or access approval. Sign in on Hugging Face to download the .litertlm file and load it via Upload or Local Folder.');
+
+         // When Hugging Face returns X-Error-Message instead of a numeric status.
+         const hfHeaderAccessError = new Error(
+             'Couldn\'t access hf://google/gated-model@main/my model.litertlm: Access to model google/gated-model is restricted. You must have access to it.. The repo may not exist, or it may be private or gated, which needs the access token of a user who can access it (e.g. from Sign in with Hugging Face).');
+         fakeResolve.and.rejectWith(hfHeaderAccessError);
+
+         await expectAsync(modelLoader.addRemoteModel('google/gated-model'))
+             .toBeRejectedWithError(
+                 /Couldn't access hf:\/\/google\/gated-model@main/);
+         expect(latestStatus)
+             .toBe(
+                 'Failed to add model: Access denied: this Hugging Face model may be gated or private and requires authentication or access approval. Sign in on Hugging Face to download the .litertlm file and load it via Upload or Local Folder.');
+
+         // Non-401/403 HTTP status from core's resolve error (e.g. 404/500 with
+         // empty HTTP/2 statusText, including URIs whose file path has spaces).
+         fakeResolve.and.rejectWith(new Error(
+             'Couldn\'t resolve hf://google/missing@main/my model.litertlm: 404 '));
+         await expectAsync(modelLoader.addRemoteModel('google/missing'))
+             .toBeRejected();
+         expect(latestStatus)
+             .toBe(
+                 'Failed to add model: Model file not found (HTTP 404). Check that the URL or repository path is valid.');
+       });
+
+    it('handles non-Error rejection values in addRemoteModel cleanly',
+       async () => {
+         spyOn(console, 'error');
+         fakeResolve.and.rejectWith('network unreachable');
+
+         await expectAsync(modelLoader.addRemoteModel('org/repo'))
+             .toBeRejectedWith('network unreachable');
+         expect(latestStatus).toBe('Failed to add model: network unreachable');
+       });
   });
 
   it('keys models by their normalized URL', () => {
@@ -1550,6 +1714,69 @@ describe('ModelLoaderService', () => {
          const otherErr = new Error('HTTP 403 Forbidden\n    at fetch');
          expect(formatModelLoadError(otherErr, settingsStore))
              .toBe('Failed to load model: HTTP 403 Forbidden');
+       });
+  });
+
+  describe('formatFetchModelError', () => {
+    it('formats HTTP 401 and 403 on Hugging Face URLs with gated/private guidance',
+       () => {
+         const hf401 = formatFetchModelError(
+             401, '',
+             'https://huggingface.co/org/gated-model/resolve/main/model.litertlm');
+         const hf403ShortHost = formatFetchModelError(
+             403, '',
+             'https://hf.co/org/gated-model/resolve/main/model.litertlm');
+         const hfSubdomain = formatFetchModelError(
+             403, 'Forbidden',
+             'https://cdn-lfs.huggingface.co/repos/model.litertlm');
+         const hfScheme =
+             formatFetchModelError(401, '', 'hf://org/gated-model');
+
+         expect(hf401).toBe(
+             'Access denied (HTTP 401): this Hugging Face model may be gated or private and requires authentication or access approval. Sign in on Hugging Face to download the .litertlm file and load it via Upload or Local Folder.');
+         expect(hf403ShortHost).toContain('Access denied (HTTP 403)');
+         expect(hf403ShortHost).toContain('Hugging Face');
+         expect(hfSubdomain).toContain('Access denied (HTTP 403)');
+         expect(hfSubdomain).toContain('gated or private');
+         expect(hfScheme).toContain('Access denied (HTTP 401)');
+         expect(hfScheme).toContain('Hugging Face');
+       });
+
+    it('formats HTTP 401 and 403 on non-Hugging Face URLs without Hugging Face copy',
+       () => {
+         const nonHf401 = formatFetchModelError(
+             401, '', 'https://example.com/private/model.litertlm');
+         const lookalikeHost403 = formatFetchModelError(
+             403, '', 'https://example.com/huggingface.co/model.litertlm');
+         const invalidUrl401 = formatFetchModelError(401, '', 'not-a-valid-url');
+
+         expect(nonHf401).toBe(
+             'Access denied (HTTP 401): authentication or permission is required to download this model. Download the .litertlm file and load it locally via Upload or Local Folder.');
+         expect(nonHf401).not.toContain('Hugging Face');
+         expect(lookalikeHost403).toContain('Access denied (HTTP 403)');
+         expect(lookalikeHost403).not.toContain('Hugging Face');
+         expect(invalidUrl401).toContain('Access denied (HTTP 401)');
+         expect(invalidUrl401).not.toContain('Hugging Face');
+       });
+
+    it('formats HTTP 404 with empty statusText cleanly', () => {
+      const msg = formatFetchModelError(
+          404, '',
+          'https://huggingface.co/org/repo/resolve/main/missing.litertlm');
+
+      expect(msg).toBe(
+          'Model file not found (HTTP 404). Check that the URL or repository path is valid.');
+    });
+
+    it('formats HTTP 500 and 503 with empty or non-empty statusText without dangling colons',
+       () => {
+         const http500Empty = formatFetchModelError(
+             500, '', 'https://example.com/model.litertlm');
+         const http503Text = formatFetchModelError(
+             503, 'Service Unavailable', 'https://example.com/model.litertlm');
+
+         expect(http500Empty).toBe('HTTP 500');
+         expect(http503Text).toBe('HTTP 503 Service Unavailable');
        });
   });
 });
