@@ -1,0 +1,737 @@
+// Copyright 2026 The ODML Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "runtime/executor/nvidia/stateful_mtp/rolling_state_verifier.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "absl/algorithm/container.h"  // from @com_google_absl
+#include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/cleanup/cleanup.h"  // from @com_google_absl
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
+#include "absl/log/absl_log.h"  // from @com_google_absl
+#include "absl/memory/memory.h"  // from @com_google_absl
+#include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
+#include "absl/strings/numbers.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/str_join.h"  // from @com_google_absl
+#include "absl/strings/str_split.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/time/clock.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
+#include "litert/cc/litert_compiled_model.h"  // from @litert
+#include "litert/cc/litert_macros.h"  // from @litert
+#include "litert/cc/litert_model.h"  // from @litert
+#include "litert/cc/litert_model_types.h"  // from @litert
+#include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer_requirements.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
+#include "runtime/components/embedding_lookup/embedding_lookup_manager.h"
+#include "runtime/components/random_state.h"
+#include "runtime/components/sampling_uniforms.h"
+#include "runtime/executor/litert/state.h"
+#include "runtime/executor/litert_compiled_model_executor_utils.h"
+#include "runtime/executor/llm_litert_verifier.h"
+#include "runtime/executor/nvidia/speculative_drafter_kind.h"
+#include "runtime/executor/nvidia/tensor_buffer_copier.h"
+#include "runtime/executor/state_interface.h"
+#include "runtime/proto/sampler_params.pb.h"
+#include "runtime/util/status_macros.h"
+
+namespace litert::lm::nvidia {
+namespace {
+
+constexpr absl::string_view kDecodeSignature = "decode";
+constexpr absl::string_view kPrefillPrefix = "prefill";
+constexpr absl::string_view kVerifyPrefix = "verify";
+constexpr absl::string_view kVstepPrefix = "kv_cache_vstep";
+constexpr absl::string_view kStatePrefix = "kv_cache_";
+
+// Parses `kv_cache_vstep<t>_<suffix>` into `(t, "kv_cache_<suffix>")`.
+absl::StatusOr<std::pair<int, std::string>> ParseVstepOutputName(
+    absl::string_view output_name, int width) {
+  absl::string_view rest = output_name.substr(kVstepPrefix.size());
+  const size_t sep = rest.find('_');
+  int step = -1;
+  if (sep == absl::string_view::npos || sep == 0 || sep + 1 >= rest.size() ||
+      !absl::SimpleAtoi(rest.substr(0, sep), &step)) {
+    return absl::FailedPreconditionError(
+        absl::StrCat("Malformed verify step state output: ", output_name, "."));
+  }
+  if (step < 0 || step >= width - 1) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "Verify step state output ", output_name, " has step index ", step,
+        " outside [0, ", width - 2, "]."));
+  }
+  return std::make_pair(step, absl::StrCat(kStatePrefix, rest.substr(sep + 1)));
+}
+
+bool HasRingNameToken(absl::string_view name) {
+  for (absl::string_view token : absl::StrSplit(name, '_')) {
+    if (token == "ring") return true;
+  }
+  return false;
+}
+
+absl::string_view InternKey(std::set<std::string, std::less<>>& pool,
+                            absl::string_view key) {
+  auto it = pool.find(key);
+  if (it == pool.end()) {
+    it = pool.emplace(key).first;
+  }
+  return *it;
+}
+
+LitertState::StateBuffers RekeyStateBuffers(
+    std::set<std::string, std::less<>>& pool, LitertState::StateBuffers raw) {
+  LitertState::StateBuffers rekeyed;
+  rekeyed.input_buffers.reserve(raw.input_buffers.size());
+  for (auto& [key, buf] : raw.input_buffers) {
+    rekeyed.input_buffers.emplace(InternKey(pool, key), std::move(buf));
+  }
+  rekeyed.output_buffers.reserve(raw.output_buffers.size());
+  for (auto& [key, buf] : raw.output_buffers) {
+    rekeyed.output_buffers.emplace(InternKey(pool, key), std::move(buf));
+  }
+  return rekeyed;
+}
+
+absl::StatusOr<SelectedVerifySignature> SelectFromSignatures(
+    absl::Span<const SimpleSignature> signatures,
+    std::optional<int> requested_draft_tokens,
+    absl::Span<const std::string> selected_signatures) {
+  if (requested_draft_tokens.has_value() && *requested_draft_tokens < 1) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Requested draft tokens must be >= 1, got ",
+                     *requested_draft_tokens, "."));
+  }
+  const int min_width =
+      requested_draft_tokens.has_value() ? *requested_draft_tokens + 1 : 2;
+  std::optional<SelectedVerifySignature> best;
+  std::vector<int> available_widths;
+  for (const SimpleSignature& sig : signatures) {
+    if (!absl::StartsWith(sig.Key(), kVerifyPrefix)) continue;
+    if (!selected_signatures.empty() &&
+        !absl::c_linear_search(selected_signatures, sig.Key())) {
+      continue;
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        ModelSignatures sig_names,
+        GetModelSignaturesFromInputOutputNames(
+            sig.InputNames(), sig.OutputNames(), /*strict=*/false));
+    if (sig_names.input_positions.empty() || sig_names.output_logits.empty()) {
+      continue;
+    }
+    LITERT_ASSIGN_OR_RETURN(RankedTensorType pos_type,
+                            sig.InputTensorType(sig_names.input_positions));
+    const auto dims = pos_type.Layout().Dimensions();
+    if (dims.size() != 1 || dims[0] < 2) continue;
+    const int width = static_cast<int>(dims[0]);
+    available_widths.push_back(width);
+    if (width >= min_width && (!best.has_value() || width < best->width)) {
+      best = SelectedVerifySignature{.key = std::string(sig.Key()),
+                                     .width = width};
+    }
+  }
+  if (!best.has_value()) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "No usable verify signature with width >= ", min_width,
+        " (available widths: [", absl::StrJoin(available_widths, ", "), "])."));
+  }
+  return *std::move(best);
+}
+
+struct RollingStateEntry {
+  std::string state_name;
+  size_t byte_size = 0;
+  // Owned strings whose `string_view`s are bound as output map keys.
+  std::vector<std::string> vstep_names;
+  // Fixed output buffers indexed by step t in [0, W - 2].
+  std::vector<TensorBuffer> vstep_buffers;
+  // Optional scratch input buffer when `copy_rolling_inputs` is enabled.
+  std::optional<TensorBuffer> input_scratch;
+};
+
+// Checks that every shared state tensor of `verify_signature` supports the
+// non-host buffer type used by `decode` (or any active `prefill*` signature,
+// matching `LitertState::Create`) on both input and output bindings.
+absl::Status CheckVerifyStateBufferCompatibility(
+    const CompiledModel& base_model, absl::string_view verify_signature,
+    absl::Span<const std::string> state_names,
+    absl::Span<const std::string> selected_signatures) {
+  if (state_names.empty()) return absl::OkStatus();
+
+  LITERT_ASSIGN_OR_RETURN(std::vector<absl::string_view> sig_keys,
+                          base_model.GetSignatureKeys());
+  auto is_selected = [&](absl::string_view key) {
+    return selected_signatures.empty() ||
+           absl::c_linear_search(selected_signatures, key);
+  };
+
+  std::vector<absl::string_view> reference_sigs;
+  if (absl::c_linear_search(sig_keys, kDecodeSignature) &&
+      is_selected(kDecodeSignature)) {
+    reference_sigs.push_back(kDecodeSignature);
+  }
+  for (absl::string_view key : sig_keys) {
+    if (absl::StartsWith(key, kPrefillPrefix) && is_selected(key)) {
+      reference_sigs.push_back(key);
+    }
+  }
+
+  std::vector<TensorBufferType> state_types;
+  std::vector<std::vector<TensorBufferType>> verify_in_types;
+  std::vector<std::vector<TensorBufferType>> verify_out_types;
+  state_types.reserve(state_names.size());
+  verify_in_types.reserve(state_names.size());
+  verify_out_types.reserve(state_names.size());
+
+  for (const std::string& state_name : state_names) {
+    std::vector<std::vector<TensorBufferType>> ref_type_lists;
+    ref_type_lists.reserve(reference_sigs.size());
+    for (absl::string_view ref_sig : reference_sigs) {
+      auto req = base_model.GetInputBufferRequirements(ref_sig, state_name);
+      if (!req.HasValue()) continue;
+      auto types = req->SupportedTypes();
+      if (!types.HasValue() || types->empty()) continue;
+      ref_type_lists.push_back(std::move(*types));
+    }
+    std::vector<absl::Span<const TensorBufferType>> ref_spans;
+    ref_spans.reserve(ref_type_lists.size());
+    for (const std::vector<TensorBufferType>& list : ref_type_lists) {
+      ref_spans.push_back(list);
+    }
+    state_types.push_back(ResolvePreferredStateBufferType(ref_spans));
+
+    LITERT_ASSIGN_OR_RETURN(
+        TensorBufferRequirements in_req,
+        base_model.GetInputBufferRequirements(verify_signature, state_name));
+    LITERT_ASSIGN_OR_RETURN(std::vector<TensorBufferType> in_supported,
+                            in_req.SupportedTypes());
+    verify_in_types.push_back(std::move(in_supported));
+
+    LITERT_ASSIGN_OR_RETURN(
+        TensorBufferRequirements out_req,
+        base_model.GetOutputBufferRequirements(verify_signature, state_name));
+    LITERT_ASSIGN_OR_RETURN(std::vector<TensorBufferType> out_supported,
+                            out_req.SupportedTypes());
+    verify_out_types.push_back(std::move(out_supported));
+  }
+
+  std::vector<StateBufferCompatibilityCheck> checks;
+  checks.reserve(state_names.size());
+  for (size_t i = 0; i < state_names.size(); ++i) {
+    checks.push_back(StateBufferCompatibilityCheck{
+        .tensor_name = state_names[i],
+        .state_type = state_types[i],
+        .input_supported_types = verify_in_types[i],
+        .output_supported_types = verify_out_types[i],
+    });
+  }
+  return CheckStateBufferCompatibility(verify_signature, checks);
+}
+
+}  // namespace
+
+struct RollingStateVerifier::PassContext {
+  CompiledModel& base_model;
+  TensorBufferCopier& copier;
+  EmbeddingLookupManager* per_layer_embedding_lookup = nullptr;
+  std::optional<std::string> ple_input_name;
+  bool ple_is_windowed = false;
+  bool copy_rolling_inputs = false;
+  std::vector<RollingStateEntry> rolling_states;
+  LlmLiteRtVerifier::PassRunner inner_runner;
+
+  // Valid only during a single `Verify()` call.
+  absl::Span<const int> current_pass_ids;
+  absl::Span<const int> current_preceding_tokens;
+};
+
+absl::StatusOr<SelectedVerifySignature> SelectRollingVerifySignature(
+    const Model& base_model, std::optional<int> requested_draft_tokens,
+    absl::Span<const std::string> selected_signatures) {
+  LITERT_ASSIGN_OR_RETURN(std::vector<SimpleSignature> signatures,
+                          base_model.GetSignatures());
+  return SelectFromSignatures(signatures, requested_draft_tokens,
+                              selected_signatures);
+}
+
+absl::StatusOr<SelectedVerifySignature> SelectRollingVerifySignature(
+    const CompiledModel& base_model, std::optional<int> requested_draft_tokens,
+    absl::Span<const std::string> selected_signatures) {
+  LITERT_ASSIGN_OR_RETURN(std::vector<SimpleSignature> signatures,
+                          base_model.GetSignatures());
+  return SelectFromSignatures(signatures, requested_draft_tokens,
+                              selected_signatures);
+}
+
+TensorBufferType ResolvePreferredStateBufferType(
+    absl::Span<const absl::Span<const TensorBufferType>>
+        reference_supported_types) {
+  for (absl::Span<const TensorBufferType> types : reference_supported_types) {
+    if (!types.empty() && types[0] != TensorBufferType::kHostMemory) {
+      return types[0];
+    }
+  }
+  return TensorBufferType::kHostMemory;
+}
+
+absl::Status CheckStateBufferCompatibility(
+    absl::string_view signature_key,
+    absl::Span<const StateBufferCompatibilityCheck> checks) {
+  int mismatch_count = 0;
+  absl::string_view first_mismatch;
+  for (const StateBufferCompatibilityCheck& check : checks) {
+    if (check.state_type == TensorBufferType::kHostMemory) {
+      continue;
+    }
+    const bool input_ok =
+        absl::c_linear_search(check.input_supported_types, check.state_type);
+    const bool output_ok =
+        absl::c_linear_search(check.output_supported_types, check.state_type);
+    if (!input_ok || !output_ok) {
+      if (mismatch_count == 0) {
+        first_mismatch = check.tensor_name;
+      }
+      ++mismatch_count;
+    }
+  }
+  if (mismatch_count > 0) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "Signature ", signature_key, " has ", mismatch_count,
+        " incompatible state tensor(s) (first: ", first_mismatch,
+        "): the installed NVIDIA compiler plugin runs these states on the CPU "
+        "in ",
+        signature_key,
+        ", so it cannot share the model's device state buffers; update the "
+        "NVIDIA compiler and dispatch libraries, or pass "
+        "--speculative_decoding=off."));
+  }
+  return absl::OkStatus();
+}
+
+RollingStateVerifier::RollingStateVerifier(
+    CompiledModel& base_model, TensorBufferCopier& copier,
+    bool enable_ring_guard, StatePlanSummary state_plan_summary,
+    std::vector<int> ring_sizes, std::unique_ptr<PassContext> pass_context,
+    std::unique_ptr<LlmLiteRtVerifier> verifier)
+    : base_model_(base_model),
+      copier_(copier),
+      enable_ring_guard_(enable_ring_guard),
+      state_plan_summary_(state_plan_summary),
+      ring_sizes_(std::move(ring_sizes)),
+      pass_context_(std::move(pass_context)),
+      verifier_(std::move(verifier)) {}
+
+RollingStateVerifier::~RollingStateVerifier() = default;
+
+absl::StatusOr<std::unique_ptr<RollingStateVerifier>>
+RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
+                             std::optional<int> requested_draft_tokens) {
+  return Create(host,
+                Options{.requested_draft_tokens = requested_draft_tokens});
+}
+
+absl::StatusOr<std::unique_ptr<RollingStateVerifier>>
+RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
+                             const Options& options) {
+  if (host.copier == nullptr) {
+    return absl::InvalidArgumentError(
+        "RollingStateVerifier requires a non-null TensorBufferCopier.");
+  }
+
+  ABSL_ASSIGN_OR_RETURN(const SelectedVerifySignature selected,
+                        SelectRollingVerifySignature(
+                            host.base_model, options.requested_draft_tokens,
+                            host.executor_settings.GetSelectedSignatures()));
+  LITERT_ASSIGN_OR_RETURN(SimpleSignature sig,
+                          host.base_model.FindSignature(selected.key));
+  const int width = selected.width;
+
+  const std::vector<absl::string_view> sig_input_names = sig.InputNames();
+  const std::vector<absl::string_view> sig_output_names = sig.OutputNames();
+  absl::flat_hash_set<absl::string_view> output_names(sig_output_names.begin(),
+                                                      sig_output_names.end());
+  std::vector<std::string> state_names;
+  absl::flat_hash_set<std::string> state_name_set;
+  for (absl::string_view name : sig_input_names) {
+    const bool is_state = host.state != nullptr ? host.state->Contains(name)
+                                                : absl::StrContains(name, "kv");
+    if (is_state && output_names.contains(name)) {
+      state_names.emplace_back(name);
+      state_name_set.emplace(name);
+    }
+  }
+  absl::c_sort(state_names);
+
+  ABSL_RETURN_IF_ERROR(CheckVerifyStateBufferCompatibility(
+      host.base_model, selected.key, state_names,
+      host.executor_settings.GetSelectedSignatures()));
+
+  // Group `kv_cache_vstep<t>_<suffix>` outputs by their base state name.
+  absl::flat_hash_map<std::string, std::vector<std::optional<std::string>>>
+      vstep_by_state;
+  for (absl::string_view output_name : sig_output_names) {
+    if (!absl::StartsWith(output_name, kVstepPrefix)) continue;
+    ABSL_ASSIGN_OR_RETURN(auto parsed,
+                          ParseVstepOutputName(output_name, width));
+    const int step = parsed.first;
+    const std::string& state_name = parsed.second;
+    if (!state_name_set.contains(state_name)) {
+      return absl::FailedPreconditionError(
+          absl::StrCat("Verify step state output ", output_name,
+                       " has no matching state tensor ", state_name, "."));
+    }
+    auto& slots = vstep_by_state[state_name];
+    if (slots.empty()) slots.resize(static_cast<size_t>(width - 1));
+    if (slots[step].has_value()) {
+      return absl::FailedPreconditionError(
+          absl::StrCat("Duplicate verify step state output for ", state_name,
+                       " step ", step, "."));
+    }
+    slots[step] = std::string(output_name);
+  }
+
+  std::vector<RollingStateEntry> rolling_states;
+  std::vector<int> ring_sizes;
+  StatePlanSummary summary;
+
+  for (const std::string& state_name : state_names) {
+    LITERT_ASSIGN_OR_RETURN(RankedTensorType state_type,
+                            sig.InputTensorType(state_name));
+    LITERT_ASSIGN_OR_RETURN(size_t state_bytes, state_type.Bytes());
+
+    if (auto it = vstep_by_state.find(state_name); it != vstep_by_state.end()) {
+      RollingStateEntry entry;
+      entry.state_name = state_name;
+      entry.byte_size = state_bytes;
+      entry.vstep_names.reserve(static_cast<size_t>(width - 1));
+      entry.vstep_buffers.reserve(static_cast<size_t>(width - 1));
+      for (int t = 0; t < width - 1; ++t) {
+        if (!it->second[t].has_value()) {
+          return absl::FailedPreconditionError(
+              absl::StrCat("Incomplete rolling verify states for ", state_name,
+                           ": missing step ", t, " of [0, ", width - 2, "]."));
+        }
+        const std::string& vstep_name = *it->second[t];
+        LITERT_ASSIGN_OR_RETURN(
+            TensorBuffer buf,
+            host.base_model.CreateOutputBuffer(selected.key, vstep_name));
+        LITERT_ASSIGN_OR_RETURN(size_t vstep_bytes, buf.PackedSize());
+        LITERT_ASSIGN_OR_RETURN(RankedTensorType vstep_type, buf.TensorType());
+        if (vstep_bytes != state_bytes ||
+            vstep_type.ElementType() != state_type.ElementType()) {
+          return absl::FailedPreconditionError(
+              absl::StrCat("Verify step state ", vstep_name, " (", vstep_bytes,
+                           " bytes) does not match state ", state_name, " (",
+                           state_bytes, " bytes)."));
+        }
+        entry.vstep_names.push_back(vstep_name);
+        entry.vstep_buffers.push_back(std::move(buf));
+      }
+      if (options.copy_rolling_inputs) {
+        LITERT_ASSIGN_OR_RETURN(
+            TensorBuffer scratch,
+            host.base_model.CreateInputBuffer(selected.key, state_name));
+        entry.input_scratch = std::move(scratch);
+      }
+      rolling_states.push_back(std::move(entry));
+      ++summary.rolling_states;
+      continue;
+    }
+
+    const auto dims = state_type.Layout().Dimensions();
+    if (HasRingNameToken(state_name) && dims.size() == 3 && dims[0] == 1) {
+      const int ring_size = static_cast<int>(dims[1]);
+      if (ring_size < 1) {
+        return absl::FailedPreconditionError(
+            absl::StrCat("Position ring state ", state_name,
+                         " has invalid ring size ", ring_size, "."));
+      }
+      ring_sizes.push_back(ring_size);
+      ++summary.position_ring_states;
+      continue;
+    }
+
+    ++summary.position_indexed_states;
+  }
+
+  ABSL_LOG(INFO) << "RollingStateVerifier (" << selected.key << ", W=" << width
+                 << "): " << summary.rolling_states << " rolling, "
+                 << summary.position_ring_states << " position_ring, "
+                 << summary.position_indexed_states
+                 << " position_indexed states.";
+  if (!options.enable_ring_guard && !ring_sizes.empty()) {
+    ABSL_LOG(WARNING)
+        << "RollingStateVerifier (" << selected.key
+        << "): micro-block guard disabled (measurements only; output is not "
+           "exact without ring step outputs).";
+  }
+
+  ABSL_ASSIGN_OR_RETURN(ModelSignatures sig_names,
+                        GetModelSignaturesFromInputOutputNames(
+                            sig.InputNames(), sig.OutputNames(),
+                            /*strict=*/false));
+  const bool ple_is_windowed =
+      sig_names.input_per_layer_embeddings.has_value() &&
+      host.per_layer_embedding_lookup != nullptr &&
+      host.per_layer_embedding_lookup->GetTextEmbeddingLookup() != nullptr &&
+      host.per_layer_embedding_lookup->GetTextEmbeddingLookup()
+              ->GetTokenWindowSize() > 1;
+
+  LlmLiteRtVerifier::PassRunner inner_runner;
+  if (host.make_verify_pass_runner != nullptr) {
+    inner_runner = host.make_verify_pass_runner();
+  }
+
+  auto pass_context = std::make_unique<PassContext>(PassContext{
+      .base_model = host.base_model,
+      .copier = *host.copier,
+      .per_layer_embedding_lookup = host.per_layer_embedding_lookup,
+      .ple_input_name = sig_names.input_per_layer_embeddings,
+      .ple_is_windowed = ple_is_windowed,
+      .copy_rolling_inputs = options.copy_rolling_inputs,
+      .rolling_states = std::move(rolling_states),
+      .inner_runner = std::move(inner_runner),
+  });
+
+  PassContext* raw_ctx = pass_context.get();
+  LlmLiteRtVerifier::PassRunner wrapped_runner =
+      [raw_ctx](
+          absl::string_view signature_key,
+          absl::flat_hash_map<absl::string_view, TensorBuffer>& input_buffers,
+          absl::flat_hash_map<absl::string_view, TensorBuffer>& output_buffers)
+      -> absl::Status {
+    // 1. Bind fixed `kv_cache_vstep*` output buffers (never pre-filled).
+    for (RollingStateEntry& entry : raw_ctx->rolling_states) {
+      for (size_t t = 0; t < entry.vstep_buffers.size(); ++t) {
+        LITERT_RETURN_IF_ERROR(entry.vstep_buffers[t].ClearEvent());
+        LITERT_ASSIGN_OR_RETURN(TensorBuffer dup,
+                                entry.vstep_buffers[t].Duplicate());
+        output_buffers.insert_or_assign(absl::string_view(entry.vstep_names[t]),
+                                        std::move(dup));
+      }
+    }
+
+    // 2. Optional CPU read-after-write guard for in-place rolling states.
+    if (raw_ctx->copy_rolling_inputs && !raw_ctx->rolling_states.empty()) {
+      std::vector<TensorBufferRegionCopy> input_copies;
+      input_copies.reserve(raw_ctx->rolling_states.size());
+      for (RollingStateEntry& entry : raw_ctx->rolling_states) {
+        auto it = input_buffers.find(entry.state_name);
+        if (it == input_buffers.end() || !entry.input_scratch.has_value()) {
+          continue;
+        }
+        input_copies.push_back(TensorBufferRegionCopy{
+            .src = &it->second,
+            .src_offset = 0,
+            .dst = &*entry.input_scratch,
+            .dst_offset = 0,
+            .size = entry.byte_size,
+        });
+      }
+      ABSL_RETURN_IF_ERROR(raw_ctx->copier.Copy(input_copies));
+      for (RollingStateEntry& entry : raw_ctx->rolling_states) {
+        if (!entry.input_scratch.has_value() ||
+            !input_buffers.contains(entry.state_name)) {
+          continue;
+        }
+        LITERT_ASSIGN_OR_RETURN(TensorBuffer dup,
+                                entry.input_scratch->Duplicate());
+        input_buffers.insert_or_assign(absl::string_view(entry.state_name),
+                                       std::move(dup));
+      }
+    }
+
+    // 3. Refill windowed per-layer embeddings with `preceding_tokens`.
+    if (raw_ctx->ple_is_windowed && raw_ctx->ple_input_name.has_value()) {
+      auto it = input_buffers.find(*raw_ctx->ple_input_name);
+      if (it == input_buffers.end()) {
+        return absl::InternalError(
+            absl::StrCat("Missing per-layer embedding input buffer: ",
+                         *raw_ctx->ple_input_name, "."));
+      }
+      ABSL_RETURN_IF_ERROR(raw_ctx->per_layer_embedding_lookup->LookupPrefill(
+          raw_ctx->current_pass_ids, &it->second, /*token_offset=*/0,
+          raw_ctx->current_preceding_tokens));
+    }
+
+    // 4. Invoke the wrapped base-model pass runner.
+    if (raw_ctx->inner_runner != nullptr) {
+      return raw_ctx->inner_runner(signature_key, input_buffers,
+                                   output_buffers);
+    }
+    bool async = true;
+    LITERT_RETURN_IF_ERROR(raw_ctx->base_model.RunAsync(
+        signature_key, input_buffers, output_buffers, async));
+    return absl::OkStatus();
+  };
+
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<LlmLiteRtVerifier> verifier,
+      LlmLiteRtVerifier::Create(
+          host.env, host.base_model, selected.key, host.executor_settings,
+          host.embedding_lookup, host.per_layer_embedding_lookup,
+          host.executor_metadata, std::move(wrapped_runner)));
+
+  return absl::WrapUnique(new RollingStateVerifier(
+      host.base_model, *host.copier, options.enable_ring_guard, summary,
+      std::move(ring_sizes), std::move(pass_context), std::move(verifier)));
+}
+
+int RollingStateVerifier::max_draft_tokens(int position) const {
+  if (position < 0) return 0;
+  int max_rows = width();
+  if (enable_ring_guard_) {
+    for (int ring_size : ring_sizes_) {
+      const int slot = position % ring_size;
+      const int allowed = (slot == ring_size - 1)
+                              ? std::min(width(), ring_size)
+                              : std::min(width(), ring_size - 1 - slot);
+      max_rows = std::min(max_rows, allowed);
+    }
+  }
+  return std::max(0, max_rows - 1);
+}
+
+absl::Status RollingStateVerifier::UpdateSamplerConfig(
+    const proto::SamplerParameters& params) {
+  return verifier_->UpdateSamplerConfig(params);
+}
+
+absl::StatusOr<RollingStateVerifier::Result> RollingStateVerifier::Verify(
+    int position, int pending_token, absl::Span<const int> drafts,
+    StateInterface& state,
+    DraftConstraintStates* absl_nullable constraint_states,
+    RandomState* absl_nullable random_state, float lenience,
+    absl::Span<const int> preceding_tokens) {
+  if (position < 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Verify position must be >= 0, got ", position, "."));
+  }
+  const int allowed_drafts = max_draft_tokens(position);
+  if (static_cast<int>(drafts.size()) > allowed_drafts) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "RollingStateVerifier (", signature_key(), ") allows at most ",
+        allowed_drafts, " drafts at position ", position, ", got ",
+        drafts.size(), "."));
+  }
+  if (std::isnan(lenience) || lenience < 0.0f || lenience > 1.0f) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Lenience must be in [0, 1], got ", lenience, "."));
+  }
+  std::optional<LlmLiteRtVerifier::Lenience> verifier_lenience;
+  if (lenience > 0.0f) {
+    if (random_state == nullptr) {
+      return absl::FailedPreconditionError(
+          "Lenient verification requires the session's random state.");
+    }
+    verifier_lenience.emplace(
+        LlmLiteRtVerifier::Lenience{lenience, random_state->drafter_lenience});
+  }
+  if (random_state == nullptr &&
+      SamplingDrawsUniforms(verifier_->sampler_params())) {
+    return absl::FailedPreconditionError(
+        "Non-greedy verification requires the session's random state.");
+  }
+
+  auto* litert_state = dynamic_cast<LitertState*>(&state);
+  if (litert_state == nullptr) {
+    return absl::InvalidArgumentError(
+        "RollingStateVerifier requires a LitertState.");
+  }
+
+  ABSL_ASSIGN_OR_RETURN(
+      LitertState::StateBuffers raw_state_buffers,
+      litert_state->GetStateBuffers(base_model_, signature_key()));
+  // `LlmLiteRtVerifier` caches `string_view` keys across passes; intern them in
+  // `owned_state_keys_` so destroying/swapping a host-memory `LitertState`
+  // never leaves dangling keys inside `verifier_`.
+  LitertState::StateBuffers state_buffers =
+      RekeyStateBuffers(owned_state_keys_, std::move(raw_state_buffers));
+
+  std::vector<int> pass_ids;
+  pass_ids.reserve(1 + drafts.size());
+  pass_ids.push_back(pending_token);
+  pass_ids.insert(pass_ids.end(), drafts.begin(), drafts.end());
+
+  pass_context_->current_pass_ids = pass_ids;
+  pass_context_->current_preceding_tokens = preceding_tokens;
+  absl::Cleanup clear_pass_context([this]() {
+    pass_context_->current_pass_ids = {};
+    pass_context_->current_preceding_tokens = {};
+  });
+
+  ABSL_ASSIGN_OR_RETURN(
+      VerifyPassResult pass,
+      verifier_->Verify(
+          position, pending_token, drafts, state_buffers, constraint_states,
+          random_state != nullptr ? &random_state->sampling : nullptr,
+          verifier_lenience));
+  RET_CHECK(pass.outcome.next_token.has_value());
+
+  const int kept = 1 + pass.outcome.num_accepted;
+  if (kept < width() && !pass_context_->rolling_states.empty()) {
+    std::vector<TensorBufferRegionCopy> rollback_copies;
+    rollback_copies.reserve(pass_context_->rolling_states.size());
+    for (RollingStateEntry& entry : pass_context_->rolling_states) {
+      auto dst_it = state_buffers.output_buffers.find(entry.state_name);
+      if (dst_it == state_buffers.output_buffers.end()) {
+        return absl::FailedPreconditionError(absl::StrCat(
+            "Missing rolling state output buffer: ", entry.state_name, "."));
+      }
+      rollback_copies.push_back(TensorBufferRegionCopy{
+          .src = &entry.vstep_buffers[kept - 1],
+          .src_offset = 0,
+          .dst = &dst_it->second,
+          .dst_offset = 0,
+          .size = entry.byte_size,
+      });
+    }
+    const absl::Time rollback_start = absl::Now();
+    ABSL_RETURN_IF_ERROR(copier_.Copy(rollback_copies));
+    rollback_time_ += absl::Now() - rollback_start;
+    ++rollbacks_;
+  }
+
+  return Result{
+      .num_accepted = pass.outcome.num_accepted,
+      .next_token = *pass.outcome.next_token,
+      .num_lenient_accepted = pass.outcome.num_lenient_accepted,
+      .constraint_state = std::move(pass.constraint_state),
+  };
+}
+
+absl::StatusOr<TensorBuffer*> RollingStateVerifier::GetOutputBuffer(
+    absl::string_view name) {
+  return verifier_->GetOutputBuffer(name);
+}
+
+}  // namespace litert::lm::nvidia
