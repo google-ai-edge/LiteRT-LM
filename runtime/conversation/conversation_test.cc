@@ -7665,5 +7665,322 @@ TEST_P(ConversationTest,
               StatusIs(absl::StatusCode::kDeadlineExceeded));
 }
 
+TEST(ConversationToolCallChannelFilterTest,
+     KeepsChannelContentDuringToolCallTurnAndStripsOnTurnEnd) {
+  auto get_text = [](const InputText& input_text) -> std::string {
+    auto status_or_view = input_text.GetRawTextString();
+    if (!status_or_view.ok()) return "";
+    return std::string(*status_or_view);
+  };
+
+  std::string template_text = ReadFile(GetTestdataPath(kGemma4TemplatePath));
+  ASSERT_OK_AND_ASSIGN(
+      auto tokenizer,
+      SentencePieceTokenizer::CreateFromFile(
+          (std::filesystem::path(::testing::SrcDir()) / kTestTokenizerPath)
+              .string()));
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create(GetTestdataPath(kTestLlmPath)));
+  ASSERT_OK_AND_ASSIGN(auto engine_settings, EngineSettings::CreateDefault(
+                                                 model_assets, Backend::CPU));
+
+  SessionConfig session_config = SessionConfig::CreateDefault();
+  session_config.SetStartTokenId(0);
+  session_config.GetMutableStopTokenIds().push_back({1});
+  *session_config.GetMutableLlmModelType().mutable_gemma4() = {};
+  session_config.SetApplyPromptTemplateInSession(false);
+
+  const JsonPreface tools_preface{.tools = nlohmann::ordered_json::parse(
+                                      R"json([{
+                    "type": "function",
+                    "function": {
+                      "name": "show_alert",
+                      "description": "Shows an alert",
+                      "parameters": {
+                        "type": "object",
+                        "properties": {
+                          "title": {"type": "string"}
+                        },
+                        "required": ["title"]
+                      }
+                    }
+                  }])json")};
+
+  auto mock_session = std::make_unique<MockSession>();
+  MockSession* mock_session_ptr = mock_session.get();
+  EXPECT_CALL(*mock_session_ptr, GetSessionConfig())
+      .WillRepeatedly(testing::ReturnRef(session_config));
+  EXPECT_CALL(*mock_session_ptr, WaitUntilDone())
+      .WillRepeatedly(Return(absl::OkStatus()));
+
+  auto mock_engine = std::make_unique<MockEngine>();
+  EXPECT_CALL(*mock_engine, CreateSession(testing::_))
+      .WillOnce(testing::Return(std::move(mock_session)));
+  EXPECT_CALL(*mock_engine, GetTokenizer())
+      .WillRepeatedly(testing::ReturnRef(*tokenizer));
+  EXPECT_CALL(*mock_engine, GetEngineSettings())
+      .WillRepeatedly(testing::ReturnRef(engine_settings));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto conversation_config,
+      ConversationConfig::Builder()
+          .SetSessionConfig(session_config)
+          .SetOverwritePromptTemplate(PromptTemplate(template_text))
+          .SetPreface(tools_preface)
+          .SetFilterChannelContentFromKvCache(true)
+          .SetEnableRewinding(true)
+          .SetThinkingConfig(ThinkingConfig())
+          .SetChannels({litert::lm::Channel{
+              .channel_name = "thought",
+              .start = "<|channel>thought\n",
+              .end = "<channel|>",
+          }})
+          .Build(*mock_engine));
+  ASSERT_OK_AND_ASSIGN(auto conversation,
+                       Conversation::Create(*mock_engine, conversation_config));
+
+  {
+    testing::InSequence seq;
+
+    // Gemma 4 user prompt ends with `<|turn>model\n` (no open channel yet), so
+    // the checkpoint is saved after prefilling the user message.
+    EXPECT_CALL(*mock_session_ptr,
+                RunPrefillAsync(ElementsAre(VariantWith<InputText>(ResultOf(
+                                    get_text, HasSubstr("Show an alert")))),
+                                testing::_))
+        .WillOnce([](const std::vector<InputData>& contents,
+                     absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                         user_callback) {
+          user_callback(Responses(TaskState::kDone));
+          return nullptr;
+        });
+
+    EXPECT_CALL(*mock_session_ptr, SaveCheckpoint("channel_content_checkpoint"))
+        .WillOnce(Return(absl::OkStatus()));
+
+    // Model replies with a thought and a tool call. Channel content must NOT
+    // be stripped yet because the turn continues with the tool response.
+    EXPECT_CALL(*mock_session_ptr, RunDecodeAsync(testing::_, testing::_))
+        .WillOnce([](absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                         user_callback,
+                     const DecodeConfig& decode_config) {
+          user_callback(Responses(
+              TaskState::kProcessing,
+              {"<|channel>thought\nNeed to call show_alert.<channel|>"
+               "<|tool_call>call:show_alert{title:<|\"|>Test<|\"|>}"
+               "<tool_call|>"}));
+          user_callback(Responses(TaskState::kDone));
+          return nullptr;
+        });
+
+    // Tool response continues the same turn: no second checkpoint is saved.
+    EXPECT_CALL(*mock_session_ptr,
+                RunPrefillAsync(ElementsAre(VariantWith<InputText>(ResultOf(
+                                    get_text, HasSubstr("response:show_alert")))),
+                                testing::_))
+        .WillOnce([](const std::vector<InputData>& contents,
+                     absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                         user_callback) {
+          user_callback(Responses(TaskState::kDone));
+          return nullptr;
+        });
+
+    // Final reply ends the turn (no tool calls).
+    EXPECT_CALL(*mock_session_ptr, RunDecodeAsync(testing::_, testing::_))
+        .WillOnce([](absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                         user_callback,
+                     const DecodeConfig& decode_config) {
+          user_callback(
+              Responses(TaskState::kProcessing,
+                        {"Alert was shown.<channel|>Done!"}));
+          user_callback(Responses(TaskState::kDone));
+          return nullptr;
+        });
+
+    // Now that the turn has ended, rewind to the start-of-turn checkpoint and
+    // refill the turn without either thought.
+    EXPECT_CALL(*mock_session_ptr,
+                RewindToCheckpoint("channel_content_checkpoint"))
+        .WillOnce(Return(absl::OkStatus()));
+
+    EXPECT_CALL(
+        *mock_session_ptr,
+        RunPrefillAsync(
+            ElementsAre(VariantWith<InputText>(ResultOf(
+                get_text,
+                AllOf(HasSubstr("call:show_alert"),
+                      HasSubstr("response:show_alert"), HasSubstr("Done!"),
+                      Not(HasSubstr("Show an alert")),
+                      Not(HasSubstr("Need to call show_alert.")),
+                      Not(HasSubstr("Alert was shown.")))))),
+            testing::_))
+        .WillOnce([](const std::vector<InputData>& contents,
+                     absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                         user_callback) {
+          user_callback(Responses(TaskState::kDone));
+          return nullptr;
+        });
+  }
+
+  Message user_message = {{"role", "user"}, {"content", "Show an alert"}};
+  ASSERT_OK_AND_ASSIGN(Message tool_call_reply,
+                       conversation->SendMessage(user_message));
+  ASSERT_TRUE(tool_call_reply.contains("tool_calls"));
+  ASSERT_TRUE(tool_call_reply.contains("channels"));
+
+  Message tool_response = {
+      {"role", "tool"},
+      {"content",
+       {{{"type", "tool_response"},
+         {"name", "show_alert"},
+         {"response", {{"status", "success"}}}}}}};
+  ASSERT_OK(conversation->SendMessage(tool_response));
+}
+
+TEST(ConversationToolCallChannelFilterTest,
+     StripsDeferredChannelContentBeforeNextUserMessage) {
+  auto get_text = [](const InputText& input_text) -> std::string {
+    auto status_or_view = input_text.GetRawTextString();
+    if (!status_or_view.ok()) return "";
+    return std::string(*status_or_view);
+  };
+
+  std::string template_text = ReadFile(GetTestdataPath(kGemma4TemplatePath));
+  ASSERT_OK_AND_ASSIGN(
+      auto tokenizer,
+      SentencePieceTokenizer::CreateFromFile(
+          (std::filesystem::path(::testing::SrcDir()) / kTestTokenizerPath)
+              .string()));
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create(GetTestdataPath(kTestLlmPath)));
+  ASSERT_OK_AND_ASSIGN(auto engine_settings, EngineSettings::CreateDefault(
+                                                 model_assets, Backend::CPU));
+
+  SessionConfig session_config = SessionConfig::CreateDefault();
+  session_config.SetStartTokenId(0);
+  session_config.GetMutableStopTokenIds().push_back({1});
+  *session_config.GetMutableLlmModelType().mutable_gemma4() = {};
+  session_config.SetApplyPromptTemplateInSession(false);
+
+  const JsonPreface tools_preface{.tools = nlohmann::ordered_json::parse(
+                                      R"json([{
+                    "type": "function",
+                    "function": {
+                      "name": "show_alert",
+                      "description": "Shows an alert",
+                      "parameters": {
+                        "type": "object",
+                        "properties": {
+                          "title": {"type": "string"}
+                        },
+                        "required": ["title"]
+                      }
+                    }
+                  }])json")};
+
+  auto mock_session = std::make_unique<MockSession>();
+  MockSession* mock_session_ptr = mock_session.get();
+  EXPECT_CALL(*mock_session_ptr, GetSessionConfig())
+      .WillRepeatedly(testing::ReturnRef(session_config));
+  EXPECT_CALL(*mock_session_ptr, WaitUntilDone())
+      .WillRepeatedly(Return(absl::OkStatus()));
+
+  auto mock_engine = std::make_unique<MockEngine>();
+  EXPECT_CALL(*mock_engine, CreateSession(testing::_))
+      .WillOnce(testing::Return(std::move(mock_session)));
+  EXPECT_CALL(*mock_engine, GetTokenizer())
+      .WillRepeatedly(testing::ReturnRef(*tokenizer));
+  EXPECT_CALL(*mock_engine, GetEngineSettings())
+      .WillRepeatedly(testing::ReturnRef(engine_settings));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto conversation_config,
+      ConversationConfig::Builder()
+          .SetSessionConfig(session_config)
+          .SetOverwritePromptTemplate(PromptTemplate(template_text))
+          .SetPreface(tools_preface)
+          .SetFilterChannelContentFromKvCache(true)
+          .SetEnableRewinding(true)
+          .SetThinkingConfig(ThinkingConfig())
+          .SetChannels({litert::lm::Channel{
+              .channel_name = "thought",
+              .start = "<|channel>thought\n",
+              .end = "<channel|>",
+          }})
+          .Build(*mock_engine));
+  ASSERT_OK_AND_ASSIGN(auto conversation,
+                       Conversation::Create(*mock_engine, conversation_config));
+
+  {
+    testing::InSequence seq;
+
+    // Turn 1: user asks to show an alert; model emits thought + tool call.
+    EXPECT_CALL(*mock_session_ptr,
+                RunPrefillAsync(ElementsAre(VariantWith<InputText>(ResultOf(
+                                    get_text, HasSubstr("Show an alert")))),
+                                testing::_))
+        .WillOnce([](const std::vector<InputData>& contents,
+                     absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                         user_callback) {
+          user_callback(Responses(TaskState::kDone));
+          return nullptr;
+        });
+    EXPECT_CALL(*mock_session_ptr, SaveCheckpoint("channel_content_checkpoint"))
+        .WillOnce(Return(absl::OkStatus()));
+    EXPECT_CALL(*mock_session_ptr, RunDecodeAsync(testing::_, testing::_))
+        .WillOnce([](absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                         user_callback,
+                     const DecodeConfig& decode_config) {
+          user_callback(Responses(
+              TaskState::kProcessing,
+              {"<|channel>thought\nNeed to call show_alert.<channel|>"
+               "<|tool_call>call:show_alert{title:<|\"|>Test<|\"|>}"
+               "<tool_call|>"}));
+          user_callback(Responses(TaskState::kDone));
+          return nullptr;
+        });
+
+    // Turn 2: caller sends a new user message instead of a tool response.
+    // The deferred thought from Turn 1 must be stripped first.
+    EXPECT_CALL(*mock_session_ptr,
+                RewindToCheckpoint("channel_content_checkpoint"))
+        .WillOnce(Return(absl::OkStatus()));
+    EXPECT_CALL(*mock_session_ptr,
+                RunPrefill(ElementsAre(VariantWith<InputText>(ResultOf(
+                    get_text, AllOf(HasSubstr("call:show_alert"),
+                                    Not(HasSubstr("Show an alert")),
+                                    Not(HasSubstr("Need to call show_alert."))))))))
+        .WillOnce(Return(absl::OkStatus()));
+
+    // Then Turn 2 prefills, saves a fresh checkpoint, and decodes normally.
+    EXPECT_CALL(*mock_session_ptr,
+                RunPrefillAsync(ElementsAre(VariantWith<InputText>(ResultOf(
+                                    get_text, HasSubstr("Never mind")))),
+                                testing::_))
+        .WillOnce([](const std::vector<InputData>& contents,
+                     absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                         user_callback) {
+          user_callback(Responses(TaskState::kDone));
+          return nullptr;
+        });
+    EXPECT_CALL(*mock_session_ptr, SaveCheckpoint("channel_content_checkpoint"))
+        .WillOnce(Return(absl::OkStatus()));
+    EXPECT_CALL(*mock_session_ptr, RunDecodeAsync(testing::_, testing::_))
+        .WillOnce([](absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                         user_callback,
+                     const DecodeConfig& decode_config) {
+          user_callback(Responses(TaskState::kProcessing, {"Okay."}));
+          user_callback(Responses(TaskState::kDone));
+          return nullptr;
+        });
+  }
+
+  Message user_message_1 = {{"role", "user"}, {"content", "Show an alert"}};
+  ASSERT_OK(conversation->SendMessage(user_message_1));
+
+  Message user_message_2 = {{"role", "user"}, {"content", "Never mind"}};
+  ASSERT_OK(conversation->SendMessage(user_message_2));
+}
+
 }  // namespace
 }  // namespace litert::lm
