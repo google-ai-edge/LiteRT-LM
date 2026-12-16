@@ -188,29 +188,66 @@ TEST(LlgToolCallUtilsTest, AppendOptionalProperties) {
           R"(test-optional: "," test-opt-c test-optional | "," test-opt-d test-optional | "")"));
 }
 
+TEST(LlgToolCallUtilsTest, IsNamedLarkSpecialToken) {
+  EXPECT_TRUE(IsNamedLarkSpecialToken("<|channel>"));
+  EXPECT_TRUE(IsNamedLarkSpecialToken("<channel|>"));
+  EXPECT_FALSE(IsNamedLarkSpecialToken(""));
+  EXPECT_FALSE(IsNamedLarkSpecialToken("<>"));
+  EXPECT_FALSE(IsNamedLarkSpecialToken("channel"));
+  EXPECT_FALSE(IsNamedLarkSpecialToken("<|channel> | /(.|\\n)*/"));
+  EXPECT_FALSE(IsNamedLarkSpecialToken("<|channel\n>"));
+  EXPECT_FALSE(IsNamedLarkSpecialToken("<|a<b>|>"));
+  // LLGuidance's `<[...]>` syntax compiles to wildcard / token ranges rather
+  // than a named special token.
+  EXPECT_FALSE(IsNamedLarkSpecialToken("<[*]>"));
+  EXPECT_FALSE(IsNamedLarkSpecialToken("<[0-256000]>"));
+}
+
 TEST(LlgToolCallUtilsTest, GetTextOnlyBlock) {
   LlgConstraintsOptions options;
   options.code_fence_start = "<|tool_call>";
 
-  std::string block = GetTextOnlyBlock(options);
-  EXPECT_THAT(block, testing::HasSubstr(R"(SAFE_TEXT : /\s{0,2}\S(.|\n)*/)"));
+  auto block = GetTextOnlyBlock(options);
+  ASSERT_TRUE(block.ok());
+  EXPECT_THAT(*block, testing::HasSubstr(R"(SAFE_TEXT : /\s{0,2}\S(.|\n)*/)"));
   // The fence is escaped, so it matches literally.
-  EXPECT_THAT(block, testing::HasSubstr(R"(/(.|\n)*<\|tool_call>(.|\n)*/)"));
+  EXPECT_THAT(*block,
+              testing::HasSubstr(R"(/(.|\n)*<\|tool_call>(.|\n)*/)"));
+
+  options.channel_start = "<|channel>";
+  options.channel_end = "<[*]>";
+  EXPECT_EQ(GetTextOnlyBlock(options).status().code(),
+            absl::StatusCode::kInvalidArgument);
 }
 
 TEST(LlgToolCallUtilsTest, GetStartRule) {
   LlgConstraintsOptions options;
-  EXPECT_EQ(GetStartRule(options, "SAFE_TEXT"), "start: SAFE_TEXT\n");
+  auto rule = GetStartRule(options, "SAFE_TEXT");
+  ASSERT_TRUE(rule.ok());
+  EXPECT_EQ(*rule, "start: SAFE_TEXT\n");
 
   // Both channel tokens are needed.
   options.channel_start = "<|channel>";
-  EXPECT_EQ(GetStartRule(options, "SAFE_TEXT"), "start: SAFE_TEXT\n");
+  rule = GetStartRule(options, "SAFE_TEXT");
+  ASSERT_TRUE(rule.ok());
+  EXPECT_EQ(*rule, "start: SAFE_TEXT\n");
 
   options.channel_end = "<channel|>";
-  const std::string rule = GetStartRule(options, "SAFE_TEXT");
-  EXPECT_THAT(rule, testing::HasSubstr("start: channel_block* SAFE_TEXT\n"));
-  EXPECT_THAT(rule, testing::HasSubstr(
-                        "channel_block: <|channel> CHANNEL_TEXT? <channel|>"));
+  rule = GetStartRule(options, "SAFE_TEXT");
+  ASSERT_TRUE(rule.ok());
+  EXPECT_THAT(*rule, testing::HasSubstr("start: channel_block* SAFE_TEXT\n"));
+  EXPECT_THAT(*rule, testing::HasSubstr(
+                         "channel_block: <|channel> CHANNEL_TEXT? <channel|>"));
+
+  // Rejects Lark injection and LLGuidance wildcard/range syntax.
+  options.channel_end = "<channel|> | /(.|\\n)*/";
+  EXPECT_EQ(GetStartRule(options, "SAFE_TEXT").status().code(),
+            absl::StatusCode::kInvalidArgument);
+
+  options.channel_start = "<[*]>";
+  options.channel_end = "<channel|>";
+  EXPECT_EQ(GetStartRule(options, "SAFE_TEXT").status().code(),
+            absl::StatusCode::kInvalidArgument);
 }
 
 TEST(LlgToolCallUtilsTest, SanitizeLarkRuleName) {

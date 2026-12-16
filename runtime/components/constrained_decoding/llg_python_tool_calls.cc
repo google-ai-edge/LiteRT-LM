@@ -313,12 +313,11 @@ absl::StatusOr<std::string> CreateLarkGrammarForPythonToolCalls(
   constexpr absl::string_view kPythonStart = R"("```tool_code\n")";
   std::string function_block = GetPythonFunctionBlock(
       tool_call_cases, kPythonStart, /*require_call=*/false);
-  std::string text_only_block = GetTextOnlyBlock(options);
 
   std::string start_rule;
   switch (options.constraint_mode) {
     case LlgConstraintMode::kTextOnly: {
-      return text_only_block;
+      return GetTextOnlyBlock(options);
     }
     case LlgConstraintMode::kFunctionCallsOnly: {
       if (tool_call_cases.empty()) {
@@ -334,7 +333,7 @@ absl::StatusOr<std::string> CreateLarkGrammarForPythonToolCalls(
     }
     case LlgConstraintMode::kTextAndOrFunctionCalls: {
       if (tool_call_cases.empty()) {
-        return text_only_block;
+        return GetTextOnlyBlock(options);
       }
       start_rule = absl::StrCat("start: function_block* TEXT_CONTENT?",
                                 GetTextAndFunctionBlockRules(

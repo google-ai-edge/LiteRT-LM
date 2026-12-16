@@ -55,10 +55,11 @@ struct LlgConstraintsOptions {
 
   // If both are set, the start and end of a channel, e.g. "<|channel>" and
   // "<channel|>" for the thought channel. Both must be special tokens. In
-  // kTextOnly, and in kTextAndOrFunctionCalls with the FC format, the model may
-  // open channels at the start of its turn, e.g. to think when thinking is
-  // enabled only in the prompt. kTextOnly still needs a visible answer after
-  // them.
+  // kTextOnly, the model may open channels at the start of its turn, e.g. to
+  // think when thinking is enabled only in the prompt, and must still give a
+  // visible answer after them. In kTextAndOrFunctionCalls with the FC format,
+  // balanced channel blocks and standalone closing channel tokens may also
+  // appear interleaved with text before any tool calls.
   std::string channel_start;
   std::string channel_end;
 

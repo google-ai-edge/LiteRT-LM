@@ -32,13 +32,13 @@
 #include <variant>
 
 #include "absl/log/absl_log.h"  // from @com_google_absl
-#include "absl/strings/ascii.h"  // from @com_google_absl
 #include "absl/strings/escaping.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "runtime/components/constrained_decoding/constraint_provider.h"
 #include "runtime/components/constrained_decoding/llg_constraint_config.h"
 #include "runtime/components/constrained_decoding/llg_constraint_provider.h"
 #include "runtime/components/constrained_decoding/llg_fc_tool_calls.h"
+#include "runtime/components/constrained_decoding/llg_tool_call_utils.h"
 #include "runtime/components/constrained_decoding/llguidance_schema_utils.h"
 #endif  // !LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED
 #include "runtime/components/constrained_decoding/tool_choice.h"
@@ -58,20 +58,6 @@ namespace litert::lm {
 #if !defined(LITERT_LM_TOOL_CALL_CONSTRAINTS_DISABLED)
 namespace {
 
-// Returns whether Lark grammars can refer to `token` as a special token.
-// LLGuidance only accepts "<...>" without "<", ">" or whitespace inside.
-bool IsLarkSpecialToken(absl::string_view token) {
-  if (token.size() < 3 || token.front() != '<' || token.back() != '>') {
-    return false;
-  }
-  for (const char c : token.substr(1, token.size() - 2)) {
-    if (c == '<' || c == '>' || absl::ascii_isspace(c)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 // Returns the first token of `text` if Lark grammars can refer to it as a
 // special token, e.g. "<|channel>" for "<|channel>thought\n", but not "\n" for
 // "\n</think>".
@@ -88,7 +74,7 @@ absl::StatusOr<std::string> GetFirstSpecialToken(const Tokenizer& tokenizer,
     const absl::string_view token = text.substr(0, length);
     absl::StatusOr<int> id = mutable_tokenizer.TokenToId(token);
     if (id.ok() && *id == ids.front()) {
-      if (!IsLarkSpecialToken(token)) {
+      if (!IsNamedLarkSpecialToken(token)) {
         return absl::InvalidArgumentError(
             absl::StrCat("The first token of \"", absl::CEscape(text),
                          "\" isn't a special token like \"<|channel>\"."));
@@ -138,9 +124,9 @@ Gemma4DataProcessor::Create(Gemma4DataProcessorConfig config,
         config.open_quote,
         config.close_quote,
     };
-    // As special tokens, the channel markup can't be matched as text, only as
-    // the channels the constraints allow at the start of the turn. So the model
-    // can't hide its whole answer in a channel.
+    // As special tokens, the channel markup can't be matched as text, only
+    // through the grammar's channel rules (so kTextOnly can still require a
+    // visible answer after any channels).
     if (!config.channel_start.empty() && !config.channel_end.empty()) {
       absl::StatusOr<std::string> start_token =
           GetFirstSpecialToken(*tokenizer, config.channel_start);

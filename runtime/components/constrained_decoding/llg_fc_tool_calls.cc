@@ -192,6 +192,45 @@ fc_resp: %s
       options.code_fence_end, options.function_response_start);
 }
 
+// Returns the `start` rule and text/channel rules for kTextAndOrFunctionCalls.
+// When channel tokens are set, they are LLGuidance special tokens and cannot be
+// matched by `TEXT_CONTENT`. Allowing balanced channel blocks and standalone
+// closing channel tokens interleaved with `TEXT_CONTENT` prevents masking out
+// `<channel|>` or subsequent thought blocks after text has begun (e.g. when a
+// model skips opening `<|channel>thought\n` or closes a draft before a tool
+// call), while still requiring any opened channel to close before a tool call
+// or end of turn.
+absl::StatusOr<std::string> GetFcTextAndChannelStartRule(
+    const LlgConstraintsOptions& options, absl::string_view suffix) {
+  const std::string suffix_with_space =
+      suffix.empty() ? "" : absl::StrCat(" ", suffix);
+  if (options.channel_start.empty() || options.channel_end.empty()) {
+    return absl::StrCat("start: TEXT_CONTENT?", suffix_with_space,
+                        "\nTEXT_CONTENT: /(.|\\n)+/\n");
+  }
+  if (!IsNamedLarkSpecialToken(options.channel_start) ||
+      !IsNamedLarkSpecialToken(options.channel_end)) {
+    return absl::InvalidArgumentError(
+        "channel_start and channel_end must be named Lark special tokens.");
+  }
+  // When start and end markers are identical, allowing a standalone closing
+  // marker would also permit an unclosed channel before a tool call or end of
+  // turn, so only balanced blocks are allowed.
+  const std::string channel_segment_rule =
+      options.channel_start == options.channel_end
+          ? "channel_block"
+          : absl::StrCat("channel_block | ", options.channel_end);
+  return absl::StrFormat(
+      R"(start: text_with_channels%s
+text_with_channels: TEXT_CONTENT? (channel_segment TEXT_CONTENT?)*
+channel_segment: %s
+channel_block: %s TEXT_CONTENT? %s
+TEXT_CONTENT: /(.|\n)+/
+)",
+      suffix_with_space, channel_segment_rule, options.channel_start,
+      options.channel_end);
+}
+
 }  // namespace
 
 absl::StatusOr<std::string> CreateLarkGrammarForFcToolCalls(
@@ -246,12 +285,11 @@ absl::StatusOr<std::string> CreateLarkGrammarForFcToolCalls(
 
   std::string json_grammar = GetFcGrammar(options);
   std::string function_block = GetFcFunctionBlock(tool_call_cases, options);
-  std::string text_only_block = GetTextOnlyBlock(options);
 
   std::string start_rule;
   switch (options.constraint_mode) {
     case LlgConstraintMode::kTextOnly: {
-      return text_only_block;
+      return GetTextOnlyBlock(options);
     }
     case LlgConstraintMode::kFunctionCallsOnly: {
       if (tool_call_cases.empty()) {
@@ -278,13 +316,16 @@ function_block: %s
         // a `\s{0,2}\S` guard before the first character that isn't
         // whitespace, keep LLGuidance off its token slices, so each new mask
         // walks the whole vocabulary.
-        return absl::StrCat(GetStartRule(options, "TEXT_CONTENT?"),
-                            "TEXT_CONTENT: /(.|\\n)+/\n");
+        return GetFcTextAndChannelStartRule(options, /*suffix=*/"");
+      }
+      auto text_and_channel_start =
+          GetFcTextAndChannelStartRule(options, "function_block_opt");
+      if (!text_and_channel_start.ok()) {
+        return text_and_channel_start.status();
       }
       start_rule = absl::StrCat(
-          GetStartRule(options, "TEXT_CONTENT? function_block_opt"),
-          absl::StrFormat(R"(TEXT_CONTENT: /(.|\n)+/
-function_block_opt: function_block |
+          *text_and_channel_start,
+          absl::StrFormat(R"(function_block_opt: function_block |
 function_block: %s
 )",
                           function_block));

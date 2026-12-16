@@ -126,16 +126,23 @@ absl::Status AppendToolRules(const nlohmann::ordered_json& tool,
 // e.g. "<|tool_call>" becomes "<\|tool_call>".
 std::string EscapeForLarkRegex(absl::string_view text);
 
+// Returns whether `token` is a named LLGuidance Lark special token
+// (`<[^<>\s]+>`, excluding LLGuidance's `<[...]>` token-range/wildcard syntax).
+bool IsNamedLarkSpecialToken(absl::string_view token);
+
 // Returns the `start` rule, which matches `body`. If `options` has channel
 // tokens, the model may also open channels (e.g. the thought channel) before
-// `body`.
-std::string GetStartRule(const LlgConstraintsOptions& options,
-                         absl::string_view body);
+// `body`. Returns `absl::InvalidArgumentError` if both channel tokens are set
+// and either is not a named Lark special token.
+absl::StatusOr<std::string> GetStartRule(const LlgConstraintsOptions& options,
+                                         absl::string_view body);
 
 // Returns the grammar for text-only answers, i.e. the "none" tool choice. The
 // answer can't contain the code fence, and it needs a character that isn't
-// whitespace, even after a channel.
-std::string GetTextOnlyBlock(const LlgConstraintsOptions& options);
+// whitespace, even after a channel. Returns `absl::InvalidArgumentError` if
+// both channel tokens are set and either is not a named Lark special token.
+absl::StatusOr<std::string> GetTextOnlyBlock(
+    const LlgConstraintsOptions& options);
 
 std::string GetRuleForType(const std::string& type,
                            const std::string& fallback_rule);
