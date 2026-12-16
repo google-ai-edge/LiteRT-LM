@@ -1057,6 +1057,11 @@ ExtractKVCacheBufferInfoMap(
             buffer_info_map[s1] = make_slice_info(s1);
             std::string s2 = absl::StrCat("kv_cache_slice_c_", name.substr(11));
             buffer_info_map[s2] = make_slice_info(s2);
+          } else if (absl::StartsWith(name, "kv_cache_r_")) {
+            std::string s1 = absl::StrCat("kv_slice_r_", name.substr(11));
+            buffer_info_map[s1] = make_slice_info(s1);
+            std::string s2 = absl::StrCat("kv_cache_slice_r_", name.substr(11));
+            buffer_info_map[s2] = make_slice_info(s2);
           }
         }
       };
@@ -1136,6 +1141,11 @@ ExtractKVCacheBufferInfoMap(
       std::string s1 = absl::StrCat("kv_slice_c_", name_str.substr(11));
       buffer_info_map[s1] = make_slice_info(s1);
       std::string s2 = absl::StrCat("kv_cache_slice_c_", name_str.substr(11));
+      buffer_info_map[s2] = make_slice_info(s2);
+    } else if (absl::StartsWith(name_str, "kv_cache_r_")) {
+      std::string s1 = absl::StrCat("kv_slice_r_", name_str.substr(11));
+      buffer_info_map[s1] = make_slice_info(s1);
+      std::string s2 = absl::StrCat("kv_cache_slice_r_", name_str.substr(11));
       buffer_info_map[s2] = make_slice_info(s2);
     }
   }
