@@ -359,7 +359,7 @@ TEST_F(LlgFcToolCallsTest, TextOnlyAllowsChannelBeforeAnswer) {
   AssertRejects(*constraint, "It is sunny.<|channel>thought\nDone.<channel|>");
 }
 
-TEST_F(LlgFcToolCallsTest, TextAndOrFunctionCallsAllowsChannelFirst) {
+TEST_F(LlgFcToolCallsTest, TextAndOrFunctionCallsAllowsChannelsAndText) {
   nlohmann::ordered_json tools = nlohmann::ordered_json::parse(R"json([
     {
       "name": "get_weather",
@@ -386,7 +386,99 @@ TEST_F(LlgFcToolCallsTest, TextAndOrFunctionCallsAllowsChannelFirst) {
   AssertAccepts(*constraint,
                 R"(<|channel>thought
 Check the weather.<channel|><|tool_call>call:get_weather{location:<|"|>Paris<|"|>}<tool_call|><|tool_response>)");
-  AssertRejects(*constraint, "It is sunny.<|channel>thought\nDone.<channel|>");
+  // Models sometimes skip the opening `<|channel>` and emit `<channel|>` right
+  // before a tool call, or close a mid-turn draft with `<channel|>`.
+  AssertAccepts(
+      *constraint,
+      R"(Let me check the weather.<channel|><|tool_call>call:get_weather{location:<|"|>Paris<|"|>}<tool_call|><|tool_response>)");
+  AssertAccepts(
+      *constraint,
+      R"(<|channel>thought
+Plan.<channel|>Drafting a reply... wait, check first.<channel|><|tool_call>call:get_weather{location:<|"|>Paris<|"|>}<tool_call|><|tool_response>)");
+  // Interleaved channel blocks after text are also accepted.
+  AssertAccepts(*constraint, "It is sunny.<|channel>thought\nDone.<channel|>");
+  AssertAccepts(
+      *constraint,
+      R"(Wait.<|channel>thought
+Check Paris.<channel|><|tool_call>call:get_weather{location:<|"|>Paris<|"|>}<tool_call|><|tool_response>)");
+  AssertAccepts(*constraint,
+                "Part 1.<|channel>thought\nDouble check.<channel|>Part 2.");
+  AssertAccepts(*constraint, "Reasoning.<channel|>Final answer.");
+  // An opened channel must still close before a tool call or end of turn.
+  AssertRejects(*constraint, "<|channel>thought\nUnclosed");
+  AssertRejects(
+      *constraint,
+      R"(<|channel>thought
+Unclosed<|tool_call>call:get_weather{location:<|"|>Paris<|"|>}<tool_call|><|tool_response>)");
+  AssertRejects(
+      *constraint,
+      R"(Some text.<|channel>thought
+Unclosed<|tool_call>call:get_weather{location:<|"|>Paris<|"|>}<tool_call|><|tool_response>)");
+}
+
+TEST_F(LlgFcToolCallsTest, TextAndOrFunctionCallsIdenticalChannelDelimiters) {
+  nlohmann::ordered_json tools = nlohmann::ordered_json::parse(R"json([
+    {
+      "name": "get_weather",
+      "parameters": {
+        "type": "object",
+        "properties": {"location": {"type": "string"}},
+        "required": ["location"]
+      }
+    }
+  ])json");
+  LlgConstraintsOptions options =
+      GetDefaultFcOptions(LlgConstraintMode::kTextAndOrFunctionCalls);
+  options.channel_start = "<|channel>";
+  options.channel_end = "<|channel>";
+
+  auto constraint = CreateConstraint(tools, options);
+  ASSERT_NE(constraint, nullptr);
+  AssertAccepts(
+      *constraint,
+      R"(<|channel>thought
+Plan.<|channel><|tool_call>call:get_weather{location:<|"|>Paris<|"|>}<tool_call|><|tool_response>)");
+  AssertAccepts(*constraint, "Text<|channel>Plan.<|channel>More.");
+  // When start and end markers are identical, an odd number of markers must
+  // still be rejected so an unclosed channel cannot precede a tool call or EOS.
+  AssertRejects(
+      *constraint,
+      R"(<|channel>Unclosed<|tool_call>call:get_weather{location:<|"|>Paris<|"|>}<tool_call|><|tool_response>)");
+  AssertRejects(*constraint, "Text<|channel>Unclosed");
+}
+
+TEST_F(LlgFcToolCallsTest, RejectsInvalidChannelTokens) {
+  nlohmann::ordered_json tools = nlohmann::ordered_json::parse(R"json([
+    {
+      "name": "get_weather",
+      "parameters": {
+        "type": "object",
+        "properties": {"location": {"type": "string"}},
+        "required": ["location"]
+      }
+    }
+  ])json");
+  const nlohmann::ordered_json empty_tools = nlohmann::ordered_json::array();
+
+  for (const auto& [start, end] : std::vector<std::pair<std::string, std::string>>{
+           {"<|channel>", "<channel|> | /(.|\\n)*/"},
+           {"<|channel>", "<[*]>"},
+           {"<[0-256000]>", "<channel|>"},
+           {"plain_start", "<channel|>"},
+       }) {
+    for (LlgConstraintMode mode :
+         {LlgConstraintMode::kTextAndOrFunctionCalls,
+          LlgConstraintMode::kTextOnly}) {
+      LlgConstraintsOptions options = GetDefaultFcOptions(mode);
+      options.channel_start = start;
+      options.channel_end = end;
+      EXPECT_EQ(CreateLarkGrammarForFcToolCalls(tools, options).status().code(),
+                absl::StatusCode::kInvalidArgument);
+      EXPECT_EQ(
+          CreateLarkGrammarForFcToolCalls(empty_tools, options).status().code(),
+          absl::StatusCode::kInvalidArgument);
+    }
+  }
 }
 
 TEST_F(LlgFcToolCallsTest, TextAndOrFunctionCalls) {
@@ -590,13 +682,16 @@ TEST_F(LlgFcToolCallsTest, EmptyToolsTextAndOrFunctionCallsIsNotTextOnly) {
            "\n\n\nIt is sunny.",
            "<|channel>thought\nDone.<channel|>",
            "<|channel>thought\nDone.<channel|>It is sunny.",
+           "It is sunny.<|channel>thought\nDone.<channel|>",
+           "Reasoning.<channel|>It is sunny.",
        }) {
     AssertAccepts(*constraint, answer);
   }
   for (absl::string_view answer : {
            "<|tool_call>call:some_tool{}<tool_call|>",
            "It is sunny.<|tool_call>call:some_tool{}<tool_call|>",
-           "It is sunny.<|channel>thought\nDone.<channel|>",
+           "<|channel>thought\nUnclosed",
+           "It is sunny.<|channel>thought\nUnclosed",
        }) {
     AssertRejects(*constraint, answer);
   }

@@ -25,6 +25,7 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/ascii.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/str_join.h"  // from @com_google_absl
@@ -509,10 +510,30 @@ std::string EscapeForLarkRegex(absl::string_view text) {
   return escaped;
 }
 
-std::string GetStartRule(const LlgConstraintsOptions& options,
-                         absl::string_view body) {
+bool IsNamedLarkSpecialToken(absl::string_view token) {
+  if (token.size() < 3 || token.front() != '<' || token.back() != '>') {
+    return false;
+  }
+  if (absl::StartsWith(token, "<[") && absl::EndsWith(token, "]>")) {
+    return false;
+  }
+  for (const char c : token.substr(1, token.size() - 2)) {
+    if (c == '<' || c == '>' || absl::ascii_isspace(c)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+absl::StatusOr<std::string> GetStartRule(const LlgConstraintsOptions& options,
+                                         absl::string_view body) {
   if (options.channel_start.empty() || options.channel_end.empty()) {
     return absl::StrCat("start: ", body, "\n");
+  }
+  if (!IsNamedLarkSpecialToken(options.channel_start) ||
+      !IsNamedLarkSpecialToken(options.channel_end)) {
+    return absl::InvalidArgumentError(
+        "channel_start and channel_end must be named Lark special tokens.");
   }
   // The channel tokens are special tokens, so text can't match them. Only this
   // rule can, and only before `body`. Gemma 4 sometimes thinks in more than one
@@ -525,7 +546,12 @@ CHANNEL_TEXT: /(.|\n)+/
       body, options.channel_start, options.channel_end);
 }
 
-std::string GetTextOnlyBlock(const LlgConstraintsOptions& options) {
+absl::StatusOr<std::string> GetTextOnlyBlock(
+    const LlgConstraintsOptions& options) {
+  auto start_rule = GetStartRule(options, "SAFE_TEXT");
+  if (!start_rule.ok()) {
+    return start_rule.status();
+  }
   // The answer can't contain the code fence, so the model can't write a tool
   // call as text. It needs a character that isn't whitespace, so the model
   // can't end the turn without a visible answer, e.g. after only "\n". The
@@ -538,7 +564,7 @@ FORBIDDEN_CALL : /(.|\n)*%s(.|\n)*/
 SAFE_TEXT : /\s{0,2}\S(.|\n)*/ & ~FORBIDDEN_CALL
 )",
                           EscapeForLarkRegex(options.code_fence_start)),
-                      GetStartRule(options, "SAFE_TEXT"));
+                      *start_rule);
 }
 
 std::string GetRuleForType(const std::string& type,
