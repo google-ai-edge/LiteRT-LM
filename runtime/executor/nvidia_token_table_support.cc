@@ -54,37 +54,74 @@
 #include "tflite/schema/schema_generated.h"  // from @litert
 
 namespace litert::lm {
-namespace {
 
 #if defined(_WIN32)
-// The dispatch reads a table the model keeps out of memory with pread from a
-// CRT descriptor. The model file is a native handle on Windows: the
-// descriptor is one of a duplicate of it, closed once the registration
-// returns (the dispatch reads the table during the call).
-struct CrtDescriptor {
-  int fd = -1;
-  ~CrtDescriptor() {
-    if (fd >= 0) _close(fd);
-  }
-};
+namespace internal {
 
-absl::Status OpenCrtDescriptor(HANDLE file, CrtDescriptor& descriptor) {
+void SharedCrtDescriptor::Reset() {
+  if (fd_ >= 0 && close_fn_ != nullptr) {
+    close_fn_(fd_);
+  }
+  fd_ = -1;
+  close_fn_ = nullptr;
+  if (runtime_module_ != nullptr) {
+    FreeLibrary(static_cast<HMODULE>(runtime_module_));
+    runtime_module_ = nullptr;
+  }
+}
+
+// The dispatch reads a table the model keeps out of memory with pread from a
+// CRT descriptor during the registration call. The model file is a native
+// handle on Windows, so we duplicate it and open the descriptor in
+// ucrtbase.dll when loaded: NVIDIA's dispatch links the shared Universal CRT
+// and resolves table_fd via its _get_osfhandle, whereas a static-CRT host
+// (such as litert-lm.dll) has a separate private descriptor table.
+absl::StatusOr<SharedCrtDescriptor> OpenSharedCrtDescriptor(void* file) {
+  if (file == nullptr || file == INVALID_HANDLE_VALUE) {
+    return absl::InvalidArgumentError("the model file handle is invalid");
+  }
   HANDLE duplicate = nullptr;
-  if (!DuplicateHandle(GetCurrentProcess(), file, GetCurrentProcess(),
-                       &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+  if (!DuplicateHandle(GetCurrentProcess(), static_cast<HANDLE>(file),
+                       GetCurrentProcess(), &duplicate, 0, FALSE,
+                       DUPLICATE_SAME_ACCESS)) {
     return absl::InternalError(
         absl::StrCat("the model file's handle cannot be duplicated: error ",
                      GetLastError()));
   }
-  descriptor.fd = _open_osfhandle(reinterpret_cast<intptr_t>(duplicate),
-                                  _O_RDONLY | _O_BINARY);
-  if (descriptor.fd < 0) {
+  using OpenOsfHandleFn = int(__cdecl*)(intptr_t, int);
+  OpenOsfHandleFn open_fn = &_open_osfhandle;
+  SharedCrtDescriptor::CloseFn close_fn = &_close;
+  HMODULE runtime_module = nullptr;
+  HMODULE shared_runtime = nullptr;
+  if (GetModuleHandleExA(0, "ucrtbase.dll", &shared_runtime)) {
+    const auto shared_open = reinterpret_cast<OpenOsfHandleFn>(
+        GetProcAddress(shared_runtime, "_open_osfhandle"));
+    const auto shared_close = reinterpret_cast<SharedCrtDescriptor::CloseFn>(
+        GetProcAddress(shared_runtime, "_close"));
+    if (shared_open != nullptr && shared_close != nullptr) {
+      open_fn = shared_open;
+      close_fn = shared_close;
+      runtime_module = shared_runtime;
+    } else {
+      FreeLibrary(shared_runtime);
+    }
+  }
+  const int fd =
+      open_fn(reinterpret_cast<intptr_t>(duplicate), _O_RDONLY | _O_BINARY);
+  if (fd < 0) {
     CloseHandle(duplicate);
+    if (runtime_module != nullptr) {
+      FreeLibrary(runtime_module);
+    }
     return absl::InternalError("the model file has no CRT descriptor");
   }
-  return absl::OkStatus();
+  return SharedCrtDescriptor(fd, close_fn, runtime_module);
 }
+
+}  // namespace internal
 #endif  // defined(_WIN32)
+
+namespace {
 
 absl::Status LiteRtError(absl::string_view what, LiteRtStatus status) {
   return absl::InternalError(
@@ -566,7 +603,8 @@ absl::StatusOr<bool> RegisterNvidiaTokenTable(
   record.table_offset = 0;
   std::optional<ExternalTable> external;
 #if defined(_WIN32)
-  CrtDescriptor crt_descriptor;  // outlives the registration below
+  internal::SharedCrtDescriptor
+      crt_descriptor;  // outlives the registration below
 #endif
   if (record.table == nullptr) {
     ABSL_ASSIGN_OR_RETURN(external, FindExternalTable(resources, *table));
@@ -578,9 +616,10 @@ absl::StatusOr<bool> RegisterNvidiaTokenTable(
       return false;
     }
 #if defined(_WIN32)
-    ABSL_RETURN_IF_ERROR(OpenCrtDescriptor(
-        external->resources.scoped_file->file(), crt_descriptor));
-    record.table_fd = crt_descriptor.fd;
+    ABSL_ASSIGN_OR_RETURN(crt_descriptor,
+                          internal::OpenSharedCrtDescriptor(
+                              external->resources.scoped_file->file()));
+    record.table_fd = crt_descriptor.fd();
 #else
     record.table_fd = external->resources.scoped_file->file();
 #endif
