@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import type {ChatInterface, Conversation, ConversationConfig, Engine, Message, MessageLike} from '@litert-lm/core';
+import type {ChatInterface, Conversation, ConversationConfig, Engine, Message, MessageLike, SendMessageOptions} from '@litert-lm/core';
 
 import {devHooks, type LlmChatStateController} from '../state_controller.js';
 import type {LocalDirectoryService} from '../stores/local_directory_service.js';
@@ -307,12 +307,19 @@ class DemoConversation implements ChatInterface {
   private lastDecodeTokens = 96;
   private pendingToolFollowup: string|null = null;
   private readonly enableThinking: boolean;
+  private readonly thinkingTokenBudget: number;
   private readonly canRunJsTool: boolean;
   private readonly stepDelayMs: number;
 
   constructor(config?: ConversationConfig, stepDelayMs = 18) {
-    this.enableThinking =
-        Boolean(config?.preface?.extra_context?.['enable_thinking'] ?? true);
+    if (config?.thinkingConfig !== undefined) {
+      this.enableThinking = config.thinkingConfig.enableThinking ?? true;
+      this.thinkingTokenBudget = config.thinkingConfig.thinkingTokenBudget ?? -1;
+    } else {
+      this.enableThinking =
+          Boolean(config?.preface?.extra_context?.['enable_thinking'] ?? true);
+      this.thinkingTokenBudget = -1;
+    }
     const configuredTools = config?.tools ?? config?.preface?.tools;
     this.canRunJsTool = Boolean(configuredTools?.some(
         t => ('name' in t && typeof t.name === 'string' ?
@@ -351,8 +358,11 @@ class DemoConversation implements ChatInterface {
     this.history = initialMessages;
   }
 
-  async sendMessage(message: MessageLike): Promise<Message> {
-    const stream = this.sendMessageStream(message);
+  async sendMessage(
+      message: MessageLike, options?: SendMessageOptions): Promise<Message> {
+    const stream = options !== undefined ?
+        this.sendMessageStream(message, options) :
+        this.sendMessageStream(message);
     const reader = stream.getReader();
     let text = '';
     while (true) {
@@ -365,7 +375,9 @@ class DemoConversation implements ChatInterface {
     return {role: 'assistant', content: text};
   }
 
-  sendMessageStream(message: MessageLike): ReadableStream<Message> {
+  sendMessageStream(
+      message: MessageLike,
+      options?: SendMessageOptions): ReadableStream<Message> {
     this.cancelled = false;
     const isToolResultTurn = typeof message === 'object' && message !== null &&
         'role' in message && (message as Message).role === 'tool';
@@ -376,9 +388,22 @@ class DemoConversation implements ChatInterface {
             ({role: 'user', content: message} as Message) :
             (message as Message));
 
+    const effectiveEnableThinking = options?.thinkingConfig !== undefined ?
+        (options.thinkingConfig.enableThinking ?? true) :
+        this.enableThinking;
+    const effectiveThinkingBudget = options?.thinkingConfig !== undefined ?
+        (options.thinkingConfig.thinkingTokenBudget ?? -1) :
+        this.thinkingTokenBudget;
+
     const plan = isToolResultTurn && this.pendingToolFollowup ?
         {reply: this.pendingToolFollowup} :
-        buildDemoTurnPlan(promptText, this.enableThinking, this.canRunJsTool);
+        buildDemoTurnPlan(
+            promptText, effectiveEnableThinking && effectiveThinkingBudget !== 0,
+            this.canRunJsTool);
+    if (plan.thought && effectiveThinkingBudget > 0) {
+      const words = plan.thought.match(/\S+\s*/g) ?? [plan.thought];
+      plan.thought = words.slice(0, effectiveThinkingBudget).join('').trimEnd();
+    }
 
     this.lastPromptTokens = Math.max(12, Math.round(promptText.length / 3.6));
     const replyTokens = plan.reply.match(/\S+\s*/g) ?? [plan.reply];
@@ -455,8 +480,12 @@ class DemoConversation implements ChatInterface {
   }
 
   /** @deprecated Use {@link sendMessageStream} instead. */
-  sendMessageStreaming(message: MessageLike): ReadableStream<Message> {
-    return this.sendMessageStream(message);
+  sendMessageStreaming(
+      message: MessageLike,
+      options?: SendMessageOptions): ReadableStream<Message> {
+    return options !== undefined ?
+        this.sendMessageStream(message, options) :
+        this.sendMessageStream(message);
   }
 
   cancel() {

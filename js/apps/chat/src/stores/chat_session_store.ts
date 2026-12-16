@@ -249,6 +249,10 @@ export function getUserConversationConfig(
 
   const samplerType = settings.samplerType ?? DEFAULT_MODEL_CONFIG.samplerType;
   const topK = settings.topK ?? DEFAULT_MODEL_CONFIG.topK;
+  const enableThinking =
+      settings.enableThinking ?? DEFAULT_MODEL_CONFIG.enableThinking;
+  const thinkingTokenBudget =
+      settings.thinkingTokenBudget ?? DEFAULT_MODEL_CONFIG.thinkingTokenBudget;
   return {
     sessionConfig: {
       maxOutputTokens:
@@ -262,13 +266,12 @@ export function getUserConversationConfig(
         k: samplerType === 'greedy' ? 1 : topK,
       },
     },
-    preface: {
-      messages: prefaceMessages.length > 0 ? prefaceMessages : undefined,
-      extra_context: {
-        'enable_thinking':
-            settings.enableThinking ?? DEFAULT_MODEL_CONFIG.enableThinking,
-      },
+    thinkingConfig: {
+      enableThinking,
+      ...(enableThinking ? {thinkingTokenBudget} : {}),
     },
+    ...(prefaceMessages.length > 0 ? {preface: {messages: prefaceMessages}} :
+                                     {}),
   };
 }
 
@@ -607,6 +610,9 @@ export class ChatSessionStore {
            (settings.samplerType !== 'greedy' &&
             this.activeModelSettings.topK !== settings.topK) ||
            this.activeModelSettings.enableThinking !== settings.enableThinking ||
+           (settings.enableThinking &&
+            this.activeModelSettings.thinkingTokenBudget !==
+                settings.thinkingTokenBudget) ||
            this.activeModelSettings.systemPrompt !== settings.systemPrompt ||
            !haveSameElements(
                this.activeModelSettings.disabledTools, settings.disabledTools);

@@ -59,6 +59,7 @@ describe('litert-sidebar', () => {
     mockSettings.topK = 40;
     mockSettings.samplerType = 'top_k';
     mockSettings.enableThinking = false;
+    mockSettings.thinkingTokenBudget = -1;
     mockSettings.enableSpeculativeDecoding = false;
     mockSettings.systemPrompt = '';
     mockSettings.disabledTools = [];
@@ -374,6 +375,58 @@ describe('litert-sidebar', () => {
          await element.updateComplete;
          expect(thinkingInput.checked).toBeFalse();
          expect(mockSettings.enableThinking).toBeFalse();
+       });
+
+    it('disables thinking budget when thinking mode is off and updates/clears budget when on',
+       async () => {
+         const budgetInput = element.shadowRoot!.querySelector<HTMLInputElement>(
+             '#thinking-token-budget')!;
+         expect(budgetInput.disabled).toBeTrue();
+         expect(budgetInput.value).toBe('');
+         expect(budgetInput.placeholder).toBe('Unlimited');
+         expect(budgetInput.max).toBe('2147483647');
+         expect(budgetInput.getAttribute('aria-describedby'))
+             .toBe('thinking-budget-disabled-desc');
+         expect(element.shadowRoot!.querySelector('#thinking-budget-disabled-desc')
+                    ?.textContent)
+             .toContain('Enable Thinking mode');
+
+         const thinkingCheckbox =
+             element.shadowRoot!.querySelector<HTMLInputElement>(
+                 '#enable-thinking')!;
+         thinkingCheckbox.checked = true;
+         thinkingCheckbox.dispatchEvent(new Event('change'));
+         element.requestUpdate();
+         await element.updateComplete;
+
+         expect(budgetInput.disabled).toBeFalse();
+         expect(budgetInput.getAttribute('aria-describedby'))
+             .toBe('thinking-budget-desc');
+
+         budgetInput.value = '256';
+         budgetInput.dispatchEvent(new Event('input'));
+         expect(mockSettings.thinkingTokenBudget).toBe(256);
+         expect(mockSettings.saveSettings).toHaveBeenCalled();
+
+         // Clearing the input restores unlimited (-1).
+         budgetInput.value = '';
+         budgetInput.dispatchEvent(new Event('input'));
+         expect(mockSettings.thinkingTokenBudget).toBe(-1);
+
+         // Invalid budgets (< -1 or > INT32_MAX) are rejected and do not
+         // overwrite settings.
+         budgetInput.value = '128';
+         budgetInput.dispatchEvent(new Event('input'));
+         expect(mockSettings.thinkingTokenBudget).toBe(128);
+         budgetInput.value = '-5';
+         budgetInput.dispatchEvent(new Event('input'));
+         expect(mockSettings.thinkingTokenBudget).toBe(128);
+         budgetInput.value = '2147483648';
+         budgetInput.dispatchEvent(new Event('input'));
+         expect(mockSettings.thinkingTokenBudget).toBe(128);
+         budgetInput.value = '2147483647';
+         budgetInput.dispatchEvent(new Event('input'));
+         expect(mockSettings.thinkingTokenBudget).toBe(2147483647);
        });
 
     it('resets defaults on reset button click', async () => {

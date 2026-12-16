@@ -64,7 +64,7 @@ describe('Conversation', () => {
     expect(response.content).toBe('hello');
     expect(mockWasmConversation.sendMessage)
         .toHaveBeenCalledWith(
-            JSON.stringify({role: 'user', content: 'hi'}), [], 0);
+            JSON.stringify({role: 'user', content: 'hi'}), [], 0, undefined);
   });
 
   it('closes idempotently', async () => {
@@ -238,7 +238,7 @@ describe('Conversation', () => {
 
     expect(mockWasmConversation.sendMessage)
         .toHaveBeenCalledWith(
-            JSON.stringify({role: 'user', content: 'hi'}), [], 140);
+            JSON.stringify({role: 'user', content: 'hi'}), [], 140, undefined);
   });
 
   it('extracts binary image data into blobs array and forwards visualTokenBudget in streaming',
@@ -287,7 +287,7 @@ describe('Conversation', () => {
                  ],
                }),
                [imageBytes, new Uint8Array([1, 2, 3])],
-               jasmine.any(Function), 280);
+               jasmine.any(Function), 280, undefined);
      });
 
   it('handles stream error and does not throw TypeError on close', async () => {
@@ -414,7 +414,8 @@ describe('Conversation', () => {
 
     expect(mockWasmConversation.sendMessage)
         .toHaveBeenCalledWith(
-            JSON.stringify({role: 'assistant', content: 'hello'}), [], 0);
+            JSON.stringify({role: 'assistant', content: 'hello'}), [], 0,
+            undefined);
   });
 
   it('streams the end of turn as the last element', async () => {
@@ -698,7 +699,8 @@ describe('Conversation', () => {
        expect(response.content).toBe('cloned response');
        expect(mockClonedWasmConversation.sendMessage)
            .toHaveBeenCalledWith(
-               JSON.stringify({role: 'user', content: 'test'}), [], 70);
+               JSON.stringify({role: 'user', content: 'test'}), [], 70,
+               undefined);
      });
 
   it('throws an error when cloning a busy conversation', async () => {
@@ -811,7 +813,7 @@ describe('Conversation', () => {
          expect(createCustomSpy)
              .toHaveBeenCalledWith(
                  mockWasmEngine, mockSessionConfig, undefined, undefined,
-                 undefined, '');
+                 undefined, '', undefined);
        });
 
     it('leaves unset booleans undefined for empty and partial configs across backends',
@@ -828,7 +830,7 @@ describe('Conversation', () => {
            expect(createCustomSpy)
                .toHaveBeenCalledWith(
                    mockWasmEngine, mockSessionConfig, undefined, undefined,
-                   undefined, '');
+                   undefined, '', undefined);
 
            const partialEngine =
                createTestEngine(backend, {useAutosizedRingbuffers});
@@ -843,7 +845,8 @@ describe('Conversation', () => {
                    mockWasmEngine, mockSessionConfig, undefined, undefined,
                    undefined,
                    JSON.stringify(
-                       {messages: [{role: 'system', content: 'Be brief.'}]}));
+                       {messages: [{role: 'system', content: 'Be brief.'}]}),
+                   undefined);
          }
        });
 
@@ -857,7 +860,8 @@ describe('Conversation', () => {
       });
       expect(createCustomSpy)
           .toHaveBeenCalledWith(
-              mockWasmEngine, mockSessionConfig, true, true, false, '');
+              mockWasmEngine, mockSessionConfig, true, true, false, '',
+              undefined);
 
       const cpuEngine = createTestEngine(Backend.CPU);
       await cpuEngine.createConversation({
@@ -867,7 +871,8 @@ describe('Conversation', () => {
       });
       expect(createCustomSpy)
           .toHaveBeenCalledWith(
-              mockWasmEngine, mockSessionConfig, false, false, true, '');
+              mockWasmEngine, mockSessionConfig, false, false, true, '',
+              undefined);
     });
 
     it('leaves the end-of-turn fields out of the preface', async () => {
@@ -887,7 +892,8 @@ describe('Conversation', () => {
               mockWasmEngine, mockSessionConfig, undefined, undefined,
               undefined,
               JSON.stringify(
-                  {messages: [{role: 'assistant', content: 'hello'}]}));
+                  {messages: [{role: 'assistant', content: 'hello'}]}),
+              undefined);
     });
 
     it('closes idempotently and rejects createConversation and createSession after close()',
@@ -933,7 +939,8 @@ describe('Conversation', () => {
                      {role: 'user', content: 'Hi'},
                      {role: 'assistant', content: 'Hello!'},
                    ],
-                 }));
+                 }),
+                 undefined);
        });
 
     it('forwards initialMessages without adding a system message when systemMessage is omitted',
@@ -955,7 +962,8 @@ describe('Conversation', () => {
                      {role: 'user', content: 'Hi'},
                      {role: 'assistant', content: 'Hello!'},
                    ],
-                 }));
+                 }),
+                 undefined);
        });
 
     it('normalizes Message systemMessage role to system and keeps empty string',
@@ -975,7 +983,8 @@ describe('Conversation', () => {
                  undefined,
                  JSON.stringify({
                    messages: [{role: 'system', content: 'Act as a compiler.'}],
-                 }));
+                 }),
+                 undefined);
 
          createCustomSpy.calls.reset();
          await engine.createConversation({systemMessage: ''});
@@ -985,7 +994,8 @@ describe('Conversation', () => {
                  undefined,
                  JSON.stringify({
                    messages: [{role: 'system', content: ''}],
-                 }));
+                 }),
+                 undefined);
        });
 
     it('rejects systemMessage when initialMessages or preface.messages already starts with a system message',
@@ -1027,7 +1037,8 @@ describe('Conversation', () => {
                      {role: 'system', content: 'Use tools.'},
                      {role: 'user', content: 'Prior question'},
                    ],
-                 }));
+                 }),
+                 undefined);
        });
 
     it('rejects setting both initialMessages and preface.messages',
@@ -1168,7 +1179,8 @@ describe('Conversation', () => {
                          },
                        },
                      ],
-                   }));
+                   }),
+                   undefined);
          });
 
       it('omits preface tools when an empty tools array is passed', async () => {
@@ -1177,7 +1189,7 @@ describe('Conversation', () => {
         expect(createCustomSpy)
             .toHaveBeenCalledWith(
                 mockWasmEngine, mockSessionConfig, undefined, undefined,
-                undefined, '');
+                undefined, '', undefined);
       });
 
       it('validates tools config conflicts, names, and execute',
@@ -1802,7 +1814,7 @@ describe('Conversation', () => {
            const emptyCustomCfg =
                unwrapWasmResult(wasm.ConversationConfig.createCustom(
                    internalEngine, sessionCfg, undefined, undefined, undefined,
-                   ''));
+                   '', undefined));
            const partialSessionCfg = wasm.SessionConfig.createDefault();
            partialSessionCfg.setMaxOutputTokens(32);
            const partialCustomCfg =
@@ -1810,10 +1822,22 @@ describe('Conversation', () => {
                    internalEngine, partialSessionCfg, undefined, undefined,
                    undefined,
                    JSON.stringify(
-                       {messages: [{role: 'system', content: 'Hi'}]})));
+                       {messages: [{role: 'system', content: 'Hi'}]}),
+                   undefined));
            const overriddenCustomCfg =
                unwrapWasmResult(wasm.ConversationConfig.createCustom(
-                   internalEngine, sessionCfg, true, true, false, ''));
+                   internalEngine, sessionCfg, true, true, false, '',
+                   {enableThinking: true, thinkingTokenBudget: 128}));
+           const disabledThinkingCfg =
+               unwrapWasmResult(wasm.ConversationConfig.createCustom(
+                   internalEngine, sessionCfg, undefined, undefined, undefined,
+                   '', {enableThinking: false, thinkingTokenBudget: -1}));
+           const invalidThinkingResult = wasm.ConversationConfig.createCustom(
+               internalEngine, sessionCfg, undefined, undefined, undefined, '',
+               {enableThinking: true, thinkingTokenBudget: -2});
+           expect(invalidThinkingResult).toBeInstanceOf(Error);
+           expect((invalidThinkingResult as WasmError).code)
+               .toBe(StatusCode.INVALID_ARGUMENT);
            try {
              const snapshot = (cfg: typeof defaultCfg) => ({
                constrainedDecodingEnabled: cfg.constrainedDecodingEnabled(),
@@ -1821,12 +1845,14 @@ describe('Conversation', () => {
                filterChannelContentFromKvCache:
                    cfg.filterChannelContentFromKvCache(),
                enableRewinding: cfg.enableRewinding(),
+               thinkingConfig: cfg.thinkingConfig(),
              });
              expect(snapshot(defaultCfg)).toEqual({
                constrainedDecodingEnabled: false,
                prefillPrefaceOnInit: false,
                filterChannelContentFromKvCache: true,
                enableRewinding: false,
+               thinkingConfig: undefined,
              });
              expect(snapshot(emptyCustomCfg)).toEqual(snapshot(defaultCfg));
              expect(snapshot(partialCustomCfg)).toEqual(snapshot(defaultCfg));
@@ -1835,12 +1861,18 @@ describe('Conversation', () => {
                prefillPrefaceOnInit: true,
                filterChannelContentFromKvCache: false,
                enableRewinding: false,
+               thinkingConfig: {enableThinking: true, thinkingTokenBudget: 128},
+             });
+             expect(disabledThinkingCfg.thinkingConfig()).toEqual({
+               enableThinking: false,
+               thinkingTokenBudget: -1,
              });
            } finally {
              defaultCfg.delete();
              emptyCustomCfg.delete();
              partialCustomCfg.delete();
              overriddenCustomCfg.delete();
+             disabledThinkingCfg.delete();
              sessionCfg.delete();
              partialSessionCfg.delete();
            }
@@ -1870,7 +1902,7 @@ describe('Conversation', () => {
                const customCfg =
                    unwrapWasmResult(wasm.ConversationConfig.createCustom(
                        internalEngine, sessionCfg, undefined, undefined,
-                       undefined, ''));
+                       undefined, '', undefined));
                try {
                  expect(defaultCfg.filterChannelContentFromKvCache())
                      .toBe(true);

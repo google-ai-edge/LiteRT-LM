@@ -108,6 +108,7 @@ describe('litert-chat-window', () => {
     mockSettings.topP = 0.95;
     mockSettings.topK = 64;
     mockSettings.enableThinking = true;
+    mockSettings.thinkingTokenBudget = -1;
     mockSettings.enableSpeculativeDecoding = false;
     mockSettings.systemPrompt = '';
     mockSettings.disabledTools = [];

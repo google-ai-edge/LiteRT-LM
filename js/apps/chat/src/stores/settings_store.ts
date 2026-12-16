@@ -88,6 +88,7 @@ export const SettingsSchema = z.object({
   topP: z.number().min(0).max(1),
   topK: z.number().int().nonnegative(),
   enableThinking: z.boolean(),
+  thinkingTokenBudget: z.number().int().min(-1).max(2147483647),
   /**
    * Whether to use speculative decoding (e.g. MTP) with models that support
    * it.
@@ -117,7 +118,7 @@ export type Settings = z.infer<typeof SettingsSchema>;
 export type ModelSettings = Pick<
     Settings,
     'selectedModelPath' | 'contextLength' | 'maxOutputTokens' | 'samplerType' |
-    'temperature' | 'topP' | 'topK' | 'enableThinking' |
+    'temperature' | 'topP' | 'topK' | 'enableThinking' | 'thinkingTokenBudget' |
     'enableSpeculativeDecoding' | 'systemPrompt' | 'disabledTools' |
     ExperimentalSettingKey>;
 
@@ -136,6 +137,7 @@ export const DEFAULT_MODEL_CONFIG = {
   topP: 0.95,
   topK: 64,
   enableThinking: true,
+  thinkingTokenBudget: -1,
   enableSpeculativeDecoding: false,
 };
 
@@ -584,6 +586,7 @@ export class SettingsStore implements Settings {
   topP = DEFAULT_MODEL_CONFIG.topP;
   topK = DEFAULT_MODEL_CONFIG.topK;
   enableThinking = DEFAULT_MODEL_CONFIG.enableThinking;
+  thinkingTokenBudget = DEFAULT_MODEL_CONFIG.thinkingTokenBudget;
   enableSpeculativeDecoding = DEFAULT_MODEL_CONFIG.enableSpeculativeDecoding;
   systemPrompt = DEFAULT_SYSTEM_PROMPT_CONFIG.systemPrompt;
   disabledTools: string[] = [...DEFAULT_SYSTEM_PROMPT_CONFIG.disabledTools];
@@ -613,6 +616,7 @@ export class SettingsStore implements Settings {
       topP: this.topP,
       topK: this.topK,
       enableThinking: this.enableThinking,
+      thinkingTokenBudget: this.thinkingTokenBudget,
       enableSpeculativeDecoding: this.enableSpeculativeDecoding,
       systemPrompt: this.systemPrompt,
       disabledTools: [...this.disabledTools],
@@ -660,6 +664,8 @@ export class SettingsStore implements Settings {
           this.topP = validated.topP ?? this.topP;
           this.topK = validated.topK ?? this.topK;
           this.enableThinking = validated.enableThinking ?? this.enableThinking;
+          this.thinkingTokenBudget =
+              validated.thinkingTokenBudget ?? this.thinkingTokenBudget;
           this.enableSpeculativeDecoding = validated.enableSpeculativeDecoding ??
               this.enableSpeculativeDecoding;
           this.systemPrompt = validated.systemPrompt ?? this.systemPrompt;
@@ -694,6 +700,7 @@ export class SettingsStore implements Settings {
         topP: this.topP,
         topK: this.topK,
         enableThinking: this.enableThinking,
+        thinkingTokenBudget: this.thinkingTokenBudget,
         enableSpeculativeDecoding: this.enableSpeculativeDecoding,
         systemPrompt: this.systemPrompt,
         disabledTools: this.disabledTools,

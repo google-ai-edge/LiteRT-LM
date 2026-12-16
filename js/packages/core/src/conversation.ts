@@ -14,14 +14,14 @@
  * limitations under the License.
  */
 
-import {AudioContentPart, ContentPart, ExecutorStats, ImageContentPart, Message, MessageLike, ToolCall, ToolWithImplementation} from './conversation_config.js';
+import {AudioContentPart, ContentPart, ExecutorStats, ImageContentPart, Message, MessageLike, SendMessageOptions, ThinkingConfig, ToolCall, ToolWithImplementation} from './conversation_config.js';
 import {attachAsyncDispose} from './disposable.js';
 import {LiteRtLmError, StatusCode, wrapWasmError} from './errors.js';
 import {Mutex} from './mutex.js';
 import {ChatInterface} from './orchestration/chat_interface.js';
 import {createRecurringToolCallLimitError, DEFAULT_RECURRING_TOOL_CALL_LIMIT, ToolCallBatch} from './tool_calling.js';
 import {JsonValue} from './types.js';
-import {BenchmarkInfo, Conversation as WasmConversation, Engine as WasmEngine, unwrapWasmResult, WasmError} from './wasm_binding_types.js';
+import {BenchmarkInfo, Conversation as WasmConversation, Engine as WasmEngine, unwrapWasmResult, WasmError, WasmThinkingConfig} from './wasm_binding_types.js';
 import {assertWebGpuDeviceAlive, getWebGpuDeviceLostInfo, maybeWrapWebGpuDeviceLostError, WebGpuDeviceLostError} from './webgpu_device.js';
 
 const BUSY_MESSAGE =
@@ -67,7 +67,9 @@ export class Conversation implements ChatInterface {
     return this.toolOptions?.automaticToolCalling ?? false;
   }
 
-  private async sendMessageOnce(message: MessageLike): Promise<Message> {
+  private async sendMessageOnce(
+      message: MessageLike,
+      wasmThinkingConfig: WasmThinkingConfig|undefined): Promise<Message> {
     const {json, blobs} = await serializeMessage(message);
     let shouldWrapDeviceLoss = false;
     try {
@@ -81,7 +83,7 @@ export class Conversation implements ChatInterface {
         assertWebGpuDeviceAlive(this.webGpuDevice);
         shouldWrapDeviceLoss = true;
         const resultStr = unwrapWasmResult(await this.conversation.sendMessage(
-            json, blobs, this.visualTokenBudget));
+            json, blobs, this.visualTokenBudget, wasmThinkingConfig));
         return JSON.parse(resultStr) as Message;
       });
     } catch (e) {
@@ -108,7 +110,8 @@ export class Conversation implements ChatInterface {
    * responds without tool calls (up to 25 rounds), and the returned response
    * is from the final round.
    */
-  async sendMessage(message: MessageLike): Promise<Message> {
+  async sendMessage(
+      message: MessageLike, options?: SendMessageOptions): Promise<Message> {
     if (this.isClosed) {
       throw new Error(CLOSED_MESSAGE);
     }
@@ -118,17 +121,20 @@ export class Conversation implements ChatInterface {
     if (this.isBusy) {
       throw new Error(BUSY_MESSAGE);
     }
+    const wasmThinkingConfig =
+        resolveThinkingConfigForWasm(options?.thinkingConfig);
     assertWebGpuDeviceAlive(this.webGpuDevice);
     this.isBusy = true;
     try {
       if (!this.automaticToolCalling) {
-        return await this.sendMessageOnce(message);
+        return await this.sendMessageOnce(message, wasmThinkingConfig);
       }
 
       let currentMessage = message;
       const limit = DEFAULT_RECURRING_TOOL_CALL_LIMIT;
       for (let iteration = 1; iteration <= limit; iteration++) {
-        const response = await this.sendMessageOnce(currentMessage);
+        const response =
+            await this.sendMessageOnce(currentMessage, wasmThinkingConfig);
         if (this.isCancelled) {
           throw new LiteRtLmError(CANCELLED_MESSAGE, StatusCode.CANCELLED);
         }
@@ -171,7 +177,9 @@ export class Conversation implements ChatInterface {
    * exiting a `for await...of` loop early) calls `cancel()`, which leaves this
    * `Conversation` unusable afterwards (see `cancel()`).
    */
-  sendMessageStream(message: MessageLike): ReadableStream<Message> {
+  sendMessageStream(
+      message: MessageLike,
+      options?: SendMessageOptions): ReadableStream<Message> {
     if (this.isClosed) {
       throw new Error(CLOSED_MESSAGE);
     }
@@ -186,6 +194,8 @@ export class Conversation implements ChatInterface {
     if (this.isBusy) {
       throw new Error(BUSY_MESSAGE);
     }
+    const wasmThinkingConfig =
+        resolveThinkingConfigForWasm(options?.thinkingConfig);
     this.isBusy = true;
 
     let isStreamCancelled = false;
@@ -271,7 +281,7 @@ export class Conversation implements ChatInterface {
                       controller.error(e);
                     }
                   },
-                  this.visualTokenBudget));
+                  this.visualTokenBudget, wasmThinkingConfig));
               // Since we're using the synchronus execution manager in C++,
               // which lazily executes tasks, we must queue the message and call
               // waitUntilDone to start the execution concurrently while holding
@@ -354,8 +364,12 @@ export class Conversation implements ChatInterface {
    * @deprecated Use {@link sendMessageStream} instead. This alias will be
    *     removed in a future release.
    */
-  sendMessageStreaming(message: MessageLike): ReadableStream<Message> {
-    return this.sendMessageStream(message);
+  sendMessageStreaming(
+      message: MessageLike,
+      options?: SendMessageOptions): ReadableStream<Message> {
+    return options !== undefined ?
+        this.sendMessageStream(message, options) :
+        this.sendMessageStream(message);
   }
 
   /**
@@ -589,6 +603,43 @@ function toMessage(messageLike: MessageLike): Message {
     return {role: 'user', content: messageLike};
   }
   return messageLike;
+}
+
+const MAX_INT32 = 2147483647;
+
+/**
+ * Validates and normalizes `thinkingConfig` into the Wasm representation,
+ * applying defaults (`enableThinking: true`, `thinkingTokenBudget: -1`) when
+ * `thinkingConfig` is provided, or returning `undefined` when omitted.
+ */
+export function resolveThinkingConfigForWasm(
+    thinkingConfig: ThinkingConfig|undefined): WasmThinkingConfig|undefined {
+  if (thinkingConfig === undefined) {
+    return undefined;
+  }
+  if (thinkingConfig === null || typeof thinkingConfig !== 'object' ||
+      Array.isArray(thinkingConfig)) {
+    throw new LiteRtLmError(
+        'thinkingConfig must be an object.', StatusCode.INVALID_ARGUMENT);
+  }
+  const enableThinking = thinkingConfig.enableThinking ?? true;
+  if (typeof enableThinking !== 'boolean') {
+    throw new LiteRtLmError(
+        `thinkingConfig.enableThinking must be a boolean, but got ${
+            String(enableThinking)}.`,
+        StatusCode.INVALID_ARGUMENT);
+  }
+  const thinkingTokenBudget = thinkingConfig.thinkingTokenBudget ?? -1;
+  if (typeof thinkingTokenBudget !== 'number' ||
+      !Number.isInteger(thinkingTokenBudget) || thinkingTokenBudget < -1 ||
+      thinkingTokenBudget > MAX_INT32) {
+    throw new LiteRtLmError(
+        `thinkingConfig.thinkingTokenBudget must be a 32-bit integer >= -1 ` +
+            `(-1 for unlimited, 0 for disabled, or > 0 for max thinking ` +
+            `tokens), but got ${String(thinkingTokenBudget)}.`,
+        StatusCode.INVALID_ARGUMENT);
+  }
+  return {enableThinking, thinkingTokenBudget};
 }
 
 /**

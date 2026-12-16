@@ -101,6 +101,32 @@ describe('demo_mode', () => {
     expect(content).toContain('WebGPU');
   });
 
+  it('respects thinkingConfig budget and per-turn overrides in createDemoEngine',
+     async () => {
+       const engine = createDemoEngine(0);
+       const conv = await engine.createConversation({
+         thinkingConfig: {enableThinking: true, thinkingTokenBudget: 3},
+       });
+
+       let cappedThought = '';
+       for await (const chunk of conv.sendMessageStream('Explain WebGPU')) {
+         if (typeof chunk.channels?.['thought'] === 'string') {
+           cappedThought += chunk.channels['thought'];
+         }
+       }
+       expect(cappedThought.split(/\s+/).filter(Boolean).length).toBe(3);
+
+       let disabledThought = '';
+       for await (const chunk of conv.sendMessageStream('Explain WebGPU', {
+         thinkingConfig: {enableThinking: false},
+       })) {
+         if (typeof chunk.channels?.['thought'] === 'string') {
+           disabledThought += chunk.channels['thought'];
+         }
+       }
+       expect(disabledThought).toBe('');
+     });
+
   it('collects the streamed reply in sendMessage', async () => {
     const engine = createDemoEngine(0);
     const conv = await engine.createConversation();

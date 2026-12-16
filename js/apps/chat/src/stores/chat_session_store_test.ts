@@ -719,5 +719,54 @@ describe('ChatSessionStore', () => {
 
          expect(chatSessionStore.activeConversation).toBe(session);
        });
+
+    it('passes thinkingConfig with enableThinking and thinkingTokenBudget when enabled',
+       async () => {
+         settingsStore.enableThinking = true;
+         settingsStore.thinkingTokenBudget = 256;
+
+         const config = await sendAndGetConfig();
+
+         expect(config.thinkingConfig).toEqual({
+           enableThinking: true,
+           thinkingTokenBudget: 256,
+         });
+         expect(config.preface).toBeUndefined();
+       });
+
+    it('passes thinkingConfig with enableThinking false when disabled',
+       async () => {
+         settingsStore.enableThinking = false;
+         settingsStore.thinkingTokenBudget = 256;
+
+         const config = await sendAndGetConfig();
+
+         expect(config.thinkingConfig).toEqual({
+           enableThinking: false,
+         });
+         expect(config.preface).toBeUndefined();
+       });
+
+    it('recreates the session when thinkingTokenBudget changes while thinking is enabled, and keeps it when disabled',
+       async () => {
+         settingsStore.enableThinking = true;
+         settingsStore.thinkingTokenBudget = -1;
+         await chatSessionStore.createConversationSession();
+         const firstSession = chatSessionStore.activeConversation;
+
+         settingsStore.thinkingTokenBudget = 128;
+         await chatSessionStore.sendMessage('Hello');
+         const budgetedSession = chatSessionStore.activeConversation;
+         expect(budgetedSession).not.toBe(firstSession);
+
+         settingsStore.enableThinking = false;
+         await chatSessionStore.sendMessage('Disable thinking');
+         const disabledSession = chatSessionStore.activeConversation;
+         expect(disabledSession).not.toBe(budgetedSession);
+
+         settingsStore.thinkingTokenBudget = 512;
+         await chatSessionStore.sendMessage('Budget ignored while disabled');
+         expect(chatSessionStore.activeConversation).toBe(disabledSession);
+       });
   });
 });

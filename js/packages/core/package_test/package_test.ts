@@ -24,7 +24,7 @@
  * They only use the CPU backend so that they can run without a GPU.
  */
 
-import {ActivationDataType, Backend, type BenchmarkInfo, type ConversationConfig, type EmbeddingEngineConfig, type EmbeddingEngineSettings, Engine, type EngineConfig, type EngineSettings, LiteRtLm, LiteRtLmError, loadLiteRtLm, type ResolvedEngineConfig, type ResolvedEngineSettings, Responses, StatusCode, type ToolWithImplementation, unloadLiteRtLm, type WebMcpTool} from '@litert-lm/core';
+import {ActivationDataType, Backend, type BenchmarkInfo, type ConversationConfig, type EmbeddingEngineConfig, type EmbeddingEngineSettings, Engine, type EngineConfig, type EngineSettings, LiteRtLm, LiteRtLmError, loadLiteRtLm, type ResolvedEngineConfig, type ResolvedEngineSettings, Responses, type SendMessageOptions, StatusCode, type ThinkingConfig, type ToolWithImplementation, unloadLiteRtLm, type WebMcpTool} from '@litert-lm/core';
 // Placeholder for internal dependency on trusted resource url
 
 const TEST_MODEL_PATH = '/testdata/test_lm.litertlm';
@@ -222,6 +222,47 @@ describe('@litert-lm/core package', () => {
          } finally {
            await conversation.close();
          }
+       });
+
+    it('accepts ThinkingConfig in ConversationConfig and per-turn SendMessageOptions',
+       async () => {
+         const defaultThinking: ThinkingConfig = {
+           enableThinking: true,
+           thinkingTokenBudget: 16,
+         };
+         const conversation = await engine.createConversation({
+           sessionConfig: {maxOutputTokens: 4},
+           thinkingConfig: defaultThinking,
+         });
+         try {
+           const turnOptions: SendMessageOptions = {
+             thinkingConfig: {enableThinking: false},
+           };
+           const response = await conversation.sendMessage('Hello', turnOptions);
+           expect(response.role).toBe('assistant');
+
+           const chunks = [];
+           for await (const chunk of conversation.sendMessageStream('Again', {
+             thinkingConfig: {enableThinking: true, thinkingTokenBudget: 8},
+           })) {
+             chunks.push(chunk);
+           }
+           expect(chunks.length).toBeGreaterThan(0);
+
+           await expectAsync(conversation.sendMessage('Bad budget', {
+             thinkingConfig: {thinkingTokenBudget: -2},
+           })).toBeRejectedWith(jasmine.objectContaining({
+             code: StatusCode.INVALID_ARGUMENT,
+           }));
+         } finally {
+           await conversation.close();
+         }
+
+         await expectAsync(engine.createConversation({
+           thinkingConfig: {thinkingTokenBudget: -2},
+         })).toBeRejectedWith(jasmine.objectContaining({
+           code: StatusCode.INVALID_ARGUMENT,
+         }));
        });
   });
 });

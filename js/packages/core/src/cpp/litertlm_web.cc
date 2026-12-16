@@ -22,7 +22,9 @@
 #include <emscripten/bind.h>
 #include <webgpu/webgpu.h>
 
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 #include "research/drishti/app/pursuit/wasm/wasm_logging.h"
@@ -39,6 +41,7 @@
 #include "runtime/conversation/end_of_turn.h"
 #include "runtime/conversation/io_types.h"
 #include "runtime/conversation/model_data_processor/gemma4_data_processor_config.h"
+#include "runtime/conversation/thinking_config.h"
 #include "runtime/core/embedding_engine_impl.h"
 #include "runtime/engine/embedding_engine.h"
 #include "runtime/engine/embedding_engine_settings.h"
@@ -214,11 +217,56 @@ static std::optional<litert::lm::Backend> OptionalBackendFromVal(
   return static_cast<litert::lm::Backend>(val_int);
 }
 
+// Parses an optional ThinkingConfig from a JS value. Accepts undefined/null
+// (returns std::nullopt) or an object with optional `enableThinking` (defaults
+// to true) and `thinkingTokenBudget` (defaults to -1, must be a 32-bit integer
+// >= -1).
+static absl::StatusOr<std::optional<litert::lm::ThinkingConfig>>
+ParseOptionalThinkingConfig(emscripten::val thinking_config_val) {
+  if (thinking_config_val.isUndefined() || thinking_config_val.isNull()) {
+    return std::nullopt;
+  }
+  if (thinking_config_val.typeOf().as<std::string>() != "object" ||
+      thinking_config_val.isArray()) {
+    return absl::InvalidArgumentError("thinkingConfig must be an object.");
+  }
+  bool enable_thinking = true;
+  emscripten::val enable_val = thinking_config_val["enableThinking"];
+  if (!enable_val.isUndefined() && !enable_val.isNull()) {
+    if (enable_val.typeOf().as<std::string>() != "boolean") {
+      return absl::InvalidArgumentError(
+          "thinkingConfig.enableThinking must be a boolean.");
+    }
+    enable_thinking = enable_val.as<bool>();
+  }
+  int thinking_token_budget = -1;
+  emscripten::val budget_val = thinking_config_val["thinkingTokenBudget"];
+  if (!budget_val.isUndefined() && !budget_val.isNull()) {
+    if (!budget_val.isNumber()) {
+      return absl::InvalidArgumentError(
+          "thinkingConfig.thinkingTokenBudget must be a 32-bit integer >= -1.");
+    }
+    double budget_double = budget_val.as<double>();
+    if (!std::isfinite(budget_double) ||
+        std::trunc(budget_double) != budget_double || budget_double < -1 ||
+        budget_double > static_cast<double>(std::numeric_limits<int>::max())) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "thinkingConfig.thinkingTokenBudget must be a 32-bit integer >= -1 "
+          "(-1 for unlimited, 0 for disabled, or > 0 for max thinking "
+          "tokens), but got ",
+          budget_double, "."));
+    }
+    thinking_token_budget = static_cast<int>(budget_double);
+  }
+  return litert::lm::ThinkingConfig(enable_thinking, thinking_token_budget);
+}
+
 // Builds the optional args for a SendMessage call. `visual_token_budget` <= 0
 // means no budget. The budget caps the number of patches produced by the image
 // preprocessor so the image fits in the selected vision encoder signatures.
-static litert::lm::OptionalArgs MakeOptionalArgs(
-    const litert::lm::Conversation& conversation, int visual_token_budget) {
+static absl::StatusOr<litert::lm::OptionalArgs> MakeOptionalArgs(
+    const litert::lm::Conversation& conversation, int visual_token_budget,
+    emscripten::val thinking_config_val) {
   litert::lm::OptionalArgs optional_args;
   if (visual_token_budget > 0 && conversation.GetConfig()
                                      .GetSessionConfig()
@@ -227,6 +275,8 @@ static litert::lm::OptionalArgs MakeOptionalArgs(
     optional_args.args = litert::lm::Gemma4DataProcessorArguments{
         .visual_token_budget = visual_token_budget};
   }
+  ABSL_ASSIGN_OR_RETURN(optional_args.thinking_config,
+                        ParseOptionalThinkingConfig(thinking_config_val));
   return optional_args;
 }
 
@@ -898,7 +948,8 @@ EMSCRIPTEN_BINDINGS(litertlm_web) {
                  std::optional<bool> enable_constrained_decoding,
                  std::optional<bool> prefill_preface_on_init,
                  std::optional<bool> filter_channel_content_from_kv_cache,
-                 std::string preface_json) {
+                 std::string preface_json,
+                 emscripten::val thinking_config_val) {
                 return StatusOrToVal(
                     [&]() -> absl::StatusOr<litert::lm::ConversationConfig> {
                       litert::lm::ConversationConfig::Builder builder;
@@ -931,6 +982,13 @@ EMSCRIPTEN_BINDINGS(litertlm_web) {
                         }
                         builder.SetPreface(litert::lm::Preface(json_preface));
                       }
+                      ABSL_ASSIGN_OR_RETURN(
+                          std::optional<litert::lm::ThinkingConfig>
+                              thinking_config,
+                          ParseOptionalThinkingConfig(thinking_config_val));
+                      if (thinking_config.has_value()) {
+                        builder.SetThinkingConfig(*thinking_config);
+                      }
                       return builder.Build(engine);
                     }());
               }))
@@ -942,7 +1000,20 @@ EMSCRIPTEN_BINDINGS(litertlm_web) {
           "filterChannelContentFromKvCache",
           &litert::lm::ConversationConfig::filter_channel_content_from_kv_cache)
       .function("enableRewinding",
-                &litert::lm::ConversationConfig::enable_rewinding);
+                &litert::lm::ConversationConfig::enable_rewinding)
+      .function("thinkingConfig",
+                optional_override([](const litert::lm::ConversationConfig&
+                                         config) -> emscripten::val {
+                  const std::optional<litert::lm::ThinkingConfig> tc =
+                      config.thinking_config();
+                  if (!tc.has_value()) {
+                    return emscripten::val::undefined();
+                  }
+                  emscripten::val obj = emscripten::val::object();
+                  obj.set("enableThinking", tc->enable_thinking());
+                  obj.set("thinkingTokenBudget", tc->thinking_token_budget());
+                  return obj;
+                }));
 
   emscripten::class_<litert::lm::Conversation>("Conversation")
       .class_function(
@@ -956,16 +1027,19 @@ EMSCRIPTEN_BINDINGS(litertlm_web) {
                 optional_override([](litert::lm::Conversation& conversation,
                                      std::string message_json,
                                      emscripten::val blobs_val,
-                                     int visual_token_budget) {
+                                     int visual_token_budget,
+                                     emscripten::val thinking_config_val) {
                   return StatusOrToVal([&]() -> absl::StatusOr<std::string> {
                     ABSL_ASSIGN_OR_RETURN(
                         auto message,
                         ParseMessageJsonWithBlobs(message_json, blobs_val));
                     ABSL_ASSIGN_OR_RETURN(
-                        auto result,
-                        conversation.SendMessage(
-                            message, MakeOptionalArgs(conversation,
-                                                      visual_token_budget)));
+                        auto optional_args,
+                        MakeOptionalArgs(conversation, visual_token_budget,
+                                         thinking_config_val));
+                    ABSL_ASSIGN_OR_RETURN(
+                        auto result, conversation.SendMessage(
+                                         message, std::move(optional_args)));
                     return result.dump();
                   }());
                 }) LITERTLM_EM_ASYNC)
@@ -975,10 +1049,16 @@ EMSCRIPTEN_BINDINGS(litertlm_web) {
                                std::string message_json,
                                emscripten::val blobs_val,
                                emscripten::val callback,
-                               int visual_token_budget) {
+                               int visual_token_budget,
+                               emscripten::val thinking_config_val) {
             auto message = ParseMessageJsonWithBlobs(message_json, blobs_val);
             if (!message.ok()) {
               return StatusToJsError(message.status());
+            }
+            auto optional_args = MakeOptionalArgs(
+                conversation, visual_token_budget, thinking_config_val);
+            if (!optional_args.ok()) {
+              return StatusToJsError(optional_args.status());
             }
             // `callback` must not throw. A JS exception thrown from it would
             // unwind through C++ frames without running their destructors.
@@ -1004,7 +1084,7 @@ EMSCRIPTEN_BINDINGS(litertlm_web) {
                     callback(result->dump(), false, emscripten::val::null());
                   }
                 },
-                MakeOptionalArgs(conversation, visual_token_budget));
+                std::move(*optional_args));
             return StatusToVal(status);
           }) LITERTLM_EM_ASYNC)
       .function(

@@ -34,7 +34,7 @@ const RESET_CONFIRMATIONS: Record<SettingsGroup, {title: string; message: string
   modelConfig: {
     title: 'Reset model configuration?',
     message:
-        'Restore Context Length, Max Output, Sampler, Temperature, Top-P, Top-K, Thinking Mode, and Speculative Decoding to their default values?',
+        'Restore Context Length, Max Output, Sampler, Temperature, Top-P, Top-K, Thinking Mode, Thinking Budget, and Speculative Decoding to their default values?',
   },
   systemPrompt: {
     title: 'Reset system prompt & tools?',
@@ -602,6 +602,53 @@ export class LitertSidebar extends LitElement {
         cursor: not-allowed;
       }
 
+      .budget-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        padding: 7px 9px;
+        border-radius: 8px;
+        background-color: var(--bg-card, #171c26);
+        border: 1px solid var(--border, #262f40);
+        transition: background-color 0.14s ease, border-color 0.14s ease;
+      }
+
+      .budget-row.dimmed {
+        background-color: var(--bg-sidebar, #131720);
+      }
+
+      .budget-row.dimmed .toggle-title {
+        color: var(--text-muted, #94a3b8);
+      }
+
+      .budget-label {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+        flex: 1;
+        margin: 0;
+        cursor: pointer;
+      }
+
+      .budget-row.dimmed .budget-label {
+        cursor: not-allowed;
+      }
+
+      .budget-input {
+        width: 88px;
+        flex-shrink: 0;
+        padding: 5px 8px;
+        font-size: 0.76rem;
+        text-align: right;
+      }
+
+      .budget-row.dimmed .budget-input {
+        background-color: var(--bg-sidebar, #131720);
+        color: var(--text-muted, #94a3b8);
+      }
+
       .tool-text {
         display: flex;
         flex-direction: column;
@@ -855,7 +902,8 @@ export class LitertSidebar extends LitElement {
           line-height: 1.28;
         }
 
-        .toggle-row {
+        .toggle-row,
+        .budget-row {
           padding: 5px 9px;
         }
 
@@ -926,9 +974,15 @@ export class LitertSidebar extends LitElement {
           gap: 4px;
         }
 
-        .toggle-row {
+        .toggle-row,
+        .budget-row {
           padding: 4px 8px;
           gap: 8px;
+        }
+
+        .budget-input {
+          padding: 3px 7px;
+          font-size: 0.74rem;
         }
 
         .toggle-title {
@@ -1277,6 +1331,12 @@ export class LitertSidebar extends LitElement {
     this.updateSettings({[prop]: val});
   }
 
+  private handleThinkingBudgetInput(e: Event) {
+    const raw = (e.target as HTMLInputElement).value.trim();
+    const budget = raw === '' ? -1 : Number(raw);
+    this.updateSettings({thinkingTokenBudget: budget});
+  }
+
   /** Validates and saves changes to the settings. */
   private updateSettings(changes: Record<string, unknown>) {
     const parseResult = PartialSettingsSchema.safeParse(changes);
@@ -1327,6 +1387,12 @@ export class LitertSidebar extends LitElement {
     const topPDescribedBy = sampler === 'greedy' ?
         'greedy-disabled-desc' :
         (sampler === 'top_k' ? 'top-p-disabled-desc' : nothing);
+
+    const enableThinking = Boolean(this.state.settings.enableThinking);
+    const thinkingTokenBudget = this.state.settings.thinkingTokenBudget ?? -1;
+    const thinkingBudgetDisabledReason = enableThinking ?
+        null :
+        'Enable Thinking mode to set a thinking token budget.';
 
     return html`
       <div
@@ -1449,10 +1515,39 @@ export class LitertSidebar extends LitElement {
               id="enable-thinking"
               aria-labelledby="enable-thinking-label"
               aria-describedby="enable-thinking-desc"
-              .checked=${this.state.settings.enableThinking}
+              .checked=${enableThinking}
               @change=${(e: Event) => this.handleSettingInput(e, 'enableThinking')}
             />
           </label>
+
+          <div
+            class="budget-row ${!enableThinking ? 'dimmed' : ''}"
+            title=${thinkingBudgetDisabledReason ?? nothing}
+          >
+            <label class="budget-label" for="thinking-token-budget">
+              <span class="toggle-title">Thinking budget</span>
+              <span id="thinking-budget-desc" class="setting-hint">Max tokens (blank for unlimited)</span>
+            </label>
+            <input
+              type="number"
+              id="thinking-token-budget"
+              class="budget-input"
+              placeholder="Unlimited"
+              .value=${thinkingTokenBudget === -1 ? '' : String(thinkingTokenBudget)}
+              min="-1"
+              max="2147483647"
+              step="1"
+              ?disabled=${!enableThinking}
+              title=${thinkingBudgetDisabledReason ?? nothing}
+              aria-describedby=${
+                  !enableThinking ? 'thinking-budget-disabled-desc' :
+                                    'thinking-budget-desc'}
+              @input=${this.handleThinkingBudgetInput}
+            />
+          </div>
+          ${!enableThinking ? html`
+            <span id="thinking-budget-disabled-desc" class="sr-only">${thinkingBudgetDisabledReason}</span>
+          ` : nothing}
 
           <label class="toggle-row" for="enable-speculative-decoding">
             <span class="tool-text">

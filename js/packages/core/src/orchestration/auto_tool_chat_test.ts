@@ -817,5 +817,69 @@ describe('AutoToolChat', () => {
          expect(secondConfig?.tools).toBeUndefined();
          expect(secondConfig?.automaticToolCalling).toBeFalse();
        });
+
+    it('forwards SendMessageOptions across tool-calling rounds for sendMessage, sendMessageStream, and sendMessageStreaming',
+       async () => {
+         const tools: ToolWithImplementation[] = [{
+           name: 'get_weather',
+           execute: async () => ({temp: 72}),
+         }];
+         const chat = new AutoToolChat({engine, tools});
+         const sendOptions = {
+           thinkingConfig: {enableThinking: true, thinkingTokenBudget: 64},
+         };
+
+         engine.cachedConversation.queueResponse({
+           role: 'assistant',
+           tool_calls: [{
+             type: 'function',
+             function: {name: 'get_weather', arguments: {}},
+           }],
+         });
+         engine.cachedConversation.queueResponse(
+             {role: 'assistant', content: '72F'});
+
+         const response = await chat.sendMessage('weather?', sendOptions);
+         expect(response.content).toBe('72F');
+         expect(engine.cachedConversation.sendOptionsHistory).toEqual([
+           sendOptions,
+           sendOptions,
+         ]);
+
+         engine.cachedConversation.sendOptionsHistory = [];
+         engine.cachedConversation.queueResponse({
+           role: 'assistant',
+           tool_calls: [{
+             type: 'function',
+             function: {name: 'get_weather', arguments: {}},
+           }],
+         });
+         engine.cachedConversation.queueResponse(
+             {role: 'assistant', content: 'Still 72F'});
+
+         const chunks: Message[] = [];
+         for await (const chunk of chat.sendMessageStream(
+             'weather again?', sendOptions)) {
+           chunks.push(chunk);
+         }
+         expect(chunks.map(c => c.content)).toEqual(['Still 72F']);
+         expect(engine.cachedConversation.sendOptionsHistory).toEqual([
+           sendOptions,
+           sendOptions,
+         ]);
+
+         engine.cachedConversation.sendOptionsHistory = [];
+         engine.cachedConversation.queueResponse(
+             {role: 'assistant', content: 'Legacy 72F'});
+         const legacyChunks: Message[] = [];
+         for await (const chunk of chat.sendMessageStreaming(
+             'legacy?', sendOptions)) {
+           legacyChunks.push(chunk);
+         }
+         expect(legacyChunks.map(c => c.content)).toEqual(['Legacy 72F']);
+         expect(engine.cachedConversation.sendOptionsHistory).toEqual([
+           sendOptions,
+         ]);
+       });
   });
 });

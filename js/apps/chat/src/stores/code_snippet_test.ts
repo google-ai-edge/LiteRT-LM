@@ -226,14 +226,19 @@ function normalizeEffectiveConversationConfig(raw: ConversationConfig|undefined)
     };
   }
   const messages = raw?.preface?.messages;
+  const tc = raw?.thinkingConfig;
+  const enableThinking = tc?.enableThinking ?? false;
   return {
     sessionConfig: {
       maxOutputTokens: session.maxOutputTokens,
       samplerParams: normalizedSampler,
     },
+    thinkingConfig: {
+      enableThinking,
+      thinkingTokenBudget: enableThinking ? (tc?.thinkingTokenBudget ?? -1) : 0,
+    },
     preface: {
       messages: messages && messages.length > 0 ? messages : undefined,
-      enableThinking: Boolean(raw?.preface?.extra_context?.['enable_thinking']),
     },
     filterChannelContentFromKvCache: raw?.filterChannelContentFromKvCache,
   };
@@ -269,7 +274,8 @@ describe('buildModelCodeSnippet', () => {
     expect(code).toContain('maxOutputTokens: 2048,');
     expect(code).toContain('samplerParams: {type: SamplerType.GREEDY},');
     expect(code).toContain(
-        '// Enables thinking mode\n    extra_context: {enable_thinking: true},');
+        '// Enables thinking mode\n  thinkingConfig: {enableThinking: true},');
+    expect(code).not.toContain('extra_context');
     expect(code).not.toContain('backend: Backend.');
     expect(code).not.toContain('ActivationDataType');
     expect(code).not.toContain('SpeculativeDecodingMode');
@@ -300,6 +306,7 @@ describe('buildModelCodeSnippet', () => {
        expect(code).not.toContain('use_autosized_ringbuffers');
        expect(code).not.toContain('wait_for_weight_uploads');
        expect(code).toContain('num_decode_steps_per_sync: 3,');
+       expect(code).toContain('thinkingConfig: {enableThinking: false},');
        expect(code).not.toContain('preface:');
      });
 
@@ -352,8 +359,20 @@ describe('buildModelCodeSnippet', () => {
        expect(code).toContain('temperature: 0.6,');
        expect(code).toContain(
            '{role: \'system\', content: \'Reply concisely.\\nDon\\\'t guess.\'},');
+       expect(code).toContain('thinkingConfig: {enableThinking: false},');
        expect(code).not.toContain('enable_thinking');
      });
+
+  it('includes thinkingTokenBudget in thinkingConfig when capped', () => {
+    const settings = makeSettings();
+    settings.enableThinking = true;
+    settings.thinkingTokenBudget = 256;
+
+    const code = buildModelCodeSnippet(settings);
+
+    expect(code).toContain(
+        '// Enables thinking mode\n  thinkingConfig: {enableThinking: true, thinkingTokenBudget: 256},');
+  });
 
   it('emits Backend.CPU without maxNumImages or backendConfig for CPU text models and omits p for Top-K sampling',
      () => {
@@ -445,12 +464,13 @@ describe('buildModelCodeSnippet', () => {
                },
              },
              {
-               name: 'Top-K sampler with topK=96 (> 64)',
+               name: 'Top-K sampler with topK=96 (> 64) and thinkingTokenBudget=256',
                configure: (s) => {
                  s.selectedModelPath = 'https://example.com/gemma-4-E2B-it-gpu.litertlm';
                  s.samplerType = 'top_k';
                  s.topK = 96;
                  s.temperature = 0.75;
+                 s.thinkingTokenBudget = 256;
                },
              },
              {

@@ -558,6 +558,14 @@ export declare interface Responses extends Deletable {
 }
 
 /**
+ * LiteRT-LM ThinkingConfig passed to/from Wasm.
+ */
+export declare interface WasmThinkingConfig {
+  enableThinking: boolean;
+  thinkingTokenBudget: number;
+}
+
+/**
  * LiteRT-LM ConversationConfig constructor
  */
 declare interface ConversationConfigConstructor {
@@ -567,8 +575,9 @@ declare interface ConversationConfigConstructor {
       engine: Engine, sessionConfig: SessionConfig,
       enableConstrainedDecoding: boolean|undefined,
       prefillPrefaceOnInit: boolean|undefined,
-      filterChannelContentFromKvCache: boolean|undefined,
-      prefaceJson: string): WasmResult<ConversationConfig>;
+      filterChannelContentFromKvCache: boolean|undefined, prefaceJson: string,
+      thinkingConfig: WasmThinkingConfig|
+      undefined): WasmResult<ConversationConfig>;
 }
 
 declare const ConversationConfigBrand: unique symbol;
@@ -582,6 +591,7 @@ export declare interface ConversationConfig extends Deletable {
   prefillPrefaceOnInit(): boolean;
   filterChannelContentFromKvCache(): boolean;
   enableRewinding(): boolean;
+  thinkingConfig(): WasmThinkingConfig|undefined;
 }
 
 /**
@@ -604,21 +614,25 @@ export declare interface Conversation extends Deletable {
    * @param blobs Binary payloads referenced by `blob_index` in `messageJson`.
    * @param visualTokenBudget Max vision tokens per image for this message, or
    *     <= 0 for no budget.
+   * @param thinkingConfig Optional per-turn thinking configuration override.
    */
   sendMessage(
-      messageJson: string, blobs: Uint8Array[],
-      visualTokenBudget: number): Promise<WasmResult<string>>;
+      messageJson: string, blobs: Uint8Array[], visualTokenBudget: number,
+      thinkingConfig: WasmThinkingConfig|
+      undefined): Promise<WasmResult<string>>;
   /**
    * @param callback Called with each message chunk as JSON. The final call
    *     has `isDone` set and the end-of-turn message as `chunk` (with
    *     `finish_reason` and `executor_stats`), or an error.
+   * @param thinkingConfig Optional per-turn thinking configuration override.
    */
   sendMessageAsync(
       messageJson: string, blobs: Uint8Array[],
       callback:
           (chunk: string|null, isDone: boolean,
            error: WasmError|null) => void,
-      visualTokenBudget: number): Promise<WasmResult<void>>;
+      visualTokenBudget: number,
+      thinkingConfig: WasmThinkingConfig|undefined): Promise<WasmResult<void>>;
   getHistory(): string;
   getTokenCount(): WasmResult<number>;
   renderMessageIntoString(

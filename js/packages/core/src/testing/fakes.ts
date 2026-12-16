@@ -16,7 +16,7 @@
 
 import type {ChatInterface} from '../orchestration/chat_interface.js';
 import type {Conversation} from '../conversation.js';
-import type {ConversationConfig, Message, MessageLike} from '../conversation_config.js';
+import type {ConversationConfig, Message, MessageLike, SendMessageOptions} from '../conversation_config.js';
 import type {Engine} from '../engine.js';
 import type {EngineConfig} from '../engine_config.js';
 import type {Session} from '../session.js';
@@ -28,6 +28,7 @@ import type {BenchmarkInfo} from '../wasm_binding_types.js';
 export class ConversationFake implements ChatInterface {
   history: Message[] = [];
   nextResponses: Message[] = [];
+  sendOptionsHistory: Array<SendMessageOptions|undefined> = [];
 
   constructor(public initialHistory: Message[] = []) {
     this.history = [...initialHistory];
@@ -55,14 +56,19 @@ export class ConversationFake implements ChatInterface {
             message);
   }
 
-  async sendMessage(message: MessageLike): Promise<Message> {
+  async sendMessage(
+      message: MessageLike, options?: SendMessageOptions): Promise<Message> {
+    this.sendOptionsHistory.push(options);
     this.appendInput(message);
     const newMessage = this.popNextResponse();
     this.history.push(newMessage);
     return newMessage;
   }
 
-  sendMessageStream(message: MessageLike): ReadableStream<Message> {
+  sendMessageStream(
+      message: MessageLike,
+      options?: SendMessageOptions): ReadableStream<Message> {
+    this.sendOptionsHistory.push(options);
     this.appendInput(message);
     return new ReadableStream<Message>({
       start: (controller) => {
@@ -83,8 +89,12 @@ export class ConversationFake implements ChatInterface {
   }
 
   /** @deprecated Use {@link sendMessageStream} instead. */
-  sendMessageStreaming(message: MessageLike): ReadableStream<Message> {
-    return this.sendMessageStream(message);
+  sendMessageStreaming(
+      message: MessageLike,
+      options?: SendMessageOptions): ReadableStream<Message> {
+    return options !== undefined ?
+        this.sendMessageStream(message, options) :
+        this.sendMessageStream(message);
   }
 
   getHistory(): Message[] {

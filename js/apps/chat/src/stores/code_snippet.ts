@@ -270,18 +270,27 @@ function buildCoreSnippetParts(settings: CodeSnippetSettings): CoreSnippetParts 
         `      {role: 'system', content: ${formatJsString(systemMsg.content)}},`);
     prefaceLines.push('    ],');
   }
-  const enableThinking =
-      Boolean(convConfig.preface?.extra_context?.['enable_thinking']);
-  if (enableThinking) {
-    prefaceLines.push('    // Enables thinking mode');
-    prefaceLines.push('    extra_context: {enable_thinking: true},');
-  }
+  const thinkingConfig = convConfig.thinkingConfig;
+  const enableThinking = Boolean(thinkingConfig?.enableThinking);
+  const thinkingTokenBudget = thinkingConfig?.thinkingTokenBudget ?? -1;
 
   const convLines: string[] = [
     '  sessionConfig: {',
     ...sessionLines,
     '  },',
   ];
+  if (enableThinking) {
+    convLines.push('  // Enables thinking mode');
+    if (thinkingTokenBudget >= 0) {
+      convLines.push(
+          `  thinkingConfig: {enableThinking: true, thinkingTokenBudget: ${
+              thinkingTokenBudget}},`);
+    } else {
+      convLines.push('  thinkingConfig: {enableThinking: true},');
+    }
+  } else {
+    convLines.push('  thinkingConfig: {enableThinking: false},');
+  }
   if (prefaceLines.length > 0) {
     convLines.push('  preface: {', ...prefaceLines, '  },');
   }

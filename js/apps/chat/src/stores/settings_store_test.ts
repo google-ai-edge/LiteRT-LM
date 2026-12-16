@@ -42,6 +42,7 @@ describe('SettingsStore', () => {
     expect(store.topP).toBe(0.95);
     expect(store.topK).toBe(64);
     expect(store.enableThinking).toBe(true);
+    expect(store.thinkingTokenBudget).toBe(-1);
     expect(store.enableSpeculativeDecoding).toBe(false);
     expect(store.systemPrompt).toBe('');
     expect(store.disabledTools).toEqual([]);
@@ -107,16 +108,19 @@ describe('SettingsStore', () => {
     store.systemPrompt = 'Be concise.';
     store.disabledTools = ['run_javascript'];
     store.enableSpeculativeDecoding = true;
+    store.thinkingTokenBudget = 256;
     store.saveSettings();
 
     const loaded = new SettingsStore(mockUpdateCallback);
     expect(loaded.systemPrompt).toBe('Be concise.');
     expect(loaded.disabledTools).toEqual(['run_javascript']);
     expect(loaded.enableSpeculativeDecoding).toBeTrue();
+    expect(loaded.thinkingTokenBudget).toBe(256);
     expect(loaded.modelSettings).toEqual(jasmine.objectContaining({
       systemPrompt: 'Be concise.',
       disabledTools: ['run_javascript'],
       enableSpeculativeDecoding: true,
+      thinkingTokenBudget: 256,
     }));
   });
 
@@ -176,7 +180,8 @@ describe('SettingsStore', () => {
   it('ignores invalid types from localStorage and maintains defaults', () => {
     const corruptedPayload = {
       contextLength: 'a string instead of a number',
-      topK: -100  // invalid negative value
+      topK: -100,  // invalid negative value
+      thinkingTokenBudget: -5,  // invalid budget < -1
     };
     window.localStorage.setItem(
         'litertlm-chat-settings', JSON.stringify(corruptedPayload));
@@ -185,12 +190,36 @@ describe('SettingsStore', () => {
     const store = new SettingsStore(mockUpdateCallback);
     expect(store.contextLength).toBe(4096);
     expect(store.topK).toBe(64);
+    expect(store.thinkingTokenBudget).toBe(-1);
   });
+
+  it('rejects thinkingTokenBudget above INT32_MAX in schema parsing and localStorage',
+     () => {
+       expect(
+           PartialSettingsSchema.safeParse({thinkingTokenBudget: 2147483647})
+               .success)
+           .toBeTrue();
+       expect(
+           PartialSettingsSchema.safeParse({thinkingTokenBudget: 2147483648})
+               .success)
+           .toBeFalse();
+
+       spyOn(console, 'warn');
+       window.localStorage.setItem(
+           'litertlm-chat-settings', JSON.stringify({
+             temperature: 0.4,
+             thinkingTokenBudget: 2147483648,
+           }));
+       const store = new SettingsStore(mockUpdateCallback);
+       expect(store.temperature).toBe(0.4);
+       expect(store.thinkingTokenBudget).toBe(-1);
+     });
 
   it('resets configurations to defaults', () => {
     const store = new SettingsStore(mockUpdateCallback);
     store.temperature = 0.1;
     store.contextLength = 1024;
+    store.thinkingTokenBudget = 512;
     store.enableSpeculativeDecoding = true;
     store.systemPrompt = 'Be concise.';
 
@@ -198,6 +227,7 @@ describe('SettingsStore', () => {
 
     expect(store.temperature).toBe(1.0);
     expect(store.contextLength).toBe(4096);
+    expect(store.thinkingTokenBudget).toBe(-1);
     expect(store.enableSpeculativeDecoding).toBeFalse();
     // The system prompt is reset separately.
     expect(store.systemPrompt).toBe('Be concise.');

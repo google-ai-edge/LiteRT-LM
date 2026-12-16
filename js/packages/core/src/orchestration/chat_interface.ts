@@ -14,14 +14,15 @@
  * limitations under the License.
  */
 
-import {Message, MessageLike} from '../conversation_config.js';
+import {Message, MessageLike, SendMessageOptions} from '../conversation_config.js';
 import {BenchmarkInfo} from '../wasm_binding_types.js';
 
 /**
  * Interface representing standard chat interaction methods.
  */
 export interface ChatInterface {
-  sendMessage(message: MessageLike): Promise<Message>;
+  sendMessage(
+      message: MessageLike, options?: SendMessageOptions): Promise<Message>;
   /**
    * Streams the response. Chats that report how a turn ended do so in a last
    * element with `finish_reason` set and no content.
@@ -29,13 +30,17 @@ export interface ChatInterface {
    * Cancelling the returned stream calls `cancel()`, which leaves the chat
    * unusable afterwards.
    */
-  sendMessageStream(message: MessageLike): ReadableStream<Message>;
+  sendMessageStream(
+      message: MessageLike,
+      options?: SendMessageOptions): ReadableStream<Message>;
   /**
    * @deprecated Use {@link sendMessageStream} instead. This alias will be
    *     removed in a future release. Implementations should delegate to
    *     `sendMessageStream()`.
    */
-  sendMessageStreaming(message: MessageLike): ReadableStream<Message>;
+  sendMessageStreaming(
+      message: MessageLike,
+      options?: SendMessageOptions): ReadableStream<Message>;
   /**
    * Cancels any ongoing generation.
    *

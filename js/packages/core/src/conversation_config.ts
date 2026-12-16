@@ -252,6 +252,33 @@ export declare interface Preface {
 }
 
 /**
+ * Configuration for thinking/reasoning generation.
+ */
+export declare interface ThinkingConfig {
+  /**
+   * Whether thinking/reasoning generation is enabled. Defaults to `true`.
+   */
+  enableThinking?: boolean;
+  /**
+   * Token budget for thinking/reasoning generation. Defaults to `-1`
+   * (unlimited). Set to `0` to disallow thinking tokens, or a positive 32-bit
+   * integer to cap them per turn.
+   */
+  thinkingTokenBudget?: number;
+}
+
+/**
+ * Per-turn options for `sendMessage()` and `sendMessageStream()`.
+ */
+export declare interface SendMessageOptions {
+  /**
+   * Configuration for thinking/reasoning generation for this turn. If
+   * provided, overrides `ConversationConfig.thinkingConfig` for this call.
+   */
+  thinkingConfig?: ThinkingConfig;
+}
+
+/**
  * Configuration for the Conversation instance.
  */
 export declare interface ConversationConfig {
@@ -306,5 +333,10 @@ export declare interface ConversationConfig {
    * the KV cache after each turn. Defaults to `true`.
    */
   filterChannelContentFromKvCache?: boolean;
+  /**
+   * Configuration for thinking/reasoning generation. If unset, uses the
+   * runtime/model default.
+   */
+  thinkingConfig?: ThinkingConfig;
   // TODO: b/477709280 - Add support for custom channel arrays.
 }

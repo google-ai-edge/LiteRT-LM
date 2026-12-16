@@ -15,7 +15,7 @@
  */
 
 import {Cleanup} from './cleanup.js';
-import {Conversation, ConversationToolOptions, withoutEndOfTurnFields} from './conversation.js';
+import {Conversation, ConversationToolOptions, resolveThinkingConfigForWasm, withoutEndOfTurnFields} from './conversation.js';
 import {ConversationConfig, FunctionTool, Message, MessageLike, Preface} from './conversation_config.js';
 import {attachAsyncDispose} from './disposable.js';
 import {runExclusiveEngineCreation} from './engine_creation.js';
@@ -286,6 +286,8 @@ export class Engine {
           toolOptions = resolvedTools.toolOptions;
           const preface =
               resolveConversationPreface(config, resolvedTools.declarations);
+          const wasmThinkingConfig =
+              resolveThinkingConfigForWasm(config.thinkingConfig);
           wasmSessionConfig = sessionConfigToWasmSessionConfig(
               this.withDefaultModalities(resolvedSessionConfig), this.wasm);
           const prefaceJson = preface ? JSON.stringify(preface) : '';
@@ -293,7 +295,8 @@ export class Engine {
           wasmConfigResult = this.wasm.ConversationConfig.createCustom(
               this.engine, wasmSessionConfig, config.enableConstrainedDecoding,
               config.prefillPrefaceOnInit,
-              config.filterChannelContentFromKvCache, prefaceJson);
+              config.filterChannelContentFromKvCache, prefaceJson,
+              wasmThinkingConfig);
         } else {
           shouldWrapDeviceLoss = true;
           wasmConfigResult =

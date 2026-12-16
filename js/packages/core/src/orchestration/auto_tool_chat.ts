@@ -15,7 +15,7 @@
  */
 
 import {Conversation} from '../conversation.js';
-import {ContentPart, ConversationConfig, Message, MessageLike, ToolCall, ToolWithImplementation, WebMcpTool} from '../conversation_config.js';
+import {ContentPart, ConversationConfig, Message, MessageLike, SendMessageOptions, ToolCall, ToolWithImplementation, WebMcpTool} from '../conversation_config.js';
 import {attachAsyncDispose} from '../disposable.js';
 import {Engine} from '../engine.js';
 import {createRecurringToolCallLimitError, DEFAULT_RECURRING_TOOL_CALL_LIMIT, normalizeTools, ToolCallBatch, ToolProgressEvent} from '../tool_calling.js';
@@ -116,7 +116,8 @@ export class AutoToolChat implements ChatInterface {
    * one. Returns that last response, with its `finish_reason` and
    * `executor_stats`.
    */
-  async sendMessage(message: MessageLike): Promise<Message> {
+  async sendMessage(
+      message: MessageLike, options?: SendMessageOptions): Promise<Message> {
     if (this.isClosed) {
       throw new Error(CLOSED_MESSAGE);
     }
@@ -135,7 +136,9 @@ export class AutoToolChat implements ChatInterface {
 
       while (iteration < recurringToolCallLimit) {
         iteration++;
-        const responseMsg = await conversation.sendMessage(currentMessage);
+        const responseMsg = options !== undefined ?
+            await conversation.sendMessage(currentMessage, options) :
+            await conversation.sendMessage(currentMessage);
 
         if (responseMsg.tool_calls && responseMsg.tool_calls.length > 0) {
           const toolResponses =
@@ -163,7 +166,9 @@ export class AutoToolChat implements ChatInterface {
    * Cancelling the returned stream calls `cancel()`, which leaves this
    * `AutoToolChat` unusable afterwards (see `cancel()`).
    */
-  sendMessageStream(message: MessageLike): ReadableStream<Message> {
+  sendMessageStream(
+      message: MessageLike,
+      options?: SendMessageOptions): ReadableStream<Message> {
     if (this.isClosed) {
       throw new Error(CLOSED_MESSAGE);
     }
@@ -195,7 +200,9 @@ export class AutoToolChat implements ChatInterface {
 
           try {
             const conversation = await this.getConversation();
-            const stream = conversation.sendMessageStream(currentMessage);
+            const stream = options !== undefined ?
+                conversation.sendMessageStream(currentMessage, options) :
+                conversation.sendMessageStream(currentMessage);
 
             for await (const chunk of stream) {
               if (isStreamCancelled || this.isCancelled) {
@@ -259,8 +266,12 @@ export class AutoToolChat implements ChatInterface {
    * @deprecated Use {@link sendMessageStream} instead. This alias will be
    *     removed in a future release.
    */
-  sendMessageStreaming(message: MessageLike): ReadableStream<Message> {
-    return this.sendMessageStream(message);
+  sendMessageStreaming(
+      message: MessageLike,
+      options?: SendMessageOptions): ReadableStream<Message> {
+    return options !== undefined ?
+        this.sendMessageStream(message, options) :
+        this.sendMessageStream(message);
   }
 
   /**
