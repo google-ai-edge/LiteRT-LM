@@ -693,6 +693,16 @@ absl::StatusOr<DecodeConfig> Conversation::CreateDecodeConfig(
           auto end_token_ids,
           engine_.GetTokenizer().TextToTokenIds(thinking_channel->end));
       decode_config.SetThinkingEndTokenIds(std::move(end_token_ids));
+      absl::string_view empty_body_end =
+          GetEmptyBodyChannelEnd(*thinking_channel);
+      if (!empty_body_end.empty()) {
+        ABSL_ASSIGN_OR_RETURN(
+            auto empty_body_end_token_ids,
+            const_cast<Tokenizer&>(engine_.GetTokenizer())
+                .TextToTokenIds(empty_body_end));
+        decode_config.SetThinkingEmptyBodyEndTokenIds(
+            std::move(empty_body_end_token_ids));
+      }
     }
   } else {
     // If the prompt already opened a channel, e.g. Gemma 4's thought channel
@@ -717,6 +727,15 @@ absl::StatusOr<DecodeConfig> Conversation::CreateDecodeConfig(
           auto end_token_ids,
           engine_.GetTokenizer().TextToTokenIds(open_channel->end));
       decode_config.SetThinkingEndTokenIds(std::move(end_token_ids));
+      absl::string_view empty_body_end = GetEmptyBodyChannelEnd(*open_channel);
+      if (!empty_body_end.empty()) {
+        ABSL_ASSIGN_OR_RETURN(
+            auto empty_body_end_token_ids,
+            const_cast<Tokenizer&>(engine_.GetTokenizer())
+                .TextToTokenIds(empty_body_end));
+        decode_config.SetThinkingEmptyBodyEndTokenIds(
+            std::move(empty_body_end_token_ids));
+      }
     } else {
       decode_config.SetThinkingTokenBudget(0);
     }

@@ -61,6 +61,12 @@ class ThinkingBudgetConstraint : public Constraint {
     // model.
     int natural_end_match_index = 0;
 
+    // Current match progress of `empty_body_end_token_ids_` at the very start
+    // of a thinking phase (e.g. `</think>` immediately after `<think>\n` when
+    // `end_token_ids_` is `\n</think>`), or -1 once a non-matching thought
+    // token is generated or no empty-body end sequence is configured.
+    int empty_body_end_match_index = 0;
+
     // Index of the start delimiter token we are currently matching,
     // or -1 if we are not matching or have finished matching.
     int matching_start_index = 0;
@@ -74,13 +80,18 @@ class ThinkingBudgetConstraint : public Constraint {
   // `budget` is the maximum number of thinking tokens allowed. A value of 0
   // forces `end_token_ids` as soon as thinking starts, and a negative value
   // means unlimited.
+  // `empty_body_end_token_ids`, when non-empty, is an alternative end sequence
+  // accepted only at the very start of the thinking phase (e.g. `</think>`
+  // right after `<think>\n` when `end_token_ids` is `\n</think>`).
   ThinkingBudgetConstraint(Constraint* absl_nullable user_constraint,
                            int budget, std::vector<int> start_token_ids,
-                           std::vector<int> end_token_ids, int vocab_size)
+                           std::vector<int> end_token_ids, int vocab_size,
+                           std::vector<int> empty_body_end_token_ids = {})
       : user_constraint_(user_constraint),
         budget_(budget),
         start_token_ids_(std::move(start_token_ids)),
         end_token_ids_(std::move(end_token_ids)),
+        empty_body_end_token_ids_(std::move(empty_body_end_token_ids)),
         vocab_size_(vocab_size) {}
 
   std::unique_ptr<Constraint::State> Start() const override;
@@ -109,6 +120,7 @@ class ThinkingBudgetConstraint : public Constraint {
   const int budget_;
   const std::vector<int> start_token_ids_;
   const std::vector<int> end_token_ids_;
+  const std::vector<int> empty_body_end_token_ids_;
   const int vocab_size_;
 };
 

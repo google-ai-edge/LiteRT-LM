@@ -69,7 +69,8 @@ absl::StatusOr<Responses> Decode(
     const std::vector<int>& thinking_end_token_ids = {},
     const std::vector<int>& thinking_start_token_ids = {},
     const SpeculativeDecodingConfig& speculative_decoding_config = {},
-    absl::Span<const int> draft_token_ids = {});
+    absl::Span<const int> draft_token_ids = {},
+    const std::vector<int>& thinking_empty_body_end_token_ids = {});
 
 absl::StatusOr<Responses> Score(
     LlmExecutor& executor, Tokenizer& tokenizer,

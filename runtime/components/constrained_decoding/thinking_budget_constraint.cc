@@ -103,6 +103,8 @@ std::unique_ptr<Constraint::State> ThinkingBudgetConstraint::Start() const {
     }
   }
   state->natural_end_match_index = 0;
+  state->empty_body_end_match_index =
+      empty_body_end_token_ids_.empty() ? -1 : 0;
   state->forced_end_token_index = -1;
   // If thinking is prefilled and the budget is 0, force the end sequence
   // immediately.
@@ -135,6 +137,7 @@ ThinkingBudgetConstraint::ComputeNext(const Constraint::State& state,
   next_s->thinking_token_count = s.thinking_token_count;
   next_s->in_thinking = s.in_thinking;
   next_s->forced_end_token_index = s.forced_end_token_index;
+  next_s->empty_body_end_match_index = s.empty_body_end_match_index;
   next_s->matching_start_index = s.matching_start_index;
 
   // We are in content phase if we are not thinking and not matching start
@@ -315,6 +318,25 @@ bool ThinkingBudgetConstraint::ProcessStartMatching(ThinkingState& state,
 void ThinkingBudgetConstraint::ProcessNaturalEnd(ThinkingState& state,
                                                  int& natural_end_match_index,
                                                  int token) const {
+  // Check if the model immediately closes an empty thinking block using the
+  // shared-newline end sequence (e.g. `</think>` right after `<think>\n`).
+  if (state.empty_body_end_match_index >= 0) {
+    if (token == empty_body_end_token_ids_[state.empty_body_end_match_index]) {
+      state.empty_body_end_match_index++;
+      if (state.empty_body_end_match_index >=
+          static_cast<int>(empty_body_end_token_ids_.size())) {
+        state.in_thinking = false;
+        natural_end_match_index = 0;
+        state.empty_body_end_match_index = -1;
+        return;
+      }
+    } else {
+      // A non-matching token means the thinking body is non-empty; disable
+      // empty-body end matching for the remainder of this thinking phase.
+      state.empty_body_end_match_index = -1;
+    }
+  }
+
   // Track if the model naturally generates the end-of-thinking sequence.
   if (token == end_token_ids_[natural_end_match_index]) {
     natural_end_match_index++;
@@ -322,6 +344,7 @@ void ThinkingBudgetConstraint::ProcessNaturalEnd(ThinkingState& state,
       // Naturally reached the end of thinking.
       state.in_thinking = false;
       natural_end_match_index = 0;
+      state.empty_body_end_match_index = -1;
     }
   } else if (token == end_token_ids_[0]) {
     // Restart matching from the first end token if we got a partial match

@@ -876,6 +876,102 @@ TEST_F(InternalCallbackChannelTest, OpenChannelAtStartWithEndTag) {
                                    TextMessage(" world")));
 }
 
+TEST_F(InternalCallbackChannelTest,
+       EmptyChannelSharedNewlineStreamingSplitChunks) {
+  auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+  Message final_message;
+  bool final_done = false;
+  auto complete_message_callback = [&](const Message& message) {
+    final_message = message;
+    final_done = true;
+  };
+  std::vector<Channel> qwen_channels = {{"thought", "<think>\n", "\n</think>"}};
+
+  auto callback = CreateInternalCallback(
+      *model_data_processor_, processor_args_, qwen_channels,
+      std::move(user_callback), /*cancel_callback=*/nullptr,
+      std::move(complete_message_callback));
+
+  callback(Responses(TaskState::kProcessing, {"<think>\n"}));
+  callback(Responses(TaskState::kProcessing, {"</"}));
+  callback(Responses(TaskState::kProcessing, {"think>"}));
+  callback(Responses(TaskState::kProcessing, {"\n\nTokyo"}));
+  callback(Responses(TaskState::kDone));
+
+  EXPECT_THAT(output_, ElementsAre(TextMessage("\n\nTokyo")));
+  EXPECT_TRUE(final_done);
+  EXPECT_EQ(final_message["content"][0]["text"], "\n\nTokyo");
+  EXPECT_EQ(final_message["channels"]["thought"], "");
+}
+
+TEST_F(InternalCallbackChannelTest, EmptyChannelSharedNewlineOpenAtStart) {
+  auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+  Message final_message;
+  bool final_done = false;
+  auto complete_message_callback = [&](const Message& message) {
+    final_message = message;
+    final_done = true;
+  };
+  std::vector<Channel> qwen_channels = {{"thought", "<think>\n", "\n</think>"}};
+
+  auto callback = CreateInternalCallback(
+      *model_data_processor_, processor_args_, qwen_channels,
+      std::move(user_callback), /*cancel_callback=*/nullptr,
+      std::move(complete_message_callback), /*open_channel_name=*/"thought");
+
+  callback(Responses(TaskState::kProcessing, {"</"}));
+  callback(Responses(TaskState::kProcessing, {"think>\n\nTokyo"}));
+  callback(Responses(TaskState::kDone));
+
+  EXPECT_THAT(output_, ElementsAre(TextMessage("\n\nTokyo")));
+  EXPECT_TRUE(final_done);
+  EXPECT_EQ(final_message["content"][0]["text"], "\n\nTokyo");
+  EXPECT_EQ(final_message["channels"]["thought"], "");
+}
+
+TEST_F(InternalCallbackChannelTest,
+       SharedNewlinePartialPrefixThenThoughtContent) {
+  auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+  std::vector<Channel> qwen_channels = {{"thought", "<think>\n", "\n</think>"}};
+
+  auto callback = CreateInternalCallback(
+      *model_data_processor_, processor_args_, qwen_channels,
+      std::move(user_callback));
+
+  callback(Responses(TaskState::kProcessing, {"<think>\n"}));
+  callback(Responses(TaskState::kProcessing, {"</"}));
+  callback(Responses(TaskState::kProcessing, {"not_end\n</think>\n\nHi"}));
+  callback(Responses(TaskState::kDone));
+
+  EXPECT_THAT(output_, ElementsAre(ChannelMessage("</not_end", "thought"),
+                                   TextMessage("\n\nHi")));
+}
+
+TEST_F(InternalCallbackChannelTest, SharedNewlinePartialPrefixThenDone) {
+  auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+  Message final_message;
+  bool final_done = false;
+  auto complete_message_callback = [&](const Message& message) {
+    final_message = message;
+    final_done = true;
+  };
+  std::vector<Channel> qwen_channels = {{"thought", "<think>\n", "\n</think>"}};
+
+  auto callback = CreateInternalCallback(
+      *model_data_processor_, processor_args_, qwen_channels,
+      std::move(user_callback), /*cancel_callback=*/nullptr,
+      std::move(complete_message_callback));
+
+  callback(Responses(TaskState::kProcessing, {"<think>\n"}));
+  callback(Responses(TaskState::kProcessing, {"</"}));
+  callback(Responses(TaskState::kDone));
+
+  EXPECT_THAT(output_, ElementsAre(ChannelMessage("</", "thought")));
+  EXPECT_TRUE(final_done);
+  EXPECT_EQ(final_message["channels"]["thought"], "</");
+  EXPECT_EQ(final_message["reasoning_content"], "</");
+}
+
 TEST_F(InternalCallbackChannelTest, CustomReasoningChannelName) {
   auto user_callback = CreateUserMessageCallback(output_, done_, status_);
   Message final_message;

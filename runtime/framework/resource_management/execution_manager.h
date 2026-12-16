@@ -219,7 +219,8 @@ class ExecutionManager {
       std::optional<int> thinking_token_budget = std::nullopt,
       std::vector<int> thinking_start_token_ids = {},
       std::vector<int> thinking_end_token_ids = {},
-      std::vector<int> draft_token_ids = {}) = 0;
+      std::vector<int> draft_token_ids = {},
+      std::vector<int> thinking_empty_body_end_token_ids = {}) = 0;
 
   // Adds a decode task to the execution manager with the maximum output tokens
   // set to infinity.

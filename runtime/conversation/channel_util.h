@@ -69,6 +69,14 @@ void InsertChannelContentIntoMessage(
 std::optional<std::string> GetOpenChannelName(
     absl::string_view text, const std::vector<Channel>& channels);
 
+// If `channel.start` ends with '\n' and `channel.end` starts with '\n' (with
+// `channel.end.size() > 1`), returns `channel.end` without its leading '\n'
+// (e.g. "</think>" for start="<think>\n", end="\n</think>"). This allows an
+// empty channel body with a single shared newline (e.g. "<think>\n</think>")
+// to close immediately after `channel.start`. Otherwise returns an empty view.
+// The returned view points into `channel.end` and must not outlive `channel`.
+absl::string_view GetEmptyBodyChannelEnd(const Channel& channel);
+
 }  // namespace litert::lm
 
 #endif  // THIRD_PARTY_ODML_LITERT_LM_RUNTIME_CONVERSATION_CHANNEL_UTIL_H_

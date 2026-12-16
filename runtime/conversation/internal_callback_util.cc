@@ -366,6 +366,7 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
   StreamChannelKind initial_active_channel_kind =
       StreamChannelKind::kCustomChannel;
   std::string initial_active_channel_end;
+  std::string initial_active_channel_empty_body_end;
   std::string initial_active_channel_name;
 
   if (open_channel_name.has_value()) {
@@ -377,6 +378,8 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
     if (open_channel_it != custom_channels.end()) {
       initial_inside_channel = true;
       initial_active_channel_end = open_channel_it->end;
+      initial_active_channel_empty_body_end =
+          std::string(GetEmptyBodyChannelEnd(*open_channel_it));
       initial_active_channel_name = open_channel_it->channel_name;
     }
   }
@@ -390,6 +393,8 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
           channels = custom_channels, inside_channel = initial_inside_channel,
           active_channel_kind = initial_active_channel_kind,
           active_channel_end = std::move(initial_active_channel_end),
+          active_channel_empty_body_end =
+              std::move(initial_active_channel_empty_body_end),
           active_channel_start_pos = size_t(0),
           active_channel_start_size = size_t(0),
           active_channel_name = std::move(initial_active_channel_name),
@@ -515,6 +520,10 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
             inside_channel = true;
             active_channel_kind = next_channel->kind;
             active_channel_end = next_channel->channel.end;
+            active_channel_empty_body_end =
+                active_channel_kind == StreamChannelKind::kCustomChannel
+                    ? std::string(GetEmptyBodyChannelEnd(next_channel->channel))
+                    : std::string();
             active_channel_start_pos = channel_start_pos;
             active_channel_start_size = next_channel->channel.start.size();
             active_channel_name = next_channel->channel.channel_name;
@@ -567,10 +576,29 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateInternalCallback(
         }
 
         if (inside_channel) {
+          const size_t body_start =
+              active_channel_start_pos + active_channel_start_size;
+          // Handle an empty channel body that shares a newline between start
+          // and end delimiters (e.g. "<think>\n</think>" for start="<think>\n"
+          // and end="\n</think>").
+          if (active_channel_kind == StreamChannelKind::kCustomChannel &&
+              cursor == body_start && !active_channel_empty_body_end.empty()) {
+            const absl::string_view body =
+                absl::string_view(accumulated_response_text).substr(body_start);
+            if (absl::StartsWith(body, active_channel_empty_body_end)) {
+              cursor = body_start + active_channel_empty_body_end.size();
+              inside_channel = false;
+              continue;
+            }
+            if (body.size() < active_channel_empty_body_end.size() &&
+                absl::StartsWith(active_channel_empty_body_end, body)) {
+              break;
+            }
+          }
+
           // Look for channel end.
-          size_t search_start =
-              std::max(static_cast<size_t>(cursor),
-                       active_channel_start_pos + active_channel_start_size);
+          size_t search_start = std::max(static_cast<size_t>(cursor),
+                                         body_start);
           size_t end_pos =
               accumulated_response_text.find(active_channel_end, search_start);
 

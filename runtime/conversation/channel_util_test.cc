@@ -316,5 +316,63 @@ TEST(GetOpenChannelNameTest, ClosedChannelAfterOpenChannel) {
   EXPECT_THAT(*open_channel, Eq("thought"));
 }
 
+TEST(ExtractChannelContentTest, EmptyChannelSharedNewline) {
+  std::vector<Channel> channels = {{"thought", "<think>\n", "\n</think>"}};
+  Responses responses(TaskState::kProcessing, {"<think>\n</think>\n\nTokyo"});
+  auto channel_content = ExtractChannelContent(channels, responses);
+  ASSERT_OK(channel_content);
+  EXPECT_THAT(*channel_content,
+              UnorderedElementsAre(
+                  std::pair<const std::string, std::string>("thought", "")));
+  EXPECT_THAT(responses.GetTexts()[0], Eq("\n\nTokyo"));
+}
+
+TEST(ExtractChannelContentTest, EmptyChannelSharedNewlineThenNonEmpty) {
+  std::vector<Channel> channels = {{"thought", "<think>\n", "\n</think>"}};
+  Responses responses(TaskState::kProcessing,
+                      {"<think>\n</think> A <think>\nreal\n</think> B"});
+  auto channel_content = ExtractChannelContent(channels, responses);
+  ASSERT_OK(channel_content);
+  EXPECT_THAT(*channel_content,
+              UnorderedElementsAre(std::pair<const std::string, std::string>(
+                  "thought", "real")));
+  EXPECT_THAT(responses.GetTexts()[0], Eq(" A  B"));
+}
+
+TEST(ExtractChannelContentTest, NonEmptyThenEmptyChannelSharedNewline) {
+  std::vector<Channel> channels = {{"thought", "<think>\n", "\n</think>"}};
+  Responses responses(TaskState::kProcessing,
+                      {"<think>\nreal\n</think> A <think>\n</think> B"});
+  auto channel_content = ExtractChannelContent(channels, responses);
+  ASSERT_OK(channel_content);
+  EXPECT_THAT(*channel_content,
+              UnorderedElementsAre(std::pair<const std::string, std::string>(
+                  "thought", "real")));
+  EXPECT_THAT(responses.GetTexts()[0], Eq(" A  B"));
+}
+
+TEST(ExtractChannelContentTest, OpenChannelEmptySharedNewline) {
+  std::vector<Channel> channels = {{"thought", "<think>\n", "\n</think>"}};
+  Responses responses(TaskState::kProcessing, {"</think>\n\nTokyo"});
+  auto channel_content = ExtractChannelContent(channels, responses, "thought");
+  ASSERT_OK(channel_content);
+  EXPECT_THAT(*channel_content,
+              UnorderedElementsAre(
+                  std::pair<const std::string, std::string>("thought", "")));
+  EXPECT_THAT(responses.GetTexts()[0], Eq("\n\nTokyo"));
+}
+
+TEST(GetOpenChannelNameTest, EmptyChannelSharedNewlineIsClosed) {
+  std::vector<Channel> channels = {{"thought", "<think>\n", "\n</think>"}};
+  EXPECT_FALSE(
+      GetOpenChannelName("<|im_start|>assistant\n<think>\n</think>\n\nTokyo",
+                         channels)
+          .has_value());
+  auto open_channel =
+      GetOpenChannelName("<|im_start|>assistant\n<think>\n", channels);
+  ASSERT_TRUE(open_channel.has_value());
+  EXPECT_THAT(*open_channel, Eq("thought"));
+}
+
 }  // namespace
 }  // namespace litert::lm

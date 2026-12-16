@@ -3136,7 +3136,8 @@ class TimeoutExecutionManager : public ExecutionManager {
       int max_output_tokens, std::optional<int> thinking_token_budget,
       std::vector<int> thinking_start_token_ids,
       std::vector<int> thinking_end_token_ids,
-      std::vector<int> draft_token_ids) override {
+      std::vector<int> draft_token_ids,
+      std::vector<int> thinking_empty_body_end_token_ids) override {
     stored_callback_ = std::move(callback);
     return absl::OkStatus();
   }

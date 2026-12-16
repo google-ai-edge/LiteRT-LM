@@ -456,6 +456,21 @@ class DecodeConfig {
     return thinking_end_token_ids_;
   }
 
+  // Sets alternative end-of-thinking token IDs accepted only at the very start
+  // of a thinking phase when the start and end delimiters share a newline
+  // (e.g. `</think>` right after `<think>\n` for end `\n</think>`).
+  void SetThinkingEmptyBodyEndTokenIds(
+      std::vector<int> thinking_empty_body_end_token_ids) {
+    thinking_empty_body_end_token_ids_ =
+        std::move(thinking_empty_body_end_token_ids);
+  }
+
+  // Returns the alternative end-of-thinking token IDs for empty thinking
+  // blocks, if any.
+  const std::vector<int>& GetThinkingEmptyBodyEndTokenIds() const {
+    return thinking_empty_body_end_token_ids_;
+  }
+
   // Sets draft token IDs that the decoding verifies first, for example the
   // previous interim transcript of a streaming speech recognizer. Instead of
   // decoding these tokens one by one, the runtime runs them through the model
@@ -486,6 +501,7 @@ class DecodeConfig {
   std::optional<int> thinking_token_budget_ = std::nullopt;
   std::vector<int> thinking_start_token_ids_;
   std::vector<int> thinking_end_token_ids_;
+  std::vector<int> thinking_empty_body_end_token_ids_;
   std::vector<int> draft_token_ids_;
 };
 

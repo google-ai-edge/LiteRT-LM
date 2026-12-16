@@ -502,5 +502,97 @@ TEST(ThinkingBudgetConstraintTest,
   EXPECT_TRUE(bitmap->Get(99));
 }
 
+TEST(ThinkingBudgetConstraintTest, TestEmptyBodyEndAfterDecodedStart) {
+  // Simulates Qwen3: start="<think>\n" ({10, 11}), end="\n</think>" ({11, 12}),
+  // empty_body_end="</think>" ({12}).
+  FakeConstraint user_constraint({20, 21, 22, 1}, 100);
+  ThinkingBudgetConstraint constraint(&user_constraint, /*budget=*/2,
+                                      /*start_token_ids=*/{10, 11},
+                                      /*end_token_ids=*/{11, 12},
+                                      /*vocab_size=*/100,
+                                      /*empty_body_end_token_ids=*/{12});
+
+  auto state = constraint.Start();
+  ASSERT_OK_AND_ASSIGN(state, constraint.ComputeNext(*state, 10));
+  ASSERT_OK_AND_ASSIGN(state, constraint.ComputeNext(*state, 11));
+  auto* s = static_cast<ThinkingBudgetConstraint::ThinkingState*>(state.get());
+  EXPECT_TRUE(s->in_thinking);
+
+  // Immediately emit `</think>` (12) without a second `\n` (11).
+  ASSERT_OK_AND_ASSIGN(state, constraint.ComputeNext(*state, 12));
+  s = static_cast<ThinkingBudgetConstraint::ThinkingState*>(state.get());
+  EXPECT_FALSE(s->in_thinking);
+  EXPECT_EQ(s->forced_end_token_index, -1);
+
+  // User constraint is now active and stays active even past budget=2.
+  EXPECT_THAT(AllowedTokens(constraint, *state), ElementsAre(20));
+  ASSERT_OK_AND_ASSIGN(state, constraint.ComputeNext(*state, 20));
+  EXPECT_THAT(AllowedTokens(constraint, *state), ElementsAre(21));
+  ASSERT_OK_AND_ASSIGN(state, constraint.ComputeNext(*state, 21));
+  EXPECT_THAT(AllowedTokens(constraint, *state), ElementsAre(22));
+  ASSERT_OK_AND_ASSIGN(state, constraint.ComputeNext(*state, 22));
+  EXPECT_THAT(AllowedTokens(constraint, *state), ElementsAre(1));
+  ASSERT_OK_AND_ASSIGN(state, constraint.ComputeNext(*state, 1));
+  EXPECT_TRUE(constraint.IsEnded(*state));
+}
+
+TEST(ThinkingBudgetConstraintTest, TestEmptyBodyEndAfterPrefilledStart) {
+  // Simulates Qwen3.5 / MiniCPM5 where `<think>\n` is prefilled in the prompt.
+  FakeConstraint user_constraint({20, 21, 1}, 100);
+  ThinkingBudgetConstraint constraint(&user_constraint, /*budget=*/2,
+                                      /*start_token_ids=*/{},
+                                      /*end_token_ids=*/{11, 12},
+                                      /*vocab_size=*/100,
+                                      /*empty_body_end_token_ids=*/{12});
+
+  auto state = constraint.Start();
+  auto* s = static_cast<ThinkingBudgetConstraint::ThinkingState*>(state.get());
+  EXPECT_TRUE(s->in_thinking);
+
+  ASSERT_OK_AND_ASSIGN(state, constraint.ComputeNext(*state, 12));
+  s = static_cast<ThinkingBudgetConstraint::ThinkingState*>(state.get());
+  EXPECT_FALSE(s->in_thinking);
+  EXPECT_THAT(AllowedTokens(constraint, *state), ElementsAre(20));
+}
+
+TEST(ThinkingBudgetConstraintTest, TestEmptyBodyEndDisabledAfterThoughtToken) {
+  ThinkingBudgetConstraint constraint(nullptr, /*budget=*/5,
+                                      /*start_token_ids=*/{},
+                                      /*end_token_ids=*/{11, 12},
+                                      /*vocab_size=*/100,
+                                      /*empty_body_end_token_ids=*/{12});
+
+  auto state = constraint.Start();
+  // Emit a regular thought token; empty-body end should now be disabled.
+  ASSERT_OK_AND_ASSIGN(state, constraint.ComputeNext(*state, 50));
+  // Bare `</think>` (12) without leading `\n` (11) must not end thinking.
+  ASSERT_OK_AND_ASSIGN(state, constraint.ComputeNext(*state, 12));
+  auto* s = static_cast<ThinkingBudgetConstraint::ThinkingState*>(state.get());
+  EXPECT_TRUE(s->in_thinking);
+
+  // Full `\n</think>` ({11, 12}) ends thinking normally.
+  ASSERT_OK_AND_ASSIGN(state, constraint.ComputeNext(*state, 11));
+  ASSERT_OK_AND_ASSIGN(state, constraint.ComputeNext(*state, 12));
+  s = static_cast<ThinkingBudgetConstraint::ThinkingState*>(state.get());
+  EXPECT_FALSE(s->in_thinking);
+}
+
+TEST(ThinkingBudgetConstraintTest,
+     TestDoubleNewlineEmptyThoughtStillWorksWithEmptyBodyEnd) {
+  ThinkingBudgetConstraint constraint(nullptr, /*budget=*/5,
+                                      /*start_token_ids=*/{10, 11},
+                                      /*end_token_ids=*/{11, 12},
+                                      /*vocab_size=*/100,
+                                      /*empty_body_end_token_ids=*/{12});
+
+  auto state = constraint.Start();
+  ASSERT_OK_AND_ASSIGN(state, constraint.ComputeNext(*state, 10));
+  ASSERT_OK_AND_ASSIGN(state, constraint.ComputeNext(*state, 11));
+  ASSERT_OK_AND_ASSIGN(state, constraint.ComputeNext(*state, 11));
+  ASSERT_OK_AND_ASSIGN(state, constraint.ComputeNext(*state, 12));
+  auto* s = static_cast<ThinkingBudgetConstraint::ThinkingState*>(state.get());
+  EXPECT_FALSE(s->in_thinking);
+}
+
 }  // namespace
 }  // namespace litert::lm

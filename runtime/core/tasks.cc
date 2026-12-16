@@ -776,7 +776,8 @@ absl::StatusOr<Responses> Decode(
     const std::vector<int>& thinking_end_token_ids,
     const std::vector<int>& thinking_start_token_ids,
     const SpeculativeDecodingConfig& speculative_decoding_config,
-    absl::Span<const int> draft_token_ids) {
+    absl::Span<const int> draft_token_ids,
+    const std::vector<int>& thinking_empty_body_end_token_ids) {
   const bool is_streaming = callback != nullptr;
   const bool is_custom_sampling = sampler != nullptr;
   if (!draft_token_ids.empty()) {
@@ -865,7 +866,8 @@ absl::StatusOr<Responses> Decode(
     } else {
       thinking_budget_constraint = std::make_unique<ThinkingBudgetConstraint>(
           constraint, *thinking_token_budget, thinking_start_token_ids,
-          thinking_end_token_ids, tokenizer.GetTokens().size());
+          thinking_end_token_ids, tokenizer.GetTokens().size(),
+          thinking_empty_body_end_token_ids);
       constraint = thinking_budget_constraint.get();
     }
   }

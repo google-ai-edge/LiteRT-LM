@@ -374,7 +374,8 @@ absl::StatusOr<std::unique_ptr<TaskController>> SessionAdvanced::RunDecodeAsync(
       decode_config.GetThinkingTokenBudget(),
       decode_config.GetThinkingStartTokenIds(),
       decode_config.GetThinkingEndTokenIds(),
-      decode_config.GetDraftTokenIds()));
+      decode_config.GetDraftTokenIds(),
+      decode_config.GetThinkingEmptyBodyEndTokenIds()));
 
   last_task_ids_ = {task_id};
 

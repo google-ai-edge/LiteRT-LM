@@ -5584,6 +5584,8 @@ TEST_P(ConversationTest, SendMessageClosesChannelOpenedByPromptFirst) {
 
   ASSERT_OK_AND_ASSIGN(std::vector<int> expected_end_token_ids,
                        tokenizer_->TextToTokenIds("\n</think>"));
+  ASSERT_OK_AND_ASSIGN(std::vector<int> expected_empty_body_end_token_ids,
+                       tokenizer_->TextToTokenIds("</think>"));
   // Without constrained decoding, nothing changes.
   testing::Matcher<const DecodeConfig&> decode_config_matcher =
       testing::Property(&DecodeConfig::GetThinkingTokenBudget,
@@ -5595,7 +5597,9 @@ TEST_P(ConversationTest, SendMessageClosesChannelOpenedByPromptFirst) {
         testing::Property(&DecodeConfig::GetThinkingStartTokenIds,
                           testing::Eq(std::vector<int>{})),
         testing::Property(&DecodeConfig::GetThinkingEndTokenIds,
-                          testing::Eq(expected_end_token_ids)));
+                          testing::Eq(expected_end_token_ids)),
+        testing::Property(&DecodeConfig::GetThinkingEmptyBodyEndTokenIds,
+                          testing::Eq(expected_empty_body_end_token_ids)));
   }
   EXPECT_CALL(*mock_session_ptr,
               RunDecodeAsync(testing::_, decode_config_matcher))

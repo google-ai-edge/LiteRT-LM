@@ -55,7 +55,13 @@ ExtractChannelContent(const std::vector<Channel>& channels,
     for (const auto& channel : channels) {
       std::string escaped_start = RE2::QuoteMeta(channel.start);
       std::string escaped_end = RE2::QuoteMeta(channel.end);
-      RE2 re("(?s)(.*?)" + escaped_start + "(.*?)(" + escaped_end + "|$)");
+      absl::string_view empty_body_end = GetEmptyBodyChannelEnd(channel);
+      std::string body_pattern =
+          empty_body_end.empty()
+              ? "(.*?)(" + escaped_end + "|$)"
+              : "(?:" + RE2::QuoteMeta(empty_body_end) + "|(.*?)(" +
+                    escaped_end + "|$))";
+      RE2 re("(?s)(.*?)" + escaped_start + body_pattern);
 
       std::string channel_content;
       std::string new_content;
@@ -67,7 +73,7 @@ ExtractChannelContent(const std::vector<Channel>& channels,
       bool matched = false;
       if (open_channel_name.has_value() &&
           *open_channel_name == channel.channel_name) {
-        RE2 first_re("(?s)(.*?)(" + escaped_end + "|$)");
+        RE2 first_re("(?s)" + body_pattern);
         if (RE2::Consume(&remaining_content, first_re, &text_inside,
                          &end_match)) {
           channel_content += text_inside;
@@ -168,6 +174,14 @@ std::optional<std::string> GetOpenChannelName(
   }
 
   return open_channel_name;
+}
+
+absl::string_view GetEmptyBodyChannelEnd(const Channel& channel) {
+  if (!channel.start.empty() && channel.start.back() == '\n' &&
+      channel.end.size() > 1 && channel.end.front() == '\n') {
+    return absl::string_view(channel.end).substr(1);
+  }
+  return {};
 }
 
 }  // namespace litert::lm
