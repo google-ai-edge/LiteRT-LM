@@ -31,6 +31,8 @@ from ._ffi import create_checked
 from ._ffi import create_optional_checked
 from ._ffi import get_checked
 from ._ffi import KvCacheType
+from ._ffi import LiteRtLmError
+from ._ffi import StatusCode
 from ._messages import Message
 from .conversation import Conversation
 from .session import Session
@@ -363,6 +365,12 @@ class Engine(interfaces.AbstractEngine):
   def __exit__(self, exc_type, exc_val, exc_tb):
     self.close()
 
+  def _check_open(self) -> None:
+    if not self._engine_ptr:
+      raise LiteRtLmError(
+          "Engine is closed.", status_code=StatusCode.FAILED_PRECONDITION
+      )
+
   def create_conversation(
       self,
       *,
@@ -396,6 +404,7 @@ class Engine(interfaces.AbstractEngine):
       ) = None,
   ) -> Conversation:
     warn_enable_speculative_decoding_deprecated(enable_speculative_decoding)
+    self._check_open()
     session_config = self._create_session_config(
         sampler_config=sampler_config,
         max_output_tokens=max_output_tokens,
@@ -562,6 +571,7 @@ class Engine(interfaces.AbstractEngine):
       ) = None,
   ) -> Session:
     warn_enable_speculative_decoding_deprecated(enable_speculative_decoding)
+    self._check_open()
     session_config = self._create_session_config(
         apply_prompt_template=apply_prompt_template,
         sampler_config=sampler_config,
@@ -686,6 +696,7 @@ class Engine(interfaces.AbstractEngine):
 
   @property
   def bos_token_id(self) -> int | None:
+    self._check_open()
     u_ptr = create_optional_checked(
         self._lib, "litert_lm_engine_get_start_token", self._engine_ptr
     )
@@ -703,6 +714,7 @@ class Engine(interfaces.AbstractEngine):
 
   @property
   def eos_token_ids(self) -> list[list[int]]:
+    self._check_open()
     unions_ptr = create_optional_checked(
         self._lib, "litert_lm_engine_get_stop_tokens", self._engine_ptr
     )
@@ -735,6 +747,7 @@ class Engine(interfaces.AbstractEngine):
       self._lib.litert_lm_token_unions_delete(unions_ptr)
 
   def tokenize(self, text: str) -> list[int]:
+    self._check_open()
     res_ptr = create_checked(
         self._lib, "litert_lm_engine_tokenize", self._engine_ptr, text
     )
@@ -756,6 +769,7 @@ class Engine(interfaces.AbstractEngine):
       self._lib.litert_lm_tokenize_result_delete(res_ptr)
 
   def detokenize(self, token_ids: list[int]) -> str:
+    self._check_open()
     num_tokens = len(token_ids)
     c_ids = (ctypes.c_int * num_tokens)(*token_ids)
 

@@ -238,7 +238,8 @@ class ModelInfo:
 
     Raises:
       FileNotFoundError: If the file does not exist.
-      RuntimeError: If the model info could not be loaded.
+      LiteRtLmError: If the model info could not be loaded, with the status
+        code of the failure.
     """
     model_path_str = os.fspath(model_path)
     if not os.path.exists(model_path_str):
@@ -250,9 +251,10 @@ class ModelInfo:
       self._handle = _ffi.create_checked(
           self._lib, "litert_lm_loaded_file_create", model_path_str
       )
-    except RuntimeError as e:
-      raise RuntimeError(
-          f"Failed to load model info for model: {model_path_str}: {e}"
+    except _ffi.LiteRtLmError as e:
+      raise _ffi.LiteRtLmError(
+          f"Failed to load model info for model: {model_path_str}: {e}",
+          status_code=e.status_code,
       ) from e
 
     self._llm = (
@@ -284,12 +286,14 @@ class ModelInfo:
     self.close()
 
   def _check_closed(self) -> None:
-    if not self._handle:
-      raise RuntimeError("ModelInfo object is closed")
+    self._get_active_handle()
 
   def _get_active_handle(self) -> int:
     if not self._handle:
-      raise RuntimeError("ModelInfo object is closed")
+      raise _ffi.LiteRtLmError(
+          "ModelInfo object is closed",
+          status_code=_ffi.StatusCode.FAILED_PRECONDITION,
+      )
     return self._handle
 
   @property

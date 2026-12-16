@@ -282,10 +282,16 @@ class EmbeddingEngineTest(parameterized.TestCase):
         model_path=self.model_path, backend=litert_lm.Backend.CPU()
     )
     engine.close()
-    with self.assertRaises(RuntimeError):
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
       engine.compute_embedding("'s")
-    with self.assertRaises(RuntimeError):
+    self.assertEqual(
+        cm.exception.status_code, litert_lm.StatusCode.FAILED_PRECONDITION
+    )
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
       engine.compute_embedding_batch(["'s"])
+    self.assertEqual(
+        cm.exception.status_code, litert_lm.StatusCode.FAILED_PRECONDITION
+    )
 
   @parameterized.named_parameters(
       ("single", False),

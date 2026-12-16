@@ -717,9 +717,13 @@ class ConversationToolCallLimitTest(absltest.TestCase):
     self._fake_send_message([_TOOL_CALL_RESPONSE] * 26)
 
     with self.assertRaisesRegex(
-        RuntimeError, "^Exceeded recurring tool call limit of 25$"
-    ):
+        litert_lm.LiteRtLmError, "^Exceeded recurring tool call limit of 25$"
+    ) as cm:
       self.conv.send_message("What's the weather?", tool_choice="required")
+
+    self.assertEqual(
+        cm.exception.status_code, litert_lm.StatusCode.RESOURCE_EXHAUSTED
+    )
 
     # The tools of the 26th round don't run, and only the caller's message is
     # sent with the tool choice.
@@ -743,13 +747,17 @@ class ConversationToolCallLimitTest(absltest.TestCase):
     self._fake_send_message_stream([_TOOL_CALL_RESPONSE] * 26)
 
     with self.assertRaisesRegex(
-        RuntimeError, "^Exceeded recurring tool call limit of 25$"
-    ):
+        litert_lm.LiteRtLmError, "^Exceeded recurring tool call limit of 25$"
+    ) as cm:
       list(
           self.conv.send_message_stream(
               "What's the weather?", tool_choice="required"
           )
       )
+
+    self.assertEqual(
+        cm.exception.status_code, litert_lm.StatusCode.RESOURCE_EXHAUSTED
+    )
 
     self.assertEqual(self.mock_tool.execute.call_count, 25)
     self.assertEqual(self._sent_tool_choices(), ["required"] + [None] * 25)

@@ -25,6 +25,8 @@ from ._ffi import check_status
 from ._ffi import create_checked
 from ._ffi import get_checked
 from ._ffi import InputDataType
+from ._ffi import is_context_limit_error
+from ._ffi import LiteRtLmError
 from ._ffi import read_stream_chunk_error
 from ._ffi import StatusCode
 from ._ffi import STREAM_CALLBACK_TYPE
@@ -61,6 +63,12 @@ class Session(interfaces.AbstractSession):
   def __exit__(self, exc_type, exc_val, exc_tb):
     self.close()
 
+  def _check_open(self) -> None:
+    if not self._ptr:
+      raise LiteRtLmError(
+          "Session is closed.", status_code=StatusCode.FAILED_PRECONDITION
+      )
+
   def clone(self) -> Session:
     """Clones the session, copying its state for independent use.
 
@@ -68,14 +76,15 @@ class Session(interfaces.AbstractSession):
         A new Session instance with the same KV cache state and configuration.
 
     Raises:
-        RuntimeError: If the session is closed or cloning fails.
+        LiteRtLmError: If the session is closed (`FAILED_PRECONDITION`) or
+          cloning fails.
     """
-    if not self._ptr:
-      raise RuntimeError("Session is closed.")
+    self._check_open()
     cloned_ptr = create_checked(self._lib, "litert_lm_session_clone", self._ptr)
     return Session(self._lib, cloned_ptr, engine=self._engine)
 
   def run_prefill(self, contents: list[str]) -> None:
+    self._check_open()
     num_inputs = len(contents)
     inputs = (ctypes.c_void_p * num_inputs)()
     created_inputs = []
@@ -101,12 +110,14 @@ class Session(interfaces.AbstractSession):
         self._lib.litert_lm_input_data_delete(input_ptr)
 
   def run_decode(self) -> interfaces.Responses:
+    self._check_open()
     resp_ptr = create_checked(
         self._lib, "litert_lm_session_run_decode", self._ptr
     )
     return self._wrap_responses(resp_ptr)
 
   def run_decode_stream(self) -> collections.abc.Iterator[interfaces.Responses]:
+    self._check_open()
     q = queue.Queue()
 
     def callback(unused_data, chunk_ptr):
@@ -144,8 +155,10 @@ class Session(interfaces.AbstractSession):
     while True:
       item = q.get()
       if isinstance(item, Exception):
-        err_msg = str(item)
-        if "CANCELLED" in err_msg or "Max number of tokens reached" in err_msg:
+        if (
+            isinstance(item, LiteRtLmError)
+            and item.status_code == StatusCode.CANCELLED
+        ) or is_context_limit_error(item):
           break
         raise item
       chunk, is_final = item
@@ -157,6 +170,7 @@ class Session(interfaces.AbstractSession):
   def run_text_scoring(
       self, target_text: list[str], store_token_lengths: bool = False
   ) -> interfaces.Responses:
+    self._check_open()
     num_targets = len(target_text)
     c_targets = (ctypes.c_char_p * num_targets)()
     for i, t in enumerate(target_text):
@@ -262,8 +276,7 @@ class Session(interfaces.AbstractSession):
 
   def get_benchmark_info(self) -> interfaces.BenchmarkInfo:
     """See base class."""
-    if not self._ptr:
-      raise RuntimeError("Session is closed.")
+    self._check_open()
     info_ptr = create_checked(
         self._lib, "litert_lm_session_get_benchmark_info", self._ptr
     )

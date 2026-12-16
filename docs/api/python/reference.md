@@ -53,7 +53,7 @@ not in a release yet.
 *   [`Engine`](#litert_lm.Engine): Engine wrapper for the LiteRT-LM C API.
 *   [`ExecutorStats`](#litert_lm.ExecutorStats): Executor stats of a turn, e.g. speculative decoding counters.
 *   [`ExperimentalFlags`](#litert_lm.ExperimentalFlags): Experimental flags for LiteRT-LM.
-*   [`LiteRtLmError`](#litert_lm.LiteRtLmError): Error raised when a LiteRT-LM C API or runtime operation fails.
+*   [`LiteRtLmError`](#litert_lm.LiteRtLmError): Error raised when a LiteRT-LM operation fails.
 *   [`LlmCapability`](#litert_lm.LlmCapability): Capabilities specific to Large Language Models (LLM).
 *   [`LoraConfig`](#litert_lm.LoraConfig): Configuration for LoRA weights.
 *   [`LoraRankConfig`](#litert_lm.LoraRankConfig): Configuration for LoRA ranks.
@@ -88,7 +88,7 @@ not in a release yet.
 *   [`LogSeverity`](#litert_lm.LogSeverity): Severity of native library logs, for `set_min_log_severity`.
 *   [`Role`](#litert_lm.Role): The role of the message in a conversation.
 *   [`SpeculativeDecodingMode`](#litert_lm.SpeculativeDecodingMode): How speculative decoding (e.g. MTP) is used during decode.
-*   [`StatusCode`](#litert_lm.StatusCode): Mirrors `LiteRtLmStatusCode` in c/error_reporter.h.
+*   [`StatusCode`](#litert_lm.StatusCode): Status code of a `LiteRtLmError`.
 
 <a id="litert_lm.set_min_log_severity"></a>
 
@@ -935,6 +935,24 @@ The rendered string.
 </td>
 </tr>
 
+</table>
+
+<table>
+<tr><th colspan="2">Raises</th></tr>
+
+<tr>
+<td>
+
+`LiteRtLmError`
+
+</td>
+<td>
+
+If the conversation is closed (`FAILED_PRECONDITION`)
+or rendering fails.
+
+</td>
+</tr>
 </table>
 
 <h4 id="litert_lm.AbstractConversation.send_message"><code>send_message</code></h4>
@@ -4126,12 +4144,13 @@ state, and configuration.
 <tr>
 <td>
 
-`RuntimeError`
+`LiteRtLmError`
 
 </td>
 <td>
 
-If the conversation is closed or cloning fails.
+If the conversation is closed (`FAILED_PRECONDITION`)
+or cloning fails.
 
 </td>
 </tr>
@@ -4211,6 +4230,24 @@ The rendered string.
 </td>
 </tr>
 
+</table>
+
+<table>
+<tr><th colspan="2">Raises</th></tr>
+
+<tr>
+<td>
+
+`LiteRtLmError`
+
+</td>
+<td>
+
+If the conversation is closed (`FAILED_PRECONDITION`)
+or rendering fails.
+
+</td>
+</tr>
 </table>
 
 <h4 id="litert_lm.Conversation.send_message"><code>send_message</code></h4>
@@ -5955,7 +5992,7 @@ gpu_enable_metal_residency_set<a id="litert_lm.ExperimentalFlags.gpu_enable_meta
 
 [View source on GitHub](https://github.com/google-ai-edge/LiteRT-LM/blob/main/python/litert_lm/_ffi.py)
 
-Error raised when a LiteRT-LM C API or runtime operation fails.
+Error raised when a LiteRT-LM operation fails.
 
 <pre>
 <code>litert_lm.LiteRtLmError(
@@ -5965,6 +6002,18 @@ Error raised when a LiteRT-LM C API or runtime operation fails.
 
 Inherits from `RuntimeError` for backwards compatibility with callers
 catching `RuntimeError`.
+
+Calls and streams (e.g. <a href="#litert_lm.Conversation.send_message_stream"><code>Conversation.send_message_stream</code></a>) raise it with the
+`StatusCode` of the failure. Failures of the runtime keep the code that it
+reports. Failures detected by the Python binding itself use:
+
+*   `FAILED_PRECONDITION`: the object (e.g. an `Engine`, `Conversation` or
+    `Session`) is used after `close()`.
+*   `RESOURCE_EXHAUSTED`: the model asked for more rounds of automatic tool
+    calls than allowed in one call.
+*   `INTERNAL`: the runtime returned an invalid result, e.g. a null handle.
+
+Invalid Python arguments still raise `ValueError` or `TypeError`.
 
 <table>
 <tr><th colspan="2"><h3>Attributes</h3></th></tr>
@@ -5977,8 +6026,8 @@ catching `RuntimeError`.
 </td>
 <td>
 
-The `StatusCode` reported by the runtime, or `None` if the
-status code is unknown.
+The `StatusCode` of the failure, or `None` if the runtime
+reported a code that this version of the package doesn't know.
 
 </td>
 </tr>
@@ -6501,12 +6550,13 @@ If the file does not exist.
 </tr><tr>
 <td>
 
-`RuntimeError`<a id="litert_lm.ModelInfo.RuntimeError"></a>
+`LiteRtLmError`<a id="litert_lm.ModelInfo.LiteRtLmError"></a>
 
 </td>
 <td>
 
-If the model info could not be loaded.
+If the model info could not be loaded, with the status
+code of the failure.
 
 </td>
 </tr>
@@ -7479,12 +7529,13 @@ A new Session instance with the same KV cache state and configuration.
 <tr>
 <td>
 
-`RuntimeError`
+`LiteRtLmError`
 
 </td>
 <td>
 
-If the session is closed or cloning fails.
+If the session is closed (`FAILED_PRECONDITION`) or
+cloning fails.
 
 </td>
 </tr>
@@ -9183,13 +9234,16 @@ ON
 
 [View source on GitHub](https://github.com/google-ai-edge/LiteRT-LM/blob/main/python/litert_lm/_ffi.py)
 
-Mirrors `LiteRtLmStatusCode` in c/error_reporter.h.
+Status code of a `LiteRtLmError`.
 
 <pre>
 <code>litert_lm.StatusCode(
     value
 )
 </code></pre>
+
+Mirrors `LiteRtLmStatusCode` in c/error_reporter.h, which has the names and
+values of `absl::StatusCode`. The other LiteRT-LM bindings use the same set.
 
 <table>
 <tr><th colspan="2"><h3>Class Variables</h3></th></tr>

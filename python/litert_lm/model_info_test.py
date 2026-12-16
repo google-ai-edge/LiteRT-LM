@@ -175,11 +175,12 @@ class ModelInfoTest(absltest.TestCase):
     )
 
     with self.assertRaisesRegex(
-        RuntimeError,
+        litert_lm.LiteRtLmError,
         "Failed to load model info for model: /invalid/model.litertlm.*"
         "NOT_FOUND.*fake error",
-    ):
+    ) as cm:
       litert_lm.ModelInfo("/invalid/model.litertlm")
+    self.assertEqual(cm.exception.status_code, litert_lm.StatusCode.NOT_FOUND)
 
   @mock.patch(
       "litert_lm.model_info._ffi._get_lib"
@@ -231,12 +232,22 @@ class ModelInfoTest(absltest.TestCase):
     self.assertIsNotNone(llm)
     assert llm is not None
     model_info.close()
-    with self.assertRaises(RuntimeError):
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
       _ = llm.supports_thinking()
-    with self.assertRaises(RuntimeError):
+    self.assertEqual(
+        cm.exception.status_code, litert_lm.StatusCode.FAILED_PRECONDITION
+    )
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
       _ = llm.default_sampler_params
-    with self.assertRaises(RuntimeError):
+    self.assertEqual(
+        cm.exception.status_code, litert_lm.StatusCode.FAILED_PRECONDITION
+    )
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
       _ = model_info.input_modalities
+    self.assertEqual(
+        cm.exception.status_code, litert_lm.StatusCode.FAILED_PRECONDITION
+    )
+    self.assertIn("ModelInfo object is closed", str(cm.exception))
 
   @mock.patch(
       "litert_lm.model_info._ffi._get_lib"

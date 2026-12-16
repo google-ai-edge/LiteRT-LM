@@ -193,7 +193,11 @@ class LiteRtLmConstraintProviderType(enum.IntEnum):
 
 
 class StatusCode(enum.IntEnum):
-  """Mirrors `LiteRtLmStatusCode` in c/error_reporter.h."""
+  """Status code of a `LiteRtLmError`.
+
+  Mirrors `LiteRtLmStatusCode` in c/error_reporter.h, which has the names and
+  values of `absl::StatusCode`. The other LiteRT-LM bindings use the same set.
+  """
 
   OK = 0
   CANCELLED = 1
@@ -215,14 +219,26 @@ class StatusCode(enum.IntEnum):
 
 
 class LiteRtLmError(RuntimeError):
-  """Error raised when a LiteRT-LM C API or runtime operation fails.
+  """Error raised when a LiteRT-LM operation fails.
 
   Inherits from `RuntimeError` for backwards compatibility with callers
   catching `RuntimeError`.
 
+  Calls and streams (e.g. `Conversation.send_message_stream`) raise it with the
+  `StatusCode` of the failure. Failures of the runtime keep the code that it
+  reports. Failures detected by the Python binding itself use:
+
+  *   `FAILED_PRECONDITION`: the object (e.g. an `Engine`, `Conversation` or
+      `Session`) is used after `close()`.
+  *   `RESOURCE_EXHAUSTED`: the model asked for more rounds of automatic tool
+      calls than allowed in one call.
+  *   `INTERNAL`: the runtime returned an invalid result, e.g. a null handle.
+
+  Invalid Python arguments still raise `ValueError` or `TypeError`.
+
   Attributes:
-    status_code: The `StatusCode` reported by the runtime, or `None` if the
-      status code is unknown.
+    status_code: The `StatusCode` of the failure, or `None` if the runtime
+      reported a code that this version of the package doesn't know.
   """
 
   def __init__(
@@ -241,6 +257,22 @@ def status_code_from_int(status: int) -> StatusCode | None:
     return StatusCode(status)
   except ValueError:
     return None
+
+
+def is_context_limit_error(error: Exception) -> bool:
+  """Returns whether `error` reports that the context window is full.
+
+  The C API has no code of its own for it: it reports `RESOURCE_EXHAUSTED`,
+  which is also used for e.g. out-of-memory errors, with this message.
+
+  Args:
+    error: An error raised by a C API call or read from a stream chunk.
+  """
+  return (
+      isinstance(error, LiteRtLmError)
+      and error.status_code == StatusCode.RESOURCE_EXHAUSTED
+      and "Max number of tokens reached" in str(error)
+  )
 
 
 def read_stream_chunk_error(
@@ -1642,13 +1674,16 @@ def create_checked(lib: ctypes.CDLL, func_name: str, *args) -> int:
     The created handle, owned by the caller.
 
   Raises:
-    RuntimeError: If the call does not return `kLiteRtLmStatusOk` or does not
-      produce a handle.
+    LiteRtLmError: If the call does not return `kLiteRtLmStatusOk`, with its
+      status code, or does not produce a handle, with `INTERNAL`.
   """
   out = ctypes.c_void_p()
   call_checked(lib, func_name, *args, ctypes.byref(out))
   if out.value is None:
-    raise RuntimeError(f"{func_name} returned a null handle")
+    raise LiteRtLmError(
+        f"{func_name} returned a null handle",
+        status_code=StatusCode.INTERNAL,
+    )
   return out.value
 
 

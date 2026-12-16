@@ -18,6 +18,25 @@ Python 3.11 or later is required. On Windows ARM64 (e.g. Snapdragon), use a
 native ARM64 Python, which is available for Python 3.11 or later. An x64 Python
 running under emulation installs the x86_64 wheel instead.
 
+## Errors
+
+Failed calls and streams raise `litert_lm.LiteRtLmError`, a `RuntimeError`
+whose `status_code` is a `litert_lm.StatusCode`: the same codes, with the same
+names and values as `absl::StatusCode`, as the C API and the other LiteRT-LM
+bindings (e.g. `INVALID_ARGUMENT`, `NOT_FOUND`, `RESOURCE_EXHAUSTED`).
+
+```python
+try:
+  response = conversation.send_message("Hello")
+except litert_lm.LiteRtLmError as e:
+  if e.status_code == litert_lm.StatusCode.RESOURCE_EXHAUSTED:
+    ...
+```
+
+Using an engine, conversation or session after `close()` raises
+`FAILED_PRECONDITION`. Invalid arguments checked in Python still raise
+`ValueError` or `TypeError`.
+
 ## NPU
 
 `litert_lm.Backend.NPU()` is supported on Windows. The LiteRT dispatch library

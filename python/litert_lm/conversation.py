@@ -27,9 +27,12 @@ from ._ffi import call_checked
 from ._ffi import check_status
 from ._ffi import create_checked
 from ._ffi import get_checked
+from ._ffi import is_context_limit_error
 from ._ffi import LiteRtLmConstraintProviderType
 from ._ffi import LiteRtLmConstraintType
+from ._ffi import LiteRtLmError
 from ._ffi import read_stream_chunk_error
+from ._ffi import StatusCode
 from ._ffi import STREAM_CALLBACK_TYPE
 from ._messages import Contents
 from ._messages import Message
@@ -65,6 +68,12 @@ def _end_of_turn_message(
       "finish_reason": finish_reason,
       "executor_stats": executor_stats,
   })
+
+
+def _closed_error() -> LiteRtLmError:
+  return LiteRtLmError(
+      "Conversation is closed.", status_code=StatusCode.FAILED_PRECONDITION
+  )
 
 
 class Conversation(interfaces.AbstractConversation):
@@ -141,10 +150,11 @@ class Conversation(interfaces.AbstractConversation):
         state, and configuration.
 
     Raises:
-        RuntimeError: If the conversation is closed or cloning fails.
+        LiteRtLmError: If the conversation is closed (`FAILED_PRECONDITION`)
+          or cloning fails.
     """
     if not self._ptr:
-      raise RuntimeError("Conversation is closed.")
+      raise _closed_error()
     cloned_ptr = create_checked(
         self._lib, "litert_lm_conversation_clone", self._ptr
     )
@@ -175,11 +185,13 @@ class Conversation(interfaces.AbstractConversation):
         current call to send_message or send_message_stream.
 
     Raises:
-      RuntimeError: If `tool_call_rounds` has reached the limit.
+      LiteRtLmError: If `tool_call_rounds` has reached the limit, with
+        `RESOURCE_EXHAUSTED`.
     """
     if tool_call_rounds >= _RECURRING_TOOL_CALL_LIMIT:
-      raise RuntimeError(
-          f"Exceeded recurring tool call limit of {_RECURRING_TOOL_CALL_LIMIT}"
+      raise LiteRtLmError(
+          f"Exceeded recurring tool call limit of {_RECURRING_TOOL_CALL_LIMIT}",
+          status_code=StatusCode.RESOURCE_EXHAUSTED,
       )
 
   def _handle_tool_calls(
@@ -455,7 +467,7 @@ class Conversation(interfaces.AbstractConversation):
             " with LL_GUIDANCE provider is set in create_conversation."
         )
     if not self._ptr:
-      raise RuntimeError("Conversation is closed.")
+      raise _closed_error()
     current_message = normalize_message(message)
     tool_call_rounds = 0
 
@@ -545,7 +557,7 @@ class Conversation(interfaces.AbstractConversation):
             " with LL_GUIDANCE provider is set in create_conversation."
         )
     if not self._ptr:
-      raise RuntimeError("Conversation is closed.")
+      raise _closed_error()
     current_message = normalize_message(message)
     tool_call_rounds = 0
 
@@ -644,11 +656,10 @@ class Conversation(interfaces.AbstractConversation):
       while True:
         item = q.get()
         if isinstance(item, Exception):
-          err_msg = str(item)
           if (
-              "CANCELLED" in err_msg
-              or "Max number of tokens reached" in err_msg
-          ):
+              isinstance(item, LiteRtLmError)
+              and item.status_code == StatusCode.CANCELLED
+          ) or is_context_limit_error(item):
             break
           raise item
         chunk_str, is_final, finish_reason, executor_stats_json = item
@@ -718,7 +729,7 @@ class Conversation(interfaces.AbstractConversation):
       message: str | Contents | Message | collections.abc.Mapping[str, Any],
   ) -> str:
     if not self._ptr:
-      return ""
+      raise _closed_error()
     msg_json = normalize_message(message)
     res_str = get_checked(
         self._lib,
@@ -732,7 +743,7 @@ class Conversation(interfaces.AbstractConversation):
   def get_benchmark_info(self) -> interfaces.BenchmarkInfo:
     """See base class."""
     if not self._ptr:
-      raise RuntimeError("Conversation is closed.")
+      raise _closed_error()
     info_ptr = create_checked(
         self._lib, "litert_lm_conversation_get_benchmark_info", self._ptr
     )
@@ -751,7 +762,7 @@ class Conversation(interfaces.AbstractConversation):
   def token_count(self) -> int:
     """See base class."""
     if not self._ptr:
-      raise RuntimeError("Conversation is closed.")
+      raise _closed_error()
     return get_checked(
         self._lib,
         "litert_lm_conversation_get_token_count",

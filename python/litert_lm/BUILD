@@ -249,6 +249,18 @@ py_test(
 )
 
 py_test(
+    name = "errors_test",
+    srcs = ["errors_test.py"],
+    imports = [".."],
+    tags = ["nowindows"],
+    deps = [
+        ":litert_lm",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
     name = "messages_test",
     srcs = ["messages_test.py"],
     imports = [".."],

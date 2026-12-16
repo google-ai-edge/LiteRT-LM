@@ -912,6 +912,10 @@ class AbstractConversation(abc.ABC):
 
     Returns:
         The rendered string.
+
+    Raises:
+        LiteRtLmError: If the conversation is closed (`FAILED_PRECONDITION`)
+          or rendering fails.
     """
 
   @property

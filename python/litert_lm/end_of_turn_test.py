@@ -385,9 +385,14 @@ class ConversationEndOfTurnTest(absltest.TestCase):
     self.assertEqual(responses[-1].executor_stats, _STATS)
 
   def test_send_message_stream_cancelled_turn_has_no_end_of_turn(self):
-    self._fake_send_message_stream(
-        [[{"text": _ANSWER}, {"is_final": True, "error": "CANCELLED"}]]
-    )
+    self._fake_send_message_stream([[
+        {"text": _ANSWER},
+        {
+            "is_final": True,
+            "error": "CANCELLED.",
+            "status_code": int(litert_lm.StatusCode.CANCELLED),
+        },
+    ]])
 
     responses = list(self.conv.send_message_stream("Hi"))
 

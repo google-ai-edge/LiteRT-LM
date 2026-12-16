@@ -2533,6 +2533,27 @@ class EngineTest(LiteRtLmTestBase):
       with self.assertRaisesRegex(RuntimeError, "Session is closed."):
         session.clone()
 
+  def test_engine_used_after_close_is_failed_precondition(self):
+    engine = self._create_engine()
+    engine.close()
+
+    for name, use in (
+        ("create_conversation", engine.create_conversation),
+        ("create_session", engine.create_session),
+        ("bos_token_id", lambda: engine.bos_token_id),
+        ("eos_token_ids", lambda: engine.eos_token_ids),
+        ("tokenize", lambda: engine.tokenize("Hello")),
+        ("detokenize", lambda: engine.detokenize([1])),
+    ):
+      with self.subTest(name):
+        with self.assertRaisesRegex(
+            litert_lm.LiteRtLmError, "^Engine is closed.$"
+        ) as cm:
+          use()
+        self.assertEqual(
+            cm.exception.status_code, litert_lm.StatusCode.FAILED_PRECONDITION
+        )
+
   def test_session_api_run_text_scoring_with_token_lengths(self):
     with (
         self._create_engine() as engine,

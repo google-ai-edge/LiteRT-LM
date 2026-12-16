@@ -202,7 +202,10 @@ class SyncPlan:
 
   def _check_closed(self) -> None:
     if not self._handle:
-      raise RuntimeError("SyncPlan is already closed.")
+      raise _ffi.LiteRtLmError(
+          "SyncPlan is already closed.",
+          status_code=_ffi.StatusCode.FAILED_PRECONDITION,
+      )
 
   @property
   def is_up_to_date(self) -> bool:

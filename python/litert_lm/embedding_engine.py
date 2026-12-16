@@ -26,6 +26,8 @@ from ._ffi import call_checked
 from ._ffi import create_checked
 from ._ffi import get_checked
 from ._ffi import InputDataType
+from ._ffi import LiteRtLmError
+from ._ffi import StatusCode
 from ._messages import AudioBytes
 from ._messages import AudioFile
 from ._messages import Content
@@ -204,7 +206,8 @@ def _read_c_embedding_response(lib: Any, resp_ptr: int) -> EmbeddingResponse:
     An EmbeddingResponse holding a copy of the embedding values.
 
   Raises:
-    RuntimeError: If a C API call fails.
+    LiteRtLmError: If a C API call fails, or with `INTERNAL` if the values are
+      missing.
   """
   size = get_checked(
       lib, "litert_lm_embedding_response_get_size", ctypes.c_size_t, resp_ptr
@@ -216,7 +219,10 @@ def _read_c_embedding_response(lib: Any, resp_ptr: int) -> EmbeddingResponse:
       resp_ptr,
   )
   if not vals_ptr and size > 0:
-    raise RuntimeError("Invalid embedding response values pointer.")
+    raise LiteRtLmError(
+        "Invalid embedding response values pointer.",
+        status_code=StatusCode.INTERNAL,
+    )
   return EmbeddingResponse(embedding=[float(vals_ptr[i]) for i in range(size)])
 
 
@@ -397,7 +403,10 @@ class EmbeddingEngine:
 
   def _check_alive(self) -> None:
     if self._engine_ptr is None:
-      raise RuntimeError("EmbeddingEngine has already been closed.")
+      raise LiteRtLmError(
+          "EmbeddingEngine has already been closed.",
+          status_code=StatusCode.FAILED_PRECONDITION,
+      )
 
   def compute_embedding(
       self,

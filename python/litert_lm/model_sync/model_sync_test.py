@@ -128,8 +128,12 @@ class ModelSyncTest(absltest.TestCase):
           plan.total_remote_size, os.path.getsize(self.remote_path)
       )
       self.assertIn("DIFFERENTIAL SLICE UPDATE", plan.summary())
-    with self.assertRaises(RuntimeError):
+    with self.assertRaises(_model_sync._ffi.LiteRtLmError) as cm:
       _ = plan.is_up_to_date
+    self.assertEqual(
+        cm.exception.status_code,
+        _model_sync._ffi.StatusCode.FAILED_PRECONDITION,
+    )
 
     with model_sync.plan_sync(self.local_path, self.local_path) as plan:
       self.assertTrue(plan.is_up_to_date)
