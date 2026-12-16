@@ -101,6 +101,9 @@ absl::StatusOr<std::vector<std::string>> ExtractAllImageBytes(
         continue;
       }
       if (item.contains("bytes")) {
+        if (!item["bytes"].is_string()) {
+          return absl::InvalidArgumentError("Image `bytes` must be a string.");
+        }
         images.push_back(item["bytes"].get<std::string>());
         continue;
       }

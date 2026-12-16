@@ -174,6 +174,21 @@ TEST(DataUtilsTest, LoadMediaBytes_RejectsNonStringPathOrBlob) {
   }
 }
 
+TEST(DataUtilsTest, LoadItemData_RejectsNonStringOrMissingFields) {
+  for (const ordered_json& item : {
+           ordered_json{{"type", 123}},
+           ordered_json{{"type", "text"}},
+           ordered_json{{"type", "text"}, {"text", 123}},
+           ordered_json{{"type", "text"}, {"text", ordered_json::array({1})}},
+           ordered_json{{"type", "image"}, {"path", 123}},
+           ordered_json{{"type", "audio"}, {"blob", ordered_json::array({1})}},
+       }) {
+    EXPECT_THAT(LoadItemData(item),
+                testing::status::StatusIs(absl::StatusCode::kInvalidArgument))
+        << item.dump();
+  }
+}
+
 TEST(DataUtilsTest, LoadItemData_ToolResponseItem) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<MemoryMappedFile> memory_mapped_file,
                        LoadItemData({{"type", "tool_response"},

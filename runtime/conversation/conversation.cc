@@ -124,7 +124,12 @@ bool HasEmptyContent(const Message& message) {
     return false;
   }
   for (const auto& item : *content) {
-    if (!item.is_object() || item.value("type", "") != "text") {
+    if (!item.is_object()) {
+      return false;
+    }
+    const auto type = item.find("type");
+    if (type == item.end() || !type->is_string() ||
+        type->get_ref<const std::string&>() != "text") {
       return false;
     }
     const auto text = item.find("text");
@@ -304,7 +309,11 @@ std::string ApplyFallbackPromptTemplate(const PromptTemplateInput& input,
       if (!message.is_object()) {
         continue;
       }
-      const std::string role = message.value("role", "");
+      const auto role_it = message.find("role");
+      const std::string role =
+          (role_it != message.end() && role_it->is_string())
+              ? role_it->get<std::string>()
+              : "";
       if (role == "user") {
         absl::StrAppend(&output, user_prefix);
       } else if (role == "assistant" || role == "model") {
@@ -322,7 +331,11 @@ std::string ApplyFallbackPromptTemplate(const PromptTemplateInput& input,
             if (item.is_string()) {
               absl::StrAppend(&output, item.get<std::string>());
             } else if (item.is_object()) {
-              const std::string type = item.value("type", "");
+              const auto type_it = item.find("type");
+              const std::string type =
+                  (type_it != item.end() && type_it->is_string())
+                      ? type_it->get<std::string>()
+                      : "";
               if (type == "text" && item.contains("text") &&
                   item["text"].is_string()) {
                 absl::StrAppend(&output, item["text"].get<std::string>());

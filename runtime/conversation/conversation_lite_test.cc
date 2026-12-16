@@ -318,5 +318,36 @@ TEST(ConversationLiteTest,
   EXPECT_EQ(custom_rendered, "<u_start>Ping<u_end><m_start>");
 }
 
+TEST(ConversationLiteTest,
+     FallbackPromptTemplateHandlesNonStringRoleAndType) {
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create(GetTestdataPath(kTestLlmPath)));
+  ASSERT_OK_AND_ASSIGN(auto engine_settings,
+                       EngineSettings::CreateDefault(model_assets,
+                                                     Backend::CPU));
+  engine_settings.GetMutableMainExecutorSettings().SetCacheDir(":nocache");
+  engine_settings.GetMutableMainExecutorSettings().SetMaxNumTokens(15);
+  ASSERT_OK_AND_ASSIGN(auto engine,
+                       EngineFactory::CreateDefault(engine_settings));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto config,
+      ConversationConfig::Builder()
+          .SetOverwriteProcessorConfig(Gemma3DataProcessorConfig())
+          .Build(*engine));
+  ASSERT_OK_AND_ASSIGN(auto conversation,
+                       Conversation::Create(*engine, config));
+
+  Message malformed_message = {
+      {"role", 123},
+      {"content",
+       nlohmann::ordered_json::array(
+           {{{"type", 123}}, {{"type", "text"}, {"text", 456}}})}};
+  ASSERT_OK_AND_ASSIGN(
+      std::string rendered,
+      conversation->RenderMessageIntoString(malformed_message, OptionalArgs()));
+  EXPECT_EQ(rendered, "<start_of_turn>model\n");
+}
+
 }  // namespace
 }  // namespace litert::lm

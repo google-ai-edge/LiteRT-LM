@@ -71,8 +71,15 @@ absl::StatusOr<std::unique_ptr<MemoryMappedFile>> LoadItemData(
     // If `item` doesn't contain a type, it won't be loaded.
     return nullptr;
   }
+  if (!item["type"].is_string()) {
+    return absl::InvalidArgumentError("Item `type` must be a string.");
+  }
   if (item["type"] == "text") {
-    return InMemoryFile::Create(item["text"]);
+    if (!item.contains("text") || !item["text"].is_string()) {
+      return absl::InvalidArgumentError(
+          "Text item `text` must be a string.");
+    }
+    return InMemoryFile::Create(item["text"].get<std::string>());
   } else if (item["type"] == "image" || item["type"] == "audio") {
     if (!item.contains("path") && !item.contains("blob")) {
       return absl::InvalidArgumentError(
@@ -83,9 +90,7 @@ absl::StatusOr<std::unique_ptr<MemoryMappedFile>> LoadItemData(
     return nullptr;
   }
   return absl::UnimplementedError(absl::StrCat(
-      "Unsupported item type: ",
-      item["type"].is_string() ? item["type"].get_ref<const std::string&>()
-                               : item["type"].dump()));
+      "Unsupported item type: ", item["type"].get_ref<const std::string&>()));
 }
 
 ordered_json NormalizeContent(const ordered_json& content) {

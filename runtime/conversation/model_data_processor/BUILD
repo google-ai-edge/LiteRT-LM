@@ -546,6 +546,7 @@ cc_test(
         ":minicpmv_data_processor",
         ":minicpmv_data_processor_config",
         "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@nlohmann_json//:json",
         "//runtime/components/preprocessor:minicpmv_image_preprocess",

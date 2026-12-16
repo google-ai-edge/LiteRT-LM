@@ -21,6 +21,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/status/status.h"  // from @com_google_absl
 #include "absl/strings/escaping.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "runtime/components/preprocessor/minicpmv_image_preprocess.h"
@@ -211,6 +212,18 @@ TEST(MiniCpmVDataProcessorTest, NonExistentImagePathIsRejected) {
       json::array({json::object({{"role", "user"}, {"content", content}})});
   EXPECT_FALSE(
       processor->ToInputDataVector("<image_soft_token>", messages, {}).ok());
+}
+
+TEST(MiniCpmVDataProcessorTest, NonStringImageBytesIsRejected) {
+  ASSERT_OK_AND_ASSIGN(auto processor, MiniCpmVDataProcessor::Create(
+                                           MiniCpmVDataProcessorConfig{}));
+  const json content = json::array(
+      {json::object({{"type", "image"}, {"bytes", 123}}),
+       json::object({{"type", "text"}, {"text", "what is this?"}})});
+  const json messages =
+      json::array({json::object({{"role", "user"}, {"content", content}})});
+  EXPECT_THAT(processor->ToInputDataVector("<image_soft_token>", messages, {}),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(MiniCpmVDataProcessorTest, ToMessageWrapsResponseText) {

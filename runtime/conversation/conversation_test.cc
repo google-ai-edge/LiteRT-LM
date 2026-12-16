@@ -4232,6 +4232,50 @@ TEST(ConversationBenchmarkTest,
   EXPECT_EQ(decode_turn.num_tokens, 4);
 }
 
+TEST(ConversationBenchmarkTest,
+     ClosingAppendedTurnWithNonStringContentItemTypeDoesNotCrash) {
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create(GetTestdataPath(kTestLlmPath)));
+  ASSERT_OK_AND_ASSIGN(auto engine_settings, EngineSettings::CreateDefault(
+                                                 model_assets, Backend::CPU));
+  engine_settings.GetMutableMainExecutorSettings().SetCacheDir(":nocache");
+  engine_settings.GetMutableMainExecutorSettings().SetMaxNumTokens(128);
+  proto::BenchmarkParams& benchmark_params =
+      engine_settings.GetMutableBenchmarkParams();
+  benchmark_params.set_num_prefill_tokens(8);
+  benchmark_params.set_num_decode_tokens(4);
+  ASSERT_OK_AND_ASSIGN(auto engine,
+                       EngineFactory::CreateDefault(engine_settings));
+
+  SessionConfig session_config = SessionConfig::CreateDefault();
+  ASSERT_OK_AND_ASSIGN(
+      auto config,
+      ConversationConfig::Builder()
+          .SetSessionConfig(session_config)
+          .SetOverwriteProcessorConfig(GenericDataProcessorConfig())
+          .SetOverwritePromptTemplate(PromptTemplate(
+              ReadFile(GetTestdataPath(kGemma3ToolsMultiPrefillTemplatePath))))
+          .Build(*engine));
+  ASSERT_OK_AND_ASSIGN(auto conversation,
+                       Conversation::Create(*engine, config));
+
+  ASSERT_OK_AND_ASSIGN(
+      const Message first_chunk_response,
+      conversation->SendMessage(
+          Message{{"role", "user"}, {"content", "Hello world!"}},
+          {.has_pending_message = true}));
+  EXPECT_EQ(first_chunk_response,
+            CreateEndOfTurnMessage(FinishReason::kAppended, std::nullopt));
+  ASSERT_OK_AND_ASSIGN(
+      const Message closing_response,
+      conversation->SendMessage(
+          Message{{"role", "user"},
+                  {"content", nlohmann::ordered_json::array({{{"type", 123}}})}},
+          {.has_pending_message = false}));
+  ASSERT_TRUE(closing_response.is_object());
+  EXPECT_EQ(closing_response.value("role", ""), "assistant");
+}
+
 TEST_P(ConversationTest, CancelGroupWithSendMessageAsync) {
   // Set up mock Session.
   auto mock_session = CreateMockSession();
