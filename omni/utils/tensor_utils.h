@@ -25,7 +25,9 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/litert_element_type.h"  // from @litert
+#include "litert/cc/litert_layout.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 
 namespace litert::omni {
@@ -142,6 +144,20 @@ absl::Status WirePingPongBuffers(
     absl::Span<const PingPongStatePair> state_pairs,
     std::vector<TensorBuffer>& bank1_inputs,
     std::vector<TensorBuffer>& bank1_outputs);
+
+// Returns true when `buffer` has `BufferType() == target_type`.
+bool IsTargetDeviceBuffer(const TensorBuffer& buffer,
+                          LiteRtTensorBufferType target_type);
+
+// Returns true when `layout` has no custom strides or its strides are strictly
+// dense row-major for positive dimensions.
+bool IsDenseRowMajorLayout(const Layout& layout);
+
+// Duplicates `src` into `dst` when both buffers match `target_type`, have
+// identical `TensorType()`, `Size()`, and `PackedSize()`, and both have zero
+// `Offset()`. Leaves `dst` untouched and returns false otherwise.
+bool TryLinkDeviceBuffers(const TensorBuffer& src, TensorBuffer& dst,
+                          LiteRtTensorBufferType target_type);
 
 }  // namespace litert::omni
 
