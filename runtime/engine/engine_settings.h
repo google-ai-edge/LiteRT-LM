@@ -278,7 +278,11 @@ class SessionConfig {
   }
 
   // Sampler parameters:
-  // Getters for the sampler parameters.
+  // Getters for the sampler parameters. `MaybeUpdateAndValidate` fills the
+  // fields left unset (a `TYPE_UNSPECIFIED` type, unset `k`, `p`,
+  // `temperature`, and `seed`, and an `UNSPECIFIED` backend) from the model's
+  // sampler parameters in `LlmMetadata`; the fields that are set override only
+  // themselves.
   const proto::SamplerParameters& GetSamplerParams() const;
   proto::SamplerParameters& GetMutableSamplerParams();
 

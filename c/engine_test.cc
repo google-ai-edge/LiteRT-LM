@@ -1030,6 +1030,92 @@ TEST(EngineCTest, CreateSessionConfigWithSamplerParams) {
   EXPECT_EQ(params.seed(), 1234);
 }
 
+TEST(EngineCTest, CreateSessionConfigWithOneSamplerFieldLeavesOthersUnset) {
+  SamplerParamsPtr sampler_params(
+      CreateSamplerParams(kLiteRtLmSamplerTypeUnspecified),
+      &litert_lm_sampler_params_delete);
+  ASSERT_NE(sampler_params, nullptr);
+  ASSERT_EQ(
+      litert_lm_sampler_params_set_temperature(sampler_params.get(), 0.8f),
+      kLiteRtLmStatusOk);
+  SessionConfigPtr config(CreateSessionConfig(),
+                          &litert_lm_session_config_delete);
+  ASSERT_NE(config, nullptr);
+
+  ASSERT_EQ(litert_lm_session_config_set_sampler_params(config.get(),
+                                                        sampler_params.get()),
+            kLiteRtLmStatusOk);
+
+  // Unset fields keep the model's defaults when the session is created.
+  const auto& params = config->config->GetSamplerParams();
+  EXPECT_EQ(params.type(),
+            litert::lm::proto::SamplerParameters::TYPE_UNSPECIFIED);
+  EXPECT_TRUE(params.has_temperature());
+  EXPECT_FLOAT_EQ(params.temperature(), 0.8f);
+  EXPECT_FALSE(params.has_k());
+  EXPECT_FALSE(params.has_p());
+  EXPECT_FALSE(params.has_seed());
+}
+
+TEST(EngineCTest, CreateSessionConfigWithNoSamplerFieldSetLeavesAllUnset) {
+  SamplerParamsPtr sampler_params(CreateSamplerParams(kLiteRtLmSamplerTypeTopK),
+                                  &litert_lm_sampler_params_delete);
+  ASSERT_NE(sampler_params, nullptr);
+  SessionConfigPtr config(CreateSessionConfig(),
+                          &litert_lm_session_config_delete);
+  ASSERT_NE(config, nullptr);
+
+  ASSERT_EQ(litert_lm_session_config_set_sampler_params(config.get(),
+                                                        sampler_params.get()),
+            kLiteRtLmStatusOk);
+
+  const auto& params = config->config->GetSamplerParams();
+  EXPECT_EQ(params.type(), litert::lm::proto::SamplerParameters::TOP_K);
+  EXPECT_FALSE(params.has_k());
+  EXPECT_FALSE(params.has_p());
+  EXPECT_FALSE(params.has_temperature());
+  EXPECT_FALSE(params.has_seed());
+}
+
+TEST(EngineCTest, SetSamplerParamsClearsFieldsUnsetInNewParams) {
+  SamplerParamsPtr all_set(CreateSamplerParams(kLiteRtLmSamplerTypeTopP),
+                           &litert_lm_sampler_params_delete);
+  ASSERT_NE(all_set, nullptr);
+  ASSERT_EQ(litert_lm_sampler_params_set_top_k(all_set.get(), 10),
+            kLiteRtLmStatusOk);
+  ASSERT_EQ(litert_lm_sampler_params_set_top_p(all_set.get(), 0.5f),
+            kLiteRtLmStatusOk);
+  ASSERT_EQ(litert_lm_sampler_params_set_temperature(all_set.get(), 0.1f),
+            kLiteRtLmStatusOk);
+  ASSERT_EQ(litert_lm_sampler_params_set_seed(all_set.get(), 1234),
+            kLiteRtLmStatusOk);
+  SamplerParamsPtr seed_only(
+      CreateSamplerParams(kLiteRtLmSamplerTypeUnspecified),
+      &litert_lm_sampler_params_delete);
+  ASSERT_NE(seed_only, nullptr);
+  ASSERT_EQ(litert_lm_sampler_params_set_seed(seed_only.get(), 0),
+            kLiteRtLmStatusOk);
+  SessionConfigPtr config(CreateSessionConfig(),
+                          &litert_lm_session_config_delete);
+  ASSERT_NE(config, nullptr);
+  ASSERT_EQ(
+      litert_lm_session_config_set_sampler_params(config.get(), all_set.get()),
+      kLiteRtLmStatusOk);
+
+  ASSERT_EQ(litert_lm_session_config_set_sampler_params(config.get(),
+                                                        seed_only.get()),
+            kLiteRtLmStatusOk);
+
+  const auto& params = config->config->GetSamplerParams();
+  EXPECT_EQ(params.type(),
+            litert::lm::proto::SamplerParameters::TYPE_UNSPECIFIED);
+  EXPECT_FALSE(params.has_k());
+  EXPECT_FALSE(params.has_p());
+  EXPECT_FALSE(params.has_temperature());
+  EXPECT_TRUE(params.has_seed());
+  EXPECT_EQ(params.seed(), 0);
+}
+
 TEST(EngineCTest, CreateSessionConfigWithNoSamplerParams) {
   SessionConfigPtr config(CreateSessionConfig(),
                           &litert_lm_session_config_delete);
@@ -3313,7 +3399,7 @@ TEST(EngineCTest, RunPrefillAndDecodeWithGreedyAndTopKSamplerTypes) {
     return text != nullptr ? std::string(text) : "";
   };
 
-  // Greedy sampling works with default-initialized fields (top_k = 0).
+  // Greedy sampling works with no field set.
   SamplerParamsPtr greedy_params(
       CreateSamplerParams(kLiteRtLmSamplerTypeGreedy),
       &litert_lm_sampler_params_delete);
@@ -3342,15 +3428,32 @@ TEST(EngineCTest, RunPrefillAndDecodeWithGreedyAndTopKSamplerTypes) {
   const std::string top_k5_text = run_session_with_params(top_k_params.get());
   EXPECT_FALSE(top_k5_text.empty()) << litert_lm_get_last_error_message();
 
-  // Top-K and Top-P with non-positive k (such as the default top_k = 0) are
-  // rejected up front at session creation rather than failing lazily on the
-  // first decode step.
+  // Fields left unset keep the model's defaults, so Top-K and Top-P work
+  // without setting top_k, and the unspecified type accepts a single field.
+  for (const LiteRtLmSamplerType sampler_type :
+       {kLiteRtLmSamplerTypeTopK, kLiteRtLmSamplerTypeTopP,
+        kLiteRtLmSamplerTypeUnspecified}) {
+    SCOPED_TRACE(sampler_type);
+    SamplerParamsPtr temperature_only(CreateSamplerParams(sampler_type),
+                                      &litert_lm_sampler_params_delete);
+    ASSERT_NE(temperature_only, nullptr);
+    ASSERT_EQ(
+        litert_lm_sampler_params_set_temperature(temperature_only.get(), 0.8f),
+        kLiteRtLmStatusOk);
+    const std::string text = run_session_with_params(temperature_only.get());
+    EXPECT_FALSE(text.empty()) << litert_lm_get_last_error_message();
+  }
+
+  // Top-K and Top-P with an explicitly set non-positive k are rejected up front
+  // at session creation rather than failing lazily on the first decode step.
   for (const LiteRtLmSamplerType sampler_type :
        {kLiteRtLmSamplerTypeTopK, kLiteRtLmSamplerTypeTopP}) {
     SCOPED_TRACE(sampler_type);
     SamplerParamsPtr invalid_params(CreateSamplerParams(sampler_type),
                                     &litert_lm_sampler_params_delete);
     ASSERT_NE(invalid_params, nullptr);
+    ASSERT_EQ(litert_lm_sampler_params_set_top_k(invalid_params.get(), 0),
+              kLiteRtLmStatusOk);
     if (sampler_type == kLiteRtLmSamplerTypeTopP) {
       ASSERT_EQ(litert_lm_sampler_params_set_top_p(invalid_params.get(), 0.8f),
                 kLiteRtLmStatusOk);

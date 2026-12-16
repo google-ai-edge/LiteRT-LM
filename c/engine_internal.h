@@ -40,10 +40,11 @@ struct LiteRtLmInputData {
 
 struct LiteRtLmSamplerParams {
   LiteRtLmSamplerType type;
-  int32_t top_k;
-  float top_p;
-  float temperature;
-  int32_t seed;
+  // Fields left unset keep the model's default sampler parameters.
+  std::optional<int32_t> top_k;
+  std::optional<float> top_p;
+  std::optional<float> temperature;
+  std::optional<int32_t> seed;
 };
 
 struct LiteRtLmStreamChunkError {

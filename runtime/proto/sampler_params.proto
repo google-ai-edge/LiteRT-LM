@@ -32,18 +32,26 @@ message SamplerParameters {
     GREEDY = 3;
   }
 
+  // In a session's sampler parameters, a `type` of `TYPE_UNSPECIFIED` and each
+  // of `k`, `p`, `temperature`, and `seed` that is not set (as well as a
+  // `backend` of `UNSPECIFIED`) keeps the value from the model's sampler
+  // parameters (`LlmMetadata.sampler_params`); fields that are set override
+  // only themselves. When `type` is `TYPE_UNSPECIFIED` and `k`, `p`, or
+  // `temperature` is set, a `TOP_K` or `GREEDY` model sampler is applied as its
+  // equivalent `TOP_P` parameters so that the set fields take effect.
+
   // The type of sampling used to pick the winning token. Supported on both CPU
   // and GPU sampling paths (NPU fixed-function executors ignore session sampler
   // parameters and decode greedily).
   Type type = 1;
   // The value of k determines how many of the top-k logits are used during
   // sampling. This field is relevant for TOP_K and TOP_P sampling.
-  int32 k = 2;
+  optional int32 k = 2;
   // The value of p determines the probability threshold used in TOP_P
   // sampling.
-  float p = 3;
+  optional float p = 3;
   // The temperature used to scale the logits before computing softmax.
-  float temperature = 4;
+  optional float temperature = 4;
   // The seed used to initialize the random number generator.
   optional int32 seed = 5;
 

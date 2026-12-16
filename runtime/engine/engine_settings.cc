@@ -134,12 +134,35 @@ absl::Status ValidateSpeculativeDecodingWithBenchmarkParams(
 // Returns an InvalidArgument error if `sampler_params` (prior to
 // `NormalizeSamplerParams`) holds an unrecognized `type`, a non-positive `k`
 // for `TOP_K` / `TOP_P`, a `p` outside [0, 1] for `TOP_P`, or a negative /
-// non-finite `temperature` for `TOP_K` / `TOP_P`. `GREEDY` and
-// `TYPE_UNSPECIFIED` ignore `k`, `p`, and `temperature`.
+// non-finite `temperature` for `TOP_K` / `TOP_P`. `GREEDY` ignores `k`, `p`,
+// and `temperature`. `TYPE_UNSPECIFIED` validates any explicitly set `k`, `p`,
+// or `temperature` so invalid session overrides are rejected before reaching
+// backend runners.
 absl::Status ValidateSamplerParams(
     const proto::SamplerParameters& sampler_params) {
   switch (sampler_params.type()) {
-    case proto::SamplerParameters::TYPE_UNSPECIFIED:
+    case proto::SamplerParameters::TYPE_UNSPECIFIED: {
+      if (sampler_params.has_k() && sampler_params.k() <= 0) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Sampler top-k must be >= 1, but got: ", sampler_params.k()));
+      }
+      if (sampler_params.has_p()) {
+        const float p = sampler_params.p();
+        if (!(p >= 0.0f && p <= 1.0f)) {
+          return absl::InvalidArgumentError(
+              absl::StrCat("Sampler top-p must be in [0, 1], but got: ", p));
+        }
+      }
+      if (sampler_params.has_temperature()) {
+        const float temperature = sampler_params.temperature();
+        if (!(temperature >= 0.0f && std::isfinite(temperature))) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "Sampler temperature must be finite and >= 0, but got: ",
+              temperature));
+        }
+      }
+      return absl::OkStatus();
+    }
     case proto::SamplerParameters::GREEDY:
       return absl::OkStatus();
     case proto::SamplerParameters::TOP_K:
@@ -166,6 +189,65 @@ absl::Status ValidateSamplerParams(
         "Sampler temperature must be finite and >= 0, but got: ", temperature));
   }
   return absl::OkStatus();
+}
+
+// Returns the model's sampler params `model` with the fields that the session
+// sets in `session` taking precedence: a `type` other than `TYPE_UNSPECIFIED`,
+// each of `k`, `p`, `temperature`, and `seed` that has a value, a `backend`
+// other than `UNSPECIFIED`, and `compute_exact_log_probs` when true. Fields
+// that the session leaves unset keep the model's values, so that, e.g.,
+// setting only the temperature keeps the model's sampler type, top-k, top-p,
+// and seed.
+//
+// When the session leaves `type` unspecified but sets `k`, `p`, or
+// `temperature`, a `TOP_K` or `GREEDY` model sampler is first rewritten into
+// its equivalent `TOP_P` parameters (as `NormalizeSamplerParams` does), so
+// that every field the session sets takes effect while the fields it leaves
+// unset still sample like the model's sampler.
+proto::SamplerParameters MergeSamplerParams(
+    const proto::SamplerParameters& model,
+    const proto::SamplerParameters& session) {
+  proto::SamplerParameters merged = model;
+  if (session.type() != proto::SamplerParameters::TYPE_UNSPECIFIED) {
+    merged.set_type(session.type());
+  } else if (session.has_k() || session.has_p() || session.has_temperature()) {
+    switch (model.type()) {
+      case proto::SamplerParameters::GREEDY:
+        merged.set_type(proto::SamplerParameters::TOP_P);
+        merged.set_k(1);
+        // Use p = 1.0f (rather than NormalizeSamplerParams's 0.0f) because the
+        // legacy CPU TopPSamplerCpu rejects p <= 0; with k = 1, p = 1.0f still
+        // picks top-1 greedily.
+        merged.set_p(1.0f);
+        merged.set_temperature(1.0f);
+        break;
+      case proto::SamplerParameters::TOP_K:
+        merged.set_type(proto::SamplerParameters::TOP_P);
+        merged.set_p(1.0f);
+        break;
+      default:
+        break;
+    }
+  }
+  if (session.has_k()) {
+    merged.set_k(session.k());
+  }
+  if (session.has_p()) {
+    merged.set_p(session.p());
+  }
+  if (session.has_temperature()) {
+    merged.set_temperature(session.temperature());
+  }
+  if (session.has_seed()) {
+    merged.set_seed(session.seed());
+  }
+  if (session.backend() != proto::SamplerParameters::UNSPECIFIED) {
+    merged.set_backend(session.backend());
+  }
+  if (session.compute_exact_log_probs()) {
+    merged.set_compute_exact_log_probs(true);
+  }
+  return merged;
 }
 
 // Margin for the default prefill batch size assuming the tokens to indicate the
@@ -937,13 +1019,11 @@ absl::Status SessionConfig::MaybeUpdateAndValidate(
   if (engine_settings.GetLlmMetadata().has_value()) {
     const auto llm_metadata = engine_settings.GetLlmMetadata().value();
     proto::SamplerParameters& sampler_params = GetMutableSamplerParams();
-    // Update the sampler params if the session config does not have a sampler
-    // params and the engine settings has a sampler params (probably read from
-    // the model file).
-    if ((sampler_params.type() == proto::SamplerParameters::TYPE_UNSPECIFIED)) {
-      if (llm_metadata.has_sampler_params()) {
-        sampler_params = engine_settings.GetLlmMetadata()->sampler_params();
-      }
+    // Fill in the sampler params that the session config leaves unset from
+    // the engine settings (probably read from the model file).
+    if (llm_metadata.has_sampler_params()) {
+      sampler_params =
+          MergeSamplerParams(llm_metadata.sampler_params(), sampler_params);
     }
     if (sampler_backend_ == Backend::UNSPECIFIED) {
       proto::SamplerParameters::Backend backend_to_use =

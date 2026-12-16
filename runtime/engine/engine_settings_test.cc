@@ -1621,6 +1621,270 @@ TEST(SessionConfigTest,
   EXPECT_EQ(session_config.GetSamplerParams().p(), 0.5f);
 }
 
+// Returns TOP_P sampler params with k = 40, p = 0.9, temperature = 0.7, and
+// seed = 7.
+proto::SamplerParameters TopPModelSampler() {
+  proto::SamplerParameters sampler;
+  sampler.set_type(proto::SamplerParameters::TOP_P);
+  sampler.set_k(40);
+  sampler.set_p(0.9f);
+  sampler.set_temperature(0.7f);
+  sampler.set_seed(7);
+  return sampler;
+}
+
+// Returns CPU engine settings validated against metadata whose sampler params
+// are `model_sampler`.
+absl::StatusOr<EngineSettings> CreateSettingsWithModelSampler(
+    const proto::SamplerParameters& model_sampler) {
+  absl::StatusOr<ModelAssets> model_assets =
+      ModelAssets::Create("test_model_path_1");
+  if (!model_assets.ok()) {
+    return model_assets.status();
+  }
+  absl::StatusOr<EngineSettings> settings =
+      EngineSettings::CreateDefault(*model_assets);
+  if (!settings.ok()) {
+    return settings.status();
+  }
+  MockTokenizer tokenizer;
+  EXPECT_CALL(tokenizer, TokenIdsToText).WillRepeatedly(Return("fake_text"));
+  EXPECT_CALL(tokenizer, TokenToId).WillRepeatedly(Return(1));
+  EXPECT_CALL(tokenizer, TextToTokenIds)
+      .WillRepeatedly(Return(std::vector<int>{1}));
+  proto::LlmMetadata llm_metadata = CreateLlmMetadata();
+  *llm_metadata.mutable_sampler_params() = model_sampler;
+  if (absl::Status status =
+          settings->MaybeUpdateAndValidate(&tokenizer, &llm_metadata);
+      !status.ok()) {
+    return status;
+  }
+  return settings;
+}
+
+TEST(SessionConfigTest, MaybeUpdateAndValidateNoSamplerFieldSetKeepsModel) {
+  ASSERT_OK_AND_ASSIGN(EngineSettings settings,
+                       CreateSettingsWithModelSampler(TopPModelSampler()));
+  auto session_config = SessionConfig::CreateDefault();
+
+  ASSERT_OK(session_config.MaybeUpdateAndValidate(settings));
+
+  const proto::SamplerParameters& params = session_config.GetSamplerParams();
+  EXPECT_EQ(params.type(), proto::SamplerParameters::TOP_P);
+  EXPECT_EQ(params.k(), 40);
+  EXPECT_FLOAT_EQ(params.p(), 0.9f);
+  EXPECT_FLOAT_EQ(params.temperature(), 0.7f);
+  EXPECT_EQ(params.seed(), 7);
+}
+
+TEST(SessionConfigTest,
+     MaybeUpdateAndValidateOneSamplerFieldSetKeepsOthersFromModel) {
+  ASSERT_OK_AND_ASSIGN(EngineSettings settings,
+                       CreateSettingsWithModelSampler(TopPModelSampler()));
+  auto session_config = SessionConfig::CreateDefault();
+  session_config.GetMutableSamplerParams().set_temperature(0.2f);
+
+  ASSERT_OK(session_config.MaybeUpdateAndValidate(settings));
+
+  const proto::SamplerParameters& params = session_config.GetSamplerParams();
+  EXPECT_EQ(params.type(), proto::SamplerParameters::TOP_P);
+  EXPECT_EQ(params.k(), 40);
+  EXPECT_FLOAT_EQ(params.p(), 0.9f);
+  EXPECT_FLOAT_EQ(params.temperature(), 0.2f);
+  EXPECT_EQ(params.seed(), 7);
+}
+
+TEST(SessionConfigTest,
+     MaybeUpdateAndValidateSamplerFieldSetToZeroOverridesModel) {
+  ASSERT_OK_AND_ASSIGN(EngineSettings settings,
+                       CreateSettingsWithModelSampler(TopPModelSampler()));
+  auto session_config = SessionConfig::CreateDefault();
+  session_config.GetMutableSamplerParams().set_temperature(0.0f);
+  session_config.GetMutableSamplerParams().set_seed(0);
+
+  ASSERT_OK(session_config.MaybeUpdateAndValidate(settings));
+
+  const proto::SamplerParameters& params = session_config.GetSamplerParams();
+  EXPECT_FLOAT_EQ(params.temperature(), 0.0f);
+  EXPECT_EQ(params.seed(), 0);
+  EXPECT_EQ(params.k(), 40);
+}
+
+TEST(SessionConfigTest,
+     MaybeUpdateAndValidateSamplerTypeSetKeepsUnsetFieldsFromModel) {
+  ASSERT_OK_AND_ASSIGN(EngineSettings settings,
+                       CreateSettingsWithModelSampler(TopPModelSampler()));
+  auto session_config = SessionConfig::CreateDefault();
+  session_config.GetMutableSamplerParams().set_type(
+      proto::SamplerParameters::TOP_K);
+  session_config.GetMutableSamplerParams().set_k(5);
+
+  ASSERT_OK(session_config.MaybeUpdateAndValidate(settings));
+
+  const proto::SamplerParameters& params = session_config.GetSamplerParams();
+  EXPECT_EQ(params.type(), proto::SamplerParameters::TOP_K);
+  EXPECT_EQ(params.k(), 5);
+  EXPECT_FLOAT_EQ(params.temperature(), 0.7f);
+  EXPECT_EQ(params.seed(), 7);
+}
+
+TEST(SessionConfigTest, MaybeUpdateAndValidateAllSamplerFieldsSetOverrideAll) {
+  ASSERT_OK_AND_ASSIGN(EngineSettings settings,
+                       CreateSettingsWithModelSampler(TopPModelSampler()));
+  auto session_config = SessionConfig::CreateDefault();
+  proto::SamplerParameters& session_sampler =
+      session_config.GetMutableSamplerParams();
+  session_sampler.set_type(proto::SamplerParameters::TOP_P);
+  session_sampler.set_k(3);
+  session_sampler.set_p(0.5f);
+  session_sampler.set_temperature(0.1f);
+  session_sampler.set_seed(1234);
+
+  ASSERT_OK(session_config.MaybeUpdateAndValidate(settings));
+
+  const proto::SamplerParameters& params = session_config.GetSamplerParams();
+  EXPECT_EQ(params.type(), proto::SamplerParameters::TOP_P);
+  EXPECT_EQ(params.k(), 3);
+  EXPECT_FLOAT_EQ(params.p(), 0.5f);
+  EXPECT_FLOAT_EQ(params.temperature(), 0.1f);
+  EXPECT_EQ(params.seed(), 1234);
+}
+
+TEST(SessionConfigTest,
+     MaybeUpdateAndValidateTopPSetOnTopKModelSamplesWithTopP) {
+  proto::SamplerParameters model_sampler;
+  model_sampler.set_type(proto::SamplerParameters::TOP_K);
+  model_sampler.set_k(40);
+  model_sampler.set_temperature(0.7f);
+  model_sampler.set_seed(7);
+  ASSERT_OK_AND_ASSIGN(EngineSettings settings,
+                       CreateSettingsWithModelSampler(model_sampler));
+  auto session_config = SessionConfig::CreateDefault();
+  session_config.GetMutableSamplerParams().set_p(0.5f);
+
+  ASSERT_OK(session_config.MaybeUpdateAndValidate(settings));
+
+  const proto::SamplerParameters& params = session_config.GetSamplerParams();
+  EXPECT_EQ(params.type(), proto::SamplerParameters::TOP_P);
+  EXPECT_EQ(params.k(), 40);
+  EXPECT_FLOAT_EQ(params.p(), 0.5f);
+  EXPECT_FLOAT_EQ(params.temperature(), 0.7f);
+  EXPECT_EQ(params.seed(), 7);
+}
+
+TEST(SessionConfigTest, MaybeUpdateAndValidateSeedSetKeepsModelSamplerType) {
+  proto::SamplerParameters model_sampler;
+  model_sampler.set_type(proto::SamplerParameters::TOP_K);
+  model_sampler.set_k(40);
+  model_sampler.set_temperature(0.7f);
+  ASSERT_OK_AND_ASSIGN(EngineSettings settings,
+                       CreateSettingsWithModelSampler(model_sampler));
+  auto session_config = SessionConfig::CreateDefault();
+  session_config.GetMutableSamplerParams().set_seed(3);
+
+  ASSERT_OK(session_config.MaybeUpdateAndValidate(settings));
+
+  const proto::SamplerParameters& params = session_config.GetSamplerParams();
+  EXPECT_EQ(params.type(), proto::SamplerParameters::TOP_K);
+  EXPECT_EQ(params.k(), 40);
+  EXPECT_FLOAT_EQ(params.temperature(), 0.7f);
+  EXPECT_EQ(params.seed(), 3);
+}
+
+TEST(SessionConfigTest,
+     MaybeUpdateAndValidateTemperatureSetOnGreedyModelStaysGreedy) {
+  proto::SamplerParameters model_sampler;
+  model_sampler.set_type(proto::SamplerParameters::GREEDY);
+  ASSERT_OK_AND_ASSIGN(EngineSettings settings,
+                       CreateSettingsWithModelSampler(model_sampler));
+  auto session_config = SessionConfig::CreateDefault();
+  session_config.GetMutableSamplerParams().set_temperature(0.8f);
+
+  ASSERT_OK(session_config.MaybeUpdateAndValidate(settings));
+
+  // Greedy expressed as top-p: only the top-1 token can be picked, while
+  // keeping p > 0 so TopPSamplerCpu accepts the parameters.
+  const proto::SamplerParameters& params = session_config.GetSamplerParams();
+  EXPECT_EQ(params.type(), proto::SamplerParameters::TOP_P);
+  EXPECT_EQ(params.k(), 1);
+  EXPECT_FLOAT_EQ(params.p(), 1.0f);
+  EXPECT_FLOAT_EQ(params.temperature(), 0.8f);
+}
+
+TEST(SessionConfigTest,
+     MaybeUpdateAndValidateAllSamplerFieldsSetOnGreedyModelSample) {
+  proto::SamplerParameters model_sampler;
+  model_sampler.set_type(proto::SamplerParameters::GREEDY);
+  ASSERT_OK_AND_ASSIGN(EngineSettings settings,
+                       CreateSettingsWithModelSampler(model_sampler));
+  auto session_config = SessionConfig::CreateDefault();
+  proto::SamplerParameters& session_sampler =
+      session_config.GetMutableSamplerParams();
+  session_sampler.set_k(40);
+  session_sampler.set_p(0.95f);
+  session_sampler.set_temperature(0.8f);
+
+  ASSERT_OK(session_config.MaybeUpdateAndValidate(settings));
+
+  const proto::SamplerParameters& params = session_config.GetSamplerParams();
+  EXPECT_EQ(params.type(), proto::SamplerParameters::TOP_P);
+  EXPECT_EQ(params.k(), 40);
+  EXPECT_FLOAT_EQ(params.p(), 0.95f);
+  EXPECT_FLOAT_EQ(params.temperature(), 0.8f);
+}
+
+TEST(SessionConfigTest,
+     MaybeUpdateAndValidateInvalidOverridesWithUnspecifiedModelTypeRejected) {
+  ASSERT_OK_AND_ASSIGN(ModelAssets model_assets,
+                       ModelAssets::Create("test_model_path_1"));
+  ASSERT_OK_AND_ASSIGN(
+      EngineSettings settings,
+      EngineSettings::CreateDefault(model_assets, Backend::GPU_ARTISAN));
+  MockTokenizer tokenizer;
+  EXPECT_CALL(tokenizer, TokenIdsToText).WillRepeatedly(Return("fake_text"));
+  EXPECT_CALL(tokenizer, TokenToId).WillRepeatedly(Return(1));
+  EXPECT_CALL(tokenizer, TextToTokenIds)
+      .WillRepeatedly(Return(std::vector<int>{1}));
+  proto::LlmMetadata llm_metadata = CreateLlmMetadata();
+  llm_metadata.clear_sampler_params();
+  ASSERT_OK(settings.MaybeUpdateAndValidate(&tokenizer, &llm_metadata));
+  ASSERT_EQ(settings.GetLlmMetadata()->sampler_params().type(),
+            proto::SamplerParameters::TYPE_UNSPECIFIED);
+
+  {
+    auto session_config = SessionConfig::CreateDefault();
+    session_config.GetMutableSamplerParams().set_k(0);
+    EXPECT_THAT(session_config.MaybeUpdateAndValidate(settings),
+                testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    auto session_config = SessionConfig::CreateDefault();
+    session_config.GetMutableSamplerParams().set_p(-0.1f);
+    EXPECT_THAT(session_config.MaybeUpdateAndValidate(settings),
+                testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    auto session_config = SessionConfig::CreateDefault();
+    session_config.GetMutableSamplerParams().set_p(
+        std::numeric_limits<float>::quiet_NaN());
+    EXPECT_THAT(session_config.MaybeUpdateAndValidate(settings),
+                testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    auto session_config = SessionConfig::CreateDefault();
+    session_config.GetMutableSamplerParams().set_temperature(-1.0f);
+    EXPECT_THAT(session_config.MaybeUpdateAndValidate(settings),
+                testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    auto session_config = SessionConfig::CreateDefault();
+    session_config.GetMutableSamplerParams().set_temperature(
+        std::numeric_limits<float>::infinity());
+    EXPECT_THAT(session_config.MaybeUpdateAndValidate(settings),
+                testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
 TEST(SessionConfigTest, MaybeUpdateAndValidateMaxNumTokens) {
   auto model_assets = ModelAssets::Create("test_model_path_1");
   ASSERT_OK(model_assets);

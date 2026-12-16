@@ -362,10 +362,6 @@ LiteRtLmStatusCode litert_lm_sampler_params_create(
   }
   auto params = std::make_unique<LiteRtLmSamplerParams>();
   params->type = type;
-  params->top_k = 0;
-  params->top_p = 0.0f;
-  params->temperature = 0.0f;
-  params->seed = 0;
   *out_params = params.release();
   return kLiteRtLmStatusOk;
 }
@@ -518,10 +514,28 @@ LiteRtLmStatusCode litert_lm_session_config_set_sampler_params(
 
   params.set_type(ToSamplerParametersType(sampler_params->type));
 
-  params.set_k(sampler_params->top_k);
-  params.set_p(sampler_params->top_p);
-  params.set_temperature(sampler_params->temperature);
-  params.set_seed(sampler_params->seed);
+  // Fields that were not set are cleared, so that they keep the model's
+  // default sampler parameters (see SessionConfig::MaybeUpdateAndValidate).
+  if (sampler_params->top_k.has_value()) {
+    params.set_k(*sampler_params->top_k);
+  } else {
+    params.clear_k();
+  }
+  if (sampler_params->top_p.has_value()) {
+    params.set_p(*sampler_params->top_p);
+  } else {
+    params.clear_p();
+  }
+  if (sampler_params->temperature.has_value()) {
+    params.set_temperature(*sampler_params->temperature);
+  } else {
+    params.clear_temperature();
+  }
+  if (sampler_params->seed.has_value()) {
+    params.set_seed(*sampler_params->seed);
+  } else {
+    params.clear_seed();
+  }
   return kLiteRtLmStatusOk;
 }
 
