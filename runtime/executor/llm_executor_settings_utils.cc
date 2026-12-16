@@ -316,6 +316,9 @@ absl::StatusOr<litert::Options> CreateCompilationOptions(
           advanced_settings.num_threads_to_compile >= 0
               ? advanced_settings.num_threads_to_compile
               : DefaultNumThreadsToCompile());
+      if (advanced_settings.enable_profiling) {
+        gpu_compilation_options.EnableOpProfiling(true);
+      }
       compilation_options.SetHardwareAccelerators(HwAccelerators::kGpu);
       break;
     }
