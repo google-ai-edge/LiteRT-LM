@@ -14,6 +14,7 @@
 
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -1833,6 +1834,245 @@ TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
       }
     }
   }
+}
+
+// Creates a host memory mask of the shape `dims`, whose elements are of
+// `element_type` and take `element_size` bytes each.
+auto CreateParallelDrafterMask(const ::litert::Environment& env,
+                               ElementType element_type, size_t element_size,
+                               const ::litert::Dimensions& dims) {
+  size_t num_elements = 1;
+  for (int dim : dims) num_elements *= dim;
+  return TensorBuffer::CreateManaged(
+      env, ::litert::TensorBufferType::kHostMemory,
+      RankedTensorType(element_type, ::litert::Layout(dims)),
+      element_size * num_elements);
+}
+
+// Returns the mask of a parallel drafter pass with `num_slots` draft slots over
+// a KV cache of `context_size` entries, as rows of '1' (visible) and '0'. The
+// whole mask is visible before the fill, so every '0' is one that the fill
+// wrote. Returns no rows after a failure.
+std::vector<std::string> ParallelDrafterMaskRows(
+    int context_size, int num_slots, int anchor, int num_drafts,
+    std::optional<int> sliding_window_size) {
+  auto env = ::litert::Environment::Create({});
+  if (!env) {
+    ADD_FAILURE() << "Failed to create the environment.";
+    return {};
+  }
+  const int row_size = context_size + num_slots;
+  auto mask = CreateParallelDrafterMask(*env, ElementType::Bool, sizeof(bool),
+                                        {1, 1, num_slots, row_size});
+  if (!mask) {
+    ADD_FAILURE() << "Failed to create the mask.";
+    return {};
+  }
+  {
+    auto lock = litert::TensorBufferScopedLock::Create(
+        *mask, litert::TensorBuffer::LockMode::kWrite);
+    if (!lock) {
+      ADD_FAILURE() << "Failed to lock the mask.";
+      return {};
+    }
+    std::fill_n(static_cast<bool*>(lock->second), num_slots * row_size, true);
+  }
+  const absl::Status status = FillParallelDrafterAttentionMask(
+      *mask, /*is_f16=*/false, anchor, num_drafts, sliding_window_size);
+  if (!status.ok()) {
+    ADD_FAILURE() << status;
+    return {};
+  }
+  auto lock = litert::TensorBufferScopedLock::Create(
+      *mask, litert::TensorBuffer::LockMode::kRead);
+  if (!lock) {
+    ADD_FAILURE() << "Failed to lock the mask.";
+    return {};
+  }
+  const bool* values = static_cast<const bool*>(lock->second);
+  std::vector<std::string> rows(num_slots);
+  for (int row = 0; row < num_slots; ++row) {
+    for (int col = 0; col < row_size; ++col) {
+      rows[row].push_back(values[row * row_size + col] ? '1' : '0');
+    }
+  }
+  return rows;
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     FillParallelDrafterAttentionMask_CacheWithAnEntryPerPosition) {
+  // The cache holds the positions 0..2. All the slots draft.
+  EXPECT_THAT(ParallelDrafterMaskRows(/*context_size=*/8, /*num_slots=*/3,
+                                      /*anchor=*/2, /*num_drafts=*/3,
+                                      /*sliding_window_size=*/std::nullopt),
+              ElementsAre("11100000111", "11100000111", "11100000111"));
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     FillParallelDrafterAttentionMask_MasksTheUnusedSlots) {
+  // Only two of the four slots draft: the rows and the draft columns of the
+  // other two stay masked.
+  EXPECT_THAT(ParallelDrafterMaskRows(/*context_size=*/4, /*num_slots=*/4,
+                                      /*anchor=*/1, /*num_drafts=*/2,
+                                      /*sliding_window_size=*/std::nullopt),
+              ElementsAre("11001100", "11001100", "00000000", "00000000"));
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     FillParallelDrafterAttentionMask_SlidingWindow) {
+  // The window of the first draft position, 6, holds the positions 3..6, of
+  // which 3..5 are in the cache.
+  EXPECT_THAT(ParallelDrafterMaskRows(/*context_size=*/8, /*num_slots=*/2,
+                                      /*anchor=*/5, /*num_drafts=*/2,
+                                      /*sliding_window_size=*/4),
+              ElementsAre("0001110011", "0001110011"));
+  // A window that starts before position 0 holds the positions 0..2.
+  EXPECT_THAT(ParallelDrafterMaskRows(/*context_size=*/8, /*num_slots=*/2,
+                                      /*anchor=*/2, /*num_drafts=*/2,
+                                      /*sliding_window_size=*/6),
+              ElementsAre("1110000011", "1110000011"));
+  // A window of one position holds the first draft position only.
+  EXPECT_THAT(ParallelDrafterMaskRows(/*context_size=*/8, /*num_slots=*/2,
+                                      /*anchor=*/5, /*num_drafts=*/2,
+                                      /*sliding_window_size=*/1),
+              ElementsAre("0000000011", "0000000011"));
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     FillParallelDrafterAttentionMask_RingAfterWrapAround) {
+  // A ring of 8 entries after position 10: the columns 0..2 hold the
+  // positions 8..10 and the columns 3..7 the positions 3..7. The window of the
+  // first draft position, 11, holds the positions 6..11.
+  EXPECT_THAT(ParallelDrafterMaskRows(/*context_size=*/8, /*num_slots=*/2,
+                                      /*anchor=*/10, /*num_drafts=*/1,
+                                      /*sliding_window_size=*/6),
+              ElementsAre("1110001110", "0000000000"));
+  // A window wider than the ring sees the whole ring.
+  EXPECT_THAT(ParallelDrafterMaskRows(/*context_size=*/8, /*num_slots=*/2,
+                                      /*anchor=*/10, /*num_drafts=*/1,
+                                      /*sliding_window_size=*/100),
+              ElementsAre("1111111110", "0000000000"));
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     FillParallelDrafterAttentionMask_SeesThePositionsInTheCacheAndTheWindow) {
+  // Position p is in column p % context. The slot sees it if the cache still
+  // holds it (the last `context` positions up to the anchor) and it is in the
+  // window of the first draft position, anchor + 1.
+  constexpr int kContextSize = 5;
+  for (int anchor = 0; anchor < 2 * kContextSize + 2; ++anchor) {
+    // A window of 0 stands for no window.
+    for (int window = 0; window <= kContextSize + 2; ++window) {
+      SCOPED_TRACE(::testing::Message()
+                   << "Anchor: " << anchor << ", window: " << window);
+      std::string expected(kContextSize, '0');
+      for (int position = std::max(0, anchor - kContextSize + 1);
+           position <= anchor; ++position) {
+        if (window == 0 || position > anchor + 1 - window) {
+          expected[position % kContextSize] = '1';
+        }
+      }
+      expected.push_back('1');  // The drafting slot.
+      EXPECT_THAT(ParallelDrafterMaskRows(
+                      kContextSize, /*num_slots=*/1, anchor, /*num_drafts=*/1,
+                      window == 0 ? std::nullopt : std::optional<int>(window)),
+                  ElementsAre(expected));
+    }
+  }
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     FillParallelDrafterAttentionMask_Float32) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, ::litert::Environment::Create({}));
+  // Two slots over a cache of two entries.
+  auto mask = CreateParallelDrafterMask(env, ElementType::Float32,
+                                        sizeof(float), {1, 1, 2, 4});
+  ASSERT_TRUE(mask);
+  for (bool is_f16 : {false, true}) {
+    ASSERT_OK(FillParallelDrafterAttentionMask(*mask, is_f16, /*anchor=*/0,
+                                               /*num_drafts=*/1));
+    auto lock = litert::TensorBufferScopedLock::Create(
+        *mask, litert::TensorBuffer::LockMode::kRead);
+    ASSERT_TRUE(lock);
+    const float* values = static_cast<const float*>(lock->second);
+    const float masked =
+        is_f16 ? -45824.0f : -0.7f * std::numeric_limits<float>::max();
+    EXPECT_THAT(std::vector<float>(values, values + 8),
+                ElementsAre(0.0f, masked, 0.0f, masked,  // The drafting slot.
+                            masked, masked, masked, masked));
+  }
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     FillParallelDrafterAttentionMask_Float16) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, ::litert::Environment::Create({}));
+  // Two slots over a cache of two entries.
+  auto mask = CreateParallelDrafterMask(env, ElementType::Float16,
+                                        sizeof(tflite::half), {1, 1, 2, 4});
+  ASSERT_TRUE(mask);
+  ASSERT_OK(FillParallelDrafterAttentionMask(*mask, /*is_f16=*/true,
+                                             /*anchor=*/0, /*num_drafts=*/1));
+  auto lock = litert::TensorBufferScopedLock::Create(
+      *mask, litert::TensorBuffer::LockMode::kRead);
+  ASSERT_TRUE(lock);
+  const tflite::half* values = static_cast<const tflite::half*>(lock->second);
+  const float masked = -45824.0f;
+  EXPECT_THAT(std::vector<float>(values, values + 8),
+              ElementsAre(0.0f, masked, 0.0f, masked,  // The drafting slot.
+                          masked, masked, masked, masked));
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     FillParallelDrafterAttentionMask_InvalidArguments) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, ::litert::Environment::Create({}));
+  auto mask = CreateParallelDrafterMask(env, ElementType::Bool, sizeof(bool),
+                                        {1, 1, 2, 6});
+  ASSERT_TRUE(mask);
+  // More drafts than slots, no drafts, an empty cache, and an empty window.
+  EXPECT_THAT(FillParallelDrafterAttentionMask(*mask, /*is_f16=*/false,
+                                               /*anchor=*/0, /*num_drafts=*/3),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("number of drafts")));
+  EXPECT_THAT(FillParallelDrafterAttentionMask(*mask, /*is_f16=*/false,
+                                               /*anchor=*/0, /*num_drafts=*/0),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("number of drafts")));
+  EXPECT_THAT(
+      FillParallelDrafterAttentionMask(*mask, /*is_f16=*/false,
+                                       /*anchor=*/-1, /*num_drafts=*/1),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("anchor")));
+  EXPECT_THAT(
+      FillParallelDrafterAttentionMask(*mask, /*is_f16=*/false, /*anchor=*/0,
+                                       /*num_drafts=*/1,
+                                       /*sliding_window_size=*/0),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("sliding window")));
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     FillParallelDrafterAttentionMask_InvalidMasks) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, ::litert::Environment::Create({}));
+  // Not four dimensions, more than one batch or head, no slots, and no room
+  // for the cache next to the slots.
+  const std::vector<::litert::Dimensions> invalid_shapes = {
+      {1, 2, 6}, {2, 1, 2, 6}, {1, 2, 2, 6}, {1, 1, 0, 4}, {1, 1, 2, 2}};
+  for (const ::litert::Dimensions& dims : invalid_shapes) {
+    auto mask =
+        CreateParallelDrafterMask(env, ElementType::Bool, sizeof(bool), dims);
+    ASSERT_TRUE(mask);
+    EXPECT_THAT(
+        FillParallelDrafterAttentionMask(*mask, /*is_f16=*/false, /*anchor=*/0,
+                                         /*num_drafts=*/1),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("shape")));
+  }
+
+  auto int_mask = CreateParallelDrafterMask(env, ElementType::Int32,
+                                            sizeof(int32_t), {1, 1, 2, 6});
+  ASSERT_TRUE(int_mask);
+  EXPECT_THAT(
+      FillParallelDrafterAttentionMask(*int_mask, /*is_f16=*/false,
+                                       /*anchor=*/0, /*num_drafts=*/1),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("data type")));
 }
 
 TEST(LlmLiteRTCompiledModelExecutorUtilsTest,

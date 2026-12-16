@@ -34,6 +34,22 @@ absl::StatusOr<std::vector<std::vector<int>>> TopKTokenIds(
     absl::Span<const float> logits, int k, int batch_size = 1,
     int sequence_size = 1);
 
+// The top candidates of one row of logits: its largest logits and their token
+// ids, ordered by descending logit and then by ascending token id. Of the
+// tokens tied for the last places, the ones with the lowest ids are candidates.
+struct TopKCandidates {
+  std::vector<float> logits;
+  std::vector<int> token_ids;
+};
+
+// Returns the top `k` candidates of `row_logits`, the logits of one row
+// ([vocab_size]), which must not hold a NaN. Unlike TopKTokenIds(), this takes
+// a single row and also returns the logits, for a caller that passes the
+// candidates on (e.g. to a model that re-ranks them). Returns InvalidArgument
+// unless 0 < k <= row_logits.size().
+absl::StatusOr<TopKCandidates> TopKCandidatesOfRow(
+    absl::Span<const float> row_logits, int k);
+
 // Computes the softmax of the given logits.
 //   - logits: a 3D tensor (in a flattened buffer) of shape
 //     [batch_size, sequence_size, vocab_size].

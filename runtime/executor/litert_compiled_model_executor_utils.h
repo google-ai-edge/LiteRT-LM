@@ -306,6 +306,27 @@ absl::Status InitializeAndFillAttentionMask(
     std::optional<int> sliding_window_size = std::nullopt,
     std::optional<RingBufferAttentionMaskMode> mode = std::nullopt);
 
+// Initializes and fills the attention mask of a parallel drafter, which drafts
+// several tokens in one run. The mask is [1, 1, slots, context + slots]: a row
+// per draft slot, over the base model's KV cache entries followed by the draft
+// slots. A used slot attends to the cache up to `anchor` and to every used
+// slot. Unused slots stay masked, as rows and as columns.
+// mask - The attention mask tensor to be initialized and filled.
+// is_f16 - Whether to use the FP16 mask floor (-45824) when initializing a
+//          Float32 mask tensor; ignored for Bool and Float16 masks.
+// anchor - The last position in the cache, which may be a ring buffer
+//          (position p is in column p % context). The drafts follow it.
+// num_drafts - The number of slots that the run uses: the first ones.
+// sliding_window_size - If set, the cache is that of local attention, and a
+//          used slot attends only to its last `sliding_window_size - 1`
+//          positions: the window of the first draft.
+// Returns InvalidArgument if the mask doesn't have that shape or its elements
+// are not Bool, Float16 or Float32, `anchor` is negative, `num_drafts` is not
+// in [1, slots], or `sliding_window_size` is set and not positive.
+absl::Status FillParallelDrafterAttentionMask(
+    ::litert::TensorBuffer& mask, bool is_f16, int anchor, int num_drafts,
+    std::optional<int> sliding_window_size = std::nullopt);
+
 // Fills the parameters used by single buffer cache update from
 // start_index to start_index + update_length.
 // Note that this parameter tensor is used by add_values_to_cache kernel and

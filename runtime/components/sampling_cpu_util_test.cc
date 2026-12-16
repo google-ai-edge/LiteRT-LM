@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <utility>
 #include <vector>
@@ -74,6 +75,84 @@ TEST(SamplingCpuUtilTest, TopKTokenIds_SequenceLength2) {
   ASSERT_TRUE(topk_token_ids.ok());
   EXPECT_EQ(topk_token_ids->size(), 1);
   EXPECT_THAT((*topk_token_ids)[0], ElementsAre(1, 1));
+}
+
+TEST(SamplingCpuUtilTest, TopKCandidatesOfRow_OrdersByDescendingLogit) {
+  const std::vector<float> logits = {0.1, 0.5, 0.4, 0.2, 0.9};
+  auto candidates = TopKCandidatesOfRow(logits, /*k=*/3);
+  ASSERT_TRUE(candidates.ok());
+  EXPECT_THAT(candidates->token_ids, ElementsAre(4, 1, 2));
+  EXPECT_THAT(candidates->logits, ElementsAre(0.9f, 0.5f, 0.4f));
+}
+
+TEST(SamplingCpuUtilTest, TopKCandidatesOfRow_BreaksTiesByAscendingTokenId) {
+  const std::vector<float> logits = {0.5, 0.1, 0.5, 0.5};
+  auto candidates = TopKCandidatesOfRow(logits, /*k=*/2);
+  ASSERT_TRUE(candidates.ok());
+  EXPECT_THAT(candidates->token_ids, ElementsAre(0, 2));
+  EXPECT_THAT(candidates->logits, ElementsAre(0.5f, 0.5f));
+}
+
+TEST(SamplingCpuUtilTest, TopKCandidatesOfRow_KeepsTheLowestTokenIdsOfATie) {
+  // The 0.9 pushes one of the two 0.5 out of the candidates: the later one.
+  const std::vector<float> logits = {0.5, 0.1, 0.5, 0.9};
+  auto candidates = TopKCandidatesOfRow(logits, /*k=*/2);
+  ASSERT_TRUE(candidates.ok());
+  EXPECT_THAT(candidates->token_ids, ElementsAre(3, 0));
+  EXPECT_THAT(candidates->logits, ElementsAre(0.9f, 0.5f));
+}
+
+TEST(SamplingCpuUtilTest, TopKCandidatesOfRow_MatchesAStableSortOfTheRow) {
+  // Rows of a few distinct values, so that most candidates are tied, and of
+  // sizes on both sides of the SIMD block size. -inf is the logit of a token
+  // that a constraint masks.
+  const std::vector<float> values = {-std::numeric_limits<float>::infinity(),
+                                     -1.0f, 0.0f, 1.0f, 2.0f};
+  std::mt19937 gen(1234);
+  std::uniform_int_distribution<int> value_index(0, values.size() - 1);
+  for (int size : {1, 7, 33, 129, 1003}) {
+    for (int k : {1, 2, 5, 40}) {
+      if (k > size) continue;
+      for (int trial = 0; trial < 8; ++trial) {
+        std::vector<float> logits(size);
+        for (float& logit : logits) logit = values[value_index(gen)];
+        std::vector<int> expected_token_ids(size);
+        std::iota(expected_token_ids.begin(), expected_token_ids.end(), 0);
+        absl::c_stable_sort(expected_token_ids, [&](int a, int b) {
+          return logits[a] > logits[b];
+        });
+        expected_token_ids.resize(k);
+
+        auto candidates = TopKCandidatesOfRow(logits, k);
+        ASSERT_TRUE(candidates.ok());
+        ASSERT_EQ(candidates->token_ids, expected_token_ids)
+            << "size=" << size << " k=" << k << " trial=" << trial;
+        for (int i = 0; i < k; ++i) {
+          ASSERT_EQ(candidates->logits[i], logits[expected_token_ids[i]]);
+        }
+      }
+    }
+  }
+}
+
+TEST(SamplingCpuUtilTest, TopKCandidatesOfRow_WholeRow) {
+  const std::vector<float> logits = {-1.0, 3.0, 2.0};
+  auto candidates = TopKCandidatesOfRow(logits, /*k=*/3);
+  ASSERT_TRUE(candidates.ok());
+  EXPECT_THAT(candidates->token_ids, ElementsAre(1, 2, 0));
+  EXPECT_THAT(candidates->logits, ElementsAre(3.0f, 2.0f, -1.0f));
+}
+
+TEST(SamplingCpuUtilTest, TopKCandidatesOfRow_RejectsKOutsideTheRow) {
+  const std::vector<float> logits = {0.1, 0.5};
+  EXPECT_THAT(TopKCandidatesOfRow(logits, /*k=*/3),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(TopKCandidatesOfRow(logits, /*k=*/0),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(TopKCandidatesOfRow(logits, /*k=*/-1),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(TopKCandidatesOfRow({}, /*k=*/1),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(SamplingCpuUtilTest, Softmax_BatchSize1) {

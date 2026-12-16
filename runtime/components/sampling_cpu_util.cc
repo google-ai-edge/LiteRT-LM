@@ -128,13 +128,24 @@ struct LogitIndex {
 
 // Writes the indices of the `actual_k` largest values of
 // logits[0..vocab_size) to out_indices[0..actual_k), ordered by descending
-// logit and then ascending index. `min_heap` is scratch space that the caller
-// reuses across rows.
+// logit and then ascending index. When more values tie with the smallest
+// selected one than fit, `lowest_index_wins_ties` selects those with the lowest
+// indices; otherwise which of them are selected is unspecified. `min_heap` is
+// scratch space that the caller reuses across rows.
 void TopKMinHeapRow(const float* logits, int vocab_size, int actual_k,
+                    bool lowest_index_wins_ties,
                     std::vector<LogitIndex>& min_heap, int* out_indices) {
   if (actual_k <= 0) return;
 
-  auto min_heap_comp = [](const LogitIndex& l, const LogitIndex& r) {
+  // The root of the heap is the entry to drop next: the smallest logit and,
+  // with `lowest_index_wins_ties`, the highest index among the entries with
+  // it. The scan below goes up the indices and replaces the root only with a
+  // larger logit, so a tied entry never displaces one with a lower index.
+  auto min_heap_comp = [lowest_index_wins_ties](const LogitIndex& l,
+                                                const LogitIndex& r) {
+    if (lowest_index_wins_ties && l.logit == r.logit) {
+      return l.index < r.index;
+    }
     return l.logit > r.logit;
   };
   min_heap.clear();
@@ -231,7 +242,8 @@ absl::StatusOr<std::vector<std::vector<int>>> TopKTokenIds(
       for (int s = 0; s < sequence_size; ++s) {
         const float* sub_logits =
             logits.data() + (b * sequence_size + s) * vocab_size;
-        TopKMinHeapRow(sub_logits, vocab_size, actual_k, min_heap,
+        TopKMinHeapRow(sub_logits, vocab_size, actual_k,
+                       /*lowest_index_wins_ties=*/false, min_heap,
                        output_indices[b].data() + s * k);
       }
     }
@@ -261,6 +273,27 @@ absl::StatusOr<std::vector<std::vector<int>>> TopKTokenIds(
     }
   }
   return output_indices;
+}
+
+absl::StatusOr<TopKCandidates> TopKCandidatesOfRow(
+    absl::Span<const float> row_logits, int k) {
+  const int vocab_size = row_logits.size();
+  if (k <= 0 || k > vocab_size) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("k must be in [1, %d], got %d.", vocab_size, k));
+  }
+  TopKCandidates candidates;
+  candidates.token_ids.resize(k);
+  std::vector<LogitIndex> min_heap;
+  min_heap.reserve(k);
+  TopKMinHeapRow(row_logits.data(), vocab_size, k,
+                 /*lowest_index_wins_ties=*/true, min_heap,
+                 candidates.token_ids.data());
+  candidates.logits.reserve(k);
+  for (int token_id : candidates.token_ids) {
+    candidates.logits.push_back(row_logits[token_id]);
+  }
+  return candidates;
 }
 
 absl::StatusOr<std::vector<std::vector<float>>> Softmax(

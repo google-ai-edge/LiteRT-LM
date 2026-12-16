@@ -42,6 +42,7 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/str_join.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/strings/strip.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
@@ -1130,6 +1131,72 @@ absl::Status InitializeAndFillAttentionMask(
   return FillAttentionMaskImpl(mask, /*init_is_f16=*/is_f16, start_timestep,
                                steps, attention_mask_type, token_ids,
                                sliding_window_size, mode);
+}
+
+absl::Status FillParallelDrafterAttentionMask(
+    litert::TensorBuffer& mask, bool is_f16, int anchor, int num_drafts,
+    std::optional<int> sliding_window_size) {
+  LITERT_ASSIGN_OR_RETURN(auto mask_tensor_type, mask.TensorType());
+  const auto& dims = mask_tensor_type.Layout().Dimensions();
+  if (dims.size() != 4 || dims[0] != 1 || dims[1] != 1 || dims[2] < 1 ||
+      dims[3] <= dims[2]) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "The attention mask of a parallel drafter must have the shape "
+        "[1, 1, slots, context + slots], got [",
+        absl::StrJoin(dims, ", "), "]."));
+  }
+  const int num_slots = dims[2];
+  const int row_size = dims[3];
+  const int context_size = row_size - num_slots;
+  if (num_drafts < 1 || num_drafts > num_slots) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("The number of drafts must be in [1, ", num_slots,
+                     "], got ", num_drafts, "."));
+  }
+  if (anchor < 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("The anchor must not be negative, got ", anchor, "."));
+  }
+  if (sliding_window_size.has_value() && *sliding_window_size < 1) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("The sliding window size must be positive, got ",
+                     *sliding_window_size, "."));
+  }
+
+  LITERT_ASSIGN_OR_RETURN(auto mask_size, mask.PackedSize());
+  LITERT_ASSIGN_OR_RETURN(auto mask_lock_and_addr,
+                          litert::TensorBufferScopedLock::Create(
+                              mask, litert::TensorBuffer::LockMode::kWrite));
+  const litert::ElementType element_type = mask_tensor_type.ElementType();
+  ABSL_RETURN_IF_ERROR(InitializeAttentionMaskBuffer(
+      element_type, mask_lock_and_addr.second, mask_size, is_f16));
+
+  // The cache holds the positions up to the anchor, of which a ring keeps the
+  // last `context_size`. The window of the first draft position holds that
+  // position and the `window - 1` positions before it.
+  int num_visible = std::min(anchor, context_size - 1) + 1;
+  if (sliding_window_size.has_value()) {
+    num_visible = std::min(num_visible, *sliding_window_size - 1);
+  }
+  // Position p is in column p % context_size, so the visible entries are the
+  // columns [start_col, end_col), where a negative start wraps around to the
+  // end of the ring.
+  const int end_col = anchor % context_size + 1;
+  const int start_col = end_col - num_visible;
+  for (int row = 0; row < num_drafts; ++row) {
+    const int row_offset = row * row_size;
+    FillRange(element_type, mask_lock_and_addr.second,
+              row_offset + std::max(start_col, 0), row_offset + end_col);
+    if (start_col < 0) {
+      FillRange(element_type, mask_lock_and_addr.second,
+                row_offset + context_size + start_col,
+                row_offset + context_size);
+    }
+    FillRange(element_type, mask_lock_and_addr.second,
+              row_offset + context_size,
+              row_offset + context_size + num_drafts);
+  }
+  return absl::OkStatus();
 }
 
 absl::StatusOr<std::unique_ptr<ModelResources>>
