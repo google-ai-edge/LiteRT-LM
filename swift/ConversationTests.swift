@@ -278,6 +278,7 @@ class ConversationTests: XCTestCase {
       XCTAssertTrue(
         details.contains("CANCELLED"),
         "Error details should contain 'CANCELLED', but was: \(details)")
+      XCTAssertEqual(error.statusCode, .cancelled)
     } else {
       XCTFail(
         "Expected LiteRTLMError.conversation(.invalidResponse(...)) containing 'CANCELLED', but got: \(String(describing: didReceiveError))"
@@ -324,6 +325,10 @@ class ConversationTests: XCTestCase {
       XCTFail("Stream should have thrown an error.")
     } catch LiteRTLMError.conversation(.invalidResponse(let details)) {
       XCTAssertTrue(details.contains("Failed to parse tool calls"), details)
+      // The stream's native failure reports the code of its native status.
+      let statusCode = LiteRTLMError.conversation(.invalidResponse(details)).statusCode
+      XCTAssertNotNil(statusCode, details)
+      XCTAssertNotEqual(statusCode, .ok)
     }
 
     // Deleting the conversation waits for its task, so whatever the runtime sends after the error
@@ -793,6 +798,8 @@ class ConversationTests: XCTestCase {
     } catch LiteRTLMError.conversation(.invalidResponse(let details)) {
       XCTAssertTrue(
         details.contains("litert_lm_conversation_optional_args_set_tool_choice"), details)
+      XCTAssertEqual(
+        LiteRTLMError.conversation(.invalidResponse(details)).statusCode, .invalidArgument)
     }
   }
 
@@ -808,6 +815,8 @@ class ConversationTests: XCTestCase {
     } catch LiteRTLMError.conversation(.invalidResponse(let details)) {
       XCTAssertTrue(
         details.contains("litert_lm_conversation_optional_args_set_tool_choice"), details)
+      XCTAssertEqual(
+        LiteRTLMError.conversation(.invalidResponse(details)).statusCode, .invalidArgument)
     }
   }
 
@@ -1293,8 +1302,13 @@ class ConversationTests: XCTestCase {
     do { for try await _ in stream {} } catch let error as LiteRTLMError { end = error }
     try require(try receipt.runs == 0, "A pending tool ran after cancellation")
     try require(!gate.followup.reached(), "Callback from a subsequent native registration")
-    try require(end == .conversation(.invalidResponse("CANCELLED: Task cancelled")),
-      "Expected cancellation at handoff, got \(String(describing: end))")
+    guard case .conversation(.invalidResponse(let details))? = end else {
+      throw TestFailure("Expected cancellation at handoff, got \(String(describing: end))")
+    }
+    try require(details.contains("CANCELLED"), details)
+    try require(
+      end?.statusCode == .cancelled,
+      "Expected status code CANCELLED at handoff, got \(String(describing: end?.statusCode))")
     try closeAndCheckDelete(conversation, s)
   }
 

@@ -66,6 +66,9 @@ class ModelInfoTests: XCTestCase {
       XCTAssertFalse(message.isEmpty)
       XCTAssertTrue(litertError.localizedDescription.contains(message))
       XCTAssertNil(LiteRTLMError.getLastErrorMessage())
+      // The native failure reports the code of its native status.
+      XCTAssertNotNil(litertError.statusCode)
+      XCTAssertNotEqual(litertError.statusCode, .ok)
     }
   }
 

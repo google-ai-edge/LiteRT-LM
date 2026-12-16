@@ -365,7 +365,8 @@ public actor EmbeddingEngine {
       if size == 0 {
         return EmbeddingResponse(embedding: [])
       }
-      throw makeError("litert_lm_embedding_response_get_values returned null values")
+      throw makeError(
+        LiteRTLMError.nullOutputDetails("litert_lm_embedding_response_get_values", "values"))
     }
     return EmbeddingResponse(embedding: Array(UnsafeBufferPointer(start: values, count: size)))
   }

@@ -548,7 +548,8 @@ public enum ModelSync {
         nil as UnsafePointer<CChar>?, "litert_lm_model_sync_result_get_cached_path", makeErr
       ) { litert_lm_model_sync_result_get_cached_path(resultHandle, $0) }
       guard let cPath else {
-        throw makeErr("litert_lm_model_sync_result_get_cached_path returned a null path")
+        throw makeErr(
+          LiteRTLMError.nullOutputDetails("litert_lm_model_sync_result_get_cached_path", "path"))
       }
       return String(cString: cPath)
     }

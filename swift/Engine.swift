@@ -119,11 +119,10 @@ public actor Engine {
         "litert_lm_engine_settings_set_lora_rank", settingsError)
       if loraRank > 0 {
         var ranks = [Int32(loraRank)]
-        let status = litert_lm_engine_settings_set_supported_lora_ranks(settings, &ranks, 1)
-        guard status == kLiteRtLmStatusOk else {
-          let errorMsg = LiteRTLMError.consumeLastError() ?? ""
-          throw LiteRTLMError.engine(.failedToSetSupportedLoraRanks(errorMsg))
-        }
+        try LiteRTLMError.check(
+          litert_lm_engine_settings_set_supported_lora_ranks(settings, &ranks, 1),
+          "litert_lm_engine_settings_set_supported_lora_ranks",
+          { .engine(.failedToSetSupportedLoraRanks($0)) })
       }
     }
     if let audioLoraRank = engineConfig.audioLoraRank {
@@ -132,11 +131,10 @@ public actor Engine {
         "litert_lm_engine_settings_set_audio_lora_rank", settingsError)
       if audioLoraRank > 0 {
         var ranks = [Int32(audioLoraRank)]
-        let status = litert_lm_engine_settings_set_supported_audio_lora_ranks(settings, &ranks, 1)
-        guard status == kLiteRtLmStatusOk else {
-          let errorMsg = LiteRTLMError.consumeLastError() ?? ""
-          throw LiteRTLMError.engine(.failedToSetSupportedAudioLoraRanks(errorMsg))
-        }
+        try LiteRTLMError.check(
+          litert_lm_engine_settings_set_supported_audio_lora_ranks(settings, &ranks, 1),
+          "litert_lm_engine_settings_set_supported_audio_lora_ranks",
+          { .engine(.failedToSetSupportedAudioLoraRanks($0)) })
       }
     }
     if let prefill = benchmarkPrefillTokens, let decode = benchmarkDecodeTokens {
@@ -404,13 +402,10 @@ public actor Engine {
     guard let handle else {
       throw LiteRTLMError.engine(.notInitialized)
     }
-    let status =
-      litert_lm_experimental_engine_update_gpu_enable_metal_residency_set(
-        handle, enable)
-    guard status == kLiteRtLmStatusOk else {
-      let errorMsg = LiteRTLMError.consumeLastError() ?? ""
-      throw LiteRTLMError.engine(.failedToUpdateGPUEnableMetalResidencySet(errorMsg))
-    }
+    try LiteRTLMError.check(
+      litert_lm_experimental_engine_update_gpu_enable_metal_residency_set(handle, enable),
+      "litert_lm_experimental_engine_update_gpu_enable_metal_residency_set",
+      { .engine(.failedToUpdateGPUEnableMetalResidencySet($0)) })
   }
 
   deinit {
@@ -484,19 +479,16 @@ private func makeCSessionConfig(
     }
 
     if let loraPath = loraPath {
-      let status = litert_lm_session_config_set_lora_path(cSessionConfig, loraPath)
-      guard status == kLiteRtLmStatusOk else {
-        let errorMsg = LiteRTLMError.consumeLastError() ?? ""
-        throw LiteRTLMError.engine(.failedToSetLoraPath(errorMsg))
-      }
+      try LiteRTLMError.check(
+        litert_lm_session_config_set_lora_path(cSessionConfig, loraPath),
+        "litert_lm_session_config_set_lora_path", { .engine(.failedToSetLoraPath($0)) })
     }
 
     if let audioLoraPath = audioLoraPath {
-      let status = litert_lm_session_config_set_audio_lora_path(cSessionConfig, audioLoraPath)
-      guard status == kLiteRtLmStatusOk else {
-        let errorMsg = LiteRTLMError.consumeLastError() ?? ""
-        throw LiteRTLMError.engine(.failedToSetAudioLoraPath(errorMsg))
-      }
+      try LiteRTLMError.check(
+        litert_lm_session_config_set_audio_lora_path(cSessionConfig, audioLoraPath),
+        "litert_lm_session_config_set_audio_lora_path",
+        { .engine(.failedToSetAudioLoraPath($0)) })
     }
 
     if let speculativeDecodingConfig = speculativeDecodingConfig {

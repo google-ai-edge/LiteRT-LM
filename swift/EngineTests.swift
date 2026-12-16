@@ -332,6 +332,7 @@ class EngineTests: XCTestCase {
       XCTFail("Second init should throw error.")
     } catch let error as LiteRTLMError {
       XCTAssertEqual(error, LiteRTLMError.engine(.alreadyInitialized))
+      XCTAssertEqual(error.statusCode, .failedPrecondition)
     } catch {
       XCTFail("Unexpected error: \(error)")
     }
@@ -356,6 +357,10 @@ class EngineTests: XCTestCase {
       XCTAssertFalse(message.isEmpty, "Expected non-empty error message from native layer")
       XCTAssertTrue(error.localizedDescription.contains(message))
       XCTAssertNil(LiteRTLMError.getLastErrorMessage())
+      // The native failure reports the code of its native status.
+      let statusCode = try XCTUnwrap(error.statusCode)
+      XCTAssertNotEqual(statusCode, .ok)
+      XCTAssertTrue(message.contains("failed with status \(statusCode.rawValue): "), message)
     } catch {
       XCTFail("Unexpected error: \(error)")
     }

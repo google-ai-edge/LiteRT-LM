@@ -420,7 +420,8 @@ public final class Session: @unchecked Sendable {
     _ start: @escaping (OpaquePointer, UnsafeMutableRawPointer) throws -> LiteRtLmStatusCode
   ) -> AsyncThrowingStream<String, Error> {
     return AsyncThrowingStream { continuation in
-      let context = SessionStreamContext(continuation: continuation, session: self)
+      let context = SessionStreamContext(
+        continuation: continuation, session: self, functionName: functionName)
       // The consumer can only terminate the stream after this closure returns, i.e. after the
       // native stream is started or has failed to start.
       continuation.onTermination = { [weak context] termination in
@@ -497,12 +498,19 @@ private final class SessionStreamContext: @unchecked Sendable {
   let continuation: AsyncThrowingStream<String, Error>.Continuation
   let session: Session
 
+  /// The name of the native function that started the stream, used in the error details.
+  let functionName: String
+
   /// Whether the native stream is running. Guarded by the session's state lock.
   var isRunning = false
 
-  init(continuation: AsyncThrowingStream<String, Error>.Continuation, session: Session) {
+  init(
+    continuation: AsyncThrowingStream<String, Error>.Continuation, session: Session,
+    functionName: String
+  ) {
     self.continuation = continuation
     self.session = session
+    self.functionName = functionName
   }
 
   /// Ends the stream and releases the context retained at `contextPointer`.
@@ -534,7 +542,9 @@ private func sessionStreamCallback(userData: UnsafeMutableRawPointer?, chunk: Op
       nil, "litert_lm_stream_chunk_get_error", makeError
     ) { litert_lm_stream_chunk_get_error(chunk, $0) }
     if let errorMessage {
-      throw streamError(String(cString: errorMessage))
+      throw streamError(
+        LiteRTLMError.statusCode(ofChunk: chunk), String(cString: errorMessage),
+        functionName: context.functionName)
     }
     let text: UnsafePointer<CChar>? = try LiteRTLMError.get(
       nil, "litert_lm_stream_chunk_get_text", makeError
@@ -556,15 +566,18 @@ private func sessionStreamCallback(userData: UnsafeMutableRawPointer?, chunk: Op
   }
 }
 
-/// Returns the error of a stream whose chunk carries the native error message `message`.
+/// Returns the error of a stream started by the native function `functionName` whose chunk carries
+/// the status code `code` and the native error message `message`.
 ///
 /// The message is the string form of the native status, e.g. "CANCELLED: ..." for a cancelled
 /// stream, which maps to `LiteRTLMError.session(.cancelled)`.
-private func streamError(_ message: String) -> LiteRTLMError {
+private func streamError(
+  _ code: LiteRTLMStatusCode, _ message: String, functionName: String
+) -> LiteRTLMError {
   if message.hasPrefix("CANCELLED") {
     return .session(.cancelled)
   }
-  return .session(.streamFailed(message))
+  return .session(.streamFailed(LiteRTLMError.failureDetails(functionName, code, message)))
 }
 
 /// Returns the text of the first candidate of the native responses `responses`, which are not

@@ -35,8 +35,12 @@ private let logger = Logger(
 )
 
 let recurringToolCallLimit = 25
-private let cancelledStreamError =
-  LiteRTLMError.conversation(.invalidResponse("CANCELLED: Task cancelled"))
+/// The error of a turn cancelled between two native rounds, e.g. at a tool handoff. It has the form
+/// of the error of a native round cancelled while it runs, so its `statusCode` is `.cancelled`.
+private let cancelledStreamError = LiteRTLMError.conversation(
+  .invalidResponse(
+    LiteRTLMError.failureDetails(
+      "litert_lm_conversation_send_message_stream", .cancelled, "CANCELLED: Task cancelled")))
 
 /// Serializes native calls and keeps the pointer alive through the last stream callback.
 final class ConversationHandle: @unchecked Sendable {
@@ -371,7 +375,8 @@ public final class Conversation: Sendable {
     ) { litert_lm_json_response_get_string(responsePtr, $0) }
     guard let responseChars else {
       throw LiteRTLMError.conversation(
-        .invalidResponse("litert_lm_json_response_get_string returned a null string"))
+        .invalidResponse(
+          LiteRTLMError.nullOutputDetails("litert_lm_json_response_get_string", "string")))
     }
     let responseString = String(cString: responseChars)
 
@@ -750,7 +755,8 @@ public final class Conversation: Sendable {
       guard let cString else {
         throw LiteRTLMError.conversation(
           .invalidResponse(
-            "litert_lm_conversation_render_message_to_string returned a null string"))
+            LiteRTLMError.nullOutputDetails(
+              "litert_lm_conversation_render_message_to_string", "string")))
       }
       return String(cString: cString)
     }
@@ -769,7 +775,8 @@ public final class Conversation: Sendable {
       guard let cString else {
         throw LiteRTLMError.conversation(
           .invalidResponse(
-            "litert_lm_conversation_render_preface_to_string returned a null string"))
+            LiteRTLMError.nullOutputDetails(
+              "litert_lm_conversation_render_preface_to_string", "string")))
       }
       return String(cString: cString)
     }
@@ -1062,9 +1069,10 @@ private func streamCallback(
   }
 
   if let errorMessage = errorMessage {
-    let errorString = String(cString: errorMessage)
-    let error = LiteRTLMError.conversation(.invalidResponse(errorString))
-    endStream(context, userData, throwing: error)
+    let details = LiteRTLMError.failureDetails(
+      "litert_lm_conversation_send_message_stream", LiteRTLMError.statusCode(ofChunk: chunk),
+      String(cString: errorMessage))
+    endStream(context, userData, throwing: LiteRTLMError.conversation(.invalidResponse(details)))
     return
   }
 

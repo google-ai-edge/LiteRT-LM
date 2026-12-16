@@ -296,18 +296,17 @@ public class ModelInfo {
   /// - Parameter modelPath: The path to the LiteRT-LM model file.
   /// - Throws: A `LiteRTLMError` if the model file cannot be loaded.
   public init(throwingModelPath modelPath: String) throws {
-    var handle: OpaquePointer?
-    let status = litert_lm_loaded_file_create(modelPath, &handle)
-    guard status == kLiteRtLmStatusOk, let handle else {
-      let errorMsg = LiteRTLMError.consumeLastError() ?? ""
-      if !errorMsg.isEmpty {
-        Self.logger.error("Failed to load model file at '\(modelPath)': \(errorMsg)")
-      } else {
-        Self.logger.error("Failed to load model file at '\(modelPath)'")
+    do {
+      self.handle = try LiteRTLMError.create(
+        "litert_lm_loaded_file_create", { .modelInfo(.failedToLoadModel($0)) }
+      ) { out in
+        litert_lm_loaded_file_create(modelPath, out)
       }
-      throw LiteRTLMError.modelInfo(.failedToLoadModel(errorMsg))
+    } catch {
+      Self.logger.error(
+        "Failed to load model file at '\(modelPath)': \(error.localizedDescription)")
+      throw error
     }
-    self.handle = handle
   }
 
   /// Loads a LiteRT-LM file from the given path.

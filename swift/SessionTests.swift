@@ -291,18 +291,26 @@ class SessionTests: XCTestCase {
   func testCreateSessionWithMissingLoraFileThrows() async throws {
     let config = try SessionConfig(loraPath: "/nonexistent/lora.tflite")
     await assertThrowsAsync(try await engine.createSession(with: config)) { error in
-      guard case .engine(.failedToSetLoraPath) = error as? LiteRTLMError else {
+      guard case .engine(.failedToSetLoraPath(let details)) = error as? LiteRTLMError else {
         return XCTFail("Unexpected error: \(error)")
       }
+      // The native failure reports the code of its native status.
+      let statusCode = (error as? LiteRTLMError)?.statusCode
+      XCTAssertNotNil(statusCode, details)
+      XCTAssertNotEqual(statusCode, .ok)
     }
   }
 
   func testCreateSessionWithMissingAudioLoraFileThrows() async throws {
     let config = try SessionConfig(audioLoraPath: "/nonexistent/audio_lora.tflite")
     await assertThrowsAsync(try await engine.createSession(with: config)) { error in
-      guard case .engine(.failedToSetAudioLoraPath) = error as? LiteRTLMError else {
+      guard case .engine(.failedToSetAudioLoraPath(let details)) = error as? LiteRTLMError else {
         return XCTFail("Unexpected error: \(error)")
       }
+      // The native failure reports the code of its native status.
+      let statusCode = (error as? LiteRTLMError)?.statusCode
+      XCTAssertNotNil(statusCode, details)
+      XCTAssertNotEqual(statusCode, .ok)
     }
   }
 
@@ -352,6 +360,7 @@ class SessionTests: XCTestCase {
       guard case .session(.invalidInput) = error as? LiteRTLMError else {
         return XCTFail("Unexpected error: \(error)")
       }
+      XCTAssertEqual((error as? LiteRTLMError)?.statusCode, .invalidArgument)
     }
   }
 
@@ -359,9 +368,13 @@ class SessionTests: XCTestCase {
     let session = try await makeSession()
     await assertThrowsAsync(try await session.generateContent([.image(Data([1, 2, 3]))])) {
       error in
-      guard case .session(.operationFailed) = error as? LiteRTLMError else {
+      guard case .session(.operationFailed(let details)) = error as? LiteRTLMError else {
         return XCTFail("Unexpected error: \(error)")
       }
+      // The native failure reports the code of its native status.
+      let statusCode = (error as? LiteRTLMError)?.statusCode
+      XCTAssertNotNil(statusCode, details)
+      XCTAssertNotEqual(statusCode, .ok)
     }
   }
 
@@ -665,6 +678,7 @@ class SessionTests: XCTestCase {
     let session = try await makeSession()
     session.close()
     let notAlive = LiteRTLMError.session(.notAlive)
+    XCTAssertEqual(notAlive.statusCode, .failedPrecondition)
     await assertThrowsAsync(try await session.runPrefill([.text("Hello")])) {
       XCTAssertEqual($0 as? LiteRTLMError, notAlive)
     }
@@ -728,5 +742,143 @@ class SessionTests: XCTestCase {
     XCTAssertFalse(
       LiteRTLMError.engine(.failedToCreateSession("x")).errorDescription?.isEmpty ?? true)
     XCTAssertFalse(LiteRTLMError.config(.invalidMaxOutputTokens).errorDescription?.isEmpty ?? true)
+  }
+
+  // MARK: - Status codes
+
+  func testStreamFailureReportsNativeStatusCode() async throws {
+    // Without `maxOutputTokens`, the test model decodes until the context is full.
+    let session = try await makeSession()
+    do {
+      for try await _ in session.generateContentStream([.text("Hello")]) {}
+      XCTFail("Expected the stream to reach maxNumTokens.")
+    } catch {
+      XCTAssertTrue(isMaxNumTokensReached(error), "Unexpected error: \(error)")
+      XCTAssertEqual((error as? LiteRTLMError)?.statusCode, .resourceExhausted)
+    }
+  }
+
+  func testStatusCodesMatchNativeStatusCodes() {
+    let nativeStatusCodes: [(LiteRTLMStatusCode, LiteRtLmStatusCode)] = [
+      (.ok, kLiteRtLmStatusOk),
+      (.cancelled, kLiteRtLmStatusCancelled),
+      (.unknown, kLiteRtLmStatusUnknown),
+      (.invalidArgument, kLiteRtLmStatusInvalidArgument),
+      (.deadlineExceeded, kLiteRtLmStatusDeadlineExceeded),
+      (.notFound, kLiteRtLmStatusNotFound),
+      (.alreadyExists, kLiteRtLmStatusAlreadyExists),
+      (.permissionDenied, kLiteRtLmStatusPermissionDenied),
+      (.resourceExhausted, kLiteRtLmStatusResourceExhausted),
+      (.failedPrecondition, kLiteRtLmStatusFailedPrecondition),
+      (.aborted, kLiteRtLmStatusAborted),
+      (.outOfRange, kLiteRtLmStatusOutOfRange),
+      (.unimplemented, kLiteRtLmStatusUnimplemented),
+      (.internal, kLiteRtLmStatusInternal),
+      (.unavailable, kLiteRtLmStatusUnavailable),
+      (.dataLoss, kLiteRtLmStatusDataLoss),
+      (.unauthenticated, kLiteRtLmStatusUnauthenticated),
+    ]
+    XCTAssertEqual(nativeStatusCodes.map(\.0), LiteRTLMStatusCode.allCases)
+    for (code, status) in nativeStatusCodes {
+      XCTAssertEqual(code.rawValue, Int(status.rawValue))
+      XCTAssertEqual(LiteRTLMStatusCode(status), code)
+    }
+    XCTAssertEqual(LiteRTLMStatusCode(LiteRtLmStatusCode(rawValue: 99)), .unknown)
+  }
+
+  func testNativeFailuresReportTheirStatusCode() {
+    XCTAssertThrowsError(
+      try LiteRTLMError.check(
+        kLiteRtLmStatusNotFound, "litert_lm_fake", { .session(.operationFailed($0)) })
+    ) { error in
+      XCTAssertEqual((error as? LiteRTLMError)?.statusCode, .notFound)
+      guard case .session(.operationFailed(let details)) = error as? LiteRTLMError else {
+        return XCTFail("Unexpected error: \(error)")
+      }
+      XCTAssertTrue(details.hasPrefix("litert_lm_fake failed with status 5: "), details)
+    }
+    // A status that `LiteRTLMStatusCode` doesn't know keeps its raw value in the details.
+    XCTAssertThrowsError(
+      try LiteRTLMError.check(
+        LiteRtLmStatusCode(rawValue: 42), "litert_lm_fake", { .session(.operationFailed($0)) })
+    ) { error in
+      XCTAssertEqual((error as? LiteRTLMError)?.statusCode, .unknown)
+      guard case .session(.operationFailed(let details)) = error as? LiteRTLMError else {
+        return XCTFail("Unexpected error: \(error)")
+      }
+      XCTAssertTrue(details.hasPrefix("litert_lm_fake failed with status 42: "), details)
+    }
+    // A native function that succeeds with a null output is an internal error.
+    XCTAssertEqual(
+      LiteRTLMError.conversation(
+        .invalidResponse(LiteRTLMError.nullOutputDetails("litert_lm_fake", "string"))
+      ).statusCode, .internal)
+    // A native constructor that succeeds without a handle is an internal error.
+    XCTAssertThrowsError(
+      try LiteRTLMError.create("litert_lm_fake", { .engine(.failedToCreateEngine($0)) }) { _ in
+        kLiteRtLmStatusOk
+      }
+    ) { error in
+      XCTAssertEqual((error as? LiteRTLMError)?.statusCode, .internal)
+    }
+    let streamFailure = LiteRTLMError.failureDetails(
+      "litert_lm_session_run_decode_async", .resourceExhausted, "Max number of tokens reached.")
+    XCTAssertEqual(
+      LiteRTLMError.session(.streamFailed(streamFailure)).statusCode, .resourceExhausted)
+    XCTAssertEqual(
+      LiteRTLMError.conversation(.invalidResponse("litert_lm_fake failed with status 42: x"))
+        .statusCode, .unknown)
+  }
+
+  func testUnreadableChunkStatusIsUnknown() {
+    // The native call fails for a null chunk, which leaves no error message behind.
+    XCTAssertEqual(LiteRTLMError.statusCode(ofChunk: nil), .unknown)
+    XCTAssertNil(LiteRTLMError.getLastErrorMessage())
+  }
+
+  func testErrorsWithoutNativeStatusHaveNoStatusCode() {
+    let errors: [LiteRTLMError] = [
+      .session(.operationFailed("expected 2 scores but got 1")),
+      .conversation(.invalidResponse("{\"text\": \"litert_lm_x failed with status 3: y\"}")),
+      .conversation(.invalidResponse("CANCELLED: not formatted by the Swift API")),
+      // Only LiteRT-LM C API function names start native failure details.
+      .conversation(.invalidResponse("foo failed with status 3: not a native failure")),
+      .conversation(.invalidResponse("litert_lm_ failed with status 3: not a native failure")),
+      .engine(.failedToCreateEngine),
+      .conversation(.invalidJson("x")),
+      .conversation(.failedToSerializeMessage),
+      .conversation(.toolExecutionError(name: "tool", error: "error")),
+      .conversation(.benchmarkInfoUnavailable),
+      .tool(.notFound(name: "tool")),
+      .message(.invalidContent),
+      .modelSync(.httpStatusError(statusCode: 404, message: "Not Found")),
+    ]
+    for error in errors {
+      XCTAssertNil(error.statusCode, "\(error)")
+    }
+  }
+
+  func testBindingErrorsReportTheirStatusCode() {
+    let expectedStatusCodes: [(LiteRTLMError, LiteRTLMStatusCode)] = [
+      (.session(.notAlive), .failedPrecondition),
+      (.conversation(.notAlive), .failedPrecondition),
+      (.session(.streamInProgress), .failedPrecondition),
+      (.engine(.notInitialized), .failedPrecondition),
+      (.engine(.alreadyInitialized), .failedPrecondition),
+      (.embeddingEngine(.notInitialized), .failedPrecondition),
+      (.session(.benchmarkNotEnabled), .failedPrecondition),
+      (.conversation(.responseFormatNotEnabled), .failedPrecondition),
+      (.session(.invalidInput("inputs must not be empty")), .invalidArgument),
+      (.config(.invalidTopK), .invalidArgument),
+      (.modelSync(.invalidURL("x")), .invalidArgument),
+      (.conversation(.recurringToolCallLimitExceeded(limit: 25)), .resourceExhausted),
+      (.session(.failedToStartStream(status: 13, message: "x")), .internal),
+      (.conversation(.failedToStartStream(status: 3)), .invalidArgument),
+      (.conversation(.failedToStartStream(status: 99)), .unknown),
+      (.session(.cancelled), .cancelled),
+    ]
+    for (error, statusCode) in expectedStatusCodes {
+      XCTAssertEqual(error.statusCode, statusCode, "\(error)")
+    }
   }
 }

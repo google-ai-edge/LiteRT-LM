@@ -15,7 +15,52 @@
 import Foundation
 import CLiteRTLM
 
+/// The canonical status codes of LiteRT-LM errors.
+///
+/// The codes and their raw values are those of the native `LiteRtLmStatusCode` (and of
+/// `absl::StatusCode`), so every LiteRT-LM binding reports a failure with the same code.
+public enum LiteRTLMStatusCode: Int, CaseIterable, Sendable {
+  case ok = 0
+  case cancelled = 1
+  case unknown = 2
+  case invalidArgument = 3
+  case deadlineExceeded = 4
+  case notFound = 5
+  case alreadyExists = 6
+  case permissionDenied = 7
+  case resourceExhausted = 8
+  case failedPrecondition = 9
+  case aborted = 10
+  case outOfRange = 11
+  case unimplemented = 12
+  case `internal` = 13
+  case unavailable = 14
+  case dataLoss = 15
+  case unauthenticated = 16
+
+  /// Creates the code of the native status `status`, or `.unknown` if the code isn't known.
+  init(_ status: LiteRtLmStatusCode) {
+    self = LiteRTLMStatusCode(rawValue: Int(status.rawValue)) ?? .unknown
+  }
+}
+
 /// Errors thrown by the LiteRT-LM Swift API.
+///
+/// ## Status codes
+///
+/// `statusCode` tells why an operation failed, with the same `LiteRTLMStatusCode` as the other
+/// LiteRT-LM bindings:
+///
+/// - A native failure, of a blocking call or of a stream, has the code of the native status.
+/// - Using a closed or cancelled `Session` or `Conversation`, or starting an operation while a
+///   `Session` stream is running: `.failedPrecondition`.
+/// - An invalid argument or configuration value detected by the Swift API, e.g. empty session
+///   inputs: `.invalidArgument`.
+/// - Exceeding the recurring tool call limit: `.resourceExhausted`.
+/// - A stream cancelled by `Session.cancel()` or `Session.close()`: `.cancelled`.
+///
+/// Errors that don't come from a LiteRT-LM status, e.g. failing to parse JSON or a failing tool,
+/// have no code (`nil`).
 public enum LiteRTLMError: Error, LocalizedError, Equatable {
   case engine(EngineError)
   case embeddingEngine(EmbeddingEngineError)
@@ -38,6 +83,21 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
     case .message(let error): return error.errorDescription
     case .modelInfo(let error): return error.errorDescription
     case .modelSync(let error): return error.errorDescription
+    }
+  }
+
+  /// The status code of the error, or `nil` if the error doesn't come from a LiteRT-LM status, e.g.
+  /// failing to parse JSON or a failing tool. See "Status codes" above.
+  public var statusCode: LiteRTLMStatusCode? {
+    switch self {
+    case .engine(let error): return error.statusCode
+    case .embeddingEngine(let error): return error.statusCode
+    case .conversation(let error): return error.statusCode
+    case .session(let error): return error.statusCode
+    case .config: return .invalidArgument
+    case .tool, .message: return nil
+    case .modelInfo(let error): return error.statusCode
+    case .modelSync(let error): return error.statusCode
     }
   }
 
@@ -89,9 +149,79 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
     _ status: LiteRtLmStatusCode, _ functionName: String, _ makeError: (String) -> LiteRTLMError
   ) throws {
     guard status == kLiteRtLmStatusOk else {
-      let message = consumeLastError() ?? "no error message available"
-      throw makeError("\(functionName) failed with status \(status.rawValue): \(message)")
+      throw makeError(failureDetails(status, functionName))
     }
+  }
+
+  /// Returns the details of the failure of the native C API function `functionName` with the status
+  /// `status`, and clears the native last error message, which the details contain.
+  ///
+  /// Must be called on the thread that made the native call, immediately after it, because the
+  /// native error message is stored in thread-local storage.
+  ///
+  /// The details contain the raw value of `status`, even if `LiteRTLMStatusCode` doesn't know it.
+  static func failureDetails(_ status: LiteRtLmStatusCode, _ functionName: String) -> String {
+    let message = consumeLastError() ?? "no error message available"
+    return failureDetails(functionName, Int(status.rawValue), message)
+  }
+
+  /// Returns the details of the failure of the native C API function `functionName` with the status
+  /// code `code` and the native error message `message`.
+  ///
+  /// `statusCode(ofDetails:)` reads `code` back from them, which is how the errors whose cases only
+  /// carry details report their status code.
+  static func failureDetails(
+    _ functionName: String, _ code: LiteRTLMStatusCode, _ message: String
+  ) -> String {
+    return failureDetails(functionName, code.rawValue, message)
+  }
+
+  /// Returns the details of a native C API function `functionName` that succeeded but returned a
+  /// null `output`, e.g. "string", which breaks its contract: an `.internal` failure.
+  static func nullOutputDetails(_ functionName: String, _ output: String) -> String {
+    return failureDetails(functionName, .internal, "returned a null \(output)")
+  }
+
+  private static func failureDetails(
+    _ functionName: String, _ rawStatus: Int, _ message: String
+  ) -> String {
+    return "\(functionName)\(failureInfix)\(rawStatus): \(message)"
+  }
+
+  private static let failureInfix = " failed with status "
+  private static let nativeFunctionPrefix = "litert_lm_"
+
+  /// Returns the status code of the details of a native failure made by `failureDetails` or
+  /// `nullOutputDetails`, or `nil` for other details. Unknown raw status values are `.unknown`.
+  static func statusCode(ofDetails details: String) -> LiteRTLMStatusCode? {
+    guard let infix = details.range(of: failureInfix),
+      isNativeFunctionName(details[..<infix.lowerBound])
+    else {
+      return nil
+    }
+    let rest = details[infix.upperBound...]
+    guard let colon = rest.firstIndex(of: ":"), let rawValue = Int(rest[..<colon]) else {
+      return nil
+    }
+    return LiteRTLMStatusCode(rawValue: rawValue) ?? .unknown
+  }
+
+  /// Whether `name` is the name of a LiteRT-LM C API function, e.g. "litert_lm_engine_create".
+  private static func isNativeFunctionName(_ name: Substring) -> Bool {
+    return name.hasPrefix(nativeFunctionPrefix) && name.count > nativeFunctionPrefix.count
+      && name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }
+  }
+
+  /// Returns the status code of the native stream chunk `chunk`, which carries an error, or
+  /// `.unknown` if it can't be read or is `.ok`.
+  static func statusCode(ofChunk chunk: OpaquePointer?) -> LiteRTLMStatusCode {
+    var status = kLiteRtLmStatusUnknown
+    guard litert_lm_stream_chunk_get_status_code(chunk, &status) == kLiteRtLmStatusOk else {
+      clearLastError()
+      return .unknown
+    }
+    let code = LiteRTLMStatusCode(status)
+    return code == .ok ? .unknown : code
   }
 
   /// Calls a native constructor that returns a status code and writes the new handle to an
@@ -113,7 +243,7 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
     var handle: OpaquePointer?
     try check(body(&handle), functionName, makeError)
     guard let handle else {
-      throw makeError("\(functionName) returned a null handle")
+      throw makeError(nullOutputDetails(functionName, "handle"))
     }
     return handle
   }
@@ -230,6 +360,22 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
       }
     }
 
+    /// The status code of the error. See `LiteRTLMError.statusCode`.
+    var statusCode: LiteRTLMStatusCode? {
+      switch self {
+      case .alreadyInitialized, .notInitialized, .notOptedIntoExperimentalAPIs:
+        return .failedPrecondition
+      case .failedToCreateSettings(let details), .failedToCreateEngine(let details),
+        .failedToCreateSessionConfig(let details), .failedToCreateConversationConfig(let details),
+        .failedToCreateConversation(let details), .failedToCreateSession(let details),
+        .failedToSetLoraPath(let details), .failedToSetAudioLoraPath(let details),
+        .failedToSetSupportedLoraRanks(let details),
+        .failedToSetSupportedAudioLoraRanks(let details),
+        .failedToUpdateGPUEnableMetalResidencySet(let details):
+        return LiteRTLMError.statusCode(ofDetails: details)
+      }
+    }
+
     /// Equality comparison for `EngineError`.
     ///
     /// - Note: For backwards compatibility with legacy static error constants (which have empty
@@ -308,6 +454,18 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
       }
     }
 
+    /// The status code of the error. See `LiteRTLMError.statusCode`.
+    var statusCode: LiteRTLMStatusCode? {
+      switch self {
+      case .alreadyInitialized, .notInitialized:
+        return .failedPrecondition
+      case .failedToCreateSettings(let details), .failedToCreateEngine(let details),
+        .failedToCreateInputData(let details), .failedToComputeEmbedding(let details),
+        .failedToComputeEmbeddingBatch(let details):
+        return LiteRTLMError.statusCode(ofDetails: details)
+      }
+    }
+
     /// Equality comparison for `EmbeddingEngineError`.
     ///
     /// - Note: For backwards compatibility with legacy static error constants (which have empty
@@ -375,6 +533,22 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
       case .responseFormatNotEnabled:
         return
           "responseFormat cannot be used unless enableResponseFormat=true was passed to ConversationConfig."
+      }
+    }
+
+    /// The status code of the error. See `LiteRTLMError.statusCode`.
+    var statusCode: LiteRTLMStatusCode? {
+      switch self {
+      case .notAlive, .benchmarkNotEnabled, .responseFormatNotEnabled:
+        return .failedPrecondition
+      case .invalidResponse(let details):
+        return LiteRTLMError.statusCode(ofDetails: details)
+      case .recurringToolCallLimitExceeded:
+        return .resourceExhausted
+      case .failedToStartStream(let status, _):
+        return LiteRTLMStatusCode(rawValue: status) ?? .unknown
+      case .failedToSerializeMessage, .invalidJson, .toolExecutionError, .benchmarkInfoUnavailable:
+        return nil
       }
     }
 
@@ -453,6 +627,24 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
           """
       case .benchmarkInfoUnavailable:
         return "Failed to get benchmark info."
+      }
+    }
+
+    /// The status code of the error. See `LiteRTLMError.statusCode`.
+    var statusCode: LiteRTLMStatusCode? {
+      switch self {
+      case .notAlive, .streamInProgress, .benchmarkNotEnabled:
+        return .failedPrecondition
+      case .invalidInput(let details):
+        return LiteRTLMError.statusCode(ofDetails: details) ?? .invalidArgument
+      case .operationFailed(let details), .streamFailed(let details):
+        return LiteRTLMError.statusCode(ofDetails: details)
+      case .failedToStartStream(let status, _):
+        return LiteRTLMStatusCode(rawValue: status) ?? .unknown
+      case .cancelled:
+        return .cancelled
+      case .benchmarkInfoUnavailable:
+        return nil
       }
     }
   }
@@ -538,6 +730,14 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
       }
     }
 
+    /// The status code of the error. See `LiteRTLMError.statusCode`.
+    var statusCode: LiteRTLMStatusCode? {
+      switch self {
+      case .failedToLoadModel(let details):
+        return LiteRTLMError.statusCode(ofDetails: details)
+      }
+    }
+
     /// Equality comparison for `ModelInfoError`.
     public static func == (lhs: ModelInfoError, rhs: ModelInfoError) -> Bool {
       switch (lhs, rhs) {
@@ -589,6 +789,19 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
           : "HTTP \(statusCode): \(message)"
       case .rangeHeaderIgnored(let details):
         return "Server ignored Range header: \(details)"
+      }
+    }
+
+    /// The status code of the error. See `LiteRTLMError.statusCode`.
+    var statusCode: LiteRTLMStatusCode? {
+      switch self {
+      case .failedToCreateOptions(let details), .failedToPlanSync(let details),
+        .failedToUpdateModel(let details), .failedToCacheSync(let details):
+        return LiteRTLMError.statusCode(ofDetails: details)
+      case .invalidURL, .invalidRange, .invalidArgument:
+        return .invalidArgument
+      case .httpStatusError, .rangeHeaderIgnored:
+        return nil
       }
     }
   }
