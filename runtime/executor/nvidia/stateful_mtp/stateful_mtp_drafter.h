@@ -1,0 +1,261 @@
+// Copyright 2026 The ODML Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#ifndef THIRD_PARTY_ODML_LITERT_LM_RUNTIME_EXECUTOR_NVIDIA_STATEFUL_MTP_STATEFUL_MTP_DRAFTER_H_
+#define THIRD_PARTY_ODML_LITERT_LM_RUNTIME_EXECUTOR_NVIDIA_STATEFUL_MTP_STATEFUL_MTP_DRAFTER_H_
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
+#include "litert/cc/litert_compiled_model.h"  // from @litert
+#include "litert/cc/litert_model.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
+#include "runtime/components/constrained_decoding/constrained_decoder.h"
+#include "runtime/components/embedding_lookup/embedding_lookup_manager.h"
+#include "runtime/components/model_resources.h"
+#include "runtime/components/random_state.h"
+#include "runtime/executor/llm_executor_settings.h"
+#include "runtime/executor/nvidia/positional_drafter.h"
+#include "runtime/executor/nvidia/speculative_drafter.h"
+#include "runtime/executor/nvidia/speculative_drafter_kind.h"
+#include "runtime/executor/nvidia/stateful_mtp/rolling_state_verifier.h"
+#include "runtime/executor/nvidia/tensor_buffer_copier.h"
+#include "runtime/executor/run_options.h"
+#include "runtime/executor/state_interface.h"
+#include "runtime/proto/sampler_params.pb.h"
+
+namespace litert::lm::nvidia {
+
+// Default maximum prefill prompt-tail rows primed into the drafter KV ring.
+inline constexpr int kDefaultStatefulMtpPromptRows = 64;
+
+// Options for `StatefulMtpDrafter::Create()`.
+struct StatefulMtpDrafterOptions {
+  // Requested drafts per round (nullopt selects narrowest verify width - 1).
+  std::optional<int> requested_draft_tokens;
+  // Maximum prompt-tail rows primed from `OnPrefill()` (0 disables).
+  int prompt_rows = kDefaultStatefulMtpPromptRows;
+  // Drafter KV binding policy (nullopt defaults to true on NPU, false else).
+  std::optional<bool> kv_in_place;
+  // Additional options forwarded to `RollingStateVerifier`.
+  RollingStateVerifier::Options verifier_options;
+};
+
+// Returns true iff `drafter_model` exposes the stateful MTP drafter contract:
+// signature `mtp_step` with inputs `hidden`, `cache_slot`, `input_pos`, `mask`,
+// `embeddings`, and >= 1 `mtp_kv*` state, and outputs `draft_ids`, `projected`.
+// `mtp_prime` is optional.
+bool IsStatefulMtpDrafterModel(const Model& drafter_model);
+
+// If `base_settings.GetSelectedSignatures()` is non-empty, removes every
+// `verify*` signature except the one chosen for `requested_draft_tokens` (or
+// the narrowest verify signature if unset).
+absl::Status PrepareStatefulMtpBaseSettings(
+    ModelResources& resources, LlmExecutorSettings& base_settings,
+    std::optional<int> requested_draft_tokens = std::nullopt);
+
+// Returns the `SpeculativeDrafterKind` for stateful MTP drafters. Reads
+// optional environment knobs `LITERT_NVIDIA_MTP_DRAFT_TOKENS`,
+// `LITERT_NVIDIA_MTP_PROMPT_ROWS`, `LITERT_NVIDIA_MTP_KV_IN_PLACE`, and
+// `LITERT_NVIDIA_MTP_RING_GUARD`.
+SpeculativeDrafterKind StatefulMtpDrafterKind();
+
+// Per-KV-tensor supported buffer types for drafter creation checks.
+struct DrafterKvBufferCheck {
+  absl::string_view tensor_name;
+  // Buffer type of the `mtp_kv_*` buffer created from `mtp_step`'s input.
+  TensorBufferType kv_type = TensorBufferType::kHostMemory;
+  absl::Span<const TensorBufferType> step_input_supported_types;
+  absl::Span<const TensorBufferType> step_output_supported_types;
+  // Ignored when `has_prime` is false.
+  absl::Span<const TensorBufferType> prime_input_supported_types;
+  absl::Span<const TensorBufferType> prime_output_supported_types;
+};
+
+// Verifies that every non-host `mtp_kv_*` buffer can share its device buffer
+// type across `mtp_step`'s inputs/outputs and, when `has_prime` is true,
+// `mtp_prime`'s inputs/outputs.
+absl::Status CheckDrafterKvBufferCompatibility(
+    absl::Span<const DrafterKvBufferCheck> checks, bool has_prime);
+
+// Stateful multi-token prediction drafter maintaining its own ring KV cache
+// (`mtp_kv_*`) and verifying proposals through `RollingStateVerifier`.
+//
+// All hidden-state and rolling-state transfers go through `TensorBufferCopier`;
+// the host locks only drafter scalar/embedding inputs and `draft_ids`.
+class StatefulMtpDrafter : public SpeculativeDrafter, public PositionalDrafter {
+ public:
+  static absl::StatusOr<std::unique_ptr<StatefulMtpDrafter>> Create(
+      const SpeculativeDrafterHost& host,
+      const StatefulMtpDrafterOptions& options = {});
+
+  ~StatefulMtpDrafter() override;
+
+  absl::Status OnPrefill(
+      const absl::flat_hash_map<absl::string_view, TensorBuffer>&
+          prefill_output_buffers,
+      int start_step, absl::Span<const int> row_tokens,
+      int next_token) override;
+
+  absl::Status Prime(int position, int token_id,
+                     const absl::flat_hash_map<absl::string_view, TensorBuffer>&
+                         decode_output_buffers) override;
+
+  absl::StatusOr<std::vector<std::vector<int>>> Draft(
+      int position, int token_id, StateInterface& state,
+      RandomState* absl_nullable random_state,
+      ConstrainedDecoder* absl_nullable constrained_decoder,
+      absl::Span<const int> preceding_tokens) override;
+
+  void Reset() override;
+
+  absl::Status UpdateVerifierSamplerConfig(
+      const proto::SamplerParameters& sampler_params) override;
+
+  absl::Status SetLenience(float lenience) override;
+  float lenience() const override { return lenience_; }
+
+  int num_draft_steps() const override { return num_draft_steps_; }
+  int max_round_tokens() const override { return verifier_->width(); }
+  int MaxDraftTokensAt(int position) const override {
+    return verifier_->max_draft_tokens(position);
+  }
+
+  const SpeculativeRoundStats& last_round_stats() const override {
+    return last_round_stats_;
+  }
+
+  void SetRunOptionsFactory(
+      const RunOptionsFactory* absl_nullable run_options_factory) override {
+    run_options_factory_ = run_options_factory;
+  }
+
+  // Lifetime counters and component timings logged on destruction.
+  struct TimingStats {
+    int64_t prime_runs = 0;
+    int64_t step_runs = 0;
+    int64_t prompt_rows_primed = 0;
+    int64_t rollbacks = 0;
+    absl::Duration rollback_time = absl::ZeroDuration();
+    absl::Duration hidden_copy_time = absl::ZeroDuration();
+    absl::Duration host_fill_time = absl::ZeroDuration();
+  };
+
+  int ring_size() const { return ring_size_; }
+  int prime_rows() const { return prime_.has_value() ? prime_->rows : 0; }
+  bool kv_in_place() const { return kv_in_place_; }
+  absl::Span<const int> slot_positions() const { return slot_pos_; }
+  TimingStats timing_stats() const;
+
+ private:
+  struct SignatureBuffers {
+    int rows = 0;
+    absl::flat_hash_map<std::string, TensorBuffer> inputs;
+    absl::flat_hash_map<std::string, TensorBuffer> outputs;
+  };
+
+  struct PrefillRecord {
+    TensorBuffer mtp_hidden;
+    int start_step = -1;
+    std::vector<int> row_tokens;
+    int next_token = -1;
+  };
+
+  struct PendingVerifyPrime {
+    int start_pos = -1;
+    int num_rows = 0;
+    std::vector<int> accepted_drafts;
+    int next_token = -1;
+  };
+
+  StatefulMtpDrafter(CompiledModel mtp_model,
+                     EmbeddingLookupManager& embedding_lookup,
+                     TensorBufferCopier& copier,
+                     std::unique_ptr<RollingStateVerifier> verifier,
+                     int num_draft_steps, int hidden_dim, int ring_size,
+                     int prompt_rows, bool kv_in_place, SignatureBuffers step,
+                     std::optional<SignatureBuffers> prime,
+                     std::vector<std::string> kv_names,
+                     std::vector<TensorBuffer> kv_bank_a,
+                     std::vector<TensorBuffer> kv_bank_b);
+
+  absl::StatusOr<int> RunMtpWithHiddenCopies(
+      bool use_prime, absl::Span<const int> positions,
+      absl::Span<const int> tokens,
+      absl::Span<const TensorBufferRegionCopy> hidden_copies);
+
+  absl::StatusOr<int> RunMtp(bool use_prime, absl::Span<const int> positions,
+                             absl::Span<const int> tokens,
+                             TensorBuffer& hidden_src, int src_row_offset);
+
+  absl::StatusOr<int> RunMtpChunks(absl::Span<const int> positions,
+                                   absl::Span<const int> tokens,
+                                   TensorBuffer& hidden_src, int src_row_offset,
+                                   TensorBuffer*& last_proj_buf,
+                                   int& last_proj_row);
+
+  CompiledModel mtp_model_;
+  EmbeddingLookupManager& embedding_lookup_;
+  TensorBufferCopier& copier_;
+  std::unique_ptr<RollingStateVerifier> verifier_;
+  const int num_draft_steps_;
+  const int hidden_dim_;
+  const size_t hidden_row_bytes_;
+  const int ring_size_;
+  const int prompt_rows_;
+  const bool kv_in_place_;
+
+  SignatureBuffers step_;
+  std::optional<SignatureBuffers> prime_;
+  std::vector<std::string> kv_names_;
+  std::vector<TensorBuffer> kv_bank_a_;
+  std::vector<TensorBuffer> kv_bank_b_;
+  bool kv_current_is_a_ = true;
+
+  std::vector<int> slot_pos_;
+  std::vector<float> mask_scratch_;
+
+  std::optional<PrefillRecord> prefill_record_;
+  std::optional<PendingVerifyPrime> pending_verify_prime_;
+  std::optional<int> primed_first_draft_;
+  int primed_for_position_ = -1;
+  int primed_token_id_ = -1;
+  bool primed_from_prime_ = false;
+  int primed_proj_row_ = 0;
+
+  float lenience_ = 0.0f;
+  const RunOptionsFactory* absl_nullable run_options_factory_ = nullptr;
+  SpeculativeRoundStats last_round_stats_;
+  int64_t prime_runs_ = 0;
+  int64_t step_runs_ = 0;
+  int64_t prompt_rows_primed_ = 0;
+  absl::Duration hidden_copy_time_ = absl::ZeroDuration();
+  absl::Duration host_fill_time_ = absl::ZeroDuration();
+};
+
+}  // namespace litert::lm::nvidia
+
+#endif  // THIRD_PARTY_ODML_LITERT_LM_RUNTIME_EXECUTOR_NVIDIA_STATEFUL_MTP_STATEFUL_MTP_DRAFTER_H_
