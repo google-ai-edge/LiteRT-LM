@@ -580,9 +580,13 @@ export class ModelLoaderService {
 
     try {
       this.updateStatus('Clearing all cache...');
-      const entries = (await cache.list?.()) ?? [];
-      for (const entry of entries) {
-        await cache.delete?.(entry.key);
+      if (cache.clear) {
+        await cache.clear();
+      } else {
+        const entries = (await cache.list?.()) ?? [];
+        for (const entry of entries) {
+          await cache.delete?.(entry.key);
+        }
       }
       this.legacyCacheCleaned = false;
       await this.cleanupLegacyCache();

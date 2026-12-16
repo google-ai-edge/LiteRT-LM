@@ -1110,4 +1110,81 @@ describe('createCacheApiModelCache', () => {
       legacyModel,
     );
   });
+
+  it('clears all models and orphaned sections while preserving unrelated entries', async () => {
+    const cache = createCacheApiModelCache();
+    await cache.put({url: MODEL_URL}, new Blob([model]));
+    await cache.put({url: OTHER_URL}, new Blob([legacyModel]));
+    const entries = await defaultCache();
+    await entries.put(getSectionUrl('f'.repeat(64)), new Response('partial'));
+    await entries.put(createUnkeyedSectionUrl(), new Response('orphan'));
+    const unrelatedUrl = 'https://example.com/unrelated.litertlm';
+    await entries.put(unrelatedUrl, new Response('keep'));
+
+    await cache.clear!();
+
+    expect(await cache.list!()).toEqual([]);
+    expect(await cache.get({url: MODEL_URL})).toBeUndefined();
+    expect(await cache.get({url: OTHER_URL})).toBeUndefined();
+    expect(await sectionUrls()).toEqual([]);
+    expect([...entries.entries.keys()]).toEqual([unrelatedUrl]);
+  });
+
+  it('clears partial keyed and unkeyed sections when no manifests exist', async () => {
+    const cache = createCacheApiModelCache();
+    const entries = await defaultCache();
+    await entries.put(getSectionUrl('a'.repeat(64)), new Response('partial'));
+    await entries.put(createUnkeyedSectionUrl(), new Response('orphan'));
+
+    await cache.clear!();
+
+    expect(entries.entries.size).toBe(0);
+
+    // Clearing an already-empty cache succeeds cleanly.
+    await cache.clear!();
+    expect(entries.entries.size).toBe(0);
+  });
+
+  it('waits for readers and writes in progress during clear()', async () => {
+    const cache = createCacheApiModelCache();
+    await cache.put({url: MODEL_URL}, new Blob([model]));
+    let releaseReader!: () => void;
+    void locks.request(
+      getModelLockName(MODEL_URL),
+      {mode: 'shared'},
+      () =>
+        new Promise<void>((resolve) => {
+          releaseReader = resolve;
+        }),
+    );
+
+    const source = new ControlledSource();
+    const write = cache.put({url: OTHER_URL}, source.stream);
+    source.enqueue(legacyModel.slice(0, sections[0].endOffset + 1));
+    await flush();
+
+    let cleared = false;
+    const clearing = cache.clear!().then(() => {
+      cleared = true;
+    });
+    await flush();
+    expect(cleared).toBeFalse();
+    expect(await cache.get({url: MODEL_URL})).toBeDefined();
+
+    releaseReader();
+    await flush();
+    // Manifest for MODEL_URL is deleted, but GC waits for the in-flight write.
+    expect(await cache.get({url: MODEL_URL})).toBeUndefined();
+    expect(cleared).toBeFalse();
+
+    source.enqueue(legacyModel.slice(sections[0].endOffset + 1));
+    source.close();
+    await write;
+    await clearing;
+
+    expect(cleared).toBeTrue();
+    expect(await readBlob(await cache.get({url: OTHER_URL}))).toEqual(
+      legacyModel,
+    );
+  });
 });

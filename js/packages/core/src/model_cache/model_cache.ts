@@ -59,8 +59,9 @@ export declare interface CachedModelInfo {
  *   repeating it, and check the cache again afterwards.
  *
  * Implementations must not take that lock in `get()` or `put()`, since the
- * caller may already hold it and Web Locks aren't reentrant. `delete()` should
- * take it exclusively, so that it waits for reads of the model to finish.
+ * caller may already hold it and Web Locks aren't reentrant. `delete()` and
+ * `clear()` should take it exclusively, so that they wait for reads of each
+ * model to finish.
  */
 export declare interface ModelCache {
   readonly name: string;
@@ -98,4 +99,9 @@ export declare interface ModelCache {
    * was cached. Waits for reads of the model to finish (see above).
    */
   delete?(source: ModelSource | string): Promise<boolean>;
+  /**
+   * Deletes all cached models and any unreferenced or partial sections. Waits
+   * for reads of each cached model and writes in progress to finish.
+   */
+  clear?(): Promise<void>;
 }

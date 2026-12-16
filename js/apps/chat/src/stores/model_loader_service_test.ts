@@ -25,6 +25,7 @@ interface FakeModelCache extends ModelCache {
   put: jasmine.Spy<ModelCache['put']>;
   list: jasmine.Spy<NonNullable<ModelCache['list']>>;
   delete: jasmine.Spy<NonNullable<ModelCache['delete']>>;
+  clear: jasmine.Spy<NonNullable<ModelCache['clear']>>;
 }
 
 function createFakeModelCache(
@@ -66,6 +67,9 @@ function createFakeModelCache(
               (source.cacheKey ?? source.sha256 ?? source.url);
           return stored.delete(key);
         }),
+    clear: jasmine.createSpy('clear').and.callFake(async () => {
+      stored.clear();
+    }),
   };
 }
 
@@ -296,35 +300,73 @@ describe('ModelLoaderService', () => {
        expect(deleteSpy.calls.allArgs()).toEqual([[normalizedKey], [rawPath]]);
      });
 
-  it('clears all cache entries when confirmed', async () => {
-    spyOn(window, 'confirm').and.returnValue(true);
-    fakeModelCache = createFakeModelCache([
-      {
-        key: 'sha-1',
-        url: 'https://example.com/model1.litertlm',
-        size: 1024,
-      },
-      {
-        key: 'https://local-model/custom.litertlm',
-        url: 'https://local-model/custom.litertlm',
-        size: 2048,
-      },
-    ]);
-    modelLoader = new ModelLoaderService(
-        () => {}, () => {}, undefined, fakeEngineCreate, fakeLoadWasm,
-        resolveModel, () => fakeModelCache);
-    spyOn(modelLoader, 'updateCacheSize').and.resolveTo();
+  it('clears all cache entries using ModelCache.clear() when available',
+     async () => {
+       spyOn(window, 'confirm').and.returnValue(true);
+       fakeModelCache = createFakeModelCache([
+         {
+           key: 'sha-1',
+           url: 'https://example.com/model1.litertlm',
+           size: 1024,
+         },
+         {
+           key: 'https://local-model/custom.litertlm',
+           url: 'https://local-model/custom.litertlm',
+           size: 2048,
+         },
+       ]);
+       modelLoader = new ModelLoaderService(
+           () => {}, () => {}, undefined, fakeEngineCreate, fakeLoadWasm,
+           resolveModel, () => fakeModelCache);
+       spyOn(modelLoader, 'updateCacheSize').and.resolveTo();
 
-    const onDeleted = jasmine.createSpy('onDeleted');
-    await modelLoader.clearAllCache(onDeleted);
+       const onDeleted = jasmine.createSpy('onDeleted');
+       await modelLoader.clearAllCache(onDeleted);
 
-    expect(window.confirm).toHaveBeenCalled();
-    expect(fakeModelCache.delete).toHaveBeenCalledWith('sha-1');
-    expect(fakeModelCache.delete)
-        .toHaveBeenCalledWith('https://local-model/custom.litertlm');
-    expect(onDeleted).toHaveBeenCalled();
-    expect(modelLoader.updateCacheSize).toHaveBeenCalled();
-  });
+       expect(window.confirm).toHaveBeenCalled();
+       expect(fakeModelCache.clear).toHaveBeenCalledTimes(1);
+       expect(fakeModelCache.delete).not.toHaveBeenCalled();
+       expect(await fakeModelCache.list()).toEqual([]);
+       expect(onDeleted).toHaveBeenCalled();
+       expect(modelLoader.updateCacheSize).toHaveBeenCalled();
+     });
+
+  it('falls back to listing and deleting entries when ModelCache.clear() is absent',
+     async () => {
+       spyOn(window, 'confirm').and.returnValue(true);
+       const baseCache = createFakeModelCache([
+         {
+           key: 'sha-1',
+           url: 'https://example.com/model1.litertlm',
+           size: 1024,
+         },
+         {
+           key: 'https://local-model/custom.litertlm',
+           url: 'https://local-model/custom.litertlm',
+           size: 2048,
+         },
+       ]);
+       const cacheWithoutClear: ModelCache = {
+         name: baseCache.name,
+         get: baseCache.get,
+         put: baseCache.put,
+         list: baseCache.list,
+         delete: baseCache.delete,
+       };
+       modelLoader = new ModelLoaderService(
+           () => {}, () => {}, undefined, fakeEngineCreate, fakeLoadWasm,
+           resolveModel, () => cacheWithoutClear);
+       spyOn(modelLoader, 'updateCacheSize').and.resolveTo();
+
+       const onDeleted = jasmine.createSpy('onDeleted');
+       await modelLoader.clearAllCache(onDeleted);
+
+       expect(baseCache.delete).toHaveBeenCalledWith('sha-1');
+       expect(baseCache.delete)
+           .toHaveBeenCalledWith('https://local-model/custom.litertlm');
+       expect(onDeleted).toHaveBeenCalled();
+       expect(modelLoader.updateCacheSize).toHaveBeenCalled();
+     });
 
   it('does not clear all cache if user cancels confirmation', async () => {
     spyOn(window, 'confirm').and.returnValue(false);
@@ -332,6 +374,7 @@ describe('ModelLoaderService', () => {
     const onDeleted = jasmine.createSpy('onDeleted');
     await modelLoader.clearAllCache(onDeleted);
 
+    expect(fakeModelCache.clear).not.toHaveBeenCalled();
     expect(fakeModelCache.delete).not.toHaveBeenCalled();
     expect(onDeleted).not.toHaveBeenCalled();
   });

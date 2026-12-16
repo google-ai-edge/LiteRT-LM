@@ -207,6 +207,20 @@ class CacheApiModelCache implements ModelCache {
     return deleted;
   }
 
+  async clear(): Promise<void> {
+    const {cache} = await this.open();
+    for (const request of await cache.keys()) {
+      const key = getKeyFromManifestUrl(request.url);
+      if (key === undefined) continue;
+      // Wait for loads of this model to finish, since deleting its sections
+      // invalidates Blobs read from them.
+      await withLock(getModelLockName(key), 'exclusive', () =>
+        cache.delete(request.url),
+      );
+    }
+    await this.collectGarbage(cache);
+  }
+
   /**
    * Deletes sections that no model refers to, e.g. the model just deleted, or
    * a download that was interrupted. Returns whether garbage collection ran.
