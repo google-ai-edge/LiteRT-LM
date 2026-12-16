@@ -347,19 +347,24 @@ absl::Status SetCommonGpuOptions(
         std::nullopt);
 
 #if !defined(LITERT_DISABLE_NPU)
+// Applies Qualcomm-specific fields of `npu_options` (`performance_mode`,
+// `performance_control`, and `qualcomm_options`) to `qualcomm::QualcommOptions`.
+absl::Status SetQualcommNpuOptions(const NpuOptions& npu_options,
+                                   litert::Options& options);
+
+// Applies Google Tensor-specific fields of `npu_options` (`performance_mode`)
+// to `google_tensor::GoogleTensorOptions`.
+absl::Status SetGoogleTensorNpuOptions(const NpuOptions& npu_options,
+                                       litert::Options& options);
+
+// Applies MediaTek-specific fields of `npu_options` (`mediatek_options`) to
+// `mediatek::MediatekOptions`.
+absl::Status SetMediatekNpuOptions(const NpuOptions& npu_options,
+                                   litert::Options& options);
+
 // Applies `npu_options` (common cross-vendor options and vendor-specific
-// sub-options) to the vendor-specific NPU options (currently Qualcomm, Google
-// Tensor, and MediaTek) in `options`.
-//
-// `npu_options.performance_mode` is mapped to the Qualcomm HTP performance mode
-// and the Google Tensor performance mode. `NpuPerformanceMode::kVendorDefault`
-// leaves the vendor performance modes untouched.
-//
-// `npu_options.performance_control` is mapped to the Qualcomm HTP performance
-// control mode (kWhileLoaded -> kManual, kPerInference -> kAuto).
-//
-// `npu_options.mediatek_options.sdk_version` is mapped to the MediaTek
-// NeuroPilot SDK version (`MediatekSdkVersion::kDefault` leaves it untouched).
+// sub-options) to all vendor-specific NPU options (Qualcomm, Google Tensor, and
+// MediaTek) in `options`.
 absl::Status SetNpuOptions(const NpuOptions& npu_options,
                            litert::Options& options);
 #endif  // !defined(LITERT_DISABLE_NPU)

@@ -231,6 +231,15 @@ struct MediatekNpuOptions {
 std::ostream& operator<<(std::ostream& os,
                          const MediatekNpuOptions& mediatek_options);
 
+// Qualcomm-specific NPU options. Only honored by Qualcomm NPUs.
+struct QualcommNpuOptions {
+  // Enables HTP concurrent deserialization (QNN init acceleration) when
+  // creating contexts from AOT context binaries.
+  bool htp_context_init_acceleration = false;
+};
+std::ostream& operator<<(std::ostream& os,
+                         const QualcommNpuOptions& qualcomm_options);
+
 // NPU options applied when compiling a model for the NPU backend, including
 // common cross-vendor options and vendor-specific sub-options.
 struct NpuOptions {
@@ -245,6 +254,9 @@ struct NpuOptions {
 
   // MediaTek-specific NPU options.
   MediatekNpuOptions mediatek_options;
+
+  // Qualcomm-specific NPU options.
+  QualcommNpuOptions qualcomm_options;
 };
 std::ostream& operator<<(std::ostream& os, const NpuOptions& npu_options);
 

@@ -375,13 +375,8 @@ AudioLiteRtCompiledModelExecutor::CompileAudioSubmodel(
     LITERT_ASSIGN_OR_RETURN(auto& qualcomm_options,
                             options.GetOptions<qualcomm::QualcommOptions>());
     qualcomm_options.SetLogLevel(qualcomm::QualcommOptions::LogLevel::kOff);
-    qualcomm_options.SetHtpPerformanceMode(
-        qualcomm::QualcommOptions::HtpPerformanceMode::kBurst);
-    LITERT_ASSIGN_OR_RETURN(
-        auto& google_tensor_options,
-        options.GetOptions<google_tensor::GoogleTensorOptions>());
-    google_tensor_options.SetPerformanceMode(
-        google_tensor::GoogleTensorOptions::PerformanceMode::kBurst);
+    ABSL_RETURN_IF_ERROR(
+        SetNpuOptions(executor_settings.GetNpuOptions(), options));
     ABSL_RETURN_IF_ERROR(SetAppleCoreAiOptions(executor_settings, options));
     options.SetHardwareAccelerators(litert::HwAccelerators::kNpu |
                                     litert::HwAccelerators::kCpu);

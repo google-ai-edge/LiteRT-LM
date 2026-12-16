@@ -447,6 +447,13 @@ class LlmExecutorSettings : public ExecutorSettingsBase {
     max_num_tokens_ = max_num_tokens;
   }
 
+  // Getters and setter for NPU options used when compiling for the NPU backend.
+  const NpuOptions& GetNpuOptions() const { return npu_options_; }
+  NpuOptions& GetMutableNpuOptions() { return npu_options_; }
+  void SetNpuOptions(NpuOptions npu_options) {
+    npu_options_ = std::move(npu_options);
+  }
+
   uint32_t GetMaxNumImages() const { return max_num_images_; }
   void SetMaxNumImages(uint32_t max_num_images) {
     max_num_images_ = max_num_images;
@@ -604,6 +611,9 @@ class LlmExecutorSettings : public ExecutorSettingsBase {
   SpeculativeDecodingConfig speculative_decoding_config_;
 
   std::vector<std::string> selected_signatures_;
+
+  // NPU options applied when compiling for the NPU backend.
+  NpuOptions npu_options_;
 
   // Declare the output stream operator as a friend such that it can be used
   // to print the LlmExecutorSettings private member.

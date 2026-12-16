@@ -2505,6 +2505,45 @@ TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
   }
 }
 
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     SetNpuOptions_MapsQualcommHtpContextInitAcceleration) {
+  {
+    LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
+    EXPECT_OK(SetNpuOptions(NpuOptions{}, options));
+    auto qualcomm_options = options.GetOptions<qualcomm::QualcommOptions>();
+    ASSERT_TRUE(qualcomm_options.HasValue());
+    EXPECT_FALSE(qualcomm_options.Value().GetHtpContextInitAcceleration());
+  }
+  {
+    LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
+    EXPECT_OK(SetNpuOptions(
+        {.qualcomm_options = {.htp_context_init_acceleration = true}},
+        options));
+    auto qualcomm_options = options.GetOptions<qualcomm::QualcommOptions>();
+    ASSERT_TRUE(qualcomm_options.HasValue());
+    EXPECT_TRUE(qualcomm_options.Value().GetHtpContextInitAcceleration());
+  }
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     SetQualcommNpuOptions_DoesNotTouchGoogleTensorOptions) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto options, litert::Options::Create());
+  EXPECT_OK(SetQualcommNpuOptions(
+      {.performance_mode = NpuPerformanceMode::kBurst,
+       .qualcomm_options = {.htp_context_init_acceleration = true}},
+      options));
+  auto qualcomm_options = options.GetOptions<qualcomm::QualcommOptions>();
+  ASSERT_TRUE(qualcomm_options.HasValue());
+  EXPECT_EQ(qualcomm_options.Value().GetHtpPerformanceMode(),
+            qualcomm::QualcommOptions::HtpPerformanceMode::kBurst);
+  EXPECT_TRUE(qualcomm_options.Value().GetHtpContextInitAcceleration());
+  auto google_tensor_options =
+      options.GetOptions<google_tensor::GoogleTensorOptions>();
+  ASSERT_TRUE(google_tensor_options.HasValue());
+  EXPECT_EQ(google_tensor_options.Value().GetPerformanceMode(),
+            google_tensor::GoogleTensorOptions::PerformanceMode::kBalanced);
+}
+
 struct MediatekSdkVersionTestCase {
   std::string test_name;
   MediatekSdkVersion input_version;

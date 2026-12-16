@@ -158,6 +158,13 @@ class AudioExecutorSettings : public ExecutorSettingsBase {
     audio_buffering_enabled_ = buffer_audio_input;
   }
 
+  // Getters and setter for NPU options used when compiling for the NPU backend.
+  const NpuOptions& GetNpuOptions() const { return npu_options_; }
+  NpuOptions& GetMutableNpuOptions() { return npu_options_; }
+  void SetNpuOptions(NpuOptions npu_options) {
+    npu_options_ = std::move(npu_options);
+  }
+
  private:
   explicit AudioExecutorSettings(const ModelAssets& model_assets,
                                  int max_sequence_length, int num_threads)
@@ -172,6 +179,7 @@ class AudioExecutorSettings : public ExecutorSettingsBase {
   bool audio_buffering_enabled_ = false;
   uint32_t lora_rank_ = 0;
   std::vector<uint32_t> supported_lora_ranks_ = {};
+  NpuOptions npu_options_;
 };
 
 std::ostream& operator<<(std::ostream& os,

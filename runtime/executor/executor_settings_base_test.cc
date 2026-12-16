@@ -308,6 +308,17 @@ TEST(LlmExecutorConfigTest, MediatekNpuOptions) {
   EXPECT_EQ(oss.str(), "MediatekNpuOptions{sdk_version: VERSION_9}");
 }
 
+TEST(LlmExecutorConfigTest, QualcommNpuOptions) {
+  QualcommNpuOptions qualcomm_options;
+  EXPECT_FALSE(qualcomm_options.htp_context_init_acceleration);
+
+  std::stringstream oss;
+  qualcomm_options.htp_context_init_acceleration = true;
+  oss << qualcomm_options;
+  EXPECT_EQ(oss.str(),
+            "QualcommNpuOptions{htp_context_init_acceleration: true}");
+}
+
 TEST(LlmExecutorConfigTest, NpuOptions) {
   NpuOptions npu_options;
   EXPECT_EQ(npu_options.performance_mode, NpuPerformanceMode::kBurst);
@@ -315,16 +326,19 @@ TEST(LlmExecutorConfigTest, NpuOptions) {
             NpuPerformanceControl::kWhileLoaded);
   EXPECT_EQ(npu_options.mediatek_options.sdk_version,
             MediatekSdkVersion::kDefault);
+  EXPECT_FALSE(npu_options.qualcomm_options.htp_context_init_acceleration);
 
   std::stringstream oss;
   npu_options.performance_mode = NpuPerformanceMode::kPowerSaver;
   npu_options.performance_control = NpuPerformanceControl::kPerInference;
   npu_options.mediatek_options.sdk_version = MediatekSdkVersion::kVersion9;
+  npu_options.qualcomm_options.htp_context_init_acceleration = true;
   oss << npu_options;
   EXPECT_EQ(oss.str(),
             "NpuOptions{performance_mode: POWER_SAVER, performance_control: "
             "PER_INFERENCE, mediatek_options: MediatekNpuOptions{sdk_version: "
-            "VERSION_9}}");
+            "VERSION_9}, qualcomm_options: "
+            "QualcommNpuOptions{htp_context_init_acceleration: true}}");
 }
 
 TEST(LlmExecutorConfigTest, ModelAssets) {

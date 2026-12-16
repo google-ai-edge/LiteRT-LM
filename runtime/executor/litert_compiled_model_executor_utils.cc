@@ -1265,43 +1265,32 @@ absl::Status SetCommonGpuOptions(
 #if !defined(LITERT_DISABLE_NPU)
 namespace {
 
-// Applies `mode` to the Qualcomm and Google Tensor performance modes.
-absl::Status SetNpuPerformanceMode(NpuPerformanceMode mode,
-                                   litert::Options& options) {
+// Applies `mode` to the Qualcomm HTP performance mode.
+absl::Status SetQualcommPerformanceMode(NpuPerformanceMode mode,
+                                        litert::Options& options) {
   using QualcommPerfMode = qualcomm::QualcommOptions::HtpPerformanceMode;
-  using GoogleTensorPerfMode =
-      google_tensor::GoogleTensorOptions::PerformanceMode;
 
   QualcommPerfMode qualcomm_mode;
-  GoogleTensorPerfMode google_tensor_mode;
   switch (mode) {
     case NpuPerformanceMode::kVendorDefault:
-      // Leave the vendor options untouched so that each vendor applies its own
-      // default performance mode.
       return absl::OkStatus();
     case NpuPerformanceMode::kExtremePowerSaver:
       qualcomm_mode = QualcommPerfMode::kExtremePowerSaver;
-      google_tensor_mode = GoogleTensorPerfMode::kExtremePowerSaver;
       break;
     case NpuPerformanceMode::kPowerSaver:
       qualcomm_mode = QualcommPerfMode::kPowerSaver;
-      google_tensor_mode = GoogleTensorPerfMode::kPowerSaver;
       break;
     case NpuPerformanceMode::kBalanced:
       qualcomm_mode = QualcommPerfMode::kBalanced;
-      google_tensor_mode = GoogleTensorPerfMode::kBalanced;
       break;
     case NpuPerformanceMode::kHighPerformance:
       qualcomm_mode = QualcommPerfMode::kHighPerformance;
-      google_tensor_mode = GoogleTensorPerfMode::kHighPerformance;
       break;
     case NpuPerformanceMode::kSustainedHighPerformance:
       qualcomm_mode = QualcommPerfMode::kSustainedHighPerformance;
-      google_tensor_mode = GoogleTensorPerfMode::kSustainedPerformance;
       break;
     case NpuPerformanceMode::kBurst:
       qualcomm_mode = QualcommPerfMode::kBurst;
-      google_tensor_mode = GoogleTensorPerfMode::kBurst;
       break;
     default:
       return absl::InvalidArgumentError(absl::StrCat(
@@ -1311,10 +1300,6 @@ absl::Status SetNpuPerformanceMode(NpuPerformanceMode mode,
   LITERT_ASSIGN_OR_RETURN(auto& qualcomm_options,
                           options.GetOptions<qualcomm::QualcommOptions>());
   qualcomm_options.SetHtpPerformanceMode(qualcomm_mode);
-  LITERT_ASSIGN_OR_RETURN(
-      auto& google_tensor_options,
-      options.GetOptions<google_tensor::GoogleTensorOptions>());
-  google_tensor_options.SetPerformanceMode(google_tensor_mode);
   return absl::OkStatus();
 }
 
@@ -1338,14 +1323,76 @@ absl::Status SetNpuPerformanceControl(NpuPerformanceControl control,
       "Unsupported NPU performance control: ", static_cast<int>(control)));
 }
 
-// Applies `mediatek_options` to the MediaTek NPU options.
-absl::Status SetMediatekOptions(const MediatekNpuOptions& mediatek_options,
+// Applies `qualcomm_options` to the Qualcomm NPU options.
+absl::Status SetQualcommOptions(const QualcommNpuOptions& qualcomm_options,
                                 litert::Options& options) {
+  if (!qualcomm_options.htp_context_init_acceleration) {
+    return absl::OkStatus();
+  }
+  LITERT_ASSIGN_OR_RETURN(auto& litert_qualcomm_options,
+                          options.GetOptions<qualcomm::QualcommOptions>());
+  litert_qualcomm_options.SetHtpContextInitAcceleration(true);
+  return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::Status SetQualcommNpuOptions(const NpuOptions& npu_options,
+                                   litert::Options& options) {
+  ABSL_RETURN_IF_ERROR(
+      SetQualcommPerformanceMode(npu_options.performance_mode, options));
+  ABSL_RETURN_IF_ERROR(
+      SetNpuPerformanceControl(npu_options.performance_control, options));
+  return SetQualcommOptions(npu_options.qualcomm_options, options);
+}
+
+absl::Status SetGoogleTensorNpuOptions(const NpuOptions& npu_options,
+                                       litert::Options& options) {
+  using GoogleTensorPerfMode =
+      google_tensor::GoogleTensorOptions::PerformanceMode;
+
+  GoogleTensorPerfMode google_tensor_mode;
+  switch (npu_options.performance_mode) {
+    case NpuPerformanceMode::kVendorDefault:
+      return absl::OkStatus();
+    case NpuPerformanceMode::kExtremePowerSaver:
+      google_tensor_mode = GoogleTensorPerfMode::kExtremePowerSaver;
+      break;
+    case NpuPerformanceMode::kPowerSaver:
+      google_tensor_mode = GoogleTensorPerfMode::kPowerSaver;
+      break;
+    case NpuPerformanceMode::kBalanced:
+      google_tensor_mode = GoogleTensorPerfMode::kBalanced;
+      break;
+    case NpuPerformanceMode::kHighPerformance:
+      google_tensor_mode = GoogleTensorPerfMode::kHighPerformance;
+      break;
+    case NpuPerformanceMode::kSustainedHighPerformance:
+      google_tensor_mode = GoogleTensorPerfMode::kSustainedPerformance;
+      break;
+    case NpuPerformanceMode::kBurst:
+      google_tensor_mode = GoogleTensorPerfMode::kBurst;
+      break;
+    default:
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Unsupported NPU performance mode: ",
+          static_cast<int>(npu_options.performance_mode)));
+  }
+
+  LITERT_ASSIGN_OR_RETURN(
+      auto& google_tensor_options,
+      options.GetOptions<google_tensor::GoogleTensorOptions>());
+  google_tensor_options.SetPerformanceMode(google_tensor_mode);
+  return absl::OkStatus();
+}
+
+absl::Status SetMediatekNpuOptions(const NpuOptions& npu_options,
+                                   litert::Options& options) {
   using SdkVersion = mediatek::MediatekOptions::NeronSDKVersion;
 
   std::optional<SdkVersion> sdk_version;
   // No `default:`, so that -Wswitch flags a newly added enumerator.
-  switch (mediatek_options.sdk_version) {
+  switch (npu_options.mediatek_options.sdk_version) {
     case MediatekSdkVersion::kDefault:
       return absl::OkStatus();
     case MediatekSdkVersion::kVersion7:
@@ -1361,7 +1408,7 @@ absl::Status SetMediatekOptions(const MediatekNpuOptions& mediatek_options,
   if (!sdk_version.has_value()) {
     return absl::InvalidArgumentError(
         absl::StrCat("Unsupported MediaTek SDK version: ",
-                     static_cast<int>(mediatek_options.sdk_version)));
+                     static_cast<int>(npu_options.mediatek_options.sdk_version)));
   }
   LITERT_ASSIGN_OR_RETURN(auto& litert_mediatek_options,
                           options.GetOptions<mediatek::MediatekOptions>());
@@ -1369,15 +1416,11 @@ absl::Status SetMediatekOptions(const MediatekNpuOptions& mediatek_options,
   return absl::OkStatus();
 }
 
-}  // namespace
-
 absl::Status SetNpuOptions(const NpuOptions& npu_options,
                            litert::Options& options) {
-  ABSL_RETURN_IF_ERROR(
-      SetNpuPerformanceMode(npu_options.performance_mode, options));
-  ABSL_RETURN_IF_ERROR(
-      SetNpuPerformanceControl(npu_options.performance_control, options));
-  return SetMediatekOptions(npu_options.mediatek_options, options);
+  ABSL_RETURN_IF_ERROR(SetQualcommNpuOptions(npu_options, options));
+  ABSL_RETURN_IF_ERROR(SetGoogleTensorNpuOptions(npu_options, options));
+  return SetMediatekNpuOptions(npu_options, options);
 }
 #endif  // !defined(LITERT_DISABLE_NPU)
 

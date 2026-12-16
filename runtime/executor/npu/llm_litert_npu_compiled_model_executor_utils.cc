@@ -54,9 +54,10 @@
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/options/litert_google_tensor_options.h"  // from @litert  // IWYU pragma: keep
 #include "litert/cc/options/litert_qualcomm_options.h"  // from @litert  // IWYU pragma: keep
-// Only with Apple CoreAI, so that other builds (such as Chromium's) keep this
-// file's dependencies.
-#if defined(LITERT_LM_APPLE_COREAI_ENABLED)
+// Only on Android NPU or Apple CoreAI, so that other builds (such as
+// Chromium's) keep this file's dependencies.
+#if (defined(__ANDROID__) && !defined(LITERT_DISABLE_NPU)) || \
+    defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
 #endif  // defined(LITERT_LM_APPLE_COREAI_ENABLED)
 #include "runtime/executor/llm_executor_io_types.h"
@@ -433,24 +434,33 @@ litert::Expected<litert::Options> CreateLiteRtNpuOptions(
   options.SetHardwareAccelerators(litert::HwAccelerators::kNpu |
                                   litert::HwAccelerators::kCpu);
   // TODO: saliltambe - Bug: 498622107
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) && !defined(LITERT_DISABLE_NPU)
   LITERT_ASSIGN_OR_RETURN(
       ::litert::qualcomm::QualcommOptions & qnn_opts,
       options.GetOptions<::litert::qualcomm::QualcommOptions>());
   qnn_opts.SetLogLevel(::litert::qualcomm::QualcommOptions::LogLevel::kOff);
-  qnn_opts.SetHtpPerformanceMode(
-      ::litert::qualcomm::QualcommOptions::HtpPerformanceMode::kBurst);
   qnn_opts.SetHtpFileReadMemoryBudgetMB(16);
+  if (auto status = SetQualcommNpuOptions(settings.GetNpuOptions(), options);
+      !status.ok()) {
+    return litert::Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                              std::string(status.message()));
+  }
+  if (auto status = SetMediatekNpuOptions(settings.GetNpuOptions(), options);
+      !status.ok()) {
+    return litert::Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                              std::string(status.message()));
+  }
   // Dynamic models embed fine-grained EdgetpuMemoryPowerState directives
   // directly in the graph bytecode. Setting PerformanceMode here causes
   // SouthBound to reject execution due to mutual exclusivity (Cannot mix
   // PerformanceMode with EdgetpuMemoryPowerState).
   if (!is_dynamic_model) {
-    LITERT_ASSIGN_OR_RETURN(
-        auto& google_tensor_opts,
-        options.GetOptions<::litert::google_tensor::GoogleTensorOptions>());
-    google_tensor_opts.SetPerformanceMode(
-        ::litert::google_tensor::GoogleTensorOptions::PerformanceMode::kBurst);
+    if (auto status =
+            SetGoogleTensorNpuOptions(settings.GetNpuOptions(), options);
+        !status.ok()) {
+      return litert::Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                                std::string(status.message()));
+    }
   }
 #endif
 #if defined(LITERT_LM_APPLE_COREAI_ENABLED)

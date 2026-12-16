@@ -225,6 +225,33 @@ TEST(AudioExecutorSettingsTest, GetProgramCacheFile) {
             adapter_program);
 }
 
+TEST(AudioExecutorSettingsTest, GetAndSetNpuOptions) {
+  ASSERT_OK_AND_ASSIGN(ModelAssets model_assets, ModelAssets::Create(""));
+  ASSERT_OK_AND_ASSIGN(
+      AudioExecutorSettings settings,
+      AudioExecutorSettings::CreateDefault(
+          model_assets, /*max_sequence_length=*/10, Backend::NPU,
+          Backend::NPU));
+
+  EXPECT_EQ(settings.GetNpuOptions().performance_mode,
+            NpuPerformanceMode::kBurst);
+  EXPECT_FALSE(
+      settings.GetNpuOptions().qualcomm_options.htp_context_init_acceleration);
+
+  settings.SetNpuOptions(
+      {.performance_mode = NpuPerformanceMode::kBalanced,
+       .qualcomm_options = {.htp_context_init_acceleration = true}});
+  EXPECT_EQ(settings.GetNpuOptions().performance_mode,
+            NpuPerformanceMode::kBalanced);
+  EXPECT_TRUE(
+      settings.GetNpuOptions().qualcomm_options.htp_context_init_acceleration);
+
+  settings.GetMutableNpuOptions().performance_mode =
+      NpuPerformanceMode::kPowerSaver;
+  EXPECT_EQ(settings.GetNpuOptions().performance_mode,
+            NpuPerformanceMode::kPowerSaver);
+}
+
 }  // namespace
 }  // namespace litert::lm
 

@@ -804,6 +804,31 @@ TEST(LlmExecutorConfigTest, SelectedSignatures) {
               testing::ElementsAre("llm_signature_1", "llm_signature_2"));
 }
 
+TEST(LlmExecutorConfigTest, GetAndSetNpuOptions) {
+  ASSERT_OK_AND_ASSIGN(auto model_assets, ModelAssets::Create("/path/to/model1"));
+  ASSERT_OK_AND_ASSIGN(
+      auto settings,
+      LlmExecutorSettings::CreateDefault(std::move(model_assets), Backend::NPU));
+
+  EXPECT_EQ(settings.GetNpuOptions().performance_mode,
+            NpuPerformanceMode::kBurst);
+  EXPECT_FALSE(
+      settings.GetNpuOptions().qualcomm_options.htp_context_init_acceleration);
+
+  settings.SetNpuOptions(
+      {.performance_mode = NpuPerformanceMode::kBalanced,
+       .qualcomm_options = {.htp_context_init_acceleration = true}});
+  EXPECT_EQ(settings.GetNpuOptions().performance_mode,
+            NpuPerformanceMode::kBalanced);
+  EXPECT_TRUE(
+      settings.GetNpuOptions().qualcomm_options.htp_context_init_acceleration);
+
+  settings.GetMutableNpuOptions().performance_mode =
+      NpuPerformanceMode::kPowerSaver;
+  EXPECT_EQ(settings.GetNpuOptions().performance_mode,
+            NpuPerformanceMode::kPowerSaver);
+}
+
 TEST(LlmExecutorConfigTest, CustomBackendConfigDefaultsAndOptions) {
   const Backend custom_backend = RegisterCustomBackend("custom_test_backend");
   RegisterCustomBackend("other_custom_backend");
