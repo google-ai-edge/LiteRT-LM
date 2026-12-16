@@ -15,8 +15,13 @@
 #include <windows.h>
 
 #include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <utility>
 
 #include "absl/cleanup/cleanup.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "support/util/memory_mapped_file.h"
 #include "support/util/scoped_file.h"
 #include "support/util/status_macros.h"
@@ -26,54 +31,22 @@ namespace {
 
 class MemoryMappedFileWin : public MemoryMappedFile {
  public:
-  MemoryMappedFileWin(HANDLE hmap, uint64_t length, void* data)
-      : hmap_(hmap), length_(length), data_(data) {}
+  // `view` is what MapViewOfFile() returned for `hmap`. The range of the file
+  // starts `data_offset` bytes into the view and has `length` bytes.
+  MemoryMappedFileWin(HANDLE hmap, void* view, uint64_t data_offset,
+                      uint64_t length)
+      : hmap_(hmap),
+        view_(view),
+        data_(static_cast<char*>(view) + data_offset),
+        length_(length) {}
 
   ~MemoryMappedFileWin() override {
-    // These checks are now safe for moved-from objects.
-    if (data_ != nullptr) {
-      ::UnmapViewOfFile(data_);
-    }
-    if (hmap_ != nullptr) {
-      ::CloseHandle(hmap_);
-    }
+    ::UnmapViewOfFile(view_);
+    ::CloseHandle(hmap_);
   }
 
-  // Move constructor
-  MemoryMappedFileWin(MemoryMappedFileWin&& other) noexcept
-      : hmap_(other.hmap_), length_(other.length_), data_(other.data_) {
-    // Reset the other object's handles to prevent it from releasing
-    // the resources we just took ownership of.
-    other.hmap_ = nullptr;
-    other.length_ = 0;
-    other.data_ = nullptr;
-  }
-
-  // Move assignment operator
-  MemoryMappedFileWin& operator=(MemoryMappedFileWin&& other) noexcept {
-    if (this != &other) {
-      // Free our existing resources before taking the new ones.
-      if (data_ != nullptr) {
-        ::UnmapViewOfFile(data_);
-      }
-      if (hmap_ != nullptr) {
-        ::CloseHandle(hmap_);
-      }
-
-      // Transfer ownership from the other object.
-      hmap_ = other.hmap_;
-      length_ = other.length_;
-      data_ = other.data_;
-
-      // Reset the other object.
-      other.hmap_ = nullptr;
-      other.length_ = 0;
-      other.data_ = nullptr;
-    }
-    return *this;
-  }
-
-  // Disable copy operations to enforce single ownership .
+  // The object owns the mapping and is only handed out behind a pointer, so it
+  // is neither copied nor moved.
   MemoryMappedFileWin(const MemoryMappedFileWin&) = delete;
   MemoryMappedFileWin& operator=(const MemoryMappedFileWin&) = delete;
 
@@ -83,23 +56,23 @@ class MemoryMappedFileWin : public MemoryMappedFile {
 
  private:
   HANDLE hmap_;
-  uint64_t length_;
+  // The view of the mapping, which starts at an aligned offset of the file.
+  void* view_;
+  // The range of the file inside the view.
   void* data_;
+  uint64_t length_;
 };
 
 absl::StatusOr<std::unique_ptr<MemoryMappedFile>> CreateImpl(
     HANDLE hfile, uint64_t offset, uint64_t length, const char* key,
     MemoryMappedFile::Access access) {
-  RET_CHECK_EQ(offset % MemoryMappedFile::GetOffsetAlignment(), 0)
-      << "Offset must be a multiple of allocation granularity: " << offset
-      << ", " << MemoryMappedFile::GetOffsetAlignment();
-
   ASSIGN_OR_RETURN(size_t file_size, ScopedFile::GetSize(hfile));
   RET_CHECK_LE(offset, file_size)
       << "Offset (" << offset << ") is greater than file size (" << file_size
       << ").";
 
-  if (length + offset > file_size) {
+  // Compared without adding `offset` to `length`: the sum can wrap around.
+  if (length > file_size - offset) {
     if (file_size % MemoryMappedFile::GetOffsetAlignment() != 0) {
       RET_CHECK(false) << "Length (" << length << ") and offset (" << offset
                        << ") are too large for file size (" << file_size
@@ -117,6 +90,12 @@ absl::StatusOr<std::unique_ptr<MemoryMappedFile>> CreateImpl(
   if (length == 0) {
     length = file_size - offset;
   }
+  RET_CHECK_GT(length, 0) << "Cannot map an empty range of a file.";
+
+  // MapViewOfFile() only maps from a multiple of the allocation granularity,
+  // so the view starts at the last one at or before `offset`.
+  const uint64_t alignment_gap =
+      offset % MemoryMappedFile::GetOffsetAlignment();
 
   DWORD win_access;
   DWORD protect;
@@ -144,14 +123,16 @@ absl::StatusOr<std::unique_ptr<MemoryMappedFile>> CreateImpl(
   auto close_hmap = absl::MakeCleanup([hmap] { ::CloseHandle(hmap); });
 
   ULARGE_INTEGER map_start = {};
-  map_start.QuadPart = offset;
-  void* mapped_region = ::MapViewOfFile(hmap, win_access, map_start.HighPart,
-                                        map_start.LowPart, length);
+  map_start.QuadPart = offset - alignment_gap;
+  void* mapped_region =
+      ::MapViewOfFile(hmap, win_access, map_start.HighPart, map_start.LowPart,
+                      length + alignment_gap);
   RET_CHECK(mapped_region) << "Failed to map.";
 
   std::move(close_hmap).Cancel();
 
-  return std::make_unique<MemoryMappedFileWin>(hmap, length, mapped_region);
+  return std::make_unique<MemoryMappedFileWin>(hmap, mapped_region,
+                                               alignment_gap, length);
 }
 
 }  // namespace

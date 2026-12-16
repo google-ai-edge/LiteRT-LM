@@ -15,9 +15,11 @@
 #include "support/util/memory_mapped_file.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>  // NOLINT: Required for path manipulation.
 #include <fstream>
 #include <ios>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -172,6 +174,75 @@ TEST(MemoryMappedFile, SucceedsMappingLengthAndOffset) {
   }
 }
 
+TEST(MemoryMappedFile, SucceedsMappingFromAnOffsetThatIsNotAligned) {
+  const size_t alignment = MemoryMappedFile::GetOffsetAlignment();
+  auto path = std::filesystem::path(::testing::TempDir()) / "unaligned.txt";
+  // "abcde" starts 2 bytes before an aligned offset, and "foo bar" starts 5
+  // bytes after it.
+  const size_t offset = alignment + 5;
+  std::string file_contents(offset, ' ');
+  file_contents.replace(alignment - 2, 5, "abcde");
+  file_contents += "foo bar";
+  WriteFile(path.string(), file_contents);
+
+  auto scoped_file = ScopedFile::Open(path.string());
+  ASSERT_OK(scoped_file);
+  for (const MemoryMappedFile::Access access :
+       {MemoryMappedFile::Access::kRead, MemoryMappedFile::Access::kCopy}) {
+    SCOPED_TRACE(static_cast<int>(access));
+    {
+      auto file =
+          MemoryMappedFile::Create(scoped_file->file(), offset, 3, "", access);
+      ASSERT_OK(file);
+      CheckContents(**file, "foo");
+      // The data is as far from an aligned address as it is from an aligned
+      // offset in the file.
+      EXPECT_EQ(reinterpret_cast<uintptr_t>((*file)->data()) % alignment, 5);
+    }
+    {
+      // A length of 0 maps up to the end of the file.
+      auto file = MemoryMappedFile::Create(scoped_file->file(), offset + 4, 0,
+                                           "", access);
+      ASSERT_OK(file);
+      CheckContents(**file, "bar");
+    }
+    {
+      // A range that starts before the first aligned offset after the start of
+      // the file and ends after it.
+      auto file = MemoryMappedFile::Create(scoped_file->file(), 3,
+                                           alignment + 5, "", access);
+      ASSERT_OK(file);
+      CheckContents(**file, file_contents.substr(3, alignment + 5));
+    }
+    {
+      // A short range around an aligned offset. The mapping starts at the
+      // aligned offset below the range, so it has to span more pages than a
+      // mapping of 5 bytes would.
+      auto file = MemoryMappedFile::Create(scoped_file->file(), alignment - 2,
+                                           5, "", access);
+      ASSERT_OK(file);
+      CheckContents(**file, "abcde");
+    }
+  }
+}
+
+TEST(MemoryMappedFile, FailsMappingAnEmptyRangeAtTheEndOfTheFile) {
+  auto path = std::filesystem::path(::testing::TempDir()) / "empty_range.txt";
+  WriteFile(path.string(), "foo bar");
+
+  auto scoped_file = ScopedFile::OpenWritable(path.string());
+  ASSERT_OK(scoped_file);
+  // With a length of 0, the range goes from the end of the file to the end of
+  // the file.
+  auto statusor = MemoryMappedFile::Create(scoped_file->file(), /*offset=*/7);
+  EXPECT_FALSE(statusor.ok());
+  EXPECT_THAT(statusor.status().message(), ::testing::HasSubstr("empty range"));
+
+  statusor = MemoryMappedFile::CreateMutable(scoped_file->file(), /*offset=*/7);
+  EXPECT_FALSE(statusor.ok());
+  EXPECT_THAT(statusor.status().message(), ::testing::HasSubstr("empty range"));
+}
+
 TEST(MemoryMappedFile, FailsMappingNonExistentFile) {
   auto path = std::filesystem::path(::testing::TempDir()) / "bad.txt";
   ASSERT_FALSE(MemoryMappedFile::Create(path.string()).ok());
@@ -227,6 +298,45 @@ TEST(MemoryMappedFile, ModifiesScopedFileWhenMutable) {
   EXPECT_EQ(ReadFile(path.string()), "xoo bar");
 }
 
+TEST(MemoryMappedFile, ModifiesFileWhenMutableFromAnOffsetThatIsNotAligned) {
+  auto path =
+      std::filesystem::path(::testing::TempDir()) / "unaligned_mutable.txt";
+  const size_t alignment = MemoryMappedFile::GetOffsetAlignment();
+  // "abcde" starts 2 bytes before an aligned offset, and "foo bar" starts 5
+  // bytes after it.
+  const size_t offset = alignment + 5;
+  std::string file_contents(offset, ' ');
+  file_contents.replace(alignment - 2, 5, "abcde");
+  file_contents += "foo bar";
+  WriteFile(path.string(), file_contents);
+
+  auto scoped_file = ScopedFile::OpenWritable(path.string());
+  ASSERT_OK(scoped_file);
+  {
+    auto file =
+        MemoryMappedFile::CreateMutable(scoped_file->file(), offset + 4, 3);
+    ASSERT_OK(file);
+    CheckContents(**file, "bar");
+    char* data = static_cast<char*>((*file)->data());
+    data[2] = 'z';
+  }
+  {
+    // A short range around an aligned offset, written after that offset. The
+    // mapping starts at the aligned offset below the range, so it has to span
+    // more pages than a mapping of 5 bytes would.
+    auto file =
+        MemoryMappedFile::CreateMutable(scoped_file->file(), alignment - 2, 5);
+    ASSERT_OK(file);
+    CheckContents(**file, "abcde");
+    char* data = static_cast<char*>((*file)->data());
+    data[4] = 'x';
+  }
+
+  file_contents[alignment + 2] = 'x';
+  file_contents.back() = 'z';
+  EXPECT_EQ(ReadFile(path.string()), file_contents);
+}
+
 TEST(MemoryMappedFile, FailsMappingOffsetLargerThanFileSize) {
   auto path = std::filesystem::path(::testing::TempDir()) / "file_test1.txt";
   WriteFile(path.string(), "foo");
@@ -273,6 +383,25 @@ TEST(MemoryMappedFile,
   EXPECT_FALSE(statusor.ok());
   EXPECT_THAT(statusor.status().message(),
               ::testing::HasSubstr("The file might not have enough padding."));
+}
+
+TEST(MemoryMappedFile, FailsMappingALengthThatWrapsAroundPastTheOffset) {
+  auto path = std::filesystem::path(::testing::TempDir()) / "wrap_around.txt";
+  WriteFile(path.string(), std::string(100, 'a'));
+
+  auto scoped_file = ScopedFile::OpenWritable(path.string());
+  ASSERT_OK(scoped_file);
+  // The sum of the offset and the length wraps around to 2, which is inside
+  // the file.
+  const uint64_t length = std::numeric_limits<uint64_t>::max() - 2;
+  auto statusor =
+      MemoryMappedFile::Create(scoped_file->file(), /*offset=*/5, length);
+  EXPECT_FALSE(statusor.ok());
+  EXPECT_THAT(statusor.status().message(),
+              ::testing::HasSubstr("are too large for file size"));
+  EXPECT_FALSE(
+      MemoryMappedFile::CreateMutable(scoped_file->file(), /*offset=*/5, length)
+          .ok());
 }
 
 TEST(InMemoryFile, SucceedsMappingFromMemory) {
