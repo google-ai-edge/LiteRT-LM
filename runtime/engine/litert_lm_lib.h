@@ -41,6 +41,7 @@
 #include "runtime/components/constrained_decoding/suppress_tokens_config.h"
 #include "runtime/conversation/conversation.h"
 #include "runtime/conversation/io_types.h"
+#include "runtime/conversation/thinking_config.h"
 #include "runtime/engine/engine.h"
 #include "runtime/engine/engine_settings.h"
 #include "runtime/engine/io_types.h"
@@ -129,9 +130,13 @@ struct LiteRtLmSettings {
   bool configure_magic_numbers = true;
   bool allow_context_length_expansion = false;
   // If set, overrides the model's default thinking behavior (the chat
-  // template's enable_thinking), with no thinking token budget. std::nullopt
-  // uses the model default.
+  // template's enable_thinking). When both `enable_thinking` and
+  // `thinking_token_budget` are std::nullopt, uses the model default.
   std::optional<bool> enable_thinking = std::nullopt;
+  // If set, caps the number of thinking (reasoning) tokens (-1 for unlimited,
+  // 0 for disabled, > 0 for max thinking tokens). If set without
+  // `enable_thinking`, enables thinking when non-zero and disables it when 0.
+  std::optional<int> thinking_token_budget = std::nullopt;
   bool verify_magic_numbers = false;
   bool clear_kv_cache_before_prefill = true;
   int num_logits_to_print_after_decode = 0;
@@ -277,6 +282,15 @@ absl::StatusOr<std::unique_ptr<Engine>> CreateEngine(
 
 // Creates the SessionConfig from the LiteRtLmSettings.
 SessionConfig CreateSessionConfig(const LiteRtLmSettings& settings);
+
+// Resolves `settings.enable_thinking` and `settings.thinking_token_budget` into
+// a `ThinkingConfig` for `ConversationConfig`. Returns `std::nullopt` when both
+// fields are unset (deferring to the model default), or `InvalidArgumentError`
+// if `thinking_token_budget < -1` or if the two fields contradict each other
+// (`enable_thinking == true` with `thinking_token_budget == 0`, or
+// `enable_thinking == false` with a non-zero `thinking_token_budget`).
+absl::StatusOr<std::optional<ThinkingConfig>> ResolveThinkingConfig(
+    const LiteRtLmSettings& settings);
 
 // Runs a single Conversation turn, optionally appending
 // `settings.benchmark_append_chunks` user chunks (`has_pending_message = true`)

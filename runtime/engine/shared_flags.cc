@@ -128,9 +128,16 @@ ABSL_FLAG(
     std::optional<bool>, enable_thinking, std::nullopt,
     "If set (pass --enable_thinking=true or --enable_thinking=false), "
     "overrides the model's default thinking behavior (the chat template's "
-    "enable_thinking), with no thinking token budget. When unset, uses the "
-    "model default. The thinking and the answer both count towards "
-    "--max_output_tokens.");
+    "enable_thinking). When unset, uses the model default unless "
+    "--thinking_token_budget is set. The thinking and the answer both count "
+    "towards --max_output_tokens.");
+ABSL_FLAG(
+    std::optional<int>, thinking_token_budget, std::nullopt,
+    "If set, sets the maximum number of thinking (reasoning) tokens before "
+    "forcing the model to end its thinking block (-1 for unlimited, 0 to "
+    "disable thinking, > 0 for a fixed token budget). If set without "
+    "--enable_thinking, enables thinking when non-zero and disables it when "
+    "0. When both flags are unset, uses the model default.");
 ABSL_FLAG(bool, verify_magic_numbers, false,
           "If true and the model contains magic numbers and test signatures, "
           "verify magic number configs when the real dimensions that replaced "

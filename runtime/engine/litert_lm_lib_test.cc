@@ -45,6 +45,7 @@
 #include "runtime/components/prompt_template.h"
 #include "runtime/conversation/conversation.h"
 #include "runtime/conversation/io_types.h"
+#include "runtime/conversation/thinking_config.h"
 #include "runtime/engine/engine.h"
 #include "runtime/engine/engine_settings.h"
 #include "runtime/engine/io_types.h"
@@ -1871,6 +1872,150 @@ TEST(LiteRtLmLibTest, RunSingleTurnConversationWithAppendChunks) {
   }
 }
 
+struct ResolveThinkingConfigTestCase {
+  std::string name;
+  std::optional<bool> enable_thinking;
+  std::optional<int> thinking_token_budget;
+  absl::StatusCode expected_status = absl::StatusCode::kOk;
+  std::optional<ThinkingConfig> expected_config = std::nullopt;
+};
+
+class ResolveThinkingConfigTest
+    : public ::testing::TestWithParam<ResolveThinkingConfigTestCase> {};
+
+TEST_P(ResolveThinkingConfigTest, ResolvesExpectedConfigOrError) {
+  const ResolveThinkingConfigTestCase& test_case = GetParam();
+  LiteRtLmSettings settings;
+  settings.enable_thinking = test_case.enable_thinking;
+  settings.thinking_token_budget = test_case.thinking_token_budget;
+
+  if (test_case.expected_status != absl::StatusCode::kOk) {
+    EXPECT_THAT(ResolveThinkingConfig(settings),
+                StatusIs(test_case.expected_status));
+    return;
+  }
+  ASSERT_OK_AND_ASSIGN(const std::optional<ThinkingConfig> config,
+                       ResolveThinkingConfig(settings));
+  if (!test_case.expected_config.has_value()) {
+    EXPECT_EQ(config, std::nullopt);
+    return;
+  }
+  ASSERT_TRUE(config.has_value());
+  EXPECT_EQ(config->enable_thinking(),
+            test_case.expected_config->enable_thinking());
+  EXPECT_EQ(config->thinking_token_budget(),
+            test_case.expected_config->thinking_token_budget());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    LiteRtLmLibTest, ResolveThinkingConfigTest,
+    ::testing::Values(
+        ResolveThinkingConfigTestCase{
+            .name = "BothUnsetUsesModelDefault",
+            .enable_thinking = std::nullopt,
+            .thinking_token_budget = std::nullopt,
+            .expected_config = std::nullopt,
+        },
+        ResolveThinkingConfigTestCase{
+            .name = "EnableTrueOnlyUsesUnlimitedBudget",
+            .enable_thinking = true,
+            .thinking_token_budget = std::nullopt,
+            .expected_config = ThinkingConfig(true, -1),
+        },
+        ResolveThinkingConfigTestCase{
+            .name = "EnableFalseOnlyUsesZeroBudget",
+            .enable_thinking = false,
+            .thinking_token_budget = std::nullopt,
+            .expected_config = ThinkingConfig(false, 0),
+        },
+        ResolveThinkingConfigTestCase{
+            .name = "PositiveBudgetOnlyEnablesThinking",
+            .enable_thinking = std::nullopt,
+            .thinking_token_budget = 256,
+            .expected_config = ThinkingConfig(true, 256),
+        },
+        ResolveThinkingConfigTestCase{
+            .name = "UnlimitedBudgetOnlyEnablesThinking",
+            .enable_thinking = std::nullopt,
+            .thinking_token_budget = -1,
+            .expected_config = ThinkingConfig(true, -1),
+        },
+        ResolveThinkingConfigTestCase{
+            .name = "ZeroBudgetOnlyDisablesThinking",
+            .enable_thinking = std::nullopt,
+            .thinking_token_budget = 0,
+            .expected_config = ThinkingConfig(false, 0),
+        },
+        ResolveThinkingConfigTestCase{
+            .name = "EnableTrueWithPositiveBudget",
+            .enable_thinking = true,
+            .thinking_token_budget = 128,
+            .expected_config = ThinkingConfig(true, 128),
+        },
+        ResolveThinkingConfigTestCase{
+            .name = "EnableTrueWithUnlimitedBudget",
+            .enable_thinking = true,
+            .thinking_token_budget = -1,
+            .expected_config = ThinkingConfig(true, -1),
+        },
+        ResolveThinkingConfigTestCase{
+            .name = "EnableFalseWithZeroBudget",
+            .enable_thinking = false,
+            .thinking_token_budget = 0,
+            .expected_config = ThinkingConfig(false, 0),
+        },
+        ResolveThinkingConfigTestCase{
+            .name = "RejectsEnableTrueWithZeroBudget",
+            .enable_thinking = true,
+            .thinking_token_budget = 0,
+            .expected_status = absl::StatusCode::kInvalidArgument,
+        },
+        ResolveThinkingConfigTestCase{
+            .name = "RejectsEnableFalseWithPositiveBudget",
+            .enable_thinking = false,
+            .thinking_token_budget = 128,
+            .expected_status = absl::StatusCode::kInvalidArgument,
+        },
+        ResolveThinkingConfigTestCase{
+            .name = "RejectsEnableFalseWithUnlimitedBudget",
+            .enable_thinking = false,
+            .thinking_token_budget = -1,
+            .expected_status = absl::StatusCode::kInvalidArgument,
+        },
+        ResolveThinkingConfigTestCase{
+            .name = "RejectsBudgetBelowMinusOne",
+            .enable_thinking = std::nullopt,
+            .thinking_token_budget = -2,
+            .expected_status = absl::StatusCode::kInvalidArgument,
+        }),
+    [](const ::testing::TestParamInfo<ResolveThinkingConfigTestCase>& info) {
+      return info.param.name;
+    });
+
+TEST(LiteRtLmLibTest, CreateEngineSettingsRejectsInvalidThinkingTokenBudget) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "cpu";
+  settings.disable_cache = true;
+  settings.thinking_token_budget = -2;
+  EXPECT_THAT(CreateEngineSettings(settings),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  settings.enable_thinking = true;
+  settings.thinking_token_budget = 0;
+  EXPECT_THAT(CreateEngineSettings(settings),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  settings.enable_thinking = false;
+  settings.thinking_token_budget = 64;
+  EXPECT_THAT(CreateEngineSettings(settings),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 TEST(LiteRtLmLibTest, RunLiteRtLm_EnableThinking) {
   const auto model_path =
       std::filesystem::path(::testing::SrcDir()) /
@@ -1884,15 +2029,31 @@ TEST(LiteRtLmLibTest, RunLiteRtLm_EnableThinking) {
 
   // Default (std::nullopt) leaves thinking_config unset to use model default.
   EXPECT_EQ(settings.enable_thinking, std::nullopt);
+  EXPECT_EQ(settings.thinking_token_budget, std::nullopt);
   EXPECT_OK(RunLiteRtLm(settings));
 
   // Explicitly enabled.
   settings.enable_thinking = true;
   EXPECT_OK(RunLiteRtLm(settings));
 
+  // Explicitly enabled with a bounded token budget.
+  settings.thinking_token_budget = 16;
+  EXPECT_OK(RunLiteRtLm(settings));
+
   // Explicitly disabled.
   settings.enable_thinking = false;
+  settings.thinking_token_budget = std::nullopt;
   EXPECT_OK(RunLiteRtLm(settings));
+
+  // Budget-only configuration.
+  settings.enable_thinking = std::nullopt;
+  settings.thinking_token_budget = 0;
+  EXPECT_OK(RunLiteRtLm(settings));
+
+  // Invalid budget is rejected.
+  settings.thinking_token_budget = -2;
+  EXPECT_THAT(RunLiteRtLm(settings),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

@@ -910,6 +910,39 @@ absl::Status ValidateBenchmarkAppendChunks(const LiteRtLmSettings& settings) {
 
 }  // namespace
 
+absl::StatusOr<std::optional<ThinkingConfig>> ResolveThinkingConfig(
+    const LiteRtLmSettings& settings) {
+  if (settings.thinking_token_budget.has_value() &&
+      *settings.thinking_token_budget < -1) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "thinking_token_budget must be >= -1 (-1 for unlimited, 0 for "
+        "disabled, or > 0 for max thinking tokens), but got ",
+        *settings.thinking_token_budget, "."));
+  }
+  if (!settings.enable_thinking.has_value() &&
+      !settings.thinking_token_budget.has_value()) {
+    return std::nullopt;
+  }
+  const bool enable_thinking = settings.enable_thinking.has_value()
+                                   ? *settings.enable_thinking
+                                   : (*settings.thinking_token_budget != 0);
+  const int thinking_token_budget =
+      settings.thinking_token_budget.value_or(enable_thinking ? -1 : 0);
+  if (enable_thinking && thinking_token_budget == 0) {
+    return absl::InvalidArgumentError(
+        "thinking_token_budget cannot be 0 when enable_thinking is true; "
+        "pass enable_thinking=false or thinking_token_budget=0 alone to "
+        "disable thinking.");
+  }
+  if (!enable_thinking && thinking_token_budget != 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "thinking_token_budget must be 0 (or unset) when enable_thinking is "
+        "false, but got ",
+        thinking_token_budget, "."));
+  }
+  return ThinkingConfig(enable_thinking, thinking_token_budget);
+}
+
 absl::StatusOr<EngineSettings> CreateEngineSettings(
     const LiteRtLmSettings& settings) {
   ABSL_ASSIGN_OR_RETURN(ModelAssets model_assets, CreateModelAssets(settings));
@@ -1225,6 +1258,7 @@ absl::StatusOr<EngineSettings> CreateEngineSettings(
         absl::StrCat("sampler_temperature must be finite and >= 0, but got ",
                      *settings.sampler_temperature, "."));
   }
+  ABSL_RETURN_IF_ERROR(ResolveThinkingConfig(settings).status());
   if (settings.conv_type == ConvType::kFloat) {
     advanced_settings.allow_src_quantized_fc_conv_ops = false;
   } else if (settings.conv_type == ConvType::kInt8) {
@@ -1595,10 +1629,10 @@ absl::Status RunLiteRtLm(const LiteRtLmSettings& settings,
       ABSL_LOG(INFO) << "Creating conversation";
       auto conversation_builder =
           ConversationConfig::Builder().SetSessionConfig(session_config);
-      if (settings.enable_thinking.has_value()) {
-        conversation_builder.SetThinkingConfig(
-            ThinkingConfig(/*enable_thinking=*/*settings.enable_thinking,
-                           /*thinking_token_budget=*/-1));
+      ABSL_ASSIGN_OR_RETURN(std::optional<ThinkingConfig> thinking_config,
+                            ResolveThinkingConfig(settings));
+      if (thinking_config.has_value()) {
+        conversation_builder.SetThinkingConfig(*thinking_config);
       }
       ABSL_ASSIGN_OR_RETURN(auto conversation_config,
                             conversation_builder.Build(*engine));
