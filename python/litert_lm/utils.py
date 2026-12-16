@@ -29,37 +29,43 @@ def _sampler_config_to_params(
     lib,
     config: interfaces.SamplerConfig | None,
 ) -> int:
-  """Converts a SamplerConfig to a LiteRtLmSamplerParams opaque pointer."""
+  """Converts a SamplerConfig to a LiteRtLmSamplerParams opaque pointer.
+
+  Only the fields set in `config` (not None) are sent; the runtime fills the
+  others from the model's default sampler parameters.
+
+  Args:
+    lib: The loaded C library instance.
+    config: The sampler configuration, or None to set no field.
+
+  Returns:
+    The created sampler params, owned by the caller.
+  """
   params = create_checked(
-      lib, "litert_lm_sampler_params_create", SamplerType.TOP_P
+      lib, "litert_lm_sampler_params_create", SamplerType.UNSPECIFIED
   )
 
   if config is not None:
     try:
-      call_checked(
-          lib,
-          "litert_lm_sampler_params_set_top_k",
-          params,
-          config.top_k if config.top_k is not None else 1,
-      )
-      call_checked(
-          lib,
-          "litert_lm_sampler_params_set_top_p",
-          params,
-          config.top_p if config.top_p is not None else 0.95,
-      )
-      call_checked(
-          lib,
-          "litert_lm_sampler_params_set_temperature",
-          params,
-          config.temperature if config.temperature is not None else 1.0,
-      )
-      call_checked(
-          lib,
-          "litert_lm_sampler_params_set_seed",
-          params,
-          config.seed if config.seed is not None else 0,
-      )
+      if config.top_k is not None:
+        call_checked(
+            lib, "litert_lm_sampler_params_set_top_k", params, config.top_k
+        )
+      if config.top_p is not None:
+        call_checked(
+            lib, "litert_lm_sampler_params_set_top_p", params, config.top_p
+        )
+      if config.temperature is not None:
+        call_checked(
+            lib,
+            "litert_lm_sampler_params_set_temperature",
+            params,
+            config.temperature,
+        )
+      if config.seed is not None:
+        call_checked(
+            lib, "litert_lm_sampler_params_set_seed", params, config.seed
+        )
     except BaseException:
       lib.litert_lm_sampler_params_delete(params)
       raise

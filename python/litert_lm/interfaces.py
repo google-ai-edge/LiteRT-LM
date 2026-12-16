@@ -224,11 +224,20 @@ class ThinkingConfig:
 class SamplerConfig:
   """Configuration for the sampling process.
 
+  Each field left as None keeps the model's default sampler value (from the
+  model metadata); each field that is set overrides only that value. For
+  example, `SamplerConfig(temperature=0.8)` samples like the model's default
+  sampler with temperature 0.8, and `SamplerConfig()` keeps the model's default
+  sampler.
+
   Attributes:
-      top_k: The number of top logits used during sampling.
-      top_p: The cumulative probability threshold for nucleus sampling.
-      temperature: The temperature to use for sampling.
-      seed: The seed to use for randomization. Defaults to None.
+      top_k: The number of top logits used during sampling, or None for the
+        model's default.
+      top_p: The cumulative probability threshold for nucleus sampling, or None
+        for the model's default.
+      temperature: The temperature to use for sampling, or None for the model's
+        default.
+      seed: The seed to use for randomization, or None for the model's default.
   """
 
   top_k: int | None = None

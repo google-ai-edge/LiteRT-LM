@@ -7302,6 +7302,12 @@ Configuration for the sampling process.
 )
 </code></pre>
 
+Each field left as None keeps the model's default sampler value (from the
+model metadata); each field that is set overrides only that value. For
+example, `SamplerConfig(temperature=0.8)` samples like the model's default
+sampler with temperature 0.8, and `SamplerConfig()` keeps the model's default
+sampler.
+
 <table>
 <tr><th colspan="2"><h3>Attributes</h3></th></tr>
 
@@ -7313,7 +7319,8 @@ Configuration for the sampling process.
 </td>
 <td>
 
-The number of top logits used during sampling.
+The number of top logits used during sampling, or None for the
+model's default.
 
 </td>
 </tr><tr>
@@ -7324,7 +7331,8 @@ The number of top logits used during sampling.
 </td>
 <td>
 
-The cumulative probability threshold for nucleus sampling.
+The cumulative probability threshold for nucleus sampling, or None
+for the model's default.
 
 </td>
 </tr><tr>
@@ -7335,7 +7343,8 @@ The cumulative probability threshold for nucleus sampling.
 </td>
 <td>
 
-The temperature to use for sampling.
+The temperature to use for sampling, or None for the model's
+default.
 
 </td>
 </tr><tr>
@@ -7346,7 +7355,7 @@ The temperature to use for sampling.
 </td>
 <td>
 
-The seed to use for randomization. Defaults to None.
+The seed to use for randomization, or None for the model's default.
 
 </td>
 </tr>

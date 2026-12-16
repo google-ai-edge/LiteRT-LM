@@ -1442,6 +1442,96 @@ class EngineTest(LiteRtLmTestBase):
       responses = session.run_decode()
       self.assertIsNotNone(responses.texts)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="one_field",
+          sampler_config=litert_lm.SamplerConfig(temperature=0.8),
+          expected_setters=["litert_lm_sampler_params_set_temperature"],
+      ),
+      dict(
+          testcase_name="no_field",
+          sampler_config=litert_lm.SamplerConfig(),
+          expected_setters=[],
+      ),
+      dict(
+          testcase_name="all_fields",
+          sampler_config=litert_lm.SamplerConfig(
+              top_k=10, top_p=0.95, temperature=0.8, seed=123
+          ),
+          expected_setters=[
+              "litert_lm_sampler_params_set_top_k",
+              "litert_lm_sampler_params_set_top_p",
+              "litert_lm_sampler_params_set_temperature",
+              "litert_lm_sampler_params_set_seed",
+          ],
+      ),
+  )
+  def test_sampler_config_sends_only_set_fields(
+      self, sampler_config, expected_setters
+  ):
+    # Fields that are not sent keep the model's default sampler values in the
+    # runtime, as the sampler type is left unspecified.
+    lib = litert_lm._ffi._get_lib()
+    calls = []
+
+    class RecordingLib:
+
+      def __getattr__(self, name):
+        func = getattr(lib, name)
+
+        def record(*args):
+          calls.append((name, args))
+          return func(*args)
+
+        return record
+
+    params = litert_lm.utils._sampler_config_to_params(
+        RecordingLib(), sampler_config
+    )
+    lib.litert_lm_sampler_params_delete(params)
+
+    setters = [
+        name
+        for name, _ in calls
+        if name.startswith("litert_lm_sampler_params_set_")
+    ]
+    self.assertEqual(calls[0][0], "litert_lm_sampler_params_create")
+    self.assertEqual(calls[0][1][0], litert_lm._ffi.SamplerType.UNSPECIFIED)
+    self.assertEqual(setters, expected_setters)
+
+  def _send_with_sampler_config(self, engine, sampler_config):
+    with engine.create_conversation(
+        sampler_config=sampler_config
+    ) as conversation:
+      return conversation.send_message("Hello world!")
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="one_field",
+          sampler_config=litert_lm.SamplerConfig(temperature=0.8),
+      ),
+      dict(testcase_name="no_field", sampler_config=litert_lm.SamplerConfig()),
+  )
+  def test_partial_sampler_config_keeps_model_sampler(self, sampler_config):
+    # The test model's default sampler is top-p with top_k=1 (temperature 0,
+    # top_p 0.7), so its responses are deterministic as long as top_k=1 is
+    # kept from the model.
+    with self._create_engine() as engine:
+      model_sampler_message = self._send_with_sampler_config(engine, None)
+
+      message = self._send_with_sampler_config(engine, sampler_config)
+
+    self.assertEqual(message, model_sampler_message)
+
+  def test_full_sampler_config_overrides_model_sampler(self):
+    sampler_config = litert_lm.SamplerConfig(
+        top_k=10, top_p=0.95, temperature=0.8, seed=123
+    )
+    with self._create_engine() as engine:
+      message = self._send_with_sampler_config(engine, sampler_config)
+
+    self.assertEqual(message["role"], "assistant")
+
   def test_conversation_send_message(self):
     with (
         self._create_engine() as engine,
