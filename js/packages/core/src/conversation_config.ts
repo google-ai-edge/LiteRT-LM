@@ -273,7 +273,8 @@ export declare interface ConversationConfig {
   initialMessages?: Message[];
   /**
    * Sampler configuration for the conversation. Cannot be combined with
-   * `sessionConfig.samplerParams`. If unset, uses the model's default sampler.
+   * `sessionConfig.samplerParams`. If unset, uses the model's default sampler;
+   * fields left unset (including `type`) keep the model's default values.
    */
   samplerConfig?: SamplerParameters;
   /**

@@ -25,12 +25,23 @@ export {SamplerType};
 
 /**
  * Configures how to sample the next token.
+ *
+ * Each field left unset keeps the model's default sampler value (from the
+ * model metadata); each field that is set overrides only that value. For
+ * example, `{temperature: 0.8}` samples like the model's default sampler with
+ * temperature 0.8, and `{type: SamplerType.TOP_K, k: 5}` takes the
+ * temperature and seed from the model's default sampler.
  */
 export interface SamplerParameters {
+  /** The sampler type, or unset for the model's default sampler type. */
   type?: SamplerType;
+  /** The number of top tokens to sample from, or unset for the model's. */
   k?: number;
+  /** The top-p probability threshold, or unset for the model's. */
   p?: number;
+  /** The sampling temperature, or unset for the model's. */
   temperature?: number;
+  /** The random seed, or unset for the model's. */
   seed?: number;
 }
 

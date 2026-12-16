@@ -22,6 +22,7 @@ import {Engine} from './engine.js';
 import {LiteRtLmError, StatusCode} from './errors.js';
 import {loadLiteRtLm, unloadLiteRtLm} from './load_litertlm.js';
 import {Mutex} from './mutex.js';
+import {SamplerParameters} from './session_config.js';
 import {waitForWebGpuAdapter} from './testing/webgpu.js';
 import {DEFAULT_RECURRING_TOOL_CALL_LIMIT} from './tool_calling.js';
 import {JsonObject} from './types.js';
@@ -1063,6 +1064,40 @@ describe('Conversation', () => {
       expect(samplerParams.setSeed).toHaveBeenCalledWith(42);
     });
 
+    it('forwards only the set samplerConfig fields, keeping the model type',
+       async () => {
+         const engine = createTestEngine(Backend.CPU);
+
+         await engine.createConversation({samplerConfig: {temperature: 0.8}});
+         const samplerParams =
+             mockSessionConfig.getMutableSamplerParams.calls.mostRecent()
+                 .returnValue;
+         // Unset fields, including the type, keep the model's defaults in the
+         // runtime.
+         expect(samplerParams.setTemperature).toHaveBeenCalledWith(0.8);
+         expect(samplerParams.setType).not.toHaveBeenCalled();
+         expect(samplerParams.setK).not.toHaveBeenCalled();
+         expect(samplerParams.setP).not.toHaveBeenCalled();
+         expect(samplerParams.setSeed).not.toHaveBeenCalled();
+       });
+
+    it('forwards a samplerConfig type without setting its unset fields',
+       async () => {
+         const engine = createTestEngine(Backend.CPU);
+
+         await engine.createConversation(
+             {samplerConfig: {type: SamplerType.TOP_K, k: 5}});
+         const samplerParams =
+             mockSessionConfig.getMutableSamplerParams.calls.mostRecent()
+                 .returnValue;
+         expect(samplerParams.setType)
+             .toHaveBeenCalledWith({value: SamplerType.TOP_K});
+         expect(samplerParams.setK).toHaveBeenCalledWith(5);
+         expect(samplerParams.setP).not.toHaveBeenCalled();
+         expect(samplerParams.setTemperature).not.toHaveBeenCalled();
+         expect(samplerParams.setSeed).not.toHaveBeenCalled();
+       });
+
     it('rejects setting both samplerConfig and sessionConfig.samplerParams',
        async () => {
          const engine = createTestEngine(Backend.CPU);
@@ -1851,6 +1886,68 @@ describe('Conversation', () => {
                await gpuEngine.close();
              }
            }
+         }
+       },
+       120_000);
+  });
+
+  describe('SamplerParameters WASM merge with the model sampler', () => {
+    it('keeps the model values for the sampler fields that are not set',
+       async () => {
+         if (!(await servesLiteRtLmFile(CPU_MODEL_PATH))) {
+           pending('The local models are not served at /models.');
+           return;
+         }
+         unloadLiteRtLm();
+         await loadLiteRtLm('/wasm');
+
+         const cpuEngine = await Engine.create({
+           model: CPU_MODEL_PATH,
+           backend: Backend.CPU,
+           maxNumTokens: 128,
+         });
+         try {
+           const resolvedSampler = async (samplerParams?: SamplerParameters) => {
+             const session = await cpuEngine.createSession({samplerParams});
+             try {
+               return session.config.samplerParams;
+             } finally {
+               await session.close();
+             }
+           };
+           const model = await resolvedSampler(undefined);
+
+           // Nothing set keeps the model sampler.
+           expect(await resolvedSampler({})).toEqual(model);
+
+           // One field set, without a type, keeps the others from the model.
+           const temperatureOnly = await resolvedSampler({temperature: 0.25});
+           expect(temperatureOnly.temperature).toBeCloseTo(0.25, 5);
+           expect(temperatureOnly.k).toBe(model.k);
+           expect(temperatureOnly.seed).toBe(model.seed);
+
+           // A type set keeps the unset fields from the model, not 0.
+           const topK = await resolvedSampler({type: SamplerType.TOP_K, k: 5});
+           expect(topK.type).toBe(SamplerType.TOP_K);
+           expect(topK.k).toBe(5);
+           expect(topK.temperature).toBe(model.temperature);
+           expect(topK.seed).toBe(model.seed);
+
+           // All set overrides all.
+           const allSet = await resolvedSampler({
+             type: SamplerType.TOP_P,
+             k: 3,
+             p: 0.5,
+             temperature: 0.25,
+             seed: 7,
+           });
+           expect(allSet.type).toBe(SamplerType.TOP_P);
+           expect(allSet.k).toBe(3);
+           expect(allSet.p).toBeCloseTo(0.5, 5);
+           expect(allSet.temperature).toBeCloseTo(0.25, 5);
+           expect(allSet.seed).toBe(7);
+         } finally {
+           await cpuEngine.close();
          }
        },
        120_000);
