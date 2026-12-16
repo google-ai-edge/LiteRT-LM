@@ -56,7 +56,9 @@ class EmbeddingEngine(val config: EmbeddingEngineConfig) : AutoCloseable {
    */
   fun initialize() {
     synchronized(lock) {
-      check(!isInitialized()) { "EmbeddingEngine is already initialized." }
+      // FAILED_PRECONDITION: the engine can only be initialized once. Still an
+      // IllegalStateException for existing callers.
+      checkState(!isInitialized()) { "EmbeddingEngine is already initialized." }
 
       val mainBackendNumThreads =
         (config.backend as? Backend.CPU)?.threadCount?.takeIf { it > 0 } ?: -1
@@ -245,7 +247,12 @@ class EmbeddingEngine(val config: EmbeddingEngineConfig) : AutoCloseable {
 
   /** Returns the native handle, or throws [IllegalStateException] if not initialized. */
   private fun checkInitialized(): Long {
-    return checkNotNull(handle) { "EmbeddingEngine is not initialized." }
+    // FAILED_PRECONDITION: the engine is used before initialize() or after close().
+    return handle
+      ?: throw LiteRtLmIllegalStateException(
+        "EmbeddingEngine is not initialized.",
+        StatusCode.FAILED_PRECONDITION,
+      )
   }
 }
 

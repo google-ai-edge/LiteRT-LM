@@ -68,7 +68,9 @@ class Engine(val engineConfig: EngineConfig) : AutoCloseable {
    */
   fun initialize() {
     synchronized(lock) {
-      check(!isInitialized()) { "Engine is already initialized." }
+      // FAILED_PRECONDITION: the engine can only be initialized once. Still an
+      // IllegalStateException for existing callers.
+      checkState(!isInitialized()) { "Engine is already initialized." }
 
       val mainBackendNumThreads =
         (engineConfig.backend as? Backend.CPU)
@@ -134,7 +136,8 @@ class Engine(val engineConfig: EngineConfig) : AutoCloseable {
       while (sessions.isNotEmpty()) {
         // Not toList(), which can fail if a session unregisters itself while it copies the set.
         val sessionsToDelete = ArrayList(sessions)
-        check(sessionsToDelete.all { it.isClosed }) {
+        // FAILED_PRECONDITION: the sessions must be closed first.
+        checkState(sessionsToDelete.all { it.isClosed }) {
           "Engine has open sessions. Close them before closing the engine."
         }
         // Sessions closed during a stream release their native resources when the stream ends.
@@ -262,7 +265,8 @@ class Engine(val engineConfig: EngineConfig) : AutoCloseable {
 
   /** Throws [IllegalStateException] if the engine is not initialized. */
   private fun checkInitialized() {
-    check(isInitialized()) { "Engine is not initialized." }
+    // FAILED_PRECONDITION: the engine is used before initialize() or after close().
+    checkState(isInitialized()) { "Engine is not initialized." }
   }
 
   companion object {

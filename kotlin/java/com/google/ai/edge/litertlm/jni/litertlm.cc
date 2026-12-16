@@ -121,14 +121,34 @@ using litert::lm::jni::ScopedGlobalRef;
 using litert::lm::jni::ScopedLocalRef;
 using litert::lm::jni::ToJavaFloatArray;
 
-void ThrowLiteRtLmJniException(JNIEnv* env, const std::string& message) {
-  jclass exClass =
-      env->FindClass("com/google/ai/edge/litertlm/LiteRtLmJniException");
-  if (exClass != nullptr) {
-    env->ThrowNew(exClass, message.c_str());
-    // Clean up local reference
-    env->DeleteLocalRef(exClass);
+// Throws a Kotlin `LiteRtLmJniException` with `message` and the status code
+// `code`, which the exception exposes as its `statusCode`.
+void ThrowLiteRtLmJniException(JNIEnv* env, absl::StatusCode code,
+                               const std::string& message) {
+  // On failure, each JNI call below leaves a pending exception, e.g. an
+  // OutOfMemoryError, which is thrown instead.
+  ScopedLocalRef<jclass> exception_class(
+      env, env->FindClass("com/google/ai/edge/litertlm/LiteRtLmJniException"));
+  if (exception_class.get() == nullptr) return;
+  jmethodID constructor = env->GetMethodID(exception_class.get(), "<init>",
+                                           "(Ljava/lang/String;I)V");
+  if (constructor == nullptr) return;
+  ScopedLocalRef<jstring> j_message(env, NewStringStandardUTF(env, message));
+  if (j_message.get() == nullptr) return;
+  ScopedLocalRef<jthrowable> exception(
+      env, static_cast<jthrowable>(env->NewObject(exception_class.get(),
+                                                  constructor, j_message.get(),
+                                                  static_cast<jint>(code))));
+  if (exception.get() != nullptr) {
+    env->Throw(exception.get());
   }
+}
+
+// Throws a Kotlin `LiteRtLmJniException` with `message` and the code of the
+// failed `status`.
+void ThrowLiteRtLmJniException(JNIEnv* env, const absl::Status& status,
+                               const std::string& message) {
+  ThrowLiteRtLmJniException(env, status.code(), message);
 }
 
 absl::StatusOr<litert::lm::ActivationDataType> ConvertActivationDataType(
@@ -249,16 +269,24 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateSessionStreamCallback(
         callback_ref.reset();
       } else if (responses->GetTaskState() ==
                  litert::lm::TaskState::kMaxNumTokensReached) {
+        // A full KV cache (context window) is RESOURCE_EXHAUSTED, like the C
+        // API's stream chunk for kMaxNumTokensReached (c/engine.cc) and the
+        // Conversation's ContextLimitReachedError. RESOURCE_EXHAUSTED is also
+        // used for out-of-memory errors, so the message tells the
+        // context-limit case apart.
         jstring message =
             NewStringStandardUTF(env, "Maximum kv-cache size reached.");
-        env->CallVoidMethod(callback_global, on_error_mid,
-                            (jint)absl::StatusCode::kInternal, message);
+        env->CallVoidMethod(
+            callback_global, on_error_mid,
+            static_cast<jint>(absl::StatusCode::kResourceExhausted), message);
         env->DeleteLocalRef(message);
         callback_ref.reset();
       } else if (responses->GetTaskState() ==
                  litert::lm::TaskState::kCancelled) {
         jstring message = NewStringStandardUTF(env, "Process cancelled.");
-        env->CallVoidMethod(callback_global, on_error_mid, (jint)1, message);
+        env->CallVoidMethod(callback_global, on_error_mid,
+                            static_cast<jint>(absl::StatusCode::kCancelled),
+                            message);
         env->DeleteLocalRef(message);
         callback_ref.reset();
       } else if (!responses->GetTexts().empty()) {
@@ -331,7 +359,8 @@ std::vector<InputData> GetNativeInputData(JNIEnv* env,
       env->ReleaseByteArrayElements(bytes_jarr, bytes, JNI_ABORT);
       env->DeleteLocalRef(bytes_jarr);
     } else {
-      ThrowLiteRtLmJniException(env, "Unsupported InputData type");
+      ThrowLiteRtLmJniException(env, absl::StatusCode::kInvalidArgument,
+                                "Unsupported InputData type");
     }
     env->DeleteLocalRef(input_obj);
   }
@@ -682,7 +711,8 @@ bool GetOptionalSpeculativeDecodingMode(
       return true;
     default:
       ThrowLiteRtLmJniException(
-          env, absl::StrCat("Invalid speculative decoding mode: ", *mode));
+          env, absl::StatusCode::kInvalidArgument,
+          absl::StrCat("Invalid speculative decoding mode: ", *mode));
       return false;
   }
 }
@@ -813,37 +843,21 @@ struct JniRangeFetcherContext {
       pending_exception_mu){static_cast<JavaVM*>(nullptr), nullptr};
 };
 
-void ThrowModelSyncCError(JNIEnv* env, absl::string_view prefix) {
+// Throws a Kotlin `LiteRtLmJniException` with `prefix` followed by the last
+// error message of the C API, and the C API status code `status`, whose values
+// match `absl::StatusCode`.
+void ThrowModelSyncCError(JNIEnv* env, LiteRtLmStatusCode status,
+                          absl::string_view prefix) {
   const char* err = litert_lm_get_last_error_message();
   std::string message =
       absl::StrCat(prefix, err != nullptr ? err : "unknown error");
   litert_lm_clear_last_error();
 
-  ScopedLocalRef<jclass> exc_cls(
-      env, env->FindClass("com/google/ai/edge/litertlm/LiteRtLmJniException"));
-  if (exc_cls.get() == nullptr) {
-    return;
-  }
-  jmethodID ctor =
-      env->GetMethodID(exc_cls.get(), "<init>", "(Ljava/lang/String;)V");
-  if (ctor == nullptr) {
-    return;
-  }
-  ScopedLocalRef<jstring> j_message(env, NewStringStandardUTF(env, message));
-  if (j_message.get() != nullptr) {
-    ScopedLocalRef<jthrowable> exc(
-        env, static_cast<jthrowable>(
-                 env->NewObject(exc_cls.get(), ctor, j_message.get())));
-    if (exc.get() != nullptr) {
-      env->Throw(exc.get());
-      return;
-    }
-  }
-  if (!env->ExceptionCheck()) {
-    // Fallback to ASCII-only prefix because `env->ThrowNew` expects Modified
-    // UTF-8, which rejects 4-byte standard UTF-8 (non-BMP) sequences in `err`.
-    env->ThrowNew(exc_cls.get(), std::string(prefix).c_str());
-  }
+  // A failed call that reported OK, e.g. with a null output, is internal.
+  const absl::StatusCode code = status == kLiteRtLmStatusOk
+                                    ? absl::StatusCode::kInternal
+                                    : static_cast<absl::StatusCode>(status);
+  ThrowLiteRtLmJniException(env, code, message);
 }
 
 // Populates `*out_options` from nullable boxed JNI option objects.
@@ -863,15 +877,19 @@ bool CreateModelSyncOptionsFromJni(JNIEnv* env,
   LiteRtLmModelSyncOptions* options = nullptr;
   if (litert_lm_model_sync_options_create(&options) != kLiteRtLmStatusOk ||
       options == nullptr) {
-    ThrowLiteRtLmJniException(env, "Failed to create ModelSync options.");
+    ThrowLiteRtLmJniException(env, absl::StatusCode::kInternal,
+                              "Failed to create ModelSync options.");
     return false;
   }
-  if (full_download_threshold.has_value() &&
-      litert_lm_model_sync_options_set_full_download_threshold(
-          options, *full_download_threshold) != kLiteRtLmStatusOk) {
-    litert_lm_model_sync_options_delete(options);
-    ThrowModelSyncCError(env, "Invalid full_download_threshold: ");
-    return false;
+  if (full_download_threshold.has_value()) {
+    LiteRtLmStatusCode status =
+        litert_lm_model_sync_options_set_full_download_threshold(
+            options, *full_download_threshold);
+    if (status != kLiteRtLmStatusOk) {
+      litert_lm_model_sync_options_delete(options);
+      ThrowModelSyncCError(env, status, "Invalid full_download_threshold: ");
+      return false;
+    }
   }
   *out_options = options;
   return true;
@@ -882,12 +900,14 @@ bool PrepareModelSyncCall(JNIEnv* env, jobject fetcher,
                           JniRangeFetcherContext* out_ctx,
                           LiteRtLmModelSyncOptions** out_options) {
   if (fetcher == nullptr) {
-    ThrowLiteRtLmJniException(env, "RangeFetcher callback must not be null.");
+    ThrowLiteRtLmJniException(env, absl::StatusCode::kInvalidArgument,
+                              "RangeFetcher callback must not be null.");
     return false;
   }
   JavaVM* jvm = nullptr;
   if (env->GetJavaVM(&jvm) != JNI_OK || jvm == nullptr) {
-    ThrowLiteRtLmJniException(env, "Failed to retrieve JavaVM.");
+    ThrowLiteRtLmJniException(env, absl::StatusCode::kInternal,
+                              "Failed to retrieve JavaVM.");
     return false;
   }
   ScopedLocalRef<jclass> fetcher_cls(env, env->GetObjectClass(fetcher));
@@ -897,7 +917,7 @@ bool PrepareModelSyncCall(JNIEnv* env, jobject fetcher,
           : nullptr;
   if (fetch_mid == nullptr) {
     if (!env->ExceptionCheck()) {
-      ThrowLiteRtLmJniException(env,
+      ThrowLiteRtLmJniException(env, absl::StatusCode::kInternal,
                                 "Failed to resolve JniRangeFetcher.fetch.");
     }
     return false;
@@ -905,7 +925,8 @@ bool PrepareModelSyncCall(JNIEnv* env, jobject fetcher,
   ScopedGlobalRef<jobject> global_fetcher(env, fetcher);
   if (global_fetcher.get() == nullptr) {
     if (!env->ExceptionCheck()) {
-      ThrowLiteRtLmJniException(env, "Failed to retain JniRangeFetcher ref.");
+      ThrowLiteRtLmJniException(env, absl::StatusCode::kInternal,
+                                "Failed to retain JniRangeFetcher ref.");
     }
     return false;
   }
@@ -1015,14 +1036,16 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEngine)(
   env->ReleaseStringUTFChars(model_path, model_path_chars);
 
   if (!FileExists(model_path_str)) {
-    ThrowLiteRtLmJniException(env, "Model file not found: " + model_path_str);
+    ThrowLiteRtLmJniException(env, absl::StatusCode::kNotFound,
+                              "Model file not found: " + model_path_str);
     return 0;
   }
 
   auto model_assets = ModelAssets::Create(model_path_str);
   if (!model_assets.ok()) {
-    ThrowLiteRtLmJniException(env, "Failed to create model assets: " +
-                                       model_assets.status().ToString());
+    ThrowLiteRtLmJniException(
+        env, model_assets.status(),
+        "Failed to create model assets: " + model_assets.status().ToString());
     return 0;
   }
 
@@ -1035,7 +1058,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEngine)(
       backend_str.empty() ? litert::lm::Backend::UNSPECIFIED
                           : litert::lm::GetBackendFromString(backend_str);
   if (!backend_enum.ok()) {
-    ThrowLiteRtLmJniException(env, backend_enum.status().ToString());
+    ThrowLiteRtLmJniException(env, backend_enum.status(),
+                              backend_enum.status().ToString());
     return 0;
   }
 
@@ -1049,7 +1073,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEngine)(
     auto vision_backend_enum =
         litert::lm::GetBackendFromString(vision_backend_str);
     if (!vision_backend_enum.ok()) {
-      ThrowLiteRtLmJniException(env, vision_backend_enum.status().ToString());
+      ThrowLiteRtLmJniException(env, vision_backend_enum.status(),
+                                vision_backend_enum.status().ToString());
       return 0;
     }
 
@@ -1066,7 +1091,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEngine)(
     auto audio_backend_enum =
         litert::lm::GetBackendFromString(audio_backend_str);
     if (!audio_backend_enum.ok()) {
-      ThrowLiteRtLmJniException(env, audio_backend_enum.status().ToString());
+      ThrowLiteRtLmJniException(env, audio_backend_enum.status(),
+                                audio_backend_enum.status().ToString());
       return 0;
     }
 
@@ -1077,8 +1103,9 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEngine)(
                                                 vision_backend_optional,
                                                 audio_backend_optional);
   if (!settings.ok()) {
-    ThrowLiteRtLmJniException(env, "Failed to create engine settings: " +
-                                       settings.status().ToString());
+    ThrowLiteRtLmJniException(
+        env, settings.status(),
+        "Failed to create engine settings: " + settings.status().ToString());
     return 0;
   }
 
@@ -1170,7 +1197,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEngine)(
   if (activation_data_type >= 0) {
     auto data_type = ConvertActivationDataType(activation_data_type);
     if (!data_type.ok()) {
-      ThrowLiteRtLmJniException(env, data_type.status().ToString());
+      ThrowLiteRtLmJniException(env, data_type.status(),
+                                data_type.status().ToString());
       return 0;
     }
     settings->GetMutableMainExecutorSettings().SetActivationDataType(
@@ -1214,7 +1242,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEngine)(
   auto engine = EngineFactory::CreateDefault(*settings);
   if (!engine.ok()) {
     ThrowLiteRtLmJniException(
-        env, "Failed to create engine: " + engine.status().ToString());
+        env, engine.status(),
+        "Failed to create engine: " + engine.status().ToString());
     return 0;
   }
 
@@ -1237,14 +1266,16 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateBenchmark)(
   env->ReleaseStringUTFChars(model_path, model_path_chars);
 
   if (!FileExists(model_path_str)) {
-    ThrowLiteRtLmJniException(env, "Model file not found: " + model_path_str);
+    ThrowLiteRtLmJniException(env, absl::StatusCode::kNotFound,
+                              "Model file not found: " + model_path_str);
     return 0;
   }
 
   auto model_assets = ModelAssets::Create(model_path_str);
   if (!model_assets.ok()) {
-    ThrowLiteRtLmJniException(env, "Failed to create model assets: " +
-                                       model_assets.status().ToString());
+    ThrowLiteRtLmJniException(
+        env, model_assets.status(),
+        "Failed to create model assets: " + model_assets.status().ToString());
     return 0;
   }
 
@@ -1254,7 +1285,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateBenchmark)(
 
   auto backend_enum = litert::lm::GetBackendFromString(backend_str);
   if (!backend_enum.ok()) {
-    ThrowLiteRtLmJniException(env, backend_enum.status().ToString());
+    ThrowLiteRtLmJniException(env, backend_enum.status(),
+                              backend_enum.status().ToString());
     return 0;
   }
 
@@ -1268,7 +1300,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateBenchmark)(
     auto vision_backend_enum =
         litert::lm::GetBackendFromString(vision_backend_str);
     if (!vision_backend_enum.ok()) {
-      ThrowLiteRtLmJniException(env, vision_backend_enum.status().ToString());
+      ThrowLiteRtLmJniException(env, vision_backend_enum.status(),
+                                vision_backend_enum.status().ToString());
       return 0;
     }
 
@@ -1285,7 +1318,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateBenchmark)(
     auto audio_backend_enum =
         litert::lm::GetBackendFromString(audio_backend_str);
     if (!audio_backend_enum.ok()) {
-      ThrowLiteRtLmJniException(env, audio_backend_enum.status().ToString());
+      ThrowLiteRtLmJniException(env, audio_backend_enum.status(),
+                                audio_backend_enum.status().ToString());
       return 0;
     }
 
@@ -1296,8 +1330,9 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateBenchmark)(
                                                 vision_backend_optional,
                                                 audio_backend_optional);
   if (!settings.ok()) {
-    ThrowLiteRtLmJniException(env, "Failed to create engine settings: " +
-                                       settings.status().ToString());
+    ThrowLiteRtLmJniException(
+        env, settings.status(),
+        "Failed to create engine settings: " + settings.status().ToString());
     return 0;
   }
 
@@ -1393,7 +1428,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateBenchmark)(
   auto engine = EngineFactory::CreateDefault(*settings);
   if (!engine.ok()) {
     ThrowLiteRtLmJniException(
-        env, "Failed to create engine: " + engine.status().ToString());
+        env, engine.status(),
+        "Failed to create engine: " + engine.status().ToString());
     return 0;
   }
 
@@ -1441,7 +1477,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateSession)(
     env->ReleaseStringUTFChars(lora_path_str, lora_path);
     if (!lora_file.ok()) {
       ThrowLiteRtLmJniException(
-          env, "Failed to open LoRA file: " + lora_file.status().ToString());
+          env, lora_file.status(),
+          "Failed to open LoRA file: " + lora_file.status().ToString());
       return 0;
     }
     session_config.SetScopedLoraFile(
@@ -1454,8 +1491,9 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateSession)(
     auto audio_lora_file = ::litert::ScopedFile::Open(audio_lora_path);
     env->ReleaseStringUTFChars(audio_lora_path_str, audio_lora_path);
     if (!audio_lora_file.ok()) {
-      ThrowLiteRtLmJniException(env, "Failed to open Audio LoRA file: " +
-                                         audio_lora_file.status().ToString());
+      ThrowLiteRtLmJniException(env, audio_lora_file.status(),
+                                "Failed to open Audio LoRA file: " +
+                                    audio_lora_file.status().ToString());
       return 0;
     }
     session_config.SetAudioScopedLoraFile(
@@ -1473,7 +1511,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateSession)(
   auto session = engine->CreateSession(session_config);
   if (!session.ok()) {
     ThrowLiteRtLmJniException(
-        env, "Failed to create session: " + session.status().ToString());
+        env, session.status(),
+        "Failed to create session: " + session.status().ToString());
     return 0;
   }
   return reinterpret_cast<jlong>(session->release());
@@ -1490,7 +1529,7 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCloneSession)(
       reinterpret_cast<Engine::Session*>(session_pointer);
   auto cloned_session = session->Clone();
   if (!cloned_session.ok()) {
-    ThrowLiteRtLmJniException(env,
+    ThrowLiteRtLmJniException(env, cloned_session.status(),
                               absl::StrCat("Failed to clone session: ",
                                            cloned_session.status().ToString()));
     return 0;
@@ -1513,7 +1552,7 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeRunPrefill)(
   auto status = session->RunPrefill(contents);
 
   if (!status.ok()) {
-    ThrowLiteRtLmJniException(env,
+    ThrowLiteRtLmJniException(env, status,
                               "Failed to run prefill: " + status.ToString());
   }
 }
@@ -1527,14 +1566,16 @@ JNI_METHOD(nativeRunDecode)(JNIEnv* env, jclass thiz, jlong session_pointer) {
 
   if (!responses.ok()) {
     ThrowLiteRtLmJniException(
-        env, "Failed to run decode: " + responses.status().ToString());
+        env, responses.status(),
+        "Failed to run decode: " + responses.status().ToString());
     return nullptr;
   }
 
   if (responses->GetTexts().size() != 1) {
     ThrowLiteRtLmJniException(
-        env, "Number of output candidates should be 1, but got " +
-                 std::to_string(responses->GetTexts().size()));
+        env, absl::StatusCode::kInternal,
+        "Number of output candidates should be 1, but got " +
+            std::to_string(responses->GetTexts().size()));
     return nullptr;
   }
 
@@ -1545,7 +1586,8 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeRunDecodeAsync)(
     JNIEnv* env, jclass thiz, jlong session_pointer, jobject callback) {
   JavaVM* jvm = nullptr;
   if (env->GetJavaVM(&jvm) != JNI_OK) {
-    ThrowLiteRtLmJniException(env, "Failed to get JavaVM");
+    ThrowLiteRtLmJniException(env, absl::StatusCode::kInternal,
+                              "Failed to get JavaVM");
     return;
   }
 
@@ -1556,7 +1598,7 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeRunDecodeAsync)(
       session->RunDecodeAsync(CreateSessionStreamCallback(env, jvm, callback));
 
   if (!task_controller.ok()) {
-    ThrowLiteRtLmJniException(env,
+    ThrowLiteRtLmJniException(env, task_controller.status(),
                               absl::StrCat("Failed to start RunDecodeAsync: ",
                                            task_controller.status()));
   }
@@ -1578,7 +1620,8 @@ LITERTLM_JNIEXPORT jstring JNICALL JNI_METHOD(nativeGenerateContent)(
 
   if (!responses.ok()) {
     ThrowLiteRtLmJniException(
-        env, "Failed to generate content: " + responses.status().ToString());
+        env, responses.status(),
+        "Failed to generate content: " + responses.status().ToString());
     return nullptr;
   }
 
@@ -1594,7 +1637,8 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeGenerateContentStream)(
     jobject callback) {
   JavaVM* jvm = nullptr;
   if (env->GetJavaVM(&jvm) != JNI_OK) {
-    ThrowLiteRtLmJniException(env, "Failed to get JavaVM");
+    ThrowLiteRtLmJniException(env, absl::StatusCode::kInternal,
+                              "Failed to get JavaVM");
     return;
   }
 
@@ -1611,7 +1655,8 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeGenerateContentStream)(
 
   if (!status.ok()) {
     ThrowLiteRtLmJniException(
-        env, "Failed to start GenerateContentStream: " + status.ToString());
+        env, status,
+        "Failed to start GenerateContentStream: " + status.ToString());
   }
 }
 
@@ -1643,7 +1688,8 @@ LITERTLM_JNIEXPORT jobject JNICALL JNI_METHOD(nativeRunTextScoring)(
       session->RunTextScoring(target_views, store_token_lengths == JNI_TRUE);
   if (!responses.ok()) {
     ThrowLiteRtLmJniException(
-        env, absl::StrCat("Failed to run text scoring: ", responses.status()));
+        env, responses.status(),
+        absl::StrCat("Failed to run text scoring: ", responses.status()));
     return nullptr;
   }
   // A cancelled scoring task ends with an OK status and no scores.
@@ -1661,9 +1707,9 @@ LITERTLM_JNIEXPORT jobject JNICALL JNI_METHOD(nativeRunTextScoring)(
 
   const std::vector<float>& scores = responses->GetScores();
   if (scores.size() != static_cast<size_t>(num_targets)) {
-    ThrowLiteRtLmJniException(
-        env, absl::StrCat("Expected ", num_targets, " scores, but got ",
-                          scores.size()));
+    ThrowLiteRtLmJniException(env, absl::StatusCode::kInternal,
+                              absl::StrCat("Expected ", num_targets,
+                                           " scores, but got ", scores.size()));
     return nullptr;
   }
   // Each JNI allocation or lookup below returns nullptr with a pending Java
@@ -1722,7 +1768,7 @@ LITERTLM_JNIEXPORT jobject JNICALL JNI_METHOD(nativeSessionGetBenchmarkInfo)(
 
   auto benchmark_info = session->GetBenchmarkInfo();
   if (!benchmark_info.ok()) {
-    ThrowLiteRtLmJniException(env,
+    ThrowLiteRtLmJniException(env, benchmark_info.status(),
                               absl::StrCat("Failed to get benchmark info: ",
                                            benchmark_info.status()));
     return nullptr;
@@ -1746,8 +1792,9 @@ JNI_METHOD(nativeConversationGetBenchmarkInfo)(JNIEnv* env, jclass thiz,
 
   auto benchmark_info = conversation->GetBenchmarkInfo();
   if (!benchmark_info.ok()) {
-    ThrowLiteRtLmJniException(env, "Failed to get benchmark info: " +
-                                       benchmark_info.status().ToString());
+    ThrowLiteRtLmJniException(
+        env, benchmark_info.status(),
+        "Failed to get benchmark info: " + benchmark_info.status().ToString());
     return nullptr;
   }
 
@@ -1762,7 +1809,8 @@ LITERTLM_JNIEXPORT jint JNICALL JNI_METHOD(nativeConversationGetTokenCount)(
   auto tokens_count = conversation->GetTokenCount();
   if (!tokens_count.ok()) {
     ThrowLiteRtLmJniException(
-        env, "Failed to get token count: " + tokens_count.status().ToString());
+        env, tokens_count.status(),
+        "Failed to get token count: " + tokens_count.status().ToString());
     return 0;
   }
 
@@ -1804,7 +1852,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateConversation)(
     env->ReleaseStringUTFChars(lora_path_str, lora_path);
     if (!lora_file.ok()) {
       ThrowLiteRtLmJniException(
-          env, "Failed to open LoRA file: " + lora_file.status().ToString());
+          env, lora_file.status(),
+          "Failed to open LoRA file: " + lora_file.status().ToString());
       return 0;
     }
     session_config.SetScopedLoraFile(
@@ -1817,8 +1866,9 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateConversation)(
     auto audio_lora_file = ::litert::ScopedFile::Open(audio_lora_path);
     env->ReleaseStringUTFChars(audio_lora_path_str, audio_lora_path);
     if (!audio_lora_file.ok()) {
-      ThrowLiteRtLmJniException(env, "Failed to open Audio LoRA file: " +
-                                         audio_lora_file.status().ToString());
+      ThrowLiteRtLmJniException(env, audio_lora_file.status(),
+                                "Failed to open Audio LoRA file: " +
+                                    audio_lora_file.status().ToString());
       return 0;
     }
     session_config.SetAudioScopedLoraFile(
@@ -1853,7 +1903,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateConversation)(
     json_preface.tools = tool_json_array;
   } else {
     ThrowLiteRtLmJniException(
-        env, "tools_json should be a json array. Got: " + tool_json.dump());
+        env, absl::StatusCode::kInvalidArgument,
+        "tools_json should be a json array. Got: " + tool_json.dump());
     return 0;
   }
 
@@ -1931,14 +1982,16 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateConversation)(
   auto conversation_config = conversation_config_builder.Build(*engine);
 
   if (!conversation_config.ok()) {
-    ThrowLiteRtLmJniException(env, "Failed to create conversation config: " +
-                                       conversation_config.status().ToString());
+    ThrowLiteRtLmJniException(env, conversation_config.status(),
+                              "Failed to create conversation config: " +
+                                  conversation_config.status().ToString());
     return 0;
   }
   auto conversation = Conversation::Create(*engine, *conversation_config);
   if (!conversation.ok()) {
-    ThrowLiteRtLmJniException(env, "Failed to create conversation: " +
-                                       conversation.status().ToString());
+    ThrowLiteRtLmJniException(
+        env, conversation.status(),
+        "Failed to create conversation: " + conversation.status().ToString());
     return 0;
   }
 
@@ -1957,8 +2010,9 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCloneConversation)(
   auto cloned_conversation = conversation->Clone();
   if (!cloned_conversation.ok()) {
     ThrowLiteRtLmJniException(
-        env, absl::StrCat("Failed to clone conversation: ",
-                          cloned_conversation.status().ToString()));
+        env, cloned_conversation.status(),
+        absl::StrCat("Failed to clone conversation: ",
+                     cloned_conversation.status().ToString()));
     return 0;
   }
   return reinterpret_cast<jlong>(cloned_conversation->release());
@@ -1974,7 +2028,8 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeSendMessageAsync)(
     jobjectArray tool_choice_names) {
   JavaVM* jvm = nullptr;
   if (env->GetJavaVM(&jvm) != JNI_OK) {
-    ThrowLiteRtLmJniException(env, "Failed to get JavaVM");
+    ThrowLiteRtLmJniException(env, absl::StatusCode::kInternal,
+                              "Failed to get JavaVM");
     return;
   }
 
@@ -2043,8 +2098,9 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeSendMessageAsync)(
       CreateToolChoiceFromJni(env, tool_choice_type, tool_choice_names);
   if (!tool_choice.ok()) {
     ThrowLiteRtLmJniException(
-        env, absl::StrCat("Failed to start nativeSendMessageAsync: ",
-                          tool_choice.status().ToString()));
+        env, tool_choice.status(),
+        absl::StrCat("Failed to start nativeSendMessageAsync: ",
+                     tool_choice.status().ToString()));
     return;
   }
   optional_args.tool_choice = *std::move(tool_choice);
@@ -2053,7 +2109,8 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeSendMessageAsync)(
   jclass callback_class = env->GetObjectClass(callback_global);
   if (callback_class == nullptr) {
     env->DeleteGlobalRef(callback_global);
-    ThrowLiteRtLmJniException(env, "Failed to get callback class");
+    ThrowLiteRtLmJniException(env, absl::StatusCode::kInternal,
+                              "Failed to get callback class");
     return;
   }
   jmethodID on_message_mid =
@@ -2067,7 +2124,8 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeSendMessageAsync)(
   if (on_message_mid == nullptr || on_complete_mid == nullptr ||
       on_error_mid == nullptr) {
     env->DeleteGlobalRef(callback_global);
-    ThrowLiteRtLmJniException(env, "Failed to get callback method IDs");
+    ThrowLiteRtLmJniException(env, absl::StatusCode::kInternal,
+                              "Failed to get callback method IDs");
     return;
   }
 
@@ -2131,7 +2189,8 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeSendMessageAsync)(
 
   if (!status.ok()) {
     ThrowLiteRtLmJniException(
-        env, "Failed to start nativeSendMessageAsync: " + status.ToString());
+        env, status,
+        "Failed to start nativeSendMessageAsync: " + status.ToString());
   }
 }
 
@@ -2207,7 +2266,7 @@ LITERTLM_JNIEXPORT jstring JNICALL JNI_METHOD(nativeSendMessage)(
   auto tool_choice =
       CreateToolChoiceFromJni(env, tool_choice_type, tool_choice_names);
   if (!tool_choice.ok()) {
-    ThrowLiteRtLmJniException(env,
+    ThrowLiteRtLmJniException(env, tool_choice.status(),
                               absl::StrCat("Failed to call nativeSendMessage: ",
                                            tool_choice.status().ToString()));
     return nullptr;
@@ -2217,8 +2276,9 @@ LITERTLM_JNIEXPORT jstring JNICALL JNI_METHOD(nativeSendMessage)(
   auto response =
       conversation->SendMessage(json_message, std::move(optional_args));
   if (!response.ok()) {
-    ThrowLiteRtLmJniException(env, "Failed to call nativeSendMessage: " +
-                                       response.status().ToString());
+    ThrowLiteRtLmJniException(
+        env, response.status(),
+        "Failed to call nativeSendMessage: " + response.status().ToString());
     return nullptr;
   }
 
@@ -2255,8 +2315,9 @@ LITERTLM_JNIEXPORT jstring JNICALL JNI_METHOD(
       json_message, std::move(optional_args));
   if (!response.ok()) {
     ThrowLiteRtLmJniException(
-        env, "Failed to call nativeConversationRenderMessageIntoString: " +
-                 response.status().ToString());
+        env, response.status(),
+        "Failed to call nativeConversationRenderMessageIntoString: " +
+            response.status().ToString());
     return nullptr;
   }
 
@@ -2273,9 +2334,10 @@ LITERTLM_JNIEXPORT jstring JNICALL JNI_METHOD(
       conversation->RenderPrefaceIntoString(litert::lm::OptionalArgs());
   if (!response.ok()) {
     ThrowLiteRtLmJniException(
-        env, absl::StrCat(
-                 "Failed to call nativeConversationRenderPrefaceIntoString: ",
-                 response.status().ToString()));
+        env, response.status(),
+        absl::StrCat(
+            "Failed to call nativeConversationRenderPrefaceIntoString: ",
+            response.status().ToString()));
     return nullptr;
   }
 
@@ -2289,10 +2351,13 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateModelInfo)(
   env->ReleaseStringUTFChars(model_path, model_path_chars);
 
   LiteRtLmLoadedFile* model_info = nullptr;
-  if (litert_lm_loaded_file_create(model_path_str.c_str(), &model_info) !=
-      kLiteRtLmStatusOk) {
+  LiteRtLmStatusCode status =
+      litert_lm_loaded_file_create(model_path_str.c_str(), &model_info);
+  if (status != kLiteRtLmStatusOk) {
+    // The C API status codes match absl::StatusCode.
     ThrowLiteRtLmJniException(
-        env, "Failed to open LiteRT-LM file: " + model_path_str);
+        env, static_cast<absl::StatusCode>(status),
+        "Failed to open LiteRT-LM file: " + model_path_str);
     return 0;
   }
 
@@ -2517,22 +2582,25 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEmbeddingEngine)(
   if (model_fd >= 0) {
 #if defined(_WIN32)
     ThrowLiteRtLmJniException(
-        env, "Model file descriptor is not supported on Windows.");
+        env, absl::StatusCode::kUnimplemented,
+        "Model file descriptor is not supported on Windows.");
     return 0;
 #else
     auto owned_fd = dup(model_fd);
     if (owned_fd < 0) {
       ThrowLiteRtLmJniException(
-          env, absl::StrCat("Failed to duplicate input file descriptor: ",
-                            strerror(errno)));
+          env, absl::StatusCode::kInternal,
+          absl::StrCat("Failed to duplicate input file descriptor: ",
+                       strerror(errno)));
       return 0;
     }
     scoped_file = ::litert::ScopedFile(owned_fd);
     auto dup_status = scoped_file.Duplicate();
     if (!dup_status.ok()) {
       ThrowLiteRtLmJniException(
-          env, absl::StrCat("Failed to duplicate model file descriptor: ",
-                            dup_status.status().ToString()));
+          env, dup_status.status(),
+          absl::StrCat("Failed to duplicate model file descriptor: ",
+                       dup_status.status().ToString()));
       return 0;
     }
     auto shared_scoped_file =
@@ -2550,7 +2618,7 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEmbeddingEngine)(
 
     auto open_status = ::litert::ScopedFile::Open(model_path_str);
     if (!open_status.ok()) {
-      ThrowLiteRtLmJniException(env,
+      ThrowLiteRtLmJniException(env, open_status.status(),
                                 absl::StrCat("Failed to open model file: ",
                                              open_status.status().ToString()));
       return 0;
@@ -2560,7 +2628,7 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEmbeddingEngine)(
   }
 
   if (!model_assets.ok()) {
-    ThrowLiteRtLmJniException(env,
+    ThrowLiteRtLmJniException(env, model_assets.status(),
                               absl::StrCat("Failed to create model assets: ",
                                            model_assets.status().ToString()));
     return 0;
@@ -2568,15 +2636,16 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEmbeddingEngine)(
 
   auto loader = litert::lm::LitertLmLoader::Create(std::move(scoped_file));
   if (!loader.ok()) {
-    ThrowLiteRtLmJniException(env, absl::StrCat("Failed to create loader: ",
-                                                loader.status().ToString()));
+    ThrowLiteRtLmJniException(
+        env, loader.status(),
+        absl::StrCat("Failed to create loader: ", loader.status().ToString()));
     return 0;
   }
 
   auto resources =
       litert::lm::ModelResourcesLitertLm::Create(std::move(*loader));
   if (!resources.ok()) {
-    ThrowLiteRtLmJniException(env,
+    ThrowLiteRtLmJniException(env, resources.status(),
                               absl::StrCat("Failed to create model resources: ",
                                            resources.status().ToString()));
     return 0;
@@ -2584,7 +2653,17 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEmbeddingEngine)(
 
   auto tokenizer = (*resources)->GetTokenizer();
   if (!tokenizer.ok() || !*tokenizer) {
-    ThrowLiteRtLmJniException(env, "Tokenizer not found in model resources.");
+    // A failed lookup keeps its native status code and message; only a lookup
+    // that succeeds without a tokenizer is NOT_FOUND.
+    if (!tokenizer.ok()) {
+      ThrowLiteRtLmJniException(
+          env, tokenizer.status(),
+          absl::StrCat("Tokenizer not found in model resources: ",
+                       tokenizer.status().ToString()));
+    } else {
+      ThrowLiteRtLmJniException(env, absl::StatusCode::kNotFound,
+                                "Tokenizer not found in model resources.");
+    }
     return 0;
   }
 
@@ -2597,7 +2676,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEmbeddingEngine)(
       backend_str.empty() ? litert::lm::Backend::UNSPECIFIED
                           : litert::lm::GetBackendFromString(backend_str);
   if (!backend_enum.ok()) {
-    ThrowLiteRtLmJniException(env, backend_enum.status().ToString());
+    ThrowLiteRtLmJniException(env, backend_enum.status(),
+                              backend_enum.status().ToString());
     return 0;
   }
 
@@ -2611,7 +2691,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEmbeddingEngine)(
     auto vision_backend_enum =
         litert::lm::GetBackendFromString(vision_backend_str);
     if (!vision_backend_enum.ok()) {
-      ThrowLiteRtLmJniException(env, vision_backend_enum.status().ToString());
+      ThrowLiteRtLmJniException(env, vision_backend_enum.status(),
+                                vision_backend_enum.status().ToString());
       return 0;
     }
     vision_backend_optional = vision_backend_enum.value();
@@ -2627,7 +2708,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEmbeddingEngine)(
     auto audio_backend_enum =
         litert::lm::GetBackendFromString(audio_backend_str);
     if (!audio_backend_enum.ok()) {
-      ThrowLiteRtLmJniException(env, audio_backend_enum.status().ToString());
+      ThrowLiteRtLmJniException(env, audio_backend_enum.status(),
+                                audio_backend_enum.status().ToString());
       return 0;
     }
     audio_backend_optional = audio_backend_enum.value();
@@ -2637,7 +2719,7 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEmbeddingEngine)(
       *model_assets, *backend_enum, vision_backend_optional,
       audio_backend_optional);
   if (!settings.ok()) {
-    ThrowLiteRtLmJniException(env,
+    ThrowLiteRtLmJniException(env, settings.status(),
                               "Failed to create embedding engine settings: " +
                                   settings.status().ToString());
     return 0;
@@ -2721,7 +2803,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEmbeddingEngine)(
   if (activation_data_type >= 0) {
     auto data_type = ConvertActivationDataType(activation_data_type);
     if (!data_type.ok()) {
-      ThrowLiteRtLmJniException(env, data_type.status().ToString());
+      ThrowLiteRtLmJniException(env, data_type.status(),
+                                data_type.status().ToString());
       return 0;
     }
     settings->GetMutableMainExecutorSettings().SetActivationDataType(
@@ -2739,7 +2822,8 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEmbeddingEngine)(
   auto owned_env = litert::lm::CreateEnvironment(*settings, (*resources).get());
   if (!owned_env.ok()) {
     ThrowLiteRtLmJniException(
-        env, "Failed to create environment: " + owned_env.status().ToString());
+        env, owned_env.status(),
+        "Failed to create environment: " + owned_env.status().ToString());
     return 0;
   }
 
@@ -2748,8 +2832,9 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEmbeddingEngine)(
       std::make_unique<litert::lm::OwnedEnvironment>(std::move(*owned_env)),
       std::move(*tokenizer), std::move(*settings));
   if (!engine.ok()) {
-    ThrowLiteRtLmJniException(env, "Failed to create EmbeddingEngineImpl: " +
-                                       engine.status().ToString());
+    ThrowLiteRtLmJniException(
+        env, engine.status(),
+        "Failed to create EmbeddingEngineImpl: " + engine.status().ToString());
     return 0;
   }
 
@@ -2771,7 +2856,8 @@ LITERTLM_JNIEXPORT jobject JNICALL JNI_METHOD(nativeComputeEmbedding)(
   auto* engine =
       reinterpret_cast<litert::lm::EmbeddingEngine*>(embedding_engine_pointer);
   if (!engine) {
-    ThrowLiteRtLmJniException(env, "EmbeddingEngine pointer is null.");
+    ThrowLiteRtLmJniException(env, absl::StatusCode::kFailedPrecondition,
+                              "EmbeddingEngine pointer is null.");
     return nullptr;
   }
 
@@ -2801,7 +2887,8 @@ LITERTLM_JNIEXPORT jobject JNICALL JNI_METHOD(nativeComputeEmbedding)(
   auto response = engine->ComputeEmbedding(contents, options);
   if (!response.ok()) {
     ThrowLiteRtLmJniException(
-        env, "ComputeEmbedding failed: " + response.status().ToString());
+        env, response.status(),
+        "ComputeEmbedding failed: " + response.status().ToString());
     return nullptr;
   }
 
@@ -2830,7 +2917,8 @@ LITERTLM_JNIEXPORT jobjectArray JNICALL JNI_METHOD(nativeComputeEmbeddingBatch)(
   auto* engine =
       reinterpret_cast<litert::lm::EmbeddingEngine*>(embedding_engine_pointer);
   if (!engine) {
-    ThrowLiteRtLmJniException(env, "EmbeddingEngine pointer is null.");
+    ThrowLiteRtLmJniException(env, absl::StatusCode::kFailedPrecondition,
+                              "EmbeddingEngine pointer is null.");
     return nullptr;
   }
 
@@ -2867,8 +2955,9 @@ LITERTLM_JNIEXPORT jobjectArray JNICALL JNI_METHOD(nativeComputeEmbeddingBatch)(
 
   auto batch_response = engine->ComputeEmbeddingBatch(contents_batch, options);
   if (!batch_response.ok()) {
-    ThrowLiteRtLmJniException(env, "ComputeEmbeddingBatch failed: " +
-                                       batch_response.status().ToString());
+    ThrowLiteRtLmJniException(
+        env, batch_response.status(),
+        "ComputeEmbeddingBatch failed: " + batch_response.status().ToString());
     return nullptr;
   }
 
@@ -2974,7 +3063,7 @@ LITERTLM_JNIEXPORT jobject JNICALL JNI_METHOD(nativeCreateModelSyncPlan)(
     return nullptr;
   }
   if (status != kLiteRtLmStatusOk || plan == nullptr) {
-    ThrowModelSyncCError(env, "Failed to create model sync plan: ");
+    ThrowModelSyncCError(env, status, "Failed to create model sync plan: ");
     return nullptr;
   }
 
@@ -2983,21 +3072,31 @@ LITERTLM_JNIEXPORT jobject JNICALL JNI_METHOD(nativeCreateModelSyncPlan)(
   uint64_t bytes_to_reuse = 0;
   uint64_t total_remote_size = 0;
   const char* formatted = nullptr;
-  bool ok =
-      litert_lm_model_sync_plan_is_up_to_date(plan, &is_up_to_date) ==
-          kLiteRtLmStatusOk &&
-      litert_lm_model_sync_plan_get_bytes_to_download(
-          plan, &bytes_to_download) == kLiteRtLmStatusOk &&
-      litert_lm_model_sync_plan_get_bytes_to_reuse(plan, &bytes_to_reuse) ==
-          kLiteRtLmStatusOk &&
-      litert_lm_model_sync_plan_get_total_remote_size(
-          plan, &total_remote_size) == kLiteRtLmStatusOk &&
-      litert_lm_model_sync_plan_format(plan, &formatted) == kLiteRtLmStatusOk;
+  // Reads the plan's fields until one fails, and keeps the status of the
+  // failing read, so that the error carries its code instead of INTERNAL.
+  LiteRtLmStatusCode read_status =
+      litert_lm_model_sync_plan_is_up_to_date(plan, &is_up_to_date);
+  if (read_status == kLiteRtLmStatusOk) {
+    read_status = litert_lm_model_sync_plan_get_bytes_to_download(
+        plan, &bytes_to_download);
+  }
+  if (read_status == kLiteRtLmStatusOk) {
+    read_status =
+        litert_lm_model_sync_plan_get_bytes_to_reuse(plan, &bytes_to_reuse);
+  }
+  if (read_status == kLiteRtLmStatusOk) {
+    read_status = litert_lm_model_sync_plan_get_total_remote_size(
+        plan, &total_remote_size);
+  }
+  if (read_status == kLiteRtLmStatusOk) {
+    read_status = litert_lm_model_sync_plan_format(plan, &formatted);
+  }
+  const bool ok = read_status == kLiteRtLmStatusOk;
   std::string formatted_str =
       (ok && formatted != nullptr) ? std::string(formatted) : "";
   litert_lm_model_sync_plan_delete(plan);
   if (!ok) {
-    ThrowModelSyncCError(env, "Failed to read model sync plan: ");
+    ThrowModelSyncCError(env, read_status, "Failed to read model sync plan: ");
     return nullptr;
   }
   constexpr uint64_t kMaxJlong =
@@ -3005,7 +3104,8 @@ LITERTLM_JNIEXPORT jobject JNICALL JNI_METHOD(nativeCreateModelSyncPlan)(
   if (bytes_to_download > kMaxJlong || bytes_to_reuse > kMaxJlong ||
       total_remote_size > kMaxJlong) {
     ThrowLiteRtLmJniException(
-        env, "ModelSync plan byte counts exceed signed 64-bit JNI bounds.");
+        env, absl::StatusCode::kOutOfRange,
+        "ModelSync plan byte counts exceed signed 64-bit JNI bounds.");
     return nullptr;
   }
 
@@ -3057,7 +3157,7 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeModelSyncUpdate)(
     return;
   }
   if (status != kLiteRtLmStatusOk) {
-    ThrowModelSyncCError(env, "Failed to update model: ");
+    ThrowModelSyncCError(env, status, "Failed to update model: ");
   }
 }
 
@@ -3089,7 +3189,7 @@ LITERTLM_JNIEXPORT jstring JNICALL JNI_METHOD(nativeModelSyncCacheSync)(
     return nullptr;
   }
   if (status != kLiteRtLmStatusOk || result == nullptr) {
-    ThrowModelSyncCError(env, "Failed to sync cached model: ");
+    ThrowModelSyncCError(env, status, "Failed to sync cached model: ");
     return nullptr;
   }
 
@@ -3101,7 +3201,8 @@ LITERTLM_JNIEXPORT jstring JNICALL JNI_METHOD(nativeModelSyncCacheSync)(
           : nullptr;
   litert_lm_model_sync_result_delete(result);
   if (j_cached_path == nullptr && !env->ExceptionCheck()) {
-    ThrowLiteRtLmJniException(env, "Failed to retrieve cached model path.");
+    ThrowLiteRtLmJniException(env, absl::StatusCode::kInternal,
+                              "Failed to retrieve cached model path.");
   }
   return j_cached_path;
 }

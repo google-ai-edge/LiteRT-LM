@@ -255,7 +255,13 @@ sealed class ModelInfo protected constructor(ptr: Long) : AutoCloseable {
 
   internal fun <T> withHandle(block: (Long) -> T): T {
     synchronized(lock) {
-      val h = checkNotNull(handle) { "ModelInfo instance is already closed." }
+      // FAILED_PRECONDITION: the model info is used after it was closed.
+      val h =
+        handle
+          ?: throw LiteRtLmIllegalStateException(
+            "ModelInfo instance is already closed.",
+            StatusCode.FAILED_PRECONDITION,
+          )
       return block(h)
     }
   }
@@ -316,7 +322,10 @@ sealed class ModelInfo protected constructor(ptr: Long) : AutoCloseable {
     fun from(modelPath: String): ModelInfo {
       val ptr = LiteRtLmJni.nativeCreateModelInfo(modelPath)
       if (ptr == 0L) {
-        throw LiteRtLmJniException("Failed to load model info for model: $modelPath")
+        throw LiteRtLmJniException(
+          "Failed to load model info for model: $modelPath",
+          StatusCode.INTERNAL,
+        )
       }
       return when (ModelType.fromValue(LiteRtLmJni.nativeModelType(ptr))) {
         ModelType.LLM -> Llm(ptr)

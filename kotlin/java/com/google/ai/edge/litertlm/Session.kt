@@ -296,8 +296,13 @@ class Session internal constructor(private val handle: Long, private val engine:
     val result = withOperation {
       LiteRtLmJni.nativeRunTextScoring(handle, targetArray, storeTokenLengths = true)
     }
+    // INTERNAL: the native layer returned an invalid result.
     val tokenLengths =
-      checkNotNull(result.tokenLengths) { "The native text scoring didn't return the token lengths." }
+      result.tokenLengths
+        ?: throw LiteRtLmIllegalStateException(
+          "The native text scoring didn't return the token lengths.",
+          StatusCode.INTERNAL,
+        )
     return targetArray.mapIndexed { index, target ->
       TextScore(
         text = target,
@@ -329,7 +334,8 @@ class Session internal constructor(private val handle: Long, private val engine:
    */
   fun cancelProcess() {
     synchronized(stateLock) {
-      check(!closed) { "Session is not alive." }
+      // FAILED_PRECONDITION: the session is used after it was closed.
+      checkState(!closed) { "Session is not alive." }
       if (cancelled) return
       cancelled = true
     }
@@ -372,8 +378,10 @@ class Session internal constructor(private val handle: Long, private val engine:
 
   /** Throws [IllegalStateException] if the session is not alive or a stream is running. */
   private fun checkCanStartOperation() {
-    check(!closed && !cancelled) { "Session is not alive." }
-    check(runningStream == null) { "A stream is running in the session." }
+    // Both are FAILED_PRECONDITION, the code for an operation in the wrong state: the session is
+    // dead after close() and cancelProcess(), and its operations can't overlap with a stream.
+    checkState(!closed && !cancelled) { "Session is not alive." }
+    checkState(runningStream == null) { "A stream is running in the session." }
   }
 
   private fun startDecodeStream(responseCallback: ResponseCallback): StreamCallback =
@@ -495,7 +503,7 @@ class Session internal constructor(private val handle: Long, private val engine:
         if (statusCode == 1) { // StatusCode::kCancelled
           CancellationException(message)
         } else {
-          LiteRtLmJniException("Status Code: $statusCode. Message: $message")
+          LiteRtLmJniException("Status Code: $statusCode. Message: $message", statusCode)
         }
       finish { callback.onError(throwable) }
     }

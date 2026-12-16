@@ -622,3 +622,53 @@ API methods can throw `LiteRtLmJniException` for errors from the native layer or
 standard Kotlin exceptions like `IllegalStateException` for lifecycle issues.
 Always wrap API calls in try-catch blocks. The `onError` callback in
 `MessageCallback` will also report errors during asynchronous operations.
+
+A `LiteRtLmJniException` has a `statusCode`, a `StatusCode` with the same names
+and values as the status codes of the native runtime (`absl::StatusCode`) and of
+the C API (`LiteRtLmStatusCode`): `OK` (0), `CANCELLED` (1), `UNKNOWN` (2),
+`INVALID_ARGUMENT` (3), `DEADLINE_EXCEEDED` (4), `NOT_FOUND` (5),
+`ALREADY_EXISTS` (6), `PERMISSION_DENIED` (7), `RESOURCE_EXHAUSTED` (8),
+`FAILED_PRECONDITION` (9), `ABORTED` (10), `OUT_OF_RANGE` (11),
+`UNIMPLEMENTED` (12), `INTERNAL` (13), `UNAVAILABLE` (14), `DATA_LOSS` (15), and
+`UNAUTHENTICATED` (16). Check the status code instead of the message, which may
+change:
+
+```kotlin
+try {
+    engine.initialize()
+} catch (e: LiteRtLmJniException) {
+    if (e.statusCode == StatusCode.NOT_FOUND) {
+        // The model file doesn't exist, e.g. download it.
+    }
+}
+```
+
+Errors reported to `onError` or thrown by a `Flow` while a stream is running
+have a status code too.
+
+Errors detected by the Kotlin API itself are `LiteRtLmIllegalStateException`s:
+`IllegalStateException`s, as before, with a status code. Using an object after
+it was closed (or a session after `cancelProcess()`), before it was initialized,
+or while a stream is running is `FAILED_PRECONDITION`. A turn whose model calls
+tools in too many rounds is `RESOURCE_EXHAUSTED`. A full context window (KV
+cache) is `RESOURCE_EXHAUSTED` too, as in the C API; its message tells it apart
+from running out of memory.
+
+Every error with a status code implements `LiteRtLmStatusException`, so you can
+read the status code of any of them:
+
+```kotlin
+try {
+    conversation.sendMessage("Hello!")
+} catch (e: Exception) {
+    when ((e as? LiteRtLmStatusException)?.statusCode) {
+        StatusCode.FAILED_PRECONDITION -> { /* e.g. the conversation is closed */ }
+        StatusCode.RESOURCE_EXHAUSTED -> { /* e.g. the context window is full */ }
+        else -> throw e
+    }
+}
+```
+
+Argument checks done before calling the native layer throw a plain
+`IllegalArgumentException` without a status code, as they report a misuse of the
+API before any LiteRT-LM operation runs.

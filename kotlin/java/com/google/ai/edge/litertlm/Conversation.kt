@@ -176,10 +176,14 @@ class Conversation(
       } else if (responseJsonObject.has("content")) {
         return jsonToMessage(responseJsonObject)
       } else {
-        throw IllegalStateException("Invalid response from native layer: $responseJsonString")
+        // INTERNAL: the native layer returned a message that is neither a tool call nor content.
+        throw LiteRtLmIllegalStateException(
+          "Invalid response from native layer: $responseJsonString",
+          StatusCode.INTERNAL,
+        )
       }
     }
-    throw IllegalStateException("Exceeded recurring tool call limit of $RECURRING_TOOL_CALL_LIMIT")
+    throw toolCallLimitExceededException()
   }
 
   /**
@@ -932,18 +936,21 @@ class Conversation(
     override fun onDone(endOfTurnJson: String?) {
       if (!pendingToolCalls.isEmpty) {
         if (toolCallCount >= RECURRING_TOOL_CALL_LIMIT) {
-          callback.onError(
-            IllegalStateException(
-              "Exceeded recurring tool call limit of $RECURRING_TOOL_CALL_LIMIT"
-            )
-          )
+          // The same error as in the synchronous sendMessage, as the stream's last response.
+          callback.onError(toolCallLimitExceededException())
           return
         }
         toolCallCount++
         // This runs on the native callback thread, so an exception thrown here would crash the
         // app. Report it to the caller instead.
         try {
-          val localToolResponse = checkNotNull(takePendingToolResponse())
+          // INTERNAL if there is none, as pendingToolCalls is not empty.
+          val localToolResponse =
+            takePendingToolResponse()
+              ?: throw LiteRtLmIllegalStateException(
+                "No tool response for the pending tool calls.",
+                StatusCode.INTERNAL,
+              )
           val activeResponseFormat = resolveResponseFormat(localToolResponse, responseFormat)
           // If there is pending tool response message, send the message.
           LiteRtLmJni.nativeSendMessageAsync(
@@ -989,7 +996,9 @@ class Conversation(
       if (statusCode == 1) { // StatusCode::kCancelled
         callback.onError(CancellationException(message))
       } else {
-        callback.onError(LiteRtLmJniException("Status Code: $statusCode. Message: $message"))
+        callback.onError(
+          LiteRtLmJniException("Status Code: $statusCode. Message: $message", statusCode)
+        )
       }
     }
   }
@@ -1098,13 +1107,18 @@ class Conversation(
     if (_isAlive.compareAndSet(true, false)) {
       LiteRtLmJni.nativeDeleteConversation(handle)
     } else {
-      throw IllegalStateException("Conversation is closed already.")
+      // FAILED_PRECONDITION: the conversation is used after it was closed.
+      throw LiteRtLmIllegalStateException(
+        "Conversation is closed already.",
+        StatusCode.FAILED_PRECONDITION,
+      )
     }
   }
 
   /** Throws [IllegalStateException] if the conversation is not alive. */
   private fun checkIsAlive() {
-    check(isAlive) { "Conversation is not alive." }
+    // FAILED_PRECONDITION: the conversation is used after it was closed.
+    checkState(isAlive) { "Conversation is not alive." }
   }
 
   companion object {
@@ -1113,6 +1127,17 @@ class Conversation(
      * thrown.
      */
     private const val RECURRING_TOOL_CALL_LIMIT = 25
+
+    /**
+     * Returns the error of a turn whose model called tools in more than [RECURRING_TOOL_CALL_LIMIT]
+     * rounds. It is RESOURCE_EXHAUSTED: the turn ran out of its tool call budget. It is still an
+     * [IllegalStateException], as before it had a status code. Internal for testing.
+     */
+    internal fun toolCallLimitExceededException(): LiteRtLmIllegalStateException =
+      LiteRtLmIllegalStateException(
+        "Exceeded recurring tool call limit of $RECURRING_TOOL_CALL_LIMIT",
+        StatusCode.RESOURCE_EXHAUSTED,
+      )
 
     /** Converts a message from the native layer to a [Message]. Internal for testing. */
     internal fun jsonToMessage(messageJsonObject: JsonObject): Message {
