@@ -19,6 +19,7 @@ import {Mutex} from './mutex.js';
 import {ResolvedSessionConfig, wasmSessionConfigToSessionConfig} from './session_config.js';
 import {Responses as WasmResponses, Session as WasmSession, unwrapWasmResult} from './wasm_binding_types.js';
 import {consumeEmscriptenVectorToArray} from './wasm_utils.js';
+import {assertWebGpuDeviceAlive, maybeWrapWebGpuDeviceLostError} from './webgpu_device.js';
 
 const BUSY_MESSAGE = 'Session is busy. An operation is already in progress.';
 const CLOSED_MESSAGE = 'Session is closed.';
@@ -32,45 +33,76 @@ export class Session {
   private isBusy = false;
   private isClosed = false;
 
-  constructor(private readonly session: WasmSession, private readonly mutexes: {
-    executor: Mutex;
-  }) {
+  constructor(
+      private readonly session: WasmSession,
+      private readonly mutexes: {
+        executor: Mutex;
+      },
+      private readonly webGpuDevice?: GPUDevice) {
     const wasmSessionConfig = session.getSessionConfig();
     this.config = wasmSessionConfigToSessionConfig(wasmSessionConfig);
     wasmSessionConfig.delete();
   }
 
   async runPrefill(inputs: string[]): Promise<void> {
+    if (this.isClosed) {
+      throw new Error(CLOSED_MESSAGE);
+    }
     if (this.isBusy) {
       throw new Error(BUSY_MESSAGE);
     }
+    assertWebGpuDeviceAlive(this.webGpuDevice);
     this.isBusy = true;
     try {
-      await this.mutexes.executor.acquireAndRun(async () => {
-        if (this.isClosed) {
-          throw new Error(CLOSED_MESSAGE);
+      let shouldWrapDeviceLoss = false;
+      try {
+        await this.mutexes.executor.acquireAndRun(async () => {
+          if (this.isClosed) {
+            throw new Error(CLOSED_MESSAGE);
+          }
+          assertWebGpuDeviceAlive(this.webGpuDevice);
+          shouldWrapDeviceLoss = true;
+          unwrapWasmResult(await this.session.runPrefill(inputs));
+        });
+      } catch (e) {
+        if (shouldWrapDeviceLoss) {
+          throw await maybeWrapWebGpuDeviceLostError(this.webGpuDevice, e);
         }
-        unwrapWasmResult(await this.session.runPrefill(inputs));
-      });
+        throw e;
+      }
     } finally {
       this.isBusy = false;
     }
   }
 
   async runDecode(): Promise<Responses> {
+    if (this.isClosed) {
+      throw new Error(CLOSED_MESSAGE);
+    }
     if (this.isBusy) {
       throw new Error(BUSY_MESSAGE);
     }
+    assertWebGpuDeviceAlive(this.webGpuDevice);
     this.isBusy = true;
     try {
-      return await this.mutexes.executor.acquireAndRun(async () => {
-        if (this.isClosed) {
-          throw new Error(CLOSED_MESSAGE);
+      let shouldWrapDeviceLoss = false;
+      try {
+        return await this.mutexes.executor.acquireAndRun(async () => {
+          if (this.isClosed) {
+            throw new Error(CLOSED_MESSAGE);
+          }
+          assertWebGpuDeviceAlive(this.webGpuDevice);
+          shouldWrapDeviceLoss = true;
+          const wasmResponses: WasmResponses =
+              unwrapWasmResult(await this.session.runDecode());
+          return new Responses(wasmResponses);
+        });
+      } catch (e) {
+        if (shouldWrapDeviceLoss) {
+          throw await maybeWrapWebGpuDeviceLostError(this.webGpuDevice, e);
         }
-        const wasmResponses: WasmResponses =
-            unwrapWasmResult(await this.session.runDecode());
-        return new Responses(wasmResponses);
-      });
+        throw e;
+      }
     } finally {
       this.isBusy = false;
     }
@@ -95,18 +127,33 @@ export class Session {
    * context of the original session up to the point that clone is called.
    */
   async clone(): Promise<Session> {
+    if (this.isClosed) {
+      throw new Error(CLOSED_MESSAGE);
+    }
     if (this.isBusy) {
       throw new Error(BUSY_MESSAGE);
     }
+    assertWebGpuDeviceAlive(this.webGpuDevice);
     this.isBusy = true;
     try {
-      return await this.mutexes.executor.acquireAndRun(() => {
-        if (this.isClosed) {
-          throw new Error(CLOSED_MESSAGE);
+      let shouldWrapDeviceLoss = false;
+      try {
+        return await this.mutexes.executor.acquireAndRun(() => {
+          if (this.isClosed) {
+            throw new Error(CLOSED_MESSAGE);
+          }
+          assertWebGpuDeviceAlive(this.webGpuDevice);
+          shouldWrapDeviceLoss = true;
+          const wasmClonedSession = unwrapWasmResult(this.session.clone());
+          return new Session(
+              wasmClonedSession, this.mutexes, this.webGpuDevice);
+        });
+      } catch (e) {
+        if (shouldWrapDeviceLoss) {
+          throw await maybeWrapWebGpuDeviceLostError(this.webGpuDevice, e);
         }
-        const wasmClonedSession = unwrapWasmResult(this.session.clone());
-        return new Session(wasmClonedSession, this.mutexes);
-      });
+        throw e;
+      }
     } finally {
       this.isBusy = false;
     }

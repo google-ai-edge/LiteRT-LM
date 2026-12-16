@@ -20,6 +20,7 @@ import {createDefaultWebGpuDevice, WasmModule} from '@litertjs/utils';
 import {attachDispose} from './disposable.js';
 import {getGlobalLiteRtLm, hasGlobalLiteRtLm} from './global_litertlm.js';
 import {LiteRtLmWasm} from './wasm_binding_types.js';
+import {checkWebGpuDeviceLost, trackWebGpuDevice, WebGpuDeviceLostError} from './webgpu_device.js';
 
 /** Options for `setupDefaultWebGpuDevice`. */
 export declare interface WebGpuDeviceOptions {
@@ -37,17 +38,24 @@ export declare interface WebGpuDeviceOptions {
 let pendingDefaultWebGpuDeviceOptions: WebGpuDeviceOptions|undefined;
 
 /**
- * Set up the default WebGPU device for the LiteRT LM Wasm module.
+ * Sets up the default WebGPU device for the LiteRT LM Wasm module.
  *
  * Engines call this automatically. If LiteRT-LM is already loaded (via
  * `loadLiteRtLm()` or `Engine.create()`), this creates the default WebGPU
- * device immediately (later calls do nothing once the device exists). If called
- * before LiteRT-LM is loaded, `options` are saved and applied when LiteRT-LM
- * creates its default WebGPU device without triggering Wasm loading. You can
- * also pass `identifyGpuWithWebGl` directly on `EngineConfig`,
- * `EmbeddingEngineConfig`, or `LoadLiteRtLmOptions`.
+ * device immediately; if a WebGPU device is already configured and alive, this
+ * is a no-op, and if the previously configured device (including a
+ * caller-supplied custom `preinitializedWebGPUDevice`) has been lost, calling
+ * this resets the Wasm module's cached device handle and replaces it with a
+ * fresh default WebGPU device in-place without reloading Wasm. (In contrast,
+ * `Engine.create()` and `EmbeddingEngine.create()` only auto-recreate the
+ * managed default device and reject with `WebGpuDeviceLostError` if a custom
+ * device is lost.) If called before LiteRT-LM is loaded, `options` are saved
+ * and applied when LiteRT-LM creates its default WebGPU device without
+ * triggering Wasm loading. You can also pass `identifyGpuWithWebGl` directly on
+ * `EngineConfig`, `EmbeddingEngineConfig`, or `LoadLiteRtLmOptions`.
  */
-export async function setupDefaultWebGpuDevice(options?: WebGpuDeviceOptions) {
+export async function setupDefaultWebGpuDevice(
+    options?: WebGpuDeviceOptions): Promise<void> {
   if (hasGlobalLiteRtLm()) {
     await getGlobalLiteRtLm().setupDefaultWebGpuDevice(options);
     return;
@@ -61,12 +69,16 @@ export async function setupDefaultWebGpuDevice(options?: WebGpuDeviceOptions) {
 }
 
 /**
- * Run LiteRt LM models in the browser.
+ * Runs LiteRt LM models in the browser.
  */
 export class LiteRtLm {
-  readonly liteRtLmWasm: LiteRtLmWasm;
   static DEFAULT_WASM_PATH = 'https://cdn.jsdelivr.net/npm/@litert-lm/core@0.12.1/wasm';
+
+  readonly liteRtLmWasm: LiteRtLmWasm;
   private defaultWebGpuDeviceOptions: WebGpuDeviceOptions;
+  private defaultWebGpuDevice?: GPUDevice;
+  private lastTrackedWebGpuDevice?: GPUDevice;
+  private pendingDefaultDeviceSetup?: Promise<void>;
 
   constructor(wasmModule: WasmModule) {
     this.liteRtLmWasm = wasmModule as LiteRtLmWasm;
@@ -95,18 +107,56 @@ export class LiteRtLm {
     pendingDefaultWebGpuDeviceOptions = undefined;
   }
 
-  async setupDefaultWebGpuDevice(options: WebGpuDeviceOptions = {}) {
-    if (this.liteRtLmWasm.preinitializedWebGPUDevice) {
-      return;
+  /**
+   * Sets up the default WebGPU device on the Wasm module. If an existing
+   * configured device (including a caller-supplied custom
+   * `preinitializedWebGPUDevice`) has been lost, resets the cached handle and
+   * replaces it with a fresh default WebGPU device in-place.
+   */
+  async setupDefaultWebGpuDevice(options: WebGpuDeviceOptions = {}):
+      Promise<void> {
+    // Share the in-flight setup across concurrent callers; options passed while
+    // a setup is already pending are ignored.
+    if (this.pendingDefaultDeviceSetup) {
+      return this.pendingDefaultDeviceSetup;
     }
-    const resolvedOptions: WebGpuDeviceOptions = {
-      ...this.defaultWebGpuDeviceOptions,
-      ...(options.identifyGpuWithWebGl !== undefined ?
-          {identifyGpuWithWebGl: options.identifyGpuWithWebGl} :
-          {}),
-    };
-    this.liteRtLmWasm.preinitializedWebGPUDevice =
-        await createDefaultWebGpuDevice(resolvedOptions);
+    const setupPromise = this.setupDefaultWebGpuDeviceInternal(options);
+    this.pendingDefaultDeviceSetup = setupPromise;
+    try {
+      await setupPromise;
+    } finally {
+      if (this.pendingDefaultDeviceSetup === setupPromise) {
+        this.pendingDefaultDeviceSetup = undefined;
+      }
+    }
+  }
+
+  /**
+   * Ensures a live WebGPU device is configured on the Wasm module and returns
+   * it. Automatically creates (or recreates, if lost) the default device. If a
+   * caller-provided custom `preinitializedWebGPUDevice` is lost, throws
+   * `WebGpuDeviceLostError` instead of silently replacing it.
+   */
+  async ensureWebGpuDevice(options?: WebGpuDeviceOptions): Promise<GPUDevice> {
+    const existing = this.liteRtLmWasm.preinitializedWebGPUDevice;
+    if (existing && existing !== this.defaultWebGpuDevice) {
+      trackWebGpuDevice(existing);
+      const lostInfo = await checkWebGpuDeviceLost(existing);
+      if (lostInfo) {
+        throw new WebGpuDeviceLostError(lostInfo);
+      }
+      if (existing !== this.lastTrackedWebGpuDevice) {
+        this.clearCachedWebGpuDeviceId();
+        this.lastTrackedWebGpuDevice = existing;
+      }
+      return existing;
+    }
+    await this.setupDefaultWebGpuDevice(options);
+    const device = this.liteRtLmWasm.preinitializedWebGPUDevice;
+    if (!device) {
+      throw new Error('Failed to initialize the default WebGPU device.');
+    }
+    return device;
   }
 
   /** Closes the LiteRT-LM runtime instance. */
@@ -119,6 +169,51 @@ export class LiteRtLm {
    * `Symbol.dispose` is supported by the environment.
    */
   declare [Symbol.dispose]: () => void;
+
+  private async setupDefaultWebGpuDeviceInternal(options: WebGpuDeviceOptions):
+      Promise<void> {
+    const existing = this.liteRtLmWasm.preinitializedWebGPUDevice;
+    if (existing) {
+      trackWebGpuDevice(existing);
+      const lostInfo = await checkWebGpuDeviceLost(existing);
+      if (!lostInfo) {
+        if (existing !== this.lastTrackedWebGpuDevice) {
+          this.clearCachedWebGpuDeviceId();
+          this.lastTrackedWebGpuDevice = existing;
+        }
+        return;
+      }
+      this.clearCachedWebGpuDeviceId();
+      this.liteRtLmWasm.preinitializedWebGPUDevice = undefined;
+      this.defaultWebGpuDevice = undefined;
+      this.lastTrackedWebGpuDevice = undefined;
+    } else if (this.lastTrackedWebGpuDevice !== undefined) {
+      this.clearCachedWebGpuDeviceId();
+      this.defaultWebGpuDevice = undefined;
+      this.lastTrackedWebGpuDevice = undefined;
+    }
+
+    const resolvedOptions: WebGpuDeviceOptions = {
+      ...this.defaultWebGpuDeviceOptions,
+      ...(options.identifyGpuWithWebGl !== undefined ?
+          {identifyGpuWithWebGl: options.identifyGpuWithWebGl} :
+          {}),
+    };
+    const device = await createDefaultWebGpuDevice(resolvedOptions);
+    trackWebGpuDevice(device);
+    this.defaultWebGpuDeviceOptions = resolvedOptions;
+    this.liteRtLmWasm.preinitializedWebGPUDevice = device;
+    this.defaultWebGpuDevice = device;
+    this.lastTrackedWebGpuDevice = device;
+  }
+
+  private clearCachedWebGpuDeviceId(): void {
+    if (this.liteRtLmWasm.resetPreinitializedWebGpuDevice) {
+      this.liteRtLmWasm.resetPreinitializedWebGpuDevice();
+    } else if (this.liteRtLmWasm.WebGPU) {
+      this.liteRtLmWasm.WebGPU.preinitializedDeviceId = undefined;
+    }
+  }
 }
 
 attachDispose(LiteRtLm);

@@ -20,7 +20,9 @@
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #include <emscripten/bind.h>
+#include <webgpu/webgpu.h>
 
+#include <cstdint>
 #include <optional>
 
 #include "research/drishti/app/pursuit/wasm/wasm_logging.h"
@@ -56,7 +58,42 @@ using emscripten::val;
 
 namespace litertlm_web {
 
+namespace {
+
+EM_JS_DEPS(take_preinitialized_webgpu_device_id_deps, "$WebGPU");
+
+EM_JS(std::uintptr_t, TakePreinitializedWebGpuDeviceId, (), {
+  if (typeof WebGPU === 'undefined') {
+    return 0;
+  }
+  const device_id = WebGPU.preinitializedDeviceId;
+  WebGPU.preinitializedDeviceId = undefined;
+  return device_id || 0;
+});
+
+}  // namespace
+
 void SetupLogging() { drishti::wasm::InitializeLog(); }
+
+// Clears emdawnwebgpu's cached preinitialized device handle and releases the
+// two internal references held by emscripten_webgpu_get_device() (one from
+// WebGPU.importJsDevice() and one extra AddRef). Any live C++ consumers retain
+// their own wgpu::Device references until destroyed, after which the old
+// wrapper and its JS object table entries are freed.
+void ResetPreinitializedWebGpuDevice() {
+  std::uintptr_t device_id = TakePreinitializedWebGpuDeviceId();
+  if (device_id != 0) {
+    WGPUDevice device = reinterpret_cast<WGPUDevice>(device_id);
+    // TODO: b/590036395 - Replace this manual double release with an official
+    // emdawnwebgpu reset/release helper if one is added.
+    // emscripten_webgpu_get_device() acquires two cached references on first
+    // call (one from WebGPU.importJsDevice() and one extra AddRef), so both
+    // must be released here to avoid leaking the old wrapper after clearing
+    // WebGPU.preinitializedDeviceId.
+    wgpuDeviceRelease(device);  // Balances WebGPU.importJsDevice().
+    wgpuDeviceRelease(device);  // Balances emscripten_webgpu_get_device AddRef.
+  }
+}
 
 /**
  * Fill the prefill_batch_sizes field in AdvancedSettings from the given JS
@@ -384,6 +421,8 @@ static absl::StatusOr<std::vector<litert::lm::InputData>> ParseInputData(
 // or a JS Error (see status_to_val.h). They must never throw from C++.
 EMSCRIPTEN_BINDINGS(litertlm_web) {
   emscripten::function("setupLogging", &SetupLogging);
+  emscripten::function("resetPreinitializedWebGpuDevice",
+                       &ResetPreinitializedWebGpuDevice);
 
   emscripten::enum_<litert::lm::Backend>("Backend")
       .value("UNSPECIFIED", litert::lm::Backend::UNSPECIFIED)

@@ -16,6 +16,7 @@
 
 export * from './litertlm_web.js';
 export {LiteRtLmError, StatusCode} from './errors.js';
+export {WebGpuDeviceLostError} from './webgpu_device.js';
 export * from './global_litertlm.js';
 export * from './load_litertlm.js';
 export * from './orchestration/chat_interface.js';
