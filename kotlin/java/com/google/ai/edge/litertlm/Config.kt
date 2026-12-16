@@ -304,21 +304,49 @@ constructor(
 /**
  * Configuration for the sampling process.
  *
- * @property topK The number of top logits used during sampling.
- * @property topP The cumulative probability threshold for nucleus sampling.
- * @property temperature The temperature to use for sampling.
- * @property seed The seed to use for randomization. Default to 0 (same default as engine code).
+ * Each property left `null` keeps the model's default sampler value (from the model metadata); each
+ * property that is set overrides only that value. For example, `SamplerConfig(temperature = 0.8)`
+ * samples like the model's default sampler with temperature 0.8, and `SamplerConfig()` keeps the
+ * model's default sampler.
+ *
+ * @property topK The number of top logits used during sampling, or `null` for the model's default.
+ * @property topP The cumulative probability threshold for nucleus sampling, or `null` for the
+ *   model's default.
+ * @property temperature The temperature to use for sampling, or `null` for the model's default.
+ * @property seed The seed to use for randomization, or `null` for the model's default.
  */
-data class SamplerConfig(
-  val topK: Int,
-  val topP: Double,
-  val temperature: Double,
-  val seed: Int = 0,
+data class SamplerConfig
+@JvmOverloads
+constructor(
+  val topK: Int? = null,
+  val topP: Double? = null,
+  val temperature: Double? = null,
+  val seed: Int? = null,
 ) {
+  /**
+   * Backward-compatible primitive constructor for Java and reflection callers that pass primitive
+   * `int`/`double` (or `float` widened to `double`) arguments.
+   */
+  constructor(
+    topK: Int,
+    topP: Double,
+    temperature: Double,
+    seed: Int,
+  ) : this(
+    topK = topK as Int?,
+    topP = topP as Double?,
+    temperature = temperature as Double?,
+    seed = seed as Int?,
+  )
+
   init {
-    require(topK > 0) { "topK should be positive, but got $topK." }
-    require(topP >= 0 && topP <= 1) { "topP should between 0 and 1 inclusively, but got $topP." }
-    require(temperature >= 0) { "temperature should be non-negative, but got $temperature." }
+    require(topK == null || topK > 0) { "topK should be positive, but got $topK." }
+    require(topP == null || (topP >= 0 && topP <= 1)) {
+      "topP should between 0 and 1 inclusively, but got $topP."
+    }
+    require(temperature == null || (temperature.isFinite() && temperature >= 0)) {
+      "temperature should be non-negative, but got $temperature."
+    }
   }
 }
 

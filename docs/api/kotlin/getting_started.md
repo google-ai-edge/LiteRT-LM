@@ -235,7 +235,8 @@ import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.SamplerConfig
 
 // Optional: Configure the system instruction, initial messages, sampling
-// parameters, etc.
+// parameters, etc. SamplerConfig fields left unset keep the model's defaults,
+// e.g. SamplerConfig(temperature = 0.8) only changes the temperature.
 val conversationConfig = ConversationConfig(
     systemInstruction = Contents.of("You are a helpful assistant."),
     initialMessages = listOf(

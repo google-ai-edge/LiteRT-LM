@@ -344,36 +344,96 @@ std::vector<InputData> GetNativeInputData(JNIEnv* env,
 }
 
 // Helper function to create SamplerParameters from Java SamplerConfig object.
+//
+// Only the fields that are set (not null) in the SamplerConfig are set, and the
+// sampler type is left unspecified, so that the runtime keeps the model's
+// default sampler values for the others (see
+// SessionConfig::MaybeUpdateAndValidate).
 SamplerParameters CreateSamplerParamsFromJni(JNIEnv* env,
                                              jobject sampler_config_obj) {
   SamplerParameters sampler_params;
+  if (sampler_config_obj == nullptr) {
+    return sampler_params;
+  }
 
-  // Based on the current engine implementation, when the SamplerConfig is
-  // set, we must switch to the TOP_P sampling type.
-  sampler_params.set_type(SamplerParameters::TOP_P);
+  ScopedLocalRef<jclass> sampler_config_cls(
+      env, env->GetObjectClass(sampler_config_obj));
+  if (sampler_config_cls.get() == nullptr) {
+    return sampler_params;
+  }
+  ClassAndMethod integer_int_value =
+      GetClassAndMethod(env, "java/lang/Integer", "intValue", "()I");
+  if (integer_int_value.method_id == nullptr) {
+    return sampler_params;
+  }
+  ClassAndMethod double_double_value =
+      GetClassAndMethod(env, "java/lang/Double", "doubleValue", "()D");
+  if (double_double_value.method_id == nullptr) {
+    return sampler_params;
+  }
 
-  // Get the fields from SamplerConfig
-  jclass sampler_config_cls = env->GetObjectClass(sampler_config_obj);
+  // Calls `getter` on `sampler_config_obj`, storing the boxed result in `out`
+  // (nullptr if unset). Returns false on lookup failure or pending exception.
+  const auto get_boxed = [&](const char* getter, const char* signature,
+                             ScopedLocalRef<jobject>* out) -> bool {
+    jmethodID mid =
+        env->GetMethodID(sampler_config_cls.get(), getter, signature);
+    if (mid == nullptr) {
+      return false;
+    }
+    out->reset(env->CallObjectMethod(sampler_config_obj, mid));
+    return !env->ExceptionCheck();
+  };
 
-  jmethodID get_top_k_mid =
-      env->GetMethodID(sampler_config_cls, "getTopK", "()I");
-  sampler_params.set_k(env->CallIntMethod(sampler_config_obj, get_top_k_mid));
+  ScopedLocalRef<jobject> top_k(env, nullptr);
+  if (!get_boxed("getTopK", "()Ljava/lang/Integer;", &top_k)) {
+    return sampler_params;
+  }
+  if (top_k.get() != nullptr) {
+    jint value = env->CallIntMethod(top_k.get(), integer_int_value.method_id);
+    if (env->ExceptionCheck()) {
+      return sampler_params;
+    }
+    sampler_params.set_k(value);
+  }
 
-  jmethodID get_top_p_mid =
-      env->GetMethodID(sampler_config_cls, "getTopP", "()D");
-  sampler_params.set_p(
-      env->CallDoubleMethod(sampler_config_obj, get_top_p_mid));
+  ScopedLocalRef<jobject> top_p(env, nullptr);
+  if (!get_boxed("getTopP", "()Ljava/lang/Double;", &top_p)) {
+    return sampler_params;
+  }
+  if (top_p.get() != nullptr) {
+    jdouble value =
+        env->CallDoubleMethod(top_p.get(), double_double_value.method_id);
+    if (env->ExceptionCheck()) {
+      return sampler_params;
+    }
+    sampler_params.set_p(value);
+  }
 
-  jmethodID get_temperature_mid =
-      env->GetMethodID(sampler_config_cls, "getTemperature", "()D");
-  sampler_params.set_temperature(
-      env->CallDoubleMethod(sampler_config_obj, get_temperature_mid));
+  ScopedLocalRef<jobject> temperature(env, nullptr);
+  if (!get_boxed("getTemperature", "()Ljava/lang/Double;", &temperature)) {
+    return sampler_params;
+  }
+  if (temperature.get() != nullptr) {
+    jdouble value =
+        env->CallDoubleMethod(temperature.get(), double_double_value.method_id);
+    if (env->ExceptionCheck()) {
+      return sampler_params;
+    }
+    sampler_params.set_temperature(value);
+  }
 
-  jmethodID get_seed_mid =
-      env->GetMethodID(sampler_config_cls, "getSeed", "()I");
-  sampler_params.set_seed(env->CallIntMethod(sampler_config_obj, get_seed_mid));
-
-  env->DeleteLocalRef(sampler_config_cls);
+  ScopedLocalRef<jobject> seed(env, nullptr);
+  if (!get_boxed("getSeed", "()Ljava/lang/Integer;", &seed)) {
+    return sampler_params;
+  }
+  if (seed.get() != nullptr) {
+    jint value = env->CallIntMethod(seed.get(), integer_int_value.method_id);
+    if (env->ExceptionCheck()) {
+      return sampler_params;
+    }
+    sampler_params.set_seed(value);
+  }
 
   return sampler_params;
 }
