@@ -18,6 +18,7 @@
 #include <cstring>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -26,6 +27,17 @@
 #include "litert/cc/litert_buffer_ref.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
 #include "tflite/schema/schema_generated.h"  // from @litert
+
+#if defined(_WIN32)
+#include <atomic>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif  // defined(_WIN32)
 
 namespace litert::lm {
 namespace {
@@ -297,6 +309,129 @@ TEST(NvidiaTokenTableSupportTest, DeclinesWhatIsNotAMultiplyAfterTheJoin) {
   ASSERT_TRUE(described.ok()) << described.status();
   EXPECT_FALSE(described->has_value());
 }
+
+#if defined(_WIN32)
+void __cdecl IgnoreInvalidParameter(const wchar_t*, const wchar_t*,
+                                    const wchar_t*, unsigned int,
+                                    std::uintptr_t) {}
+
+TEST(NvidiaTokenTableSupportTest,
+     OpenSharedCrtDescriptorRejectsInvalidHandles) {
+  EXPECT_FALSE(internal::OpenSharedCrtDescriptor(nullptr).ok());
+  EXPECT_FALSE(internal::OpenSharedCrtDescriptor(INVALID_HANDLE_VALUE).ok());
+}
+
+// NVIDIA's dispatch library links the shared Universal CRT (ucrtbase.dll) and
+// reads external token tables via its _get_osfhandle. When this library links
+// a static CRT (such as litert-lm.dll), a descriptor opened in the private CRT
+// is not valid in ucrtbase.dll.
+TEST(NvidiaTokenTableSupportTest,
+     SharedCrtDescriptorIsReadableByUcrtbaseAndClosesHandle) {
+  const HMODULE shared_runtime = LoadLibraryA("ucrtbase.dll");
+  ASSERT_NE(shared_runtime, nullptr);
+  struct LibraryGuard {
+    HMODULE module;
+    ~LibraryGuard() {
+      if (module != nullptr) FreeLibrary(module);
+    }
+  } runtime_guard{shared_runtime};
+
+  const auto get_osfhandle = reinterpret_cast<std::intptr_t(__cdecl*)(int)>(
+      GetProcAddress(shared_runtime, "_get_osfhandle"));
+  ASSERT_NE(get_osfhandle, nullptr);
+
+  // Guard against ucrtbase.dll aborting via its default invalid-parameter
+  // handler when probing a descriptor that is not open in ucrtbase.dll.
+  using InvalidParameterHandler =
+      void(__cdecl*)(const wchar_t*, const wchar_t*, const wchar_t*,
+                     unsigned int, std::uintptr_t);
+  using SetInvalidParameterHandler =
+      InvalidParameterHandler(__cdecl*)(InvalidParameterHandler);
+  const auto set_handler =
+      reinterpret_cast<SetInvalidParameterHandler>(GetProcAddress(
+          shared_runtime, "_set_thread_local_invalid_parameter_handler"));
+  auto probe_osfhandle = [&](int fd) -> std::intptr_t {
+    InvalidParameterHandler previous_handler = nullptr;
+    if (set_handler != nullptr) {
+      previous_handler = set_handler(&IgnoreInvalidParameter);
+    }
+    const std::intptr_t handle = get_osfhandle(fd);
+    if (set_handler != nullptr) {
+      set_handler(previous_handler);
+    }
+    return handle;
+  };
+
+  std::string dir = testing::TempDir();
+  if (!dir.empty() && dir.back() != '\\' && dir.back() != '/') {
+    dir.push_back('\\');
+  }
+  static std::atomic<int> counter{0};
+  const std::string path = dir + "nvidia_token_table_shared_crt_test_" +
+                           std::to_string(GetCurrentProcessId()) + "_" +
+                           std::to_string(counter.fetch_add(1)) + ".bin";
+  HANDLE file =
+      CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                  nullptr, CREATE_ALWAYS,
+                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+  ASSERT_NE(file, INVALID_HANDLE_VALUE)
+      << "CreateFileA error " << GetLastError();
+
+  const std::string content = "prefix-nvidia-token-table-payload";
+  DWORD written = 0;
+  ASSERT_TRUE(WriteFile(file, content.data(),
+                        static_cast<DWORD>(content.size()), &written, nullptr));
+  ASSERT_EQ(written, content.size());
+  ASSERT_TRUE(FlushFileBuffers(file));
+
+  auto opened = internal::OpenSharedCrtDescriptor(file);
+  CloseHandle(file);
+  ASSERT_TRUE(opened.ok()) << opened.status();
+
+  internal::SharedCrtDescriptor descriptor = std::move(*opened);
+  const int saved_fd = descriptor.fd();
+  ASSERT_GE(saved_fd, 0);
+
+  const std::intptr_t raw_handle = probe_osfhandle(saved_fd);
+  ASSERT_NE(raw_handle, -1)
+      << "fd " << saved_fd << " is not open in ucrtbase.dll";
+
+  // Read at a non-zero offset using ReOpenFile + OVERLAPPED, matching NVIDIA
+  // dispatch's Windows pread.
+  HANDLE read_handle =
+      ReOpenFile(reinterpret_cast<HANDLE>(raw_handle), GENERIC_READ,
+                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                 FILE_FLAG_OVERLAPPED);
+  ASSERT_NE(read_handle, INVALID_HANDLE_VALUE)
+      << "ReOpenFile error " << GetLastError();
+  OVERLAPPED ov{};
+  ov.Offset = 7;
+  ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  ASSERT_NE(ov.hEvent, nullptr);
+  const std::string expected = "nvidia-token-table-payload";
+  std::string actual(expected.size(), '\0');
+  DWORD received = 0;
+  BOOL ok = ReadFile(read_handle, actual.data(),
+                     static_cast<DWORD>(actual.size()), &received, &ov);
+  if (!ok && GetLastError() == ERROR_IO_PENDING) {
+    ok = GetOverlappedResult(read_handle, &ov, &received, TRUE);
+  }
+  const DWORD read_error = ok ? ERROR_SUCCESS : GetLastError();
+  CloseHandle(ov.hEvent);
+  CloseHandle(read_handle);
+  ASSERT_TRUE(ok) << "ReadFile error " << read_error;
+  actual.resize(received);
+  EXPECT_EQ(actual, expected);
+
+  // Closing the descriptor must close the fd in ucrtbase.dll and release the
+  // duplicated handle, deleting the FILE_FLAG_DELETE_ON_CLOSE file.
+  descriptor.Reset();
+  EXPECT_EQ(descriptor.fd(), -1);
+  EXPECT_EQ(probe_osfhandle(saved_fd), -1);
+  EXPECT_EQ(GetFileAttributesA(path.c_str()), INVALID_FILE_ATTRIBUTES);
+}
+#endif  // defined(_WIN32)
 
 }  // namespace
 }  // namespace litert::lm

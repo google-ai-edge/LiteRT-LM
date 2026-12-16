@@ -20,6 +20,10 @@
 #include <optional>
 #include <vector>
 
+#if defined(_WIN32)
+#include <utility>
+#endif  // defined(_WIN32)
+
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
@@ -97,6 +101,58 @@ absl::StatusOr<bool> RegisterNvidiaTokenTable(
 void RegisterNvidiaTokenTables(
     const litert::Environment& env, ModelResources& resources,
     const proto::ExecutorMetadata* executor_metadata);
+
+#if defined(_WIN32)
+namespace internal {
+
+// A CRT file descriptor opened from a duplicated Windows file handle, in
+// ucrtbase.dll when loaded so DLLs that link the shared UCRT can resolve it
+// with _get_osfhandle. Pins ucrtbase.dll until Reset() closes the descriptor
+// with the matching CRT's _close.
+class SharedCrtDescriptor {
+ public:
+  using CloseFn = int(__cdecl*)(int);
+
+  SharedCrtDescriptor() = default;
+  SharedCrtDescriptor(int fd, CloseFn close_fn, void* runtime_module = nullptr)
+      : fd_(fd), close_fn_(close_fn), runtime_module_(runtime_module) {}
+  ~SharedCrtDescriptor() { Reset(); }
+
+  SharedCrtDescriptor(const SharedCrtDescriptor&) = delete;
+  SharedCrtDescriptor& operator=(const SharedCrtDescriptor&) = delete;
+
+  SharedCrtDescriptor(SharedCrtDescriptor&& other) noexcept
+      : fd_(std::exchange(other.fd_, -1)),
+        close_fn_(std::exchange(other.close_fn_, nullptr)),
+        runtime_module_(std::exchange(other.runtime_module_, nullptr)) {}
+
+  SharedCrtDescriptor& operator=(SharedCrtDescriptor&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      fd_ = std::exchange(other.fd_, -1);
+      close_fn_ = std::exchange(other.close_fn_, nullptr);
+      runtime_module_ = std::exchange(other.runtime_module_, nullptr);
+    }
+    return *this;
+  }
+
+  int fd() const { return fd_; }
+
+  void Reset();
+
+ private:
+  int fd_ = -1;
+  CloseFn close_fn_ = nullptr;
+  void* runtime_module_ = nullptr;
+};
+
+// Duplicates the native Windows file HANDLE `file` and opens a read-only
+// binary CRT descriptor for it in ucrtbase.dll when loaded (otherwise in this
+// module's CRT).
+absl::StatusOr<SharedCrtDescriptor> OpenSharedCrtDescriptor(void* file);
+
+}  // namespace internal
+#endif  // defined(_WIN32)
 
 }  // namespace litert::lm
 
