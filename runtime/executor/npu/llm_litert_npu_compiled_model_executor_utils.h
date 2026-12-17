@@ -525,10 +525,10 @@ struct NpuContextGroup {
 };
 
 ResolvedAuxiliarySignatures BuildResolvedDecodeAuxiliarySignatures(
-    const ::litert::CompiledModel& aux_model, int context_size);
+    const ::litert::Model& aux_model, int context_size);
 
 ResolvedAuxiliarySignatures BuildResolvedVerifyAuxiliarySignatures(
-    const ::litert::CompiledModel& aux_model, int context_size);
+    const ::litert::Model& aux_model, int context_size);
 
 inline absl::Status SetFirstElement(::litert::TensorBuffer& buffer,
                                     int32_t value) {
@@ -557,36 +557,39 @@ struct NpuAuxiliaryContext {
       absl::Span<const std::string> selected_signatures = {});
 };
 
-// Returns the subset of auxiliary signature keys that must still be compiled
-// when handwritten mask and/or KV cache update paths bypass the corresponding
-// auxiliary model subgraphs. Returns an empty vector when all signatures should
-// be compiled (either nothing is skipped or no active signatures would remain).
+// Pre-compilation metadata snapshot for a single auxiliary model signature.
+// Captured from `litert::Model` before `CompiledModel::Create`, because
+// LiteRT's JIT compiler plugin path prunes unselected signatures from the
+// caller's `litert::Model` in place.
+struct AuxSignatureMetadata {
+  absl::flat_hash_map<std::string, ::litert::RankedTensorType> input_types;
+  std::vector<std::string> output_names;
+};
+
+using AuxSignatureMetadataMap =
+    absl::flat_hash_map<std::string, AuxSignatureMetadata>;
+
+// Snapshots input tensor types and output tensor names for every signature in
+// `model`.
+absl::StatusOr<AuxSignatureMetadataMap> SnapshotAuxSignatureMetadata(
+    const ::litert::Model& model);
+
+// Allocates a managed host-memory TensorBuffer for `input_name` using the
+// tensor type recorded in `metadata`.
+absl::StatusOr<::litert::TensorBuffer> CreateAuxHostInputBuffer(
+    ::litert::Environment& env, const AuxSignatureMetadata& metadata,
+    absl::string_view input_name);
+
+// Returns the subset of auxiliary signature keys that remain active when
+// handwritten mask and/or KV cache update paths bypass the corresponding
+// auxiliary model subgraphs, selecting by the exact resolved signature names
+// across `context_groups` (preserving `all_signature_keys` order). Returns an
+// empty vector when all signatures should be compiled (either nothing is
+// skipped, nothing was filtered out, or no active signatures matched).
 std::vector<std::string> SelectActiveAuxiliarySignatures(
     absl::Span<const absl::string_view> all_signature_keys,
+    absl::Span<const NpuContextGroup> context_groups,
     bool skip_mask_signatures, bool skip_cache_update_signatures);
-
-// Checks whether `signature` exists on the auxiliary model (via `model`
-// metadata when `use_model_metadata` is true, or `compiled_model` otherwise).
-bool HasAuxSignature(const ::litert::Model* model,
-                     const ::litert::CompiledModel& compiled_model,
-                     bool use_model_metadata, absl::string_view signature);
-
-// Returns signature input/output names via `model` metadata when
-// `use_model_metadata` is true, or `compiled_model` otherwise.
-absl::StatusOr<std::vector<absl::string_view>> GetAuxSignatureInputNames(
-    const ::litert::Model* model, const ::litert::CompiledModel& compiled_model,
-    bool use_model_metadata, absl::string_view signature);
-absl::StatusOr<std::vector<absl::string_view>> GetAuxSignatureOutputNames(
-    const ::litert::Model* model, const ::litert::CompiledModel& compiled_model,
-    bool use_model_metadata, absl::string_view signature);
-
-// Creates a host-memory input buffer from `model` tensor metadata when
-// `use_model_metadata` is true, or delegates to
-// `compiled_model.CreateInputBuffer` otherwise.
-absl::StatusOr<::litert::TensorBuffer> CreateAuxInputBuffer(
-    ::litert::Environment* env, const ::litert::Model* model,
-    const ::litert::CompiledModel& compiled_model, bool use_model_metadata,
-    absl::string_view signature, absl::string_view input_name);
 
 // Creates the context for the NPU auxiliary model.
 absl::StatusOr<NpuAuxiliaryContext> CreateNpuAuxiliaryContext(

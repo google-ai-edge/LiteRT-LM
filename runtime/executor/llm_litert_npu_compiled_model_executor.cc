@@ -3892,33 +3892,42 @@ LlmLiteRtNpuCompiledModelExecutor::Create(
     }
   }
 
+  // Resolve auxiliary signatures and snapshot signature metadata BEFORE
+  // creating the compiled model: when JIT-compiling with a compiler plugin and
+  // selected signatures, LiteRT prunes unselected signatures from
+  // `*npu_auxiliary_lrt_model` in place (`PruneModelToSignatures`).
+  for (auto& group : context_groups) {
+    group.decode_aux_signatures = BuildResolvedDecodeAuxiliarySignatures(
+        *npu_auxiliary_lrt_model, group.context_size);
+    group.verify_aux_signatures = BuildResolvedVerifyAuxiliarySignatures(
+        *npu_auxiliary_lrt_model, group.context_size);
+  }
+
+  LITERT_ASSIGN_OR_RETURN(
+      const AuxSignatureMetadataMap aux_signature_metadata,
+      SnapshotAuxSignatureMetadata(*npu_auxiliary_lrt_model));
+
   std::vector<std::string> selected_aux_signatures;
   if (mask_update_method == MaskUpdateMethod::kWH ||
       cache_update_method == KVCacheUpdateMethod::kWH) {
-    if (auto all_keys = npu_auxiliary_lrt_model->GetSignatureKeys();
-        all_keys.HasValue()) {
-      std::vector<absl::string_view> key_views;
-      key_views.reserve(all_keys->size());
-      for (const auto& k : *all_keys) {
-        key_views.emplace_back(k.data(), k.size());
-      }
-      selected_aux_signatures = SelectActiveAuxiliarySignatures(
-          key_views, mask_update_method == MaskUpdateMethod::kWH,
-          cache_update_method == KVCacheUpdateMethod::kWH);
+    LITERT_ASSIGN_OR_RETURN(auto all_keys,
+                            npu_auxiliary_lrt_model->GetSignatureKeys());
+    std::vector<absl::string_view> key_views;
+    key_views.reserve(all_keys.size());
+    for (const auto& k : all_keys) {
+      key_views.emplace_back(k.data(), k.size());
     }
+    selected_aux_signatures = SelectActiveAuxiliarySignatures(
+        key_views, context_groups,
+        /*skip_mask_signatures=*/mask_update_method == MaskUpdateMethod::kWH,
+        /*skip_cache_update_signatures=*/cache_update_method ==
+            KVCacheUpdateMethod::kWH);
   }
 
   LITERT_ASSIGN_OR_RETURN(
       auto npu_auxiliary_context,
       CreateNpuAuxiliaryContext(env, *npu_auxiliary_lrt_model, mutable_settings,
                                 is_dynamic_model, selected_aux_signatures));
-
-  for (auto& group : context_groups) {
-    group.decode_aux_signatures = BuildResolvedDecodeAuxiliarySignatures(
-        npu_auxiliary_context.npu_auxiliary_compiled_model, group.context_size);
-    group.verify_aux_signatures = BuildResolvedVerifyAuxiliarySignatures(
-        npu_auxiliary_context.npu_auxiliary_compiled_model, group.context_size);
-  }
 
   // We create the auxiliary components and start out with the smallest context
   // size.
@@ -3940,13 +3949,12 @@ LlmLiteRtNpuCompiledModelExecutor::Create(
 
   LITERT_ASSIGN_OR_RETURN(
       auto main_mask,
-      NpuMask::Create(mask_update_method,
+      NpuMask::Create(mask_update_method, env,
                       &npu_auxiliary_context.npu_auxiliary_compiled_model,
-                      first_prefill_sigs.mask, first_decode_aux_sigs.mask,
-                      first_verify_aux_sigs.mask, first_prefill_in,
-                      first_decode_in, first_verify_in,
-                      &context_groups[0].layout, &env,
-                      npu_auxiliary_lrt_model));
+                      aux_signature_metadata, first_prefill_sigs.mask,
+                      first_decode_aux_sigs.mask, first_verify_aux_sigs.mask,
+                      first_prefill_in, first_decode_in, first_verify_in,
+                      &context_groups[0].layout));
 
   LITERT_ASSIGN_OR_RETURN(
       auto main_rope,
@@ -3958,9 +3966,10 @@ LlmLiteRtNpuCompiledModelExecutor::Create(
   LITERT_ASSIGN_OR_RETURN(
       auto main_cache,
       NpuKVCache::Create(
-          cache_update_method,
+          cache_update_method, env,
           &npu_auxiliary_context.npu_auxiliary_compiled_model,
-          first_prefill_sigs.cache_update, first_decode_aux_sigs.cache_update,
+          aux_signature_metadata, first_prefill_sigs.cache_update,
+          first_decode_aux_sigs.cache_update,
           first_verify_aux_sigs.cache_update,
           context_groups[0].input_kv_cache_buffers,
           context_groups[0]
@@ -3969,8 +3978,7 @@ LlmLiteRtNpuCompiledModelExecutor::Create(
               .text_decoder_inference_context.decode_output_buffers,
           context_groups[0]
               .text_decoder_inference_context.verify_output_buffers,
-          kv_quant_params, &context_groups[0].layout, kv_cache_init_value, &env,
-          npu_auxiliary_lrt_model));
+          kv_quant_params, &context_groups[0].layout, kv_cache_init_value));
 
   // Initialize NpuEmbedder (encapsulating all PLE parsing and embedding lookup
   // manager).

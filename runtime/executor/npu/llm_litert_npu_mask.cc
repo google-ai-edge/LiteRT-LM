@@ -27,10 +27,12 @@
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_element_type.h"  // from @litert
+#include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "runtime/executor/llm_executor_io_types.h"
@@ -709,8 +711,9 @@ absl::StatusOr<NpuMask> NpuMask::CreateForTest(
 }
 
 absl::StatusOr<NpuMask> NpuMask::Create(
-    MaskUpdateMethod method,
+    MaskUpdateMethod method, ::litert::Environment& env,
     const ::litert::CompiledModel* npu_auxiliary_compiled_model,
+    const AuxSignatureMetadataMap& aux_signature_metadata,
     absl::string_view prefill_signature, absl::string_view decode_signature,
     absl::string_view verify_signature,
     absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>&
@@ -719,24 +722,13 @@ absl::StatusOr<NpuMask> NpuMask::Create(
         text_decoder_decode_input_buffers,
     absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>&
         text_decoder_verify_input_buffers,
-    const NpuGraphLayout* layout, ::litert::Environment* env,
-    const ::litert::Model* npu_auxiliary_model) {
+    const NpuGraphLayout* layout) {
   RET_CHECK(layout != nullptr) << "layout must not be null for NpuMask";
   RET_CHECK(npu_auxiliary_compiled_model != nullptr)
       << "Auxiliary compiled model cannot be null for NpuMask";
   absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>
       prefill_input_buffers, prefill_output_buffers, decode_input_buffers,
       decode_output_buffers, verify_input_buffers, verify_output_buffers;
-
-  const bool use_model_metadata =
-      (method == MaskUpdateMethod::kWH && env != nullptr &&
-       npu_auxiliary_model != nullptr);
-  auto create_mask_input_buf = [&](absl::string_view signature,
-                                   absl::string_view input_name) {
-    return CreateAuxInputBuffer(env, npu_auxiliary_model,
-                                *npu_auxiliary_compiled_model,
-                                use_model_metadata, signature, input_name);
-  };
 
   auto setup_mask_stage =
       [&](absl::string_view signature,
@@ -748,60 +740,105 @@ absl::StatusOr<NpuMask> NpuMask::Create(
               out_buffers) -> absl::Status {
     // Insert with insert_or_assign: operator[] default-constructs
     // TensorBuffer(), which creates LiteRT's default Environment.
-    LITERT_ASSIGN_OR_RETURN(
-        auto time_step_buf,
-        create_mask_input_buf(signature, MaskSignatures::kMaskInputTimeStep));
+    if (method == MaskUpdateMethod::kWH) {
+      auto sig_it = aux_signature_metadata.find(signature);
+      if (sig_it == aux_signature_metadata.end()) {
+        return absl::NotFoundError(absl::StrCat(
+            "Auxiliary mask signature not found in metadata: ", signature));
+      }
+      const AuxSignatureMetadata& sig_meta = sig_it->second;
+
+      LITERT_ASSIGN_OR_RETURN(
+          auto time_step_buf,
+          CreateAuxHostInputBuffer(env, sig_meta,
+                                   MaskSignatures::kMaskInputTimeStep));
+      time_step_buf.Clear();
+      in_buffers.insert_or_assign(MaskSignatures::kMaskInputTimeStep,
+                                  std::move(time_step_buf));
+
+      LITERT_ASSIGN_OR_RETURN(
+          auto tokens_buf,
+          CreateAuxHostInputBuffer(env, sig_meta,
+                                   MaskSignatures::kMaskInputTokens));
+      tokens_buf.Clear();
+      in_buffers.insert_or_assign(MaskSignatures::kMaskInputTokens,
+                                  std::move(tokens_buf));
+
+      if (sig_meta.input_types.contains(MaskSignatures::kMaskInputValidMask)) {
+        LITERT_ASSIGN_OR_RETURN(
+            auto valid_mask_buf,
+            CreateAuxHostInputBuffer(env, sig_meta,
+                                     MaskSignatures::kMaskInputValidMask));
+        valid_mask_buf.Clear();
+        in_buffers.insert_or_assign(MaskSignatures::kMaskInputValidMask,
+                                    std::move(valid_mask_buf));
+      }
+
+      // Under kWH, CompiledModel::Run is never called, so context-length dummy
+      // inputs and mask outputs not consumed by the text decoder do not need
+      // scratch allocations. When a decoder binds only a single mask,
+      // HWMaskUpdateInternal relies on layout.uses_ringbuffer (resolved from
+      // the decoder's KV cache buffers / ExecutorMetadata) to detect
+      // interleaved SWA.
+      for (const auto& name : sig_meta.output_names) {
+        if (auto it = decoder_inputs.find(name); it != decoder_inputs.end()) {
+          LITERT_ASSIGN_OR_RETURN(auto dup, it->second.Duplicate());
+          // Use `it->first` (backed by text decoder signature metadata) rather
+          // than `name` (backed by the transient snapshot) so `out_buffers`
+          // never holds a dangling string_view key.
+          out_buffers.insert_or_assign(it->first, std::move(dup));
+        }
+      }
+      return absl::OkStatus();
+    }
+
+    LITERT_ASSIGN_OR_RETURN(auto time_step_buf,
+                            npu_auxiliary_compiled_model->CreateInputBuffer(
+                                signature, MaskSignatures::kMaskInputTimeStep));
     time_step_buf.Clear();
     in_buffers.insert_or_assign(MaskSignatures::kMaskInputTimeStep,
                                 std::move(time_step_buf));
 
-    LITERT_ASSIGN_OR_RETURN(
-        auto tokens_buf,
-        create_mask_input_buf(signature, MaskSignatures::kMaskInputTokens));
+    LITERT_ASSIGN_OR_RETURN(auto tokens_buf,
+                            npu_auxiliary_compiled_model->CreateInputBuffer(
+                                signature, MaskSignatures::kMaskInputTokens));
     tokens_buf.Clear();
     in_buffers.insert_or_assign(MaskSignatures::kMaskInputTokens,
                                 std::move(tokens_buf));
 
     LITERT_ASSIGN_OR_RETURN(
         auto input_names,
-        GetAuxSignatureInputNames(npu_auxiliary_model,
-                                  *npu_auxiliary_compiled_model,
-                                  use_model_metadata, signature));
-    LITERT_ASSIGN_OR_RETURN(
-        auto output_names,
-        GetAuxSignatureOutputNames(npu_auxiliary_model,
-                                   *npu_auxiliary_compiled_model,
-                                   use_model_metadata, signature));
-
+        npu_auxiliary_compiled_model->GetSignatureInputNames(signature));
     if (absl::c_find(input_names, MaskSignatures::kMaskInputValidMask) !=
         input_names.end()) {
       LITERT_ASSIGN_OR_RETURN(
           auto valid_mask_buf,
-          create_mask_input_buf(signature,
-                                MaskSignatures::kMaskInputValidMask));
+          npu_auxiliary_compiled_model->CreateInputBuffer(
+              signature, MaskSignatures::kMaskInputValidMask));
       valid_mask_buf.Clear();
       in_buffers.insert_or_assign(MaskSignatures::kMaskInputValidMask,
                                   std::move(valid_mask_buf));
     }
 
-    if (!use_model_metadata) {
-      for (const auto& name : input_names) {
-        if (name == MaskSignatures::kMaskLocalContextLength ||
-            name == MaskSignatures::kMaskGlobalContextLength) {
-          LITERT_ASSIGN_OR_RETURN(
-              auto ctx_len_buf,
-              npu_auxiliary_compiled_model->CreateInputBuffer(signature, name));
-          ctx_len_buf.Clear();
-          in_buffers.insert_or_assign(name, std::move(ctx_len_buf));
-        }
+    for (const auto& name : input_names) {
+      if (name == MaskSignatures::kMaskLocalContextLength ||
+          name == MaskSignatures::kMaskGlobalContextLength) {
+        LITERT_ASSIGN_OR_RETURN(
+            auto ctx_len_buf,
+            npu_auxiliary_compiled_model->CreateInputBuffer(signature, name));
+        ctx_len_buf.Clear();
+        in_buffers.insert_or_assign(name, std::move(ctx_len_buf));
       }
     }
 
+    LITERT_ASSIGN_OR_RETURN(
+        auto output_names,
+        npu_auxiliary_compiled_model->GetSignatureOutputNames(signature));
     for (const auto& name : output_names) {
-      if (decoder_inputs.contains(name)) {
-        LITERT_ASSIGN_OR_RETURN(auto dup, decoder_inputs.at(name).Duplicate());
-        out_buffers.insert_or_assign(name, std::move(dup));
-      } else if (!use_model_metadata) {
+      if (auto it = decoder_inputs.find(name); it != decoder_inputs.end()) {
+        LITERT_ASSIGN_OR_RETURN(auto dup, it->second.Duplicate());
+        out_buffers.insert_or_assign(it->first, std::move(dup));
+      } else {
         LITERT_ASSIGN_OR_RETURN(
             auto out_buf,
             npu_auxiliary_compiled_model->CreateOutputBuffer(signature, name));
@@ -819,8 +856,13 @@ absl::StatusOr<NpuMask> NpuMask::Create(
       setup_mask_stage(decode_signature, text_decoder_decode_input_buffers,
                        decode_input_buffers, decode_output_buffers));
 
-  if (HasAuxSignature(npu_auxiliary_model, *npu_auxiliary_compiled_model,
-                      use_model_metadata, verify_signature)) {
+  const bool has_verify_signature =
+      !verify_signature.empty() &&
+      (method == MaskUpdateMethod::kWH
+           ? aux_signature_metadata.contains(verify_signature)
+           : npu_auxiliary_compiled_model->FindSignature(verify_signature)
+                 .HasValue());
+  if (has_verify_signature) {
     LITERT_RETURN_IF_ERROR(
         setup_mask_stage(verify_signature, text_decoder_verify_input_buffers,
                          verify_input_buffers, verify_output_buffers));
