@@ -567,18 +567,16 @@ absl::StatusOr<std::vector<int>> ExtractVisionSignatureLengths(
 class SectionBytes {
  public:
   SectionBytes(std::unique_ptr<litert::support::MemoryMappedFile> file,
-               size_t offset, size_t size)
-      : file_(std::move(file)), offset_(offset), size_(size) {}
+               size_t size)
+      : file_(std::move(file)), size_(size) {}
 
   absl::string_view data() const {
     if (file_ == nullptr) return "";
-    return absl::string_view(static_cast<const char*>(file_->data()) + offset_,
-                             size_);
+    return absl::string_view(static_cast<const char*>(file_->data()), size_);
   }
 
  private:
   std::unique_ptr<litert::support::MemoryMappedFile> file_;
-  size_t offset_ = 0;
   size_t size_ = 0;
 };
 
@@ -642,16 +640,13 @@ class SectionReader {
     // A mapped section is only as aligned in memory as it is in the file.
     // FlatBuffers require 16-byte alignment.
     if (section.begin % kMinMappedSectionAlignment != 0) return std::nullopt;
-    const size_t alignment =
-        litert::support::MemoryMappedFile::GetOffsetAlignment();
-    const uint64_t alignment_gap = section.begin % alignment;
-    const uint64_t aligned_begin = section.begin - alignment_gap;
-    const uint64_t aligned_size = section.end - aligned_begin;
+    // Read() checked that the section has bytes, so the length is not 0, which
+    // would stand for the rest of the file.
     auto mapping_or = litert::support::MemoryMappedFile::Create(
-        scoped_file_->file(), aligned_begin, aligned_size, /*key=*/"",
-        litert::support::MemoryMappedFile::Access::kRead);
+        scoped_file_->file(), section.begin, section.end - section.begin,
+        /*key=*/"", litert::support::MemoryMappedFile::Access::kRead);
     if (!mapping_or.ok()) return std::nullopt;
-    return SectionBytes(std::move(*mapping_or), alignment_gap, section.size());
+    return SectionBytes(std::move(*mapping_or), section.size());
   }
 
   // Copies the section from the stream into an InMemoryFile.
@@ -674,8 +669,7 @@ class SectionReader {
     if (!in_memory_file_or.ok()) {
       return in_memory_file_or.status();
     }
-    return SectionBytes(std::move(*in_memory_file_or), /*offset=*/0,
-                        actual_size);
+    return SectionBytes(std::move(*in_memory_file_or), actual_size);
   }
 
   std::istream& stream_;

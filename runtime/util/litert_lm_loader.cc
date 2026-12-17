@@ -224,9 +224,7 @@ absl::Status LitertLmLoader::MapSection(BufferKey buffer_key,
     // If the loader was initialized with an existing memory-mapped file, the
     // entire file content is already mapped into memory. We can access any
     // section by adding its begin_offset to the base pointer of the mapped
-    // region. Unlike mmap offsets, pointer arithmetic within an
-    // already-mapped region does not require page alignment, so no
-    // alignment_gap is needed here.
+    // region.
     auto& memory_mapped_model_file =
         std::get<std::shared_ptr<MemoryMappedFile>>(model_source_);
     if (end_offset > memory_mapped_model_file->length()) {
@@ -238,24 +236,16 @@ absl::Status LitertLmLoader::MapSection(BufferKey buffer_key,
     data =
         static_cast<uint8_t*>(memory_mapped_model_file->data()) + begin_offset;
   } else {
-    // If the begin offset is not aligned to the required platform alignment, we
-    // need to map the section starting a bit earlier so that the data is
-    // aligned.
+    // The section can begin at any offset of the file. GetSectionBuffer() only
+    // maps a section that has bytes, so the length is not 0, which would stand
+    // for the rest of the file.
     auto& model_file = *std::get<std::shared_ptr<ScopedFile>>(model_source_);
-    size_t alignment = MemoryMappedFile::GetOffsetAlignment();
-    uint64_t alignment_gap = begin_offset % alignment;
-    uint64_t aligned_begin_offset = begin_offset - alignment_gap;
-
-    uint64_t aligned_section_size = end_offset - aligned_begin_offset;
     ABSL_ASSIGN_OR_RETURN(
         section_memory_mapped_files_[buffer_key],
-        CreateMemoryMapFromScopedFile(model_file, aligned_begin_offset,
-                                      aligned_section_size));
-    auto& memory_mapped_file = section_memory_mapped_files_[buffer_key];
-
-    // The section buffer that is stored should point to the section data only,
-    // not include the alignment gap.
-    data = static_cast<uint8_t*>(memory_mapped_file->data()) + alignment_gap;
+        CreateMemoryMapFromScopedFile(model_file, begin_offset,
+                                      end_offset - begin_offset));
+    data =
+        static_cast<uint8_t*>(section_memory_mapped_files_[buffer_key]->data());
   }
 
   uint64_t section_size = end_offset - begin_offset;

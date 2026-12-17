@@ -2427,6 +2427,29 @@ TEST(ModelInfoFileTest, GetModelInfo_FromPath_MatchesStream) {
   EXPECT_EQ(actual.str(), expected.str());
 }
 
+// Tests that a section that is memory-mapped is read from where it begins in
+// the file, also when the platform cannot start a mapping at that offset.
+TEST(ModelInfoFileTest,
+     GetModelInfo_FromPath_ReadsSectionThatIsNotPageAligned) {
+  // The audio adapter begins on a 16 KB boundary, so the vision encoder begins
+  // 112 bytes after it: at a multiple of 16 bytes, but not of the page size.
+  std::string file_data = CreateTestLiteRTLMWithConfigs(
+      "IT", "google/gemma-4-e2b-it",
+      {{.model_type = "tf_lite_audio_adapter", .payload = std::string(112, 0)},
+       {.model_type = "tf_lite_vision_encoder",
+        .payload = CreateMinimalTFLiteModel({256, 280})}});
+  const std::string path =
+      ::testing::TempDir() + "/model_info_test_not_page_aligned.litertlm";
+  std::ofstream(path, std::ios::binary)
+      .write(file_data.data(), file_data.size());
+
+  auto from_path = GetModelInfo(path);
+  ASSERT_OK(from_path);
+  ASSERT_TRUE(from_path->llm_capability.has_value());
+  EXPECT_THAT(from_path->llm_capability->vision_signature_selection,
+              ::testing::Optional(::testing::ElementsAre(256, 280)));
+}
+
 // Size of the TFLite section in ModelInfoLargeSectionTest: over 2 GiB, the most
 // a FlatBuffer can address. Models that large store their weights after the
 // FlatBuffer.

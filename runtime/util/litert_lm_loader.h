@@ -285,14 +285,12 @@ class LitertLmLoader {
 
   absl::Mutex section_buffers_mutex_;
   // The section memory mapped files - stored here to ensure they are not
-  // unmapped while in use. On Windows, these MemoryMappedFiles may contain more
-  // than the current section's data because Windows has a data alignment of
-  // 64KB but the LiteRT LM file has a 16KB alignment.
+  // unmapped while in use.
   ::std::unordered_map<BufferKey, std::unique_ptr<MemoryMappedFile>,
                        BufferKeyHash>
       section_memory_mapped_files_ ABSL_GUARDED_BY(section_buffers_mutex_);
-  // The section buffers. Unlike the section_memory_mapped_files_, these
-  // buffers point to only the data of the each section, even on Windows.
+  // The section buffers. Each one points to the data of its section, in the
+  // section memory mapped file or in the memory mapped model file.
   ::std::unordered_map<BufferKey, litert::BufferRef<uint8_t>, BufferKeyHash>
       section_buffers_ ABSL_GUARDED_BY(section_buffers_mutex_);
 

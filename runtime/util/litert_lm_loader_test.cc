@@ -532,6 +532,65 @@ TEST(LitertLmLoaderTest, ZeroByteSectionTreatedAsAbsent) {
               StatusIs(absl::StatusCode::kNotFound));
 }
 
+// A loader that reads from a ScopedFile maps each section from where the
+// section begins in the file.
+TEST(LitertLmLoaderTest, ScopedFileLoaderMapsSectionsThatAreNotAligned) {
+  const uint64_t alignment = MemoryMappedFile::GetOffsetAlignment();
+  auto test_file_path = std::filesystem::path(::testing::TempDir()) /
+                        "unaligned_sections.litertlm";
+
+  // Neither section begins at a multiple of `alignment`: the first one is in
+  // the first `alignment` bytes of the file, the second one begins 5 bytes
+  // after them.
+  flatbuffers::FlatBufferBuilder builder(1024);
+  auto section1 = schema::CreateSectionObject(
+      builder, /*items=*/0, /*begin_offset=*/200, /*end_offset=*/216,
+      schema::AnySectionDataType_LlmMetadataProto);
+  auto section2 = schema::CreateSectionObject(
+      builder, /*items=*/0, /*begin_offset=*/alignment + 5,
+      /*end_offset=*/alignment + 37,
+      schema::AnySectionDataType_Text2SpeechMetadataProto);
+  auto section_metadata = schema::CreateSectionMetadata(
+      builder, builder.CreateVector(
+                   std::vector<flatbuffers::Offset<schema::SectionObject>>{
+                       section1, section2}));
+  auto metadata = schema::CreateLiteRTLMMetaData(builder, 0, section_metadata);
+  WriteDummyModelFile(test_file_path.string(), metadata, builder);
+
+  // The rest of the file holds bytes that depend on their offset, so that a
+  // section that is read from another offset has other bytes.
+  auto bytes_at = [](uint64_t begin, uint64_t end) {
+    std::string bytes;
+    for (uint64_t offset = begin; offset < end; ++offset) {
+      bytes.push_back(static_cast<char>(offset % 251));
+    }
+    return bytes;
+  };
+  const uint64_t header_end = std::filesystem::file_size(test_file_path);
+  ASSERT_LE(header_end, 200);
+  {
+    std::ofstream file(test_file_path.string(),
+                       std::ios::binary | std::ios::app);
+    const std::string payload = bytes_at(header_end, alignment + 37);
+    file.write(payload.data(), payload.size());
+  }
+
+  ASSERT_OK_AND_ASSIGN(auto model_file,
+                       ScopedFile::Open(test_file_path.string()));
+  ASSERT_OK_AND_ASSIGN(auto loader,
+                       LitertLmLoader::Create(std::move(model_file)));
+
+  ASSERT_OK_AND_ASSIGN(auto section1_buffer,
+                       loader->GetSectionBuffer(BufferKey(
+                           schema::AnySectionDataType_LlmMetadataProto)));
+  EXPECT_EQ(section1_buffer.StrView(), bytes_at(200, 216));
+  ASSERT_OK_AND_ASSIGN(
+      auto section2_buffer,
+      loader->GetSectionBuffer(
+          BufferKey(schema::AnySectionDataType_Text2SpeechMetadataProto)));
+  EXPECT_EQ(section2_buffer.StrView(), bytes_at(alignment + 5, alignment + 37));
+}
+
 TEST(LitertLmLoaderTest, LoadCapabilityText2SpeechMetadataAndNamedSections) {
   auto test_file_path = std::filesystem::path(::testing::TempDir()) /
                         "text2speech_capability_model.litertlm";
