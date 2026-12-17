@@ -119,8 +119,11 @@ cc_library(
         "//support/util:litert_status_util",
         "@litert//litert/cc:litert_layout",
         "@litert//litert/cc:litert_tensor_buffer",
-        "@miniaudio//:miniaudio_headers",
-    ],
+    ] + select({
+    "@platforms//os:ios": ["@miniaudio//:miniaudio_objc"],
+    "@platforms//os:macos": ["@miniaudio//:miniaudio_objc"],
+    "//conditions:default": ["@miniaudio"],
+    }),
 )
 
 cc_test(

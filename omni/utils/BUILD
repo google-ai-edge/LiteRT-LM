@@ -27,8 +27,11 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
-        "@miniaudio//:miniaudio_headers",
-    ],
+    ] + select({
+        "@platforms//os:ios": ["@miniaudio//:miniaudio_objc"],
+        "@platforms//os:macos": ["@miniaudio//:miniaudio_objc"],
+        "//conditions:default": ["@miniaudio"],
+    }),
 )
 
 cc_test(
