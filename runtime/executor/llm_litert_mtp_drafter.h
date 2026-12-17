@@ -40,6 +40,7 @@
 #include "runtime/components/model_resources.h"
 #include "runtime/components/random_state.h"
 #include "runtime/components/sampler.h"
+#include "runtime/executor/litert/state.h"
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_litert_verifier.h"
@@ -203,9 +204,11 @@ class LlmLiteRtMtpDrafter {
     }
   }
 
-  absl::Status PrepareDrafterInputBuffers(
-      int position, absl::flat_hash_map<absl::string_view, TensorBuffer>&
-                        output_kv_cache_buffers);
+  // Fills the inputs of the drafter runs of a round whose pending token follows
+  // `position`, and binds the KV cache of the base model's `state` as the last
+  // run of the base model left it.
+  absl::Status PrepareDrafterInputBuffers(int position,
+                                          const LitertState& state);
 
   absl::Status PrepareDrafterOutputBuffers();
 

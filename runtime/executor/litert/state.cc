@@ -625,6 +625,19 @@ void LitertState::CommitRun() {
   }
 }
 
+absl::StatusOr<TensorBuffer> LitertState::GetCurrentBuffer(
+    absl::string_view tensor_name) const {
+  // The bank that the next run reads is the one that holds the state.
+  const auto& bank = ActiveInputBank();
+  const auto it = bank.find(tensor_name);
+  if (it == bank.end()) {
+    return absl::NotFoundError(
+        absl::StrCat("The state has no tensor ", tensor_name, "."));
+  }
+  LITERT_ASSIGN_OR_RETURN(TensorBuffer buffer, it->second.buffer.Duplicate());
+  return buffer;
+}
+
 absl::Status LitertState::SyncShapes(CompiledModel& compiled_model,
                                      absl::string_view signature_name) {
   for (const auto& [input_name, state_buffer] : bank_1_state_buffers_) {

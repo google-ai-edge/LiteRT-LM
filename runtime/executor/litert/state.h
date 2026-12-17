@@ -161,6 +161,16 @@ class LitertState : public StateInterface {
   // swaps the input and the output buffers; otherwise it does nothing.
   void CommitRun();
 
+  // Returns a handle to the buffer that holds the content of the state tensor
+  // `tensor_name`: what the last committed run wrote. It is for a reader other
+  // than the model's own runs, such as a drafter model that shares the KV
+  // cache; a run takes its buffers from GetStateBuffers(). The handle is not a
+  // copy: fetch it again after the next run or Resize(), which may write over
+  // the buffer or move the state to another one. Returns NotFound for an
+  // unknown tensor.
+  absl::StatusOr<TensorBuffer> GetCurrentBuffer(
+      absl::string_view tensor_name) const;
+
  private:
   struct StateBuffer {
     TensorBuffer buffer;

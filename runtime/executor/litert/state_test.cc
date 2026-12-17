@@ -259,6 +259,106 @@ TEST_F(LitertStateTest, CommitRunKeepsTheBuffersOfAnInplaceState) {
   }
 }
 
+TEST_F(LitertStateTest, GetCurrentBufferFollowsTheCommittedRunsWithPingPong) {
+  ASSERT_NO_FATAL_FAILURE(SetUpKV(kTestStaticModelPath,
+                                  LitertState::AllocationPolicy::kPingPong,
+                                  /*batch_size=*/1));
+  for (uint8_t run_value : {uint8_t{9}, uint8_t{5}}) {
+    SCOPED_TRACE(::testing::Message() << "Run that writes " << int{run_value});
+    // A run writes `run_value` into its output buffers.
+    ASSERT_OK_AND_ASSIGN(
+        auto run,
+        kv_cache_->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+    ASSERT_FALSE(run.output_buffers.empty());
+    for (auto& [_, buffer] : run.output_buffers) {
+      ASSERT_NO_FATAL_FAILURE(FillBuffer(buffer, run_value));
+    }
+    // Until the run is committed, the current buffers are the ones it reads.
+    for (auto& [name, read_buffer] : run.input_buffers) {
+      ASSERT_OK_AND_ASSIGN(TensorBuffer current,
+                           kv_cache_->GetCurrentBuffer(name));
+      EXPECT_EQ(current.Get(), read_buffer.Get()) << name;
+    }
+    kv_cache_->CommitRun();
+    // Then they are the ones that it wrote, however often they are asked for.
+    for (int i = 0; i < 2; ++i) {
+      for (auto& [name, written_buffer] : run.output_buffers) {
+        ASSERT_OK_AND_ASSIGN(TensorBuffer current,
+                             kv_cache_->GetCurrentBuffer(name));
+        EXPECT_EQ(current.Get(), written_buffer.Get()) << name;
+        ASSERT_NO_FATAL_FAILURE(ExpectBufferFilledWith(current, run_value))
+            << name;
+      }
+    }
+  }
+}
+
+TEST_F(LitertStateTest, GetCurrentBufferDoesNotChangeTheBuffersOfTheNextRun) {
+  ASSERT_NO_FATAL_FAILURE(SetUpKV(kTestStaticModelPath,
+                                  LitertState::AllocationPolicy::kPingPong,
+                                  /*batch_size=*/1));
+  ASSERT_OK_AND_ASSIGN(auto run, kv_cache_->GetStateBuffers(
+                                     *compiled_model_, kDecodeSignatureRunner));
+  kv_cache_->CommitRun();
+  absl::flat_hash_map<std::string, LiteRtTensorBuffer> current_buffers;
+  for (auto& [name, _] : run.output_buffers) {
+    ASSERT_OK_AND_ASSIGN(TensorBuffer current,
+                         kv_cache_->GetCurrentBuffer(name));
+    current_buffers[name] = current.Get();
+  }
+
+  // The next run reads the current buffers and writes the other ones.
+  ASSERT_OK_AND_ASSIGN(
+      auto next_run,
+      kv_cache_->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+  ASSERT_EQ(next_run.input_buffers.size(), current_buffers.size());
+  for (auto& [name, buffer] : next_run.input_buffers) {
+    EXPECT_EQ(buffer.Get(), current_buffers.at(name)) << name;
+    EXPECT_NE(next_run.output_buffers.at(name).Get(), current_buffers.at(name))
+        << name;
+  }
+}
+
+TEST_F(LitertStateTest, GetCurrentBufferReturnsTheOnlyBufferInPlace) {
+  ASSERT_NO_FATAL_FAILURE(SetUpKV(kTestStaticModelPath,
+                                  LitertState::AllocationPolicy::kInplace,
+                                  /*batch_size=*/1));
+  ASSERT_OK_AND_ASSIGN(auto run, kv_cache_->GetStateBuffers(
+                                     *compiled_model_, kDecodeSignatureRunner));
+  ASSERT_FALSE(run.output_buffers.empty());
+  for (auto& [name, buffer] : run.output_buffers) {
+    ASSERT_OK_AND_ASSIGN(TensorBuffer current,
+                         kv_cache_->GetCurrentBuffer(name));
+    EXPECT_EQ(current.Get(), buffer.Get()) << name;
+    EXPECT_EQ(current.Get(), run.input_buffers.at(name).Get()) << name;
+  }
+}
+
+TEST_F(LitertStateTest, GetCurrentBufferReturnsTheOnlyBufferGpuInPlace) {
+  ASSERT_NO_FATAL_FAILURE(SetUpKV(
+      kTestStaticModelPath, LitertState::AllocationPolicy::kGpuOptimizedInplace,
+      /*batch_size=*/1));
+  ASSERT_OK_AND_ASSIGN(auto run, kv_cache_->GetStateBuffers(
+                                     *compiled_model_, kDecodeSignatureRunner));
+  ASSERT_FALSE(run.output_buffers.empty());
+  // A decode run binds the state as its outputs only, so its inputs can't tell
+  // where the state is.
+  for (auto& [name, buffer] : run.output_buffers) {
+    EXPECT_FALSE(run.input_buffers.contains(name)) << name;
+    ASSERT_OK_AND_ASSIGN(TensorBuffer current,
+                         kv_cache_->GetCurrentBuffer(name));
+    EXPECT_EQ(current.Get(), buffer.Get()) << name;
+  }
+}
+
+TEST_F(LitertStateTest, GetCurrentBufferFailsForAnUnknownTensor) {
+  ASSERT_NO_FATAL_FAILURE(SetUpKV(kTestStaticModelPath,
+                                  LitertState::AllocationPolicy::kInplace,
+                                  /*batch_size=*/1));
+  EXPECT_THAT(kv_cache_->GetCurrentBuffer("not_a_state_tensor"),
+              StatusIs(absl::StatusCode::kNotFound));
+}
+
 TEST_F(LitertStateTest, CopyContentsFromKeepsExistingBuffers) {
   ASSERT_NO_FATAL_FAILURE(SetUpKV(kTestStaticModelPath,
                                   LitertState::AllocationPolicy::kInplace,

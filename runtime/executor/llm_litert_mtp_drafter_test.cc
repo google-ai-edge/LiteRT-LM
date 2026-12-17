@@ -32,27 +32,33 @@
 #include <gtest/gtest.h>
 #include "absl/memory/memory.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_common.h"  // from @litert
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/test/matchers.h"  // from @litert
 #include "runtime/components/embedding_lookup/embedding_lookup_manager.h"
 #include "runtime/components/model_resources.h"
 #include "runtime/executor/executor_settings_base.h"
+#include "runtime/executor/litert/state.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_litert_verifier.h"
 #include "runtime/proto/llm_metadata.pb.h"
+#include "runtime/util/convert_tensor_buffer.h"
 #include "runtime/util/scoped_file.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 
 namespace litert::lm {
 namespace {
 
+using ::testing::ElementsAreArray;
 using ::testing::status::StatusIs;
 
 class TfLiteModelResources : public ModelResources {
@@ -448,6 +454,158 @@ TEST(LlmLiteRtMtpDrafterTest, LenientAcceptanceSamplesFromMixture) {
   const std::vector<double> target(p.begin(), p.end());
   EXPECT_GT(ChiSquared(counts, target, kTrials), 18.47);
 }
+
+// The fake MTP models of runtime/testdata: the base model, whose verify
+// signature returns activations, and a drafter that drafts the tokens that the
+// base model decodes next if it is given the right activation, position,
+// attention mask and KV cache; see generate_checksum_fake_lm.py.
+std::string FakeLmModelPath(absl::string_view file_name) {
+  return (std::filesystem::path(::testing::SrcDir()) /
+          "litert_lm/runtime/testdata" /
+          std::string(file_name))
+      .string();
+}
+
+// Returns the token that the fake LM predicts after `context`.
+int FakeLmNextToken(absl::Span<const int> context) {
+  int sum = 0;
+  for (int token : context) {
+    sum += token;
+  }
+  return (sum + static_cast<int>(context.size()) - 1) % 32;
+}
+
+// Runs rounds of a fake MTP drafter on the fake MTP base model, whose KV cache
+// has the allocation policy of the test.
+class FakeLmMtpDrafterTest
+    : public ::testing::TestWithParam<LitertState::AllocationPolicy> {
+ protected:
+  // The number of tokens that the fake drafter drafts per round.
+  static constexpr int kNumDrafts = 3;
+
+  void SetUp() override {
+    const std::string base_model_path =
+        FakeLmModelPath("checksum_fake_lm_mtp.tflite");
+    LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+    env_ = std::make_unique<Environment>(std::move(env));
+    LITERT_ASSERT_OK_AND_ASSIGN(auto base_model_desc,
+                                Model::CreateFromFile(base_model_path));
+    base_model_desc_ = std::make_unique<Model>(std::move(base_model_desc));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto base_model,
+        CompiledModel::Create(*env_, base_model_path, HwAccelerators::kCpu));
+    base_model_ = std::make_unique<CompiledModel>(std::move(base_model));
+    LITERT_ASSERT_OK_AND_ASSIGN(auto embedder,
+                                Model::CreateFromFile(FakeLmModelPath(
+                                    "checksum_fake_lm_embedder.tflite")));
+    embedder_ = std::make_unique<Model>(std::move(embedder));
+    ASSERT_OK_AND_ASSIGN(
+        embedding_lookup_,
+        EmbeddingLookupManager::Create(*env_, embedder_.get(),
+                                       /*fully_supports_multi_modal=*/false));
+    ASSERT_OK_AND_ASSIGN(
+        state_, LitertState::Create(*env_, *base_model_, "prefill_8",
+                                    /*executor_metadata=*/nullptr, GetParam(),
+                                    /*batch_size=*/1));
+
+    ASSERT_OK_AND_ASSIGN(auto model_assets,
+                         ModelAssets::Create(base_model_path));
+    ASSERT_OK_AND_ASSIGN(auto settings, LlmExecutorSettings::CreateDefault(
+                                            model_assets, Backend::CPU));
+    settings_ = std::make_unique<LlmExecutorSettings>(std::move(settings));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto drafter_model,
+        CompiledModel::Create(
+            *env_, FakeLmModelPath("checksum_fake_lm_mtp_drafter.tflite"),
+            HwAccelerators::kCpu));
+    ASSERT_OK_AND_ASSIGN(
+        drafter_, LlmLiteRtMtpDrafter::Create(
+                      *env_, std::move(drafter_model), *settings_, *base_model_,
+                      *base_model_desc_, *embedding_lookup_));
+  }
+
+  // Processes the tokens of `context`, at most as many as a verify pass takes,
+  // like decode steps would. Appends the token that the base model samples
+  // after them, and returns the activation that goes with that token.
+  absl::StatusOr<TensorBuffer> ProcessContext(std::vector<int>& context) {
+    ABSL_ASSIGN_OR_RETURN(
+        auto verifier,
+        LlmLiteRtVerifier::Create(*env_, *base_model_, "verify", *settings_,
+                                  embedding_lookup_.get(),
+                                  /*per_layer_embedding_lookup=*/nullptr));
+    ABSL_ASSIGN_OR_RETURN(
+        auto state_buffers,
+        state_->GetStateBuffers(*base_model_, verifier->signature_key()));
+    ABSL_RETURN_IF_ERROR(verifier->Run(/*position=*/0, context, state_buffers));
+    state_->CommitRun();
+    ABSL_ASSIGN_OR_RETURN(
+        std::vector<int> row_tokens,
+        verifier->MaskAndSample(/*masks=*/{}, /*rng=*/nullptr));
+    ABSL_ASSIGN_OR_RETURN(TensorBuffer * row_activations,
+                          verifier->GetOutputBuffer("activations"));
+    LITERT_ASSIGN_OR_RETURN(auto activations,
+                            CopyFromTensorBuffer<float>(*row_activations));
+    const int activation_size = activations.size() / verifier->width();
+    const int last_row = context.size() - 1;
+    context.push_back(row_tokens[last_row]);
+    LITERT_ASSIGN_OR_RETURN(
+        TensorBuffer activation,
+        CopyToTensorBuffer<float>(
+            absl::MakeConstSpan(activations)
+                .subspan(last_row * activation_size, activation_size),
+            {1, 1, activation_size}));
+    return activation;
+  }
+
+  std::unique_ptr<Environment> env_;
+  std::unique_ptr<Model> base_model_desc_;
+  std::unique_ptr<CompiledModel> base_model_;
+  std::unique_ptr<Model> embedder_;
+  std::unique_ptr<EmbeddingLookupManager> embedding_lookup_;
+  std::unique_ptr<LitertState> state_;
+  std::unique_ptr<LlmExecutorSettings> settings_;
+  std::unique_ptr<LlmLiteRtMtpDrafter> drafter_;
+};
+
+// The drafter reads the KV cache of the base model. With every allocation
+// policy it has to read the cache as the last run left it.
+TEST_P(FakeLmMtpDrafterTest, RoundsAcceptAllTheDrafts) {
+  std::vector<int> context = {3, 1, 4, 1};
+  ASSERT_OK_AND_ASSIGN(TensorBuffer activation, ProcessContext(context));
+  ASSERT_EQ(
+      context.back(),
+      FakeLmNextToken(absl::MakeConstSpan(context).first(context.size() - 1)));
+
+  // The first round takes the activation that came with the pending token.
+  // The later ones continue from the verify pass of the round before.
+  std::optional<TensorBuffer> round_activation = std::move(activation);
+  for (int round = 0; round < 6; ++round) {
+    SCOPED_TRACE(::testing::Message() << "Round " << round);
+    const int position = context.size() - 1;
+    ASSERT_OK_AND_ASSIGN(
+        auto output_tokens,
+        drafter_->Draft(position, context.back(), std::move(round_activation),
+                        *state_, /*random_state=*/nullptr));
+    round_activation.reset();
+    std::vector<int> expected_tokens;
+    for (int i = 0; i < kNumDrafts + 1; ++i) {
+      context.push_back(FakeLmNextToken(context));
+      expected_tokens.push_back(context.back());
+    }
+    ASSERT_EQ(output_tokens.size(), 1);
+    ASSERT_THAT(output_tokens[0], ElementsAreArray(expected_tokens));
+    EXPECT_EQ(drafter_->last_round_stats().accepted_tokens, kNumDrafts);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    AllocationPolicies, FakeLmMtpDrafterTest,
+    ::testing::Values(LitertState::AllocationPolicy::kInplace,
+                      LitertState::AllocationPolicy::kPingPong),
+    [](const ::testing::TestParamInfo<LitertState::AllocationPolicy>& info) {
+      return info.param == LitertState::AllocationPolicy::kInplace ? "Inplace"
+                                                                   : "PingPong";
+    });
 
 }  // namespace
 }  // namespace litert::lm

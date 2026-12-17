@@ -402,14 +402,12 @@ absl::Status LlmLiteRtMtpDrafter::SetLenience(float lenience) {
 }
 
 absl::Status LlmLiteRtMtpDrafter::PrepareDrafterInputBuffers(
-    int position, absl::flat_hash_map<absl::string_view, TensorBuffer>&
-                      output_kv_cache_buffers) {
+    int position, const LitertState& state) {
   for (const auto& kv_cache_input_name : kv_cache_input_names_) {
-    LITERT_ASSIGN_OR_RETURN(
-        auto kv_cache_buffer_dup,
-        output_kv_cache_buffers.at(kv_cache_input_name).Duplicate());
-    active_drafter_input_buffers_.insert_or_assign(
-        kv_cache_input_name, std::move(kv_cache_buffer_dup));
+    ABSL_ASSIGN_OR_RETURN(TensorBuffer kv_cache_buffer,
+                          state.GetCurrentBuffer(kv_cache_input_name));
+    active_drafter_input_buffers_.insert_or_assign(kv_cache_input_name,
+                                                   std::move(kv_cache_buffer));
   }
   LITERT_RETURN_IF_ERROR(
       active_drafter_input_buffers_["input_pos"].Write<int32_t>(
@@ -543,12 +541,9 @@ absl::StatusOr<std::vector<std::vector<int>>> LlmLiteRtMtpDrafter::Draft(
   }
   auto* litert_state = dynamic_cast<LitertState*>(&state);
   RET_CHECK(litert_state != nullptr);
-  LITERT_ASSIGN_OR_RETURN(
-      auto state_buffers,
-      litert_state->GetStateBuffers(base_model_, verifier_->signature_key()));
 
-  ABSL_RETURN_IF_ERROR(
-      PrepareDrafterInputBuffers(position - 1, state_buffers.output_buffers));
+  // The drafter reads the KV cache as the last run of the base model left it.
+  ABSL_RETURN_IF_ERROR(PrepareDrafterInputBuffers(position - 1, *litert_state));
 
   // The constraint states along the drafted tokens, which give the masks of
   // the drafting steps and of the verify pass. Like a decode step, the round
@@ -572,6 +567,9 @@ absl::StatusOr<std::vector<std::vector<int>>> LlmLiteRtMtpDrafter::Draft(
       RunDraftingLoop(token_id, activations, constraint_states_ptr));
   const absl::Duration drafting_time = absl::Now() - draft_start;
 
+  LITERT_ASSIGN_OR_RETURN(
+      auto state_buffers,
+      litert_state->GetStateBuffers(base_model_, verifier_->signature_key()));
   const absl::Time verify_start = absl::Now();
   ABSL_ASSIGN_OR_RETURN(
       VerifyPassResult pass,
