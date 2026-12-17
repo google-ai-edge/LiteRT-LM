@@ -238,6 +238,8 @@ struct TFLiteSectionConfig {
   // this, and a file written from the data must be extended to the section's
   // end.
   uint64_t size = 0;
+  std::vector<std::pair<std::string, bool>> extra_bool_items = {};
+  std::vector<std::pair<std::string, std::string>> extra_string_items = {};
 };
 
 std::string CreateTestLiteRTLMWithConfigs(
@@ -309,6 +311,12 @@ std::string CreateTestLiteRTLMWithConfigs(
     }
     if (!config.soc_name.empty()) {
       items.push_back(CreateKeyValuePair(builder, "soc_name", config.soc_name));
+    }
+    for (const auto& [key, val] : config.extra_bool_items) {
+      items.push_back(CreateKeyValuePair(builder, key, val));
+    }
+    for (const auto& [key, val] : config.extra_string_items) {
+      items.push_back(CreateKeyValuePair(builder, key, val));
     }
 
     std::string payload = config.payload;
@@ -1040,6 +1048,114 @@ TEST(ModelInfoFileTest, GetModelInfo_ArtisanNpuModel_NotDynamicContext) {
   ASSERT_TRUE(result_or->llm_capability.has_value());
   EXPECT_EQ(result_or->llm_capability->max_context_tokens, 8192);
   EXPECT_FALSE(result_or->llm_capability->is_dynamic_context);
+}
+
+TEST(ModelInfoFileTest,
+     GetModelInfo_ArtisanGpuModel_SupportsSpeculativeDecodingBoolMetadata) {
+  {
+    std::string file_data = CreateTestLiteRTLMWithConfigs(
+        /*model_class=*/"", /*tf_hub_model_id=*/"",
+        {TFLiteSectionConfig{
+            .model_type = "tf_lite_artisan_text_decoder",
+            .backend_constraint = "gpu_artisan",
+            .payload = "main_payload",
+        }});
+    std::istringstream stream(file_data, std::ios::binary);
+    auto model_info = GetModelInfo(stream);
+    ASSERT_OK(model_info);
+    ASSERT_TRUE(model_info->llm_capability.has_value());
+    EXPECT_FALSE(model_info->llm_capability->supports_speculative_decoding);
+  }
+
+  {
+    std::string file_data = CreateTestLiteRTLMWithConfigs(
+        /*model_class=*/"", /*tf_hub_model_id=*/"",
+        {TFLiteSectionConfig{
+            .model_type = "tf_lite_artisan_text_decoder",
+            .backend_constraint = "gpu_artisan",
+            .payload = "main_payload",
+            .extra_bool_items = {{"supports_speculative_decoding", true}},
+        }});
+    std::istringstream stream(file_data, std::ios::binary);
+    auto model_info = GetModelInfo(stream);
+    ASSERT_OK(model_info);
+    ASSERT_TRUE(model_info->llm_capability.has_value());
+    EXPECT_TRUE(model_info->llm_capability->supports_speculative_decoding);
+  }
+
+  {
+    std::string file_data = CreateTestLiteRTLMWithConfigs(
+        /*model_class=*/"", /*tf_hub_model_id=*/"",
+        {TFLiteSectionConfig{
+            .model_type = "tf_lite_artisan_text_decoder",
+            .backend_constraint = "gpu_artisan",
+            .payload = "main_payload",
+            .extra_bool_items = {{"supports_speculative_decoding", false}},
+        }});
+    std::istringstream stream(file_data, std::ios::binary);
+    auto model_info = GetModelInfo(stream);
+    ASSERT_OK(model_info);
+    ASSERT_TRUE(model_info->llm_capability.has_value());
+    EXPECT_FALSE(model_info->llm_capability->supports_speculative_decoding);
+  }
+}
+
+TEST(ModelInfoFileTest,
+     GetModelInfo_ArtisanGpuModel_SupportsSpeculativeDecodingStringMetadata) {
+  {
+    std::string file_data = CreateTestLiteRTLMWithConfigs(
+        /*model_class=*/"", /*tf_hub_model_id=*/"",
+        {TFLiteSectionConfig{
+            .model_type = "tf_lite_artisan_text_decoder",
+            .backend_constraint = "gpu_artisan",
+            .payload = "main_payload",
+            .extra_string_items = {{"supports_speculative_decoding", "TRUE"}},
+        }});
+    std::istringstream stream(file_data, std::ios::binary);
+    auto model_info = GetModelInfo(stream);
+    ASSERT_OK(model_info);
+    ASSERT_TRUE(model_info->llm_capability.has_value());
+    EXPECT_TRUE(model_info->llm_capability->supports_speculative_decoding);
+  }
+
+  {
+    std::string file_data = CreateTestLiteRTLMWithConfigs(
+        /*model_class=*/"", /*tf_hub_model_id=*/"",
+        {TFLiteSectionConfig{
+            .model_type = "tf_lite_artisan_text_decoder",
+            .backend_constraint = "gpu_artisan",
+            .payload = "main_payload",
+            .extra_string_items = {{"supports_speculative_decoding", "false"}},
+        }});
+    std::istringstream stream(file_data, std::ios::binary);
+    auto model_info = GetModelInfo(stream);
+    ASSERT_OK(model_info);
+    ASSERT_TRUE(model_info->llm_capability.has_value());
+    EXPECT_FALSE(model_info->llm_capability->supports_speculative_decoding);
+  }
+}
+
+TEST(ModelInfoFileTest,
+     GetModelInfo_NonMainSection_SupportsSpeculativeDecodingIgnored) {
+  std::string file_data = CreateTestLiteRTLMWithConfigs(
+      /*model_class=*/"", /*tf_hub_model_id=*/"",
+      {
+          TFLiteSectionConfig{
+              .model_type = "tf_lite_artisan_text_decoder",
+              .backend_constraint = "gpu_artisan",
+              .payload = "main_payload",
+          },
+          TFLiteSectionConfig{
+              .model_type = "tf_lite_vision_encoder",
+              .backend_constraint = "gpu",
+              .extra_bool_items = {{"supports_speculative_decoding", true}},
+          },
+      });
+  std::istringstream stream(file_data, std::ios::binary);
+  auto model_info = GetModelInfo(stream);
+  ASSERT_OK(model_info);
+  ASSERT_TRUE(model_info->llm_capability.has_value());
+  EXPECT_FALSE(model_info->llm_capability->supports_speculative_decoding);
 }
 
 TEST(ModelInfoFileTest, GetModelInfo_BackendConstraintPreference) {

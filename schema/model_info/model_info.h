@@ -121,8 +121,9 @@ struct LlmInferenceCapability {
   // Whether the model supports thinking / internal reasoning steps.
   bool supports_thinking = false;
 
-  // Whether the model supports speculative decoding (requires an auxiliary
-  // drafter).
+  // Whether the model supports speculative decoding (either via an auxiliary
+  // drafter section or via an embedded drafter declared in the main LLM
+  // section metadata).
   bool supports_speculative_decoding = false;
 
   // Whether the model supports draft verification (requires a `verify`

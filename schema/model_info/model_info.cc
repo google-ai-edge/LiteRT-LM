@@ -738,12 +738,23 @@ absl::StatusOr<DiscoveredSections> DiscoverSections(
     std::string model_type;
     std::string backend_constraint;
     std::string section_soc_name;
+    bool section_supports_speculative_decoding = false;
 
     if (const auto* items = section->items()) {
       for (size_t j = 0; j < items->size(); ++j) {
         const KeyValuePair* item = items->Get(j);
         if (item == nullptr || item->key() == nullptr) continue;
         absl::string_view key = item->key()->string_view();
+        if (key == "supports_speculative_decoding") {
+          if (const auto* bool_val = item->value_as_Bool()) {
+            section_supports_speculative_decoding = bool_val->value();
+          } else if (const auto* str_val = item->value_as_StringValue();
+                     str_val != nullptr && str_val->value() != nullptr) {
+            section_supports_speculative_decoding =
+                absl::EqualsIgnoreCase(str_val->value()->string_view(), "true");
+          }
+          continue;
+        }
         const auto* value = item->value_as_StringValue();
         if (value == nullptr || value->value() == nullptr) continue;
         absl::string_view val = value->value()->string_view();
@@ -788,6 +799,9 @@ absl::StatusOr<DiscoveredSections> DiscoverSections(
         found_main_tflite = true;
         if (model_type == "tf_lite_artisan_text_decoder") {
           sections.has_artisan_text_decoder = true;
+        }
+        if (section_supports_speculative_decoding) {
+          sections.has_speculative_decoding = true;
         }
         break;
       case SectionKind::kTextEncoder:
