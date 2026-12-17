@@ -100,7 +100,7 @@ if(NOT TARGET mldrift_serialization_gen)
   FetchContent_Declare(
       ml_drift
       GIT_REPOSITORY https://github.com/google-ai-edge/ml-drift.git
-      GIT_TAG 76492bb9412030ec93cc5b607df26ab5cf787490
+      GIT_TAG 22c0ba79714537e735efaa5cbb79589f066d5c95
   )
   FetchContent_GetProperties(ml_drift)
   if(NOT ml_drift_POPULATED)

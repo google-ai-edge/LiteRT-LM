@@ -2,10 +2,10 @@
 
 workspace(name = "litert_lm")
 
-# UPDATED = 2026-12-14
-LITERT_REF = "5d111371db1d24a5be7c32b9497f26e39cfedf31"
+# UPDATED = 2026-12-16
+LITERT_REF = "ec98b8ba350156d6333224a180715ace1638f64a"
 
-LITERT_SHA256 = "e11d5c7d5057bbccd964de0143fa02c741663b1b277b8fc6cfd5f925db728569"
+LITERT_SHA256 = "664df0d516ab4ed3f15b533eb99ee663164b8e187174d879cc200c307d5f38dc"
 
 TENSORFLOW_REF = "2b1a2b68725aa6363c5d6c31ab131eb489a9e124"
 
@@ -30,11 +30,11 @@ http_archive(
     name = "XNNPACK",
     patch_args = ["-p1"],
     patches = ["@//third_party/xnnpack:windows_arm64.patch"],
-    sha256 = "3dd175888ce02e283673d483e7458790ca258148f0c2558b1a7f1fc6cb8da83c",
-    strip_prefix = "XNNPACK-edecd8af5e45bde84a36fa8220c80d6878824de2",
+    sha256 = "0624bd9f4546f9cceb6aea8bb90079dcac0a00cad2610725a68847aa5d907cec",
+    strip_prefix = "XNNPACK-3d9b1d60035b59d6808abe82ca1ae5bfc05df5a0",
     urls = [
-        "https://storage.googleapis.com/mirror.tensorflow.org/github.com/google/XNNPACK/archive/edecd8af5e45bde84a36fa8220c80d6878824de2.zip",
-        "https://github.com/google/XNNPACK/archive/edecd8af5e45bde84a36fa8220c80d6878824de2.zip",
+        "https://storage.googleapis.com/mirror.tensorflow.org/github.com/google/XNNPACK/archive/3d9b1d60035b59d6808abe82ca1ae5bfc05df5a0.zip",
+        "https://github.com/google/XNNPACK/archive/3d9b1d60035b59d6808abe82ca1ae5bfc05df5a0.zip",
     ],
 )
 
@@ -43,11 +43,11 @@ http_archive(
     name = "cpuinfo",
     patch_args = ["-p1"],
     patches = ["@litert//third_party/cpuinfo:cpuinfo_windows_arm64_msvc.patch"],
-    sha256 = "1cffb88e4b6cbb59eb67253cc0b1365e8d907afabd90b012299df780961d3b11",
-    strip_prefix = "cpuinfo-731932997e55e84900e6f95aefb6edd167b0edcc",
+    sha256 = "60f758240032413a31d288e7c76e8a3a81e869c8d6ce05869ad799b33e7b0a63",
+    strip_prefix = "cpuinfo-783a616b2197d7e48d6507210d1d0009fbf1f590",
     urls = [
-        "https://storage.googleapis.com/mirror.tensorflow.org/github.com/pytorch/cpuinfo/archive/731932997e55e84900e6f95aefb6edd167b0edcc.zip",
-        "https://github.com/pytorch/cpuinfo/archive/731932997e55e84900e6f95aefb6edd167b0edcc.zip",
+        "https://storage.googleapis.com/mirror.tensorflow.org/github.com/pytorch/cpuinfo/archive/783a616b2197d7e48d6507210d1d0009fbf1f590.zip",
+        "https://github.com/pytorch/cpuinfo/archive/783a616b2197d7e48d6507210d1d0009fbf1f590.zip",
     ],
 )
 
