@@ -1085,11 +1085,15 @@ private func streamCallback(
         throw LiteRTLMError.conversation(.invalidJson("Invalid JSON chunk"))
       }
 
-      if let toolCalls = jsonObject["tool_calls"] as? [[String: Any]] {
-        context.pendingToolCalls.append(contentsOf: toolCalls)
+      var shouldYield = jsonObject["content"] != nil || jsonObject["channels"] != nil
+      if let toolCalls = jsonObject["tool_calls"] as? [[String: Any]], !toolCalls.isEmpty {
+        if context.conversation?.automaticToolCalling == false {
+          shouldYield = true
+        } else {
+          context.pendingToolCalls.append(contentsOf: toolCalls)
+        }
       }
-
-      if jsonObject["content"] != nil || jsonObject["channels"] != nil {
+      if shouldYield {
         let message = try Conversation.jsonToMessage(responseString)
         context.continuation.yield(message)
       }
@@ -1104,17 +1108,6 @@ private func streamCallback(
 
   if isFinal {
     if !context.pendingToolCalls.isEmpty {
-      // The caller runs the tools itself: hand the calls over as the last
-      // message of the stream, as `sendMessage` returns them, and stop.
-      if context.conversation?.automaticToolCalling == false {
-        let toolCalls = Conversation.toolCalls(from: context.pendingToolCalls)
-        context.pendingToolCalls = []
-        if !toolCalls.isEmpty {
-          context.continuation.yield(Message(contents: [], role: .model, toolCalls: toolCalls))
-        }
-        endStream(context, userData)
-        return
-      }
       if context.toolCallCount >= recurringToolCallLimit {
         let error = context.nativeHandle.wasCancelled
           ? cancelledStreamError

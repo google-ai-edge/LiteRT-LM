@@ -1433,7 +1433,7 @@ class ConversationTests: XCTestCase {
     try await assertNextConversationAnswers(on: localEngine)
   }
 
-  func testStreamHandsToolCallsToCallerWithoutAutomaticToolCalling() async throws {
+  private func makeFakeGemma4Engine() async throws -> Engine {
     // swift-format-ignore
     let modelResource =
       "runtime/testdata/fake_gemma4.litertlm"
@@ -1445,23 +1445,23 @@ class ConversationTests: XCTestCase {
       )
     )
     try await localEngine.initialize()
-    let toolCall = ToolCall(name: CountingTool.name, id: "", arguments: [:])
+    return localEngine
+  }
+
+  func testStreamHandsToolCallsToCallerWithoutAutomaticToolCalling() async throws {
+    let localEngine = try await makeFakeGemma4Engine()
     let conversation = try await localEngine.createConversation(
       with: ConversationConfig(
-        initialMessages: [
-          Message("Hello"),
-          Message(contents: [], role: .model, toolCalls: [toolCall]),
-        ],
         tools: [CountingTool()],
         automaticToolCalling: false,
         enableResponseFormat: true))
     defer { withExtendedLifetime(conversation) {} }
     let receipt = try ToolReceipt()
 
-    // With automatic tool calling off, the stream hands the model's tool call to the caller
-    // as its last message and ends.
+    // With automatic tool calling off, the stream yields the model's tool calls to the caller,
+    // emits the end-of-turn message with `finishReason`, and finishes without running the tool.
     let stream = conversation.sendMessageStream(
-      Message(contents: [.toolResponse(name: CountingTool.name, response: "done")], role: .tool),
+      Message("Hello"),
       responseFormat: receipt.format)
     var messages: [Message] = []
     for try await message in stream {
@@ -1470,8 +1470,140 @@ class ConversationTests: XCTestCase {
 
     let toolCalls = messages.flatMap(\.toolCalls)
     XCTAssertEqual(toolCalls.map(\.name), [CountingTool.name])
+    XCTAssertEqual(toolCalls.first?.arguments["receipt"] as? String, receipt.id.uuidString)
     XCTAssertEqual(try receipt.runs, 0)
+    XCTAssertTrue(messages.dropLast().allSatisfy { $0.finishReason == nil })
+    let endOfTurn = try XCTUnwrap(messages.last)
+    XCTAssertTrue(endOfTurn.contents.isEmpty)
+    XCTAssertTrue(endOfTurn.toolCalls.isEmpty)
+    XCTAssertEqual(endOfTurn.role, .model)
+    XCTAssertNotNil(endOfTurn.finishReason)
+    XCTAssertTrue(conversation.isAlive)
     try await assertNextConversationAnswers(on: localEngine)
+  }
+
+  func testStreamWithTextAndToolCallWithoutAutomaticToolCalling() async throws {
+    let localEngine = try await makeFakeGemma4Engine()
+    let conversation = try await localEngine.createConversation(
+      with: ConversationConfig(
+        tools: [CountingTool()],
+        automaticToolCalling: false,
+        enableResponseFormat: true))
+    defer { withExtendedLifetime(conversation) {} }
+    let receipt = try ToolReceipt()
+
+    // Emit text before the tool call; each tool call must be yielded once (never duplicated)
+    // and followed by the content-less end-of-turn message.
+    let stream = conversation.sendMessageStream(
+      Message("Hello"),
+      responseFormat: .regex(
+        pattern:
+          #"Checking\.<\|tool_call>call:counting\{receipt:<\|"\|>\#(receipt.id.uuidString)<\|"\|>\}<tool_call\|>"#
+      ))
+    var messages: [Message] = []
+    for try await message in stream {
+      messages.append(message)
+    }
+
+    XCTAssertEqual(messages.map(\.toString).joined(), "Checking.")
+    let toolCalls = messages.flatMap(\.toolCalls)
+    XCTAssertEqual(toolCalls.count, 1)
+    XCTAssertEqual(toolCalls.first?.name, CountingTool.name)
+    XCTAssertEqual(toolCalls.first?.arguments["receipt"] as? String, receipt.id.uuidString)
+    XCTAssertEqual(try receipt.runs, 0)
+    XCTAssertTrue(messages.dropLast().allSatisfy { $0.finishReason == nil })
+    let endOfTurn = try XCTUnwrap(messages.last)
+    XCTAssertTrue(endOfTurn.contents.isEmpty)
+    XCTAssertTrue(endOfTurn.toolCalls.isEmpty)
+    XCTAssertEqual(endOfTurn.role, .model)
+    XCTAssertNotNil(endOfTurn.finishReason)
+  }
+
+  func testStreamWithMultipleToolCallsWithoutAutomaticToolCalling() async throws {
+    let localEngine = try await makeFakeGemma4Engine()
+    let conversation = try await localEngine.createConversation(
+      with: ConversationConfig(
+        tools: [CountingTool()],
+        automaticToolCalling: false,
+        enableResponseFormat: true))
+    defer { withExtendedLifetime(conversation) {} }
+
+    // If `CountingTool` were invoked automatically, non-UUID receipts would throw.
+    let stream = conversation.sendMessageStream(
+      Message("Hello"),
+      responseFormat: .regex(
+        pattern:
+          #"<\|tool_call>call:counting\{receipt:<\|"\|>first<\|"\|>\}<tool_call\|><\|tool_call>call:counting\{receipt:<\|"\|>second<\|"\|>\}<tool_call\|>"#
+      ))
+    var messages: [Message] = []
+    for try await message in stream {
+      messages.append(message)
+    }
+
+    let toolCalls = messages.flatMap(\.toolCalls)
+    XCTAssertEqual(toolCalls.map(\.name), [CountingTool.name, CountingTool.name])
+    XCTAssertEqual(
+      toolCalls.compactMap { $0.arguments["receipt"] as? String }, ["first", "second"])
+    XCTAssertTrue(messages.dropLast().allSatisfy { $0.finishReason == nil })
+    let endOfTurn = try XCTUnwrap(messages.last)
+    XCTAssertTrue(endOfTurn.contents.isEmpty)
+    XCTAssertTrue(endOfTurn.toolCalls.isEmpty)
+    XCTAssertEqual(endOfTurn.role, .model)
+    XCTAssertNotNil(endOfTurn.finishReason)
+  }
+
+  func testSendMessageHandsToolCallsToCallerWithoutAutomaticToolCalling() async throws {
+    let localEngine = try await makeFakeGemma4Engine()
+    let conversation = try await localEngine.createConversation(
+      with: ConversationConfig(
+        tools: [CountingTool()],
+        automaticToolCalling: false,
+        enableResponseFormat: true))
+    defer { withExtendedLifetime(conversation) {} }
+    let receipt = try ToolReceipt()
+
+    let response = try await conversation.sendMessage(
+      Message("Hello"),
+      responseFormat: receipt.format)
+
+    XCTAssertEqual(response.toolCalls.map(\.name), [CountingTool.name])
+    XCTAssertEqual(
+      response.toolCalls.first?.arguments["receipt"] as? String, receipt.id.uuidString)
+    XCTAssertEqual(try receipt.runs, 0)
+    XCTAssertNotNil(response.finishReason)
+  }
+
+  func testClonedConversationPreservesAutomaticToolCallingFalseInStream() async throws {
+    let localEngine = try await makeFakeGemma4Engine()
+    let conversation = try await localEngine.createConversation(
+      with: ConversationConfig(
+        tools: [CountingTool()],
+        automaticToolCalling: false,
+        enableResponseFormat: true))
+    let cloned = try conversation.clone()
+    defer {
+      withExtendedLifetime(conversation) {}
+      withExtendedLifetime(cloned) {}
+    }
+    let receipt = try ToolReceipt()
+
+    var messages: [Message] = []
+    for try await message in cloned.sendMessageStream(
+      Message("Hello"),
+      responseFormat: receipt.format)
+    {
+      messages.append(message)
+    }
+
+    let toolCalls = messages.flatMap(\.toolCalls)
+    XCTAssertEqual(toolCalls.map(\.name), [CountingTool.name])
+    XCTAssertEqual(toolCalls.first?.arguments["receipt"] as? String, receipt.id.uuidString)
+    XCTAssertEqual(try receipt.runs, 0)
+    XCTAssertTrue(messages.dropLast().allSatisfy { $0.finishReason == nil })
+    let endOfTurn = try XCTUnwrap(messages.last)
+    XCTAssertTrue(endOfTurn.contents.isEmpty)
+    XCTAssertTrue(endOfTurn.toolCalls.isEmpty)
+    XCTAssertNotNil(endOfTurn.finishReason)
   }
 
   func testCloneConversationSucceeds() async throws {
