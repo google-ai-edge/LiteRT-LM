@@ -630,6 +630,7 @@ cc_test(
         ":llm_executor_io_types",
         ":llm_executor_settings",
         ":llm_litert_compiled_model_executor",
+        ":speculative_decoding_mode",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/memory",

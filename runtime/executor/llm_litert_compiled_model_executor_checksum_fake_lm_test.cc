@@ -65,6 +65,7 @@
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_litert_compiled_model_executor.h"
+#include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/proto/executor_metadata.pb.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/proto/sampler_params.pb.h"
@@ -194,13 +195,15 @@ class StrictFakeConstraint : public FakeConstraint {
 };
 
 // Serves a fake LM as the prefill/decode model of a bundle, and optionally the
-// fake embedder as its text embedder and executor metadata.
+// fake embedder as its text embedder, executor metadata, and a fake MTP
+// drafter.
 class FakeLmModelResources : public ModelResources {
  public:
   static absl::StatusOr<std::unique_ptr<FakeLmModelResources>> Create(
       absl::string_view model_file,
       std::optional<absl::string_view> embedder_file,
-      std::optional<proto::ExecutorMetadata> executor_metadata = std::nullopt) {
+      std::optional<proto::ExecutorMetadata> executor_metadata = std::nullopt,
+      std::optional<absl::string_view> mtp_drafter_file = std::nullopt) {
     LITERT_ASSIGN_OR_RETURN(auto model,
                             Model::CreateFromFile(FakeLmModelPath(model_file)));
     std::optional<Model> embedder;
@@ -208,15 +211,24 @@ class FakeLmModelResources : public ModelResources {
       LITERT_ASSIGN_OR_RETURN(
           embedder, Model::CreateFromFile(FakeLmModelPath(*embedder_file)));
     }
+    std::optional<Model> mtp_drafter;
+    if (mtp_drafter_file.has_value()) {
+      LITERT_ASSIGN_OR_RETURN(
+          mtp_drafter,
+          Model::CreateFromFile(FakeLmModelPath(*mtp_drafter_file)));
+    }
     return absl::WrapUnique(new FakeLmModelResources(
-        std::move(model), std::move(embedder), std::move(executor_metadata)));
+        std::move(model), std::move(embedder), std::move(executor_metadata),
+        std::move(mtp_drafter)));
   }
 
   using ModelResources::HasTFLiteModel;
   bool HasTFLiteModel(proto::LlmMetadata::TfLiteModelType model_type) override {
     return model_type == proto::LlmMetadata::TF_LITE_PREFILL_DECODE ||
            (model_type == proto::LlmMetadata::TF_LITE_EMBEDDER &&
-            embedder_.has_value());
+            embedder_.has_value()) ||
+           (model_type == proto::LlmMetadata::TF_LITE_MTP_DRAFTER &&
+            mtp_drafter_.has_value());
   }
 
   using ModelResources::GetTFLiteModel;
@@ -228,6 +240,10 @@ class FakeLmModelResources : public ModelResources {
     if (model_type == proto::LlmMetadata::TF_LITE_EMBEDDER &&
         embedder_.has_value()) {
       return &*embedder_;
+    }
+    if (model_type == proto::LlmMetadata::TF_LITE_MTP_DRAFTER &&
+        mtp_drafter_.has_value()) {
+      return &*mtp_drafter_;
     }
     return absl::NotFoundError("The fake LM bundle has no such model.");
   }
@@ -250,14 +266,17 @@ class FakeLmModelResources : public ModelResources {
 
  private:
   FakeLmModelResources(Model model, std::optional<Model> embedder,
-                       std::optional<proto::ExecutorMetadata> executor_metadata)
+                       std::optional<proto::ExecutorMetadata> executor_metadata,
+                       std::optional<Model> mtp_drafter)
       : model_(std::move(model)),
         embedder_(std::move(embedder)),
-        executor_metadata_(std::move(executor_metadata)) {}
+        executor_metadata_(std::move(executor_metadata)),
+        mtp_drafter_(std::move(mtp_drafter)) {}
 
   Model model_;
   std::optional<Model> embedder_;
   std::optional<proto::ExecutorMetadata> executor_metadata_;
+  std::optional<Model> mtp_drafter_;
 };
 
 struct FakeLmTestCase {
@@ -1165,6 +1184,185 @@ TEST_P(FakeLmExecutorTest, UpdateRuntimeConfigRejectsInvalidSamplerParams) {
 
   EXPECT_THAT(executor_->UpdateRuntimeConfig(invalid_config),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+// Speculative decoding with the fake MTP models: the MTP base model, whose
+// decode and verify signatures return activations, the fake embedder, and a
+// fake MTP drafter. A fake drafter drafts the tokens that the base model
+// decodes next, as long as the executor gives it the right activation,
+// position, attention mask and KV cache; see generate_checksum_fake_lm.py.
+class FakeLmMtpTest : public ::testing::Test {
+ protected:
+  // The number of tokens that the fake drafters draft per round.
+  static constexpr int kNumDrafts = 3;
+  // A prompt that starts with this token misleads the fake drafters: only the
+  // first draft of each of their rounds is right.
+  static constexpr int kMisleadingToken = 31;
+
+  // Creates `executor_` for the MTP base model with the drafter of
+  // `drafter_file`.
+  void CreateExecutor(absl::string_view drafter_file) {
+    constexpr absl::string_view kBaseModelFile = "checksum_fake_lm_mtp.tflite";
+    ASSERT_OK_AND_ASSIGN(resources_,
+                         FakeLmModelResources::Create(
+                             kBaseModelFile, "checksum_fake_lm_embedder.tflite",
+                             /*executor_metadata=*/std::nullopt, drafter_file));
+    ASSERT_OK_AND_ASSIGN(auto model_assets,
+                         ModelAssets::Create(FakeLmModelPath(kBaseModelFile)));
+    ASSERT_OK_AND_ASSIGN(auto settings, LlmExecutorSettings::CreateDefault(
+                                            model_assets, Backend::CPU));
+    settings.SetCacheDir(":nocache");
+    settings.SetMaxNumTokens(kFakeLmContextSize);
+    CpuConfig cpu_config;
+    cpu_config.number_of_threads = 1;
+    settings.SetBackendConfig(cpu_config);
+    LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+    env_ = std::make_unique<Environment>(std::move(env));
+    ASSERT_OK_AND_ASSIGN(
+        executor_, LlmLiteRtCompiledModelExecutorStatic::Create(settings, *env_,
+                                                                *resources_));
+
+    RuntimeConfig runtime_config;
+    runtime_config.sampler_params = GreedySamplerParams();
+    ASSERT_OK_AND_ASSIGN(auto context, executor_->CreateNewContext(
+                                           std::nullopt, runtime_config));
+    ASSERT_OK(executor_->RestoreContext(std::move(context)));
+  }
+
+  // Prefills `tokens` and appends them to `context_`.
+  absl::Status Prefill(absl::Span<const int> tokens) {
+    LITERT_ASSIGN_OR_RETURN(
+        auto tokens_buffer,
+        CopyToTensorBuffer<int>(tokens, {1, static_cast<int>(tokens.size())}));
+    ExecutorInputs inputs;
+    inputs.SetTextData(ExecutorTextData(std::move(tokens_buffer)));
+    ABSL_RETURN_IF_ERROR(executor_->Prefill(inputs));
+    context_.insert(context_.end(), tokens.begin(), tokens.end());
+    return absl::OkStatus();
+  }
+
+  // Runs a decode step in the speculative decoding `mode`, and expects it to
+  // return the `num_tokens` tokens that the fake LM decodes next.
+  void DecodeAndExpectFakeLmTokens(SpeculativeDecodingMode mode,
+                                   int num_tokens) {
+    SCOPED_TRACE(::testing::Message() << "Context size: " << context_.size());
+    ExecutorDecodeParams params;
+    params.SetSpeculativeDecodingConfig({.mode = mode});
+    ASSERT_OK_AND_ASSIGN(auto output_tokens, executor_->Decode(params));
+    ASSERT_EQ(output_tokens.size(), 1);
+    std::vector<int> expected_tokens;
+    for (int i = 0; i < num_tokens; ++i) {
+      context_.push_back(FakeLmNextToken(context_));
+      expected_tokens.push_back(context_.back());
+    }
+    EXPECT_THAT(output_tokens[0], ElementsAreArray(expected_tokens));
+    ASSERT_OK_AND_ASSIGN(auto current_step, executor_->GetCurrentStep());
+    EXPECT_EQ(current_step, context_.size());
+  }
+
+  std::unique_ptr<Environment> env_;
+  std::unique_ptr<FakeLmModelResources> resources_;
+  std::unique_ptr<LlmLiteRtCompiledModelExecutorStatic> executor_;
+  // The tokens that the executor has processed or holds pending.
+  std::vector<int> context_;
+};
+
+TEST_F(FakeLmMtpTest, AcceptsTheRightDrafts) {
+  ASSERT_NO_FATAL_FAILURE(
+      CreateExecutor("checksum_fake_lm_mtp_drafter.tflite"));
+  ASSERT_OK(Prefill({3, 1, 4}));
+  // The first round follows a plain decode step, which gives the drafter its
+  // first activation. A round emits the drafts and one more token.
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(
+      SpeculativeDecodingMode::kOn, 1 + kNumDrafts + 1));
+  // The later rounds start from the activation of the round before.
+  constexpr int kNumLaterRounds = 5;
+  for (int round = 0; round < kNumLaterRounds; ++round) {
+    ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(
+        SpeculativeDecodingMode::kOn, kNumDrafts + 1));
+  }
+
+  const std::optional<ExecutorStats> stats = executor_->GetExecutorStats();
+  ASSERT_TRUE(stats.has_value());
+  EXPECT_EQ(stats->plain_steps(), 1);
+  EXPECT_EQ(stats->mtp_rounds(), 1 + kNumLaterRounds);
+  EXPECT_EQ(stats->mtp_num_draft_tokens(), (1 + kNumLaterRounds) * kNumDrafts);
+  EXPECT_EQ(stats->mtp_num_accepted_tokens(),
+            (1 + kNumLaterRounds) * kNumDrafts);
+  EXPECT_EQ(stats->mtp_emitted_tokens(),
+            (1 + kNumLaterRounds) * (kNumDrafts + 1));
+}
+
+// The prompt misleads the drafter: its drafts are wrong from the second one on,
+// so every round accepts one draft. The next round then starts from the
+// activation of the verify row of that draft, not of the last row.
+TEST_F(FakeLmMtpTest, AcceptsTheDraftsBeforeTheFirstWrongOne) {
+  ASSERT_NO_FATAL_FAILURE(
+      CreateExecutor("checksum_fake_lm_mtp_drafter.tflite"));
+  ASSERT_OK(Prefill({kMisleadingToken, 1, 4}));
+  ASSERT_NO_FATAL_FAILURE(
+      DecodeAndExpectFakeLmTokens(SpeculativeDecodingMode::kOn, 1 + 1 + 1));
+  constexpr int kNumLaterRounds = 5;
+  for (int round = 0; round < kNumLaterRounds; ++round) {
+    ASSERT_NO_FATAL_FAILURE(
+        DecodeAndExpectFakeLmTokens(SpeculativeDecodingMode::kOn, 1 + 1));
+  }
+
+  const std::optional<ExecutorStats> stats = executor_->GetExecutorStats();
+  ASSERT_TRUE(stats.has_value());
+  EXPECT_EQ(stats->mtp_rounds(), 1 + kNumLaterRounds);
+  EXPECT_EQ(stats->mtp_num_draft_tokens(), (1 + kNumLaterRounds) * kNumDrafts);
+  EXPECT_EQ(stats->mtp_num_accepted_tokens(), 1 + kNumLaterRounds);
+}
+
+TEST_F(FakeLmMtpTest, StartsOverFromAPlainStepAfterAPlainStep) {
+  ASSERT_NO_FATAL_FAILURE(
+      CreateExecutor("checksum_fake_lm_mtp_drafter.tflite"));
+  ASSERT_OK(Prefill({3, 1, 4}));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(
+      SpeculativeDecodingMode::kOn, 1 + kNumDrafts + 1));
+  ASSERT_NO_FATAL_FAILURE(
+      DecodeAndExpectFakeLmTokens(SpeculativeDecodingMode::kOff, 1));
+  // The plain step did not leave an activation for the drafter behind, so the
+  // next round takes one from a plain decode step again.
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(
+      SpeculativeDecodingMode::kOn, 1 + kNumDrafts + 1));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(
+      SpeculativeDecodingMode::kOn, kNumDrafts + 1));
+}
+
+TEST_F(FakeLmMtpTest, StartsOverFromAPlainStepAfterAPrefill) {
+  ASSERT_NO_FATAL_FAILURE(
+      CreateExecutor("checksum_fake_lm_mtp_drafter.tflite"));
+  ASSERT_OK(Prefill({3, 1, 4}));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(
+      SpeculativeDecodingMode::kOn, 1 + kNumDrafts + 1));
+  // A prefill does not leave an activation for the drafter behind, so the next
+  // round takes one from a plain decode step again.
+  ASSERT_OK(Prefill({1, 5, 9}));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(
+      SpeculativeDecodingMode::kOn, 1 + kNumDrafts + 1));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(
+      SpeculativeDecodingMode::kOn, kNumDrafts + 1));
+}
+
+TEST_F(FakeLmMtpTest, DecodesPlainlyWhenARoundDoesNotFitIntoTheContext) {
+  ASSERT_NO_FATAL_FAILURE(
+      CreateExecutor("checksum_fake_lm_mtp_drafter.tflite"));
+  ASSERT_OK(Prefill({3, 1, 4, 1}));
+  ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(
+      SpeculativeDecodingMode::kOn, 1 + kNumDrafts + 1));
+  // Rounds of kNumDrafts + 1 tokens as long as they fit.
+  while (context_.size() + kNumDrafts + 1 <= kFakeLmContextSize) {
+    ASSERT_NO_FATAL_FAILURE(DecodeAndExpectFakeLmTokens(
+        SpeculativeDecodingMode::kOn, kNumDrafts + 1));
+  }
+  ASSERT_EQ(context_.size(), kFakeLmContextSize - kNumDrafts);
+  // The rest of the context is too short for a round.
+  ASSERT_NO_FATAL_FAILURE(
+      DecodeAndExpectFakeLmTokens(SpeculativeDecodingMode::kOn, 1));
+  ASSERT_NO_FATAL_FAILURE(
+      DecodeAndExpectFakeLmTokens(SpeculativeDecodingMode::kOn, 1));
 }
 
 INSTANTIATE_TEST_SUITE_P(
