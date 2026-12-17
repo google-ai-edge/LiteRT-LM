@@ -529,11 +529,13 @@ struct NpuContextGroup {
 
 // Enables zero-copy double-buffering (ping-pong) for all recurrent conv state
 // tensors (`kv_cache_c_*` <-> `kv_slice_c_*`) in `group` when every conv layer
-// has matching input/output tensor types across decode (and prefill, if
-// present). When `compiled_model` is non-null, pre-registers both buffers so
-// swapping handles does not trigger repeated backend buffer registration.
-// Leaves `group.conv_ping_pong_pairs` empty if no conv layers exist or any
-// conv layer does not qualify.
+// has matching input/output tensor types, byte sizes, and buffer types across
+// decode (and prefill, if present). When `compiled_model` is non-null,
+// best-effort pre-registers both buffers so swapping handles avoids repeated
+// backend buffer registration (registration failures are non-fatal; LiteRT
+// registers buffers on bind and releases registrations when `compiled_model`
+// is destroyed). Leaves `group.conv_ping_pong_pairs` empty if no conv layers
+// exist or any conv layer does not qualify.
 absl::Status EnableConvStatePingPong(
     NpuContextGroup& group, ::litert::CompiledModel* compiled_model = nullptr);
 
@@ -541,12 +543,6 @@ absl::Status EnableConvStatePingPong(
 // so the newly written slice becomes the next step's input state while keeping
 // `group.input_kv_cache_buffers` pointing to the active input state.
 absl::Status SwapConvStateBuffers(NpuContextGroup& group);
-
-// Releases `compiled_model` buffer registrations made by
-// `EnableConvStatePingPong`.
-void UnregisterConvStatePingPongBuffers(
-    const NpuContextGroup& group,
-    const ::litert::CompiledModel& compiled_model);
 
 ResolvedAuxiliarySignatures BuildResolvedDecodeAuxiliarySignatures(
     const ::litert::CompiledModel& aux_model, int context_size);

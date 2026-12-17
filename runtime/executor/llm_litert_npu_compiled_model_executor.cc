@@ -208,9 +208,6 @@ bool IsQuantizedIntegerElementType(::litert::ElementType type) {
 }  // namespace
 
 LlmLiteRtNpuCompiledModelExecutor::~LlmLiteRtNpuCompiledModelExecutor() {
-  for (const auto& group : context_groups_) {
-    UnregisterConvStatePingPongBuffers(group, text_decoder_compiled_model_);
-  }
   ABSL_VLOG(1) << "LatencyStats: " << GetLatencyStats();
 }
 
@@ -2192,15 +2189,15 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::PrefillCommonPipeline(
         absl::ToInt64Microseconds(absl::Now() - start);
   }
 
-  if (!ActiveContextGroup().conv_ping_pong_pairs.empty()) {
-    LITERT_RETURN_IF_ERROR(SwapConvStateBuffers(ActiveContextGroup()));
-  }
-
   {
     auto start = absl::Now();
     LITERT_RETURN_IF_ERROR(main_cache_.RunPrefill(sigs.cache_update));
     latency_stats_.prefill_cache_update_inference_latency_us +=
         absl::ToInt64Microseconds(absl::Now() - start);
+  }
+
+  if (!ActiveContextGroup().conv_ping_pong_pairs.empty()) {
+    LITERT_RETURN_IF_ERROR(SwapConvStateBuffers(ActiveContextGroup()));
   }
 
   return absl::OkStatus();
@@ -2285,16 +2282,16 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::DecodeInternal(
                    << res.Error().Message();
   }
 
-  if (!ActiveContextGroup().conv_ping_pong_pairs.empty()) {
-    LITERT_RETURN_IF_ERROR(SwapConvStateBuffers(ActiveContextGroup()));
-  }
-
   {
     auto start = absl::Now();
     LITERT_RETURN_IF_ERROR(main_cache_.RunDecode(
         ActiveContextGroup().decode_aux_signatures.cache_update));
     latency_stats_.decode_cache_update_inference_latency_us +=
         absl::ToInt64Microseconds(absl::Now() - start);
+  }
+
+  if (!ActiveContextGroup().conv_ping_pong_pairs.empty()) {
+    LITERT_RETURN_IF_ERROR(SwapConvStateBuffers(ActiveContextGroup()));
   }
   return absl::OkStatus();
 }
