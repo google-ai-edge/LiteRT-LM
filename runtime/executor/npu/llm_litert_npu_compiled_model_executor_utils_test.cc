@@ -491,6 +491,11 @@ TEST_F(ExecutorUtilsTest, DequantizeLogitsLargeWithTails) {
   // 259 elements covers multiple 8/16-element SIMD chunks plus non-aligned
   // scalar tail elements.
   constexpr size_t kSize = 259;
+  auto float_bits = [](float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+  };
 
   // Int16 including extremes.
   std::vector<int16_t> i16_data(kSize);
@@ -510,8 +515,10 @@ TEST_F(ExecutorUtilsTest, DequantizeLogitsLargeWithTails) {
         dst, TensorBuffer::LockMode::kRead);
     ASSERT_TRUE(lock.HasValue());
     for (size_t i = 0; i < kSize; ++i) {
-      float expected = scale * (static_cast<float>(i16_data[i]) - zp);
-      EXPECT_FLOAT_EQ(lock->second[i], expected) << "i16 idx=" << i;
+      float expected =
+          scale * (static_cast<float>(i16_data[i]) - static_cast<float>(zp));
+      EXPECT_EQ(float_bits(lock->second[i]), float_bits(expected))
+          << "i16 idx=" << i;
     }
   }
 
@@ -531,8 +538,10 @@ TEST_F(ExecutorUtilsTest, DequantizeLogitsLargeWithTails) {
         dst, TensorBuffer::LockMode::kRead);
     ASSERT_TRUE(lock.HasValue());
     for (size_t i = 0; i < kSize; ++i) {
-      float expected = scale * (static_cast<float>(i8_data[i]) - zp);
-      EXPECT_FLOAT_EQ(lock->second[i], expected) << "i8 idx=" << i;
+      float expected =
+          scale * (static_cast<float>(i8_data[i]) - static_cast<float>(zp));
+      EXPECT_EQ(float_bits(lock->second[i]), float_bits(expected))
+          << "i8 idx=" << i;
     }
   }
 
@@ -550,7 +559,8 @@ TEST_F(ExecutorUtilsTest, DequantizeLogitsLargeWithTails) {
         dst, TensorBuffer::LockMode::kRead);
     ASSERT_TRUE(lock.HasValue());
     for (size_t i = 0; i < kSize; ++i) {
-      EXPECT_FLOAT_EQ(lock->second[i], f32_data[i]) << "f32 idx=" << i;
+      EXPECT_EQ(float_bits(lock->second[i]), float_bits(f32_data[i]))
+          << "f32 idx=" << i;
     }
   }
 }
