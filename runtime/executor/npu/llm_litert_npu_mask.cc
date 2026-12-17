@@ -48,10 +48,7 @@ bool IsVisionToken(absl::Span<const int> token_ids, int64_t index) {
          token_ids[index] == ExecutorVisionData::kSpecialToken;
 }
 
-// Internal template for filling masks.
-// T: element type (int8_t or int16_t).
-// valid_val: value for "unmasked" (127 for i8, 0 for i16).
-// masked_val: value for "masked" (-128 for i8, -32767 for i16).
+// Fills `count` contiguous elements starting at `dst` with `value`.
 template <typename T>
 inline void FillRange(T* dst, int64_t count, T value) {
   if (count <= 0) return;
@@ -63,6 +60,10 @@ inline void FillRange(T* dst, int64_t count, T value) {
   }
 }
 
+// Internal template for filling masks.
+// T: element type (int8_t or int16_t).
+// valid_val: value for "unmasked" (127 for i8, 0 for i16).
+// masked_val: value for "masked" (-128 for i8, -32767 for i16).
 template <typename T>
 void FillMasksInternal(T* mask_local, T* mask_global, int64_t seq_q,
                        int64_t seq_k, int32_t time_step,
@@ -113,8 +114,8 @@ void FillMasksInternal(T* mask_local, T* mask_global, int64_t seq_q,
       (sliding_window_size > 0) ? sliding_window_size : kv_cache_capacity;
   const int64_t suffix_len = seq_k - kv_cache_capacity;
 
-  // Fill each row in a single pass over disjoint contiguous ranges (no
-  // full-buffer pre-fill followed by overwrite).
+  // Fill the historical KV cache columns of each row in a single pass over
+  // disjoint contiguous ranges (no full-buffer pre-fill followed by overwrite).
   for (int64_t q = 0; q < seq_q; ++q) {
     const int64_t effective_pos = static_cast<int64_t>(time_step) + q;
     T* local_row = mask_local ? mask_local + (q * seq_k) : nullptr;
@@ -214,10 +215,11 @@ void FillMaskSingle(T* mask, int64_t seq_q, int64_t seq_k, int32_t time_step,
       is_drafter ? (static_cast<int64_t>(time_step) + 1)
                  : static_cast<int64_t>(time_step);
 
-  const int64_t cache_cols = std::clamp<int64_t>(capacity, 0, seq_k);
-  const int64_t suffix_cols = seq_k - cache_cols;
+  // Callers (UpdateInterleavedSWAMasks) guarantee 0 <= capacity and
+  // capacity + batch_size <= seq_k.
+  const int64_t suffix_cols = seq_k - capacity;
   const int64_t non_ring_valid_end =
-      std::clamp<int64_t>(kv_valid_limit, 0, cache_cols);
+      std::clamp<int64_t>(kv_valid_limit, 0, capacity);
 
   for (int64_t q = 0; q < seq_q; ++q) {
     const int64_t logical_pos = static_cast<int64_t>(time_step) + q;
@@ -227,13 +229,13 @@ void FillMaskSingle(T* mask, int64_t seq_q, int64_t seq_k, int32_t time_step,
     // pass over contiguous ranges (eliminating per-element modulo in ring
     // buffers and full-buffer double writes).
     if (uses_ringbuffer) {
-      if (cache_cols > 0) {
+      if (capacity > 0) {
         if (kv_valid_limit < capacity) {
           const int64_t t_start = std::clamp<int64_t>(
               logical_pos - window_size + 1, 0, non_ring_valid_end);
           FillRange(row, t_start, masked_val);
           FillRange(row + t_start, non_ring_valid_end - t_start, valid_val);
-          FillRange(row + non_ring_valid_end, cache_cols - non_ring_valid_end,
+          FillRange(row + non_ring_valid_end, capacity - non_ring_valid_end,
                     masked_val);
         } else {
           // Physical slots [0, capacity) hold logical tokens
@@ -243,36 +245,32 @@ void FillMaskSingle(T* mask, int64_t seq_q, int64_t seq_k, int32_t time_step,
               kv_valid_limit - capacity, logical_pos - window_size + 1);
           const int64_t t_end = kv_valid_limit - 1;
           if (t_start > t_end) {
-            FillRange(row, cache_cols, masked_val);
+            FillRange(row, capacity, masked_val);
           } else if (t_end - t_start + 1 >= capacity) {
-            FillRange(row, cache_cols, valid_val);
+            FillRange(row, capacity, valid_val);
           } else {
             const int64_t p_start = t_start % capacity;
             const int64_t p_end = t_end % capacity;
             if (p_start <= p_end) {
-              const int64_t s = std::min(p_start, cache_cols);
-              const int64_t e = std::min(p_end + 1, cache_cols);
-              FillRange(row, s, masked_val);
-              FillRange(row + s, e - s, valid_val);
-              FillRange(row + e, cache_cols - e, masked_val);
+              FillRange(row, p_start, masked_val);
+              FillRange(row + p_start, p_end - p_start + 1, valid_val);
+              FillRange(row + p_end + 1, capacity - (p_end + 1), masked_val);
             } else {
-              const int64_t e1 = std::min(p_end + 1, cache_cols);
-              const int64_t s2 = std::min(p_start, cache_cols);
-              FillRange(row, e1, valid_val);
-              FillRange(row + e1, s2 - e1, masked_val);
-              FillRange(row + s2, cache_cols - s2, valid_val);
+              FillRange(row, p_end + 1, valid_val);
+              FillRange(row + p_end + 1, p_start - (p_end + 1), masked_val);
+              FillRange(row + p_start, capacity - p_start, valid_val);
             }
           }
         }
       }
     } else {
       FillRange(row, non_ring_valid_end, valid_val);
-      FillRange(row + non_ring_valid_end, cache_cols - non_ring_valid_end,
+      FillRange(row + non_ring_valid_end, capacity - non_ring_valid_end,
                 masked_val);
     }
 
     if (suffix_cols > 0) {
-      FillRange(row + cache_cols, suffix_cols, masked_val);
+      FillRange(row + capacity, suffix_cols, masked_val);
     }
 
     if (batch_size == 0) {

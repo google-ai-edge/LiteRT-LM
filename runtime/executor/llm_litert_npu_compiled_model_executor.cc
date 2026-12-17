@@ -1456,7 +1456,7 @@ LlmLiteRtNpuCompiledModelExecutor::PopPendingAcceptedToken(
     absl::Time start_time) {
   auto start_queue = absl::Now();
   int next_token_id = pending_accepted_tokens_.front();
-  pending_accepted_tokens_.pop_front();
+  pending_accepted_tokens_.erase(pending_accepted_tokens_.begin());
 
   NPU_EXECUTOR_LOG(INFO) << "Decode returning token from queue: "
                          << next_token_id << " (Remaining in queue: "

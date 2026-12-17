@@ -2230,5 +2230,110 @@ TEST_F(NpuMaskTest, FillMasksInternalSinglePassMatchesReference) {
   }
 }
 
+TEST_F(NpuMaskTest, FillMasksInternalNonBatchLayoutMatchesReference) {
+  // Non-batch layout (has_batch_suffix == false): valid historical positions
+  // include `time_step` (k <= time_step), and any trailing suffix columns past
+  // `global_capacity` remain masked.
+  constexpr int64_t kCap = 12;
+  constexpr int64_t kSeqQ = 2;
+  constexpr int64_t kWindow = 5;
+
+  // Case 1: global_capacity == seq_k with non-multiple-of-64 seq_k and small
+  // seq_q (no batch suffix).
+  for (int32_t step : {0, 3, 8, 11, 16}) {
+    absl::flat_hash_map<absl::string_view, TensorBuffer> in_buffers;
+    in_buffers.emplace("time_step",
+                       CreateTensorBufferWithDims(std::vector<int32_t>{step},
+                                                  ElementType::Int32, {1}));
+    absl::flat_hash_map<absl::string_view, TensorBuffer> out_buffers;
+    out_buffers.emplace(
+        "mask_local",
+        CreateTensorBufferWithDims(std::vector<int8_t>(kSeqQ * kCap, 42),
+                                   ElementType::Int8, {1, 1, kSeqQ, kCap}));
+    out_buffers.emplace(
+        "mask_global",
+        CreateTensorBufferWithDims(std::vector<int8_t>(kSeqQ * kCap, 42),
+                                   ElementType::Int8, {1, 1, kSeqQ, kCap}));
+
+    LITERT_ASSERT_OK(HWMaskUpdate(in_buffers, out_buffers,
+                                  /*sliding_window_size=*/kWindow,
+                                  /*uses_ringbuffer=*/false,
+                                  /*global_capacity=*/kCap,
+                                  /*local_capacity=*/kCap));
+
+    auto local_lock = TensorBufferScopedLock::Create<int8_t>(
+        out_buffers.at("mask_local"), TensorBuffer::LockMode::kRead);
+    ASSERT_TRUE(local_lock.HasValue());
+    auto global_lock = TensorBufferScopedLock::Create<int8_t>(
+        out_buffers.at("mask_global"), TensorBuffer::LockMode::kRead);
+    ASSERT_TRUE(global_lock.HasValue());
+
+    for (int64_t q = 0; q < kSeqQ; ++q) {
+      const int64_t effective_pos = static_cast<int64_t>(step) + q;
+      for (int64_t k = 0; k < kCap; ++k) {
+        const bool exp_global = (k <= step);
+        const bool exp_local =
+            exp_global && (k >= effective_pos - (kWindow - 1));
+        EXPECT_EQ(global_lock->second[q * kCap + k], exp_global ? 127 : -128)
+            << "non-batch step=" << step << " q=" << q << " k=" << k;
+        EXPECT_EQ(local_lock->second[q * kCap + k], exp_local ? 127 : -128)
+            << "non-batch step=" << step << " q=" << q << " k=" << k;
+      }
+    }
+  }
+
+  // Case 2: drafter layout with uses_ringbuffer=false and global_capacity <
+  // seq_k (has_batch_suffix == false with non-empty masked suffix).
+  constexpr int64_t kDrafterSeqK = kCap + 4;
+  NpuGraphLayout drafter_layout;
+  drafter_layout.uses_ringbuffer = false;
+  drafter_layout.sliding_window_size = kWindow;
+  drafter_layout.global_cache_length = kCap;
+  drafter_layout.local_cache_length = kCap;
+
+  for (int32_t step : {0, 4, 11, 16}) {
+    absl::flat_hash_map<absl::string_view, TensorBuffer> in_buffers;
+    in_buffers.emplace("time_step",
+                       CreateTensorBufferWithDims(std::vector<int32_t>{step},
+                                                  ElementType::Int32, {1}));
+    absl::flat_hash_map<absl::string_view, TensorBuffer> out_buffers;
+    out_buffers.emplace(
+        "mask_local",
+        CreateTensorBufferWithDims(
+            std::vector<int8_t>(kSeqQ * kDrafterSeqK, 42), ElementType::Int8,
+            {1, 1, kSeqQ, kDrafterSeqK}));
+    out_buffers.emplace(
+        "mask_global",
+        CreateTensorBufferWithDims(
+            std::vector<int8_t>(kSeqQ * kDrafterSeqK, 42), ElementType::Int8,
+            {1, 1, kSeqQ, kDrafterSeqK}));
+
+    LITERT_ASSERT_OK(
+        HWMaskUpdateForDrafter(in_buffers, out_buffers, drafter_layout));
+
+    auto local_lock = TensorBufferScopedLock::Create<int8_t>(
+        out_buffers.at("mask_local"), TensorBuffer::LockMode::kRead);
+    ASSERT_TRUE(local_lock.HasValue());
+    auto global_lock = TensorBufferScopedLock::Create<int8_t>(
+        out_buffers.at("mask_global"), TensorBuffer::LockMode::kRead);
+    ASSERT_TRUE(global_lock.HasValue());
+
+    for (int64_t q = 0; q < kSeqQ; ++q) {
+      const int64_t effective_pos = static_cast<int64_t>(step) + q;
+      for (int64_t k = 0; k < kDrafterSeqK; ++k) {
+        const bool exp_global = (k < kCap && k <= step);
+        const bool exp_local =
+            exp_global && (k >= effective_pos - (kWindow - 1));
+        EXPECT_EQ(global_lock->second[q * kDrafterSeqK + k],
+                  exp_global ? 127 : -128)
+            << "drafter step=" << step << " q=" << q << " k=" << k;
+        EXPECT_EQ(local_lock->second[q * kDrafterSeqK + k],
+                  exp_local ? 127 : -128)
+            << "drafter step=" << step << " q=" << q << " k=" << k;
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace litert::lm

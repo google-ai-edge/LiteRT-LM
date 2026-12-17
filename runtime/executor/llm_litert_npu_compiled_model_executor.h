@@ -18,7 +18,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -466,7 +465,7 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
 
   // Queue of token IDs that have been accepted by the verifier but not yet
   // returned to the engine.
-  std::deque<int> pending_accepted_tokens_;
+  std::vector<int> pending_accepted_tokens_;
 
   // Lazily cached default padding embeddings for prefill chunks to avoid
   // per-chunk allocations and fp32->fp16 conversions.
