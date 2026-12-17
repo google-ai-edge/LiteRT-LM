@@ -703,7 +703,8 @@ absl::StatusOr<std::unique_ptr<LlmLiteRtVerifier>> LlmLiteRtVerifier::Create(
 
 absl::Status LlmLiteRtVerifier::Run(
     int position, absl::Span<const int> ids,
-    const LitertState::StateBuffers& state_buffers) {
+    const LitertState::StateBuffers& state_buffers,
+    absl::Span<const int> preceding_tokens) {
   const int num_tokens = ids.size();
   if (num_tokens < 1 || num_tokens > width_) {
     return absl::InvalidArgumentError(
@@ -750,9 +751,9 @@ absl::Status LlmLiteRtVerifier::Run(
     ABSL_RETURN_IF_ERROR(
         FillEmbeddings(*embedding_lookup_, *signatures_.input_embeddings, ids));
     if (signatures_.input_per_layer_embeddings.has_value()) {
-      ABSL_RETURN_IF_ERROR(
-          FillEmbeddings(*per_layer_embedding_lookup_,
-                         *signatures_.input_per_layer_embeddings, ids));
+      ABSL_RETURN_IF_ERROR(FillEmbeddings(
+          *per_layer_embedding_lookup_, *signatures_.input_per_layer_embeddings,
+          ids, preceding_tokens));
     }
   }
 
@@ -795,12 +796,12 @@ absl::Status LlmLiteRtVerifier::FillTokens(absl::Span<const int> ids) {
   return absl::OkStatus();
 }
 
-absl::Status LlmLiteRtVerifier::FillEmbeddings(EmbeddingLookupManager& lookup,
-                                               absl::string_view name,
-                                               absl::Span<const int> ids) {
+absl::Status LlmLiteRtVerifier::FillEmbeddings(
+    EmbeddingLookupManager& lookup, absl::string_view name,
+    absl::Span<const int> ids, absl::Span<const int> preceding_tokens) {
   TensorBuffer& embeddings = active_input_buffers_[name];
-  ABSL_RETURN_IF_ERROR(
-      lookup.LookupPrefill(ids, &embeddings, /*token_offset=*/0));
+  ABSL_RETURN_IF_ERROR(lookup.LookupPrefill(
+      ids, &embeddings, /*token_offset=*/0, preceding_tokens));
   const int num_tokens = ids.size();
   if (num_tokens == width_) {
     return absl::OkStatus();
@@ -851,7 +852,7 @@ absl::StatusOr<VerifyPassResult> LlmLiteRtVerifier::Verify(
     const LitertState::StateBuffers& state_buffers,
     DraftConstraintStates* constraint_states,
     std::default_random_engine* absl_nullable rng,
-    std::optional<Lenience> lenience) {
+    std::optional<Lenience> lenience, absl::Span<const int> preceding_tokens) {
   if (rng == nullptr && SamplingDrawsUniforms(sampler_params_)) {
     return absl::FailedPreconditionError(
         "Sampling that isn't greedy needs a random number generator.");
@@ -863,7 +864,7 @@ absl::StatusOr<VerifyPassResult> LlmLiteRtVerifier::Verify(
   int num_draft_inputs = std::min(width_ - 1, static_cast<int>(drafts.size()));
   std::vector<int> ids = {pending_token};
   ids.insert(ids.end(), drafts.begin(), drafts.begin() + num_draft_inputs);
-  ABSL_RETURN_IF_ERROR(Run(position, ids, state_buffers));
+  ABSL_RETURN_IF_ERROR(Run(position, ids, state_buffers, preceding_tokens));
 
   // 2. While the pass runs, compute the mask of each row from the constraint
   // state after `drafts[0, i)`. Exact verification only needs the states of
@@ -1051,7 +1052,8 @@ absl::Status LlmLiteRtDraftVerifier::SetLenience(float lenience) {
 absl::StatusOr<VerifyPassOutcome> LlmLiteRtDraftVerifier::VerifyPass(
     int position, int pending_token, absl::Span<const int> drafts,
     LitertState& state, ConstrainedDecoder* constrained_decoder,
-    bool feed_pending_token, RandomState* absl_nullable random_state) {
+    bool feed_pending_token, RandomState* absl_nullable random_state,
+    absl::Span<const int> preceding_tokens) {
   // Fails before anything changes if the pass would draw without the session's
   // random state.
   std::optional<LlmLiteRtVerifier::Lenience> lenience;
@@ -1104,7 +1106,7 @@ absl::StatusOr<VerifyPassOutcome> LlmLiteRtDraftVerifier::VerifyPass(
           position, pending_token, drafts, state_buffers,
           constraint_states.has_value() ? &*constraint_states : nullptr,
           random_state != nullptr ? &random_state->sampling : nullptr,
-          lenience));
+          lenience, preceding_tokens));
 
   if (pass.outcome.next_token.has_value() && *pass.outcome.next_token < 0) {
     const auto& advanced_settings = executor_settings_.GetAdvancedSettings();

@@ -314,6 +314,16 @@ std::vector<int> GetPrecedingTokens(const ProcessedTokens& processed_tokens,
   return preceding;
 }
 
+std::vector<int> GetPerLayerEmbeddingPrecedingTokens(
+    const EmbeddingLookupManager* per_layer_embedding_lookup,
+    const ProcessedTokens& processed_tokens, int num_trailing_tokens_to_skip) {
+  const int history_size =
+      static_cast<int>(GetTokenWindowSize(per_layer_embedding_lookup)) - 1;
+  if (history_size <= 0) return {};
+  return GetPrecedingTokens(processed_tokens, history_size,
+                            num_trailing_tokens_to_skip);
+}
+
 // Populates `out_embedding` for the last token of a prefill batch
 // (`ids.back()`). Uses `lookup` when available; otherwise slices the final
 // token's embedding from the caller-supplied `inputs` tensor buffer of shape
@@ -1787,13 +1797,19 @@ LlmLiteRtCompiledModelExecutorBase::Decode(
                             GetTokenToDecode(ExecutorInputs()));
       ABSL_RETURN_IF_ERROR(
           ConsumePendingOrAddProcessedToken(step_and_token.token));
+      const std::vector<int> ple_preceding_tokens =
+          GetPerLayerEmbeddingPrecedingTokens(
+              per_layer_embedding_lookup_.get(),
+              llm_context_->processed_context().processed_tokens(),
+              /*num_trailing_tokens_to_skip=*/1);
       // Output: [Batch, drafted and verified tokens]
       LITERT_ASSIGN_OR_RETURN(
           output_tokens_vector,
           mtp_drafter_->Draft(step_and_token.step,
                               step_and_token.token[0]->id(),
                               /*activations=*/std::nullopt, *active_state,
-                              random_state, constrained_decoder));
+                              random_state, constrained_decoder,
+                              ple_preceding_tokens));
       RET_CHECK_EQ(output_tokens_vector.size(), 1);
       llm_context_->runtime_state().current_step +=
           output_tokens_vector[0].size();
@@ -1831,11 +1847,17 @@ LlmLiteRtCompiledModelExecutorBase::Decode(
       // Note: Position remains the same as the prefill step. However,
       // current_step is incremented in DecodeLogits and as such needs to be
       // decremented.
+      const std::vector<int> ple_preceding_tokens =
+          GetPerLayerEmbeddingPrecedingTokens(
+              per_layer_embedding_lookup_.get(),
+              llm_context_->processed_context().processed_tokens(),
+              /*num_trailing_tokens_to_skip=*/0);
       LITERT_ASSIGN_OR_RETURN(
           output_tokens_vector,
           mtp_drafter_->Draft(llm_context_->runtime_state().current_step - 1,
                               token_id, std::move(activations), *active_state,
-                              random_state, constrained_decoder));
+                              random_state, constrained_decoder,
+                              ple_preceding_tokens));
       llm_context_->runtime_state().current_step +=
           output_tokens_vector[0].size();
       output_tokens_vector[0].insert(output_tokens_vector[0].begin(), token_id);
@@ -3227,12 +3249,18 @@ LlmLiteRtCompiledModelExecutorStatic::VerifyDraft(
       num_verified_drafts -= drafts.size();
       break;
     }
+    const std::vector<int> ple_preceding_tokens =
+        GetPerLayerEmbeddingPrecedingTokens(
+            per_layer_embedding_lookup_.get(),
+            llm_context_->processed_context().processed_tokens(),
+            /*num_trailing_tokens_to_skip=*/1);
     ABSL_ASSIGN_OR_RETURN(
         const VerifyPassOutcome outcome,
         draft_verifier_->VerifyPass(
             step_and_token.step, step_and_token.token[0]->id(), drafts,
             *litert_state, decode_params.GetConstrainedDecoder(),
-            feed_pending_token, decode_params.GetRandomState()));
+            feed_pending_token, decode_params.GetRandomState(),
+            ple_preceding_tokens));
     ++num_passes;
 
     // Commits the pass: the pending token and the accepted draft inputs are

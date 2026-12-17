@@ -524,7 +524,8 @@ absl::StatusOr<std::vector<int>> LlmLiteRtMtpDrafter::RunDraftingLoop(
 absl::StatusOr<std::vector<std::vector<int>>> LlmLiteRtMtpDrafter::Draft(
     int position, int token_id, std::optional<TensorBuffer> activations,
     StateInterface& state, RandomState* absl_nullable random_state,
-    ConstrainedDecoder* constrained_decoder) {
+    ConstrainedDecoder* constrained_decoder,
+    absl::Span<const int> preceding_tokens) {
   // Fails before anything changes if the round would draw without the
   // session's random state.
   std::optional<LlmLiteRtVerifier::Lenience> lenience;
@@ -579,7 +580,7 @@ absl::StatusOr<std::vector<std::vector<int>>> LlmLiteRtMtpDrafter::Draft(
           position, token_id, drafted_tokens, state_buffers,
           constraint_states_ptr,
           random_state != nullptr ? &random_state->sampling : nullptr,
-          lenience));
+          lenience, preceding_tokens));
   const absl::Duration verify_time = absl::Now() - verify_start;
 
   // The pass takes all the drafted tokens, so it always decodes a bonus token.

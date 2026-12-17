@@ -295,8 +295,14 @@ class LlmLiteRtVerifier {
   // positions [position + ids.size(), position + W), so the caller must make
   // sure that position + W does not exceed the KV cache size, and must not
   // rely on these entries.
+  //
+  // For models with a multi-token windowed per-layer embedder,
+  // `preceding_tokens` supplies the committed tokens immediately before
+  // `ids[0]` so the initial rows of the pass do not zero/pad their context
+  // window.
   absl::Status Run(int position, absl::Span<const int> ids,
-                   const LitertState::StateBuffers& state_buffers);
+                   const LitertState::StateBuffers& state_buffers,
+                   absl::Span<const int> preceding_tokens = {});
 
   // Applies `masks` to the logits of the last pass, one mask per row (a null
   // mask leaves its row as is), and returns the sampled token of every row of
@@ -332,7 +338,8 @@ class LlmLiteRtVerifier {
       const LitertState::StateBuffers& state_buffers,
       DraftConstraintStates* constraint_states,
       std::default_random_engine* absl_nullable rng,
-      std::optional<Lenience> lenience = std::nullopt);
+      std::optional<Lenience> lenience = std::nullopt,
+      absl::Span<const int> preceding_tokens = {});
 
   // Reconfigures the sampler to sample from `sampler_params` (typically the
   // session sampler's), recreating it if its top-k capacity is too small. On
@@ -384,8 +391,8 @@ class LlmLiteRtVerifier {
   // Looks up the embeddings of `ids` into the input `name` with `lookup`, and
   // zeroes the padding rows.
   absl::Status FillEmbeddings(EmbeddingLookupManager& lookup,
-                              absl::string_view name,
-                              absl::Span<const int> ids);
+                              absl::string_view name, absl::Span<const int> ids,
+                              absl::Span<const int> preceding_tokens = {});
 
   // The LiteRT environment, used to recreate `sampler_`. Owned by the caller.
   const Environment& env_;
@@ -529,7 +536,8 @@ class LlmLiteRtDraftVerifier {
   absl::StatusOr<VerifyPassOutcome> VerifyPass(
       int position, int pending_token, absl::Span<const int> drafts,
       LitertState& state, ConstrainedDecoder* constrained_decoder,
-      bool feed_pending_token, RandomState* absl_nullable random_state);
+      bool feed_pending_token, RandomState* absl_nullable random_state,
+      absl::Span<const int> preceding_tokens = {});
 
  private:
   LlmLiteRtDraftVerifier(Environment& env, CompiledModel& base_model,
