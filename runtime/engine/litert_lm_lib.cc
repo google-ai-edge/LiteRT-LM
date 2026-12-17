@@ -685,6 +685,22 @@ bool UsesAccelerator(const EngineSettings& engine_settings) {
   return false;
 }
 
+// Creates and starts a MemoryMonitor scoped to match whether `engine_settings`
+// uses an accelerator. Only query the accelerator when the engine uses one (a
+// CPU-only run holds no accelerator memory, and querying a sleeping discrete
+// GPU can wake it and slow down the run; b/581640795).
+std::unique_ptr<MemoryMonitor> StartMemoryMonitor(
+    const EngineSettings& engine_settings) {
+  const MemoryMonitor::Scope scope =
+      UsesAccelerator(engine_settings)
+          ? MemoryMonitor::Scope::kHostAndAccelerator
+          : MemoryMonitor::Scope::kHostOnly;
+  auto mem_monitor =
+      std::make_unique<MemoryMonitor>(scope, kMemoryCheckInterval);
+  mem_monitor->Start();
+  return mem_monitor;
+}
+
 // Returns the median of `values`, or zero if there is nothing to aggregate. For
 // an even number of values, the average of the two middle values is returned.
 double Median(std::vector<double> values) {
@@ -770,6 +786,19 @@ void PopulateMemoryMetrics(const MemoryPeaks& peaks, LitertLmMetrics& metric) {
           category, AcceleratorMemoryBytesToMb(bytes));
     }
   }
+}
+
+bool ShouldDeferMemoryMonitorStart(
+    [[maybe_unused]] const EngineSettings& engine_settings) {
+#if defined(_WIN32)
+  // TODO(b/586565370): Remove once spawning a background thread before CPU
+  // engine initialization on Windows no longer slows down CPU decode
+  // (b/598016306). Gate on the main CPU backend rather than `kHostOnly` so
+  // hybrid runs (e.g., CPU main + GPU vision) are also protected.
+  return IsCpuBackend(engine_settings.GetMainExecutorSettings().GetBackend());
+#else
+  return false;
+#endif
 }
 
 }  // namespace internal
@@ -1627,20 +1656,20 @@ absl::Status RunLiteRtLm(const LiteRtLmSettings& settings,
                         CreateEngineSettings(settings));
 
   // Started before the engine is created so that the peak covers model loading
-  // as well as inference. Only query the accelerator when the engine uses one
-  // (a CPU-only run holds no accelerator memory, and querying a sleeping
-  // discrete GPU can wake it and slow down the run; b/581640795).
+  // as well as inference, except on Windows CPU where spawning a background
+  // thread before engine creation slows down CPU decode (TODO(b/586565370)).
   std::unique_ptr<MemoryMonitor> mem_monitor;
-  if (settings.report_peak_memory_footprint) {
-    const MemoryMonitor::Scope scope =
-        UsesAccelerator(engine_settings)
-            ? MemoryMonitor::Scope::kHostAndAccelerator
-            : MemoryMonitor::Scope::kHostOnly;
-    mem_monitor = std::make_unique<MemoryMonitor>(scope, kMemoryCheckInterval);
-    mem_monitor->Start();
+  const bool defer_memory_monitor_start =
+      internal::ShouldDeferMemoryMonitorStart(engine_settings);
+  if (settings.report_peak_memory_footprint && !defer_memory_monitor_start) {
+    mem_monitor = StartMemoryMonitor(engine_settings);
   }
 
   ABSL_ASSIGN_OR_RETURN(auto engine, CreateEngine(settings, engine_settings));
+
+  if (settings.report_peak_memory_footprint && defer_memory_monitor_start) {
+    mem_monitor = StartMemoryMonitor(engine_settings);
+  }
 
   // Get the session config.
   SessionConfig session_config = CreateSessionConfig(settings);

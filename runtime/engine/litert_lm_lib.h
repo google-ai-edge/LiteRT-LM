@@ -378,6 +378,13 @@ namespace internal {
 void PopulateMemoryMetrics(const litert::profiling::MemoryPeaks& peaks,
                            LitertLmMetrics& metric);
 
+// Returns whether `MemoryMonitor::Start()` should be deferred until after
+// `CreateEngine()` for `engine_settings`.
+//
+// TODO(b/586565370): Remove once spawning a background thread before CPU engine
+// initialization on Windows no longer slows down CPU decode.
+bool ShouldDeferMemoryMonitorStart(const EngineSettings& engine_settings);
+
 }  // namespace internal
 
 }  // namespace lm

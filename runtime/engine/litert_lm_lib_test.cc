@@ -1206,6 +1206,92 @@ TEST(PopulateMemoryMetricsTest, LeavesFieldsUnsetWhenPeaksEmpty) {
   EXPECT_THAT(metric.peak_accelerator_breakdown_mb, IsEmpty());
 }
 
+TEST(ShouldDeferMemoryMonitorStartTest, CpuMainBackendDefersOnlyOnWindows) {
+  const std::filesystem::path model_path =
+      std::filesystem::path(testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+
+  LiteRtLmSettings cpu_only;
+  cpu_only.model_path = model_path.string();
+  cpu_only.backend = "cpu";
+  ASSERT_OK_AND_ASSIGN(EngineSettings cpu_only_settings,
+                       CreateEngineSettings(cpu_only));
+
+  LiteRtLmSettings cpu_with_gpu_vision = cpu_only;
+  cpu_with_gpu_vision.vision_backend = "gpu";
+  ASSERT_OK_AND_ASSIGN(EngineSettings cpu_with_gpu_vision_settings,
+                       CreateEngineSettings(cpu_with_gpu_vision));
+
+  LiteRtLmSettings cpu_with_gpu_audio = cpu_only;
+  cpu_with_gpu_audio.audio_backend = "gpu";
+  ASSERT_OK_AND_ASSIGN(EngineSettings cpu_with_gpu_audio_settings,
+                       CreateEngineSettings(cpu_with_gpu_audio));
+
+  LiteRtLmSettings cpu_with_gpu_sampler = cpu_only;
+  cpu_with_gpu_sampler.sampler_backend = "gpu";
+  ASSERT_OK_AND_ASSIGN(EngineSettings cpu_with_gpu_sampler_settings,
+                       CreateEngineSettings(cpu_with_gpu_sampler));
+
+#if defined(_WIN32)
+  EXPECT_TRUE(internal::ShouldDeferMemoryMonitorStart(cpu_only_settings));
+  EXPECT_TRUE(
+      internal::ShouldDeferMemoryMonitorStart(cpu_with_gpu_vision_settings));
+  EXPECT_TRUE(
+      internal::ShouldDeferMemoryMonitorStart(cpu_with_gpu_audio_settings));
+  EXPECT_TRUE(
+      internal::ShouldDeferMemoryMonitorStart(cpu_with_gpu_sampler_settings));
+#else
+  EXPECT_FALSE(internal::ShouldDeferMemoryMonitorStart(cpu_only_settings));
+  EXPECT_FALSE(
+      internal::ShouldDeferMemoryMonitorStart(cpu_with_gpu_vision_settings));
+  EXPECT_FALSE(
+      internal::ShouldDeferMemoryMonitorStart(cpu_with_gpu_audio_settings));
+  EXPECT_FALSE(
+      internal::ShouldDeferMemoryMonitorStart(cpu_with_gpu_sampler_settings));
+#endif
+}
+
+TEST(ShouldDeferMemoryMonitorStartTest, NonCpuMainBackendNeverDefers) {
+  const std::filesystem::path model_path =
+      std::filesystem::path(testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+
+  LiteRtLmSettings gpu_only;
+  gpu_only.model_path = model_path.string();
+  gpu_only.backend = "gpu";
+  ASSERT_OK_AND_ASSIGN(EngineSettings gpu_only_settings,
+                       CreateEngineSettings(gpu_only));
+  EXPECT_FALSE(internal::ShouldDeferMemoryMonitorStart(gpu_only_settings));
+
+  LiteRtLmSettings gpu_with_cpu_vision = gpu_only;
+  gpu_with_cpu_vision.vision_backend = "cpu";
+  ASSERT_OK_AND_ASSIGN(EngineSettings gpu_with_cpu_vision_settings,
+                       CreateEngineSettings(gpu_with_cpu_vision));
+  EXPECT_FALSE(
+      internal::ShouldDeferMemoryMonitorStart(gpu_with_cpu_vision_settings));
+
+  LiteRtLmSettings gpu_with_cpu_sampler = gpu_only;
+  gpu_with_cpu_sampler.sampler_backend = "cpu";
+  ASSERT_OK_AND_ASSIGN(EngineSettings gpu_with_cpu_sampler_settings,
+                       CreateEngineSettings(gpu_with_cpu_sampler));
+  EXPECT_FALSE(
+      internal::ShouldDeferMemoryMonitorStart(gpu_with_cpu_sampler_settings));
+
+  LiteRtLmSettings gpu_artisan;
+  gpu_artisan.model_path = model_path.string();
+  gpu_artisan.backend = "gpu_artisan";
+  ASSERT_OK_AND_ASSIGN(EngineSettings gpu_artisan_settings,
+                       CreateEngineSettings(gpu_artisan));
+  EXPECT_FALSE(internal::ShouldDeferMemoryMonitorStart(gpu_artisan_settings));
+
+  LiteRtLmSettings npu_only;
+  npu_only.model_path = model_path.string();
+  npu_only.backend = "npu";
+  ASSERT_OK_AND_ASSIGN(EngineSettings npu_only_settings,
+                       CreateEngineSettings(npu_only));
+  EXPECT_FALSE(internal::ShouldDeferMemoryMonitorStart(npu_only_settings));
+}
+
 // Following tests are for various model file metadata and tokenizer types.
 // They are not exhaustive, but designed to test a variety of scenarios.
 // If metadata or tokenizer types are not handled properly, these tests could
