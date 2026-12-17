@@ -74,16 +74,22 @@ MemoryMappedFileWithAutoAlignment::Create(ScopedFile::PlatformFile file,
   ABSL_ASSIGN_OR_RETURN(auto region, MemoryMappedFile::Create(
                                          file, aligned_offset, map_size, key));
 
-  uint64_t internal_offset = offset - aligned_offset;
-  uint64_t final_size;
-  if (size == 0) {
-    final_size = region->length() - internal_offset;
-  } else {
-    final_size = size;
-  }
+  // The view has to start and end inside the mapping. The mapping itself does
+  // not ensure this in two cases: with a `size` of 0 it ends where the file
+  // ends, which can be at or before `offset`, and a `size` close to the
+  // largest value makes `map_size` wrap around to a small one.
+  const uint64_t internal_offset = offset - aligned_offset;
+  const uint64_t mapping_end = aligned_offset + region->length();
+  RET_CHECK_LT(internal_offset, region->length())
+      << "Offset (" << offset << ") is not before the end of the mapping ("
+      << mapping_end << ").";
+  const uint64_t available_size = region->length() - internal_offset;
+  RET_CHECK_LE(size, available_size)
+      << "Size (" << size << ") from offset (" << offset
+      << ") goes past the end of the mapping (" << mapping_end << ").";
 
   return absl::WrapUnique(new MemoryMappedFileWithAutoAlignment(
-      std::move(region), internal_offset, final_size));
+      std::move(region), internal_offset, size == 0 ? available_size : size));
 }
 
 // Returns true if the given name is a LoRA input name for the model.

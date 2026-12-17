@@ -19,6 +19,7 @@
 #include <filesystem>  // NOLINT: Required for path manipulation.
 #include <fstream>
 #include <ios>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -146,6 +147,79 @@ TEST(MemoryMappedFileWithAutoAlignment, SucceedsMappingLengthAndOffset) {
         scoped_file.file(), 2 * alignment - 10, 6);
     ASSERT_OK(file);
     CheckContents(**file, "BBBALI");
+  }
+}
+
+TEST(MemoryMappedFileWithAutoAlignment,
+     FailsMappingFromTheEndOfTheFileOrPastIt) {
+  const size_t alignment = MemoryMappedFile::GetOffsetAlignment();
+  auto path = std::filesystem::path(::testing::TempDir()) / "past_end.txt";
+  // The file ends 100 bytes after an aligned offset.
+  const size_t file_size = alignment + 100;
+  WriteFile(path.string(), std::string(file_size, 'A'));
+
+  ASSERT_OK_AND_ASSIGN(auto scoped_file, ScopedFile::Open(path.string()));
+
+  // The end of the file, and an offset past it that is before the next aligned
+  // offset.
+  for (const uint64_t offset : {file_size, file_size + 50}) {
+    SCOPED_TRACE(offset);
+    auto file =
+        MemoryMappedFileWithAutoAlignment::Create(scoped_file.file(), offset);
+    EXPECT_FALSE(file.ok());
+    EXPECT_THAT(file.status().message(),
+                ::testing::HasSubstr("is not before the end"));
+  }
+
+  // The end of a file that ends at an aligned offset.
+  auto aligned_path =
+      std::filesystem::path(::testing::TempDir()) / "aligned_end.txt";
+  WriteFile(aligned_path.string(), std::string(alignment, 'A'));
+  ASSERT_OK_AND_ASSIGN(auto aligned_file,
+                       ScopedFile::Open(aligned_path.string()));
+  EXPECT_FALSE(
+      MemoryMappedFileWithAutoAlignment::Create(aligned_file.file(), alignment)
+          .ok());
+}
+
+TEST(MemoryMappedFileWithAutoAlignment, FailsMappingASizeThatWrapsAround) {
+  const size_t alignment = MemoryMappedFile::GetOffsetAlignment();
+  auto path = std::filesystem::path(::testing::TempDir()) / "wrap_around.txt";
+  // The file ends 100 bytes after an aligned offset.
+  const size_t file_size = alignment + 100;
+  WriteFile(path.string(), std::string(file_size, 'A'));
+
+  ASSERT_OK_AND_ASSIGN(auto scoped_file, ScopedFile::Open(path.string()));
+  const uint64_t max_size = std::numeric_limits<uint64_t>::max();
+
+  // Rounded up to the alignment, the size wraps around to 0, which maps the
+  // whole file.
+  {
+    auto file = MemoryMappedFileWithAutoAlignment::Create(scoped_file.file(), 0,
+                                                          max_size);
+    EXPECT_FALSE(file.ok());
+    EXPECT_THAT(file.status().message(),
+                ::testing::HasSubstr("goes past the end"));
+  }
+
+  // The end of the range wraps around to 40, which maps the first aligned
+  // block of the file.
+  {
+    auto file = MemoryMappedFileWithAutoAlignment::Create(scoped_file.file(),
+                                                          50, max_size - 9);
+    EXPECT_FALSE(file.ok());
+    EXPECT_THAT(file.status().message(),
+                ::testing::HasSubstr("goes past the end"));
+  }
+
+  // The offset is past the end of the file, and the end of the range wraps
+  // around to the aligned offset below it, which maps the last 100 bytes.
+  {
+    auto file = MemoryMappedFileWithAutoAlignment::Create(
+        scoped_file.file(), file_size + 50, max_size - 149);
+    EXPECT_FALSE(file.ok());
+    EXPECT_THAT(file.status().message(),
+                ::testing::HasSubstr("is not before the end"));
   }
 }
 
