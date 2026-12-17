@@ -457,6 +457,28 @@ cc_library(
 )
 
 cc_test(
+    name = "litert_compiled_model_executor_utils_test",
+    srcs = ["litert_compiled_model_executor_utils_test.cc"],
+    data = [
+        "//runtime/components/testdata",
+        "//runtime/testdata",
+    ],
+    deps = [
+        ":executor_settings_base",
+        ":litert_compiled_model_executor_utils",
+        "@com_google_googletest//:gtest_main",
+        "@litert//litert/test:matchers",
+        "@litert//tflite/converter:allocation",
+        "@litert//tflite/schema:schema_fbs",
+        "//runtime/components:model_resources",
+        "//runtime/util:litert_lm_loader",
+        "//runtime/util:memory_mapped_file",
+        "//runtime/util:scoped_file",
+        "//runtime/util:test_utils",
+    ],
+)
+
+cc_test(
     name = "llm_litert_compiled_model_cache_utils_test",
     srcs = ["llm_litert_compiled_model_cache_utils_test.cc"],
     deps = [

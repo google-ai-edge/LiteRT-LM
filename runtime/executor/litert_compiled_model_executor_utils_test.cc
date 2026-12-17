@@ -88,8 +88,8 @@
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 #include "schema/core/litertlm_header.h"
 #include "schema/core/litertlm_header_schema_generated.h"
-#include "tensorflow/compiler/mlir/lite/allocation.h"  // from @org_tensorflow
-#include "tensorflow/compiler/mlir/lite/schema/schema_generated.h"  // from @org_tensorflow
+#include "tflite/converter/allocation.h"
+#include "tflite/schema/schema_generated.h"
 #include "tflite/types/half.h"  // from @litert
 
 namespace litert::lm {
@@ -3017,6 +3017,8 @@ class FakeExternalWeightModelResources : public ModelResources {
     model_buffer_ = std::move(model_buffer);
   }
 
+  void SetModelRegion(FileRegion region) { model_region_ = region; }
+
   // Registers a TFLite model and its raw buffer for a given model type.
   void SetModel(proto::LlmMetadata::TfLiteModelType model_type,
                 const litert::Model* model, std::string model_buffer) {
@@ -3063,6 +3065,7 @@ class FakeExternalWeightModelResources : public ModelResources {
 
   absl::StatusOr<absl::string_view> GetTFLiteModelBuffer(
       proto::LlmMetadata::TfLiteModelType model_type) override {
+    EXPECT_TRUE(!model_region_ || model_region_->is_mapped);
     if (const auto it = model_buffers_.find(model_type);
         it != model_buffers_.end()) {
       return absl::string_view(it->second);
@@ -3075,6 +3078,9 @@ class FakeExternalWeightModelResources : public ModelResources {
 
   absl::StatusOr<FileRegion> GetTFLiteModelSectionFileRegion(
       proto::LlmMetadata::TfLiteModelType model_type) override {
+    if (model_region_.has_value()) {
+      return *model_region_;
+    }
     return absl::UnimplementedError("Unimplemented");
   }
 
@@ -3105,6 +3111,7 @@ class FakeExternalWeightModelResources : public ModelResources {
   absl::StatusOr<std::pair<size_t, size_t>> section_offset_;
   std::optional<ScopedFile> scoped_file_;
   std::optional<std::string> model_buffer_;
+  std::optional<FileRegion> model_region_;
   absl::flat_hash_map<proto::LlmMetadata::TfLiteModelType, const litert::Model*>
       models_;
   absl::flat_hash_map<proto::LlmMetadata::TfLiteModelType, std::string>
@@ -3250,6 +3257,77 @@ TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
                                  proto::LlmMetadata::TF_LITE_PREFILL_DECODE));
   EXPECT_FALSE(external_weights.scoped_file.has_value());
   EXPECT_TRUE(external_weights.sections.empty());
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     GetExternalWeightResources_ReadsSharedGroupFromFileRegion) {
+  const auto path = std::filesystem::path(::testing::TempDir()) / "groups.bin";
+  const std::string model = BuildModelWithExternalBufferGroups(
+      {"tflite_weights:tf_lite_embedder"});
+  std::ofstream file(path, std::ios::binary);
+  file.seekp(kLiteRtLmSectionAlignment);
+  file.write(model.data(), model.size());
+  file.close();
+  ASSERT_TRUE(file.good());
+  ASSERT_OK_AND_ASSIGN(auto scoped_file, ScopedFile::Open(path.string()));
+  FakeExternalWeightModelResources resources(
+      absl::NotFoundError("No local weights"), std::move(scoped_file));
+  resources.SetModelRegion({kLiteRtLmSectionAlignment, model.size()});
+  resources.SetWeightsSection(proto::LlmMetadata::TF_LITE_EMBEDDER,
+                              {1000, 1600});
+
+  ASSERT_OK_AND_ASSIGN(
+      auto weights,
+      GetExternalWeightResources(resources,
+                                 proto::LlmMetadata::TF_LITE_PREFILL_DECODE));
+  ASSERT_TRUE(weights.scoped_file.has_value());
+  EXPECT_TRUE(weights.scoped_file->IsValid());
+  ASSERT_EQ(weights.sections.size(), 1);
+  const auto& section = weights.sections.at("tflite_weights:tf_lite_embedder");
+  EXPECT_EQ(section.offset, 1000);
+  EXPECT_EQ(section.length, 600);
+
+  resources.SetModelBuffer(BuildModelWithExternalBufferGroups({}));
+  resources.SetModelRegion({kLiteRtLmSectionAlignment, model.size(), true});
+  ASSERT_OK_AND_ASSIGN(
+      auto cached_weights,
+      GetExternalWeightResources(resources,
+                                 proto::LlmMetadata::TF_LITE_PREFILL_DECODE));
+  EXPECT_TRUE(cached_weights.sections.empty());
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     GetExternalWeightResources_DoesNotCacheTemporaryMapping) {
+  const auto path = std::filesystem::path(::testing::SrcDir()) /
+                    "litert_lm/runtime/testdata/test_lm.litertlm";
+  ASSERT_OK_AND_ASSIGN(auto assets, ModelAssets::Create(path.string()));
+  ASSERT_OK_AND_ASSIGN(auto resources, BuildLiteRtCompiledModelResources(assets));
+  constexpr auto kModelType = proto::LlmMetadata::TF_LITE_PREFILL_DECODE;
+  ASSERT_OK_AND_ASSIGN(auto before,
+                       resources->GetTFLiteModelSectionFileRegion(kModelType));
+  EXPECT_FALSE(before.is_mapped);
+  ASSERT_OK(GetExternalWeightResources(*resources, kModelType));
+  ASSERT_OK_AND_ASSIGN(auto after,
+                       resources->GetTFLiteModelSectionFileRegion(kModelType));
+  EXPECT_FALSE(after.is_mapped);
+  ASSERT_OK(resources->GetTFLiteModelBuffer(kModelType));
+  ASSERT_OK_AND_ASSIGN(auto cached,
+                       resources->GetTFLiteModelSectionFileRegion(kModelType));
+  EXPECT_TRUE(cached.is_mapped);
+}
+
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     GetExternalWeightResources_RecognizesWholeFileMapping) {
+  const auto path = std::filesystem::path(::testing::SrcDir()) /
+                    "litert_lm/runtime/testdata/test_lm.litertlm";
+  ASSERT_OK_AND_ASSIGN(auto mapping, MemoryMappedFile::Create(path.string()));
+  ASSERT_OK_AND_ASSIGN(auto assets, ModelAssets::Create(std::move(mapping)));
+  ASSERT_OK_AND_ASSIGN(auto resources, BuildLiteRtCompiledModelResources(assets));
+  constexpr auto kModelType = proto::LlmMetadata::TF_LITE_PREFILL_DECODE;
+  ASSERT_OK_AND_ASSIGN(auto region,
+                       resources->GetTFLiteModelSectionFileRegion(kModelType));
+  EXPECT_TRUE(region.is_mapped);
+  EXPECT_OK(GetExternalWeightResources(*resources, kModelType));
 }
 
 TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
