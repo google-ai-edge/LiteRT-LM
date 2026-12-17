@@ -184,6 +184,7 @@ class ScriptedDrafter : public SpeculativeDrafter {
             constraint_states.has_value() ? &*constraint_states : nullptr,
             random_state != nullptr ? &random_state->sampling : nullptr,
             lenience));
+    litert_state->CommitRun();
     RET_CHECK(pass.outcome.next_token.has_value());
     if (constrained_decoder != nullptr) {
       ABSL_RETURN_IF_ERROR(

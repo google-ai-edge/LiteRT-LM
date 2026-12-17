@@ -310,8 +310,10 @@ class LlmLiteRtVerifierTest : public ::testing::Test {
     ABSL_ASSIGN_OR_RETURN(
         auto state_buffers,
         state_->GetStateBuffers(*model_, verifier.signature_key()));
-    return verifier.Run(position, context.subspan(position, num_tokens),
-                        state_buffers);
+    ABSL_RETURN_IF_ERROR(verifier.Run(
+        position, context.subspan(position, num_tokens), state_buffers));
+    state_->CommitRun();
+    return absl::OkStatus();
   }
 
   FakeLm lm_;

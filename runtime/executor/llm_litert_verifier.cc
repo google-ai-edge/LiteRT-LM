@@ -1094,7 +1094,6 @@ absl::StatusOr<VerifyPassOutcome> LlmLiteRtDraftVerifier::VerifyPass(
     }
   }
 
-  // Exactly one call per pass, which swaps ping-pong state buffers.
   LITERT_ASSIGN_OR_RETURN(
       auto state_buffers,
       state.GetStateBuffers(base_model_, verifier->signature_key()));
@@ -1105,6 +1104,7 @@ absl::StatusOr<VerifyPassOutcome> LlmLiteRtDraftVerifier::VerifyPass(
           constraint_states.has_value() ? &*constraint_states : nullptr,
           random_state != nullptr ? &random_state->sampling : nullptr,
           lenience));
+  state.CommitRun();
 
   if (pass.outcome.next_token.has_value() && *pass.outcome.next_token < 0) {
     const auto& advanced_settings = executor_settings_.GetAdvancedSettings();

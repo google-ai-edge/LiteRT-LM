@@ -208,6 +208,57 @@ TEST_F(LitertStateTest, IsHostMemoryForCpuState) {
   EXPECT_TRUE(kv_cache_->IsHostMemory());
 }
 
+TEST_F(LitertStateTest, GetStateBuffersDoesNotCommitTheRun) {
+  ASSERT_NO_FATAL_FAILURE(SetUpKV(kTestStaticModelPath,
+                                  LitertState::AllocationPolicy::kPingPong,
+                                  /*batch_size=*/1));
+  ASSERT_OK_AND_ASSIGN(auto run, kv_cache_->GetStateBuffers(
+                                     *compiled_model_, kDecodeSignatureRunner));
+  ASSERT_FALSE(run.input_buffers.empty());
+
+  // A run that failed is not committed: the next one gets the same buffers.
+  ASSERT_OK_AND_ASSIGN(
+      auto same_run,
+      kv_cache_->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+  for (auto& [name, buffer] : run.input_buffers) {
+    EXPECT_EQ(same_run.input_buffers.at(name).Get(), buffer.Get()) << name;
+    EXPECT_EQ(same_run.output_buffers.at(name).Get(),
+              run.output_buffers.at(name).Get())
+        << name;
+  }
+
+  // After the commit, the next run reads what the run wrote, and writes the
+  // buffers that the run read.
+  kv_cache_->CommitRun();
+  ASSERT_OK_AND_ASSIGN(
+      auto next_run,
+      kv_cache_->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+  for (auto& [name, buffer] : run.input_buffers) {
+    EXPECT_EQ(next_run.input_buffers.at(name).Get(),
+              run.output_buffers.at(name).Get())
+        << name;
+    EXPECT_EQ(next_run.output_buffers.at(name).Get(), buffer.Get()) << name;
+  }
+}
+
+TEST_F(LitertStateTest, CommitRunKeepsTheBuffersOfAnInplaceState) {
+  ASSERT_NO_FATAL_FAILURE(SetUpKV(kTestStaticModelPath,
+                                  LitertState::AllocationPolicy::kInplace,
+                                  /*batch_size=*/1));
+  ASSERT_OK_AND_ASSIGN(auto run, kv_cache_->GetStateBuffers(
+                                     *compiled_model_, kDecodeSignatureRunner));
+  ASSERT_FALSE(run.input_buffers.empty());
+  kv_cache_->CommitRun();
+  ASSERT_OK_AND_ASSIGN(
+      auto next_run,
+      kv_cache_->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+  for (auto& [name, buffer] : run.input_buffers) {
+    EXPECT_EQ(buffer.Get(), run.output_buffers.at(name).Get()) << name;
+    EXPECT_EQ(next_run.input_buffers.at(name).Get(), buffer.Get()) << name;
+    EXPECT_EQ(next_run.output_buffers.at(name).Get(), buffer.Get()) << name;
+  }
+}
+
 TEST_F(LitertStateTest, CopyContentsFromKeepsExistingBuffers) {
   ASSERT_NO_FATAL_FAILURE(SetUpKV(kTestStaticModelPath,
                                   LitertState::AllocationPolicy::kInplace,
@@ -264,6 +315,7 @@ TEST_F(LitertStateTest, CopyContentsFromPreservesPingPongInputBank) {
     for (auto& [_, buffer] : step.output_buffers) {
       ASSERT_NO_FATAL_FAILURE(FillBuffer(buffer, 9));
     }
+    source->CommitRun();
   }
 
   ASSERT_OK(kv_cache_->CopyContentsFrom(*source));
@@ -302,6 +354,7 @@ TEST_F(LitertStateTest, CopyContentsFromKeepsDestinationPingPongBankParity) {
     for (auto& [name, buffer] : step.output_buffers) {
       expected_next_inputs[name] = buffer.Get();
     }
+    kv_cache_->CommitRun();
   }
 
   // The source runs two steps, so it reads bank 1 next, i.e. its parity
@@ -324,8 +377,11 @@ TEST_F(LitertStateTest, CopyContentsFromKeepsDestinationPingPongBankParity) {
     for (auto& [_, buffer] : first_step.output_buffers) {
       ASSERT_NO_FATAL_FAILURE(FillBuffer(buffer, 5));
     }
-    ASSERT_OK(source->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner)
-                  .status());
+    source->CommitRun();
+    // The second step.
+    ASSERT_OK(
+        source->GetStateBuffers(*compiled_model_, kDecodeSignatureRunner));
+    source->CommitRun();
   }
 
   ASSERT_OK(kv_cache_->CopyContentsFrom(*source));
@@ -397,6 +453,7 @@ TEST_F(LitertStateTest, DeepCopyToHostMemoryPreservesPingPongBanksAndContents) {
     for (auto& [_, buffer] : step.output_buffers) {
       ASSERT_NO_FATAL_FAILURE(FillBuffer(buffer, 11));
     }
+    kv_cache_->CommitRun();
   }
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<LitertState> host_copy,
@@ -564,6 +621,7 @@ TEST_F(LitertStateTest, ResetPingPongClearsOnlyActiveInputBank) {
         FillBuffer(step1.output_buffers.at("kv_cache_k_0"), 11));
     ASSERT_NO_FATAL_FAILURE(
         FillBuffer(step1.output_buffers.at("kv_cache_v_0"), 22));
+    kv_cache_->CommitRun();
   }
 
   ASSERT_OK(kv_cache_->Reset());

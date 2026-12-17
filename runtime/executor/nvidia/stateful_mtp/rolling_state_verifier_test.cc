@@ -173,6 +173,7 @@ struct VerifierHarness {
     outputs.emplace("mtp_hidden", std::move(hidden_buf));
 
     LITERT_RETURN_IF_ERROR(base_model->Run("decode", inputs, outputs));
+    state->CommitRun();
     LITERT_ASSIGN_OR_RETURN(std::vector<float> logits,
                             CopyFromTensorBuffer<float>(outputs.at("logits")));
     int best = 0;

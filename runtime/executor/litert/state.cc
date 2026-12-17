@@ -457,9 +457,9 @@ absl::Status LitertState::CopyContentsFrom(const LitertState& other) {
                other.bank_2_state_buffers_.has_value());
 
   // Only the active input bank needs to be copied: for kPingPong, the inactive
-  // bank is overwritten as `output_buffers` on the next `GetStateBuffers()`
-  // run, and leaving `bank_1_is_input_` untouched keeps this state's bank
-  // parity so subsequent runs bind the same buffers as before.
+  // bank is overwritten as `output_buffers` by the next run, and leaving
+  // `bank_1_is_input_` untouched keeps this state's bank parity so subsequent
+  // runs bind the same buffers as before.
   return CopyBankContents(env_, ActiveInputBank(), other.ActiveInputBank());
 }
 
@@ -555,16 +555,13 @@ absl::Status LitertState::Resize(CompiledModel& compiled_model,
 absl::StatusOr<LitertState::StateBuffers> LitertState::GetStateBuffers(
     CompiledModel& compiled_model, absl::string_view signature_name) {
   LITERT_RETURN_IF_ERROR(SyncShapes(compiled_model, signature_name));
-  auto* input_bank = &bank_1_state_buffers_;
-  auto* output_bank = &bank_1_state_buffers_;
-
+  // The run reads the bank that holds the state. With two banks it writes the
+  // other one, which CommitRun() then makes the bank that holds the state.
+  const auto* input_bank = &ActiveInputBank();
+  const auto* output_bank = input_bank;
   if (bank_2_state_buffers_.has_value()) {
-    if (bank_1_is_input_) {
-      output_bank = &bank_2_state_buffers_.value();
-    } else {
-      input_bank = &bank_2_state_buffers_.value();
-    }
-    bank_1_is_input_ = !bank_1_is_input_;
+    output_bank = bank_1_is_input_ ? &bank_2_state_buffers_.value()
+                                   : &bank_1_state_buffers_;
   }
 
   StateBuffers buffers;
@@ -620,6 +617,12 @@ absl::StatusOr<LitertState::StateBuffers> LitertState::GetStateBuffers(
     buffers.output_buffers.insert_or_assign(input_name, std::move(duplicated));
   }
   return buffers;
+}
+
+void LitertState::CommitRun() {
+  if (bank_2_state_buffers_.has_value()) {
+    bank_1_is_input_ = !bank_1_is_input_;
+  }
 }
 
 absl::Status LitertState::SyncShapes(CompiledModel& compiled_model,

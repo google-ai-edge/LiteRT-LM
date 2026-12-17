@@ -580,6 +580,7 @@ absl::StatusOr<std::vector<std::vector<int>>> LlmLiteRtMtpDrafter::Draft(
           constraint_states_ptr,
           random_state != nullptr ? &random_state->sampling : nullptr,
           lenience));
+  litert_state->CommitRun();
   const absl::Duration verify_time = absl::Now() - verify_start;
 
   // The pass takes all the drafted tokens, so it always decodes a bonus token.

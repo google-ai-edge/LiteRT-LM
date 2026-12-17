@@ -169,6 +169,7 @@ absl::StatusOr<BaseRunOutputs> RunBasePass(
   }
 
   LITERT_RETURN_IF_ERROR(base_model.Run(signature_key, inputs, outputs));
+  state.CommitRun();
 
   BaseRunOutputs result;
   if (auto it = outputs.find("logits"); it != outputs.end()) {

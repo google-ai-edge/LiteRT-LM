@@ -196,6 +196,7 @@ struct DrafterHarness {
     }
 
     LITERT_RETURN_IF_ERROR(base_model->Run(sig_key, inputs, outputs));
+    state->CommitRun();
 
     PassOutputs result;
     if (auto it = outputs.find("logits"); it != outputs.end()) {

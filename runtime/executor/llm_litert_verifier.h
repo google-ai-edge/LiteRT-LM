@@ -288,6 +288,8 @@ class LlmLiteRtVerifier {
   // positions [position, position + ids.size()). `state_buffers` are the base
   // model's KV cache buffers of this pass (see
   // `LitertState::GetStateBuffers()`). The pass starts with the pass runner.
+  // The verifier only gets the buffers, so the caller calls
+  // `LitertState::CommitRun()` after a pass that succeeded.
   //
   // A pass with fewer than W tokens is padded like a prefill: the padding rows
   // take the pad token id (or zero embeddings), position 0 and no attention.

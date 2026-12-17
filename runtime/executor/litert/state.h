@@ -144,14 +144,22 @@ class LitertState : public StateInterface {
     absl::flat_hash_map<absl::string_view, TensorBuffer> output_buffers;
   };
 
+  // Returns the state buffers of the next run of `signature_name`.
   // For backends that support inplace update, this returns a single set of
   // state cache buffers that can be used for both input and output (i.e,
   // input_buffers and output_buffers point to the same data).
   // For backends that don't support inplace update, this returns two distinct
-  // sets of state cache buffers, one for input and one for output. On each
-  // call, the input/output buffers will be swapped.
+  // sets of state cache buffers, one for input and one for output.
+  // Handing out the buffers does not change which of them hold the state: call
+  // CommitRun() after the run has succeeded.
   absl::StatusOr<StateBuffers> GetStateBuffers(
       CompiledModel& compiled_model, absl::string_view signature_name);
+
+  // Makes what the last run wrote the content of the state, which the next run
+  // reads. Call it once after every successful run that took its buffers from
+  // GetStateBuffers(). For backends that don't support inplace update, this
+  // swaps the input and the output buffers; otherwise it does nothing.
+  void CommitRun();
 
  private:
   struct StateBuffer {

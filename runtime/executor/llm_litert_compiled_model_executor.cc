@@ -1176,7 +1176,12 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::BindTensorsAndRunPrefill(
     output_buffers.insert_or_assign(output_name, std::move(output_buffer_dup));
   }
 
-  return RunSignature(prefill_signature, input_buffers, output_buffers, async);
+  ABSL_RETURN_IF_ERROR(
+      RunSignature(prefill_signature, input_buffers, output_buffers, async));
+  if (litert_state != nullptr) {
+    litert_state->CommitRun();
+  }
+  return absl::OkStatus();
 }
 
 absl::Status LlmLiteRtCompiledModelExecutorBase::RunSignature(
@@ -1581,8 +1586,11 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::BindTensorsAndRunDecode(
     decode_output_buffers.insert_or_assign(name, std::move(buffer));
   }
 
-  return RunSignature(kDecodeSignatureRunner, decode_input_buffers,
-                      decode_output_buffers, /*async=*/true);
+  ABSL_RETURN_IF_ERROR(RunSignature(kDecodeSignatureRunner,
+                                    decode_input_buffers, decode_output_buffers,
+                                    /*async=*/true));
+  litert_state->CommitRun();
+  return absl::OkStatus();
 }
 
 int LlmLiteRtCompiledModelExecutorBase::BindTensorsAndRunDecodeStatic(

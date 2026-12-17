@@ -721,6 +721,9 @@ absl::StatusOr<RollingStateVerifier::Result> RollingStateVerifier::Verify(
     ++rollbacks_;
   }
 
+  // The rollback wrote into the buffers of the pass, so they become the state
+  // only now.
+  litert_state->CommitRun();
   return Result{
       .num_accepted = pass.outcome.num_accepted,
       .next_token = *pass.outcome.next_token,
