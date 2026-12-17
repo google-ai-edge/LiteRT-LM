@@ -141,6 +141,7 @@ describe('EngineSettings', () => {
                supported_lora_ranks: undefined,
                head_chunked_attention_mib: undefined,
                kv_cache_type: undefined,
+               num_draft_tokens: undefined,
              },
            });
 
@@ -157,6 +158,7 @@ describe('EngineSettings', () => {
          use_autosized_ringbuffers: false,
          head_chunked_attention_mib: 0,
          kv_cache_type: KvCacheType.DEFAULT,
+         num_draft_tokens: 0,
        });
        expect(emptyOverrides).toEqual(omitted);
        expect(emptyBackendConfig).toEqual(omitted);
@@ -232,6 +234,48 @@ describe('EngineSettings', () => {
           GpuArtisanConfig;
       expect(gpuArtisanConfig.head_chunked_attention_mib).toBe(value);
       wasmSettings.delete();
+    }
+  });
+
+  it('round-trips num_draft_tokens on GPU_ARTISAN', async () => {
+    for (const value of [0, 3, 6]) {
+      const wasmSettings = unwrapWasmResult(
+          await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
+              modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU_ARTISAN));
+      fillWasmEngineSettingsFromEngineConfig(
+          wasmSettings, {
+            model: '/path/to/model',
+            backend: Backend.GPU_ARTISAN,
+            backendConfig: {num_draft_tokens: value},
+          },
+          Backend.GPU_ARTISAN, liteRtLm.liteRtLmWasm);
+      const gpuArtisanConfig =
+          wasmEngineSettingsToEngineConfig(wasmSettings).backendConfig as
+          GpuArtisanConfig;
+      expect(gpuArtisanConfig.num_draft_tokens).toBe(value);
+      wasmSettings.delete();
+    }
+  });
+
+  it('rejects invalid num_draft_tokens on GPU_ARTISAN', async () => {
+    for (const value of [-1, 17, 1.5, Number.NaN, Number.POSITIVE_INFINITY,
+                         2 ** 32 + 5]) {
+      const wasmSettings = unwrapWasmResult(
+          await liteRtLm.liteRtLmWasm.EngineSettings.createDefault(
+              modelAssets, liteRtLm.liteRtLmWasm.Backend.GPU_ARTISAN));
+      try {
+        expect(
+            () => fillWasmEngineSettingsFromEngineConfig(
+                wasmSettings, {
+                  model: '/path/to/model',
+                  backend: Backend.GPU_ARTISAN,
+                  backendConfig: {num_draft_tokens: value},
+                },
+                Backend.GPU_ARTISAN, liteRtLm.liteRtLmWasm))
+            .toThrowError(/num_draft_tokens must be an integer in \[0, 16\]/);
+      } finally {
+        wasmSettings.delete();
+      }
     }
   });
 

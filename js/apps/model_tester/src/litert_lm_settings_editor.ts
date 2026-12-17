@@ -118,6 +118,7 @@ export class LitertLmSettingsEditor extends LitElement {
     use_autosized_ringbuffers: false,
     head_chunked_attention_mib: 0,
     kv_cache_type: KvCacheType.DEFAULT,
+    num_draft_tokens: 0,
   };
 
   @state()
@@ -523,6 +524,14 @@ export class LitertLmSettingsEditor extends LitElement {
           <option value=${KvCacheType.INT8}>INT8</option>
         </select>
       </div>
+      ${
+        this.renderField(
+            'Num Draft Tokens', config, loaded, 'num_draft_tokens', 'number',
+            (val) => {
+              this.gpuArtisanConfig.num_draft_tokens = val;
+              this.requestUpdate();
+            },
+            'Number of draft tokens for speculative decoding in [1, 16] (0 = model default or 3).')}
     `;
   }
 

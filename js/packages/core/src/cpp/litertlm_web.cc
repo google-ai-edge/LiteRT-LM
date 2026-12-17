@@ -654,7 +654,9 @@ EMSCRIPTEN_BINDINGS(litertlm_web) {
              &litert::lm::GpuArtisanConfig::use_autosized_ringbuffers)
       .field("head_chunked_attention_mib",
              &litert::lm::GpuArtisanConfig::head_chunked_attention_mib)
-      .field("kv_cache_type", &litert::lm::GpuArtisanConfig::kv_cache_type);
+      .field("kv_cache_type", &litert::lm::GpuArtisanConfig::kv_cache_type)
+      .field("num_draft_tokens",
+             &litert::lm::GpuArtisanConfig::num_draft_tokens);
 
   emscripten::value_object<litert::lm::AdvancedSettings>("AdvancedSettings")
       .field("prefill_batch_sizes", &getPrefills, &setPrefills)

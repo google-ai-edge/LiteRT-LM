@@ -332,6 +332,10 @@ export declare interface GpuArtisanConfig {
   // KV cache quantization type on global attention layers for supported models
   // when static range quantization is not used.
   kv_cache_type: EmscriptenEnumElement<KvCacheType>;
+
+  // Number of draft tokens for speculative decoding, in [1, 16].
+  // 0 uses the model's configured draft count when present, otherwise 3.
+  num_draft_tokens: number;
 }
 
 /**

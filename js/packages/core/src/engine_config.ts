@@ -279,6 +279,13 @@ export function fillWasmEngineSettingsFromEngineConfig(
     } else if (backend === Backend.GPU_ARTISAN) {
       const partialGpuArtisanConfig =
           backendConfig as Partial<GpuArtisanConfig>;
+      if (partialGpuArtisanConfig.num_draft_tokens !== undefined) {
+        const n = partialGpuArtisanConfig.num_draft_tokens;
+        if (!Number.isInteger(n) || n < 0 || n > 16) {
+          throw new Error(
+              `num_draft_tokens must be an integer in [0, 16], but got ${n}.`);
+        }
+      }
       const baseGpuArtisanConfig =
           unwrapWasmResult(wasmExecutorSettings.getBackendConfigGpuArtisan());
       let loraRanksVec = baseGpuArtisanConfig.supported_lora_ranks;

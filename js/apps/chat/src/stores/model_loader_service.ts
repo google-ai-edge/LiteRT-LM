@@ -186,6 +186,7 @@ export const CORE_GPU_ARTISAN_DEFAULTS: Readonly<GpuArtisanConfig> = {
   use_autosized_ringbuffers: false,
   head_chunked_attention_mib: 0,
   kv_cache_type: KvCacheType.DEFAULT,
+  num_draft_tokens: 0,
 };
 
 type EngineOptionsInput = ModelSettings&ModelLists;
