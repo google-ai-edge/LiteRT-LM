@@ -215,6 +215,43 @@ ExtractBufferKeyAndTfLiteSectionHint(const schema::SectionObject* section) {
   return std::make_pair(buffer_key, section_hint);
 }
 
+absl::StatusOr<LitertLmLoader::ScopedSectionBuffer>
+LitertLmLoader::MapSectionTransient(uint64_t begin_offset,
+                                    uint64_t end_offset) {
+  const uint64_t section_size = end_offset - begin_offset;
+  if (std::holds_alternative<std::shared_ptr<MemoryMappedFile>>(
+          model_source_)) {
+    auto& memory_mapped_model_file =
+        std::get<std::shared_ptr<MemoryMappedFile>>(model_source_);
+    if (end_offset > memory_mapped_model_file->length()) {
+      return absl::OutOfRangeError(
+          absl::StrCat("Section [", begin_offset, ", ", end_offset,
+                       ") extends past the end of the mapped model file (",
+                       memory_mapped_model_file->length(), " bytes)."));
+    }
+    uint8_t* data =
+        static_cast<uint8_t*>(memory_mapped_model_file->data()) + begin_offset;
+    return ScopedSectionBuffer(BufferRef<uint8_t>(data, section_size),
+                               /*transient_mapping=*/nullptr,
+                               memory_mapped_model_file);
+  }
+
+  auto& model_file = *std::get<std::shared_ptr<ScopedFile>>(model_source_);
+  size_t alignment = MemoryMappedFile::GetOffsetAlignment();
+  uint64_t alignment_gap = begin_offset % alignment;
+  uint64_t aligned_begin_offset = begin_offset - alignment_gap;
+  uint64_t aligned_section_size = end_offset - aligned_begin_offset;
+  ABSL_ASSIGN_OR_RETURN(
+      auto memory_mapped_file,
+      CreateMemoryMapFromScopedFile(model_file, aligned_begin_offset,
+                                    aligned_section_size));
+  uint8_t* data =
+      static_cast<uint8_t*>(memory_mapped_file->data()) + alignment_gap;
+  return ScopedSectionBuffer(BufferRef<uint8_t>(data, section_size),
+                             std::move(memory_mapped_file),
+                             /*shared_source=*/nullptr);
+}
+
 absl::Status LitertLmLoader::MapSection(BufferKey buffer_key,
                                         uint64_t begin_offset,
                                         uint64_t end_offset) {
@@ -455,10 +492,51 @@ absl::StatusOr<litert::BufferRef<uint8_t>> LitertLmLoader::GetSectionBuffer(
   return section_buffers_[buffer_key];
 }
 
-void LitertLmLoader::ReleaseSection(const BufferKey& buffer_key) {
-  absl::MutexLock lock(section_buffers_mutex_);
-  section_buffers_.erase(buffer_key);
-  section_memory_mapped_files_.erase(buffer_key);
+absl::StatusOr<LitertLmLoader::ScopedSectionBuffer>
+LitertLmLoader::GetScopedSectionBuffer(BufferKey buffer_key) {
+  auto get_section_name = [&buffer_key]() {
+    const char* data_type_name =
+        schema::EnumNameAnySectionDataType(buffer_key.data_type);
+    return absl::StrCat((data_type_name != nullptr && data_type_name[0] != '\0')
+                            ? data_type_name
+                            : "UnknownSection",
+                        buffer_key.model_type.has_value()
+                            ? absl::StrCat(" (", *buffer_key.model_type, ")")
+                            : "");
+  };
+  auto section_location_it = section_locations_.find(buffer_key);
+  if (section_location_it == section_locations_.end() ||
+      section_location_it->second.second <= section_location_it->second.first) {
+    const std::string section_name = get_section_name();
+    ABSL_LOG(WARNING) << "Section not found: " << section_name;
+    return absl::NotFoundError(
+        absl::StrCat("Section not found: ", section_name));
+  }
+
+  auto [offset_begin, offset_end] = section_location_it->second;
+  auto scoped_buffer = MapSectionTransient(offset_begin, offset_end);
+  if (!scoped_buffer.ok()) {
+    const std::string section_name = get_section_name();
+    ABSL_LOG(ERROR) << "Failed to map section " << section_name << ": "
+                    << scoped_buffer.status();
+    return scoped_buffer.status();
+  }
+  return scoped_buffer;
+}
+
+bool LitertLmLoader::IsSectionMappedForTesting(const BufferKey& buffer_key) {
+  absl::ReaderMutexLock lock(section_buffers_mutex_);
+  return section_buffers_.contains(buffer_key) ||
+         section_memory_mapped_files_.contains(buffer_key);
+}
+
+std::optional<LitertLmLoader::ScopedSectionBuffer>
+LitertLmLoader::GetOptionalScopedSectionBuffer(BufferKey buffer_key) {
+  auto section_buffer = GetScopedSectionBuffer(buffer_key);
+  if (!section_buffer.ok()) {
+    return std::nullopt;
+  }
+  return std::move(*section_buffer);
 }
 
 std::optional<litert::BufferRef<uint8_t>>
@@ -497,6 +575,26 @@ LitertLmLoader::GetSentencePieceTokenizer(absl::string_view model_type_str) {
   return buf;
 }
 
+std::optional<LitertLmLoader::ScopedSectionBuffer>
+LitertLmLoader::GetScopedSentencePieceTokenizer(
+    proto::LlmMetadata::TfLiteModelType model_type) {
+  return GetScopedSentencePieceTokenizer(
+      TfLiteModelTypeToWireString(model_type));
+}
+
+std::optional<LitertLmLoader::ScopedSectionBuffer>
+LitertLmLoader::GetScopedSentencePieceTokenizer(
+    absl::string_view model_type_str) {
+  std::string key = absl::AsciiStrToLower(model_type_str);
+  auto buf = GetOptionalScopedSectionBuffer(
+      BufferKey(schema::AnySectionDataType_SP_Tokenizer, key));
+  if (!buf.has_value() && key == "tf_lite_prefill_decode") {
+    buf = GetOptionalScopedSectionBuffer(
+        BufferKey(schema::AnySectionDataType_SP_Tokenizer));
+  }
+  return buf;
+}
+
 std::optional<litert::OwningBufferRef<uint8_t>>
 LitertLmLoader::GetHuggingFaceTokenizer(
     proto::LlmMetadata::TfLiteModelType model_type) {
@@ -506,23 +604,22 @@ LitertLmLoader::GetHuggingFaceTokenizer(
 std::optional<litert::OwningBufferRef<uint8_t>>
 LitertLmLoader::GetHuggingFaceTokenizer(absl::string_view model_type_str) {
   std::string key = absl::AsciiStrToLower(model_type_str);
-  BufferKey resolved_key(schema::AnySectionDataType_HF_Tokenizer_Zlib, key);
-  auto optional_section_buffer = GetOptionalSectionBuffer(resolved_key);
-  if (!optional_section_buffer.has_value() && key == "tf_lite_prefill_decode") {
-    resolved_key = BufferKey(schema::AnySectionDataType_HF_Tokenizer_Zlib);
-    optional_section_buffer = GetOptionalSectionBuffer(resolved_key);
+  // Map the compressed section transiently so the mmap is automatically
+  // released as soon as decompression finishes; callers receive an owning copy.
+  auto scoped_section = GetOptionalScopedSectionBuffer(
+      BufferKey(schema::AnySectionDataType_HF_Tokenizer_Zlib, key));
+  if (!scoped_section.has_value() && key == "tf_lite_prefill_decode") {
+    scoped_section = GetOptionalScopedSectionBuffer(
+        BufferKey(schema::AnySectionDataType_HF_Tokenizer_Zlib));
   }
-  if (!optional_section_buffer.has_value()) {
+  if (!scoped_section.has_value()) {
     return std::nullopt;
   }
-  const auto& section = optional_section_buffer.value();
+  const auto section = scoped_section->Buffer();
 
   std::vector<uint8_t> hf_tokenizer_data;
   auto status = schema::DecompressData(section.Data(), section.Size(),
                                        &hf_tokenizer_data);
-  // Release the compressed section mapping once decompression finishes; callers
-  // receive an owning copy and never hold pointers into the compressed bytes.
-  ReleaseSection(resolved_key);
   if (!status.ok()) {
     ABSL_LOG(ERROR) << "Failed to decompress HuggingFace tokenizer data: "
                     << status;

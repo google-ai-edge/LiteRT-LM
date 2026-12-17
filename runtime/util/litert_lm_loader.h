@@ -110,12 +110,51 @@ class LitertLmLoader {
       std::shared_ptr<MemoryMappedFile> memory_mapped_model_file,
       std::shared_ptr<ScopedFile> scoped_file = nullptr);
 
+  // Move-only view of a mapped section whose backing mmap (when mapped from a
+  // ScopedFile) is unmapped when this handle is destroyed. Callers that parse a
+  // section once and copy out the result (such as tokenizers) can use this
+  // instead of caching a long-lived mapping on the loader, without invalidating
+  // mappings held by other callers or threads.
+  class ScopedSectionBuffer {
+   public:
+    ScopedSectionBuffer(litert::BufferRef<uint8_t> buffer,
+                        std::unique_ptr<MemoryMappedFile> transient_mapping,
+                        std::shared_ptr<MemoryMappedFile> shared_source)
+        : buffer_(buffer),
+          transient_mapping_(std::move(transient_mapping)),
+          shared_source_(std::move(shared_source)) {}
+
+    ScopedSectionBuffer(ScopedSectionBuffer&&) noexcept = default;
+    ScopedSectionBuffer& operator=(ScopedSectionBuffer&&) noexcept = default;
+    ScopedSectionBuffer(const ScopedSectionBuffer&) = delete;
+    ScopedSectionBuffer& operator=(const ScopedSectionBuffer&) = delete;
+
+    litert::BufferRef<uint8_t> Buffer() const { return buffer_; }
+    // True when this handle owns a transient per-call file mapping (false when
+    // backed by an externally owned MemoryMappedFile).
+    bool OwnsMapping() const { return transient_mapping_ != nullptr; }
+
+   private:
+    litert::BufferRef<uint8_t> buffer_;
+    std::unique_ptr<MemoryMappedFile> transient_mapping_;
+    std::shared_ptr<MemoryMappedFile> shared_source_;
+  };
+
   // Returns the tokenizer section buffer for the SentencePiece tokenizer
   // for a given model type enum or wire string.
   std::optional<litert::BufferRef<uint8_t>> GetSentencePieceTokenizer(
       proto::LlmMetadata::TfLiteModelType model_type =
           proto::LlmMetadata::TF_LITE_PREFILL_DECODE);
   std::optional<litert::BufferRef<uint8_t>> GetSentencePieceTokenizer(
+      absl::string_view model_type_str);
+
+  // Like GetSentencePieceTokenizer(), but maps the section transiently into a
+  // move-only ScopedSectionBuffer that unmaps on destruction without caching
+  // the mapping on the loader.
+  std::optional<ScopedSectionBuffer> GetScopedSentencePieceTokenizer(
+      proto::LlmMetadata::TfLiteModelType model_type =
+          proto::LlmMetadata::TF_LITE_PREFILL_DECODE);
+  std::optional<ScopedSectionBuffer> GetScopedSentencePieceTokenizer(
       absl::string_view model_type_str);
 
   // Returns the tokenizer section buffer for the HuggingFace tokenizer
@@ -148,10 +187,16 @@ class LitertLmLoader {
   absl::StatusOr<litert::BufferRef<uint8_t>> GetSectionBuffer(
       BufferKey buffer_key) ABSL_LOCKS_EXCLUDED(section_buffers_mutex_);
 
-  // Releases the cached section mapping for `buffer_key` (if mapped from a
-  // ScopedFile). Safe to call for sections whose contents have already been
-  // parsed or copied; subsequent GetSectionBuffer() calls will remap on demand.
-  void ReleaseSection(const BufferKey& buffer_key)
+  // Like GetSectionBuffer(), but returns a move-only ScopedSectionBuffer that
+  // owns any newly created file mapping and unmaps it on destruction without
+  // caching it in the loader. Safe to call concurrently with GetSectionBuffer()
+  // and other GetScopedSectionBuffer() calls.
+  absl::StatusOr<ScopedSectionBuffer> GetScopedSectionBuffer(
+      BufferKey buffer_key);
+
+  // Returns true if `buffer_key` currently has a cached mapping or buffer ref
+  // retained on this loader. Intended for unit tests.
+  bool IsSectionMappedForTesting(const BufferKey& buffer_key)
       ABSL_LOCKS_EXCLUDED(section_buffers_mutex_);
 
   // Returns the TFLite model section buffer, or an empty buffer when the
@@ -261,6 +306,10 @@ class LitertLmLoader {
   absl::Status MapSection(BufferKey buffer_key, uint64_t begin_offset,
                           uint64_t end_offset)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(section_buffers_mutex_);
+  absl::StatusOr<ScopedSectionBuffer> MapSectionTransient(uint64_t begin_offset,
+                                                          uint64_t end_offset);
+  std::optional<ScopedSectionBuffer> GetOptionalScopedSectionBuffer(
+      BufferKey buffer_key);
   // Like GetSectionBuffer(), but collapses every failure into std::nullopt.
   // Used by the optional-section accessors that have no error channel.
   std::optional<litert::BufferRef<uint8_t>> GetOptionalSectionBuffer(

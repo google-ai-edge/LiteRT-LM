@@ -23,6 +23,7 @@
 #include <ios>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1003,9 +1004,10 @@ TEST(LitertLmLoaderTest, IgnoresNonStringSectionItemValues) {
                    .has_value());
 }
 
-TEST(LitertLmLoaderTest, ReleaseSectionUnmapsAndRemapsOnDemand) {
+TEST(LitertLmLoaderTest,
+     ScopedSectionBufferMapsTransientlyWithoutCachingAndRemapsOnDemand) {
   auto test_file_path =
-      std::filesystem::path(::testing::TempDir()) / "release_section.litertlm";
+      std::filesystem::path(::testing::TempDir()) / "scoped_section.litertlm";
 
   flatbuffers::FlatBufferBuilder builder(1024);
   const std::string payload = "litert-lm-metadata-payload";
@@ -1027,21 +1029,210 @@ TEST(LitertLmLoaderTest, ReleaseSectionUnmapsAndRemapsOnDemand) {
     file.write(payload.data(), static_cast<std::streamsize>(payload.size()));
   }
 
-  ASSERT_OK_AND_ASSIGN(ScopedFile model_file,
-                       ScopedFile::Open(test_file_path.string()));
+  const BufferKey key(schema::AnySectionDataType_LlmMetadataProto);
+
+  // ScopedFile-backed loader: each scoped handle owns a transient mmap that is
+  // unmapped on destruction and is never cached in the loader.
+  {
+    ASSERT_OK_AND_ASSIGN(ScopedFile model_file,
+                         ScopedFile::Open(test_file_path.string()));
+    ASSERT_OK_AND_ASSIGN(auto loader,
+                         LitertLmLoader::Create(std::move(model_file)));
+
+    {
+      ASSERT_OK_AND_ASSIGN(auto first_buf, loader->GetScopedSectionBuffer(key));
+      EXPECT_TRUE(first_buf.OwnsMapping());
+      ASSERT_EQ(first_buf.Buffer().Size(), payload.size());
+      EXPECT_EQ(std::memcmp(first_buf.Buffer().Data(), payload.data(),
+                            payload.size()),
+                0);
+      EXPECT_FALSE(loader->IsSectionMappedForTesting(key));
+    }
+    EXPECT_FALSE(loader->IsSectionMappedForTesting(key));
+
+    // Repeat load after the first handle was destroyed and unmapped.
+    {
+      ASSERT_OK_AND_ASSIGN(auto second_buf,
+                           loader->GetScopedSectionBuffer(key));
+      EXPECT_TRUE(second_buf.OwnsMapping());
+      ASSERT_EQ(second_buf.Buffer().Size(), payload.size());
+      EXPECT_EQ(std::memcmp(second_buf.Buffer().Data(), payload.data(),
+                            payload.size()),
+                0);
+      EXPECT_FALSE(loader->IsSectionMappedForTesting(key));
+    }
+
+    // Cached GetSectionBuffer() stays mapped and valid even after a scoped
+    // handle for the same key is created and destroyed.
+    ASSERT_OK_AND_ASSIGN(auto cached_buf, loader->GetSectionBuffer(key));
+    EXPECT_TRUE(loader->IsSectionMappedForTesting(key));
+    {
+      ASSERT_OK_AND_ASSIGN(auto scoped_buf,
+                           loader->GetScopedSectionBuffer(key));
+      EXPECT_TRUE(scoped_buf.OwnsMapping());
+      EXPECT_EQ(std::memcmp(scoped_buf.Buffer().Data(), payload.data(),
+                            payload.size()),
+                0);
+    }
+    EXPECT_TRUE(loader->IsSectionMappedForTesting(key));
+    EXPECT_EQ(std::memcmp(cached_buf.Data(), payload.data(), payload.size()),
+              0);
+  }
+
+  // MemoryMappedFile-backed loader: scoped handles view the shared mapping
+  // without creating an extra mmap.
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<MemoryMappedFile> mapped_file,
+                         MemoryMappedFile::Create(test_file_path.string()));
+    ASSERT_OK_AND_ASSIGN(auto loader,
+                         LitertLmLoader::Create(std::move(mapped_file)));
+    for (int i = 0; i < 2; ++i) {
+      ASSERT_OK_AND_ASSIGN(auto scoped_buf,
+                           loader->GetScopedSectionBuffer(key));
+      EXPECT_FALSE(scoped_buf.OwnsMapping());
+      ASSERT_EQ(scoped_buf.Buffer().Size(), payload.size());
+      EXPECT_EQ(std::memcmp(scoped_buf.Buffer().Data(), payload.data(),
+                            payload.size()),
+                0);
+      EXPECT_FALSE(loader->IsSectionMappedForTesting(key));
+    }
+  }
+}
+
+TEST(LitertLmLoaderTest,
+     GetScopedSentencePieceTokenizerDoesNotRetainSectionMapping) {
+  const auto model_path = std::filesystem::path(::testing::SrcDir()) /
+                          "litert_lm/runtime/testdata/test_lm.litertlm";
+  ASSERT_OK_AND_ASSIGN(auto model_file, ScopedFile::Open(model_path.string()));
   ASSERT_OK_AND_ASSIGN(auto loader,
                        LitertLmLoader::Create(std::move(model_file)));
 
-  const BufferKey key(schema::AnySectionDataType_LlmMetadataProto);
-  ASSERT_OK_AND_ASSIGN(auto first_buf, loader->GetSectionBuffer(key));
-  ASSERT_EQ(first_buf.Size(), payload.size());
-  EXPECT_EQ(std::memcmp(first_buf.Data(), payload.data(), payload.size()), 0);
+  const BufferKey bare_key(schema::AnySectionDataType_SP_Tokenizer);
+  const BufferKey prefill_key(schema::AnySectionDataType_SP_Tokenizer,
+                              "tf_lite_prefill_decode");
 
-  loader->ReleaseSection(key);
+  std::string first_bytes;
+  {
+    auto first = loader->GetScopedSentencePieceTokenizer();
+    ASSERT_TRUE(first.has_value());
+    EXPECT_TRUE(first->OwnsMapping());
+    ASSERT_GT(first->Buffer().Size(), 0);
+    first_bytes.assign(first->Buffer().StrView());
+    EXPECT_FALSE(loader->IsSectionMappedForTesting(bare_key));
+    EXPECT_FALSE(loader->IsSectionMappedForTesting(prefill_key));
+  }
 
-  ASSERT_OK_AND_ASSIGN(auto second_buf, loader->GetSectionBuffer(key));
-  ASSERT_EQ(second_buf.Size(), payload.size());
-  EXPECT_EQ(std::memcmp(second_buf.Data(), payload.data(), payload.size()), 0);
+  // Repeat load after destruction remaps cleanly and returns identical bytes.
+  {
+    auto second = loader->GetScopedSentencePieceTokenizer();
+    ASSERT_TRUE(second.has_value());
+    EXPECT_TRUE(second->OwnsMapping());
+    EXPECT_EQ(second->Buffer().StrView(), first_bytes);
+    EXPECT_FALSE(loader->IsSectionMappedForTesting(bare_key));
+    EXPECT_FALSE(loader->IsSectionMappedForTesting(prefill_key));
+  }
+}
+
+TEST(LitertLmLoaderTest, GetHuggingFaceTokenizerDoesNotRetainSectionMapping) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_hf_tokenizer.litertlm";
+  ASSERT_OK_AND_ASSIGN(auto model_file, ScopedFile::Open(model_path.string()));
+  ASSERT_OK_AND_ASSIGN(auto loader,
+                       LitertLmLoader::Create(std::move(model_file)));
+
+  const BufferKey bare_key(schema::AnySectionDataType_HF_Tokenizer_Zlib);
+  const BufferKey prefill_key(schema::AnySectionDataType_HF_Tokenizer_Zlib,
+                              "tf_lite_prefill_decode");
+
+  auto first = loader->GetHuggingFaceTokenizer();
+  ASSERT_TRUE(first.has_value());
+  ASSERT_GT(first->Size(), 0);
+  EXPECT_FALSE(loader->IsSectionMappedForTesting(bare_key));
+  EXPECT_FALSE(loader->IsSectionMappedForTesting(prefill_key));
+
+  // Repeat load after the compressed section was unmapped.
+  auto second = loader->GetHuggingFaceTokenizer();
+  ASSERT_TRUE(second.has_value());
+  EXPECT_EQ(second->StrView(), first->StrView());
+  EXPECT_FALSE(loader->IsSectionMappedForTesting(bare_key));
+  EXPECT_FALSE(loader->IsSectionMappedForTesting(prefill_key));
+}
+
+TEST(LitertLmLoaderTest, ConcurrentTokenizerLoadsAreThreadSafe) {
+  constexpr int kNumThreads = 8;
+  constexpr int kIterations = 25;
+
+  // SentencePiece: concurrent scoped loads + cached loads must never race or
+  // unmap another thread's mapping.
+  {
+    const auto model_path = std::filesystem::path(::testing::SrcDir()) /
+                            "litert_lm/runtime/testdata/test_lm.litertlm";
+    ASSERT_OK_AND_ASSIGN(auto model_file,
+                         ScopedFile::Open(model_path.string()));
+    ASSERT_OK_AND_ASSIGN(auto loader,
+                         LitertLmLoader::Create(std::move(model_file)));
+
+    auto reference = loader->GetScopedSentencePieceTokenizer();
+    ASSERT_TRUE(reference.has_value());
+    const std::string expected(reference->Buffer().StrView());
+    reference.reset();
+
+    std::vector<std::thread> threads;
+    threads.reserve(kNumThreads);
+    for (int t = 0; t < kNumThreads; ++t) {
+      threads.emplace_back([&, t]() {
+        for (int i = 0; i < kIterations; ++i) {
+          if (t == 0 && (i % 5 == 0)) {
+            auto cached = loader->GetSentencePieceTokenizer();
+            ASSERT_TRUE(cached.has_value());
+            EXPECT_EQ(cached->StrView(), expected);
+          } else {
+            auto scoped = loader->GetScopedSentencePieceTokenizer();
+            ASSERT_TRUE(scoped.has_value());
+            EXPECT_EQ(scoped->Buffer().StrView(), expected);
+          }
+        }
+      });
+    }
+    for (auto& thread : threads) {
+      thread.join();
+    }
+  }
+
+  // HuggingFace: concurrent decompression + transient unmap must be safe.
+  {
+    const auto model_path =
+        std::filesystem::path(::testing::SrcDir()) /
+        "litert_lm/runtime/testdata/test_hf_tokenizer.litertlm";
+    ASSERT_OK_AND_ASSIGN(auto model_file,
+                         ScopedFile::Open(model_path.string()));
+    ASSERT_OK_AND_ASSIGN(auto loader,
+                         LitertLmLoader::Create(std::move(model_file)));
+
+    auto reference = loader->GetHuggingFaceTokenizer();
+    ASSERT_TRUE(reference.has_value());
+    const std::string expected(reference->StrView());
+
+    std::vector<std::thread> threads;
+    threads.reserve(kNumThreads);
+    for (int t = 0; t < kNumThreads; ++t) {
+      threads.emplace_back([&]() {
+        for (int i = 0; i < kIterations; ++i) {
+          auto tok = loader->GetHuggingFaceTokenizer();
+          ASSERT_TRUE(tok.has_value());
+          EXPECT_EQ(tok->StrView(), expected);
+        }
+      });
+    }
+    for (auto& thread : threads) {
+      thread.join();
+    }
+    EXPECT_FALSE(loader->IsSectionMappedForTesting(
+        BufferKey(schema::AnySectionDataType_HF_Tokenizer_Zlib)));
+    EXPECT_FALSE(loader->IsSectionMappedForTesting(BufferKey(
+        schema::AnySectionDataType_HF_Tokenizer_Zlib, "tf_lite_prefill_decode")));
+  }
 }
 
 }  // namespace
