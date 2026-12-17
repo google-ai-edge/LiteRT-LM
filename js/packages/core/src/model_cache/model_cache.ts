@@ -105,3 +105,7 @@ export declare interface ModelCache {
    */
   clear?(): Promise<void>;
 }
+
+/** A `ModelCache` that supports listing, deleting, and clearing models. */
+export type ManagedModelCache = ModelCache &
+  Required<Pick<ModelCache, 'list' | 'delete' | 'clear'>>;

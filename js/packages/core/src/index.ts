@@ -27,7 +27,7 @@ export {ActivationDataType, Backend, type BenchmarkInfo, KvCacheType} from './wa
 export * from './speculative_decoding_config.js';
 export {type ModelInput, type ResolvedModel, type ResolvedModelInput, resolveModel, type ResolveModelOptions} from './model_input.js';
 export * from './model_load_settings.js';
-export {type CachedModelInfo, type HuggingFaceModelRef, type HuggingFaceUri, type ModelCache, type ModelLoadProgress, type ModelSource, parseHuggingFaceUri, type ResolvedHuggingFaceModel, toHuggingFaceUri} from './model_cache/index.js';
+export {type CachedModelInfo, type HuggingFaceModelRef, type HuggingFaceUri, type ManagedModelCache, type ModelCache, type ModelLoadProgress, type ModelSource, parseHuggingFaceUri, type ResolvedHuggingFaceModel, toHuggingFaceUri} from './model_cache/index.js';
 export * from './engine_config.js';
 export * from './engine.js';
 export * from './session.js';

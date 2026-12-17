@@ -17,7 +17,7 @@
 import {CacheLike, getCacheEnvironment, StorageBucketLike} from './environment.js';
 import {parseHuggingFaceResolveUrl} from './hugging_face.js';
 import {getCacheLockName, getModelLockName, getSectionLockName, tryWithLock, withLock} from './locks.js';
-import {CachedModelInfo, ModelCache, ModelCachePutOptions} from './model_cache.js';
+import {CachedModelInfo, type ManagedModelCache, ModelCache, ModelCachePutOptions} from './model_cache.js';
 import {type LitertlmSection} from './model_cache_wasm.js';
 import {composeModelBlob, createUnkeyedSectionUrl, encodeBase64, getCachedModelInfo, getKeyFromManifestUrl, getManifestUrl, getSectionUrl, getSha256FromSectionUrl, isSectionUrl, isUnkeyedSectionUrl, type ManifestSection, MANIFEST_FORMAT, MANIFEST_VERSION, type ModelManifest, parseManifest} from './model_manifest.js';
 import {getCacheKey, ModelSource, resolveModelUrl, toModelSource} from './model_source.js';
@@ -51,7 +51,7 @@ const persistedBuckets = new Set<string>();
 /** Whether origin-level persistent storage has been requested on this page. */
 let originStoragePersisted = false;
 
-let defaultModelCache: ModelCache | undefined;
+let defaultModelCache: ManagedModelCache | undefined;
 
 /** Resets the state kept for the page, for tests. */
 export function resetModelCacheStateForTesting(): void {
@@ -69,7 +69,7 @@ declare interface OpenedCache {
 /** Entry URLs of the cached sections, by SHA-256. */
 type SectionIndex = Map<string, string>;
 
-class CacheApiModelCache implements ModelCache {
+class CacheApiModelCache implements ManagedModelCache {
   readonly name: string;
   private readonly persistentStorage: boolean;
   private opened?: Promise<OpenedCache>;
@@ -639,7 +639,7 @@ async function checkQuota(size: number): Promise<void> {
  */
 export function createCacheApiModelCache(
   options: CacheApiModelCacheOptions = {},
-): ModelCache {
+): ManagedModelCache {
   return new CacheApiModelCache(options);
 }
 
@@ -651,7 +651,7 @@ export function createCacheApiModelCache(
  * (Chromium), since other browsers can't read large cached models without
  * copying them. Elsewhere, pass a cache explicitly to cache models.
  */
-export function getDefaultModelCache(): ModelCache | undefined {
+export function getDefaultModelCache(): ManagedModelCache | undefined {
   if (!getCacheEnvironment().storageBuckets) return undefined;
   defaultModelCache ??= createCacheApiModelCache();
   return defaultModelCache;

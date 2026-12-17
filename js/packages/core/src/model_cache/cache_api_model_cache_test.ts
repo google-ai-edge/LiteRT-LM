@@ -227,7 +227,7 @@ describe('createCacheApiModelCache', () => {
 
     await cache.put({url, sha256: 'ab'.repeat(32)}, new Blob([model]));
 
-    expect(await cache.list!()).toEqual([
+    expect(await cache.list()).toEqual([
       {
         key: 'ab'.repeat(32),
         url,
@@ -640,8 +640,8 @@ describe('createCacheApiModelCache', () => {
     expect(await readBlob(await cache.get({url: MODEL_URL}))).toEqual(
       synthetic,
     );
-    expect((await cache.list!()).map((m) => m.key)).toEqual([MODEL_URL]);
-    expect(await cache.delete!(MODEL_URL)).toBeTrue();
+    expect((await cache.list()).map((m) => m.key)).toEqual([MODEL_URL]);
+    expect(await cache.delete(MODEL_URL)).toBeTrue();
     expect(await sectionUrls()).toEqual([]);
   });
 
@@ -663,10 +663,10 @@ describe('createCacheApiModelCache', () => {
     await cache.put({url: MODEL_URL, cacheKey: '.'}, new Blob([model]));
     await cache.put({url: OTHER_URL, cacheKey: '..'}, new Blob([legacyModel]));
 
-    expect((await cache.list!()).map((m) => m.key)).toEqual(
+    expect((await cache.list()).map((m) => m.key)).toEqual(
       jasmine.arrayWithExactContents(['.', '..']),
     );
-    expect(await cache.delete!('.')).toBeTrue();
+    expect(await cache.delete('.')).toBeTrue();
     expect(await readBlob(await cache.get({url: OTHER_URL, cacheKey: '..'})))
       .toEqual(legacyModel);
   });
@@ -726,7 +726,7 @@ describe('createCacheApiModelCache', () => {
     await entries.put(MODEL_URL, new Response('not ours'));
     await entries.put(getManifestUrl('future'), new Response(FUTURE_MANIFEST));
 
-    expect(await cache.list!()).toEqual(
+    expect(await cache.list()).toEqual(
       jasmine.arrayWithExactContents([
         jasmine.objectContaining({
           key: 'ab'.repeat(32),
@@ -748,15 +748,15 @@ describe('createCacheApiModelCache', () => {
     await cache.put({url: MODEL_URL}, new Blob([model]));
     await cache.put({url: OTHER_URL}, new Blob([legacyModel]));
 
-    expect(await cache.delete!(OTHER_URL)).toBeTrue();
+    expect(await cache.delete(OTHER_URL)).toBeTrue();
 
     expect(await cache.get({url: OTHER_URL})).toBeUndefined();
     expect((await sectionUrls()).length).toBe(sections.length);
     expect(await readBlob(await cache.get({url: MODEL_URL}))).toEqual(model);
 
-    expect(await cache.delete!(MODEL_URL)).toBeTrue();
+    expect(await cache.delete(MODEL_URL)).toBeTrue();
     expect(await sectionUrls()).toEqual([]);
-    expect(await cache.delete!(MODEL_URL)).toBeFalse();
+    expect(await cache.delete(MODEL_URL)).toBeFalse();
   });
 
   it('deletes unshared sections when overwriting a cached model', async () => {
@@ -802,7 +802,7 @@ describe('createCacheApiModelCache', () => {
     const entries = await defaultCache();
     await entries.put(getSectionUrl('f'.repeat(64)), new Response('orphan'));
 
-    await cache.delete!(MODEL_URL);
+    await cache.delete(MODEL_URL);
 
     expect(entries.entries.size).toBe(0);
   });
@@ -814,7 +814,7 @@ describe('createCacheApiModelCache', () => {
     await entries.put(getManifestUrl('future'), new Response(FUTURE_MANIFEST));
     spyOn(console, 'warn');
 
-    await cache.delete!(MODEL_URL);
+    await cache.delete(MODEL_URL);
 
     expect((await sectionUrls()).length).toBe(sections.length);
     expect(console.warn).toHaveBeenCalled();
@@ -835,7 +835,7 @@ describe('createCacheApiModelCache', () => {
     });
     spyOn(console, 'warn');
 
-    await cache.delete!(MODEL_URL);
+    await cache.delete(MODEL_URL);
 
     expect(console.warn).not.toHaveBeenCalled();
     expect(await sectionUrls()).toEqual([]);
@@ -855,7 +855,7 @@ describe('createCacheApiModelCache', () => {
     );
 
     let deleted = false;
-    const deletion = cache.delete!(MODEL_URL).then((result) => {
+    const deletion = cache.delete(MODEL_URL).then((result) => {
       deleted = result;
     });
     await flush();
@@ -875,7 +875,7 @@ describe('createCacheApiModelCache', () => {
     source.enqueue(legacyModel.slice(0, sections[0].endOffset + 1));
     await flush();
 
-    const deletion = cache.delete!(MODEL_URL);
+    const deletion = cache.delete(MODEL_URL);
     await flush();
     expect(locks.heldMode(getCacheLockName('litertlm-models'))).toBe('shared');
     source.enqueue(legacyModel.slice(sections[0].endOffset + 1));
@@ -955,9 +955,16 @@ describe('createCacheApiModelCache', () => {
     it('imports a model into the default cache', async () => {
       await importModel(MODEL_URL, new Blob([model]));
 
+      const defaultModelCache = getDefaultModelCache()!;
       expect(
-        await readBlob(await getDefaultModelCache()!.get({url: MODEL_URL})),
+        await readBlob(await defaultModelCache.get({url: MODEL_URL})),
       ).toEqual(model);
+      expect((await defaultModelCache.list()).map((m) => m.key)).toEqual([
+        MODEL_URL,
+      ]);
+      expect(await defaultModelCache.delete(MODEL_URL)).toBeTrue();
+      await defaultModelCache.clear();
+      expect(await defaultModelCache.list()).toEqual([]);
     });
   });
 
@@ -1121,9 +1128,9 @@ describe('createCacheApiModelCache', () => {
     const unrelatedUrl = 'https://example.com/unrelated.litertlm';
     await entries.put(unrelatedUrl, new Response('keep'));
 
-    await cache.clear!();
+    await cache.clear();
 
-    expect(await cache.list!()).toEqual([]);
+    expect(await cache.list()).toEqual([]);
     expect(await cache.get({url: MODEL_URL})).toBeUndefined();
     expect(await cache.get({url: OTHER_URL})).toBeUndefined();
     expect(await sectionUrls()).toEqual([]);
@@ -1136,12 +1143,12 @@ describe('createCacheApiModelCache', () => {
     await entries.put(getSectionUrl('a'.repeat(64)), new Response('partial'));
     await entries.put(createUnkeyedSectionUrl(), new Response('orphan'));
 
-    await cache.clear!();
+    await cache.clear();
 
     expect(entries.entries.size).toBe(0);
 
     // Clearing an already-empty cache succeeds cleanly.
-    await cache.clear!();
+    await cache.clear();
     expect(entries.entries.size).toBe(0);
   });
 
@@ -1164,7 +1171,7 @@ describe('createCacheApiModelCache', () => {
     await flush();
 
     let cleared = false;
-    const clearing = cache.clear!().then(() => {
+    const clearing = cache.clear().then(() => {
       cleared = true;
     });
     await flush();

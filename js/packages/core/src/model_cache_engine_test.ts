@@ -15,7 +15,7 @@
  */
 
 import {Backend, Engine, LiteRtLm, loadLiteRtLm, ModelLoadProgress, unloadLiteRtLm} from '@litert-lm/core';
-import {createCacheApiModelCache, getDefaultModelCache, ModelCache} from '@litert-lm/core/model-cache';
+import {createCacheApiModelCache, getDefaultModelCache, type ManagedModelCache} from '@litert-lm/core/model-cache';
 // Placeholder for internal dependency on trusted resource url
 
 const MODEL_PATH = '/models/tiny_gemma.litertlm';
@@ -40,7 +40,7 @@ async function isServed(path: string): Promise<boolean> {
 describe('Engine model caching', () => {
   const cacheName = `litertlm-models-test-${Date.now()}`;
   let liteRtLm: LiteRtLm;
-  let cache: ModelCache;
+  let cache: ManagedModelCache;
   // The open-source unit test runner doesn't serve `/models`.
   let modelAvailable = false;
 
@@ -62,9 +62,7 @@ describe('Engine model caching', () => {
   });
 
   afterEach(async () => {
-    for (const model of await cache.list!()) {
-      await cache.delete!(model.key);
-    }
+    await cache.clear();
   });
 
   async function createEngine(onProgress?: (p: ModelLoadProgress) => void):
@@ -107,7 +105,7 @@ describe('Engine model caching', () => {
       totalBytes: cached!.size,
     }));
     expect(lastProgress!.loadedBytes).toBeGreaterThan(0);
-    const [info] = await cache.list!();
+    const [info] = await cache.list();
     expect(info).toEqual(jasmine.objectContaining({
       key: new URL(MODEL_PATH, location.href).href,
       size: cached!.size,

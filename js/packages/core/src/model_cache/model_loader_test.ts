@@ -1295,7 +1295,7 @@ describe('prefetchModel', () => {
     );
     // Cached by the file's SHA-256, which is what a resolved hf:// source is
     // keyed by.
-    expect(await cache.list!()).toEqual([
+    expect(await cache.list()).toEqual([
       jasmine.objectContaining({key: sha256, sha256, size: model.length}),
     ]);
   });
