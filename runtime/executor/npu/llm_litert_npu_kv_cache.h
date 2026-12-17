@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -32,6 +33,10 @@
 #include "runtime/proto/executor_metadata.pb.h"
 
 namespace litert::lm {
+
+namespace internal {
+struct StageUpdatePlan;
+}  // namespace internal
 
 // Extracts the KV cache init value from ModelResources metadata if available.
 int64_t GetKvCacheInitValue(ModelResources& resources);
@@ -106,33 +111,12 @@ struct CacheUpdateSignatures {
 // =============================================================================
 class NpuKVCache {
  public:
-  NpuKVCache() = default;
+  NpuKVCache();
+  ~NpuKVCache();
   NpuKVCache(const NpuKVCache&) = delete;
   NpuKVCache& operator=(const NpuKVCache&) = delete;
-  NpuKVCache(NpuKVCache&& other) noexcept
-      : method_(other.method_),
-        compiled_model_(other.compiled_model_),
-        cache_update_context_(std::move(other.cache_update_context_)),
-        kv_quant_params_(std::move(other.kv_quant_params_)),
-        layout_(other.layout_),
-        kv_cache_init_value_(other.kv_cache_init_value_),
-        dequant_scratch_(std::move(other.dequant_scratch_)) {
-    other.InvalidateStagePlans();
-  }
-  NpuKVCache& operator=(NpuKVCache&& other) noexcept {
-    if (this != &other) {
-      method_ = other.method_;
-      compiled_model_ = other.compiled_model_;
-      cache_update_context_ = std::move(other.cache_update_context_);
-      kv_quant_params_ = std::move(other.kv_quant_params_);
-      layout_ = other.layout_;
-      kv_cache_init_value_ = other.kv_cache_init_value_;
-      dequant_scratch_ = std::move(other.dequant_scratch_);
-      InvalidateStagePlans();
-      other.InvalidateStagePlans();
-    }
-    return *this;
-  }
+  NpuKVCache(NpuKVCache&&) noexcept;
+  NpuKVCache& operator=(NpuKVCache&&) noexcept;
 
   // --- Lifecycle & Creation ---
   static absl::StatusOr<NpuKVCache> Create(
@@ -161,7 +145,10 @@ class NpuKVCache {
     compiled_model_ = compiled_model;
   }
 
-  void SetLayout(const NpuGraphLayout* layout) { layout_ = layout; }
+  void SetLayout(const NpuGraphLayout* layout) {
+    layout_ = layout;
+    InvalidateStagePlans();
+  }
   const NpuGraphLayout* GetLayout() const { return layout_; }
 
   // --- Stage 1: Prefill ---
@@ -258,13 +245,7 @@ class NpuKVCache {
       KVCacheUpdateMethod method, const ::litert::CompiledModel* compiled_model,
       InferenceContext cache_update_context,
       absl::flat_hash_map<absl::string_view, HWQuantParams> kv_quant_params,
-      const NpuGraphLayout* layout, int64_t kv_cache_init_value = 0)
-      : method_(method),
-        compiled_model_(compiled_model),
-        cache_update_context_(std::move(cache_update_context)),
-        kv_quant_params_(std::move(kv_quant_params)),
-        layout_(layout),
-        kv_cache_init_value_(kv_cache_init_value) {}
+      const NpuGraphLayout* layout, int64_t kv_cache_init_value = 0);
 
   KVCacheUpdateMethod method_ = KVCacheUpdateMethod::kModel;
   const ::litert::CompiledModel* compiled_model_ = nullptr;
@@ -273,55 +254,18 @@ class NpuKVCache {
   const NpuGraphLayout* layout_ = nullptr;
   int64_t kv_cache_init_value_ = 0;
 
-  struct KVUpdateEntry {
-    ::litert::TensorBuffer* in_cache = nullptr;
-    ::litert::TensorBuffer* out_cache = nullptr;  // non-null only if distinct
-    const ::litert::TensorBuffer* slice = nullptr;
-    size_t element_size = 0;
-    size_t slice_num_elements = 0;
-    int64_t outer_size = 0;
-    int64_t cache_seq = 0;
-    int64_t hidden_dim = 0;
-    int64_t slice_seq = 0;
-    bool cache_is_transposed = false;
-    bool slice_is_transposed = false;
-    bool is_layer_ringbuffer = false;
-    bool dequant_int16_to_fp32 = false;
-    float scale = 1.0f;
-    int64_t zero_point = 0;
-  };
-  struct CopyEntry {
-    ::litert::TensorBuffer* in_cache = nullptr;
-    ::litert::TensorBuffer* out_cache = nullptr;  // non-null only if distinct
-    const ::litert::TensorBuffer* slice = nullptr;
-    size_t bytes = 0;
-  };
-  struct StageUpdatePlan {
-    bool initialized = false;
-    ::litert::TensorBuffer* input_pos = nullptr;
-    size_t pos_num_elements = 0;
-    ::litert::TensorBuffer* valid_mask = nullptr;
-    std::vector<KVUpdateEntry> kv_entries;
-    std::vector<CopyEntry> copy_entries;
-  };
-
-  absl::Status BuildStagePlan(
+  absl::Status RunStageHWUpdate(
       absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>&
           in_buffers,
       absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>&
           out_buffers,
-      StageUpdatePlan& plan);
-  absl::Status RunCachedHWUpdate(StageUpdatePlan& plan,
-                                 int num_valid_tokens = -1);
-  void InvalidateStagePlans() {
-    prefill_plan_.initialized = false;
-    decode_plan_.initialized = false;
-    verify_plan_.initialized = false;
-  }
+      std::unique_ptr<internal::StageUpdatePlan>& plan,
+      int num_valid_tokens = -1);
+  void InvalidateStagePlans();
 
-  StageUpdatePlan prefill_plan_;
-  StageUpdatePlan decode_plan_;
-  StageUpdatePlan verify_plan_;
+  std::unique_ptr<internal::StageUpdatePlan> prefill_plan_;
+  std::unique_ptr<internal::StageUpdatePlan> decode_plan_;
+  std::unique_ptr<internal::StageUpdatePlan> verify_plan_;
   std::vector<float> dequant_scratch_;
 };
 
