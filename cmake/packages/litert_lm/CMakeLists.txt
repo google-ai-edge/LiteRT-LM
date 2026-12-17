@@ -233,6 +233,7 @@ set(LITERTLM_PROTO_FILES
   "${LITERTLM_PROJECT_ROOT}/runtime/proto/token.proto"
   "${LITERTLM_PROJECT_ROOT}/runtime/executor/proto/constrained_decoding_options.proto"
   "${LITERTLM_PROJECT_ROOT}/runtime/proto/executor_metadata.proto"
+  "${LITERTLM_PROJECT_ROOT}/runtime/proto/checkpoint_manifest.proto"
   "${LITERTLM_PROJECT_ROOT}/runtime/util/external_file.proto"
   CACHE INTERNAL
   "Protobuf files that will be processed with protoc")

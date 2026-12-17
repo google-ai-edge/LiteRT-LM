@@ -27,6 +27,26 @@ package(
 licenses(["notice"])
 
 tf_proto_library(
+    name = "checkpoint_manifest",
+    srcs = ["checkpoint_manifest.proto"],
+    deps = [
+        ":llm_metadata",
+        ":sampler_params",
+        ":token",
+    ],
+)
+
+alias(
+    name = "checkpoint_manifest_proto",
+    actual = ":checkpoint_manifest",
+)
+
+alias(
+    name = "checkpoint_manifest_cc_proto",
+    actual = ":checkpoint_manifest_cc",
+)
+
+tf_proto_library(
     name = "engine",
     srcs = ["engine.proto"],
 )

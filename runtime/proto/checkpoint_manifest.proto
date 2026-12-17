@@ -1,0 +1,339 @@
+// Copyright 2026 The ODML Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// The manifest of a session checkpoint file.
+//
+// A checkpoint file is a LiteRT-LM container with two sections: this manifest,
+// and the state section, which holds the bytes of the state tensors one after
+// another.
+
+// This file stays on proto3, like the other protos of this package, because it
+// is also built by the open-source Bazel and CMake builds.
+syntax = "proto3";
+
+package litert.lm.proto;
+
+import "runtime/proto/llm_metadata.proto";
+import "runtime/proto/sampler_params.proto";
+import "runtime/proto/token.proto";
+
+option java_multiple_files = true;
+option java_package = "com.google.litert.lm.proto";
+option java_outer_classname = "CheckpointManifestOuterClass";
+
+// Describes what a checkpoint file holds and where the state tensors are in
+// its state section.
+//
+// The fields are grouped by what a reader uses them for, and numbered in that
+// order.
+//
+// Next ID: 15
+message CheckpointManifest {
+  // The type of the elements of a state tensor.
+  enum ElementType {
+    ELEMENT_TYPE_UNSPECIFIED = 0;
+    ELEMENT_TYPE_BOOL = 1;
+    ELEMENT_TYPE_INT8 = 2;
+    ELEMENT_TYPE_INT16 = 3;
+    ELEMENT_TYPE_INT32 = 4;
+    ELEMENT_TYPE_INT64 = 5;
+    ELEMENT_TYPE_UINT8 = 6;
+    ELEMENT_TYPE_UINT16 = 7;
+    ELEMENT_TYPE_UINT32 = 8;
+    ELEMENT_TYPE_UINT64 = 9;
+    ELEMENT_TYPE_FLOAT16 = 10;
+    ELEMENT_TYPE_FLOAT32 = 11;
+    ELEMENT_TYPE_FLOAT64 = 12;
+  }
+
+  // One tensor of executor state stored in the state section.
+  //
+  // Next ID: 7
+  message StateRecord {
+    // Identifies the tensor to the executor that wrote it. Unique within the
+    // file.
+    string name = 1;
+
+    ElementType element_type = 2;
+
+    // The shape of the tensor as stored. It can be a slice of the buffer that
+    // the executor keeps in memory.
+    repeated int64 dimensions = 3;
+
+    // The offset of the first byte of the tensor from the start of the state
+    // section.
+    uint64 offset = 4;
+
+    // The number of bytes of the tensor: the product of `dimensions` times the
+    // size of an element.
+    uint64 size_bytes = 5;
+
+    // The CRC-32C checksum of the bytes of the tensor.
+    fixed32 crc32c = 6;
+  }
+
+  // Identifies a file with weights, which is a model or a LoRA, by its size
+  // and a checksum over samples of its content, so that it can be computed
+  // without reading the whole file.
+  //
+  // This is not a hash of the whole file. Two files of the same size that
+  // differ only between the samples have the same identity. It tells apart
+  // model files that differ throughout, as two sets of weights do; it does not
+  // detect a small edit between the samples or a file crafted to match.
+  //
+  // Next ID: 4
+  message ModelIdentity {
+    // How `content_crc32c` is computed. A scheme never changes once it is in
+    // use; a different way to sample gets a new value.
+    enum Scheme {
+      SCHEME_UNSPECIFIED = 0;
+
+      // A file of at most 128 KiB is covered in full. A larger file is covered
+      // by its first 16 KiB followed by 16 blocks of 4 KiB: with
+      // stride = (size_bytes - 4096) / 16, rounded down, block i starts at
+      // offset i * stride for i in [1, 15], and the last block is the last
+      // 4096 bytes of the file. The checksum is the CRC-32C of these bytes in
+      // that order.
+      SCHEME_SAMPLED_BLOCKS_V1 = 1;
+
+      // Covers only the header of a LiteRT-LM file, which is all that is left
+      // of a file once it was loaded from a stream: `size_bytes` is the size
+      // of the header in bytes, and the checksum is the CRC-32C of the header,
+      // from the first byte of the file. Only made for a header with a `uuid`
+      // in its system metadata: without it, files with the same sections of
+      // the same sizes have the same header. The model builder normally sets
+      // the `uuid` to a random value. Model files that were built with the
+      // same `uuid`, as reproducible builds are, and whose headers are
+      // otherwise the same, have the same identity.
+      SCHEME_LITERTLM_HEADER_V1 = 2;
+    }
+
+    Scheme scheme = 1;
+
+    // The size in bytes of what `scheme` covers. For SCHEME_SAMPLED_BLOCKS_V1
+    // that is the file, or the buffer that holds the content of the file for a
+    // model that is loaded from memory.
+    uint64 size_bytes = 2;
+
+    // The checksum of the sampled bytes, as `scheme` defines.
+    fixed32 content_crc32c = 3;
+  }
+
+  // The state of a random engine of the session.
+  //
+  // Next ID: 3
+  message RandomEngineState {
+    // The first value that an engine of the writer's kind returns after it is
+    // seeded with 20260101. A reader whose engine returns another value has a
+    // different kind of engine, for which `state` means nothing.
+    uint64 engine_check = 1;
+
+    // The state of the engine, as its stream output operator writes it.
+    string state = 2;
+  }
+
+  // The random state of a session, which is all that its sampling draws from:
+  // one engine for each stream of `litert::lm::RandomState`.
+  //
+  // Next ID: 4
+  message RandomState {
+    // Draws the uniforms that samplers turn into tokens. It is a
+    // `std::default_random_engine`, which is another kind of engine in each
+    // standard library.
+    RandomEngineState sampling = 1;
+
+    // Draw the lenient acceptance tests of speculative decoding: one engine
+    // for the rounds of the MTP drafter and one for draft verification. Both
+    // are a `std::mt19937_64`.
+    RandomEngineState drafter_lenience = 2;
+    RandomEngineState draft_verifier_lenience = 3;
+  }
+
+  // The settings of the session that wrote the file. A load compares them with
+  // the settings of the loading session and never applies them: a session in
+  // which a setting has another value does not load the file.
+  //
+  // A writer sets every field. A setting that a file does not have, because
+  // the runtime that wrote it did not know the setting, is not compared.
+  //
+  // Next ID: 8
+  message SessionSettings {
+    // The token that starts the context, or -1 if the session adds none.
+    optional int32 start_token_id = 1;
+
+    // Whether the session puts the prompt templates around each turn.
+    optional bool applies_prompt_templates = 2;
+
+    // The text that the session puts before and after a turn of each role.
+    PromptTemplates prompt_templates = 3;
+
+    // How a token is sampled: the type, k, p and the temperature. The other
+    // fields are not recorded: `random_state` replaces the seed, and a
+    // checkpoint is not tied to the backend that the sampler runs on or to how
+    // it computes the log probabilities that it reports.
+    SamplerParameters sampler = 4;
+
+    // The token sequences that end a reply.
+    repeated TokenIds stop_tokens = 5;
+
+    // The tokens that are never sampled, in ascending order.
+    repeated int32 suppressed_tokens = 6;
+
+    // The lenience of speculative decoding: the probability that a drafted
+    // token is accepted although the model disagrees with it. 0 if the session
+    // sets none.
+    optional float speculative_decoding_lenience = 7;
+  }
+
+  // Where a session is in a turn.
+  enum SessionState {
+    SESSION_STATE_UNSPECIFIED = 0;
+
+    // Nothing was processed yet.
+    SESSION_STATE_FRESH = 1;
+
+    // Input was processed and no output was generated after it.
+    SESSION_STATE_PREFILLED = 2;
+
+    // Output was generated after the last input.
+    SESSION_STATE_DECODED = 3;
+  }
+
+  // The state of a conversation, for a file that a `Conversation` wrote.
+  //
+  // Next ID: 5
+  message ConversationState {
+    // The parts of the conversation's configuration that decided the tokens in
+    // the file: a checksum of each part that is text, and the value of each
+    // flag. A load compares each part with the configuration of the loading
+    // conversation and never applies it, so that its error can name the part
+    // that differs. A part that a file does not have is not compared. A
+    // checksum is the CRC-32C of the text of the part.
+    //
+    // Next ID: 8
+    message ConfigChecksums {
+      // The source text of the prompt template.
+      optional fixed32 prompt_template_crc32c = 1;
+
+      // The preface messages, the tool declarations and the extra template
+      // context, each as JSON with sorted keys.
+      optional fixed32 preface_messages_crc32c = 2;
+      optional fixed32 tools_crc32c = 3;
+      optional fixed32 extra_context_crc32c = 4;
+
+      // The name, start, end and reasoning flag of each channel, and whether
+      // channel content is filtered from the context.
+      optional fixed32 channels_crc32c = 5;
+
+      // Whether the conversation enables thinking in its configuration. A
+      // conversation without a thinking configuration differs from one that
+      // turns thinking off: only the second tells the prompt template that
+      // thinking is off, and a template can turn it on by default.
+      enum Thinking {
+        THINKING_UNSPECIFIED = 0;  // The file does not say; not compared.
+        THINKING_NOT_CONFIGURED = 1;
+        THINKING_DISABLED = 2;
+        THINKING_ENABLED = 3;
+      }
+      Thinking thinking = 6;
+
+      // Whether the preface is processed when the conversation is created.
+      optional bool preface_prefilled = 7;
+    }
+
+    // The version of this message. A conversation rejects a version that it
+    // does not know.
+    int32 version = 1;
+
+    // The message history, in order. Each entry is one message as JSON text.
+    repeated string messages = 2;
+
+    // Whether a message was still being appended, so that its turn is open.
+    bool is_appending_message = 3;
+
+    ConfigChecksums config_checksums = 4;
+  }
+
+  // ---- Whether a reader may load the file ----
+
+  // The version of the layout of the file. Readers reject files whose version
+  // they do not know.
+  int32 format_version = 1;
+
+  // The model file that the checkpoint was made with. A checkpoint is only
+  // loaded into a session that runs the same model.
+  //
+  // `model` has the scheme SCHEME_SAMPLED_BLOCKS_V1. It is unset for a model
+  // that was loaded from a stream, which cannot be sampled. `model_header` has
+  // the scheme SCHEME_LITERTLM_HEADER_V1, and is unset for a model file
+  // without a header that the scheme accepts. A reader compares `model` if it
+  // has one for its own model too, and `model_header` otherwise.
+  ModelIdentity model = 2;
+  ModelIdentity model_header = 3;
+
+  // The LoRA files that the session applies to the model and to the audio
+  // encoder. Unset for a session without that LoRA. A checkpoint is only
+  // loaded into a session with the same LoRAs: the context of the checkpoint
+  // was computed with them, and it does not continue correctly without them.
+  ModelIdentity lora = 4;
+  ModelIdentity audio_lora = 5;
+
+  // ---- The session ----
+
+  // The tokens of the context at the checkpoint, in order. Their number is the
+  // step of the checkpoint. The last token is the pending input: it is part of
+  // the context, but the model has not processed it yet.
+  //
+  // Input that is not text, like an image, appears as negative placeholders.
+  // A context with such input can only be loaded from `records`; any other
+  // context can also be rebuilt by processing the tokens again.
+  repeated int32 token_ids = 6;
+
+  SessionState session_state = 7;
+
+  // The random state of the session. It makes a loaded session sample the
+  // same tokens as the session that was saved would have. A reader takes over
+  // each engine that is of the kind of its own, and keeps its own otherwise.
+  RandomState random_state = 8;
+
+  // The settings of the session. A checkpoint is only loaded into a session
+  // with the same settings: the context was built with them, and the loaded
+  // session is meant to continue as the saved one would have.
+  SessionSettings session_settings = 9;
+
+  // ---- The model state ----
+
+  // The executor and the backend that wrote `records`, as
+  // `LlmExecutorBase::ExecutorBackendName()` and `GetBackendString()` name
+  // them. Empty if there are no records. A reader that runs another executor
+  // or backend does not use the records.
+  string executor_name = 10;
+  string backend = 11;
+
+  // The state tensors, in the order they are stored in the state section.
+  repeated StateRecord records = 12;
+
+  // ---- The conversation ----
+
+  // The conversation that the session belongs to. Unset in a file that a
+  // session wrote on its own. A session that loads the file ignores it.
+  ConversationState conversation = 13;
+
+  // ---- Diagnostics ----
+
+  // The version of the runtime that wrote the file. For diagnostics only: it
+  // does not decide whether a file can be loaded. A runtime from the CMake
+  // build writes "0.0.0", because that build does not set the version.
+  string runtime_version = 14;
+}

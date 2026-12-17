@@ -543,6 +543,27 @@ target_link_libraries(runtime_executor_magic_number_configs_helper
 
 
 # ==============================================================================
+# State Record
+# ==============================================================================
+add_litertlm_library(runtime_executor_state_record STATIC
+  state_record.cc
+)
+add_library(LiteRTLM::Runtime::Executor::StateRecord
+  ALIAS runtime_executor_state_record)
+
+target_include_directories(runtime_executor_state_record
+  PUBLIC
+    ${LITERTLM_GENERATED_SRC_DIR}
+    ${LITERT_INCLUDE_DIR}
+    ${LITERTLM_INCLUDE_PATHS}
+)
+
+target_link_libraries(runtime_executor_state_record
+  PUBLIC
+    LITERTLM_DEPS
+)
+
+# ==============================================================================
 # Cancellation Latch
 # ==============================================================================
 add_litertlm_library(runtime_executor_cancellation_latch STATIC
@@ -906,6 +927,7 @@ target_link_libraries(runtime_executor_libs INTERFACE
   LiteRTLM::Runtime::Executor::SpeculativeDecodingController
   LiteRTLM::Runtime::Executor::SpeculativeDecodingMode
   LiteRTLM::Runtime::Executor::YnnpackMode
+  LiteRTLM::Runtime::Executor::StateRecord
   LiteRTLM::Runtime::Executor::Npu
   LiteRTLM::Runtime::Executor::LlmNpuCompiledModel
   LiteRTLM::Runtime::Executor::LlmProcessedContextInterface

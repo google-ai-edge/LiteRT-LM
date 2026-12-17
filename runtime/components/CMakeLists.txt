@@ -14,6 +14,7 @@
 
 set(PKG_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 
+add_subdirectory(checkpoint)
 add_subdirectory(embedding_lookup)
 add_subdirectory(constrained_decoding)
 add_subdirectory(preprocessor)
@@ -490,6 +491,7 @@ add_litertlm_library(runtime_components_libs INTERFACE)
 add_library(LiteRTLM::Runtime::Components ALIAS runtime_components_libs)
 
 target_link_libraries(runtime_components_libs INTERFACE
+  LiteRTLM::Runtime::Components::Checkpoint
   LiteRTLM::Runtime::Components::ConstrainedDecoding
   LiteRTLM::Runtime::Components::EmbeddingLookup
   LiteRTLM::Runtime::Components::Preprocessor

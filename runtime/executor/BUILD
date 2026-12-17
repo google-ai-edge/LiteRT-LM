@@ -2232,6 +2232,32 @@ cc_test(
 # Interfaces
 # ==================================================================================================
 cc_library(
+    name = "state_record",
+    srcs = ["state_record.cc"],
+    hdrs = ["state_record.h"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_element_type",
+    ],
+)
+
+cc_test(
+    name = "state_record_test",
+    srcs = ["state_record_test.cc"],
+    deps = [
+        ":state_record",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@litert//litert/cc:litert_element_type",
+        "//runtime/util:test_utils",
+    ],
+)
+
+cc_library(
     name = "state_interface",
     hdrs = ["state_interface.h"],
     deps = [
