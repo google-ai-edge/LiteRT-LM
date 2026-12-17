@@ -1,7 +1,7 @@
 # LiteRT-LM JS API
 
 The JavaScript API of LiteRT-LM for running LLMs in the browser. This is an
-early preview that supports text-in / text-out running in WebGPU.
+early preview that runs in WebGPU and supports text, image, and audio input.
 [LiteRT-LM](https://www.google.com/url?sa=D&q=https%3A%2F%2Fai.google.dev%2Fedge%2Flitert-lm%2F)
 is the **production-ready** orchestration layer to run LLMs with LiteRT,
 engineered for **high-performance**, **cross-platform** execution.
@@ -29,6 +29,10 @@ const engine = await Engine.create({
 Some of these models are gated: Hugging Face only lets users who have accepted
 the model's license download them. To load one, pass the access token of such a
 user (see [Gated Models](#gated-models)).
+
+All of these Gemma 4 models also accept images as input, and E2B, E4B, and 12B
+also accept audio (see
+[Multimodal Input](#multimodal-input-images-and-audio)).
 
 ## Introduction
 
@@ -143,6 +147,53 @@ const engine = await Engine.create({
 
 **Caution:** Don't embed your own access token in a web page: everyone who
 loads the page can read it.
+
+### Model Caching
+
+In Chromium browsers (which support Storage Buckets), `Engine.create()` and
+`EmbeddingEngine.create()` automatically cache models loaded from a URL,
+`hf://` URI, or `ModelSource` in the Cache API, storing each `.litertlm` section
+separately so shared sections are deduplicated and updates download only missing
+sections. Pass `onModelLoadProgress`, `signal`, or `modelCache: false` in
+`EngineConfig` / `EmbeddingEngineConfig` to track progress, cancel a download,
+or disable caching:
+
+```ts
+const engine = await Engine.create({
+  model: 'hf://litert-community/gemma-4-E2B-it-litert-lm',
+  onModelLoadProgress: ({source, loadedBytes, totalBytes}) => {
+    console.log(`${source}: ${loadedBytes} / ${totalBytes ?? '?'} bytes`);
+  },
+  // modelCache: false, // Opt out of caching
+});
+```
+
+Use `@litert-lm/core/model-cache` (which has no dependency on the engine WASM
+and works in service workers) to prefetch, inspect, import local `Blob`/`File`
+models, or delete cached entries:
+
+```ts
+import {
+  getDefaultModelCache,
+  importModel,
+  prefetchModel,
+} from '@litert-lm/core/model-cache';
+
+await prefetchModel('hf://litert-community/gemma-4-E2B-it-litert-lm');
+
+const cache = getDefaultModelCache();
+const entries = await cache?.list?.() ?? [];
+if (entries[0]) {
+  await cache?.delete?.(entries[0].key);
+}
+
+// Explicitly cache a local File or Blob (not cached automatically)
+await importModel('https://local-model.example/custom.litertlm', localFile);
+```
+
+See the [Model Caching documentation](https://ai.google.dev/edge/litert-lm/js#model-caching)
+for details, including caching on non-Chromium browsers with
+`createCacheApiModelCache()`.
 
 ### Create a Conversation
 
@@ -275,6 +326,58 @@ try {
 Alternatively, create a new conversation with the prior turns in
 `initialMessages` (this re-prefills them).
 
+### Multimodal Input (Images and Audio)
+
+Some `.litertlm` models can take image and audio inputs alongside text. Check a
+model's card to see which modalities it supports. For example, all Gemma 4
+models accept images, and E2B, E4B, and 12B also accept audio (26B A4B and 31B
+don't). Image and audio input are disabled by default. To enable them, set
+`visionBackend`, `audioBackend`, or both (`Backend.GPU` or `Backend.CPU`) when
+creating the engine:
+
+```ts
+import {Backend, Engine} from '@litert-lm/core';
+
+const engine = await Engine.create({
+  model: 'hf://litert-community/gemma-4-E2B-it-litert-lm',
+  visionBackend: Backend.GPU, // Enables image input
+  audioBackend: Backend.GPU,  // Enables audio input
+});
+const conversation = await engine.createConversation();
+```
+
+Then pass the message `content` as an array of parts. The `data` of an `image`
+or `audio` part can be a `Blob` (including a `File`), an `ArrayBuffer`, a
+`Uint8Array`, or a base64-encoded string:
+
+```ts
+const image = await (await fetch('/images/cat.jpg')).blob();
+let response = await conversation.sendMessage({
+  role: 'user',
+  content: [
+    {type: 'image', data: image},
+    {type: 'text', text: 'Describe this image.'},
+  ],
+});
+
+const audio = await (await fetch('/audio/recording.wav')).blob();
+response = await conversation.sendMessage({
+  role: 'user',
+  content: [
+    {type: 'audio', data: audio},
+    {type: 'text', text: 'Transcribe this audio.'},
+  ],
+});
+```
+
+Supported image formats are JPEG, PNG, BMP, GIF, TGA, PSD, HDR, PPM, and PGM.
+Supported audio formats are WAV, MP3, and FLAC. Their MIME types are exported as
+`SUPPORTED_IMAGE_MIME_TYPES` and `SUPPORTED_AUDIO_MIME_TYPES`. Convert other
+formats (such as WebP images, or WebM microphone recordings) in the browser
+before sending them. See the
+[documentation](https://ai.google.dev/edge/litert-lm/js#multimodal) for examples
+and for settings such as `maxVisionTokensPerImage` and `maxNumImages`.
+
 ### Tool Calling
 
 `Conversation` supports automatic tool calling out of the box. Pass tools with
@@ -330,3 +433,38 @@ if (response.tool_calls?.length) {
 [`AutoToolChat`](https://github.com/google-ai-edge/LiteRT-LM/blob/main/js/packages/core/src/orchestration/auto_tool_chat.ts)
 as an example wrapper that disables `automaticToolCalling` and implements a
 custom tool-calling loop on top of `Conversation`.
+
+### Thinking
+
+For reasoning-capable models, configure thinking mode and token budgets via
+`thinkingConfig` in `ConversationConfig`, and optionally override it per turn in
+`sendMessage()` or `sendMessageStream()`:
+
+```ts
+const conversation = await engine.createConversation({
+  thinkingConfig: {
+    enableThinking: true, // Set to false to disable thinking
+    thinkingTokenBudget: 1024, // -1 for unlimited
+  },
+});
+
+const response = await conversation.sendMessage('Solve this logic puzzle step by step.');
+if (response.channels?.['thought']) {
+  console.log('Thought:', response.channels['thought']);
+}
+const answer = typeof response.content === 'string'
+  ? response.content
+  : response.content
+      ?.map((part) => (part.type === 'text' ? part.text : ''))
+      .join('');
+console.log('Answer:', answer);
+
+// Override thinking config for a single turn
+const quickResponse = await conversation.sendMessage(
+  'Give a concise answer.',
+  { thinkingConfig: { thinkingTokenBudget: 256 } },
+);
+```
+
+See the [Thinking documentation](https://ai.google.dev/edge/litert-lm/js#thinking)
+for more details.
