@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include <memory>
-#include <string>
 
 #include "absl/base/attributes.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
