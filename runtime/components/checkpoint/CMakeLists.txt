@@ -42,6 +42,29 @@ target_link_libraries(runtime_components_checkpoint_checkpoint_file
 )
 
 # ==============================================================================
+# Model Identity
+# ==============================================================================
+add_litertlm_library(runtime_components_checkpoint_model_identity STATIC
+  model_identity.cc
+)
+add_library(LiteRTLM::Runtime::Components::Checkpoint::ModelIdentity
+  ALIAS runtime_components_checkpoint_model_identity)
+
+target_include_directories(runtime_components_checkpoint_model_identity
+  PUBLIC
+    ${LITERTLM_INCLUDE_PATHS}
+    ${LITERTLM_GENERATED_SRC_DIR}
+    ${CMAKE_BINARY_DIR}
+)
+
+target_link_libraries(runtime_components_checkpoint_model_identity
+  PUBLIC
+    LiteRTLM::Runtime::Util::ScopedFile
+    LiteRTLM::Support::Util::MemoryMappedFile
+    LITERTLM_DEPS
+)
+
+# ==============================================================================
 # Folder Facade
 # ==============================================================================
 add_library(runtime_components_checkpoint_libs INTERFACE)
@@ -50,4 +73,5 @@ add_library(LiteRTLM::Runtime::Components::Checkpoint
 
 target_link_libraries(runtime_components_checkpoint_libs INTERFACE
   LiteRTLM::Runtime::Components::Checkpoint::CheckpointFile
+  LiteRTLM::Runtime::Components::Checkpoint::ModelIdentity
 )

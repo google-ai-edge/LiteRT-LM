@@ -74,3 +74,36 @@ cc_test(
         "//schema/core:litertlm_writer",
     ],
 )
+
+cc_library(
+    name = "model_identity",
+    srcs = ["model_identity.cc"],
+    hdrs = ["model_identity.h"],
+    deps = [
+        "@com_google_absl//absl/crc:crc32c",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "//runtime/proto:checkpoint_manifest_cc_proto",
+        "//runtime/util:memory_mapped_file",
+        "//runtime/util:scoped_file",
+    ],
+)
+
+cc_test(
+    name = "model_identity_test",
+    srcs = ["model_identity_test.cc"],
+    deps = [
+        ":model_identity",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/crc:crc32c",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "//runtime/proto:checkpoint_manifest_cc_proto",
+        "//runtime/util:scoped_file",
+        "//runtime/util:test_utils",
+    ],
+)
