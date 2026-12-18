@@ -188,7 +188,17 @@ class ToolEventHandler(abc.ABC):
 
 
 class Tool(abc.ABC):
-  """A tool that can be executed."""
+  """A tool that can be executed.
+
+  Note:
+      Experimental: All tool-calling APIs in LiteRT-LM (including `Tool`,
+      `ToolEventHandler`, `ToolCall`, `tool_from_function`, and the `tools` /
+      `automatic_tool_calling` arguments to `Engine.create_conversation`) are
+      experimental and provided for convenience. They may change in the future.
+      Advanced users may disable this feature (for example, by setting
+      `automatic_tool_calling=False`, omitting `tools`, or using `Session`
+      directly) and handle tool calling in application code.
+  """
 
   @abc.abstractmethod
   def get_tool_description(self) -> dict[str, Any]:

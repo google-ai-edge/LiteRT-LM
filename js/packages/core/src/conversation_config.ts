@@ -52,6 +52,17 @@ export declare interface FunctionTool {
 /**
  * A tool that can be provided to the model.
  * The C++ runtime is flexible and accepts both wrapped and unwrapped formats.
+ *
+ * @experimental All tool-calling APIs in LiteRT-LM (including `Tool`,
+ * `FunctionDeclaration`, `FunctionTool`, `ToolExecute`,
+ * `ToolWithImplementation`, `WebMcpTool`, `ConversationTool`, `ToolCall`,
+ * `ToolCallFunction`, `ToolResponsePart`, `Preface.tools`,
+ * `ConversationConfig.tools`, `ConversationConfig.automaticToolCalling`, and
+ * `AutoToolChat`) are experimental and provided for convenience. They may
+ * change in the future. Advanced users may disable this feature (for example,
+ * by setting `ConversationConfig.automaticToolCalling` to `false`, omitting
+ * `ConversationConfig.tools` / `preface.tools` and not using `AutoToolChat`, or
+ * by using `Session` directly) and handle tool calling in application code.
  */
 export type Tool = FunctionDeclaration|FunctionTool;
 

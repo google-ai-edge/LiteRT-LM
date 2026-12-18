@@ -69,6 +69,14 @@ annotation class ToolParam(val description: String)
  * Tool provider for Conversation.
  *
  * Use [tool] function to convert the supported tool types to this [ToolProvider].
+ *
+ * **Experimental:** All tool-calling APIs in LiteRT-LM (including [Tool], [ToolParam],
+ * [ToolProvider], [ToolSet], [OpenApiTool], [ToolChoice], [ToolCall], [Content.ToolResponse], and
+ * [ConversationConfig.tools] / [ConversationConfig.automaticToolCalling]) are experimental and
+ * provided for convenience. They may change in the future. Advanced users may disable this feature
+ * (for example, by setting [ConversationConfig.automaticToolCalling] to `false`, omitting
+ * [ConversationConfig.tools], or using [Session] directly) and handle tool calling in application
+ * code.
  */
 abstract class ToolProvider {
 

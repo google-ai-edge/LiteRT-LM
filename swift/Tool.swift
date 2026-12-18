@@ -182,6 +182,14 @@ public struct ToolParam<Value: ToolParameterValue>: Decodable, ToolParamProtocol
 /// To write a tool, conform to `Tool` or `OpenApiTool`: they provide `execute(arguments:)`, and
 /// `Tool` also provides `getToolDescriptionJsonString()`. Another way of writing tools conforms to
 /// this protocol, and `ToolManager` handles it as it handles those two.
+///
+/// - Note: **Experimental:** All tool-calling APIs in LiteRT-LM (including `ToolProtocol`, `Tool`,
+///   `OpenApiTool`, `ToolParam`, `ToolParameterValue`, `ToolManager`, `ToolChoice`, `ToolCall`,
+///   `Content.toolResponse`, and `ConversationConfig.tools` /
+///   `ConversationConfig.automaticToolCalling`) are experimental and provided for convenience. They
+///   may change in the future. Advanced users may disable this feature (for example, by setting
+///   `ConversationConfig.automaticToolCalling` to `false`, omitting `ConversationConfig.tools`, or
+///   using `Session` directly) and handle tool calling in application code.
 public protocol ToolProtocol {
   /// Returns the tool's description as a JSON object in the OpenAPI format, with the keys:
   /// - name: Required. The name of the tool.
