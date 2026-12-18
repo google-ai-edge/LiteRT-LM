@@ -598,6 +598,35 @@ TEST_P(FakeLmMtpDrafterTest, RoundsAcceptAllTheDrafts) {
   }
 }
 
+// Without an activation, a round continues from the verify pass of the round
+// before, which the first round doesn't have.
+TEST_P(FakeLmMtpDrafterTest, FirstRoundNeedsAnActivation) {
+  std::vector<int> context = {3, 1, 4, 1};
+  ASSERT_OK(ProcessContext(context));
+
+  EXPECT_THAT(drafter_->Draft(context.size() - 1, context.back(),
+                              /*activations=*/std::nullopt, *state_,
+                              /*random_state=*/nullptr),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+// The drafter reads a value per embedding dimension from the activation. A
+// buffer of another size, like that of a base model that the drafter does not
+// match, fails the round instead of being read past its end.
+TEST_P(FakeLmMtpDrafterTest, RejectsAnActivationOfTheWrongSize) {
+  std::vector<int> context = {3, 1, 4, 1};
+  ASSERT_OK(ProcessContext(context));
+
+  const std::vector<float> short_activation = {0.0f};
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer activation,
+      CopyToTensorBuffer<float>(short_activation, {1, 1, 1}));
+  EXPECT_THAT(drafter_->Draft(context.size() - 1, context.back(),
+                              std::move(activation), *state_,
+                              /*random_state=*/nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     AllocationPolicies, FakeLmMtpDrafterTest,
     ::testing::Values(LitertState::AllocationPolicy::kInplace,

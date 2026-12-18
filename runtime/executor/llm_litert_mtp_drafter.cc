@@ -14,9 +14,6 @@
 
 #include "runtime/executor/llm_litert_mtp_drafter.h"
 
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -25,36 +22,28 @@
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
-#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/memory/memory.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
-#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_join.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
-#include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_element_type.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
-#include "litert/cc/litert_model_types.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "runtime/components/constrained_decoding/constrained_decoder.h"
 #include "runtime/components/constrained_decoding/constraint.h"
-#include "runtime/components/constrained_decoding/litert_logit_mask_runner.h"
-#include "runtime/components/constrained_decoding/logit_mask.h"
 #include "runtime/components/embedding_lookup/embedding_lookup_manager.h"
 #include "runtime/components/model_resources.h"
 #include "runtime/components/random_state.h"
-#include "runtime/components/sampler.h"
-#include "runtime/components/sampler_params_util.h"
 #include "runtime/components/sampling_uniforms.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/litert/state.h"
@@ -62,11 +51,11 @@
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_executor_settings_utils.h"
 #include "runtime/executor/llm_litert_verifier.h"
+#include "runtime/executor/mtp_draft_proposer.h"
 #include "runtime/executor/nvidia_mtp_drafter_support.h"
-#include "runtime/executor/run_options.h"
+#include "runtime/executor/sequential_mtp_draft_proposer.h"
 #include "runtime/executor/state_interface.h"
 #include "runtime/proto/llm_metadata.pb.h"
-#include "runtime/util/convert_tensor_buffer.h"
 #include "runtime/util/status_macros.h"
 
 namespace litert::lm {
@@ -80,68 +69,11 @@ constexpr bool kEnableMtpDrafterLogs = false;
 
 constexpr absl::string_view kVerifySignatureRunner = "verify";
 
-absl::StatusOr<std::unique_ptr<Sampler>> CreateGreedySampler(
-    const Environment& env, Backend backend, int output_heads,
-    int sequence_size, int vocab_size,
-    std::optional<ActivationDataType> activation_data_type) {
-  // On NVIDIA's TensorRT-RTX backend (Backend::NPU) the argmax runs on the
-  // device next to the logits; elsewhere this is CreateSampler().
-  return CreateMtpGreedySampler(backend, output_heads, GreedySamplerParams(),
-                                env, sequence_size, vocab_size,
-                                activation_data_type);
-}
-
-absl::Status ConcatenateEmbeddingsAndActivations(
-    const std::vector<float>& embedding_vector,
-    TensorBuffer& projected_activations, TensorBuffer& output_activations) {
-  size_t chunk_size_bytes = embedding_vector.size() * sizeof(float);
-  LITERT_ASSIGN_OR_RETURN(
-      auto output_activations_lock_and_addr,
-      TensorBufferScopedLock::Create(output_activations,
-                                     TensorBuffer::LockMode::kWrite));
-  memcpy(static_cast<char*>(output_activations_lock_and_addr.second),
-         embedding_vector.data(), chunk_size_bytes);
-
-  LITERT_ASSIGN_OR_RETURN(
-      auto projected_activations_lock_and_addr,
-      TensorBufferScopedLock::Create(projected_activations,
-                                     TensorBuffer::LockMode::kRead));
-  memcpy(static_cast<char*>(output_activations_lock_and_addr.second) +
-             chunk_size_bytes,
-         static_cast<const char*>(projected_activations_lock_and_addr.second),
-         chunk_size_bytes);
-  return absl::OkStatus();
-}
-
-absl::Status ConcatenateEmbeddingsAndActivationsFromVerifierBuffer(
-    const std::vector<float>& embedding_vector,
-    TensorBuffer& verifier_projected_activations,
-    int last_verified_token_id_idx, TensorBuffer& output_activations) {
-  size_t chunk_size_bytes = embedding_vector.size() * sizeof(float);
-
-  LITERT_ASSIGN_OR_RETURN(
-      auto output_activations_lock_and_addr,
-      TensorBufferScopedLock::Create(output_activations,
-                                     TensorBuffer::LockMode::kWrite));
-  memcpy(static_cast<char*>(output_activations_lock_and_addr.second),
-         embedding_vector.data(), chunk_size_bytes);
-
-  LITERT_ASSIGN_OR_RETURN(
-      auto verifier_projected_activations_lock_and_addr,
-      TensorBufferScopedLock::Create(verifier_projected_activations,
-                                     TensorBuffer::LockMode::kRead));
-  // Grab the last valid activation from verifier output buffer with shape
-  // [batch, draft_steps + 1, hidden_size].
-  // Offset is as such the last verified token id's index multiplied by the
-  // hiden_size in bytes.
-  size_t offset = last_verified_token_id_idx * chunk_size_bytes;
-  memcpy(static_cast<char*>(output_activations_lock_and_addr.second) +
-             chunk_size_bytes,
-         static_cast<const char*>(
-             verifier_projected_activations_lock_and_addr.second) +
-             offset,
-         chunk_size_bytes);
-  return absl::OkStatus();
+// Creates the proposer for the drafter model of `params`. This is the one
+// place that lists the kinds of drafter model.
+absl::StatusOr<std::unique_ptr<MtpDraftProposer>> CreateDraftProposer(
+    const MtpDraftProposerParams& params) {
+  return SequentialMtpDraftProposer::Create(params);
 }
 
 }  // namespace
@@ -231,55 +163,6 @@ LlmLiteRtMtpDrafter::Create(
     std::optional<std::reference_wrapper<EmbeddingLookupManager>> ple_manager,
     const proto::ExecutorMetadata* executor_metadata,
     LlmLiteRtVerifier::PassRunner verify_pass_runner) {
-  const Backend backend = executor_settings.GetBackend();
-  // Like the static executor, keep the logits in fp32 unless a GPU sampler
-  // reads them: the GPU writes fp32 logits when the sampler runs on the CPU.
-  ABSL_ASSIGN_OR_RETURN(const Backend sampler_backend,
-                        GetSamplerBackend(executor_settings));
-  const bool use_fp16_precision = executor_settings.UsesGpuFp16Buffers() &&
-                                  sampler_backend == Backend::GPU;
-
-  absl::flat_hash_map<absl::string_view, TensorBuffer>
-      mtp_drafter_input_buffers;
-  absl::flat_hash_map<absl::string_view, TensorBuffer>
-      mtp_drafter_output_buffers;
-  std::vector<std::string> kv_cache_input_names;
-  LITERT_ASSIGN_OR_RETURN(
-      SimpleSignature drafter_signature,
-      mtp_drafter_model.GetSignature(/*signature_index=*/0));
-  {
-    for (absl::string_view input_name : drafter_signature.InputNames()) {
-      if (absl::StartsWith(input_name, "kv_cache_")) {
-        kv_cache_input_names.emplace_back(input_name);
-        continue;
-      }
-
-      LITERT_ASSIGN_OR_RETURN(auto input_buffer,
-                              mtp_drafter_model.CreateInputBuffer(
-                                  drafter_signature.Key(), input_name));
-      mtp_drafter_input_buffers.insert_or_assign(input_name,
-                                                 std::move(input_buffer));
-    }
-
-    for (size_t i = 0; i < drafter_signature.OutputNames().size(); ++i) {
-      absl::string_view output_name = drafter_signature.OutputNames()[i];
-      if (output_name == "logits" && use_fp16_precision) {
-        LITERT_ASSIGN_OR_RETURN(
-            auto output_buffer,
-            CreateFP16OutputBuffer(env, mtp_drafter_model,
-                                   /*signature_index=*/0, output_name, i));
-        mtp_drafter_output_buffers.insert_or_assign(output_name,
-                                                    std::move(output_buffer));
-      } else {
-        LITERT_ASSIGN_OR_RETURN(auto output_buffer,
-                                mtp_drafter_model.CreateOutputBuffer(
-                                    drafter_signature.Key(), output_name));
-        mtp_drafter_output_buffers.insert_or_assign(output_name,
-                                                    std::move(output_buffer));
-      }
-    }
-  }
-
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<LlmLiteRtVerifier> verifier,
       LlmLiteRtVerifier::Create(
@@ -287,54 +170,12 @@ LlmLiteRtMtpDrafter::Create(
           &embedding_manager,
           ple_manager.has_value() ? &ple_manager->get() : nullptr,
           executor_metadata, std::move(verify_pass_runner)));
-  // The verify pass covers the token before the drafted tokens.
-  const int num_draft_steps = verifier->width() - 1;
-
-  ActivationDataType drafter_logits_data_type;
-  int drafter_vocab_size;
-  {
-    auto drafter_logits = mtp_drafter_output_buffers.find("logits");
-    if (drafter_logits == mtp_drafter_output_buffers.end()) {
-      return absl::InvalidArgumentError("The MTP drafter has no logits.");
-    }
-    LITERT_ASSIGN_OR_RETURN(auto drafter_logits_type,
-                            drafter_logits->second.TensorType());
-    if (drafter_logits_type.ElementType() == ElementType::Float16) {
-      drafter_logits_data_type = ActivationDataType::FLOAT16;
-    } else if (drafter_logits_type.ElementType() == ElementType::Float32) {
-      drafter_logits_data_type = ActivationDataType::FLOAT32;
-    } else {
-      return absl::InvalidArgumentError("Unsupported drafter logits type");
-    }
-    // The drafter logits shape is [batch, seq, vocab].
-    const auto& drafter_logits_dims = drafter_logits_type.Layout().Dimensions();
-    RET_CHECK_EQ(drafter_logits_dims.size(), 3);
-    drafter_vocab_size = drafter_logits_dims[2];
-  }
-  // The drafted tokens are verified by the base model and masked by the same
-  // constraint, so the drafter and the base model must share a vocabulary.
-  if (drafter_vocab_size != verifier->vocab_size()) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "The vocabulary size of the MTP drafter (", drafter_vocab_size,
-        ") differs from the base model's (", verifier->vocab_size(), ")."));
-  }
-  if (num_draft_steps < 1) {
+  // The verify pass covers the pending token and the drafted tokens.
+  if (verifier->width() < 2) {
     return absl::InvalidArgumentError(absl::StrCat(
         "MTP drafting needs a verify signature of width 2 or more, got ",
         verifier->width(), "."));
   }
-
-  {
-    LITERT_ASSIGN_OR_RETURN(
-        auto drafter_projected_activations_type,
-        drafter_signature.OutputTensorType("projected_activations"));
-    if (drafter_projected_activations_type.ElementType() !=
-        ElementType::Float32) {
-      return absl::InvalidArgumentError(
-          "Unsupported drafter projected activations type: must be float32");
-    }
-  }
-
   {
     ABSL_ASSIGN_OR_RETURN(TensorBuffer * verifier_activations,
                           verifier->GetOutputBuffer("activations"));
@@ -346,45 +187,23 @@ LlmLiteRtMtpDrafter::Create(
     }
   }
 
-  std::unique_ptr<Sampler> drafter_sampler;
-  if (executor_settings.GetSamplerFactoryForTesting()) {
-    drafter_sampler = executor_settings.GetSamplerFactoryForTesting()(
-        drafter_logits_data_type, mtp_drafter_output_buffers.at("logits"),
-        mtp_drafter_input_buffers);
-  } else {
-    ABSL_ASSIGN_OR_RETURN(
-        drafter_sampler,
-        CreateGreedySampler(env, backend, /*output_heads=*/1,
-                            /*sequence_size=*/1, drafter_vocab_size,
-                            drafter_logits_data_type));
-  }
-
-  LITERT_ASSIGN_OR_RETURN(auto drafter_id_tensor,
-                          CreateTensorBuffer<int32_t>({1, 1}));
-
-  ABSL_ASSIGN_OR_RETURN(
-      auto drafter_model_signatures,
-      GetModelSignaturesFromInputOutputNames(drafter_signature.InputNames(),
-                                             drafter_signature.OutputNames(),
-                                             /*strict=*/false));
-
-  ABSL_ASSIGN_OR_RETURN(
-      auto drafter_mask_runner,
-      LiteRtLogitMaskRunner::Create(env, GetHwAcceleratorForBackend(backend)));
-
-  auto attn_params = GetAttentionMaskParams(executor_metadata);
-  // Give the fp16-safe mask value only with fp16 with fp32 accumulation; the
-  // mask value for every other activation type stays as it was.
-  attn_params.use_fp16_mask_value =
-      executor_settings.UsesGpuFp16WithFp32Accum();
-  return absl::WrapUnique(new LlmLiteRtMtpDrafter(
-      std::move(mtp_drafter_model), std::move(drafter_signature), base_model,
-      base_model_desc, embedding_manager, std::move(verifier),
-      std::move(drafter_sampler), std::move(kv_cache_input_names),
-      std::move(mtp_drafter_input_buffers),
-      std::move(mtp_drafter_output_buffers), std::move(drafter_id_tensor),
-      num_draft_steps, std::move(drafter_model_signatures), attn_params,
-      std::move(drafter_mask_runner)));
+  // The proposer keeps a reference to the drafter model, so the model moves to
+  // its final address first.
+  auto drafter_model =
+      std::make_unique<CompiledModel>(std::move(mtp_drafter_model));
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<MtpDraftProposer> proposer,
+                        CreateDraftProposer(MtpDraftProposerParams{
+                            .env = env,
+                            .drafter_model = *drafter_model,
+                            .executor_settings = executor_settings,
+                            .embedding_manager = embedding_manager,
+                            .executor_metadata = executor_metadata,
+                            .verify_width = verifier->width(),
+                            .vocab_size = verifier->vocab_size(),
+                        }));
+  return absl::WrapUnique(
+      new LlmLiteRtMtpDrafter(std::move(drafter_model), std::move(proposer),
+                              base_model, std::move(verifier)));
 }
 
 absl::Status LlmLiteRtMtpDrafter::UpdateVerifierSamplerConfig(
@@ -399,124 +218,6 @@ absl::Status LlmLiteRtMtpDrafter::SetLenience(float lenience) {
   }
   lenience_ = lenience;
   return absl::OkStatus();
-}
-
-absl::Status LlmLiteRtMtpDrafter::PrepareDrafterInputBuffers(
-    int position, const LitertState& state) {
-  for (const auto& kv_cache_input_name : kv_cache_input_names_) {
-    ABSL_ASSIGN_OR_RETURN(TensorBuffer kv_cache_buffer,
-                          state.GetCurrentBuffer(kv_cache_input_name));
-    active_drafter_input_buffers_.insert_or_assign(kv_cache_input_name,
-                                                   std::move(kv_cache_buffer));
-  }
-  LITERT_RETURN_IF_ERROR(
-      active_drafter_input_buffers_["input_pos"].Write<int32_t>(
-          absl::MakeSpan(&position, 1)));
-  if (drafter_signatures_.input_attn_mask.has_value()) {
-    auto& mask_buf =
-        active_drafter_input_buffers_[*drafter_signatures_.input_attn_mask];
-    ABSL_RETURN_IF_ERROR(InitializeAndFillAttentionMask(
-        mask_buf, attn_params_.use_fp16_mask_value,
-        /*start_timestep=*/position,
-        /*steps=*/1, attn_params_.global_type));
-  }
-  if (drafter_signatures_.input_attn_mask_local.has_value()) {
-    auto& mask_buf = active_drafter_input_buffers_[*drafter_signatures_
-                                                        .input_attn_mask_local];
-    ABSL_RETURN_IF_ERROR(InitializeAndFillAttentionMask(
-        mask_buf, attn_params_.use_fp16_mask_value,
-        /*start_timestep=*/position,
-        /*steps=*/1, attn_params_.local_type,
-        /*token_ids=*/std::nullopt, attn_params_.sliding_window_size,
-        RingBufferAttentionMaskMode::kDecode));
-  }
-  if (drafter_signatures_.input_int32_param.has_value()) {
-    ABSL_RETURN_IF_ERROR(FillSingleBufferCacheParamTensor(
-        active_drafter_input_buffers_[*drafter_signatures_.input_int32_param],
-        position,
-        /*update_length=*/1));
-  }
-  return absl::OkStatus();
-}
-
-absl::Status LlmLiteRtMtpDrafter::PrepareDrafterOutputBuffers() {
-  for (auto& [output_name, output_buffer] : active_drafter_output_buffers_) {
-    LITERT_RETURN_IF_ERROR(output_buffer.ClearEvent());
-  }
-  return absl::OkStatus();
-}
-
-absl::StatusOr<std::vector<int>> LlmLiteRtMtpDrafter::RunDraftingLoop(
-    int token_id, std::optional<TensorBuffer>& activations,
-    DraftConstraintStates* constraint_states) {
-  std::vector<int> drafted_tokens;
-  drafted_tokens.reserve(num_draft_steps_);
-  int last_drafted_token_id = token_id;
-  std::vector<float> embedding_vector;
-  TensorBuffer* activations_ptr =
-      activations.has_value() ? &activations.value() : nullptr;
-  for (int i = 0; i < num_draft_steps_; ++i) {
-    // Concat and lookup embeddings with previous activations.
-    // Embedding lookup has shape [B = 1, T = 1, D = 1536]
-    // Drafter output activation has shape [B = 1, T = 1, D = 1536]
-    // Concatenated embedding + activation has shape [B = 1, T = 1, D = 3072]
-    TensorBuffer* drafter_activations_buffer =
-        &active_drafter_input_buffers_["activations"];
-    ABSL_RETURN_IF_ERROR(embedding_manager_.LookupDecode(last_drafted_token_id,
-                                                         embedding_vector));
-    if (activations_ptr) {
-      ABSL_RETURN_IF_ERROR(ConcatenateEmbeddingsAndActivations(
-          embedding_vector, *activations_ptr, *drafter_activations_buffer));
-    } else {
-      ABSL_ASSIGN_OR_RETURN(TensorBuffer * verifier_activations,
-                            verifier_->GetOutputBuffer("activations"));
-      ABSL_RETURN_IF_ERROR(
-          ConcatenateEmbeddingsAndActivationsFromVerifierBuffer(
-              embedding_vector, *verifier_activations,
-              last_verified_token_id_idx_, *drafter_activations_buffer));
-    }
-    // Only now clear the events of the output buffers: after the first step,
-    // the concatenation above reads the previous step's projected activations,
-    // and its lock waits on their event for the previous step to finish
-    // writing them.
-    LITERT_RETURN_IF_ERROR(PrepareDrafterOutputBuffers());
-
-    bool async = true;
-    std::optional<::litert::Options> run_options;
-    if (run_options_factory_ != nullptr) {
-      ABSL_ASSIGN_OR_RETURN(run_options,
-                            CreateRunOptions(*run_options_factory_));
-    }
-    LITERT_RETURN_IF_ERROR(mtp_drafter_model_.RunAsync(
-        drafter_signature_.Key(), active_drafter_input_buffers_,
-        active_drafter_output_buffers_, async, GetRunOptionsPtr(run_options)));
-
-    if (constraint_states != nullptr) {
-      ABSL_ASSIGN_OR_RETURN(const LogitMask* mask,
-                            constraint_states->NextMask());
-      ABSL_RETURN_IF_ERROR(drafter_mask_runner_->Apply(
-          active_drafter_output_buffers_["logits"], mask));
-    }
-
-    // The drafter samples greedily, which ignores the uniforms.
-    constexpr float kDrafterUniforms[] = {0.0f};
-    ABSL_RETURN_IF_ERROR(drafter_sampler_->SampleToIdAndScoreBuffer(
-        active_drafter_output_buffers_["logits"], drafter_id_tensor_,
-        /*scores_tensor=*/nullptr, kDrafterUniforms));
-    LITERT_ASSIGN_OR_RETURN(auto id_vector,
-                            CopyFromTensorBuffer<int32_t>(drafter_id_tensor_));
-    RET_CHECK_EQ(id_vector.size(), 1);
-    int sampled_draft_id = id_vector[0];
-    drafted_tokens.push_back(sampled_draft_id);
-
-    if (constraint_states != nullptr) {
-      ABSL_RETURN_IF_ERROR(constraint_states->Append(sampled_draft_id));
-    }
-
-    last_drafted_token_id = sampled_draft_id;
-    activations_ptr = &active_drafter_output_buffers_["projected_activations"];
-  }
-  return drafted_tokens;
 }
 
 absl::StatusOr<std::vector<std::vector<int>>> LlmLiteRtMtpDrafter::Draft(
@@ -542,8 +243,21 @@ absl::StatusOr<std::vector<std::vector<int>>> LlmLiteRtMtpDrafter::Draft(
   auto* litert_state = dynamic_cast<LitertState*>(&state);
   RET_CHECK(litert_state != nullptr);
 
-  // The drafter reads the KV cache as the last run of the base model left it.
-  ABSL_RETURN_IF_ERROR(PrepareDrafterInputBuffers(position - 1, *litert_state));
+  // The activation of the row that sampled `token_id`: the caller's, of a
+  // decode step, or else that of the last verify pass.
+  TensorBuffer* pending_activations;
+  int pending_activations_row = 0;
+  if (activations.has_value()) {
+    pending_activations = &*activations;
+  } else {
+    if (last_verified_token_id_idx_ < 0) {
+      return absl::FailedPreconditionError(
+          "The first MTP round needs the activations of a decode step.");
+    }
+    ABSL_ASSIGN_OR_RETURN(pending_activations,
+                          verifier_->GetOutputBuffer("activations"));
+    pending_activations_row = last_verified_token_id_idx_;
+  }
 
   // The constraint states along the drafted tokens, which give the masks of
   // the drafting steps and of the verify pass. Like a decode step, the round
@@ -561,11 +275,23 @@ absl::StatusOr<std::vector<std::vector<int>>> LlmLiteRtMtpDrafter::Draft(
   DraftConstraintStates* constraint_states_ptr =
       constraint_states.has_value() ? &*constraint_states : nullptr;
 
+  // The drafter reads the KV cache as the last run of the base model left it.
   const absl::Time draft_start = absl::Now();
-  ABSL_ASSIGN_OR_RETURN(
-      std::vector<int> drafted_tokens,
-      RunDraftingLoop(token_id, activations, constraint_states_ptr));
+  ABSL_ASSIGN_OR_RETURN(std::vector<int> drafted_tokens,
+                        proposer_->Propose(MtpDraftRequest{
+                            .position = position,
+                            .pending_token = token_id,
+                            .activations = *pending_activations,
+                            .activations_row = pending_activations_row,
+                            .state = *litert_state,
+                            .constraint_states = constraint_states_ptr,
+                            .run_options_factory = run_options_factory_,
+                        }));
   const absl::Duration drafting_time = absl::Now() - draft_start;
+  const int num_drafted_tokens = static_cast<int>(drafted_tokens.size());
+  // The verify pass has room for the pending token and `width - 1` drafts. It
+  // would accept a further draft without decoding the bonus token.
+  RET_CHECK_LT(num_drafted_tokens, verifier_->width());
 
   LITERT_ASSIGN_OR_RETURN(
       auto state_buffers,
@@ -603,10 +329,10 @@ absl::StatusOr<std::vector<std::vector<int>>> LlmLiteRtMtpDrafter::Draft(
   std::vector<int> output_tokens = std::move(drafted_tokens);
   output_tokens.resize(num_correct_tokens);
   output_tokens.push_back(bonus_token);
-  num_drafted_tokens_ += num_draft_steps_;
+  num_drafted_tokens_ += num_drafted_tokens;
   num_verified_tokens_ += num_correct_tokens;
   last_round_stats_ = MtpRoundStats{
-      .drafted_tokens = num_draft_steps_,
+      .drafted_tokens = num_drafted_tokens,
       .accepted_tokens = num_correct_tokens,
       .emitted_tokens = num_correct_tokens + 1,
       .lenient_accepted_tokens = pass.outcome.num_lenient_accepted,

@@ -792,6 +792,64 @@ target_link_libraries(runtime_executor_llm_litert_verifier
 )
 
 # ==============================================================================
+# MTP Drafter Signature Runner
+# ==============================================================================
+add_litertlm_library(runtime_executor_mtp_drafter_signature_runner STATIC
+  mtp_drafter_signature_runner.cc
+)
+add_library(LiteRTLM::Runtime::Executor::MtpDrafterSignatureRunner
+  ALIAS runtime_executor_mtp_drafter_signature_runner)
+
+target_include_directories(runtime_executor_mtp_drafter_signature_runner
+  PRIVATE
+    ${LITERTLM_GENERATED_SRC_DIR}
+    ${LITERT_INCLUDE_DIR}
+    ${LITERTLM_INCLUDE_PATHS}
+)
+
+target_link_libraries(runtime_executor_mtp_drafter_signature_runner
+  PUBLIC
+    LiteRTLM::Runtime::Executor::LitertCompiledModelExecutorUtils
+    LiteRTLM::Runtime::Executor::Litert::State
+    LITERTLM_DEPS
+)
+
+# ==============================================================================
+# Sequential MTP Draft Proposer
+# ==============================================================================
+add_litertlm_library(runtime_executor_sequential_mtp_draft_proposer STATIC
+  sequential_mtp_draft_proposer.cc
+)
+add_library(LiteRTLM::Runtime::Executor::SequentialMtpDraftProposer
+  ALIAS runtime_executor_sequential_mtp_draft_proposer)
+
+target_include_directories(runtime_executor_sequential_mtp_draft_proposer
+  PRIVATE
+    ${LITERTLM_GENERATED_SRC_DIR}
+    ${LITERT_INCLUDE_DIR}
+    ${LITERTLM_INCLUDE_PATHS}
+)
+
+target_link_libraries(runtime_executor_sequential_mtp_draft_proposer
+  PUBLIC
+    LiteRTLM::Runtime::Executor::ExecutorSettingsBase
+    LiteRTLM::Runtime::Executor::LitertCompiledModelExecutorUtils
+    LiteRTLM::Runtime::Executor::LlmExecutorSettings
+    LiteRTLM::Runtime::Executor::LlmExecutorSettingsUtils
+    LiteRTLM::Runtime::Executor::LlmLitertVerifier
+    LiteRTLM::Runtime::Executor::MtpDrafterSignatureRunner
+    LiteRTLM::Runtime::Executor::NvidiaMtpDrafterSupport
+    LiteRTLM::Runtime::Executor::Litert::State
+    LiteRTLM::Runtime::Components::SamplerInterface
+    LiteRTLM::Runtime::Components::SamplerParamsUtil
+    LiteRTLM::Runtime::Components::ConstrainedDecoding::LiteRtLogitMaskRunner
+    LiteRTLM::Runtime::Components::ConstrainedDecoding::LogitMask
+    LiteRTLM::Runtime::Components::EmbeddingLookup::Manager
+    LiteRTLM::Runtime::Util::ConvertTensorBuffer
+    LITERTLM_DEPS
+)
+
+# ==============================================================================
 # LLM LiteRT MTP Drafter
 # ==============================================================================
 add_litertlm_library(runtime_executor_llm_litert_mtp_drafter STATIC
@@ -813,16 +871,13 @@ target_link_libraries(runtime_executor_llm_litert_mtp_drafter
     LiteRTLM::Runtime::Executor::LlmExecutorSettings
     LiteRTLM::Runtime::Executor::LlmLitertVerifier
     LiteRTLM::Runtime::Executor::NvidiaMtpDrafterSupport
+    LiteRTLM::Runtime::Executor::SequentialMtpDraftProposer
     LiteRTLM::Runtime::Components::ModelResourcesInterface
     LiteRTLM::Runtime::Components::RandomState
-    LiteRTLM::Runtime::Components::SamplerInterface
-    LiteRTLM::Runtime::Components::SamplerParamsUtil
     LiteRTLM::Runtime::Components::SamplingUniforms
     LiteRTLM::Runtime::Components::ConstrainedDecoding::ConstraintInterface
     LiteRTLM::Runtime::Components::ConstrainedDecoding::Decoder
-    LiteRTLM::Runtime::Components::ConstrainedDecoding::LogitMask
     LiteRTLM::Runtime::Components::EmbeddingLookup::Manager
-    LiteRTLM::Runtime::Util::ConvertTensorBuffer
     LITERTLM_DEPS
 )
 
@@ -923,7 +978,9 @@ target_link_libraries(runtime_executor_libs INTERFACE
   LiteRTLM::Runtime::Executor::LlmLitertCompiledModelExecutor
   LiteRTLM::Runtime::Executor::LlmLitertMtpDrafter
   LiteRTLM::Runtime::Executor::LlmLitertVerifier
+  LiteRTLM::Runtime::Executor::MtpDrafterSignatureRunner
   LiteRTLM::Runtime::Executor::MtpGatingPolicy
+  LiteRTLM::Runtime::Executor::SequentialMtpDraftProposer
   LiteRTLM::Runtime::Executor::SpeculativeDecodingController
   LiteRTLM::Runtime::Executor::SpeculativeDecodingMode
   LiteRTLM::Runtime::Executor::YnnpackMode

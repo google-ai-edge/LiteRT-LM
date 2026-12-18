@@ -19,31 +19,24 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
-#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
-#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
-#include "litert/cc/litert_model_types.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "runtime/components/constrained_decoding/constrained_decoder.h"
-#include "runtime/components/constrained_decoding/litert_logit_mask_runner.h"
 #include "runtime/components/embedding_lookup/embedding_lookup_manager.h"
 #include "runtime/components/model_resources.h"
 #include "runtime/components/random_state.h"
-#include "runtime/components/sampler.h"
-#include "runtime/executor/litert/state.h"
-#include "runtime/executor/litert_compiled_model_executor_utils.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_litert_verifier.h"
+#include "runtime/executor/mtp_draft_proposer.h"
 #include "runtime/executor/run_options.h"
 #include "runtime/executor/state_interface.h"
 #include "runtime/proto/sampler_params.pb.h"
@@ -65,13 +58,17 @@ struct MtpRoundStats {
   // `LlmLiteRtMtpDrafter::SetLenience()`).
   int lenient_accepted_tokens = 0;
 
-  // Wall time of `RunDraftingLoop()`.
+  // Wall time of drafting the tokens.
   absl::Duration drafting_time;
 
   // Wall time of the verify pass.
   absl::Duration verify_time;
 };
 
+// Runs speculative decoding rounds with an MTP drafter model: a round drafts
+// tokens after a pending token, verifies them with a pass of the base model,
+// and emits the accepted drafts and one more token. The drafting itself is the
+// `MtpDraftProposer`'s of the kind of drafter model.
 class LlmLiteRtMtpDrafter {
  public:
   ~LlmLiteRtMtpDrafter();
@@ -151,7 +148,7 @@ class LlmLiteRtMtpDrafter {
 
   // Returns the number of tokens drafted per round (γ). A round verifies
   // `num_draft_steps() + 1` positions.
-  int num_draft_steps() const { return num_draft_steps_; }
+  int num_draft_steps() const { return proposer_->num_drafts(); }
 
   // Sets the factory of the LiteRT options of the drafter model runs, or
   // nullptr (the default) to use the compile-time options. The factory is not
@@ -163,65 +160,20 @@ class LlmLiteRtMtpDrafter {
   }
 
  private:
-  LlmLiteRtMtpDrafter(
-      CompiledModel mtp_drafter_model, SimpleSignature drafter_signature,
-      CompiledModel& base_model, const Model& base_model_desc,
-      EmbeddingLookupManager& embedding_manager,
-      std::unique_ptr<LlmLiteRtVerifier> verifier,
-      std::unique_ptr<Sampler> drafter_sampler,
-      std::vector<std::string> kv_cache_input_names,
-      absl::flat_hash_map<absl::string_view, TensorBuffer>
-          drafter_input_buffers,
-      absl::flat_hash_map<absl::string_view, TensorBuffer>
-          drafter_output_buffers,
-      TensorBuffer drafter_id_tensor, int num_draft_steps,
-      ModelSignatures drafter_signatures, AttentionMaskParams attn_params,
-      std::unique_ptr<LiteRtLogitMaskRunner> drafter_mask_runner)
+  LlmLiteRtMtpDrafter(std::unique_ptr<CompiledModel> mtp_drafter_model,
+                      std::unique_ptr<MtpDraftProposer> proposer,
+                      CompiledModel& base_model,
+                      std::unique_ptr<LlmLiteRtVerifier> verifier)
       : mtp_drafter_model_(std::move(mtp_drafter_model)),
-        drafter_signature_(std::move(drafter_signature)),
+        proposer_(std::move(proposer)),
         base_model_(base_model),
-        base_model_desc_(base_model_desc),
-        embedding_manager_(embedding_manager),
-        verifier_(std::move(verifier)),
-        drafter_sampler_(std::move(drafter_sampler)),
-        kv_cache_input_names_(std::move(kv_cache_input_names)),
-        drafter_input_buffers_(std::move(drafter_input_buffers)),
-        drafter_output_buffers_(std::move(drafter_output_buffers)),
-        drafter_id_tensor_(std::move(drafter_id_tensor)),
-        num_draft_steps_(num_draft_steps),
-        drafter_signatures_(std::move(drafter_signatures)),
-        attn_params_(attn_params),
-        drafter_mask_runner_(std::move(drafter_mask_runner)) {
-    for (const auto& [name, buffer] : drafter_input_buffers_) {
-      auto expected = buffer.Duplicate();
-      active_drafter_input_buffers_.insert_or_assign(
-          name, std::move(expected.Value()));
-    }
-    for (const auto& [name, buffer] : drafter_output_buffers_) {
-      auto expected = buffer.Duplicate();
-      active_drafter_output_buffers_.insert_or_assign(
-          name, std::move(expected.Value()));
-    }
-  }
+        verifier_(std::move(verifier)) {}
 
-  // Fills the inputs of the drafter runs of a round whose pending token follows
-  // `position`, and binds the KV cache of the base model's `state` as the last
-  // run of the base model left it.
-  absl::Status PrepareDrafterInputBuffers(int position,
-                                          const LitertState& state);
+  // The MTP drafter model, compiled here and run by `proposer_`.
+  std::unique_ptr<CompiledModel> mtp_drafter_model_;
 
-  absl::Status PrepareDrafterOutputBuffers();
-
-  // Drafts `num_draft_steps_` tokens after `token_id` and returns them. With
-  // `constraint_states`, each drafted token is sampled under its mask and
-  // appended to them.
-  absl::StatusOr<std::vector<int>> RunDraftingLoop(
-      int token_id, std::optional<TensorBuffer>& activations,
-      DraftConstraintStates* constraint_states);
-
-  // The MTP drafter model.
-  CompiledModel mtp_drafter_model_;
-  SimpleSignature drafter_signature_;
+  // Drafts the tokens of a round, in the way that `mtp_drafter_model_` needs.
+  std::unique_ptr<MtpDraftProposer> proposer_;
 
   // The factory of the LiteRT options of the drafter model runs (not owned),
   // or nullptr. See SetRunOptionsFactory().
@@ -230,48 +182,16 @@ class LlmLiteRtMtpDrafter {
   // The base model, used for verification. The model is owned by the base
   // LiteRtCompiledModelExecutor.
   CompiledModel& base_model_;
-  const Model& base_model_desc_;
-
-  EmbeddingLookupManager& embedding_manager_;
 
   // Runs the passes of the base model's "verify" signature. Its sampler is
   // greedy unless reconfigured by `UpdateVerifierSamplerConfig()`.
   std::unique_ptr<LlmLiteRtVerifier> verifier_;
 
-  // Greedy sampler with batch size 1.
-  std::unique_ptr<Sampler> drafter_sampler_;
-
   // The lenience factor of the acceptance test.
   float lenience_ = 0.0f;
 
-  // The names of the key/value cache input tensors for the MTP drafter model.
-  std::vector<std::string> kv_cache_input_names_;
-
-  // MTP drafter owned buffers. This includes tokens, positions, results.
-  //   - input_position [batch, sequence_length]
-  //   - mask [batch, 1, sequence_length = 1, context]
-  //   - activations [batch, sequence_length = 1, hidden_size * 2]
-  absl::flat_hash_map<absl::string_view, TensorBuffer> drafter_input_buffers_;
-  //   - logits [batch, sequence_length, vocab_size]
-  //   - projected_logits [batch, sequence_length, hidden_size]
-  absl::flat_hash_map<absl::string_view, TensorBuffer> drafter_output_buffers_;
-
-  // Cached maps for Run to avoid map creation overhead.
-  absl::flat_hash_map<absl::string_view, TensorBuffer>
-      active_drafter_input_buffers_;
-  absl::flat_hash_map<absl::string_view, TensorBuffer>
-      active_drafter_output_buffers_;
-
-  // Pre-allocated temporary tensor for sampling.
-  TensorBuffer drafter_id_tensor_;
-
-  // The number of draft steps.
-  const int num_draft_steps_;
-
-  // Model signatures for the drafter.
-  ModelSignatures drafter_signatures_;
-
-  // The index of the last verified token in the verifier output buffers.
+  // The row of the last verify pass that sampled the pending token of the
+  // next round, or -1 before the first pass.
   int last_verified_token_id_idx_ = -1;
 
   // Misc statistics for the MTP drafter.
@@ -283,11 +203,6 @@ class LlmLiteRtMtpDrafter {
   int64_t num_verified_tokens_ = 0;
 
   MtpRoundStats last_round_stats_;
-
-  // Attention mask params.
-  AttentionMaskParams attn_params_;
-
-  std::unique_ptr<LiteRtLogitMaskRunner> drafter_mask_runner_;
 };
 
 // Updates existing LiteRT compilation options for the MTP drafter model with

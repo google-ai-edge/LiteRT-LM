@@ -1315,6 +1315,41 @@ TEST_F(FakeLmMtpTest, AcceptsTheDraftsBeforeTheFirstWrongOne) {
   EXPECT_EQ(stats->mtp_num_accepted_tokens(), 1 + kNumLaterRounds);
 }
 
+// A constraint that forces the tokens masks the logits of every draft, so the
+// drafter drafts the forced tokens whatever it prefers, and the verify pass,
+// which is masked the same, accepts them all.
+TEST_F(FakeLmMtpTest, DraftsTheTokensThatAConstraintForces) {
+  ASSERT_NO_FATAL_FAILURE(
+      CreateExecutor("checksum_fake_lm_mtp_drafter.tflite"));
+  ASSERT_OK(Prefill({3, 1, 4}));
+  StrictFakeConstraint constraint(ForcedTokens(), kFakeLmVocabSize);
+  ASSERT_OK_AND_ASSIGN(auto decoder,
+                       ConstrainedDecoder::CreateForHost(&constraint));
+  ExecutorDecodeParams params;
+  params.SetConstrainedDecoder(decoder.get());
+  params.SetSpeculativeDecodingConfig({.mode = SpeculativeDecodingMode::kOn});
+
+  // The first round follows a plain step. Every round emits its drafts and one
+  // more token.
+  constexpr int kRoundSize = kNumDrafts + 1;
+  int num_forced = 0;
+  int num_rounds = 0;
+  for (int step_size = 1 + kRoundSize;
+       num_forced + step_size <= kForcedTokens.size(); step_size = kRoundSize) {
+    EXPECT_THAT(executor_->Decode(params),
+                IsOkAndHolds(ElementsAre(ElementsAreArray(
+                    kForcedTokens.begin() + num_forced,
+                    kForcedTokens.begin() + num_forced + step_size))));
+    num_forced += step_size;
+    ++num_rounds;
+  }
+
+  const std::optional<ExecutorStats> stats = executor_->GetExecutorStats();
+  ASSERT_TRUE(stats.has_value());
+  EXPECT_EQ(stats->mtp_rounds(), num_rounds);
+  EXPECT_EQ(stats->mtp_num_accepted_tokens(), num_rounds * kNumDrafts);
+}
+
 TEST_F(FakeLmMtpTest, StartsOverFromAPlainStepAfterAPlainStep) {
   ASSERT_NO_FATAL_FAILURE(
       CreateExecutor("checksum_fake_lm_mtp_drafter.tflite"));

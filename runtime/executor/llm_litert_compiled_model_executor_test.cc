@@ -773,6 +773,11 @@ std::vector<uint8_t> PrecisionTestModel(bool drafter, bool local_mask) {
       graph.inputs.push_back(local->tensor_index);
       sig->inputs.push_back(std::move(local));
     }
+    if (drafter) {
+      auto activations = add_tensor("activations", {1, 1, 2});
+      graph.inputs.push_back(activations->tensor_index);
+      sig->inputs.push_back(std::move(activations));
+    }
     if (drafter || sig->signature_key == "verify") {
       auto output =
           add_tensor(drafter ? "projected_activations" : "activations",
@@ -958,7 +963,9 @@ TEST_F(GpuPrecisionTest, Fp32AccumSpeculativeLogitsMatchTheirSamplers) {
                                            base, desc, *lookup));
     ASSERT_EQ(samples_.size(), 2);  // The nested verifier, then the drafter.
     // A negative token stops the embedding lookup after drafter mask filling.
-    EXPECT_THAT(drafter->Draft(1, -1, std::nullopt, *state, nullptr),
+    LITERT_ASSERT_OK_AND_ASSIGN(auto activations,
+                                CreateTensorBuffer<float>({1, 1, 1}));
+    EXPECT_THAT(drafter->Draft(1, -1, std::move(activations), *state, nullptr),
                 StatusIs(absl::StatusCode::kInvalidArgument,
                          ::testing::HasSubstr("Multimodal embeddings")));
     ASSERT_OK_AND_ASSIGN(
