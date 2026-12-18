@@ -55,6 +55,9 @@
 #include "runtime/util/logging.h"
 #include "runtime/util/metrics_util.h"
 #include "runtime/util/status_macros.h"
+#if defined(LITERT_LM_NVIDIA_SPECULATIVE_BACKEND)
+#include "runtime/executor/nvidia/speculative_backend.h"
+#endif  // defined(LITERT_LM_NVIDIA_SPECULATIVE_BACKEND)
 
 ABSL_FLAG(std::string, backend, "cpu",
           "Executor backend to use for LLM execution (cpu, gpu, etc.)");
@@ -421,6 +424,18 @@ absl::Status MainHelper(int argc, char** argv) {
       settings.prefill_batch_sizes.empty()) {
     settings.prefill_batch_sizes.insert(settings.benchmark_prefill_tokens);
   }
+
+#if defined(LITERT_LM_NVIDIA_SPECULATIVE_BACKEND)
+  // Registers the NVIDIA speculative decoding backend if the model has a drafter
+  // that only it runs. Does nothing for every other model, backend and flag.
+  // ParseSpeculativeDecodingFlags() already folds --enable_speculative_decoding
+  // into settings.speculative_decoding_mode.
+  // TODO(jingjiangli): Follow the static registration pattern used by other
+  // backends once the new Executor API lands.
+  litert::lm::nvidia::MaybeRegisterSpeculativeBackend(
+      settings.backend, settings.model_path, settings.litert_dispatch_lib_dir,
+      settings.speculative_decoding_mode, /*deprecated_enable=*/false);
+#endif  // defined(LITERT_LM_NVIDIA_SPECULATIVE_BACKEND)
 
   std::vector<litert::lm::LitertLmMetrics> metrics;
   const std::string metric_proto_file_path =
