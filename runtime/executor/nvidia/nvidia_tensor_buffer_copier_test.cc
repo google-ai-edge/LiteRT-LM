@@ -16,12 +16,14 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
@@ -186,6 +188,318 @@ TEST(TensorBufferCopierForNvidiaTest, CopiesOnTheHostWithoutADispatchLibrary) {
   EXPECT_FALSE(copier->stays_on_device());
   ASSERT_OK(copier->Copy(copies));
   EXPECT_THAT(Values(dst), ElementsAre(1.0f, 2.0f));
+}
+
+// The function of the device that queues copies without waiting for them,
+// apart from the one that waits (`Device()`).
+FakeDevice& AsyncDevice() {
+  static FakeDevice* const device = new FakeDevice();
+  return *device;
+}
+
+LiteRtStatus FakeCopyTensorBuffersAsync(const NvidiaTensorBufferCopy* copies,
+                                        size_t num_copies) {
+  AsyncDevice().calls.emplace_back(copies, copies + num_copies);
+  return AsyncDevice().status;
+}
+
+class NvidiaTensorBufferCopierOptionsTest
+    : public NvidiaTensorBufferCopierTest {
+ protected:
+  void SetUp() override {
+    NvidiaTensorBufferCopierTest::SetUp();
+    AsyncDevice() = FakeDevice();
+  }
+
+  // A device with both functions.
+  static NvidiaDeviceCopyFunctions BothFunctions() {
+    return {.copy = &FakeCopyTensorBuffers,
+            .copy_async = &FakeCopyTensorBuffersAsync};
+  }
+
+  // Expects `copies` to be the two copies of `Copies()`.
+  void ExpectTheCopies(const std::vector<NvidiaTensorBufferCopy>& copies) {
+    ASSERT_THAT(copies, SizeIs(2));
+    EXPECT_EQ(copies[0].src, src_.Get());
+    EXPECT_EQ(copies[0].src_offset, 1 * kFloat);
+    EXPECT_EQ(copies[0].dst, dst_.Get());
+    EXPECT_EQ(copies[0].dst_offset, 2 * kFloat);
+    EXPECT_EQ(copies[0].size, 2 * kFloat);
+    EXPECT_EQ(copies[1].src, dst_.Get());
+    EXPECT_EQ(copies[1].src_offset, 0);
+    EXPECT_EQ(copies[1].dst, dst_.Get());
+    EXPECT_EQ(copies[1].dst_offset, kFloat);
+    EXPECT_EQ(copies[1].size, kFloat);
+  }
+};
+
+TEST_F(NvidiaTensorBufferCopierOptionsTest,
+       DefaultOffCallsOnlyTheBlockingFunctionWithTheSameCopies) {
+  // Default options, on a device that could queue copies.
+  const std::unique_ptr<TensorBufferCopier> copier =
+      CreateNvidiaTensorBufferCopier(BothFunctions(),
+                                     NvidiaTensorBufferCopierOptions());
+
+  ASSERT_OK(copier->Copy(Copies()));
+  ASSERT_OK(copier->Copy(Copies()));
+
+  EXPECT_THAT(AsyncDevice().calls, IsEmpty());
+  ASSERT_THAT(Device().calls, SizeIs(2));
+  ExpectTheCopies(Device().calls[0]);
+  ExpectTheCopies(Device().calls[1]);
+  EXPECT_THAT(Values(dst_), ElementsAre(-1.0f, -2.0f, -3.0f, -4.0f));
+  EXPECT_TRUE(copier->stays_on_device());
+}
+
+TEST_F(NvidiaTensorBufferCopierOptionsTest,
+       DefaultOffIsWhatTheOneFunctionCopierDoes) {
+  // The copier of the fixture has the blocking function only.
+  ASSERT_OK(copier_->Copy(Copies()));
+
+  EXPECT_THAT(AsyncDevice().calls, IsEmpty());
+  ASSERT_THAT(Device().calls, SizeIs(1));
+  ExpectTheCopies(Device().calls[0]);
+}
+
+TEST_F(NvidiaTensorBufferCopierOptionsTest,
+       AsyncCopyCallsOnlyTheAsyncFunctionWithTheSameCopies) {
+  const std::unique_ptr<TensorBufferCopier> copier =
+      CreateNvidiaTensorBufferCopier(BothFunctions(), {.async_copy = true});
+
+  ASSERT_OK(copier->Copy(Copies()));
+  ASSERT_OK(copier->Copy(Copies()));
+
+  EXPECT_THAT(Device().calls, IsEmpty());
+  ASSERT_THAT(AsyncDevice().calls, SizeIs(2));
+  ExpectTheCopies(AsyncDevice().calls[0]);
+  ExpectTheCopies(AsyncDevice().calls[1]);
+  // No host lock copied anything.
+  EXPECT_THAT(Values(dst_), ElementsAre(-1.0f, -2.0f, -3.0f, -4.0f));
+  EXPECT_TRUE(copier->stays_on_device());
+}
+
+TEST_F(NvidiaTensorBufferCopierOptionsTest,
+       AsyncCopyWithoutTheAsyncFunctionCallsTheBlockingOne) {
+  const std::unique_ptr<TensorBufferCopier> copier =
+      CreateNvidiaTensorBufferCopier({.copy = &FakeCopyTensorBuffers},
+                                     {.async_copy = true});
+
+  ASSERT_OK(copier->Copy(Copies()));
+
+  EXPECT_THAT(AsyncDevice().calls, IsEmpty());
+  ASSERT_THAT(Device().calls, SizeIs(1));
+  ExpectTheCopies(Device().calls[0]);
+  EXPECT_TRUE(copier->stays_on_device());
+}
+
+TEST_F(NvidiaTensorBufferCopierOptionsTest,
+       AsyncCopyDoesNotCallTheDeviceForNoCopiesOrAnInvalidBatch) {
+  const std::unique_ptr<TensorBufferCopier> copier =
+      CreateNvidiaTensorBufferCopier(BothFunctions(), {.async_copy = true});
+  std::vector<TensorBufferRegionCopy> invalid = Copies();
+  invalid[1].size = 0;
+
+  EXPECT_OK(copier->Copy({}));
+  EXPECT_THAT(copier->Copy(invalid),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  EXPECT_THAT(Device().calls, IsEmpty());
+  EXPECT_THAT(AsyncDevice().calls, IsEmpty());
+  EXPECT_THAT(Values(dst_), ElementsAre(-1.0f, -2.0f, -3.0f, -4.0f));
+}
+
+TEST_F(NvidiaTensorBufferCopierOptionsTest,
+       AsyncCopyCopiesOnTheHostWhatTheDeviceDoesNot) {
+  const std::unique_ptr<TensorBufferCopier> copier =
+      CreateNvidiaTensorBufferCopier(BothFunctions(), {.async_copy = true});
+  AsyncDevice().status = kLiteRtStatusErrorUnsupported;
+
+  ASSERT_OK(copier->Copy(Copies()));
+
+  // The whole batch on the host, as after the function that waits; the device
+  // was not asked a second time.
+  EXPECT_THAT(AsyncDevice().calls, SizeIs(1));
+  EXPECT_THAT(Device().calls, IsEmpty());
+  EXPECT_THAT(Values(dst_), ElementsAre(-1.0f, -1.0f, 2.0f, 3.0f));
+  EXPECT_FALSE(copier->stays_on_device());
+
+  // The next batch is offered to the same function again.
+  AsyncDevice().status = kLiteRtStatusOk;
+  ASSERT_OK(copier->Copy(Copies()));
+  EXPECT_THAT(AsyncDevice().calls, SizeIs(2));
+  EXPECT_THAT(Device().calls, IsEmpty());
+  EXPECT_THAT(Values(dst_), ElementsAre(-1.0f, -1.0f, 2.0f, 3.0f));
+}
+
+TEST_F(NvidiaTensorBufferCopierOptionsTest,
+       AsyncCopyReturnsTheErrorsOfTheDeviceLikeTheBlockingCopy) {
+  const std::unique_ptr<TensorBufferCopier> copier =
+      CreateNvidiaTensorBufferCopier(BothFunctions(), {.async_copy = true});
+
+  AsyncDevice().status = kLiteRtStatusErrorInvalidArgument;
+  EXPECT_THAT(copier->Copy(Copies()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  for (const LiteRtStatus status :
+       {kLiteRtStatusErrorRuntimeFailure,
+        kLiteRtStatusErrorMemoryAllocationFailure}) {
+    AsyncDevice().status = status;
+    EXPECT_THAT(copier->Copy(Copies()), StatusIs(absl::StatusCode::kInternal));
+  }
+
+  // Never repaired on the host, never retried with the other function.
+  EXPECT_THAT(AsyncDevice().calls, SizeIs(3));
+  EXPECT_THAT(Device().calls, IsEmpty());
+  EXPECT_THAT(Values(dst_), ElementsAre(-1.0f, -2.0f, -3.0f, -4.0f));
+  EXPECT_TRUE(copier->stays_on_device());
+}
+
+// The statistics lines that the copiers of the tests reported, and the
+// dispatch library's counters of the tests.
+struct FakeStats {
+  std::vector<std::string> lines;
+  int get_stats_calls = 0;
+  LiteRtStatus get_stats_status = kLiteRtStatusOk;
+};
+
+FakeStats& Stats() {
+  static FakeStats* const stats = new FakeStats();
+  return *stats;
+}
+
+void ReportStats(absl::string_view line) { Stats().lines.emplace_back(line); }
+
+LiteRtStatus FakeGetStats(NvidiaTensorBufferCopyStats* stats) {
+  ++Stats().get_stats_calls;
+  if (Stats().get_stats_status == kLiteRtStatusOk) {
+    *stats = NvidiaTensorBufferCopyStats{.queued_calls = 11,
+                                         .queued_copies = 12,
+                                         .queued_bytes = 13,
+                                         .joins = 14,
+                                         .joins_that_waited = 15,
+                                         .blocking_fallbacks = 16};
+  }
+  return Stats().get_stats_status;
+}
+
+class NvidiaTensorBufferCopierStatsTest
+    : public NvidiaTensorBufferCopierOptionsTest {
+ protected:
+  void SetUp() override {
+    NvidiaTensorBufferCopierOptionsTest::SetUp();
+    Stats() = FakeStats();
+  }
+
+  // A device with every function.
+  static NvidiaDeviceCopyFunctions AllFunctions() {
+    return {.copy = &FakeCopyTensorBuffers,
+            .copy_async = &FakeCopyTensorBuffersAsync,
+            .get_stats = &FakeGetStats};
+  }
+};
+
+TEST_F(NvidiaTensorBufferCopierStatsTest, DefaultOffReportsAndAsksNothing) {
+  for (const bool async_copy : {false, true}) {
+    std::unique_ptr<TensorBufferCopier> copier = CreateNvidiaTensorBufferCopier(
+        AllFunctions(),
+        {.async_copy = async_copy, .report_stats = &ReportStats});
+    ASSERT_OK(copier->Copy(Copies()));
+    copier.reset();
+  }
+
+  EXPECT_THAT(Stats().lines, IsEmpty());
+  EXPECT_EQ(Stats().get_stats_calls, 0);
+}
+
+TEST_F(NvidiaTensorBufferCopierStatsTest, ReportsItsCountsWhenDestroyed) {
+  std::unique_ptr<TensorBufferCopier> copier = CreateNvidiaTensorBufferCopier(
+      {.copy = &FakeCopyTensorBuffers},
+      {.stats = true, .report_stats = &ReportStats});
+  std::vector<TensorBufferRegionCopy> invalid = Copies();
+  invalid[1].size = 0;
+
+  // Two batches of two copies of 2 and 1 floats; an empty batch and a refused
+  // one, which do not count; and a batch that the device leaves to the host.
+  ASSERT_OK(copier->Copy(Copies()));
+  ASSERT_OK(copier->Copy(Copies()));
+  ASSERT_OK(copier->Copy({}));
+  EXPECT_THAT(copier->Copy(invalid),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  Device().status = kLiteRtStatusErrorUnsupported;
+  ASSERT_OK(copier->Copy(Copies()));
+  EXPECT_THAT(Stats().lines, IsEmpty());
+  copier.reset();
+
+  ASSERT_THAT(Stats().lines, SizeIs(1));
+  EXPECT_THAT(Stats().lines[0],
+              ::testing::MatchesRegex(
+                  "NVIDIA tensor buffer copier: calls=3 copies=6 bytes=36 "
+                  "wall_ms=[0-9.e+-]+ host_fallbacks=1 async=0"));
+  // Without the function of the dispatch library, nothing of it is reported.
+  EXPECT_EQ(Stats().get_stats_calls, 0);
+}
+
+TEST_F(NvidiaTensorBufferCopierStatsTest,
+       ReportsTheCountsOfTheDispatchLibrary) {
+  std::unique_ptr<TensorBufferCopier> copier = CreateNvidiaTensorBufferCopier(
+      AllFunctions(),
+      {.async_copy = true, .stats = true, .report_stats = &ReportStats});
+
+  ASSERT_OK(copier->Copy(Copies()));
+  // The dispatch library is asked once, when the copier is destroyed.
+  EXPECT_EQ(Stats().get_stats_calls, 0);
+  copier.reset();
+
+  EXPECT_EQ(Stats().get_stats_calls, 1);
+  ASSERT_THAT(Stats().lines, SizeIs(1));
+  EXPECT_THAT(Stats().lines[0],
+              ::testing::MatchesRegex(
+                  "NVIDIA tensor buffer copier: calls=1 copies=2 bytes=12 "
+                  "wall_ms=[0-9.e+-]+ host_fallbacks=0 async=1 "
+                  "queued_calls=11 joins=14 joins_that_waited=15 "
+                  "blocking_fallbacks=16"));
+}
+
+TEST_F(NvidiaTensorBufferCopierStatsTest,
+       ReportsItsOwnCountsWhenTheDispatchLibraryGivesNone) {
+  Stats().get_stats_status = kLiteRtStatusErrorUnsupported;
+  // Asked for queued copies, on a device that cannot queue them.
+  std::unique_ptr<TensorBufferCopier> copier = CreateNvidiaTensorBufferCopier(
+      {.copy = &FakeCopyTensorBuffers, .get_stats = &FakeGetStats},
+      {.async_copy = true, .stats = true, .report_stats = &ReportStats});
+
+  copier.reset();
+
+  EXPECT_EQ(Stats().get_stats_calls, 1);
+  ASSERT_THAT(Stats().lines, SizeIs(1));
+  EXPECT_THAT(Stats().lines[0],
+              ::testing::MatchesRegex(
+                  "NVIDIA tensor buffer copier: calls=0 copies=0 bytes=0 "
+                  "wall_ms=0 host_fallbacks=0 async=0"));
+}
+
+TEST_F(NvidiaTensorBufferCopierOptionsTest,
+       DefaultOffHasNoDeferredRunsAndFeedsNoTokenEmbeddings) {
+  // Neither the copier that waits for its copies nor the one that queues them.
+  for (const bool async_copy : {false, true}) {
+    const std::unique_ptr<TensorBufferCopier> copier =
+        CreateNvidiaTensorBufferCopier(BothFunctions(),
+                                       {.async_copy = async_copy});
+
+    EXPECT_FALSE(copier->SupportsDeferredRuns());
+    EXPECT_THAT(copier->BeginDeferred(),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+    EXPECT_THAT(copier->EndDeferred(),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+    EXPECT_FALSE(copier->CanFeedTokenEmbeddings(dst_));
+    EXPECT_THAT(copier->FeedTokenEmbedding(TokenSource{.id = 3}, dst_,
+                                           /*dst_offset=*/0),
+                StatusIs(absl::StatusCode::kUnimplemented));
+  }
+
+  // None of it reached the device or changed a buffer.
+  EXPECT_THAT(Device().calls, IsEmpty());
+  EXPECT_THAT(AsyncDevice().calls, IsEmpty());
+  EXPECT_THAT(Values(dst_), ElementsAre(-1.0f, -2.0f, -3.0f, -4.0f));
 }
 
 }  // namespace
