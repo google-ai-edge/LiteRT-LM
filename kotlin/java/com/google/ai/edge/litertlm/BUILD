@@ -33,6 +33,9 @@ kt_jvm_library(
 kt_android_library(
     name = "litertlm-android",
     srcs = glob(["*.kt"]),
+    # Consumer rules for apps that depend on this library, also packaged as proguard.txt in the
+    # AAR. They keep the classes and members that the JNI looks up by name.
+    proguard_specs = ["proguard.flags"],
     deps = [
         "@rules_kotlin//kotlin/compiler:kotlin-reflect",
         "@maven//:com_google_code_gson_gson",

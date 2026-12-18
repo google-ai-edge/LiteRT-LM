@@ -1,0 +1,22 @@
+# Copyright 2026 Google LLC.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Consumer ProGuard/R8 rules of litertlm-android, shipped as proguard.txt in the AAR.
+#
+# liblitertlm_jni.so looks up the classes, constructors, property getters and callback methods of
+# this package by name through JNI (FindClass/GetMethodID), and binds its native methods by the
+# names of LiteRtLmJni and its methods. R8 can't see these uses, so without this rule it removes or
+# renames them in minified apps, and the app aborts in native code, e.g. with "JNI DETECTED ERROR
+# IN APPLICATION: mid == null" (https://github.com/google-ai-edge/LiteRT-LM/issues/3739).
+-keep class com.google.ai.edge.litertlm.* { *; }
