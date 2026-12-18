@@ -2,13 +2,12 @@
 
 workspace(name = "litert_lm")
 
-# UPDATED = 2026-12-16
-LITERT_REF = "ec98b8ba350156d6333224a180715ace1638f64a"
+# UPDATED = 2026-12-17
+LITERT_REF = "87a9cb545caf723e81088b8d67889a113879d09b"
 
-LITERT_SHA256 = "664df0d516ab4ed3f15b533eb99ee663164b8e187174d879cc200c307d5f38dc"
+LITERT_SHA256 = "c2aef26f858364029a84be974cd34d6c0e9c69fc608bd85c60740ce020e7290f"
 
 TENSORFLOW_REF = "2b1a2b68725aa6363c5d6c31ab131eb489a9e124"
-
 
 TENSORFLOW_SHA256 = "c0953922acf8b1384713017dbae9491182d33ffb3aae0dd7e4eb3441f9aa3ea2"
 
@@ -566,6 +565,9 @@ http_archive(
         # @dawn//:webgpu_dawn in LiteRT's dawn.BUILD is headers-only; wire in LiteRT-LM's prebuilt Dawn shared library.
         "sed -i -e 's|\"\\:dawn_native\",|\":dawn_native\", \"@//runtime/components:webgpu_dawn_shared_lib\",|g' third_party/dawn/dawn.BUILD",
     ],
+    repo_mapping = {
+        "@com_github_nlohmann_json": "@nlohmann_json",
+    },
     sha256 = LITERT_SHA256,
     strip_prefix = "LiteRT-" + LITERT_REF,
     url = "https://github.com/google-ai-edge/LiteRT/archive/" + LITERT_REF + ".tar.gz",
@@ -578,6 +580,18 @@ http_archive(
     sha256 = "4bd737e5885112e796742b7b6ba7181ff346855dc22d29ed2b258de567a1de8d",
     strip_prefix = "SafeInt-72f0745e26091af6d1186fd91426377f16688ba7",
     url = "https://github.com/dcleblanc/SafeInt/archive/72f0745e26091af6d1186fd91426377f16688ba7.tar.gz",
+)
+
+# llama.cpp (ggml/GGUF parser for LiteRT Tensor API models). Same version that LiteRT uses.
+http_archive(
+    name = "llama_cpp",
+    build_file = "@litert//third_party/llama_cpp:llama_cpp.BUILD",
+    sha256 = "ae8556670b17c25931cd39eb7c95617650eaf6091bbcff206750583ddde1acb4",
+    strip_prefix = "llama.cpp-b1b770d90d94cad9e9ea5b993bdbc383a522fb28",
+    urls = [
+        "https://storage.googleapis.com/mirror.tensorflow.org/github.com/ggml-org/llama.cpp/archive/b1b770d90d94cad9e9ea5b993bdbc383a522fb28.tar.gz",
+        "https://github.com/ggml-org/llama.cpp/archive/b1b770d90d94cad9e9ea5b993bdbc383a522fb28.tar.gz",
+    ],
 )
 
 http_archive(
