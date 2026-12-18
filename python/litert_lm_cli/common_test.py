@@ -13,6 +13,7 @@
 import http.client
 import http.server
 import io
+import os
 import pathlib
 import threading
 from unittest import mock
@@ -87,6 +88,45 @@ class CommonTest(parameterized.TestCase):
   def test_cache_dir_value_from_cache_mode_invalid(self):
     with self.assertRaises(ValueError):
       common.cache_dir_value_from_cache_mode('invalid')
+
+  @parameterized.named_parameters(
+      ('none_cache', None),
+      ('disk_cache', 'disk'),
+  )
+  def test_cache_dir_value_from_cache_mode_uses_model_dir(self, cache):
+    model_path = self.create_tempfile('model.litertlm', content='m').full_path
+    self.assertEqual(
+        common.cache_dir_value_from_cache_mode(cache, model_path),
+        os.path.dirname(model_path),
+    )
+
+  def test_cache_dir_value_from_cache_mode_read_only_model_dir(self):
+    model_path = self.create_tempfile('model.litertlm', content='m').full_path
+    with mock.patch.object(common.os, 'access', return_value=False):
+      self.assertEqual(
+          common.cache_dir_value_from_cache_mode('disk', model_path), ''
+      )
+
+  def test_cache_dir_value_from_cache_mode_no_room_for_model_copy(self):
+    model_path = self.create_tempfile('model.litertlm', content='m').full_path
+    with mock.patch.object(
+        common.shutil, 'disk_usage', return_value=mock.Mock(free=0)
+    ):
+      self.assertEqual(
+          common.cache_dir_value_from_cache_mode('disk', model_path), ''
+      )
+
+  @parameterized.named_parameters(
+      ('memory_cache', 'memory', ':memory'),
+      ('no_cache', 'no', ':nocache'),
+  )
+  def test_cache_dir_value_from_cache_mode_ignores_model_path(
+      self, cache, expected
+  ):
+    model_path = self.create_tempfile('model.litertlm', content='m').full_path
+    self.assertEqual(
+        common.cache_dir_value_from_cache_mode(cache, model_path), expected
+    )
 
 
 class CommonInferenceOptionsTest(parameterized.TestCase):

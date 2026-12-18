@@ -134,7 +134,9 @@ def run_benchmark(
         backend_val,
         is_android=is_android,
     )
-    cache_dir_val = common.cache_dir_value_from_cache_mode(cache)
+    cache_dir_val = common.cache_dir_value_from_cache_mode(
+        cache, model_path=None if is_android else model_obj.model_path
+    )
 
     # For CLI benchmarking, we default to enabling ringbuffers when they are
     # available, for best results.
