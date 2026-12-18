@@ -93,11 +93,25 @@ async function* traverseDirectory(
   }
 }
 
+/** Persistence seam for storing and loading the mounted directory handle. */
+export interface DirectoryHandleStorage {
+  load: () => Promise<FileSystemDirectoryHandle | null>;
+  store: (handle: FileSystemDirectoryHandle) => Promise<void>;
+}
+
+const DEFAULT_HANDLE_STORAGE: DirectoryHandleStorage = {
+  load: getDirectoryHandle,
+  store: storeDirectoryHandle,
+};
+
 /**
  * Service to manage local directory access via File System Access API.
  */
 export class LocalDirectoryService {
   private dirHandle: FileSystemDirectoryHandle | null = null;
+  private mountGeneration = 0;
+  private scanGeneration = 0;
+  private readonly handleRestoredPromise: Promise<void>;
   isAuthorized = false;
 
   get directoryName(): string | null {
@@ -111,40 +125,53 @@ export class LocalDirectoryService {
   constructor(
       private readonly settings: SettingsStore,
       private readonly updateCallback: () => void,
-      private readonly updateStatus: (msg: string) => void
+      private readonly updateStatus: (msg: string) => void,
+      private readonly handleStorage: DirectoryHandleStorage =
+          DEFAULT_HANDLE_STORAGE,
   ) {
-    void this.tryLoadExistingHandle();
+    let resolveHandleRestored!: () => void;
+    this.handleRestoredPromise = new Promise<void>((resolve) => {
+      resolveHandleRestored = resolve;
+    });
+    void this.tryLoadExistingHandle(resolveHandleRestored);
   }
 
-  private async tryLoadExistingHandle() {
+  private async tryLoadExistingHandle(resolveHandleRestored: () => void) {
+    const generation = this.mountGeneration;
+    let shouldScan = false;
+    let shouldNotify = false;
     try {
-      const handle = await getDirectoryHandle();
-      if (handle) {
-        this.dirHandle = handle;
-        const permission = await handle.queryPermission({mode: 'read'});
-        this.isAuthorized = permission === 'granted';
-        if (this.isAuthorized) {
-          await this.scanDirectory();
-        }
-        this.updateCallback();
+      const handle = await this.handleStorage.load();
+      if (!handle || generation !== this.mountGeneration) {
+        return;
       }
+      const permission = await handle.queryPermission({mode: 'read'});
+      if (generation !== this.mountGeneration) {
+        return;
+      }
+      this.dirHandle = handle;
+      this.isAuthorized = permission === 'granted';
+      shouldScan = this.isAuthorized;
+      shouldNotify = true;
     } catch (e) {
       console.error('[LiteRT-LM] Failed to load existing directory handle:', e);
+    } finally {
+      resolveHandleRestored();
+    }
+
+    if (shouldScan) {
+      await this.scanDirectory();
+      if (generation !== this.mountGeneration) {
+        return;
+      }
+    }
+    if (shouldNotify) {
+      this.updateCallback();
     }
   }
 
   async mountDirectory() {
     try {
-      if (this.dirHandle && !this.isAuthorized) {
-        const permission = await this.dirHandle.requestPermission({mode: 'read'});
-        this.isAuthorized = permission === 'granted';
-        if (this.isAuthorized) {
-          await this.scanDirectory();
-        }
-        this.updateCallback();
-        return;
-      }
-
       if (this.dirHandle && this.isAuthorized) {
         const change = confirm('Do you want to select a different local directory? (Cancel will just rescan the current one)');
         if (!change) {
@@ -153,16 +180,23 @@ export class LocalDirectoryService {
         }
       }
 
-      const showDirectoryPicker = window.showDirectoryPicker;
-      if (!showDirectoryPicker) {
+      if (!window.showDirectoryPicker) {
         throw new Error('File System Access API is not supported in this browser.');
       }
 
-      const handle = await showDirectoryPicker();
+      // Call as a method on window to preserve the required Window receiver.
+      const handle = await window.showDirectoryPicker();
+      const generation = ++this.mountGeneration;
       this.dirHandle = handle;
-      await storeDirectoryHandle(handle);
       this.isAuthorized = true;
+      await this.handleStorage.store(handle);
+      if (generation !== this.mountGeneration) {
+        return;
+      }
       await this.scanDirectory();
+      if (generation !== this.mountGeneration) {
+        return;
+      }
       this.updateCallback();
     } catch (e) {
       if ((e as Error).name === 'AbortError') {
@@ -177,11 +211,18 @@ export class LocalDirectoryService {
   async scanDirectory() {
     if (!this.dirHandle || !this.isAuthorized) return;
 
+    const mountGen = this.mountGeneration;
+    const scanGen = ++this.scanGeneration;
+    const isStale = () =>
+        mountGen !== this.mountGeneration || scanGen !== this.scanGeneration;
+
     this.updateStatus('Scanning local directory...');
     const models: CustomModel[] = [];
     try {
       for await (const entry of traverseDirectory(this.dirHandle)) {
+        if (isStale()) return;
         const file = await entry.handle.getFile();
+        if (isStale()) return;
         models.push({
           name: entry.name.replace(/\.litertlm$/, ''),
           filename: entry.name,
@@ -189,16 +230,21 @@ export class LocalDirectoryService {
           size: `${(file.size / 1e9).toFixed(2)} GB`
         });
       }
+      if (isStale()) return;
       this.settings.localDirModels = models;
       this.settings.saveSettings();
       this.updateStatus(`Scanned ${models.length} local models.`);
     } catch (e) {
+      if (isStale()) return;
       console.error('[LiteRT-LM] Failed to scan directory:', e);
       this.updateStatus(`Failed to scan directory: ${(e as Error).message}`);
     }
   }
 
   async getFile(path: string): Promise<File> {
+    if (!this.dirHandle) {
+      await this.handleRestoredPromise;
+    }
     if (!this.dirHandle) {
       throw new Error('No local directory mounted.');
     }

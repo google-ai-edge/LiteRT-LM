@@ -1375,6 +1375,94 @@ describe('ModelLoaderService', () => {
     expect(modelLoader.isModelLoading).toBeFalse();
   });
 
+  it('loadModelWeights resolves local-dir file before loadWasm and engine.close',
+     async () => {
+       settingsStore.selectedModelPath = 'local-dir://gemma.litertlm';
+       const callOrder: string[] = [];
+       const mockFile = new File(
+           ['model data'], 'gemma.litertlm', {type: 'application/octet-stream'});
+       const mockLocalDirService =
+           jasmine.createSpyObj('LocalDirectoryService', ['getFile']);
+       mockLocalDirService.getFile.and.callFake(async () => {
+         callOrder.push('getFile');
+         return mockFile;
+       });
+       const trackingLoadWasm = jasmine.createSpy('loadWasm').and.callFake(
+           async () => {
+             callOrder.push('loadWasm');
+             return await fakeLoadWasm();
+           });
+       const createEngine = jasmine.createSpy('createEngine')
+                                .and.callFake(
+                                    async (config: EngineConfig) =>
+                                        await EngineFake.create(config));
+       modelLoader = new ModelLoaderService(
+           () => {}, () => {}, mockLocalDirService, createEngine,
+           trackingLoadWasm, resolveModel, () => fakeModelCache);
+       const existingEngine = {
+         close: jasmine.createSpy('close').and.callFake(async () => {
+           callOrder.push('engine.close');
+         }),
+       };
+       modelLoader.engine = existingEngine as unknown as typeof modelLoader.engine;
+
+       await modelLoader.loadModelWeights(
+           settingsStore.modelSettings, async () => {});
+
+       expect(callOrder).toEqual(['getFile', 'loadWasm', 'engine.close']);
+     });
+
+  it('loadModelWeights re-issues local-dir status after cold Wasm load',
+     async () => {
+       settingsStore.selectedModelPath = 'local-dir://gemma.litertlm';
+       const statuses: string[] = [];
+       let statusAtCreateEngine = '';
+       const mockFile = new File(
+           ['model data'], 'gemma.litertlm', {type: 'application/octet-stream'});
+       const mockLocalDirService =
+           jasmine.createSpyObj('LocalDirectoryService', ['getFile']);
+       mockLocalDirService.getFile.and.resolveTo(mockFile);
+       const createEngine = jasmine.createSpy('createEngine')
+                                .and.callFake(async (config: EngineConfig) => {
+                                  statusAtCreateEngine =
+                                      statuses[statuses.length - 1] ?? '';
+                                  return await EngineFake.create(config);
+                                });
+       modelLoader = new ModelLoaderService(
+           () => {}, (msg: string) => statuses.push(msg), mockLocalDirService,
+           createEngine, fakeLoadWasm, resolveModel, () => fakeModelCache);
+
+       await modelLoader.loadModelWeights(
+           settingsStore.modelSettings, async () => {});
+
+       expect(statuses).toContain('Loading LiteRT WASM runtime...');
+       expect(statusAtCreateEngine)
+           .toBe('Loading local directory model gemma.litertlm...');
+     });
+
+  it('loadModelWeights keeps existing engine when local-dir permission is denied',
+     async () => {
+       settingsStore.selectedModelPath = 'local-dir://gemma.litertlm';
+       const mockLocalDirService =
+           jasmine.createSpyObj('LocalDirectoryService', ['getFile']);
+       mockLocalDirService.getFile.and.rejectWith(
+           new Error('Permission denied to access local directory.'));
+       modelLoader = new ModelLoaderService(
+           () => {}, () => {}, mockLocalDirService,
+           async (config: EngineConfig) => await EngineFake.create(config),
+           fakeLoadWasm, resolveModel, () => fakeModelCache);
+       const existingEngine = {close: jasmine.createSpy('close')};
+       modelLoader.engine = existingEngine as unknown as typeof modelLoader.engine;
+
+       await expectAsync(modelLoader.loadModelWeights(
+                             settingsStore.modelSettings, async () => {}))
+           .toBeResolved();
+
+       expect(existingEngine.close).not.toHaveBeenCalled();
+       expect(modelLoader.engine).toBe(
+           existingEngine as unknown as typeof modelLoader.engine);
+     });
+
   describe('needsModelReload', () => {
     it('returns true when engine is null', () => {
       modelLoader.engine = null;

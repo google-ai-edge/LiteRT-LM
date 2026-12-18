@@ -699,6 +699,18 @@ export class ModelLoaderService {
     this.downloadAbortController = abortController;
 
     try {
+      let localDirFile: File|undefined;
+      if (modelPath.startsWith('local-dir://')) {
+        if (!this.localDirService) {
+          throw new Error('Local directory service not available.');
+        }
+        // Resolve before awaiting Wasm load or engine close so
+        // requestPermission() runs within the caller's user activation and a
+        // denied prompt does not tear down the active engine.
+        this.updateStatus(`Loading local directory model ${modelFilename}...`);
+        localDirFile = await this.localDirService.getFile(modelPath);
+      }
+
       if (!this.isWasmLoaded) {
         this.updateStatus('Loading LiteRT WASM runtime...');
         suppressKnownWasmWarnings();
@@ -719,12 +731,9 @@ export class ModelLoaderService {
       let modelInput: ModelInput;
       let loadedCacheKey: string|undefined;
 
-      if (modelPath.startsWith('local-dir://')) {
-        if (!this.localDirService) {
-          throw new Error('Local directory service not available.');
-        }
+      if (localDirFile) {
         this.updateStatus(`Loading local directory model ${modelFilename}...`);
-        modelInput = await this.localDirService.getFile(modelPath);
+        modelInput = localDirFile;
       } else if (modelPath.startsWith('https://local-model/')) {
         if (!cache) {
           const memFile = this.inMemoryModels.get(modelPath) ??
