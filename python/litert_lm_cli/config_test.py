@@ -83,7 +83,8 @@ class ConfigTest(parameterized.TestCase):
   def test_get_config_valid_all_fields(self):
     self._write_config(
         '{"default": {"audio_backend": "cpu", "vision_backend": "gpu",'
-        ' "cache": "memory", "max_num_tokens": 1024, "temperature": 0.7,'
+        ' "cache": "memory", "max_num_tokens": 1024, "max_output_tokens":'
+        ' 16384, "temperature": 0.7,'
         ' "top_p": 0.9, "top_k": 40, "seed": 12345,'
         ' "gpu_decode_steps_per_sync": 4, "head_chunked_attention_mib": 512,'
         ' "kv_cache_type": "INT8", "gpu_enable_metal_residency_set": true,'
@@ -99,6 +100,7 @@ class ConfigTest(parameterized.TestCase):
                 vision_backend="gpu",
                 cache="memory",
                 max_num_tokens=1024,
+                max_output_tokens=16384,
                 temperature=0.7,
                 top_p=0.9,
                 top_k=40,
@@ -195,6 +197,16 @@ class ConfigTest(parameterized.TestCase):
           "max_num_tokens_invalid",
           '{"default": {"max_num_tokens": 0}}',
           "default.max_num_tokens: 0 is less than the minimum of 1",
+      ),
+      (
+          "max_output_tokens_invalid",
+          '{"default": {"max_output_tokens": 0}}',
+          "default.max_output_tokens: 0 is less than the minimum of 1",
+      ),
+      (
+          "max_output_tokens_not_int",
+          '{"default": {"max_output_tokens": "16384"}}',
+          "default.max_output_tokens: '16384' is not of type 'integer'",
       ),
       (
           "temperature_negative",
@@ -354,10 +366,12 @@ class ConfigTest(parameterized.TestCase):
 
   def test_get_model_config_with_fallback_new_fields(self):
     self._write_config(
-        '{"default": {"audio_backend": "cpu", "temperature": 0.7,'
+        '{"default": {"audio_backend": "cpu", "max_output_tokens": 16384,'
+        ' "temperature": 0.7,'
         ' "head_chunked_attention_mib": 512, "kv_cache_type": "INT8",'
         ' "gpu_enable_metal_residency_set": true},'
-        ' "models": {"m1": {"vision_backend": "gpu", "temperature": 0.2,'
+        ' "models": {"m1": {"vision_backend": "gpu", "max_output_tokens": 4096,'
+        ' "temperature": 0.2,'
         ' "head_chunked_attention_mib": 0, "kv_cache_type": "DEFAULT",'
         ' "gpu_enable_metal_residency_set": false},'
         ' "m2": {"vision_backend": "cpu"}}}'
@@ -365,6 +379,7 @@ class ConfigTest(parameterized.TestCase):
     result = config.get_model_config("m1")
     self.assertEqual(result.audio_backend, "cpu")
     self.assertEqual(result.vision_backend, "gpu")
+    self.assertEqual(result.max_output_tokens, 4096)
     self.assertEqual(result.temperature, 0.2)
     self.assertEqual(result.head_chunked_attention_mib, 0)
     self.assertEqual(result.kv_cache_type, "DEFAULT")
@@ -372,6 +387,7 @@ class ConfigTest(parameterized.TestCase):
     self.assertIs(result.gpu_enable_metal_residency_set, False)
 
     fallback_result = config.get_model_config("m2")
+    self.assertEqual(fallback_result.max_output_tokens, 16384)
     self.assertEqual(fallback_result.head_chunked_attention_mib, 512)
     self.assertEqual(fallback_result.kv_cache_type, "INT8")
     self.assertIs(fallback_result.gpu_enable_metal_residency_set, True)
@@ -403,6 +419,7 @@ class ConfigTest(parameterized.TestCase):
                   "vision_backend": "gpu",
                   "cache": "memory",
                   "max_num_tokens": 1024,
+                  "max_output_tokens": 16384,
                   "temperature": 0.7,
                   "top_p": 0.9,
                   "top_k": 40,
@@ -489,6 +506,18 @@ class ConfigTest(parameterized.TestCase):
       (
           "invalid_thinking_budget_min",
           {"default": {"thinking_budget": -2}},
+      ),
+      (
+          "invalid_max_output_tokens_min",
+          {"default": {"max_output_tokens": 0}},
+      ),
+      (
+          "invalid_max_output_tokens_type",
+          {"default": {"max_output_tokens": "16384"}},
+      ),
+      (
+          "invalid_max_output_tokens_bool",
+          {"models": {"m1": {"max_output_tokens": True}}},
       ),
       ("invalid_models_type", {"models": []}),
       ("invalid_model_entry_type", {"models": {"m1": 123}}),

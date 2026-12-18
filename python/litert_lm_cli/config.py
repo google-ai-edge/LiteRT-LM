@@ -31,6 +31,7 @@ KEY_AUDIO_BACKEND = "audio_backend"
 KEY_VISION_BACKEND = "vision_backend"
 KEY_CACHE = "cache"
 KEY_MAX_NUM_TOKENS = "max_num_tokens"
+KEY_MAX_OUTPUT_TOKENS = "max_output_tokens"
 KEY_TEMPERATURE = "temperature"
 KEY_TOP_P = "top_p"
 KEY_TOP_K = "top_k"
@@ -55,6 +56,7 @@ class ModelConfig:
   vision_backend: str | None = None
   cache: str | None = None
   max_num_tokens: int | None = None
+  max_output_tokens: int | None = None
   temperature: float | None = None
   top_p: float | None = None
   top_k: int | None = None
@@ -83,6 +85,8 @@ class ModelConfig:
       self.cache = other.cache
     if other.max_num_tokens is not None:
       self.max_num_tokens = other.max_num_tokens
+    if other.max_output_tokens is not None:
+      self.max_output_tokens = other.max_output_tokens
     if other.temperature is not None:
       self.temperature = other.temperature
     if other.top_p is not None:
@@ -179,6 +183,7 @@ def _parse_model_config(data: dict[str, Any]) -> ModelConfig:
       vision_backend=data.get(KEY_VISION_BACKEND),
       cache=data.get(KEY_CACHE),
       max_num_tokens=data.get(KEY_MAX_NUM_TOKENS),
+      max_output_tokens=data.get(KEY_MAX_OUTPUT_TOKENS),
       temperature=data.get(KEY_TEMPERATURE),
       top_p=data.get(KEY_TOP_P),
       top_k=data.get(KEY_TOP_K),

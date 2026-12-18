@@ -75,6 +75,56 @@ def parse_positive_int_param(body: Mapping[str, Any], name: str) -> int | None:
   return value
 
 
+def resolve_max_output_tokens(
+    requested: int | None,
+    model_id: str | None = None,
+) -> int | None:
+  """Resolves the effective per-turn output token limit from request and config.
+
+  When the request specifies a limit, that value takes precedence. Otherwise,
+  falls back to `max_output_tokens` in `~/.litert-lm/config.json` for
+  `model_id` (or `default`), matching the overridable default behavior of other
+  config fields.
+
+  Args:
+    requested: Optional positive integer limit from the OpenAI request body.
+    model_id: Optional LiteRT-LM model ID used to look up per-model config.
+
+  Returns:
+    The effective positive integer output token limit, or None if neither the
+    request nor `config.json` sets one.
+  """
+  if requested is not None:
+    return requested
+  model_cfg = (
+      cli_config.get_model_config(model_id)
+      if model_id
+      else cli_config.load_config().default
+  )
+  return model_cfg.max_output_tokens
+
+
+_CONTEXT_LIMIT_ERROR_MARKERS = (
+    "type.googleapis.com/odml.litert_lm.ContextLimitReached",
+    "Max number of tokens reached",
+    "Input token ids are too long",
+    "Not enough space left in the context window",
+    "Prefill input length exceeds available state entries",
+    "Reached maximum number of tokens.",
+)
+
+
+def is_context_length_exceeded_error(exc: Exception) -> bool:
+  """Returns True if `exc` signals that the prompt exceeded `max_num_tokens`."""
+  if not (
+      isinstance(exc, litert_lm.LiteRtLmError)
+      and exc.status_code == litert_lm.StatusCode.RESOURCE_EXHAUSTED
+  ):
+    return False
+  msg = str(exc)
+  return any(marker in msg for marker in _CONTEXT_LIMIT_ERROR_MARKERS)
+
+
 def parse_model_parameter(
     model_param: str,
 ) -> tuple[str, str | None, int | None]:
@@ -288,7 +338,11 @@ def compute_token_usage(
 
 
 def openai_finish_reason(
-    *, has_tool_calls: bool, litert_finish_reason: str | None
+    *,
+    has_tool_calls: bool,
+    litert_finish_reason: str | None,
+    completion_tokens: int | None = None,
+    max_output_tokens: int | None = None,
 ) -> str:
   """Maps how a LiteRT-LM turn ended to an OpenAI `finish_reason`.
 
@@ -296,16 +350,25 @@ def openai_finish_reason(
     has_tool_calls: Whether the model called tools.
     litert_finish_reason: The `finish_reason` of the message that ended the
       turn, or None if no message did.
+    completion_tokens: Optional number of tokens decoded during this turn.
+    max_output_tokens: Optional per-turn output token limit applied to the
+      turn.
 
   Returns:
     "tool_calls", "length" or "stop".
   """
   if has_tool_calls:
     return "tool_calls"
-  # TODO(b/587968572): Map `max_output_tokens` cutoffs to "length" once the C++
-  # runtime distinguishes them from "stop" (currently only a full context window
-  # reports "max_tokens").
   if litert_finish_reason == "max_tokens":
+    return "length"
+  if (
+      isinstance(max_output_tokens, int)
+      and not isinstance(max_output_tokens, bool)
+      and max_output_tokens > 0
+      and isinstance(completion_tokens, int)
+      and not isinstance(completion_tokens, bool)
+      and completion_tokens >= max_output_tokens
+  ):
     return "length"
   return "stop"
 

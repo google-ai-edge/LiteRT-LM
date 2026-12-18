@@ -653,17 +653,23 @@ class Conversation(interfaces.AbstractConversation):
 
       full_response_for_tools = None
       end_of_turn = None
+      has_received_chunk = False
       while True:
         item = q.get()
         if isinstance(item, Exception):
           if (
               isinstance(item, LiteRtLmError)
               and item.status_code == StatusCode.CANCELLED
-          ) or is_context_limit_error(item):
+          ):
+            break
+          if is_context_limit_error(item):
+            if not has_received_chunk:
+              raise item
             break
           raise item
         chunk_str, is_final, finish_reason, executor_stats_json = item
         if chunk_str:
+          has_received_chunk = True
           try:
             msg_dict = json.loads(chunk_str)
             if self.automatic_tool_calling:

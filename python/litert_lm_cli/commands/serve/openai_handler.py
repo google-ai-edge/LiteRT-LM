@@ -181,16 +181,17 @@ class OpenAIHandler(util.CORSRequestHandler):
       The accumulated LiteRT-LM assistant message dictionary on success, or None
       if an error occurred during streaming.
     """
-    self._headers_sent = True
-    self.send_response(200)
-    self.send_header("Content-Type", "text/event-stream")
-    self.send_header("Cache-Control", "no-cache")
-    self.end_headers()
+    def _ensure_stream_started() -> None:
+      if not self._headers_sent:
+        self._headers_sent = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(formatter.format_initial())
+        self.wfile.flush()
 
     try:
-      self.wfile.write(formatter.format_initial())
-      self.wfile.flush()
-
       text_parts: list[str] = []
       all_tool_calls: list[dict[str, Any]] = []
       has_tool_calls = False
@@ -203,6 +204,7 @@ class OpenAIHandler(util.CORSRequestHandler):
           response_format=response_format,
           tool_choice=tool_choice,
       ):
+        _ensure_stream_started()
         if chunk.finish_reason is not None:
           # The content-less message that ends the turn.
           litert_finish_reason = chunk.finish_reason
@@ -230,16 +232,29 @@ class OpenAIHandler(util.CORSRequestHandler):
             )
             self.wfile.flush()
 
-      finish_reason = openai_common.openai_finish_reason(
-          has_tool_calls=has_tool_calls,
-          litert_finish_reason=litert_finish_reason,
-      )
-      self.wfile.write(formatter.format_complete(finish_reason=finish_reason))
-      self.wfile.flush()
-      if include_usage and hasattr(formatter, "format_usage"):
+      _ensure_stream_started()
+      usage_dict = None
+      if include_usage or max_completion_tokens is not None:
         usage_dict = openai_common.compute_token_usage(
             conv, reasoning_tokens=reasoning_tokens
         )
+      finish_reason = openai_common.openai_finish_reason(
+          has_tool_calls=has_tool_calls,
+          litert_finish_reason=litert_finish_reason,
+          completion_tokens=(
+              usage_dict.get("completion_tokens")
+              if usage_dict is not None
+              else None
+          ),
+          max_output_tokens=max_completion_tokens,
+      )
+      self.wfile.write(formatter.format_complete(finish_reason=finish_reason))
+      self.wfile.flush()
+      if (
+          include_usage
+          and usage_dict is not None
+          and hasattr(formatter, "format_usage")
+      ):
         self.wfile.write(formatter.format_usage(usage_dict))
         self.wfile.flush()
       self.wfile.write(formatter.format_final())
@@ -263,6 +278,9 @@ class OpenAIHandler(util.CORSRequestHandler):
       conv.cancel_process()
       return None
     except Exception as e:  # pylint: disable=broad-exception-caught
+      if not self._headers_sent:
+        conv.cancel_process()
+        raise
       click.echo(
           click.style(
               f"Error during streaming with prompt {prompt!r}: {e!r}\n"
@@ -467,9 +485,15 @@ class OpenAIHandler(util.CORSRequestHandler):
           litert_lm.StatusCode.INVALID_ARGUMENT,
           litert_lm.StatusCode.RESOURCE_EXHAUSTED,
       )
-      code = 400 if is_client_error else 500
+      is_context_overflow = openai_common.is_context_length_exceeded_error(e)
+      code = 400 if (is_client_error or is_context_overflow) else 500
+      error_code = "context_length_exceeded" if is_context_overflow else None
       try:
-        self.send_error(code, "".join(traceback.format_exception_only(e)))
+        self.send_error(
+            code,
+            "".join(traceback.format_exception_only(e)),
+            error_code=error_code,
+        )
       except BrokenPipeError:
         pass
 

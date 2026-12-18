@@ -49,6 +49,12 @@
           "description": "Maximum number of tokens for the KV cache (for LLM models) or maximum input token length (max_input_length, for embedding models).",
           "$comment": "Added in version 0.15.0; propagated as max_input_length for embedding models in version 0.20.0"
         },
+        "max_output_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Default maximum number of output tokens generated per turn for litert-lm serve OpenAI endpoints (overridden when specified in the request).",
+          "$comment": "Added in version 0.21.0"
+        },
         "temperature": {
           "type": "number",
           "minimum": 0.0,

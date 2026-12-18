@@ -322,6 +322,9 @@ def _handle_chat_completions(
         for i, tc in enumerate(tool_calls)
     ]
 
+    token_usage = openai_common.compute_token_usage(
+        conv, reasoning_tokens=reasoning_tokens
+    )
     resp_body = {
         "id": f"chatcmpl_{now_str}",
         "object": "chat.completion",
@@ -341,11 +344,11 @@ def _handle_chat_completions(
             "finish_reason": openai_common.openai_finish_reason(
                 has_tool_calls=bool(openai_tool_calls),
                 litert_finish_reason=litert_finish_reason,
+                completion_tokens=token_usage.get("completion_tokens"),
+                max_output_tokens=max_completion_tokens,
             ),
         }],
-        "usage": openai_common.compute_token_usage(
-            conv, reasoning_tokens=reasoning_tokens
-        ),
+        "usage": token_usage,
     }
     handler.headers_sent = True
     handler.send_response(200)
@@ -454,6 +457,12 @@ def handle_post_chat_completions(handler: Any) -> None:
   except ValueError as e:
     handler.send_error(400, str(e))
     return
+  resolved_model_id = (
+      getattr(handler.server, "resolved_model_id", None) or model_id
+  )
+  max_completion_tokens = openai_common.resolve_max_output_tokens(
+      max_completion_tokens, model_id=resolved_model_id
+  )
 
   try:
     sampler_config = parse_sampler_config(body)

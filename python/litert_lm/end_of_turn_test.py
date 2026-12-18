@@ -398,6 +398,35 @@ class ConversationEndOfTurnTest(absltest.TestCase):
 
     self.assertEqual([r.to_json() for r in responses], [_ANSWER])
 
+  def test_send_message_stream_prefill_context_overflow_raises(self):
+    self._fake_send_message_stream([[{
+        "is_final": True,
+        "error": "Max number of tokens reached, the context window is full.",
+        "status_code": int(litert_lm.StatusCode.RESOURCE_EXHAUSTED),
+    }]])
+
+    with self.assertRaisesRegex(
+        litert_lm.LiteRtLmError, "Max number of tokens reached"
+    ) as cm:
+      list(self.conv.send_message_stream("Hi"))
+    self.assertEqual(
+        cm.exception.status_code, litert_lm.StatusCode.RESOURCE_EXHAUSTED
+    )
+
+  def test_send_message_stream_decode_max_tokens_error_yields_partial(self):
+    self._fake_send_message_stream([[
+        {"text": _ANSWER},
+        {
+            "is_final": True,
+            "error": "Max number of tokens reached.",
+            "status_code": int(litert_lm.StatusCode.RESOURCE_EXHAUSTED),
+        },
+    ]])
+
+    responses = list(self.conv.send_message_stream("Hi"))
+
+    self.assertEqual([r.to_json() for r in responses], [_ANSWER])
+
   def test_send_message_stream_failing_tool_call_round_has_no_end_of_turn(self):
     self._fake_send_message_stream([[
         {"text": _MALFORMED_TOOL_CALL},

@@ -59,6 +59,8 @@ class LiteRTLMServer(http.server.HTTPServer):
     litert_lm_engine: The LiteRT-LM engine instance, or None if not initialized.
     model_id: The identifier of the model currently loaded in the engine, or
       None.
+    resolved_model_id: The canonical `Model.model_id` resolved from `model_id`
+      for per-model config lookup, or None.
     backend: The hardware backend used by the current engine, or None.
     max_num_tokens: The maximum number of tokens configured for the current
       engine, or None.
@@ -102,6 +104,7 @@ class LiteRTLMServer(http.server.HTTPServer):
     self.allowed_origins = allowed_origins
     self.litert_lm_engine: litert_lm.Engine | None = None
     self.model_id: str | None = None
+    self.resolved_model_id: str | None = None
     self.backend: litert_lm.Backend | None = None
     self.max_num_tokens: int | None = None
     self.vision_backend: litert_lm.Backend | None = None
@@ -224,6 +227,11 @@ def get_or_initialize_server_engine(
   if not m.exists():
     raise FileNotFoundError(f"Model {model_id} not found")
 
+  resolved_model_id = (
+      m.model_id
+      if isinstance(getattr(m, "model_id", None), str) and m.model_id
+      else model_id
+  )
   resolved_backend = model.parse_backend(backend, model_obj=m)
   resolved_max_num_tokens = model.resolve_config_option(
       max_num_tokens, m, "max_num_tokens"
@@ -235,6 +243,7 @@ def get_or_initialize_server_engine(
         and server.backend == resolved_backend
         and server.max_num_tokens == resolved_max_num_tokens
     ):
+      server.resolved_model_id = resolved_model_id
       server.engine_cache_key = cache_key
       return server.litert_lm_engine
 
@@ -251,6 +260,7 @@ def get_or_initialize_server_engine(
     server.litert_lm_engine.__exit__(None, None, None)
     server.litert_lm_engine = None
     server.model_id = None
+    server.resolved_model_id = None
     server.backend = None
     server.max_num_tokens = None
     server.vision_backend = None
@@ -320,6 +330,7 @@ def get_or_initialize_server_engine(
   engine.__enter__()
   server.litert_lm_engine = engine
   server.model_id = model_id
+  server.resolved_model_id = resolved_model_id
   server.backend = resolved_backend
   server.max_num_tokens = resolved_max_num_tokens
   server.vision_backend = vision_backend

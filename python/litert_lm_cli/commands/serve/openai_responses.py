@@ -155,7 +155,24 @@ def _handle_responses(
         response_format=response_format,
     )
     text_output = str(response)
-    is_max_tokens = response.finish_reason == "max_tokens"
+    token_usage = (
+        openai_common.compute_token_usage(conv)
+        if max_output_tokens is not None
+        else None
+    )
+    is_max_tokens = (
+        openai_common.openai_finish_reason(
+            has_tool_calls=False,
+            litert_finish_reason=response.finish_reason,
+            completion_tokens=(
+                token_usage.get("completion_tokens")
+                if token_usage is not None
+                else None
+            ),
+            max_output_tokens=max_output_tokens,
+        )
+        == "length"
+    )
     status = "incomplete" if is_max_tokens else "completed"
     resp_body = OpenAIResponse(
         id=f"resp_{now_str}",
@@ -264,6 +281,12 @@ def handle_post_responses(handler: Any) -> None:
   except ValueError as e:
     handler.send_error(400, str(e))
     return
+  resolved_model_id = (
+      getattr(handler.server, "resolved_model_id", None) or model_id
+  )
+  max_output_tokens = openai_common.resolve_max_output_tokens(
+      max_output_tokens, model_id=resolved_model_id
+  )
 
   stream = body.get("stream", False)
 

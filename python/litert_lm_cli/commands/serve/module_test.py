@@ -23,6 +23,7 @@ import sys
 import threading
 from typing import Any
 from unittest import mock
+import urllib.error
 import urllib.request
 
 from absl.testing import absltest
@@ -346,19 +347,30 @@ class ServeTest(parameterized.TestCase):
     )
 
   @parameterized.named_parameters(
-      ("tool_calls", True, "max_tokens", "tool_calls"),
-      ("context_window_full", False, "max_tokens", "length"),
-      ("stop", False, "stop", "stop"),
-      ("unknown", False, "something_new", "stop"),
-      ("no_end_of_turn", False, None, "stop"),
+      ("tool_calls", True, "max_tokens", None, None, "tool_calls"),
+      ("tool_calls_at_limit", True, "stop", 16384, 16384, "tool_calls"),
+      ("context_window_full", False, "max_tokens", None, None, "length"),
+      ("max_output_tokens_hit", False, "stop", 16384, 16384, "length"),
+      ("max_output_tokens_exceeded", False, "stop", 16385, 16384, "length"),
+      ("below_max_output_tokens", False, "stop", 16383, 16384, "stop"),
+      ("stop", False, "stop", None, None, "stop"),
+      ("unknown", False, "something_new", None, None, "stop"),
+      ("no_end_of_turn", False, None, None, None, "stop"),
   )
   def test_openai_finish_reason(
-      self, has_tool_calls, litert_finish_reason, expected
+      self,
+      has_tool_calls,
+      litert_finish_reason,
+      completion_tokens,
+      max_output_tokens,
+      expected,
   ):
     self.assertEqual(
         openai_common.openai_finish_reason(
             has_tool_calls=has_tool_calls,
             litert_finish_reason=litert_finish_reason,
+            completion_tokens=completion_tokens,
+            max_output_tokens=max_output_tokens,
         ),
         expected,
     )
@@ -4506,6 +4518,528 @@ class ServeTest(parameterized.TestCase):
       server.shutdown()
       thread.join()
 
+  def _create_autospec_engine_and_conv(
+      self, *, prefill_tokens: int = 10, decode_tokens: int = 5
+  ) -> tuple[Any, Any]:
+    fake_engine = mock.create_autospec(
+        interfaces.AbstractEngine, instance=True
+    )
+    fake_engine.__enter__.return_value = fake_engine
+    fake_engine.__exit__.return_value = False
+    mock_conv = mock.create_autospec(
+        interfaces.AbstractConversation, instance=True
+    )
+    mock_conv.__enter__.return_value = mock_conv
+    mock_conv.__exit__.return_value = False
+    mock_conv.get_benchmark_info.return_value = interfaces.BenchmarkInfo(
+        init_time_in_second=0.0,
+        time_to_first_token_in_second=0.0,
+        last_prefill_token_count=prefill_tokens,
+        last_prefill_tokens_per_second=100.0,
+        last_decode_token_count=decode_tokens,
+        last_decode_tokens_per_second=50.0,
+    )
+    fake_engine.create_conversation.return_value = mock_conv
+    return fake_engine, mock_conv
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="request_overrides_higher_value",
+          extra_body={"max_completion_tokens": 65535},
+          expected_max_output_tokens=65535,
+      ),
+      dict(
+          testcase_name="request_overrides_lower_value",
+          extra_body={"max_completion_tokens": 512},
+          expected_max_output_tokens=512,
+      ),
+      dict(
+          testcase_name="applies_config_default_when_omitted",
+          extra_body={},
+          expected_max_output_tokens=16384,
+      ),
+  )
+  def test_openai_chat_completions_max_output_tokens_config_default(
+      self, extra_body, expected_max_output_tokens
+  ):
+    mock_m = mock.Mock(spec_set=["exists", "model_path", "model_id"])
+    mock_m.exists.return_value = True
+    mock_m.model_path = "/path/to/gemma"
+    mock_m.model_id = "gemma"
+    mock_model_mod.Model.from_model_id.return_value = mock_m
+
+    fake_engine, mock_conv = self._create_autospec_engine_and_conv()
+    mock_conv.send_message_stream.return_value = iter([
+        mock_litert_lm.Message.from_json({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Hello!"}],
+        })
+    ])
+    mock_litert_lm.Engine.return_value = fake_engine
+
+    self.enter_context(
+        mock.patch.object(
+            openai_common.cli_config,
+            "get_model_config",
+            autospec=True,
+            return_value=openai_common.cli_config.ModelConfig(
+                max_output_tokens=16384
+            ),
+        )
+    )
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      payload = {
+          "model": "gemma",
+          "messages": [{"role": "user", "content": "Hi"}],
+          "stream": True,
+          **extra_body,
+      }
+      req = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/chat/completions",
+          data=json.dumps(payload).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with urllib.request.urlopen(req) as response:
+        self.assertEqual(response.getcode(), 200)
+        response.read()
+
+      self.assertEqual(
+          mock_conv.send_message_stream.call_args.kwargs["max_output_tokens"],
+          expected_max_output_tokens,
+      )
+    finally:
+      server.close_conversation()
+      server.shutdown()
+      thread.join()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="by_model_id_default",
+          requested_model="gemma",
+          extra_body={},
+          expected_max_output_tokens=16384,
+      ),
+      dict(
+          testcase_name="by_model_path_default",
+          requested_model="/tmp/models/gemma/model.litertlm",
+          extra_body={},
+          expected_max_output_tokens=16384,
+      ),
+      dict(
+          testcase_name="request_overrides_config_default",
+          requested_model="gemma",
+          extra_body={"max_output_tokens": 65535},
+          expected_max_output_tokens=65535,
+      ),
+  )
+  def test_openai_responses_max_output_tokens_config_default(
+      self, requested_model, extra_body, expected_max_output_tokens
+  ):
+    mock_m = mock.Mock(spec_set=["exists", "model_path", "model_id"])
+    mock_m.exists.return_value = True
+    mock_m.model_path = "/tmp/models/gemma/model.litertlm"
+    mock_m.model_id = "gemma"
+    mock_model_mod.Model.from_model_id.return_value = mock_m
+
+    fake_engine, mock_conv = self._create_autospec_engine_and_conv()
+    msg = mock_litert_lm.Message.from_json({
+        "role": "assistant",
+        "content": [{"type": "text", "text": "Hi"}],
+    })
+    mock_conv.send_message.return_value = msg
+    mock_litert_lm.Engine.return_value = fake_engine
+
+    mock_get_cfg = self.enter_context(
+        mock.patch.object(
+            openai_common.cli_config,
+            "get_model_config",
+            autospec=True,
+            return_value=openai_common.cli_config.ModelConfig(
+                max_output_tokens=16384
+            ),
+        )
+    )
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      req = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/responses",
+          data=json.dumps({
+              "model": requested_model,
+              "input": "Hello",
+              "stream": False,
+              **extra_body,
+          }).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with urllib.request.urlopen(req) as response:
+        self.assertEqual(response.getcode(), 200)
+        response.read()
+
+      if not extra_body:
+        mock_get_cfg.assert_any_call("gemma")
+      self.assertEqual(
+          mock_conv.send_message.call_args.kwargs["max_output_tokens"],
+          expected_max_output_tokens,
+      )
+    finally:
+      server.close_conversation()
+      server.shutdown()
+      thread.join()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="non_stream_max_tokens_reached",
+          stream=False,
+          error_message=(
+              "Max number of tokens reached, the context window is full."
+          ),
+      ),
+      dict(
+          testcase_name="stream_max_tokens_reached",
+          stream=True,
+          error_message=(
+              "Max number of tokens reached, the context window is full."
+          ),
+      ),
+      dict(
+          testcase_name="stream_prefill_input_too_long",
+          stream=True,
+          error_message=(
+              "Input token ids are too long. Exceeding the maximum number of"
+              " tokens allowed: 2048 >= 1024"
+          ),
+      ),
+  )
+  def test_openai_chat_completions_context_length_exceeded_returns_400(
+      self, stream, error_message
+  ):
+    mock_m = mock.Mock(spec_set=["exists", "model_path", "model_id"])
+    mock_m.exists.return_value = True
+    mock_m.model_path = "/path/to/gemma"
+    mock_m.model_id = "gemma"
+    mock_model_mod.Model.from_model_id.return_value = mock_m
+
+    def _overflow_gen(*args, **kwargs):
+      del args, kwargs
+      raise _FakeLiteRtLmError(
+          error_message, status_code=_FakeStatusCode.RESOURCE_EXHAUSTED
+      )
+      yield  # pragma: no cover
+
+    fake_engine, mock_conv = self._create_autospec_engine_and_conv()
+    mock_conv.send_message_stream.side_effect = _overflow_gen
+    mock_litert_lm.Engine.return_value = fake_engine
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      req = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/chat/completions",
+          data=json.dumps({
+              "model": "gemma",
+              "messages": [{"role": "user", "content": "Huge prompt"}],
+              "stream": stream,
+          }).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with self.assertRaises(urllib.error.HTTPError) as ctx:
+        urllib.request.urlopen(req)
+      self.assertEqual(ctx.exception.code, 400)
+      err_payload = json.loads(ctx.exception.read().decode("utf-8"))
+      self.assertEqual(err_payload["error"]["code"], "context_length_exceeded")
+      self.assertEqual(err_payload["error"]["type"], "invalid_request_error")
+      self.assertIn(error_message, err_payload["error"]["message"])
+    finally:
+      server.close_conversation()
+      server.shutdown()
+      thread.join()
+
+  def test_is_context_length_exceeded_error_checks_type_and_status(self):
+    self.assertTrue(
+        openai_common.is_context_length_exceeded_error(
+            _FakeLiteRtLmError(
+                "Not enough space left in the context window for the input",
+                status_code=_FakeStatusCode.RESOURCE_EXHAUSTED,
+            )
+        )
+    )
+    self.assertTrue(
+        openai_common.is_context_length_exceeded_error(
+            _FakeLiteRtLmError(
+                "RESOURCE_EXHAUSTED: Chosen prefill work group size exceeds"
+                " available state entries"
+                " [type.googleapis.com/odml.litert_lm.ContextLimitReached='']",
+                status_code=_FakeStatusCode.RESOURCE_EXHAUSTED,
+            )
+        )
+    )
+    self.assertFalse(
+        openai_common.is_context_length_exceeded_error(
+            _FakeLiteRtLmError(
+                "Out of memory.",
+                status_code=_FakeStatusCode.RESOURCE_EXHAUSTED,
+            )
+        )
+    )
+    self.assertFalse(
+        openai_common.is_context_length_exceeded_error(
+            _FakeLiteRtLmError(
+                "Max number of tokens reached",
+                status_code=_FakeStatusCode.INTERNAL,
+            )
+        )
+    )
+    self.assertFalse(
+        openai_common.is_context_length_exceeded_error(
+            RuntimeError("Max number of tokens reached")
+        )
+    )
+
+  def test_openai_chat_completions_model_path_uses_resolved_model_id_default(
+      self,
+  ):
+    mock_m = mock.Mock(spec_set=["exists", "model_path", "model_id"])
+    mock_m.exists.return_value = True
+    mock_m.model_path = "/tmp/models/gemma/model.litertlm"
+    mock_m.model_id = "gemma"
+    mock_model_mod.Model.from_model_id.return_value = mock_m
+
+    fake_engine, mock_conv = self._create_autospec_engine_and_conv()
+    mock_conv.send_message_stream.return_value = iter([
+        mock_litert_lm.Message.from_json({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Hello!"}],
+        })
+    ])
+    mock_litert_lm.Engine.return_value = fake_engine
+
+    mock_get_cfg = self.enter_context(
+        mock.patch.object(
+            openai_common.cli_config,
+            "get_model_config",
+            autospec=True,
+            return_value=openai_common.cli_config.ModelConfig(
+                max_output_tokens=16384
+            ),
+        )
+    )
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      req = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/chat/completions",
+          data=json.dumps({
+              "model": "/tmp/models/gemma/model.litertlm",
+              "messages": [{"role": "user", "content": "Hi"}],
+              "stream": True,
+          }).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with urllib.request.urlopen(req) as response:
+        self.assertEqual(response.getcode(), 200)
+        response.read()
+
+      mock_get_cfg.assert_any_call("gemma")
+      self.assertEqual(
+          mock_conv.send_message_stream.call_args.kwargs["max_output_tokens"],
+          16384,
+      )
+    finally:
+      server.close_conversation()
+      server.shutdown()
+      thread.join()
+
+  @parameterized.named_parameters(
+      dict(testcase_name="non_stream", stream=False),
+      dict(testcase_name="stream", stream=True),
+  )
+  def test_openai_responses_reports_incomplete_on_max_output_tokens(
+      self, stream
+  ):
+    mock_m = mock.Mock(spec_set=["exists", "model_path", "model_id"])
+    mock_m.exists.return_value = True
+    mock_m.model_path = "/path/to/gemma"
+    mock_m.model_id = "gemma"
+    mock_model_mod.Model.from_model_id.return_value = mock_m
+
+    fake_engine, mock_conv = self._create_autospec_engine_and_conv(
+        prefill_tokens=100, decode_tokens=16384
+    )
+    if stream:
+      mock_conv.send_message_stream.return_value = [
+          mock_litert_lm.Message.from_json({
+              "role": "assistant",
+              "content": [{"type": "text", "text": "cut"}],
+          }),
+          mock_litert_lm.Message.from_json(
+              {"role": "assistant", "finish_reason": "stop"}
+          ),
+      ]
+    else:
+      msg = mock_litert_lm.Message.from_json({
+          "role": "assistant",
+          "content": [{"type": "text", "text": "cut"}],
+          "finish_reason": "stop",
+      })
+      mock_conv.send_message.return_value = msg
+    mock_litert_lm.Engine.return_value = fake_engine
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      req = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/responses",
+          data=json.dumps({
+              "model": "gemma",
+              "input": "Hello",
+              "stream": stream,
+              "max_output_tokens": 16384,
+          }).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with urllib.request.urlopen(req) as response:
+        self.assertEqual(response.getcode(), 200)
+        body = response.read().decode("utf-8")
+
+      if stream:
+        self.assertIn("event: response.incomplete", body)
+      else:
+        parsed = json.loads(body)
+        self.assertEqual(parsed["status"], "incomplete")
+    finally:
+      server.close_conversation()
+      server.shutdown()
+      thread.join()
+
+  def test_openai_responses_stream_context_length_exceeded_returns_400(self):
+    mock_m = mock.Mock(spec_set=["exists", "model_path", "model_id"])
+    mock_m.exists.return_value = True
+    mock_m.model_path = "/path/to/gemma"
+    mock_m.model_id = "gemma"
+    mock_model_mod.Model.from_model_id.return_value = mock_m
+
+    def _overflow_gen(*args, **kwargs):
+      del args, kwargs
+      raise _FakeLiteRtLmError(
+          "Input token ids are too long. Exceeding the maximum number of"
+          " tokens allowed: 2048 >= 1024",
+          status_code=_FakeStatusCode.RESOURCE_EXHAUSTED,
+      )
+      yield  # pragma: no cover
+
+    fake_engine, mock_conv = self._create_autospec_engine_and_conv()
+    mock_conv.send_message_stream.side_effect = _overflow_gen
+    mock_litert_lm.Engine.return_value = fake_engine
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      req = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/responses",
+          data=json.dumps({
+              "model": "gemma",
+              "input": "Huge prompt",
+              "stream": True,
+          }).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with self.assertRaises(urllib.error.HTTPError) as ctx:
+        urllib.request.urlopen(req)
+      self.assertEqual(ctx.exception.code, 400)
+      err_payload = json.loads(ctx.exception.read().decode("utf-8"))
+      self.assertEqual(err_payload["error"]["code"], "context_length_exceeded")
+    finally:
+      server.close_conversation()
+      server.shutdown()
+      thread.join()
+
+  @parameterized.named_parameters(
+      dict(testcase_name="non_stream", stream=False),
+      dict(testcase_name="stream", stream=True),
+  )
+  def test_openai_chat_completions_reports_length_on_max_output_tokens(
+      self, stream
+  ):
+    mock_m = mock.Mock(spec_set=["exists", "model_path", "model_id"])
+    mock_m.exists.return_value = True
+    mock_m.model_path = "/path/to/gemma"
+    mock_m.model_id = "gemma"
+    mock_model_mod.Model.from_model_id.return_value = mock_m
+
+    fake_engine, mock_conv = self._create_autospec_engine_and_conv(
+        prefill_tokens=100, decode_tokens=16384
+    )
+    mock_conv.send_message_stream.return_value = [
+        mock_litert_lm.Message.from_json(
+            {"role": "assistant", "content": [{"type": "text", "text": "cut"}]}
+        ),
+        mock_litert_lm.Message.from_json(
+            {"role": "assistant", "finish_reason": "stop"}
+        ),
+    ]
+    mock_litert_lm.Engine.return_value = fake_engine
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      req = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/chat/completions",
+          data=json.dumps({
+              "model": "gemma",
+              "messages": [{"role": "user", "content": "Hello"}],
+              "stream": stream,
+              "max_completion_tokens": 16384,
+          }).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with urllib.request.urlopen(req) as response:
+        self.assertEqual(response.getcode(), 200)
+        body = response.read().decode("utf-8")
+
+      if stream:
+        finish_reasons = [
+            json.loads(line[len("data: ") :])["choices"][0]["finish_reason"]
+            for line in body.splitlines()
+            if line.startswith("data: ")
+            and line != "data: [DONE]"
+            and json.loads(line[len("data: ") :]).get("choices")
+        ]
+        self.assertIn("length", finish_reasons)
+        self.assertNotIn("stop", finish_reasons)
+      else:
+        parsed = json.loads(body)
+        self.assertEqual(parsed["choices"][0]["finish_reason"], "length")
+    finally:
+      server.close_conversation()
+      server.shutdown()
+      thread.join()
 
 if __name__ == "__main__":
   absltest.main()
