@@ -6,30 +6,30 @@ LiteRT, engineered for **high-performance**, **cross-platform** execution.
 🔗 [Product Website](https://ai.google.dev/edge/litert-lm) | 💬✨
 [Chat Demo](https://google-ai-edge.github.io/LiteRT-LM/web_demos/chat/index.html) | 🔎✨ [Embedding Demo](https://google-ai-edge.github.io/LiteRT-LM/web_demos/embedding_search/index.html) | 🚀✨ [Qwen 4 Demo](https://huggingface.co/blog/litert-community/qwen4-in-litertlm)
 
-## 🔥 What's New: v0.20.0
+## 🔥 What's New: v0.21.0
 
--   * **NPU Executor Metadata & Default Behavior Change**:
-    * Added `LlmNpuExecutorMetadata` to `ExecutorMetadata` proto and updated the
-      runtime to resolve unset NPU execution flags
-      (`enable_neon_for_npu_greedy_sampling, use_hw_masking_for_npu,
-      use_hw_cache_update_for_npu, use_hw_ple_for_npu`) from `.litertlm`
-      bundle metadata.
-    * **Behavior Change**: Handwritten NPU components now default to disabled
-      unless enabled in bundle metadata or runtime flags (except KV-cache
-      updates on ring-buffer models).
--   * **Python 3.10 support is deprecated**. Python 3.10 reached upstream
-    end-of-life on 2026-10-01 ([PEP 619](https://peps.python.org/pep-0619/)).
-    Importing `litert_lm` on Python 3.10 now emits a `FutureWarning`.
-    **0.20.0 is the last release that supports Python 3.10**. The next release
-    (0.21.0) will require Python ≥ 3.11 and will no longer publish `cp310`
-    wheels. If you are on Python 3.10, upgrade to 3.11 or newer, or pin
-    `litert-lm==0.20.*`.
--   * **Benchmark init time**: No longer counts engine creation twice in the C,
-    Kotlin, Swift and Python APIs and litert-lm benchmark.
--   * **litert_lm_main**: Now stops each reply after --max_output_tokens tokens
-    when the flag is above 0.
--   * **Reproducible .litertlm builds**: With SOURCE_DATE_EPOCH set, litert-lm-builder
-    now writes byte-identical files from the same inputs and uuid.
+-   **New Models:** Added support for
+    [EmbeddingGemma for Biomedicine](https://huggingface.co/litert-community/embeddinggemma-biomed-740m-litert-lm)
+    and [Qwen4](https://huggingface.co/litert-community/Qwen4-35B-A3B)
+    (including vision/video).
+-   **GPU & CPU Performance:** Added MTP drafter and int8 KV cache support for
+    GPU-specific
+    [Gemma4 26B](https://huggingface.co/litert-community/gemma-4-26B-A4B-it-litert-lm#gpu-specific-model-gemma-4-26b-a4b-it-gpulitertlm),
+    a new GPU memory system, and the experimental YNNPACK CPU backend across
+    platforms.
+-   **Web & APIs:** Added Chromium model caching, per-turn `ThinkingConfig`
+    budgets, automatic tool calling, WebGPU device-loss recovery, and default
+    backend selection across APIs.
+-   **Differential Model Updates & Constrained Decoding:** Added section-level
+    differential updates (`ModelSync`) across C++, C, Python, Kotlin, and Swift,
+    and switched tool calling to LLGuidance by default.
+-   **Platforms & Stability:** Added Windows ARM64 builds/`win_arm64` wheels,
+    updated Python wheels to require Python ≥ 3.11, and fixed generation
+    timeouts, streaming deadlocks, and GPU/LoRA bugs.
+
+See the full
+[v0.21.0 release notes](https://github.com/google-ai-edge/LiteRT-LM/releases/tag/v0.21.0)
+for details.
 
 👉 Try Gemma4-E4B with MTP on Linux, macOS, Windows or Raspberry Pi with the
 [LiteRT-LM CLI](https://ai.google.dev/edge/litert-lm/cli):
