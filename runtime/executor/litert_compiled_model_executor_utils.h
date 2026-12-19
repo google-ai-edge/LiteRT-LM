@@ -248,12 +248,24 @@ AttentionMaskParams GetAttentionMaskParams(
 // masking directly on the GPU from `param_tensor`). When
 // `signatures.input_attn_mask_local` is present, both `attn_mask_buffer` and
 // `attn_mask_local_buffer` must be causal boolean masks on host memory
-// (pruned by the GPU delegate) in order to skip.
+// (pruned by the GPU delegate) in order to skip. This implies
+// `ShouldSkipGlobalCausalAttentionMaskFill`, which only checks the global mask.
 bool ShouldSkipGlobalCausalAttentionMask(
     Backend backend, bool gpu_optimized_single_buffer_cache,
     const ModelSignatures& signatures, const AttentionMaskParams& attn_params,
     const ::litert::TensorBuffer* attn_mask_buffer = nullptr,
     const ::litert::TensorBuffer* attn_mask_local_buffer = nullptr);
+
+// Returns true if host-side filling of the global attention mask alone can be
+// skipped: the GPU compiled model pruned the boolean causal global mask input
+// (it is a host buffer the GPU graph never reads), regardless of whether a
+// local (sliding window) mask is still consumed by the GPU graph. Unlike
+// `ShouldSkipGlobalCausalAttentionMask`, this ignores the local mask, so the
+// executor still fills a local mask that the GPU graph consumes.
+bool ShouldSkipGlobalCausalAttentionMaskFill(
+    Backend backend, bool gpu_optimized_single_buffer_cache,
+    const ModelSignatures& signatures, const AttentionMaskParams& attn_params,
+    const ::litert::TensorBuffer* attn_mask_buffer);
 
 // The operational mode for filling the ring-buffer attention mask.
 enum class RingBufferAttentionMaskMode {

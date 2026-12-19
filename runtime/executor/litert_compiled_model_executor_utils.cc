@@ -1076,12 +1076,6 @@ bool ShouldSkipGlobalCausalAttentionMask(
     const ModelSignatures& signatures, const AttentionMaskParams& attn_params,
     const ::litert::TensorBuffer* attn_mask_buffer,
     const ::litert::TensorBuffer* attn_mask_local_buffer) {
-  if (backend != Backend::GPU || !gpu_optimized_single_buffer_cache ||
-      !signatures.input_attn_mask.has_value() ||
-      !signatures.input_int32_param.has_value() ||
-      IsBidirectionalMaskType(attn_params.global_type)) {
-    return false;
-  }
   // When the GPU delegate consumes the attention mask, it registers GPU buffer
   // requirements for `input_attn_mask`, so `CreateInputBuffer` allocates a
   // device buffer (e.g., Metal, OpenCL, or WebGPU). When all SDPA nodes in the
@@ -1096,7 +1090,9 @@ bool ShouldSkipGlobalCausalAttentionMask(
   // memory. Previously the same buffer was zeroed and filled on every prefill
   // chunk and decode step (e.g. 1024 x 32768 bytes = 32 MB per prefill call),
   // which did commit it.
-  if (!IsPrunedBoolHostMask(attn_mask_buffer)) {
+  if (!ShouldSkipGlobalCausalAttentionMaskFill(
+          backend, gpu_optimized_single_buffer_cache, signatures, attn_params,
+          attn_mask_buffer)) {
     return false;
   }
   // Models without a local mask leave `input_attn_mask_local` unset and pass
@@ -1109,6 +1105,19 @@ bool ShouldSkipGlobalCausalAttentionMask(
            IsPrunedBoolHostMask(attn_mask_local_buffer);
   }
   return true;
+}
+
+bool ShouldSkipGlobalCausalAttentionMaskFill(
+    Backend backend, bool gpu_optimized_single_buffer_cache,
+    const ModelSignatures& signatures, const AttentionMaskParams& attn_params,
+    const ::litert::TensorBuffer* attn_mask_buffer) {
+  if (backend != Backend::GPU || !gpu_optimized_single_buffer_cache ||
+      !signatures.input_attn_mask.has_value() ||
+      !signatures.input_int32_param.has_value() ||
+      IsBidirectionalMaskType(attn_params.global_type)) {
+    return false;
+  }
+  return IsPrunedBoolHostMask(attn_mask_buffer);
 }
 
 absl::Status FillAttentionMask(
