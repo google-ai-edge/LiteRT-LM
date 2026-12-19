@@ -387,6 +387,33 @@ std::vector<std::string> GetExternalBufferGroupNames(
   return names;
 }
 
+absl::StatusOr<std::vector<std::string>> ReadExternalBufferGroupNames(
+    ModelResources& resources, absl::string_view model_type_str) {
+#if defined(_WIN32)
+  auto region = resources.GetTFLiteModelSectionFileRegion(model_type_str);
+  if (region.ok() && region->size != 0) {
+    auto file = resources.GetScopedFile();
+    if (file.ok() && file->get().IsValid()) {
+      if (region->size < sizeof(uint32_t) ||
+          region->size > std::numeric_limits<size_t>::max() - region->offset) {
+        return absl::InvalidArgumentError("Invalid TFLite model section");
+      }
+      const size_t gap = region->offset % MemoryMappedFile::GetOffsetAlignment();
+      ABSL_ASSIGN_OR_RETURN(
+          auto mapping,
+          MemoryMappedFile::Create(file->get().file(), region->offset - gap,
+                                   region->size + gap, "",
+                                   MemoryMappedFile::Access::kRead));
+      const auto* data = static_cast<const char*>(mapping->data()) + gap;
+      return GetExternalBufferGroupNames(absl::string_view(data, region->size));
+    }
+  }
+#endif
+  ABSL_ASSIGN_OR_RETURN(auto buffer,
+                        resources.GetTFLiteModelBuffer(model_type_str));
+  return GetExternalBufferGroupNames(buffer);
+}
+
 }  // namespace
 
 absl::StatusOr<ModelSignatures> GetModelSignaturesFromInputOutputNames(
@@ -1714,14 +1741,14 @@ absl::StatusOr<ExternalWeightResources> GetExternalWeightResources(
   // the serialized model is not available (e.g. a resource format that does
   // not expose model buffers), fall back to the model's own weights group.
   std::vector<std::string> group_names;
-  auto model_buffer = resources.GetTFLiteModelBuffer(model_type_str);
-  if (model_buffer.ok()) {
-    group_names = GetExternalBufferGroupNames(*model_buffer);
-  } else if (absl::IsNotFound(model_buffer.status()) ||
-             absl::IsUnimplemented(model_buffer.status())) {
+  auto names = ReadExternalBufferGroupNames(resources, model_type_str);
+  if (names.ok()) {
+    group_names = std::move(*names);
+  } else if (absl::IsNotFound(names.status()) ||
+             absl::IsUnimplemented(names.status())) {
     group_names.emplace_back(kModelWeightGroupName);
   } else {
-    return model_buffer.status();
+    return names.status();
   }
 
   for (const std::string& group_name : group_names) {
