@@ -61,7 +61,7 @@ absl::Status HWKVCacheUpdate(
     const NpuGraphLayout* layout,
     const absl::flat_hash_map<absl::string_view, HWQuantParams>& quant_params =
         {},
-    int num_valid_tokens = -1);
+    int num_valid_tokens = -1, bool skip_conv_state_copy = false);
 
 enum class KVCacheUpdateMethod {
   kModel,
@@ -139,6 +139,7 @@ class NpuKVCache {
 
   void SetLayout(const NpuGraphLayout* layout) { layout_ = layout; }
   const NpuGraphLayout* GetLayout() const { return layout_; }
+  void SetSkipConvStateCopy(bool skip) { skip_conv_state_copy_ = skip; }
 
   // --- Stage 1: Prefill ---
   absl::Status SetPrefillPositions(absl::Span<const int32_t> seq_positions);
@@ -245,6 +246,7 @@ class NpuKVCache {
   absl::flat_hash_map<absl::string_view, HWQuantParams> kv_quant_params_;
   const NpuGraphLayout* layout_ = nullptr;
   int64_t kv_cache_init_value_ = 0;
+  bool skip_conv_state_copy_ = false;
 };
 
 }  // namespace litert::lm

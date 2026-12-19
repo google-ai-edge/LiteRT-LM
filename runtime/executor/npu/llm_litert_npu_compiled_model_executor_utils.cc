@@ -30,6 +30,7 @@
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
@@ -1743,6 +1744,172 @@ absl::StatusOr<::litert::TensorBuffer> CreateAliasBuffer(
   return absl::InternalError(absl::StrCat(
       "Unsupported tensor buffer type for cross-platform aliasing: ",
       static_cast<int>(buffer_type)));
+}
+
+absl::Status EnableConvStatePingPong(NpuContextGroup& group,
+                                     ::litert::CompiledModel* compiled_model) {
+  auto& ctx = group.text_decoder_inference_context;
+  std::vector<std::pair<std::string, std::string>> candidates;
+  size_t total_conv_layers = 0;
+
+  auto buffers_compatible = [](const ::litert::TensorBuffer& a,
+                               const ::litert::TensorBuffer& b) -> bool {
+    auto ta = a.TensorType();
+    auto tb = b.TensorType();
+    if (!ta.HasValue() || !tb.HasValue() || *ta != *tb) {
+      return false;
+    }
+    auto sa = a.Size();
+    auto sb = b.Size();
+    if (!sa.HasValue() || !sb.HasValue() || *sa != *sb) {
+      return false;
+    }
+    auto bta = a.BufferType();
+    auto btb = b.BufferType();
+    if (!bta.HasValue() || !btb.HasValue() || *bta != *btb) {
+      return false;
+    }
+    return true;
+  };
+
+  for (const auto& [cache_key, cache_buf] : group.input_kv_cache_buffers) {
+    if (!absl::StartsWith(cache_key, kKvCacheCRootName)) {
+      continue;
+    }
+    ++total_conv_layers;
+
+    auto dec_in_it = ctx.decode_input_buffers.find(cache_key);
+    if (dec_in_it == ctx.decode_input_buffers.end() ||
+        !buffers_compatible(cache_buf, dec_in_it->second)) {
+      continue;
+    }
+    std::string slice_str = absl::StrCat(
+        kKvCacheSliceCRootName, cache_key.substr(kKvCacheCRootName.size()));
+    auto dec_out_it = ctx.decode_output_buffers.find(slice_str);
+    if (dec_out_it == ctx.decode_output_buffers.end() ||
+        !buffers_compatible(cache_buf, dec_out_it->second)) {
+      continue;
+    }
+    if (auto pre_in_it = ctx.prefill_input_buffers.find(cache_key);
+        pre_in_it != ctx.prefill_input_buffers.end() &&
+        !buffers_compatible(cache_buf, pre_in_it->second)) {
+      continue;
+    }
+    if (auto pre_out_it = ctx.prefill_output_buffers.find(slice_str);
+        pre_out_it != ctx.prefill_output_buffers.end() &&
+        !buffers_compatible(cache_buf, pre_out_it->second)) {
+      continue;
+    }
+    candidates.emplace_back(std::string(cache_key),
+                            std::string(dec_out_it->first));
+  }
+
+  // Only enable ping-pong when every conv layer qualifies so the handwritten
+  // cache update can safely skip copying all conv layers uniformly.
+  if (total_conv_layers == 0 || candidates.size() != total_conv_layers) {
+    group.conv_ping_pong_pairs.clear();
+    return absl::OkStatus();
+  }
+
+  // Prepare alias duplicates before mutating `group` so any Duplicate() error
+  // leaves `group` untouched.
+  struct PendingAlias {
+    absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>::iterator it;
+    ::litert::TensorBuffer buf;
+  };
+  std::vector<PendingAlias> pending_aliases;
+  for (const auto& [cache_key, slice_key] : candidates) {
+    const auto& cache_buf = group.input_kv_cache_buffers.at(cache_key);
+    const auto& dec_out_buf = ctx.decode_output_buffers.at(slice_key);
+    if (auto dec_in_it = ctx.decode_input_buffers.find(cache_key);
+        dec_in_it != ctx.decode_input_buffers.end() &&
+        dec_in_it->second.Get() != cache_buf.Get()) {
+      LITERT_ASSIGN_OR_RETURN(auto dup, cache_buf.Duplicate());
+      pending_aliases.push_back({dec_in_it, std::move(dup)});
+    }
+    if (auto pre_in_it = ctx.prefill_input_buffers.find(cache_key);
+        pre_in_it != ctx.prefill_input_buffers.end() &&
+        pre_in_it->second.Get() != cache_buf.Get()) {
+      LITERT_ASSIGN_OR_RETURN(auto dup, cache_buf.Duplicate());
+      pending_aliases.push_back({pre_in_it, std::move(dup)});
+    }
+    if (auto pre_out_it = ctx.prefill_output_buffers.find(slice_key);
+        pre_out_it != ctx.prefill_output_buffers.end() &&
+        pre_out_it->second.Get() != dec_out_buf.Get()) {
+      LITERT_ASSIGN_OR_RETURN(auto dup, dec_out_buf.Duplicate());
+      pending_aliases.push_back({pre_out_it, std::move(dup)});
+    }
+  }
+  for (auto& pending : pending_aliases) {
+    pending.it->second = std::move(pending.buf);
+  }
+
+  group.conv_ping_pong_pairs.clear();
+  group.conv_ping_pong_pairs.reserve(candidates.size());
+  // Pre-registration is an optional performance hint (it requires LiteRT
+  // runtime ABI >= 1.5.0); failure is non-fatal since LiteRT registers buffers
+  // on bind and releases registrations when `compiled_model` is destroyed.
+  bool pre_register = compiled_model != nullptr;
+  for (auto& [cache_key, slice_key] : candidates) {
+    if (pre_register) {
+      const auto& cache_buf = group.input_kv_cache_buffers.at(cache_key);
+      const auto& dec_out_buf = ctx.decode_output_buffers.at(slice_key);
+      if (auto reg = compiled_model->RegisterBuffer(cache_buf); !reg) {
+        ABSL_LOG(WARNING) << "Failed to pre-register conv state buffer '"
+                          << cache_key << "' (" << reg.Error().Message()
+                          << "); falling back to registration on bind.";
+        if (reg.Error().Status() == kLiteRtStatusErrorUnsupported) {
+          pre_register = false;
+        }
+      }
+      if (pre_register) {
+        if (auto reg = compiled_model->RegisterBuffer(dec_out_buf); !reg) {
+          ABSL_LOG(WARNING) << "Failed to pre-register conv state buffer '"
+                            << slice_key << "' (" << reg.Error().Message()
+                            << "); falling back to registration on bind.";
+          if (reg.Error().Status() == kLiteRtStatusErrorUnsupported) {
+            pre_register = false;
+          }
+        }
+      }
+    }
+    group.conv_ping_pong_pairs.emplace_back(std::move(cache_key),
+                                            std::move(slice_key));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status SwapConvStateBuffers(NpuContextGroup& group) {
+  auto& ctx = group.text_decoder_inference_context;
+  for (const auto& [cache_key, slice_key] : group.conv_ping_pong_pairs) {
+    auto& dec_in = ctx.decode_input_buffers.at(cache_key);
+    auto& dec_out = ctx.decode_output_buffers.at(slice_key);
+    auto pre_in_it = ctx.prefill_input_buffers.find(cache_key);
+    auto pre_out_it = ctx.prefill_output_buffers.find(slice_key);
+    const bool has_pre_in = pre_in_it != ctx.prefill_input_buffers.end();
+    const bool has_pre_out = pre_out_it != ctx.prefill_output_buffers.end();
+
+    // Duplicate before mutating so an error leaves the handles consistent.
+    LITERT_ASSIGN_OR_RETURN(auto new_input_kv, dec_out.Duplicate());
+    std::optional<::litert::TensorBuffer> new_pre_in;
+    std::optional<::litert::TensorBuffer> new_pre_out;
+    if (has_pre_in && !has_pre_out) {
+      LITERT_ASSIGN_OR_RETURN(new_pre_in, dec_out.Duplicate());
+    } else if (!has_pre_in && has_pre_out) {
+      LITERT_ASSIGN_OR_RETURN(new_pre_out, dec_in.Duplicate());
+    }
+
+    std::swap(dec_in, dec_out);
+    group.input_kv_cache_buffers.at(cache_key) = std::move(new_input_kv);
+    if (has_pre_in && has_pre_out) {
+      std::swap(pre_in_it->second, pre_out_it->second);
+    } else if (new_pre_in.has_value()) {
+      pre_in_it->second = std::move(*new_pre_in);
+    } else if (new_pre_out.has_value()) {
+      pre_out_it->second = std::move(*new_pre_out);
+    }
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace litert::lm

@@ -839,6 +839,40 @@ TEST_F(NpuKVCacheTest, HWKVCacheUpdateConvolutionOutBuffer) {
   }
 }
 
+TEST_F(NpuKVCacheTest, HWKVCacheUpdateSkipsConvolutionCopyWhenDisabled) {
+  int hidden_dim = 4;
+  int cache_seq = 5;
+
+  std::vector<float> cache_data(hidden_dim * cache_seq, 0.0f);
+  std::vector<float> slice_data(hidden_dim * cache_seq, 3.0f);
+  std::vector<int32_t> pos_data = {0};
+
+  absl::flat_hash_map<absl::string_view, TensorBuffer> in_buffers;
+  in_buffers.emplace("input_pos",
+                     CreateTensorBuffer(pos_data, ElementType::Int32));
+  in_buffers.emplace("kv_cache_c_0", CreateTensorBufferWithDims(
+                                         cache_data, ElementType::Float32,
+                                         {1, cache_seq, hidden_dim}));
+  in_buffers.emplace("kv_slice_c_0", CreateTensorBufferWithDims(
+                                         slice_data, ElementType::Float32,
+                                         {1, cache_seq, hidden_dim}));
+
+  absl::flat_hash_map<absl::string_view, TensorBuffer> out_buffers;
+
+  NpuGraphLayout layout = NpuGraphLayout::Resolve(0, 0, in_buffers, nullptr);
+  ASSERT_TRUE(HWKVCacheUpdate(in_buffers, out_buffers, &layout,
+                              /*quant_params=*/{}, /*num_valid_tokens=*/-1,
+                              /*skip_conv_state_copy=*/true)
+                  .ok());
+
+  auto lock_expected = TensorBufferScopedLock::Create<float>(
+      in_buffers.at("kv_cache_c_0"), TensorBuffer::LockMode::kRead);
+  ASSERT_TRUE(lock_expected.HasValue());
+  for (int i = 0; i < static_cast<int>(cache_data.size()); ++i) {
+    EXPECT_EQ(lock_expected->second[i], 0.0f);
+  }
+}
+
 TEST_F(NpuKVCacheTest,
        NpuKVCacheCreateFailsWhenCompiledModelNullForModelMethod) {
   InferenceContext ctx;
