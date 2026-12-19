@@ -209,10 +209,10 @@ absl::Status TopPSampler::SampleToIdAndScoreBuffer(
   }
 
   std::vector<std::vector<float>> sampled_scores;
-  ABSL_ASSIGN_OR_RETURN(
-      auto sampled_ids,
-      TopKTopPSampling(logits_data_span, k_, p_, temperature_, uniforms,
-                       batch_size_, sequence_size_, sampled_scores));
+  ABSL_ASSIGN_OR_RETURN(auto sampled_ids,
+                        TopKTopPSampling(logits_data_span, k_, p_, temperature_,
+                                         uniforms, batch_size_, sequence_size_,
+                                         sampled_scores, sampling_scratch_));
   std::vector<int> flat_sampled_ids(batch_size_ * sequence_size_);
   for (int i = 0; i < batch_size_; ++i) {
     for (int j = 0; j < sequence_size_; ++j) {
