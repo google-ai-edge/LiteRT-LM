@@ -315,12 +315,9 @@ cc_library(
         "//runtime/executor:android_webgpu": [":top_k_webgpu_sampler_static"],
         "@platforms//os:android": [":top_k_opencl_sampler_static"],
         "//runtime/executor:ios_webgpu": [":top_k_webgpu_sampler_static"],
-        "//runtime/executor:macos_metal": [":top_k_metal_sampler_static"],
+        "//runtime/executor:macos_webgpu": [":top_k_webgpu_sampler_static"],
         "@platforms//os:ios": [":top_k_metal_sampler_static"],
-        "@platforms//os:macos": [
-            ":top_k_metal_sampler_static",
-            ":top_k_webgpu_sampler_static",
-        ],
+        "@platforms//os:macos": [":top_k_metal_sampler_static"],
         "//conditions:default": [":top_k_webgpu_sampler_static"],
     }),
 )
