@@ -30,7 +30,9 @@
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/litert_element_type.h"  // from @litert
+#include "litert/cc/litert_layout.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
@@ -321,6 +323,65 @@ absl::Status WirePingPongBuffers(
   bank1_inputs = std::move(next_inputs);
   bank1_outputs = std::move(next_outputs);
   return absl::OkStatus();
+}
+
+bool IsTargetDeviceBuffer(const TensorBuffer& buffer,
+                          LiteRtTensorBufferType target_type) {
+  auto type = buffer.BufferType();
+  return type.HasValue() &&
+         static_cast<LiteRtTensorBufferType>(*type) == target_type;
+}
+
+bool IsDenseRowMajorLayout(const Layout& layout) {
+  if (!layout.HasStrides()) {
+    return true;
+  }
+  const auto dims = layout.Dimensions();
+  const auto strides = layout.Strides();
+  if (dims.size() != strides.size()) {
+    return false;
+  }
+  uint64_t expected_stride = 1;
+  for (size_t i = dims.size(); i > 0; --i) {
+    const size_t idx = i - 1;
+    if (dims[idx] <= 0) {
+      return false;
+    }
+    if (static_cast<uint64_t>(strides[idx]) != expected_stride) {
+      return false;
+    }
+    expected_stride *= static_cast<uint64_t>(dims[idx]);
+  }
+  return true;
+}
+
+bool TryLinkDeviceBuffers(const TensorBuffer& src, TensorBuffer& dst,
+                          LiteRtTensorBufferType target_type) {
+  if (!IsTargetDeviceBuffer(src, target_type) ||
+      !IsTargetDeviceBuffer(dst, target_type)) {
+    return false;
+  }
+  auto src_type = src.TensorType();
+  auto dst_type = dst.TensorType();
+  auto src_size = src.Size();
+  auto dst_size = dst.Size();
+  auto src_packed = src.PackedSize();
+  auto dst_packed = dst.PackedSize();
+  auto src_offset = src.Offset();
+  auto dst_offset = dst.Offset();
+  if (!src_type.HasValue() || !dst_type.HasValue() || *src_type != *dst_type ||
+      !src_size.HasValue() || !dst_size.HasValue() || *src_size != *dst_size ||
+      !src_packed.HasValue() || !dst_packed.HasValue() ||
+      *src_packed != *dst_packed || !src_offset.HasValue() ||
+      !dst_offset.HasValue() || *src_offset != 0 || *dst_offset != 0) {
+    return false;
+  }
+  auto dup = src.Duplicate();
+  if (!dup.HasValue()) {
+    return false;
+  }
+  dst = std::move(*dup);
+  return true;
 }
 
 }  // namespace litert::omni

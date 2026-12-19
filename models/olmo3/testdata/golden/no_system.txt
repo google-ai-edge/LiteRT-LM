@@ -1,0 +1,5 @@
+<|im_start|>system
+You are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions><|im_end|>
+<|im_start|>user
+What is the capital of France?<|im_end|>
+<|im_start|>assistant
