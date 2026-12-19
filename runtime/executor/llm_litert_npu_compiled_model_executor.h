@@ -53,6 +53,7 @@
 #include "runtime/executor/npu/llm_litert_npu_rope.h"
 #include "runtime/executor/run_options.h"
 #include "runtime/executor/state_interface.h"
+#include "tflite/types/half.h"  // from @litert
 
 namespace litert::lm {
 
@@ -470,6 +471,11 @@ class LlmLiteRtNpuCompiledModelExecutor : public LlmExecutor {
   // Queue of token IDs that have been accepted by the verifier but not yet
   // returned to the engine.
   std::vector<int> pending_accepted_tokens_;
+
+  // Lazily cached default padding embeddings for prefill chunks to avoid
+  // per-chunk allocations and fp32->fp16 conversions.
+  std::optional<std::vector<float>> cached_default_emb_;
+  std::vector<tflite::half> cached_fp16_default_emb_;
 
   // Pops the next token from pending_accepted_tokens_, updates state, and
   // returns it.

@@ -925,6 +925,7 @@ cc_library(
         "//runtime/util:convert_tensor_buffer",
         "//runtime/util:litert_status_util",
         "//runtime/util:tensor_buffer_util",
+        "@litert//tflite/types:half",
     ],
 )
 
