@@ -5092,6 +5092,109 @@ TEST_P(ConversationTest, SendMessageWithInvalidToolChoiceFails) {
   }
 }
 
+TEST_P(ConversationTest, SendMessageWithEmptyToolsSkipsToolConstraint) {
+  auto mock_session = CreateMockSession();
+  MockSession* mock_session_ptr = mock_session.get();
+  auto mock_engine = CreateMockEngine(std::move(mock_session));
+  JsonPreface empty_tools_preface;
+  empty_tools_preface.tools = nlohmann::ordered_json::array();
+  ASSERT_OK_AND_ASSIGN(
+      auto conversation_config,
+      ConversationConfig::Builder()
+          .SetSessionConfig(session_config_)
+          .SetEnableConstrainedDecoding(enable_constrained_decoding_)
+          .SetOverwritePromptTemplate(
+              PromptTemplate(kTestJinjaToolsPromptTemplate))
+          .SetPreface(std::move(empty_tools_preface))
+          .Build(*mock_engine));
+  ASSERT_OK_AND_ASSIGN(auto conversation,
+                       Conversation::Create(*mock_engine, conversation_config));
+
+  EXPECT_CALL(*mock_session_ptr, RunPrefillAsync(testing::_, testing::_))
+      .WillRepeatedly([](const std::vector<InputData>& contents,
+                         absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                             user_callback) {
+        user_callback(Responses(TaskState::kDone));
+        return nullptr;
+      });
+  std::vector<const Constraint*> constraints;
+  EXPECT_CALL(*mock_session_ptr, RunDecodeAsync(testing::_, testing::_))
+      .WillRepeatedly(
+          [&constraints](
+              absl::AnyInvocable<void(absl::StatusOr<Responses>)> user_callback,
+              const DecodeConfig& decode_config) {
+            constraints.push_back(decode_config.GetConstraint());
+            user_callback(
+                Responses(TaskState::kProcessing, {"Line 1.\nLine 2."}));
+            user_callback(Responses(TaskState::kDone));
+            return nullptr;
+          });
+
+  Message user_message = {{"role", "user"}, {"content", "Translate.\nPlease."}};
+  // Both per-message tool_choice and the default path must skip creating a
+  // tool-call constraint when tools is an empty array.
+  ASSERT_OK(conversation
+                ->SendMessage(
+                    user_message,
+                    {.tool_choice = ToolChoice{.choice = ToolChoice::Auto{}}})
+                .status());
+  ASSERT_OK(conversation->SendMessage(user_message).status());
+
+  ASSERT_THAT(constraints, testing::SizeIs(2));
+  EXPECT_THAT(constraints, testing::Each(testing::IsNull()));
+}
+
+TEST_P(ConversationTest,
+       SendMessageWithEmptyToolsStillAllowsExplicitDecodingConstraint) {
+  auto mock_session = CreateMockSession();
+  MockSession* mock_session_ptr = mock_session.get();
+  auto mock_engine = CreateMockEngine(std::move(mock_session));
+  JsonPreface empty_tools_preface;
+  empty_tools_preface.tools = nlohmann::ordered_json::array();
+  ASSERT_OK_AND_ASSIGN(
+      auto conversation_config,
+      ConversationConfig::Builder()
+          .SetSessionConfig(session_config_)
+          .SetEnableConstrainedDecoding(enable_constrained_decoding_)
+          .SetOverwritePromptTemplate(
+              PromptTemplate(kTestJinjaToolsPromptTemplate))
+          .SetPreface(std::move(empty_tools_preface))
+          .SetConstraintProviderConfig(ExternalConstraintConfig())
+          .Build(*mock_engine));
+  ASSERT_OK_AND_ASSIGN(auto conversation,
+                       Conversation::Create(*mock_engine, conversation_config));
+
+  auto mock_constraint = std::make_unique<MockConstraint>();
+  Constraint* mock_constraint_ptr = mock_constraint.get();
+  ExternalConstraintArg constraint_arg;
+  constraint_arg.constraint = std::move(mock_constraint);
+
+  EXPECT_CALL(*mock_session_ptr, RunPrefillAsync(testing::_, testing::_))
+      .WillOnce([](const std::vector<InputData>& contents,
+                   absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                       user_callback) {
+        user_callback(Responses(TaskState::kDone));
+        return nullptr;
+      });
+  EXPECT_CALL(
+      *mock_session_ptr,
+      RunDecodeAsync(testing::_, testing::Property(&DecodeConfig::GetConstraint,
+                                                   mock_constraint_ptr)))
+      .WillOnce(
+          [](absl::AnyInvocable<void(absl::StatusOr<Responses>)> user_callback,
+             const DecodeConfig& decode_config) {
+            user_callback(Responses(TaskState::kProcessing, {"{\"ok\":true}"}));
+            user_callback(Responses(TaskState::kDone));
+            return nullptr;
+          });
+
+  Message user_message = {{"role", "user"}, {"content", "Return JSON."}};
+  ASSERT_OK(conversation
+                ->SendMessage(user_message,
+                              {.decoding_constraint = std::move(constraint_arg)})
+                .status());
+}
+
 TEST_P(ConversationTest, Clone) {
   // Set up mock Session.
   auto mock_session = CreateMockSession();

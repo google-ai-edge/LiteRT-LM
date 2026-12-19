@@ -748,25 +748,27 @@ absl::StatusOr<DecodeConfig> Conversation::CreateDecodeConfig(
              std::holds_alternative<JsonPreface>(preface_)) {
     // Create a constraint from the tools defined in the preface, if any.
     const nlohmann::ordered_json& tools = std::get<JsonPreface>(preface_).tools;
-    if (!tools.is_null() && tool_choice.has_value()) {
-      // The tool choice only applies to this message, so its constraint doesn't
-      // replace the default one.
-      auto constraint = model_data_processor_->CreateConstraint(
-          tools, std::move(tool_choice));
-      if (constraint.ok()) {
-        tool_choice_constraint_ = std::move(constraint.value());
-        decode_config.SetConstraint(tool_choice_constraint_.get());
-        return decode_config;
-      }
-      if (!absl::IsUnimplemented(constraint.status())) {
-        return constraint.status();
-      }
-    } else if (!tools.is_null() && constraint_ == nullptr) {
-      auto constraint = model_data_processor_->CreateConstraint(tools);
-      if (constraint.ok()) {
-        constraint_ = std::move(constraint.value());
-      } else if (!absl::IsUnimplemented(constraint.status())) {
-        return constraint.status();
+    if (!tools.is_null() && !tools.empty()) {
+      if (tool_choice.has_value()) {
+        // The tool choice only applies to this message, so its constraint
+        // doesn't replace the default one.
+        auto constraint = model_data_processor_->CreateConstraint(
+            tools, std::move(tool_choice));
+        if (constraint.ok()) {
+          tool_choice_constraint_ = std::move(constraint.value());
+          decode_config.SetConstraint(tool_choice_constraint_.get());
+          return decode_config;
+        }
+        if (!absl::IsUnimplemented(constraint.status())) {
+          return constraint.status();
+        }
+      } else if (constraint_ == nullptr) {
+        auto constraint = model_data_processor_->CreateConstraint(tools);
+        if (constraint.ok()) {
+          constraint_ = std::move(constraint.value());
+        } else if (!absl::IsUnimplemented(constraint.status())) {
+          return constraint.status();
+        }
       }
     }
   }
