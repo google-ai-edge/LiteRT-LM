@@ -1434,14 +1434,10 @@ SessionConfig CreateSessionConfig(const LiteRtLmSettings& settings) {
   if (settings.sampler_top_k.has_value() ||
       settings.sampler_top_p.has_value() ||
       settings.sampler_temperature.has_value()) {
-    // `--sampler_top_p` / `--sampler_temperature` alone ask for stochastic
-    // sampling, so top-k must not default to 1 (greedy): use a conventional
-    // top-k of 40 unless `--sampler_top_k` is given.
-    constexpr int kDefaultTopK = 40;
     proto::SamplerParameters& sampler_params =
         session_config.GetMutableSamplerParams();
     sampler_params.set_type(proto::SamplerParameters::TOP_P);
-    sampler_params.set_k(settings.sampler_top_k.value_or(kDefaultTopK));
+    sampler_params.set_k(settings.sampler_top_k.value_or(proto::SamplerParameters::DEFAULT_TOP_K));
     sampler_params.set_p(settings.sampler_top_p.value_or(1.0));
     sampler_params.set_temperature(settings.sampler_temperature.value_or(1.0));
     if (settings.sampler_seed.has_value()) {

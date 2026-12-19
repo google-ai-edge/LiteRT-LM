@@ -601,11 +601,13 @@ class ServeTest(parameterized.TestCase):
     self.assertEqual(engine1, mock_engine_a)
     self.assertEqual(server.model_id, "A")
     mock_engine_a.__exit__.assert_not_called()
+    server.sampling_top_k = 17
 
     # Switching to model B re-initializes (closes A, opens B).
     engine2 = util.get_or_initialize_server_engine(server, model_id="B")
     self.assertEqual(engine2, mock_engine_b)
     self.assertEqual(server.model_id, "B")
+    self.assertIsNone(server.sampling_top_k)
     mock_engine_a.__exit__.assert_called_once_with(None, None, None)
 
   @parameterized.named_parameters(
@@ -1126,6 +1128,68 @@ class ServeTest(parameterized.TestCase):
     finally:
       server.shutdown()
       thread.join()
+
+  @parameterized.named_parameters(
+      ("missing", {}),
+      ("null", dict(temperature=None, top_p=None, top_k=None, seed=None)),
+  )
+  def test_no_sampler_override(self, body):
+    self.assertIsNone(openai_chat_completions.parse_sampler_config(body))
+
+  @parameterized.named_parameters(
+      ("greedy", dict(top_k=1, temperature=1.5, seed=7)),
+      ("custom", dict(top_k=12, top_p=0.8, temperature=0.7, seed=0)),
+      ("top_k_only", dict(top_k=12)),
+      ("zero_temperature", dict(temperature=0, seed=7)),
+      ("explicit_top_k_zero_temperature", dict(top_k=12, temperature=0)),
+  )
+  def test_preserve_sampler_parameters(self, body):
+    server = mock.Mock(sampling_top_k=17)
+    self.assertEqual(
+        openai_chat_completions.parse_sampler_config(body, server),
+        interfaces.SamplerConfig(**body),
+    )
+
+  @parameterized.named_parameters(
+      ("temperature", dict(temperature=1.5)),
+      ("top_p", dict(top_p=0.8)),
+      ("seed", dict(seed=0)),
+      ("null_top_k", dict(top_k=None, temperature=1.5, seed=3)),
+  )
+  def test_sampler_without_top_k_allows_multiple_candidates(self, body):
+    server = mock.Mock(sampling_top_k=17)
+    self.assertEqual(
+        openai_chat_completions.parse_sampler_config(body, server),
+        interfaces.SamplerConfig(**{**body, "top_k": server.sampling_top_k}),
+    )
+
+  @parameterized.named_parameters(
+      ("model", 23, 23),
+      ("greedy", 1, openai_chat_completions._DEFAULT_TOP_K),
+      ("missing", None, openai_chat_completions._DEFAULT_TOP_K),
+  )
+  def test_sampling_top_k_cached_per_engine(self, model_top_k, expected):
+    server = mock.Mock(sampling_top_k=None)
+    with mock.patch.object(mock_litert_lm, "ModelInfo") as model_info:
+      info = model_info.return_value.__enter__.return_value
+      info.llm.default_sampler_params.top_k = model_top_k
+      for seed in (1, 2):
+        config = openai_chat_completions.parse_sampler_config(
+            {"seed": seed}, server
+        )
+        self.assertEqual(
+            config, interfaces.SamplerConfig(top_k=expected, seed=seed)
+        )
+      model_info.assert_called_once_with(server.litert_lm_engine.model_path)
+
+  def test_unavailable_sampler_metadata(self):
+    server = mock.Mock(sampling_top_k=None)
+    with mock.patch.object(mock_litert_lm, "ModelInfo", side_effect=OSError):
+      config = openai_chat_completions.parse_sampler_config(
+          {"temperature": 0.8}, server
+      )
+    self.assertGreater(config.top_k, 1)
+    self.assertEqual(config.temperature, 0.8)
 
   def test_parse_response_format_valid(self):
     self.assertIsNone(openai_handler._parse_response_format({}))
