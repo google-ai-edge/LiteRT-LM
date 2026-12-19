@@ -26,6 +26,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif  // defined(__APPLE__)
+
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
@@ -51,6 +55,9 @@
 #endif
 #if defined(__ANDROID__)
 #include "litert/cc/options/litert_qualcomm_options.h"  // from @litert
+#endif
+#if defined(__APPLE__) && TARGET_OS_OSX
+#include "litert/cc/options/litert_runtime_options.h"  // from @litert
 #endif
 
 namespace litert::lm {
@@ -389,6 +396,13 @@ absl::Status EmbeddingLookupText::Initialize() {
 #else
     options.SetHardwareAccelerators(litert::HwAccelerators::kCpu);
 #endif
+#if defined(__APPLE__) && TARGET_OS_OSX
+    // Limited to macOS, where it has been validated: creating the runtime
+    // options also changes other interpreter defaults for this model.
+    LITERT_ASSIGN_OR_RETURN(auto& runtime_options, options.GetRuntimeOptions());
+    LITERT_RETURN_IF_ERROR(
+        runtime_options.SetCompressQuantizationZeroPoints(true));
+#endif  // defined(__APPLE__) && TARGET_OS_OSX
     if (external_weight_file_.has_value() &&
         !external_weight_sections_.empty()) {
       auto res = options.SetExternalWeightScopedFile(

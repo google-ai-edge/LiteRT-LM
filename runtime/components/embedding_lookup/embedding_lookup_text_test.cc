@@ -28,6 +28,7 @@
 #include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "litert/cc/litert_buffer_ref.h"  // from @litert
 #include "litert/cc/litert_common.h"  // from @litert
 #include "litert/cc/litert_compiled_model.h"  // from @litert
@@ -892,6 +893,128 @@ TEST_F(EmbeddingLookupTextTest, WindowedNegativeTokenPassthrough) {
   ASSERT_OK(
       embedding->LookupPrefill(absl::MakeConstSpan({-2, 20, -3}), single_out));
   EXPECT_THAT(single_out, testing::ElementsAre(-2.0f, 20.0f, -3.0f));
+}
+
+std::vector<uint8_t> BuildPerChannelQuantizedEmbeddingModelBuffer(
+    int32_t vocab_size, int32_t hidden_dim) {
+  flatbuffers::FlatBufferBuilder builder;
+
+  auto opcode = tflite::CreateOperatorCode(
+      builder, tflite::BuiltinOperator_EMBEDDING_LOOKUP);
+  auto opcodes_vec = builder.CreateVector({opcode});
+
+  std::vector<uint8_t> weight_bytes(
+      static_cast<size_t>(vocab_size) * hidden_dim, 0);
+  std::vector<float> scales(vocab_size, 0.0f);
+  std::vector<int64_t> zero_points(vocab_size, 0);
+  for (int32_t row = 0; row < vocab_size; ++row) {
+    scales[row] = 0.25f * static_cast<float>(row + 1);
+    for (int32_t col = 0; col < hidden_dim; ++col) {
+      const int8_t val = static_cast<int8_t>((row + col + 1) % 10 - 5);
+      weight_bytes[static_cast<size_t>(row) * hidden_dim + col] =
+          static_cast<uint8_t>(val);
+    }
+  }
+
+  auto empty_buffer = tflite::CreateBuffer(builder);
+  auto weight_buffer =
+      tflite::CreateBuffer(builder, builder.CreateVector(weight_bytes));
+  auto buffers_vec = builder.CreateVector({empty_buffer, weight_buffer});
+
+  auto quant = tflite::CreateQuantizationParameters(
+      builder, /*min=*/0, /*max=*/0, builder.CreateVector(scales),
+      builder.CreateVector(zero_points), tflite::QuantizationDetails_NONE,
+      /*details=*/0,
+      /*quantized_dimension=*/0);
+
+  auto lookup_tensor = tflite::CreateTensor(
+      builder, builder.CreateVector<int32_t>({1}), tflite::TensorType_INT32,
+      /*buffer=*/0, builder.CreateString("tokens"));
+  auto weight_tensor = tflite::CreateTensor(
+      builder, builder.CreateVector<int32_t>({vocab_size, 1, hidden_dim}),
+      tflite::TensorType_INT8, /*buffer=*/1, builder.CreateString("weights"),
+      quant);
+  auto output_tensor = tflite::CreateTensor(
+      builder, builder.CreateVector<int32_t>({1, 1, hidden_dim}),
+      tflite::TensorType_FLOAT32, /*buffer=*/0,
+      builder.CreateString("embeddings"));
+  auto tensors_vec =
+      builder.CreateVector({lookup_tensor, weight_tensor, output_tensor});
+
+  auto op = tflite::CreateOperator(builder, /*opcode_index=*/0,
+                                   builder.CreateVector<int32_t>({0, 1}),
+                                   builder.CreateVector<int32_t>({2}));
+  auto ops_vec = builder.CreateVector({op});
+
+  auto subgraph = tflite::CreateSubGraph(builder, tensors_vec,
+                                         builder.CreateVector<int32_t>({0}),
+                                         builder.CreateVector<int32_t>({2}),
+                                         ops_vec, builder.CreateString("main"));
+  auto subgraphs_vec = builder.CreateVector({subgraph});
+
+  auto input_map =
+      tflite::CreateTensorMap(builder, builder.CreateString("tokens"), 0);
+  auto output_map =
+      tflite::CreateTensorMap(builder, builder.CreateString("embeddings"), 2);
+  auto sig_def = tflite::CreateSignatureDef(
+      builder, builder.CreateVector({input_map}),
+      builder.CreateVector({output_map}),
+      builder.CreateString("serving_default"), /*subgraph_index=*/0);
+  auto sig_defs_vec = builder.CreateVector({sig_def});
+
+  auto model = tflite::CreateModel(
+      builder, /*version=*/3, opcodes_vec, subgraphs_vec,
+      builder.CreateString("per_channel_quantized_embedder"), buffers_vec,
+      /*metadata_buffer=*/0, /*metadata=*/0, sig_defs_vec);
+  builder.Finish(model, "TFL3");
+  return std::vector<uint8_t>(builder.GetBufferPointer(),
+                              builder.GetBufferPointer() + builder.GetSize());
+}
+
+TEST_F(EmbeddingLookupTextTest, LookupPerChannelQuantizedEmbedding) {
+  constexpr int32_t kVocabSize = 8;
+  constexpr int32_t kHiddenDim = 4;
+  std::vector<uint8_t> model_bytes =
+      BuildPerChannelQuantizedEmbeddingModelBuffer(kVocabSize, kHiddenDim);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  ASSERT_OK_AND_ASSIGN(auto embedding,
+                       EmbeddingLookupText::Create(*env_, &model));
+
+  auto expected_row = [](int32_t row) {
+    const float scale = 0.25f * static_cast<float>(row + 1);
+    std::vector<float> expected(kHiddenDim);
+    for (int32_t col = 0; col < kHiddenDim; ++col) {
+      const int8_t val = static_cast<int8_t>((row + col + 1) % 10 - 5);
+      expected[col] = static_cast<float>(val) * scale;
+    }
+    return expected;
+  };
+
+  std::vector<float> decode_out(kHiddenDim);
+  ASSERT_OK(embedding->LookupDecode(3, decode_out));
+  EXPECT_THAT(decode_out,
+              testing::Pointwise(testing::FloatNear(1e-5f), expected_row(3)));
+
+  ASSERT_OK(embedding->LookupDecode(7, decode_out));
+  EXPECT_THAT(decode_out,
+              testing::Pointwise(testing::FloatNear(1e-5f), expected_row(7)));
+
+  Dimensions dims({1, 2, kHiddenDim});
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer prefill_tensor,
+                              GetTensorBuffer(dims));
+  ASSERT_OK(embedding->LookupPrefill(absl::MakeConstSpan({2, 5}),
+                                     &prefill_tensor, /*byte_offset=*/0));
+  auto lock_and_addr = ::litert::TensorBufferScopedLock::Create(
+      prefill_tensor, ::litert::TensorBuffer::LockMode::kRead);
+  ASSERT_TRUE(lock_and_addr.HasValue());
+  const auto* prefill_ptr =
+      reinterpret_cast<const float*>(lock_and_addr->second);
+  EXPECT_THAT(absl::MakeConstSpan(prefill_ptr, kHiddenDim),
+              testing::Pointwise(testing::FloatNear(1e-5f), expected_row(2)));
+  EXPECT_THAT(absl::MakeConstSpan(prefill_ptr + kHiddenDim, kHiddenDim),
+              testing::Pointwise(testing::FloatNear(1e-5f), expected_row(5)));
 }
 
 }  // namespace litert::lm
