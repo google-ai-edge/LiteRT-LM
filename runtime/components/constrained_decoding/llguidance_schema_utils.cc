@@ -22,6 +22,7 @@
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "runtime/components/constrained_decoding/llg_fc_tool_calls.h"
 #include "runtime/components/constrained_decoding/llg_python_tool_calls.h"
+#include "runtime/components/constrained_decoding/llg_xml_tool_calls.h"
 #include "runtime/components/constrained_decoding/tool_choice.h"
 #include "runtime/components/constrained_decoding/tool_utils.h"
 
@@ -38,6 +39,8 @@ absl::StatusOr<std::string> CreateLarkGrammarForTools(
       return CreateLarkGrammarForFcToolCalls(tools_array, options);
     case FuncallFormat::kPython:
       return CreateLarkGrammarForPythonToolCalls(tools_array, options);
+    case FuncallFormat::kXml:
+      return CreateLarkGrammarForXmlToolCalls(tools_array, options);
   }
   return absl::InvalidArgumentError("Unknown function call format.");
 }
