@@ -211,7 +211,10 @@ int32_t litert_omni_asr_run(const LiteRtOmniAsrConfig* config,
     return MapStatus(session.status());
   }
 
-  raw_input_source->PushInput(
+  // PushInput always returns OkStatus for the unbounded in-memory queue
+  // (omni_session.h); discard the [[nodiscard]] status explicitly — the
+  // linux bazel config builds with -Werror,-Wunused-result.
+  (void)raw_input_source->PushInput(
       AudioInputMetadata{.sample_rate_hz = kSampleRateHz,
                          .num_channels = kNumChannels});
   // Speech2Text pipelines coalesce ~1-second chunks; pushing in chunks keeps
@@ -221,7 +224,7 @@ int32_t litert_omni_asr_run(const LiteRtOmniAsrConfig* config,
     const int64_t end =
         std::min(offset + static_cast<int64_t>(kPushChunkSamples),
                  num_pcm_samples);
-    raw_input_source->PushInput(AudioInput{.pcm_samples = std::vector<float>(
+    (void)raw_input_source->PushInput(AudioInput{.pcm_samples = std::vector<float>(
                                 pcm_samples + offset, pcm_samples + end)});
   }
   raw_input_source->Finish();
