@@ -18,6 +18,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Marks a declaration as part of the public litert-omni C API: exported from
+ * the shared library even though the build compiles with -fvisibility=hidden.
+ * The same brace-and-belt scheme //c:litert-lm uses (api_export.h there, the
+ * -Wl,-exported_symbol allowlist in c/BUILD here): WITHOUT the attribute the
+ * hidden copt wins and the dylib exports nothing — the failure mode
+ * omni-spike run 7 caught (dlopen fine, dlsym empty). */
+#if defined(_WIN32)
+#define LITERT_OMNI_API __declspec(dllexport)
+#else
+#define LITERT_OMNI_API __attribute__((visibility("default")))
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif  // __cplusplus
@@ -85,7 +97,7 @@ typedef int32_t (*LiteRtOmniAsrProgressFn)(const char* confirmed_text,
 // the progress callback cancels, or an error occurs. On success stores a
 // NUL-terminated UTF-8 transcript in `*out_transcript` (malloc'ed; free with
 // `litert_omni_free`). On failure `*out_transcript` is set to NULL.
-int32_t litert_omni_asr_run(const LiteRtOmniAsrConfig* config,
+LITERT_OMNI_API int32_t litert_omni_asr_run(const LiteRtOmniAsrConfig* config,
                             const float* pcm_samples, int64_t num_pcm_samples,
                             int32_t sample_rate_hz, int32_t num_channels,
                             LiteRtOmniAsrProgressFn progress, void* user_data,
@@ -93,15 +105,15 @@ int32_t litert_omni_asr_run(const LiteRtOmniAsrConfig* config,
 
 // Frees a pointer handed out by this API (e.g. `*out_transcript`). NULL is a
 // no-op.
-void litert_omni_free(void* ptr);
+LITERT_OMNI_API void litert_omni_free(void* ptr);
 
 // Human-readable message for the most recent failure on the calling thread.
 // The buffer is thread-local and owned by the library; never free it. Returns
 // "" when no error has occurred on this thread yet.
-const char* litert_omni_last_error(void);
+LITERT_OMNI_API const char* litert_omni_last_error(void);
 
 // Library version string (semver of the vendored LiteRT-LM workspace).
-const char* litert_omni_version_string(void);
+LITERT_OMNI_API const char* litert_omni_version_string(void);
 
 #ifdef __cplusplus
 }  // extern "C"
