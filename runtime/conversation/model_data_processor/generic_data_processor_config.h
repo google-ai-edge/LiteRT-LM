@@ -16,6 +16,8 @@
 #define THIRD_PARTY_ODML_LITERT_LM_RUNTIME_CONVERSATION_MODEL_DATA_PROCESSOR_GENERIC_DATA_PROCESSOR_CONFIG_H_
 
 #include <optional>
+#include <string>
+#include <vector>
 
 #include "runtime/conversation/model_data_processor/multimodal_processor_helper.h"
 #include "runtime/proto/llm_metadata.pb.h"
@@ -56,6 +58,15 @@ struct GenericDataProcessorConfig {
   // When set, the generic processor unwraps assistant text segments delimited
   // by `start` and `end`.
   std::optional<proto::TextContentConfig> text_content_config;
+
+  // Start and end markup of the channel that the model may open at the start
+  // of its turn (e.g. "<think>" and "</think>"). Populated from the metadata's
+  // first channel so tool call constraints accept thinking blocks.
+  std::string channel_start;
+  std::string channel_end;
+
+  // If non-empty, restricts constrained tool calling to these function names.
+  std::vector<std::string> allowed_function_names;
 };
 
 struct GenericDataProcessorArguments {

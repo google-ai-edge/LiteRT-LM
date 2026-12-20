@@ -465,6 +465,15 @@ absl::Status AppendToolRules(const nlohmann::ordered_json& tool,
       .status();
 }
 
+bool IsLarkSpecialToken(absl::string_view token) {
+  if (token.size() < 3 || token.front() != '<' || token.back() != '>') {
+    return false;
+  }
+  return absl::c_none_of(token.substr(1, token.size() - 2), [](char c) {
+    return c == '<' || c == '>' || absl::ascii_isspace(c);
+  });
+}
+
 std::string EscapeForLarkRegex(absl::string_view text) {
   std::string escaped;
   escaped.reserve(text.size());
