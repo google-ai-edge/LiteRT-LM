@@ -115,6 +115,16 @@ def _add_toml_parser(subparsers) -> None:
       required=True,
       help="The path to the TOML file.",
   )
+  toml_parser.add_argument(
+      "--jinja_prompt_template_path",
+      type=str,
+      required=False,
+      default=None,
+      help=(
+          "Optional path to a Jinja template file to set or overwrite"
+          " LlmMetadata.jinja_prompt_template."
+      ),
+  )
 
 
 def _add_system_metadata_parser(subparsers) -> None:
@@ -181,6 +191,16 @@ def _add_llm_metadata_parser(subparsers) -> None:
       type=str,
       required=True,
       help="The path to the llm metadata file.",
+  )
+  llm_metadata_parser.add_argument(
+      "--jinja_prompt_template_path",
+      type=str,
+      required=False,
+      default=None,
+      help=(
+          "Optional path to a Jinja template file to set or overwrite"
+          " LlmMetadata.jinja_prompt_template."
+      ),
   )
 
 
@@ -639,7 +659,11 @@ def _build_llm_metadata(
 ) -> None:
   """Builds llm metadata from the parsed arguments."""
   metadata = _get_metadata_from_args(args)
-  builder.add_llm_metadata(args.path, additional_metadata=metadata)
+  builder.add_llm_metadata(
+      args.path,
+      additional_metadata=metadata,
+      jinja_prompt_template_path=args.jinja_prompt_template_path,
+  )
 
 
 def _build_executor_metadata(
@@ -768,6 +792,7 @@ def _build_litertlm_file(parsed_args: list[argparse.Namespace]) -> None:
   validate_metadata = False
   if "toml" in [pa.command for pa in parsed_args]:
     toml_path = None
+    jinja_prompt_template_path = None
     output_path = None
     for parsed_arg in parsed_args:
       match parsed_arg.command:
@@ -779,6 +804,7 @@ def _build_litertlm_file(parsed_args: list[argparse.Namespace]) -> None:
           validate_metadata = parsed_arg.validate_metadata
         case "toml":
           toml_path = parsed_arg.path
+          jinja_prompt_template_path = parsed_arg.jinja_prompt_template_path
         case _:
           raise ValueError(
               "When using TOML, only output and toml are supported."
@@ -789,7 +815,10 @@ def _build_litertlm_file(parsed_args: list[argparse.Namespace]) -> None:
     if output_dir:
       os.makedirs(output_dir, exist_ok=True)
     with litertlm_core.open_file(output_path, "wb") as f:
-      builder = litertlm_builder.LitertLmFileBuilder.from_toml_file(toml_path)
+      builder = litertlm_builder.LitertLmFileBuilder.from_toml_file(
+          toml_path,
+          jinja_prompt_template_path=jinja_prompt_template_path,
+      )
       builder.build(
           cast(BinaryIO, f),
           weights_in_model_graph=weights_in_model_graph,

@@ -626,6 +626,63 @@ class LiteRTLMBuilderCLITest(absltest.TestCase):
     subprocess.run(command, check=True, capture_output=True)
     self.assertTrue(os.path.exists(output_path))
 
+  def test_llm_metadata_jinja_prompt_template_path(self):
+    """Tests overriding jinja_prompt_template via llm_metadata CLI flag."""
+    llm_metadata = llm_metadata_pb2.LlmMetadata(
+        max_num_tokens=123, jinja_prompt_template="old_template"
+    )
+    metadata_path = self._create_placeholder_file(
+        "llm.pb", llm_metadata.SerializeToString()
+    )
+    jinja_path = self._create_placeholder_file(
+        "template.jinja", b"{{ messages[0].content }}"
+    )
+    output_path = self._run_command(
+        "llm_metadata",
+        "--path",
+        metadata_path,
+        "--jinja_prompt_template_path",
+        jinja_path,
+    )
+    ss = self._peek_litertlm_file(output_path)
+    self.assertIn("{{ messages[0].content }}", ss)
+    self.assertNotIn("old_template", ss)
+
+  def test_toml_jinja_prompt_template_path(self):
+    """Tests injecting jinja_prompt_template via toml CLI flag."""
+    hf_path = pathlib.Path(
+        self._create_placeholder_file("tokenizer.json", b'{"version": "1.0"}')
+    ).as_posix()
+    tflite_path = pathlib.Path(
+        self._create_placeholder_file("model.tflite", b"dummy tflite content")
+    ).as_posix()
+    llm_metadata = llm_metadata_pb2.LlmMetadata(max_num_tokens=123)
+    metadata_path = pathlib.Path(
+        self._create_placeholder_file(
+            "llm.pb", llm_metadata.SerializeToString()
+        )
+    ).as_posix()
+    toml_path = self._create_placeholder_file(
+        "test_jinja.toml",
+        _TOML_TEMPLATE.replace("{LLM_METADATA_PATH}", metadata_path)
+        .replace("{HF_TOKENIZER_PATH}", hf_path)
+        .replace("{EMBEDDER_PATH}", tflite_path)
+        .replace("{PREFILL_DECODE_PATH}", tflite_path)
+        .encode("utf-8"),
+    )
+    jinja_path = self._create_placeholder_file(
+        "toml_template.jinja", b"{{ bos_token }}toml_injected"
+    )
+    output_path = self._run_command(
+        "toml",
+        "--path",
+        toml_path,
+        "--jinja_prompt_template_path",
+        jinja_path,
+    )
+    ss = self._peek_litertlm_file(output_path)
+    self.assertIn("toml_injected", ss)
+
 
 if __name__ == "__main__":
   absltest.main()
