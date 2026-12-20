@@ -553,7 +553,6 @@ if("${LITERTLM_ORCHESTRATION_PHASE}" STREQUAL "litert_lm")
             kissfft_lib
             miniaudio_lib
             minizip_lib
-            minja_lib
             highway_lib
             zlib_lib
             antlr_lib
@@ -625,7 +624,6 @@ if("${LITERTLM_ORCHESTRATION_PHASE}" STREQUAL "litert_lm")
             kissfft_lib
             miniaudio_lib
             minizip_lib
-            minja_lib
             highway_lib
             zlib_lib
             antlr_lib
