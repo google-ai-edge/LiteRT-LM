@@ -73,7 +73,10 @@ cc_binary(
         "//runtime/proto:speech2text_session_config_cc_proto",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:str_cat",
+        # The umbrella `strings` target: this pinned absl declares no str_cat
+        # target (only str_cat_test/str_cat_benchmark) and every omni package
+        # pulls the umbrella — //omni:omni_runner proves the set.
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
     ],
 )
