@@ -28,7 +28,6 @@ cc_library(
 cc_binary(
     name = "litert-omni",
     srcs = ["omni_c_api.cc"],
-    hdrs = ["omni_c_api.h"],
     # Used only on Linux and Android; see the default branch of `linkopts`.
     additional_linker_inputs = [":litert_omni_c_api_linux.lds"],
     copts = ["-fvisibility=hidden"],
