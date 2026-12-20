@@ -35,9 +35,10 @@ foreach(C_FILE ${ALL_CMAKELISTS})
     if("${C_FILE}" STREQUAL "${ROOT_LIST}")
         continue()
     endif()
+    # The leading group keeps an already-rewritten LiteRTLM::absl::shim from matching again on re-runs.
     patch_file_content("${C_FILE}"
-        "absl::[a-zA-Z0-9_]+" 
-        "LiteRTLM::absl::shim" 
+        "(^|[^:])absl::[a-zA-Z0-9_]+"
+        "\\1LiteRTLM::absl::shim"
         TRUE)
 endforeach()
 
@@ -101,9 +102,12 @@ endforeach()
 
 file(READ ${ROOT_LIST} ROOT_CONTENT)
 
-string(REPLACE "project(sentencepiece VERSION \${SPM_VERSION} LANGUAGES C CXX)"
-    "project(sentencepiece VERSION \${SPM_VERSION} LANGUAGES C CXX)\ninclude(${LITERTLM_SENTENCEPIECE_ROOT_SHIM_PATH})"
-    ROOT_CONTENT "${ROOT_CONTENT}")
+string(FIND "${ROOT_CONTENT}" "include(${LITERTLM_SENTENCEPIECE_ROOT_SHIM_PATH})" _root_shim_present)
+if(_root_shim_present EQUAL -1)
+    string(REPLACE "project(sentencepiece VERSION \${SPM_VERSION} LANGUAGES C CXX)"
+        "project(sentencepiece VERSION \${SPM_VERSION} LANGUAGES C CXX)\ninclude(${LITERTLM_SENTENCEPIECE_ROOT_SHIM_PATH})"
+        ROOT_CONTENT "${ROOT_CONTENT}")
+endif()
 
 string(REPLACE
     "option(SPM_USE_BUILTIN_PROTOBUF \"Use builtin protobuf\" ON)"
@@ -111,7 +115,7 @@ string(REPLACE
     ROOT_CONTENT "${ROOT_CONTENT}")
 
 string(REPLACE "set(CMAKE_CXX_STANDARD 17)" "set(CMAKE_CXX_STANDARD 20)" ROOT_CONTENT "${ROOT_CONTENT}")
-file(WRITE "${LITERTLM_SENTENCEPIECE_SRC_DIR}/CMakeLists.txt" ${ROOT_CONTENT})
+file(WRITE "${LITERTLM_SENTENCEPIECE_SRC_DIR}/CMakeLists.txt" "${ROOT_CONTENT}")
 
 file(READ "${LITERTLM_SENTENCEPIECE_SRC_DIR}/src/CMakeLists.txt" SRC_CONTENT)
 message(STATUS "[LiteRTLM] Redirecting SentencePiece internal Protobuf paths...")
@@ -121,15 +125,21 @@ string(REPLACE "\${CMAKE_CURRENT_SOURCE_DIR}/../third_party/protobuf-lite"
 string(REPLACE "\${CMAKE_CURRENT_SOURCE_DIR}/../third_party/absl/flags/flag.cc"
                "\${ABSL_SRC_DIR}/flags/internal/flag.cc"
                SRC_CONTENT "${SRC_CONTENT}")
-string(REPLACE
-    "include_directories(\${CMAKE_CURRENT_SOURCE_DIR}/../third_party)"
-    "include_directories(\${CMAKE_CURRENT_SOURCE_DIR}/../third_party)\ninclude_directories(${LITERTLM_ABSL_INLUDE_DIR})\ninclude_directories(${LITERTLM_PROTO_INCLUDE_DIR})"
-    SRC_CONTENT "${SRC_CONTENT}")
+string(FIND "${SRC_CONTENT}" "include_directories(${LITERTLM_ABSL_INCLUDE_DIR})" _absl_include_present)
+if(_absl_include_present EQUAL -1)
+    string(REPLACE
+        "include_directories(\${CMAKE_CURRENT_SOURCE_DIR}/../third_party)"
+        "include_directories(\${CMAKE_CURRENT_SOURCE_DIR}/../third_party)\ninclude_directories(${LITERTLM_ABSL_INCLUDE_DIR})\ninclude_directories(${LITERTLM_PROTO_INCLUDE_DIR})"
+        SRC_CONTENT "${SRC_CONTENT}")
+endif()
 string(REPLACE "if (SPM_USE_BUILTIN_PROTOBUF)" "if (FALSE) # Forced by LiteRTLM" SRC_CONTENT "${SRC_CONTENT}")
 string(REPLACE "if (SPM_USE_EXTERNAL_ABSL)" "if (TRUE) # Forced by LiteRTLM" SRC_CONTENT "${SRC_CONTENT}")
 string(REPLACE "\${ABSL_STRINGS_SRCS}" "" SRC_CONTENT "${SRC_CONTENT}")
 string(REPLACE "\${ABSL_FLAGS_SRCS}" "" SRC_CONTENT "${SRC_CONTENT}")
 
-set(SRC_CONTENT ${SRC_CONTENT})
 set(SRC_SHIM_INCLUDE "include(${LITERTLM_SENTENCEPIECE_SRC_SHIM_PATH})")
-file(WRITE "${LITERTLM_SENTENCEPIECE_SRC_DIR}/src/CMakeLists.txt" ${SRC_SHIM_INCLUDE}${SRC_CONTENT})
+string(FIND "${SRC_CONTENT}" "${SRC_SHIM_INCLUDE}" _src_shim_present)
+if(_src_shim_present EQUAL -1)
+    string(PREPEND SRC_CONTENT "${SRC_SHIM_INCLUDE}\n")
+endif()
+file(WRITE "${LITERTLM_SENTENCEPIECE_SRC_DIR}/src/CMakeLists.txt" "${SRC_CONTENT}")
