@@ -525,10 +525,10 @@ struct NpuContextGroup {
 };
 
 ResolvedAuxiliarySignatures BuildResolvedDecodeAuxiliarySignatures(
-    const ::litert::CompiledModel& aux_model, int context_size);
+    const ::litert::Model& aux_model, int context_size);
 
 ResolvedAuxiliarySignatures BuildResolvedVerifyAuxiliarySignatures(
-    const ::litert::CompiledModel& aux_model, int context_size);
+    const ::litert::Model& aux_model, int context_size);
 
 inline absl::Status SetFirstElement(::litert::TensorBuffer& buffer,
                                     int32_t value) {
@@ -553,13 +553,49 @@ struct NpuAuxiliaryContext {
 
   static absl::StatusOr<NpuAuxiliaryContext> Create(
       ::litert::Environment& env, const litert::Model& npu_auxiliary_model,
-      const LlmExecutorSettings& settings, bool is_dynamic_model = false);
+      const LlmExecutorSettings& settings, bool is_dynamic_model = false,
+      absl::Span<const std::string> selected_signatures = {});
 };
+
+// Pre-compilation metadata snapshot for a single auxiliary model signature.
+// Captured from `litert::Model` before `CompiledModel::Create`, because
+// LiteRT's JIT compiler plugin path prunes unselected signatures from the
+// caller's `litert::Model` in place.
+struct AuxSignatureMetadata {
+  absl::flat_hash_map<std::string, ::litert::RankedTensorType> input_types;
+  std::vector<std::string> output_names;
+};
+
+using AuxSignatureMetadataMap =
+    absl::flat_hash_map<std::string, AuxSignatureMetadata>;
+
+// Snapshots input tensor types and output tensor names for every signature in
+// `model`.
+absl::StatusOr<AuxSignatureMetadataMap> SnapshotAuxSignatureMetadata(
+    const ::litert::Model& model);
+
+// Allocates a managed host-memory TensorBuffer for `input_name` using the
+// tensor type recorded in `metadata`.
+absl::StatusOr<::litert::TensorBuffer> CreateAuxHostInputBuffer(
+    ::litert::Environment& env, const AuxSignatureMetadata& metadata,
+    absl::string_view input_name);
+
+// Returns the subset of auxiliary signature keys that remain active when
+// handwritten mask and/or KV cache update paths bypass the corresponding
+// auxiliary model subgraphs, selecting by the exact resolved signature names
+// across `context_groups` (preserving `all_signature_keys` order). Returns an
+// empty vector when all signatures should be compiled (either nothing is
+// skipped, nothing was filtered out, or no active signatures matched).
+std::vector<std::string> SelectActiveAuxiliarySignatures(
+    absl::Span<const absl::string_view> all_signature_keys,
+    absl::Span<const NpuContextGroup> context_groups,
+    bool skip_mask_signatures, bool skip_cache_update_signatures);
 
 // Creates the context for the NPU auxiliary model.
 absl::StatusOr<NpuAuxiliaryContext> CreateNpuAuxiliaryContext(
     ::litert::Environment& env, const litert::Model& npu_auxiliary_model,
-    const LlmExecutorSettings& settings, bool is_dynamic_model = false);
+    const LlmExecutorSettings& settings, bool is_dynamic_model = false,
+    absl::Span<const std::string> selected_signatures = {});
 
 // Holds the context for the drafter model.
 //

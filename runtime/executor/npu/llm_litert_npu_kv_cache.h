@@ -24,6 +24,7 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
+#include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "runtime/components/model_resources.h"
 #include "runtime/executor/npu/llm_litert_npu_compiled_model_executor_utils.h"
@@ -112,8 +113,9 @@ class NpuKVCache {
 
   // --- Lifecycle & Creation ---
   static absl::StatusOr<NpuKVCache> Create(
-      KVCacheUpdateMethod method,
+      KVCacheUpdateMethod method, ::litert::Environment& env,
       const ::litert::CompiledModel* npu_auxiliary_compiled_model,
+      const AuxSignatureMetadataMap& aux_signature_metadata,
       absl::string_view prefill_signature, absl::string_view decode_signature,
       absl::string_view verify_signature,
       absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>&

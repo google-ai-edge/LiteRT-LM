@@ -30,6 +30,7 @@
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
@@ -48,6 +49,7 @@
 #include "litert/cc/litert_expected.h"  // from @litert
 #include "litert/cc/litert_layout.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
+#include "litert/cc/litert_model.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
@@ -642,11 +644,116 @@ std::ostream& operator<<(std::ostream& os, const LatencyStats& stats) {
 // NpuAuxiliaryContext Implementation
 // -----------------------------------------------------------------------------
 
+absl::StatusOr<AuxSignatureMetadataMap> SnapshotAuxSignatureMetadata(
+    const ::litert::Model& model) {
+  AuxSignatureMetadataMap result;
+  const size_t num_sigs = model.GetNumSignatures();
+  result.reserve(num_sigs);
+  for (size_t i = 0; i < num_sigs; ++i) {
+    LITERT_ASSIGN_OR_RETURN(auto sig, model.GetSignature(i));
+    AuxSignatureMetadata meta;
+    for (auto input_name : sig.InputNames()) {
+      LITERT_ASSIGN_OR_RETURN(auto tensor, sig.InputTensor(input_name));
+      LITERT_ASSIGN_OR_RETURN(auto tensor_type, tensor.RankedTensorType());
+      meta.input_types.insert_or_assign(std::string(input_name),
+                                        std::move(tensor_type));
+    }
+    auto output_names = sig.OutputNames();
+    meta.output_names.reserve(output_names.size());
+    for (auto output_name : output_names) {
+      meta.output_names.emplace_back(output_name);
+    }
+    result.insert_or_assign(std::string(sig.Key()), std::move(meta));
+  }
+  return result;
+}
+
+absl::StatusOr<::litert::TensorBuffer> CreateAuxHostInputBuffer(
+    ::litert::Environment& env, const AuxSignatureMetadata& metadata,
+    absl::string_view input_name) {
+  auto it = metadata.input_types.find(input_name);
+  if (it == metadata.input_types.end()) {
+    return absl::NotFoundError(absl::StrCat(
+        "Auxiliary signature input not found in metadata: ", input_name));
+  }
+  const auto& tensor_type = it->second;
+  LITERT_ASSIGN_OR_RETURN(size_t bytes, tensor_type.Bytes());
+  LITERT_ASSIGN_OR_RETURN(
+      auto buf,
+      ::litert::TensorBuffer::CreateManaged(
+          env, ::litert::TensorBufferType::kHostMemory, tensor_type, bytes));
+  return buf;
+}
+
+std::vector<std::string> SelectActiveAuxiliarySignatures(
+    absl::Span<const absl::string_view> all_signature_keys,
+    absl::Span<const NpuContextGroup> context_groups,
+    bool skip_mask_signatures, bool skip_cache_update_signatures) {
+  if (!skip_mask_signatures && !skip_cache_update_signatures) {
+    return {};
+  }
+  absl::flat_hash_set<absl::string_view> active_names;
+  auto add_if_non_empty = [&](absl::string_view name) {
+    if (!name.empty()) {
+      active_names.insert(name);
+    }
+  };
+  // Include base verify signatures warmed up by WarmupInference alongside each
+  // context group's resolved prefill, decode, and verify signatures.
+  add_if_non_empty(kVerifyRopeBase);
+  if (!skip_mask_signatures) {
+    add_if_non_empty(kVerifyMaskBase);
+  }
+  if (!skip_cache_update_signatures) {
+    add_if_non_empty(kVerifyCacheUpdateBase);
+  }
+  for (const auto& group : context_groups) {
+    add_if_non_empty(group.prefill_signatures.rope);
+    add_if_non_empty(group.decode_aux_signatures.rope);
+    add_if_non_empty(group.verify_aux_signatures.rope);
+    if (!skip_mask_signatures) {
+      add_if_non_empty(group.prefill_signatures.mask);
+      add_if_non_empty(group.decode_aux_signatures.mask);
+      add_if_non_empty(group.verify_aux_signatures.mask);
+    }
+    if (!skip_cache_update_signatures) {
+      add_if_non_empty(group.prefill_signatures.cache_update);
+      add_if_non_empty(group.decode_aux_signatures.cache_update);
+      add_if_non_empty(group.verify_aux_signatures.cache_update);
+    }
+  }
+
+  std::vector<std::string> selected;
+  selected.reserve(all_signature_keys.size());
+  for (absl::string_view key : all_signature_keys) {
+    if (active_names.contains(key)) {
+      selected.emplace_back(key);
+    }
+  }
+  // If nothing was filtered out, or if no active signatures matched
+  // (RuntimeOptions::SetSelectedSignatures requires a non-empty list), compile
+  // all signatures as usual.
+  if (selected.empty() || selected.size() == all_signature_keys.size()) {
+    return {};
+  }
+  return selected;
+}
+
 absl::StatusOr<NpuAuxiliaryContext> NpuAuxiliaryContext::Create(
     ::litert::Environment& env, const litert::Model& npu_auxiliary_model,
-    const LlmExecutorSettings& settings, bool is_dynamic_model) {
+    const LlmExecutorSettings& settings, bool is_dynamic_model,
+    absl::Span<const std::string> selected_signatures) {
   LITERT_ASSIGN_OR_RETURN(auto options,
                           CreateLiteRtNpuOptions(settings, is_dynamic_model));
+  if (!selected_signatures.empty()) {
+    LITERT_ASSIGN_OR_RETURN(auto& runtime_opts, options.GetRuntimeOptions());
+    std::vector<::litert::StringView> sig_views;
+    sig_views.reserve(selected_signatures.size());
+    for (const auto& sig : selected_signatures) {
+      sig_views.push_back(sig);
+    }
+    LITERT_RETURN_IF_ERROR(runtime_opts.SetSelectedSignatures(sig_views));
+  }
   LITERT_ASSIGN_OR_RETURN(
       CompiledModel npu_auxiliary_compiled_model,
       CompiledModelWrapper::Create(env, npu_auxiliary_model.Get(), options));
@@ -655,9 +762,10 @@ absl::StatusOr<NpuAuxiliaryContext> NpuAuxiliaryContext::Create(
 
 absl::StatusOr<NpuAuxiliaryContext> CreateNpuAuxiliaryContext(
     ::litert::Environment& env, const litert::Model& npu_auxiliary_model,
-    const LlmExecutorSettings& settings, bool is_dynamic_model) {
+    const LlmExecutorSettings& settings, bool is_dynamic_model,
+    absl::Span<const std::string> selected_signatures) {
   return NpuAuxiliaryContext::Create(env, npu_auxiliary_model, settings,
-                                     is_dynamic_model);
+                                     is_dynamic_model, selected_signatures);
 }
 
 namespace {
@@ -1592,7 +1700,7 @@ litert::Expected<bool> HasPerLayerEmbedder(
 }
 
 ResolvedAuxiliarySignatures BuildResolvedDecodeAuxiliarySignatures(
-    const ::litert::CompiledModel& aux_model, int context_size) {
+    const ::litert::Model& aux_model, int context_size) {
   ResolvedAuxiliarySignatures sigs;
 
   // 1. Mask signature
@@ -1626,7 +1734,7 @@ ResolvedAuxiliarySignatures BuildResolvedDecodeAuxiliarySignatures(
 }
 
 ResolvedAuxiliarySignatures BuildResolvedVerifyAuxiliarySignatures(
-    const ::litert::CompiledModel& aux_model, int context_size) {
+    const ::litert::Model& aux_model, int context_size) {
   ResolvedAuxiliarySignatures sigs;
 
   std::string mask_cand =
