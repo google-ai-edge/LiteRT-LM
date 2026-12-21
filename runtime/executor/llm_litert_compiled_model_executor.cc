@@ -1530,9 +1530,19 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::PrepareAttentionMasks(
                                          : absl::MakeConstSpan(tokens_copy[0]);
   }
 
-  ABSL_RETURN_IF_ERROR(InitializeAndFillAttentionMask(
-      input_buffers[*signatures.input_attn_mask], use_fp16_precision_,
-      start_timestep, steps, attn_params.global_type, token_ids_span));
+  // The global mask can be pruned from the GPU graph (causal SDPA computes it
+  // from `param_tensor`) while the local mask is still consumed, e.g. by
+  // ring-buffer sliding-window or VISION_BIDIRECTIONAL local attention layers.
+  // Skip only the global fill then: it is a [steps x context length] host
+  // buffer the GPU never reads.
+  const bool skip_global_fill = ShouldSkipGlobalCausalAttentionMaskFill(
+      executor_settings_.GetBackend(), gpu_optimized_single_buffer_cache_,
+      signatures, attn_params, attn_mask_buffer);
+  if (!skip_global_fill) {
+    ABSL_RETURN_IF_ERROR(InitializeAndFillAttentionMask(
+        input_buffers[*signatures.input_attn_mask], use_fp16_precision_,
+        start_timestep, steps, attn_params.global_type, token_ids_span));
+  }
   if (signatures.input_attn_mask_local.has_value()) {
     ABSL_RETURN_IF_ERROR(InitializeAndFillAttentionMask(
         input_buffers[*signatures.input_attn_mask_local], use_fp16_precision_,
