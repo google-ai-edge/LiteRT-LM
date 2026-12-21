@@ -3595,5 +3595,45 @@ TEST_F(LlmLiteRtNpuDecodeStepTest,
               ElementsAre(1, 2, 3, 6, 7));
 }
 
+TEST(CanAllocateCpuCachedAhwbTest, ChecksAhwbSupportAndValidBufferSize) {
+  const std::vector<::litert::TensorBufferType> ahwb_types = {
+      ::litert::TensorBufferType::kHostMemory,
+      ::litert::TensorBufferType::kAhwb,
+  };
+  const std::vector<::litert::TensorBufferType> host_only = {
+      ::litert::TensorBufferType::kHostMemory,
+  };
+
+  EXPECT_TRUE(CanAllocateCpuCachedAhwb(ahwb_types, /*buffer_size=*/1048576));
+  EXPECT_FALSE(CanAllocateCpuCachedAhwb(ahwb_types, /*buffer_size=*/0));
+  EXPECT_FALSE(CanAllocateCpuCachedAhwb(host_only, /*buffer_size=*/1048576));
+  EXPECT_FALSE(CanAllocateCpuCachedAhwb({}, /*buffer_size=*/1048576));
+  if constexpr (sizeof(size_t) > sizeof(uint32_t)) {
+    const size_t too_large =
+        static_cast<size_t>(std::numeric_limits<uint32_t>::max()) + 1;
+    EXPECT_FALSE(CanAllocateCpuCachedAhwb(ahwb_types, too_large));
+  }
+}
+
+TEST_F(DrafterContextTest, CreateCpuCachedOutputBufferIfAhwbFallsBackCleanly) {
+  const std::vector<uint8_t> aux_buffer =
+      BuildMtpAuxModelBuffer({{"mask", 640}});
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto compiled_model,
+      ::litert::CompiledModel::Create(
+          *env_,
+          ::litert::BufferRef<uint8_t>(aux_buffer.data(), aux_buffer.size()),
+          ::litert::HwAccelerators::kCpu));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto out_names,
+                              compiled_model.GetSignatureOutputNames("mask"));
+  ASSERT_FALSE(out_names.empty());
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto out_buf, CreateCpuCachedOutputBufferIfAhwb(
+                        *env_, compiled_model, "mask", out_names.front()));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto size, out_buf.Size());
+  EXPECT_GT(size, 0u);
+}
+
 }  // namespace
 }  // namespace litert::lm
