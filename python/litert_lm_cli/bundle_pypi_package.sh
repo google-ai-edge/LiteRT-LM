@@ -58,6 +58,7 @@ if [[ "${IS_STABLE_RELEASE}" == "true" || "${IS_STAGE_RELEASE}" == "true" ]]; th
   echo "Mode: Stable Release or Staging Release (Strict)"
   WHEELS_GCS_DIR="gs://litert-lm-python/stable_wheels/${LITERT_LM_VERSION}"
   API_PREFIX="litert_lm_api"
+  BUILDER_PREFIX="litert_lm_builder"
   EXPECTED_VERSION="${LITERT_LM_VERSION}"
   ALLOW_FALLBACK=false
   EXTRA_BAZEL_ARGS=""
@@ -65,6 +66,7 @@ elif [[ "${IS_NIGHTLY_RELEASE}" == "true" ]]; then
   echo "Mode: Nightly Release (Strict)"
   WHEELS_GCS_DIR="gs://litert-lm-python/nightly_wheels/${TODAY_DATE}"
   API_PREFIX="litert_lm_api_nightly"
+  BUILDER_PREFIX="litert_lm_builder_nightly"
   EXPECTED_VERSION="${LITERT_LM_VERSION}.dev${TODAY_DATE}"
   ALLOW_FALLBACK=false
   EXTRA_BAZEL_ARGS="--define=DEV_BUILD=1 --define=DEV_VERSION=${TODAY_DATE}"
@@ -73,6 +75,7 @@ else
   # Search every nightly date folder so the fallback can pick the latest wheel.
   WHEELS_GCS_DIR="gs://litert-lm-python/nightly_wheels/*"
   API_PREFIX="litert_lm_api_nightly"
+  BUILDER_PREFIX="litert_lm_builder_nightly"
   EXPECTED_VERSION="${LITERT_LM_VERSION}.dev${TODAY_DATE}"
   ALLOW_FALLBACK=true
   EXTRA_BAZEL_ARGS="--define=DEV_BUILD=1 --define=DEV_VERSION=${TODAY_DATE}"
@@ -164,29 +167,34 @@ fi
 # Fetch same version builder wheel (from KOKORO_GFILE_DIR or GCS)
 if [[ -n "${KOKORO_GFILE_DIR:-}" ]]; then
   echo "Checking KOKORO_GFILE_DIR (${KOKORO_GFILE_DIR}) for pre-fetched Builder wheels..."
-  find "${KOKORO_GFILE_DIR}" -name "*litert_lm_builder*${EXPECTED_VERSION}*.whl" -exec cp {} "${API_WHEELS_DIR}/" \; 2>/dev/null || true
+  find "${KOKORO_GFILE_DIR}" -name "${BUILDER_PREFIX}-${EXPECTED_VERSION}-*.whl" -exec cp {} "${API_WHEELS_DIR}/" \; 2>/dev/null || true
 fi
 
-if ! ls "${API_WHEELS_DIR}"/*litert_lm_builder*.whl > /dev/null 2>&1; then
+if ! ls "${API_WHEELS_DIR}/${BUILDER_PREFIX}"-*.whl > /dev/null 2>&1; then
   echo "Fetching matching Builder wheel from GCS..."
-  gcloud storage cp "${WHEELS_GCS_DIR}/*litert_lm_builder*${EXPECTED_VERSION}*.whl" "${API_WHEELS_DIR}/" 2>/dev/null || true
+  gcloud storage cp "${WHEELS_GCS_DIR}/${BUILDER_PREFIX}-${EXPECTED_VERSION}-*.whl" "${API_WHEELS_DIR}/" 2>/dev/null || true
 fi
 
 # If exact version was not found in fallback/continuous/presubmit mode, fetch latest available builder wheel
-if [[ "${ALLOW_FALLBACK}" == "true" ]] && ! ls "${API_WHEELS_DIR}"/*litert_lm_builder*.whl > /dev/null 2>&1; then
+if [[ "${ALLOW_FALLBACK}" == "true" ]] && ! ls "${API_WHEELS_DIR}/${BUILDER_PREFIX}"-*.whl > /dev/null 2>&1; then
   echo "Trying fallback for Builder wheel..."
   if [[ -n "${KOKORO_GFILE_DIR:-}" ]]; then
-    LATEST_BUILDER=$(find "${KOKORO_GFILE_DIR}" -name "*litert_lm_builder*.whl" 2>/dev/null | sort -V | tail -n 1 || true)
+    LATEST_BUILDER=$(find "${KOKORO_GFILE_DIR}" -name "${BUILDER_PREFIX}-*.whl" 2>/dev/null | sort -V | tail -n 1 || true)
     if [[ -n "${LATEST_BUILDER}" ]]; then
       cp "${LATEST_BUILDER}" "${API_WHEELS_DIR}/"
     fi
   fi
-  if ! ls "${API_WHEELS_DIR}"/*litert_lm_builder*.whl > /dev/null 2>&1; then
-    LATEST_BUILDER_GCS=$(gcloud storage ls --sort-by="~updated" --limit=1 "${WHEELS_GCS_DIR}/*litert_lm_builder*.whl" 2>/dev/null | head -n 1 || true)
+  if ! ls "${API_WHEELS_DIR}/${BUILDER_PREFIX}"-*.whl > /dev/null 2>&1; then
+    LATEST_BUILDER_GCS=$(gcloud storage ls --sort-by="~updated" --limit=1 "${WHEELS_GCS_DIR}/${BUILDER_PREFIX}-*.whl" 2>/dev/null | head -n 1 || true)
     if [[ -n "${LATEST_BUILDER_GCS}" ]]; then
       gcloud storage cp "${LATEST_BUILDER_GCS}" "${API_WHEELS_DIR}/" 2>/dev/null || true
     fi
   fi
+fi
+
+if ! ls "${API_WHEELS_DIR}/${BUILDER_PREFIX}"-*.whl > /dev/null 2>&1; then
+  echo "❌ Failed to find matching Builder wheel (${BUILDER_PREFIX}-${EXPECTED_VERSION}-*.whl)!"
+  exit 1
 fi
 
 echo "Building wheel using Bazelisk..."
