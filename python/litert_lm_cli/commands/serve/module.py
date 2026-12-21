@@ -80,6 +80,8 @@ def run_server(
         "  - /v1/models\n"
         "  - /v1/chat/completions\n"
         "  - /v1/embeddings\n\n"
+        "For /v1/chat/completions, send sampling options in the request body.\n"
+        "Set temperature=0 or top_k=1 for greedy decoding.\n\n"
         "Tips:\n"
         '  - Use "litert-lm import" to import a new model.\n'
         '  - Use "litert-lm list" to view already imported models.\n\n'

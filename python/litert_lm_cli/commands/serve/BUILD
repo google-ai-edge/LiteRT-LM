@@ -40,6 +40,7 @@ py_library(
         "//python/litert_lm_cli:help_formatter",
         "//python/litert_lm_cli:model",
         "//runtime/proto:llm_metadata_py_pb2",
+        "//runtime/proto:sampler_params_py_pb2",
         requirement("click"),
         requirement("typing_extensions"),
     ],
