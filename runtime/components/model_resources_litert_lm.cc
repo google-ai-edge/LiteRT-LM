@@ -243,8 +243,8 @@ absl::StatusOr<std::unique_ptr<Tokenizer>> ModelResourcesLitertLm::GetTokenizer(
   auto hf_tokenizer =
       litert_lm_loader_->GetHuggingFaceTokenizer(model_type_str);
   if (hf_tokenizer) {
-    std::string json_data(hf_tokenizer->StrData(), hf_tokenizer->Size());
-    return HuggingFaceTokenizer::CreateFromJson(json_data);
+    return HuggingFaceTokenizer::CreateFromJson(
+        absl::string_view(hf_tokenizer->StrData(), hf_tokenizer->Size()));
   }
 
   if (sp_tokenizer) {

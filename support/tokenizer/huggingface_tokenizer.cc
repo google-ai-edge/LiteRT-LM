@@ -15,7 +15,6 @@
 #include "support/tokenizer/huggingface_tokenizer.h"
 
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -40,14 +39,13 @@ absl::StatusOr<std::unique_ptr<HuggingFaceTokenizer>>
 HuggingFaceTokenizer::CreateFromFile(absl::string_view json_path) {
   ASSIGN_OR_RETURN(auto memory_mapped_file,  // NOLINT
                    MemoryMappedFile::Create(json_path));
-  std::string json_data(memory_mapped_file->length(), '\0');
-  memcpy(json_data.data(), memory_mapped_file->data(),
-         memory_mapped_file->length());
-  return CreateFromJson(json_data);
+  return CreateFromJson(absl::string_view(
+      static_cast<const char*>(memory_mapped_file->data()),
+      memory_mapped_file->length()));
 }
 
 absl::StatusOr<std::unique_ptr<HuggingFaceTokenizer>>
-HuggingFaceTokenizer::CreateFromJson(const std::string& json) {
+HuggingFaceTokenizer::CreateFromJson(absl::string_view json) {
   auto handle = tokenizers_new_from_str(json.data(), json.length());
   if (!handle) {
     return absl::InvalidArgumentError("Failed to create tokenizer from JSON.");
