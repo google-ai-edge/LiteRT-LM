@@ -1506,6 +1506,57 @@ TEST(FakeLmLoraParamTensorTest, ZeroLoraBuffersFillLoraParamTensorRange) {
   EXPECT_GT(decode_checks, 0);
   // Confirm zeroed LoRA weights leave the base model's checksum output intact.
   EXPECT_THAT(output_tokens, ElementsAre(ElementsAre(FakeLmNextToken(prompt))));
+
+  // Clearing the pre-graph callback exercises the cached positional decode
+  // binding fast path (including zero LoRA buffer bindings, custom
+  // caller-supplied output_logits buffers, and post-Reset rebinding).
+  executor->UpdatePreGraphRunCallback(nullptr);
+  std::vector<int> context = prompt;
+  context.push_back(output_tokens[0][0]);
+
+  ASSERT_OK_AND_ASSIGN(auto cached_step_1, executor->Decode());
+  EXPECT_THAT(cached_step_1,
+              ElementsAre(ElementsAre(FakeLmNextToken(context))));
+  context.push_back(cached_step_1[0][0]);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto custom_logits,
+      CreateTensorBuffer<float>({1, 1, kFakeLmVocabSize}));
+  ASSERT_OK(executor->Decode(ExecutorInputs(), custom_logits));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto logits_vals,
+                              CopyFromTensorBuffer<float>(custom_logits));
+  const int custom_argmax = static_cast<int>(
+      std::max_element(logits_vals.begin(), logits_vals.end()) -
+      logits_vals.begin());
+  EXPECT_EQ(custom_argmax, FakeLmNextToken(context));
+  context.push_back(custom_argmax);
+
+  // Subsequent DecodeLogits(inputs) must restore the internal default logits
+  // output buffer slot in the cached binding table.
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto next_in_buf, CopyToTensorBuffer<int>({custom_argmax}, {1, 1}));
+  ExecutorInputs next_inputs;
+  next_inputs.SetTextData(ExecutorTextData(std::move(next_in_buf)));
+  ASSERT_OK_AND_ASSIGN(auto default_logits_3,
+                       executor->DecodeLogits(next_inputs));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto logits_vals_3,
+                              CopyFromTensorBuffer<float>(default_logits_3));
+  const int default_argmax_3 = static_cast<int>(
+      std::max_element(logits_vals_3.begin(), logits_vals_3.end()) -
+      logits_vals_3.begin());
+  EXPECT_EQ(default_argmax_3, FakeLmNextToken(context));
+
+  // Reset must invalidate cached bindings cleanly for a fresh prompt.
+  ASSERT_OK(executor->Reset());
+  const std::vector<int> prompt2 = {7, 2};
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto tokens_buffer2,
+      CopyToTensorBuffer<int>(prompt2, {1, static_cast<int>(prompt2.size())}));
+  ExecutorInputs inputs2;
+  inputs2.SetTextData(ExecutorTextData(std::move(tokens_buffer2)));
+  ASSERT_OK(executor->Prefill(inputs2));
+  ASSERT_OK_AND_ASSIGN(auto after_reset, executor->Decode());
+  EXPECT_THAT(after_reset, ElementsAre(ElementsAre(FakeLmNextToken(prompt2))));
 }
 
 INSTANTIATE_TEST_SUITE_P(

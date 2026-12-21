@@ -678,6 +678,35 @@ class LlmLiteRtCompiledModelExecutorBase : public LlmExecutor {
       absl::flat_hash_map<absl::string_view, TensorBuffer>& input_buffers,
       int start_timestep, int steps,
       RingBufferAttentionMaskMode local_mask_mode);
+
+  // Cached positional TensorBuffer bindings and LiteRtOptions for steady-state
+  // in-place decode steps, avoiding per-token flat_hash_map allocations,
+  // TensorBuffer refcount duplication, signature-name lookups, and run-options
+  // rebuilding on every decode step.
+  struct CachedDecodeExecution {
+    bool valid = false;
+    LitertState* state_ptr = nullptr;
+    int state_num_entries = -1;
+    int output_heads = -1;
+    bool residency_enabled = false;
+    size_t sig_index = 0;
+    int logits_output_slot = -1;
+    LiteRtTensorBuffer default_logits_handle = nullptr;
+    std::vector<TensorBuffer> owned_buffers;
+    std::vector<LiteRtTensorBuffer> c_inputs;
+    std::vector<LiteRtTensorBuffer> c_outputs;
+    litert::internal::LiteRtOptionsPtr c_run_options;
+
+    void Clear() {
+      valid = false;
+      state_ptr = nullptr;
+      c_inputs.clear();
+      c_outputs.clear();
+      owned_buffers.clear();
+      c_run_options.reset();
+    }
+  };
+  CachedDecodeExecution cached_decode_exec_;
 };
 
 // The static executor for the prefill-decode compiled model.
