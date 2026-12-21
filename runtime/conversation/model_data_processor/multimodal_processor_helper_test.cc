@@ -335,6 +335,40 @@ TEST_F(MultimodalProcessorHelperTest, ProcessImageVisualTokenBudgetInvalid) {
       testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST_F(MultimodalProcessorHelperTest,
+       ProcessImageVisualTokenBudgetOverflowRejected) {
+  std::string image_path = GetImageTestdataPath("apple.bmp");
+  const std::string prompt = "Here is <img>";
+  const json messages =
+      json::array({{{"role", "user"},
+                    {"content",
+                     {{{"type", "text"}, {"text", "Here is "}},
+                      {{"type", "image"}, {"path", image_path}}}}}});
+
+  MultimodalPromptProcessingConfig config = {
+      .delimiter_regex = "(<img>)",
+      .image_token_regex = "<img>",
+  };
+  ImagePreprocessParameter image_params;
+  image_params.SetPatchifyConfig(ImagePreprocessParameter::PatchifyConfig{
+      .patch_width = 20,
+      .patch_height = 20,
+      .max_num_patches = 2304,
+      .pooling_kernel_size = 2,
+  });
+
+  // Overflows signed 32-bit `budget * pooling^2` and `patches * patch_area *
+  // 3`.
+  for (int overflowing_budget : {1400000, 600000000}) {
+    EXPECT_THAT(
+        ProcessMultimodalPrompt(prompt, messages, image_preprocessor_.get(),
+                                audio_preprocessor_.get(), config, image_params,
+                                overflowing_budget),
+        testing::status::StatusIs(absl::StatusCode::kInvalidArgument))
+        << "budget=" << overflowing_budget;
+  }
+}
+
 TEST_F(MultimodalProcessorHelperTest, MissingPreprocessorForImage) {
   std::string image_path = GetImageTestdataPath("apple.bmp");
   const std::string prompt = "Here is <img>";

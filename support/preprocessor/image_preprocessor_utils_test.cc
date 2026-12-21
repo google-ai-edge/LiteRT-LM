@@ -995,6 +995,17 @@ TEST(ImagePreprocessorUtilsTest, PatchifyImageRowFillerErrorPaths) {
                          "Batch size and channels must be positive."));
   }
 
+  // Overflowing 3-channel model_patch_dim (37838 * 37838 * 3 > INT_MAX).
+  ImagePreprocessParameter overflow_param;
+  overflow_param.SetTargetDimensions({1, 37838, 37838, 3});
+  overflow_param.SetPatchifyConfig({.patch_width = 37838,
+                                    .patch_height = 37838,
+                                    .max_num_patches = 1,
+                                    .pooling_kernel_size = 1});
+  EXPECT_THAT(PatchifyImage(overflow_param, noop_filler),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("exceeds 32-bit int bounds")));
+
   EXPECT_FALSE(filler_called);
 }
 

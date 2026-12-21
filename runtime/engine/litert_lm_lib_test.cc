@@ -28,6 +28,7 @@
 #include <streambuf>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -54,6 +55,9 @@
 #include "runtime/components/prompt_template.h"
 #include "runtime/conversation/conversation.h"
 #include "runtime/conversation/io_types.h"
+#include "runtime/conversation/model_data_processor/gemma4_data_processor_config.h"
+#include "runtime/conversation/model_data_processor/generic_data_processor_config.h"
+#include "runtime/conversation/model_data_processor/qwen4_data_processor_config.h"
 #include "runtime/conversation/thinking_config.h"
 #include "runtime/engine/engine.h"
 #include "runtime/engine/engine_settings.h"
@@ -66,6 +70,7 @@
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/executor/ynnpack_mode.h"
 #include "runtime/proto/engine.pb.h"
+#include "runtime/proto/llm_model_type.pb.h"
 #include "runtime/proto/sampler_params.pb.h"
 #include "runtime/util/status_macros.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
@@ -2840,6 +2845,55 @@ TEST(LiteRtLmLibTest, RunLiteRtLm_EnableThinking) {
   settings.thinking_token_budget = -2;
   EXPECT_THAT(RunLiteRtLm(settings),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(BuildOptionalArgsTest, PopulatesVisualTokenBudgetForModelTypes) {
+  LiteRtLmSettings settings;
+  settings.visual_token_budget = 256;
+  settings.max_output_tokens = 128;
+
+  {
+    proto::LlmModelType model_type;
+    model_type.mutable_generic_model();
+    OptionalArgs args = BuildOptionalArgs(settings, model_type);
+    EXPECT_THAT(args.max_output_tokens, Optional(128));
+    ASSERT_TRUE(args.args.has_value());
+    ASSERT_TRUE(
+        std::holds_alternative<GenericDataProcessorArguments>(*args.args));
+    EXPECT_THAT(
+        std::get<GenericDataProcessorArguments>(*args.args).visual_token_budget,
+        Optional(256));
+  }
+  {
+    proto::LlmModelType model_type;
+    model_type.mutable_gemma4();
+    OptionalArgs args = BuildOptionalArgs(settings, model_type);
+    ASSERT_TRUE(args.args.has_value());
+    ASSERT_TRUE(
+        std::holds_alternative<Gemma4DataProcessorArguments>(*args.args));
+    EXPECT_THAT(
+        std::get<Gemma4DataProcessorArguments>(*args.args).visual_token_budget,
+        Optional(256));
+  }
+  {
+    proto::LlmModelType model_type;
+    model_type.mutable_qwen4();
+    OptionalArgs args = BuildOptionalArgs(settings, model_type);
+    ASSERT_TRUE(args.args.has_value());
+    ASSERT_TRUE(
+        std::holds_alternative<Qwen4DataProcessorArguments>(*args.args));
+    EXPECT_THAT(
+        std::get<Qwen4DataProcessorArguments>(*args.args).visual_token_budget,
+        Optional(256));
+  }
+  {
+    LiteRtLmSettings default_settings;
+    proto::LlmModelType model_type;
+    model_type.mutable_generic_model();
+    OptionalArgs args = BuildOptionalArgs(default_settings, model_type);
+    EXPECT_EQ(args.max_output_tokens, std::nullopt);
+    EXPECT_FALSE(args.args.has_value());
+  }
 }
 
 }  // namespace

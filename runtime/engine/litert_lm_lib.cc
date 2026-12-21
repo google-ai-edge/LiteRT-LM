@@ -75,6 +75,7 @@
 #include "runtime/conversation/end_of_turn.h"
 #include "runtime/conversation/io_types.h"
 #include "runtime/conversation/model_data_processor/gemma4_data_processor_config.h"
+#include "runtime/conversation/model_data_processor/generic_data_processor_config.h"
 #include "runtime/conversation/model_data_processor/qwen4_data_processor_config.h"
 #include "runtime/conversation/thinking_config.h"
 #include "runtime/engine/engine.h"
@@ -290,10 +291,8 @@ absl::StatusOr<std::unique_ptr<Constraint>> CreateRegexConstraint(
 
 }  // namespace
 
-absl::StatusOr<Message> RunSingleTurnConversation(
-    const json& content_list, const LiteRtLmSettings& settings,
-    litert::lm::Engine* engine, Conversation* conversation) {
-  std::stringstream captured_output;
+OptionalArgs BuildOptionalArgs(const LiteRtLmSettings& settings,
+                               const proto::LlmModelType& llm_model_type) {
   OptionalArgs optional_args;
   if (settings.repetition_penalty_config.enabled()) {
     optional_args.repetition_penalty_config =
@@ -309,16 +308,26 @@ absl::StatusOr<Message> RunSingleTurnConversation(
     optional_args.max_output_tokens = settings.max_output_tokens;
   }
   if (settings.visual_token_budget > 0) {
-    const auto& llm_model_type =
-        conversation->GetConfig().GetSessionConfig().GetLlmModelType();
     if (llm_model_type.has_gemma4()) {
       optional_args.args = Gemma4DataProcessorArguments{
           .visual_token_budget = settings.visual_token_budget};
     } else if (llm_model_type.has_qwen4()) {
       optional_args.args = Qwen4DataProcessorArguments{
           .visual_token_budget = settings.visual_token_budget};
+    } else if (llm_model_type.has_generic_model()) {
+      optional_args.args = GenericDataProcessorArguments{
+          .visual_token_budget = settings.visual_token_budget};
     }
   }
+  return optional_args;
+}
+
+absl::StatusOr<Message> RunSingleTurnConversation(
+    const json& content_list, const LiteRtLmSettings& settings,
+    litert::lm::Engine* engine, Conversation* conversation) {
+  std::stringstream captured_output;
+  OptionalArgs optional_args = BuildOptionalArgs(
+      settings, conversation->GetConfig().GetSessionConfig().GetLlmModelType());
 
   auto send_message = [&](const json& content, OptionalArgs args,
                           bool allow_printing) -> absl::StatusOr<Message> {
@@ -419,31 +428,9 @@ absl::Status RunMultiTurnConversation(const LiteRtLmSettings& settings,
     if (content_list.empty()) {
       continue;
     }
-    OptionalArgs optional_args;
-    if (settings.repetition_penalty_config.enabled()) {
-      optional_args.repetition_penalty_config =
-          settings.repetition_penalty_config;
-    }
-    if (settings.no_repeat_ngram_config.enabled()) {
-      optional_args.no_repeat_ngram_config = settings.no_repeat_ngram_config;
-    }
-    if (settings.suppress_tokens_config.enabled()) {
-      optional_args.suppress_tokens_config = settings.suppress_tokens_config;
-    }
-    if (settings.max_output_tokens > 0) {
-      optional_args.max_output_tokens = settings.max_output_tokens;
-    }
-    if (settings.visual_token_budget > 0) {
-      const auto& llm_model_type =
-          conversation->GetConfig().GetSessionConfig().GetLlmModelType();
-      if (llm_model_type.has_gemma4()) {
-        optional_args.args = Gemma4DataProcessorArguments{
-            .visual_token_budget = settings.visual_token_budget};
-      } else if (llm_model_type.has_qwen4()) {
-        optional_args.args = Qwen4DataProcessorArguments{
-            .visual_token_budget = settings.visual_token_budget};
-      }
-    }
+    OptionalArgs optional_args = BuildOptionalArgs(
+        settings,
+        conversation->GetConfig().GetSessionConfig().GetLlmModelType());
 
     if (settings.async) {
       auto callback_state = std::make_shared<AsyncMessageCallbackState>();

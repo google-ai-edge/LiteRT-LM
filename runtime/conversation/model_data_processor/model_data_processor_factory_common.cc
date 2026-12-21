@@ -14,8 +14,11 @@
 
 #include "runtime/conversation/model_data_processor/model_data_processor_factory_common.h"
 
+#include <cmath>
+#include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -38,6 +41,109 @@
 #include "support/preprocessor/image_preprocessor.h"
 
 namespace litert::lm {
+
+namespace {
+
+absl::Status ValidatePatchifyParams(int patch_width, int patch_height,
+                                    int max_num_patches,
+                                    int pooling_kernel_size) {
+  if (patch_width <= 0 || patch_height <= 0 || max_num_patches <= 0 ||
+      pooling_kernel_size <= 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Invalid patchify config: patch_width=", patch_width,
+        ", patch_height=", patch_height, ", max_num_patches=", max_num_patches,
+        ", pooling_kernel_size=", pooling_kernel_size,
+        " (all must be positive)."));
+  }
+  constexpr int kMaxInt = std::numeric_limits<int>::max();
+  constexpr int kMaxRgbChannels = 3;
+  if (pooling_kernel_size > kMaxInt / pooling_kernel_size ||
+      patch_width > kMaxInt / pooling_kernel_size ||
+      patch_height > kMaxInt / pooling_kernel_size ||
+      patch_width > kMaxInt / patch_height ||
+      patch_width * patch_height >
+          (kMaxInt / kMaxRgbChannels) / max_num_patches) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Patchify config exceeds 32-bit int bounds: patch_width=", patch_width,
+        ", patch_height=", patch_height, ", max_num_patches=", max_num_patches,
+        ", pooling_kernel_size=", pooling_kernel_size, "."));
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<std::optional<ImagePreprocessParameter::PatchifyConfig>>
+ParseGenericPatchifyConfig(const proto::GenericModel& generic_model) {
+  if (!generic_model.has_patch_width() && !generic_model.has_patch_height() &&
+      !generic_model.has_max_num_patches() &&
+      !generic_model.has_pooling_kernel_size()) {
+    return std::nullopt;
+  }
+  const int patch_width = generic_model.patch_width();
+  const int patch_height = generic_model.patch_height();
+  const int max_num_patches = generic_model.max_num_patches();
+  const int pooling_kernel_size = generic_model.has_pooling_kernel_size()
+                                      ? generic_model.pooling_kernel_size()
+                                      : 1;
+  ABSL_RETURN_IF_ERROR(ValidatePatchifyParams(
+      patch_width, patch_height, max_num_patches, pooling_kernel_size));
+  return ImagePreprocessParameter::PatchifyConfig{
+      .patch_width = patch_width,
+      .patch_height = patch_height,
+      .max_num_patches = max_num_patches,
+      .pooling_kernel_size = pooling_kernel_size,
+      .emit_positions = generic_model.has_emit_positions()
+                            ? generic_model.emit_positions()
+                            : true,
+      .merge_patches = generic_model.merge_patches(),
+  };
+}
+
+absl::StatusOr<ImagePreprocessParameter::NormalizationConfig>
+ParseNormalizationConfig(const proto::NormalizationConfig& proto_config) {
+  ImagePreprocessParameter::NormalizationConfig norm_config;
+  if (proto_config.mean_size() == 0) {
+    norm_config.mean = {0.0f, 0.0f, 0.0f};
+  } else if (proto_config.mean_size() == 3) {
+    norm_config.mean.assign(proto_config.mean().begin(),
+                            proto_config.mean().end());
+  } else {
+    return absl::InvalidArgumentError(
+        absl::StrCat("NormalizationConfig mean must have 3 channels, got ",
+                     proto_config.mean_size(), "."));
+  }
+  if (proto_config.std_size() == 0) {
+    norm_config.std = {1.0f, 1.0f, 1.0f};
+  } else if (proto_config.std_size() == 3) {
+    norm_config.std.assign(proto_config.std().begin(),
+                           proto_config.std().end());
+  } else {
+    return absl::InvalidArgumentError(
+        absl::StrCat("NormalizationConfig std must have 3 channels, got ",
+                     proto_config.std_size(), "."));
+  }
+  norm_config.rescale_factor = proto_config.has_rescale_factor()
+                                   ? proto_config.rescale_factor()
+                                   : (1.0f / 255.0f);
+  if (!std::isfinite(norm_config.rescale_factor)) {
+    return absl::InvalidArgumentError(
+        "NormalizationConfig rescale_factor must be finite.");
+  }
+  for (float m : norm_config.mean) {
+    if (!std::isfinite(m)) {
+      return absl::InvalidArgumentError(
+          "NormalizationConfig mean values must be finite.");
+    }
+  }
+  for (float s : norm_config.std) {
+    if (!std::isfinite(s) || s == 0.0f) {
+      return absl::InvalidArgumentError(
+          "NormalizationConfig std values must be finite and non-zero.");
+    }
+  }
+  return norm_config;
+}
+
+}  // namespace
 
 absl::StatusOr<std::string> GetTokenString(
     const proto::TokenUnion& token_union) {
@@ -182,6 +288,9 @@ absl::StatusOr<DataProcessorConfig> CreateGemma4DataProcessorConfig(
   if (gemma4.merge_patches() != default_gemma4.merge_patches()) {
     config.merge_patches = gemma4.merge_patches();
   }
+  ABSL_RETURN_IF_ERROR(ValidatePatchifyParams(
+      config.patch_width, config.patch_height, config.max_num_patches,
+      config.pooling_kernel_size));
   if (gemma4.skip_mel_spectrogram_extraction() !=
       default_gemma4.skip_mel_spectrogram_extraction()) {
     config.skip_mel_spectrogram_extraction =
@@ -229,6 +338,9 @@ absl::StatusOr<DataProcessorConfig> CreateQwen4DataProcessorConfig(
   if (qwen4.has_pooling_kernel_size()) {
     config.pooling_kernel_size = qwen4.pooling_kernel_size();
   }
+  ABSL_RETURN_IF_ERROR(ValidatePatchifyParams(
+      config.patch_width, config.patch_height, config.max_num_patches,
+      config.pooling_kernel_size));
   if (qwen4.has_temporal_patch_size()) {
     if (qwen4.temporal_patch_size() != 1 && qwen4.temporal_patch_size() != 2) {
       return absl::InvalidArgumentError(
@@ -294,19 +406,25 @@ absl::StatusOr<DataProcessorConfig> CreateGenericDataProcessorConfig(
     if (generic_model.has_image_tensor_width()) {
       width = generic_model.image_tensor_width();
     }
-    multi_config.image_preprocess_parameter.SetTargetDimensions(
-        Dimensions({1, height, width, 3}));
+    if (height > 0 && width > 0) {
+      multi_config.image_preprocess_parameter.SetTargetDimensions(
+          Dimensions({1, height, width, 3}));
+    }
 
-    if (generic_model.has_patch_width() || generic_model.has_patch_height() ||
-        generic_model.has_max_num_patches() ||
-        generic_model.has_pooling_kernel_size()) {
+    ABSL_ASSIGN_OR_RETURN(
+        std::optional<ImagePreprocessParameter::PatchifyConfig> patchify_config,
+        ParseGenericPatchifyConfig(generic_model));
+    if (patchify_config.has_value()) {
       multi_config.image_preprocess_parameter.SetPatchifyConfig(
-          ImagePreprocessParameter::PatchifyConfig{
-              .patch_width = generic_model.patch_width(),
-              .patch_height = generic_model.patch_height(),
-              .max_num_patches = generic_model.max_num_patches(),
-              .pooling_kernel_size = generic_model.pooling_kernel_size(),
-          });
+          *patchify_config);
+    }
+
+    if (generic_model.has_normalization_config()) {
+      ABSL_ASSIGN_OR_RETURN(
+          ImagePreprocessParameter::NormalizationConfig norm_config,
+          ParseNormalizationConfig(generic_model.normalization_config()));
+      multi_config.image_preprocess_parameter.SetNormalizationConfig(
+          std::move(norm_config));
     }
 
     if (generic_model.has_start_of_image_token()) {

@@ -19,6 +19,25 @@ sampler_params {
 max_num_tokens: 4096
 llm_model_type {
   generic_model {
+    image_enabled: true
+    delimiter_regex: "(<\\|unused_200054\\|>)"
+    image_token_regex: "(<\\|unused_200054\\|>)"
+    patch_width: 20
+    patch_height: 20
+    max_num_patches: 2304
+    pooling_kernel_size: 2
+    emit_positions: true
+    merge_patches: true
+    normalization_config {
+      mean: 0.5
+      mean: 0.5
+      mean: 0.5
+      std: 0.5
+      std: 0.5
+      std: 0.5
+      rescale_factor: 0.00392156862745098
+    }
+    add_image_end: false
   }
 }
 supports_thinking: true

@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -256,31 +257,52 @@ absl::StatusOr<std::vector<InputData>> ProcessMultimodalPrompt(
     }
     img_params = *options.image_params;
     if (options.image_params->GetPatchifyConfig().has_value()) {
-      int max_num_patches =
-          options.image_params->GetPatchifyConfig()->max_num_patches;
+      const ImagePreprocessParameter::PatchifyConfig& base_patchify =
+          *options.image_params->GetPatchifyConfig();
+      int max_num_patches = base_patchify.max_num_patches;
       if (options.visual_token_budget.has_value()) {
         int budget = options.visual_token_budget.value();
         if (budget <= 0) {
           return absl::InvalidArgumentError(
               "Visual token budget must be positive.");
         }
+        if (base_patchify.pooling_kernel_size <= 0 ||
+            base_patchify.patch_width <= 0 || base_patchify.patch_height <= 0) {
+          return absl::InvalidArgumentError(
+              "Patchify config dimensions must be positive.");
+        }
+        constexpr int kMaxRgbChannels = 3;
+        constexpr int kMaxInt = std::numeric_limits<int>::max();
+        const int64_t patch_area =
+            static_cast<int64_t>(base_patchify.patch_width) *
+            base_patchify.patch_height;
+        if (patch_area > kMaxInt / kMaxRgbChannels) {
+          return absl::InvalidArgumentError(
+              "Patchify patch dimensions exceed 32-bit int bounds.");
+        }
+        const int64_t max_safe_patches =
+            (kMaxInt / kMaxRgbChannels) / patch_area;
+        const int64_t patches_per_token =
+            static_cast<int64_t>(base_patchify.pooling_kernel_size) *
+            base_patchify.pooling_kernel_size;
+        const int64_t max_safe_budget = max_safe_patches / patches_per_token;
+        if (budget > max_safe_budget) {
+          return absl::InvalidArgumentError(
+              absl::StrCat("Visual token budget (", budget,
+                           ") exceeds maximum supported visual token budget (",
+                           max_safe_budget, ")."));
+        }
         // Overwrite the max_num_patches if the visual token budget is provided.
         max_num_patches =
-            budget *
-            options.image_params->GetPatchifyConfig()->pooling_kernel_size *
-            options.image_params->GetPatchifyConfig()->pooling_kernel_size;
+            static_cast<int>(static_cast<int64_t>(budget) * patches_per_token);
       }
       img_params.SetPatchifyConfig(ImagePreprocessParameter::PatchifyConfig{
-          .patch_width = options.image_params->GetPatchifyConfig()->patch_width,
-          .patch_height =
-              options.image_params->GetPatchifyConfig()->patch_height,
+          .patch_width = base_patchify.patch_width,
+          .patch_height = base_patchify.patch_height,
           .max_num_patches = max_num_patches,
-          .pooling_kernel_size =
-              options.image_params->GetPatchifyConfig()->pooling_kernel_size,
-          .emit_positions =
-              options.image_params->GetPatchifyConfig()->emit_positions,
-          .merge_patches =
-              options.image_params->GetPatchifyConfig()->merge_patches});
+          .pooling_kernel_size = base_patchify.pooling_kernel_size,
+          .emit_positions = base_patchify.emit_positions,
+          .merge_patches = base_patchify.merge_patches});
     }
     img_params.SetDryRun(options.dry_run);
   }

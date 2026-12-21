@@ -360,6 +360,43 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "model_metadata_pbtext_test",
+    srcs = ["model_metadata_pbtext_test.cc"],
+    data = [
+        "//models/gemma4:LlmMetadataProto.pbtext",
+        "//models/granite4_2:LlmMetadataProto.pbtext",
+        "//models/inkling2:LlmMetadataProto.pbtext",
+        "//models/lfm2:LlmMetadataProto.pbtext",
+        "//models/minicpm5:LlmMetadataProto.pbtext",
+        "//models/prem_1b_sql:LlmMetadataProto.pbtext",
+        "//models/qwen2_5:LlmMetadataProto.pbtext",
+        "//models/qwen3:LlmMetadataProto.pbtext",
+        "//models/qwen3_5:LlmMetadataProto.pbtext",
+        "//models/qwen4:LlmMetadataProto.pbtext",
+    ],
+    tags = [
+        "noandroid",
+        "noios",
+        "nomacos",
+        "nowindows",
+    ],
+    deps = [
+        ":config_registry",
+        ":generic_data_processor_config",
+        ":model_data_processor_factory",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "//runtime/conversation:io_types",
+        "//runtime/proto:llm_metadata_cc_proto",
+        "//runtime/util:test_utils",
+        "@com_google_protobuf//:protobuf",
+    ],
+)
+
 cc_library(
     name = "generic_data_processor",
     srcs = ["generic_data_processor.cc"],

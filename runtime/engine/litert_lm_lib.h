@@ -48,6 +48,7 @@
 #include "runtime/engine/io_types.h"
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/executor/ynnpack_mode.h"
+#include "runtime/proto/llm_model_type.pb.h"
 
 namespace litert {
 namespace lm {
@@ -339,6 +340,10 @@ SessionConfig CreateSessionConfig(const LiteRtLmSettings& settings);
 absl::StatusOr<std::optional<ThinkingConfig>> ResolveThinkingConfig(
     const LiteRtLmSettings& settings);
 
+// Builds OptionalArgs for Conversation::SendMessage from settings and model
+// type (including per-model visual_token_budget arguments).
+OptionalArgs BuildOptionalArgs(const LiteRtLmSettings& settings,
+                               const proto::LlmModelType& llm_model_type);
 // Runs a single Conversation turn, optionally appending
 // `settings.benchmark_append_chunks` user chunks (`has_pending_message = true`)
 // before closing the turn and decoding once.

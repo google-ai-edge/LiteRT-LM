@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <filesystem>  // NOLINT
+#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -281,6 +282,221 @@ TEST_F(ModelDataProcessorFactoryTest,
 
   ASSERT_OK_AND_ASSIGN(auto processor, CreateModelDataProcessor(config));
   EXPECT_NE(processor, nullptr);
+}
+
+TEST_F(ModelDataProcessorFactoryTest,
+       CreateGenericModelDataProcessorPatchifyAndNormalization) {
+  proto::LlmModelType llm_model_type;
+  auto* generic_model = llm_model_type.mutable_generic_model();
+  generic_model->set_image_enabled(true);
+  generic_model->set_delimiter_regex(R"((<\|unused_200054\|>))");
+  generic_model->set_image_token_regex(R"((<\|unused_200054\|>))");
+  generic_model->set_patch_width(20);
+  generic_model->set_patch_height(20);
+  generic_model->set_max_num_patches(2304);
+  generic_model->set_pooling_kernel_size(2);
+  generic_model->set_merge_patches(true);
+  auto* norm_proto = generic_model->mutable_normalization_config();
+  for (int i = 0; i < 3; ++i) {
+    norm_proto->add_mean(0.5f);
+    norm_proto->add_std(0.5f);
+  }
+  norm_proto->set_rescale_factor(1.0f / 255.0f);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto config, CreateDataProcessorConfigFromLlmModelType(llm_model_type));
+  ASSERT_TRUE(std::holds_alternative<GenericDataProcessorConfig>(config));
+
+  const auto& generic_config = std::get<GenericDataProcessorConfig>(config);
+  ASSERT_TRUE(generic_config.multimodal.has_value());
+  const auto& img_params =
+      generic_config.multimodal->image_preprocess_parameter;
+  // Unset image_tensor_height/width must leave TargetDimensions empty so
+  // aspect-ratio-preserving patchify resize runs.
+  EXPECT_TRUE(img_params.GetTargetDimensions().empty());
+
+  ASSERT_TRUE(img_params.GetPatchifyConfig().has_value());
+  const auto& patchify = *img_params.GetPatchifyConfig();
+  EXPECT_EQ(patchify.patch_width, 20);
+  EXPECT_EQ(patchify.patch_height, 20);
+  EXPECT_EQ(patchify.max_num_patches, 2304);
+  EXPECT_EQ(patchify.pooling_kernel_size, 2);
+  // Defaults to true when emit_positions is unset.
+  EXPECT_TRUE(patchify.emit_positions);
+  EXPECT_TRUE(patchify.merge_patches);
+
+  ASSERT_TRUE(img_params.GetNormalizationConfig().has_value());
+  const auto& norm = *img_params.GetNormalizationConfig();
+  EXPECT_THAT(norm.mean, testing::ElementsAre(0.5f, 0.5f, 0.5f));
+  EXPECT_THAT(norm.std, testing::ElementsAre(0.5f, 0.5f, 0.5f));
+  EXPECT_FLOAT_EQ(norm.rescale_factor, 1.0f / 255.0f);
+
+  // Explicit emit_positions=false is respected.
+  generic_model->set_emit_positions(false);
+  ASSERT_OK_AND_ASSIGN(
+      auto config_no_pos,
+      CreateDataProcessorConfigFromLlmModelType(llm_model_type));
+  const auto& generic_no_pos =
+      std::get<GenericDataProcessorConfig>(config_no_pos);
+  ASSERT_TRUE(generic_no_pos.multimodal.has_value());
+  ASSERT_TRUE(generic_no_pos.multimodal->image_preprocess_parameter
+                  .GetPatchifyConfig()
+                  .has_value());
+  EXPECT_FALSE(generic_no_pos.multimodal->image_preprocess_parameter
+                   .GetPatchifyConfig()
+                   ->emit_positions);
+}
+
+TEST_F(ModelDataProcessorFactoryTest,
+       GenericModelPatchifyAndNormalizationValidation) {
+  auto make_valid = []() {
+    proto::LlmModelType llm_model_type;
+    auto* gm = llm_model_type.mutable_generic_model();
+    gm->set_image_enabled(true);
+    gm->set_patch_width(16);
+    gm->set_patch_height(16);
+    gm->set_max_num_patches(256);
+    return llm_model_type;
+  };
+
+  // Unset pooling_kernel_size defaults to 1.
+  {
+    auto model_type = make_valid();
+    ASSERT_OK_AND_ASSIGN(auto config,
+                         CreateDataProcessorConfigFromLlmModelType(model_type));
+    const auto& gm_cfg = std::get<GenericDataProcessorConfig>(config);
+    ASSERT_TRUE(gm_cfg.multimodal.has_value());
+    ASSERT_TRUE(
+        gm_cfg.multimodal->image_preprocess_parameter.GetPatchifyConfig()
+            .has_value());
+    EXPECT_EQ(gm_cfg.multimodal->image_preprocess_parameter.GetPatchifyConfig()
+                  ->pooling_kernel_size,
+              1);
+  }
+
+  // Non-positive patchify parameters are rejected.
+  {
+    auto model_type = make_valid();
+    model_type.mutable_generic_model()->set_pooling_kernel_size(0);
+    EXPECT_THAT(CreateDataProcessorConfigFromLlmModelType(model_type),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    auto model_type = make_valid();
+    model_type.mutable_generic_model()->set_max_num_patches(-1);
+    EXPECT_THAT(CreateDataProcessorConfigFromLlmModelType(model_type),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    auto model_type = make_valid();
+    model_type.mutable_generic_model()->set_patch_width(0);
+    EXPECT_THAT(CreateDataProcessorConfigFromLlmModelType(model_type),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Overflowing patchify parameters are rejected.
+  {
+    auto model_type = make_valid();
+    model_type.mutable_generic_model()->set_pooling_kernel_size(65536);
+    EXPECT_THAT(CreateDataProcessorConfigFromLlmModelType(model_type),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    auto model_type = make_valid();
+    auto* gm = model_type.mutable_generic_model();
+    gm->set_patch_width(50000);
+    gm->set_patch_height(50000);
+    EXPECT_THAT(CreateDataProcessorConfigFromLlmModelType(model_type),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  // Overflowing 3-channel model_patch_dim (37838 * 37838 * 3 > INT_MAX) is
+  // rejected even when patch_width * patch_height <= INT_MAX.
+  {
+    auto model_type = make_valid();
+    auto* gm = model_type.mutable_generic_model();
+    gm->set_patch_width(37838);
+    gm->set_patch_height(37838);
+    gm->set_max_num_patches(1);
+    gm->set_pooling_kernel_size(1);
+    EXPECT_THAT(CreateDataProcessorConfigFromLlmModelType(model_type),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    auto model_type = make_valid();
+    auto* gm = model_type.mutable_generic_model();
+    gm->set_patch_width(18919);
+    gm->set_patch_height(18919);
+    gm->set_max_num_patches(4);
+    gm->set_pooling_kernel_size(2);
+    gm->set_merge_patches(true);
+    EXPECT_THAT(CreateDataProcessorConfigFromLlmModelType(model_type),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Partial normalization config fills neutral 3-channel defaults.
+  {
+    auto model_type = make_valid();
+    model_type.mutable_generic_model()
+        ->mutable_normalization_config()
+        ->set_rescale_factor(1.0f / 255.0f);
+    ASSERT_OK_AND_ASSIGN(auto config,
+                         CreateDataProcessorConfigFromLlmModelType(model_type));
+    const auto& gm_cfg = std::get<GenericDataProcessorConfig>(config);
+    ASSERT_TRUE(gm_cfg.multimodal.has_value());
+    ASSERT_TRUE(
+        gm_cfg.multimodal->image_preprocess_parameter.GetNormalizationConfig()
+            .has_value());
+    const auto& norm =
+        *gm_cfg.multimodal->image_preprocess_parameter.GetNormalizationConfig();
+    EXPECT_THAT(norm.mean, testing::ElementsAre(0.0f, 0.0f, 0.0f));
+    EXPECT_THAT(norm.std, testing::ElementsAre(1.0f, 1.0f, 1.0f));
+    EXPECT_FLOAT_EQ(norm.rescale_factor, 1.0f / 255.0f);
+  }
+
+  // Wrong channel counts, zero std, and non-finite values are rejected.
+  {
+    auto model_type = make_valid();
+    model_type.mutable_generic_model()
+        ->mutable_normalization_config()
+        ->add_mean(0.5f);
+    EXPECT_THAT(CreateDataProcessorConfigFromLlmModelType(model_type),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    auto model_type = make_valid();
+    model_type.mutable_generic_model()->mutable_normalization_config()->add_std(
+        1.0f);
+    EXPECT_THAT(CreateDataProcessorConfigFromLlmModelType(model_type),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    auto model_type = make_valid();
+    auto* norm =
+        model_type.mutable_generic_model()->mutable_normalization_config();
+    norm->add_std(1.0f);
+    norm->add_std(0.0f);
+    norm->add_std(1.0f);
+    EXPECT_THAT(CreateDataProcessorConfigFromLlmModelType(model_type),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    auto model_type = make_valid();
+    model_type.mutable_generic_model()
+        ->mutable_normalization_config()
+        ->set_rescale_factor(std::numeric_limits<float>::infinity());
+    EXPECT_THAT(CreateDataProcessorConfigFromLlmModelType(model_type),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    auto model_type = make_valid();
+    auto* norm =
+        model_type.mutable_generic_model()->mutable_normalization_config();
+    norm->add_mean(std::numeric_limits<float>::quiet_NaN());
+    norm->add_mean(0.0f);
+    norm->add_mean(0.0f);
+    EXPECT_THAT(CreateDataProcessorConfigFromLlmModelType(model_type),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
 }
 
 TEST_F(ModelDataProcessorFactoryTest, CreateGemma3DataProcessor) {

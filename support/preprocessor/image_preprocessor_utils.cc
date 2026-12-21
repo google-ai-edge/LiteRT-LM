@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -130,6 +131,13 @@ absl::StatusOr<PatchGrid> ComputePatchGrid(
   const int effective_kernel_size =
       merge_patches ? patchify_config.pooling_kernel_size : 1;
 
+  constexpr int kMaxInt = std::numeric_limits<int>::max();
+  if (patch_height > kMaxInt / effective_kernel_size ||
+      patch_width > kMaxInt / effective_kernel_size) {
+    return absl::InvalidArgumentError(
+        "Model patch dimensions exceed 32-bit int bounds.");
+  }
+
   PatchGrid grid;
   grid.model_patch_height = patch_height * effective_kernel_size;
   grid.model_patch_width = patch_width * effective_kernel_size;
@@ -141,12 +149,17 @@ absl::StatusOr<PatchGrid> ComputePatchGrid(
   grid.num_patches_h = height / grid.model_patch_height;
   grid.num_patches_w = width / grid.model_patch_width;
 
-  const int num_sub_patches = (height / patch_height) * (width / patch_width);
+  const int64_t num_sub_patches =
+      static_cast<int64_t>(height / patch_height) * (width / patch_width);
   if (patchify_config.max_num_patches > 0 &&
       num_sub_patches > patchify_config.max_num_patches) {
     return absl::InvalidArgumentError(absl::StrCat(
         "Number of patches (", num_sub_patches, ") exceeds max_num_patches (",
         patchify_config.max_num_patches, ")."));
+  }
+  if (static_cast<int64_t>(grid.num_patches_h) * grid.num_patches_w > kMaxInt) {
+    return absl::InvalidArgumentError(
+        "Number of model patches exceeds 32-bit int bounds.");
   }
   return grid;
 }
@@ -213,6 +226,12 @@ absl::StatusOr<InputImage> PatchifyImageImpl(
   const int num_model_patches = grid.NumPatches();
   const int model_patch_height = grid.model_patch_height;
   const int model_patch_width = grid.model_patch_width;
+  constexpr int kMaxInt = std::numeric_limits<int>::max();
+  if (model_patch_height > kMaxInt / model_patch_width ||
+      model_patch_height * model_patch_width > kMaxInt / channels) {
+    return absl::InvalidArgumentError(
+        "Model patch feature dimension exceeds 32-bit int bounds.");
+  }
   const int model_patch_dim = model_patch_height * model_patch_width * channels;
 
   LITERT_ASSIGN_OR_RETURN(
@@ -233,14 +252,16 @@ absl::StatusOr<InputImage> PatchifyImageImpl(
     for (int b = 0; b < batch_size; ++b) {
       for (int mh = 0; mh < grid.num_patches_h; ++mh) {
         for (int mw = 0; mw < grid.num_patches_w; ++mw) {
-          int model_patch_idx = mh * grid.num_patches_w + mw;
-          int global_patch_idx = b * num_model_patches + model_patch_idx;
+          const size_t model_patch_idx =
+              static_cast<size_t>(mh) * grid.num_patches_w + mw;
+          const size_t global_patch_idx =
+              static_cast<size_t>(b) * num_model_patches + model_patch_idx;
 
           for (int ph = 0; ph < model_patch_height; ++ph) {
             int src_h = mh * model_patch_height + ph;
             int src_w = mw * model_patch_width;
             size_t dest_idx =
-                static_cast<size_t>(global_patch_idx) * model_patch_dim +
+                global_patch_idx * model_patch_dim +
                 static_cast<size_t>(ph) * model_patch_width * channels;
             fill_row(b, src_h, src_w, model_patch_width, channels,
                      patches_ptr + dest_idx);
@@ -271,8 +292,10 @@ absl::StatusOr<InputImage> PatchifyImageImpl(
       for (int b = 0; b < batch_size; ++b) {
         for (int mh = 0; mh < grid.num_patches_h; ++mh) {
           for (int mw = 0; mw < grid.num_patches_w; ++mw) {
-            int model_patch_idx = mh * grid.num_patches_w + mw;
-            int global_patch_idx = b * num_model_patches + model_patch_idx;
+            const size_t model_patch_idx =
+                static_cast<size_t>(mh) * grid.num_patches_w + mw;
+            const size_t global_patch_idx =
+                static_cast<size_t>(b) * num_model_patches + model_patch_idx;
             positions_ptr[global_patch_idx * 2 + 0] = mw;
             positions_ptr[global_patch_idx * 2 + 1] = mh;
           }
@@ -327,7 +350,7 @@ absl::StatusOr<InputImage> CreatePatchPositionsImage(
       auto positions_buffer,
       ::litert::TensorBuffer::CreateManagedHostMemory(
           MakeRankedTensorType<int32_t>({1, num_patches, 2}),
-          num_patches * 2 * sizeof(int32_t)));
+          static_cast<size_t>(num_patches) * 2 * sizeof(int32_t)));
   tensor_map.insert_or_assign("positions_xy", std::move(positions_buffer));
   return InputImage(std::move(tensor_map));
 }

@@ -195,6 +195,86 @@ TEST(GenericDataProcessorTest, ToInputDataVectorMultimodal) {
                                       HasInputText(&expected_rest)));
 }
 
+TEST(GenericDataProcessorTest, ToInputDataVectorPatchifyMergedAndNormalized) {
+  std::string image_path = GetImageTestdataPath("apple.bmp");
+
+  ImagePreprocessParameter image_preprocess_parameter;
+  image_preprocess_parameter.SetPatchifyConfig(
+      ImagePreprocessParameter::PatchifyConfig{
+          .patch_width = 20,
+          .patch_height = 20,
+          .max_num_patches = 1024,
+          .pooling_kernel_size = 2,
+          .emit_positions = true,
+          .merge_patches = true,
+      });
+  image_preprocess_parameter.SetNormalizationConfig(
+      ImagePreprocessParameter::NormalizationConfig{
+          .mean = {0.5f, 0.5f, 0.5f},
+          .std = {0.5f, 0.5f, 0.5f},
+          .rescale_factor = 1.0f / 255.0f,
+      });
+
+  GenericDataProcessorConfig config = {
+      .multimodal = MultimodalConfig{
+          .image_enabled = true,
+          .image_preprocess_parameter = std::move(image_preprocess_parameter),
+          .processing_config = MultimodalPromptProcessingConfig{
+              .delimiter_regex = R"((<\|unused_200054\|>))",
+              .image_token_regex = R"((<\|unused_200054\|>))",
+              .add_image_end = false,
+          }}};
+
+  ASSERT_OK_AND_ASSIGN(auto processor, GenericDataProcessor::Create(config));
+
+  const std::string prompt =
+      "<|message_user|><|content_image|><|unused_200054|><|end_message|>"
+      "<|message_user|><|content_text|>Describe this<|end_message|>";
+  const json messages = json::array({
+      {{"role", "user"},
+       {"content",
+        {{{"type", "image"}, {"path", image_path}},
+         {{"type", "text"}, {"text", "Describe this"}}}}}
+  });
+
+  ASSERT_OK_AND_ASSIGN(
+      const std::vector<InputData> input_data,
+      processor->ToInputDataVector(prompt, messages, {}));
+  ASSERT_EQ(input_data.size(), 3);
+  ASSERT_TRUE(std::holds_alternative<InputText>(input_data[0]));
+  ASSERT_OK_AND_ASSIGN(const absl::string_view prefix_text,
+                       std::get<InputText>(input_data[0]).GetRawTextString());
+  EXPECT_EQ(prefix_text, "<|message_user|><|content_image|>");
+  ASSERT_TRUE(std::holds_alternative<InputImage>(input_data[1]));
+  const auto& processed_img = std::get<InputImage>(input_data[1]);
+  ASSERT_OK_AND_ASSIGN(const auto* tensor_map,
+                       processed_img.GetPreprocessedImageTensorMap());
+  ASSERT_TRUE(tensor_map->contains("images"));
+  ASSERT_TRUE(tensor_map->contains("positions_xy"));
+  auto images_type = tensor_map->at("images").TensorType();
+  ASSERT_TRUE(images_type.HasValue());
+  auto pos_type = tensor_map->at("positions_xy").TensorType();
+  ASSERT_TRUE(pos_type.HasValue());
+  const auto& img_dims = images_type->Layout().Dimensions();
+  const auto& pos_dims = pos_type->Layout().Dimensions();
+  ASSERT_EQ(img_dims.size(), 3);
+  EXPECT_EQ(img_dims[0], 1);
+  EXPECT_GT(img_dims[1], 0);
+  EXPECT_LE(img_dims[1], 256);  // max_num_patches / 4
+  EXPECT_EQ(img_dims[2], 40 * 40 * 3);
+  ASSERT_EQ(pos_dims.size(), 3);
+  EXPECT_EQ(pos_dims[0], 1);
+  EXPECT_EQ(pos_dims[1], img_dims[1]);
+  EXPECT_EQ(pos_dims[2], 2);
+
+  ASSERT_TRUE(std::holds_alternative<InputText>(input_data[2]));
+  ASSERT_OK_AND_ASSIGN(const absl::string_view suffix_text,
+                       std::get<InputText>(input_data[2]).GetRawTextString());
+  EXPECT_EQ(suffix_text,
+            "<|end_message|><|message_user|><|content_text|>Describe "
+            "this<|end_message|>");
+}
+
 TEST(GenericDataProcessorTest, CloneStateMultimodal) {
   auto audio_config = AudioPreprocessorConfig::Create(
       /*sample_rate_hz=*/16000,

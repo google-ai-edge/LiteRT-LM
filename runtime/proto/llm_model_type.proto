@@ -39,7 +39,24 @@ message LlmModelType {
   reserved 6, 10;
 }
 
-// The default model type for the generic model.
+// Reusable per-channel image normalization configuration:
+// `float_val = (pixel * rescale_factor - mean) / std`.
+message NormalizationConfig {
+  // Per-channel mean values (length 3 for RGB). Defaults to [0, 0, 0] if empty.
+  repeated float mean = 1;
+  // Per-channel std values (length 3 for RGB; finite and non-zero). Defaults to
+  // [1, 1, 1] if empty.
+  repeated float std = 2;
+  // Scalar multiplier applied to raw uint8 pixel values before subtracting
+  // `mean`. Defaults to 1/255 if unset.
+  optional float rescale_factor = 3;
+}
+
+// The default model type for generic models configured via reusable
+// preprocessor and formatting primitives (fixed resize, patchify,
+// normalization, audio Mel spectrogram, and boundary tokens). Models requiring
+// custom C++ control flow or non-standard tensor layouts should define a
+// dedicated `LlmModelType` entry.
 message GenericModel {
   reserved 1, 2;
 
@@ -81,6 +98,15 @@ message GenericModel {
   // The pooling kernel size that the image preprocessor should use for
   // patchifying the image.
   optional int32 pooling_kernel_size = 13;
+  // Whether to emit the per-patch `positions_xy` tensor when patchifying.
+  // Defaults to true when unset and patchify is enabled.
+  optional bool emit_positions = 42;
+  // Whether to perform 2-stage sub-patch merging (`pooling_kernel_size` x
+  // `pooling_kernel_size`) in the image preprocessor. Defaults to false.
+  optional bool merge_patches = 43;
+
+  // Optional per-channel image normalization parameters.
+  optional NormalizationConfig normalization_config = 44;
 
   // Image formatting
   // The start of image token indicates the start of image in the prompt.
