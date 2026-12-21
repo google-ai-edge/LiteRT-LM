@@ -129,9 +129,11 @@ using LogitsQuantizationParams =
 constexpr absl::string_view kv_cache_k_root_name = kKvCacheKRootName;
 constexpr absl::string_view kv_cache_v_root_name = kKvCacheVRootName;
 constexpr absl::string_view kv_cache_c_root_name = kKvCacheCRootName;
+constexpr absl::string_view kv_cache_r_root_name = kKvCacheRRootName;
 constexpr absl::string_view kv_cache_slice_k_root_name = kKvCacheSliceKRootName;
 constexpr absl::string_view kv_cache_slice_v_root_name = kKvCacheSliceVRootName;
 constexpr absl::string_view kv_cache_slice_c_root_name = kKvCacheSliceCRootName;
+constexpr absl::string_view kv_cache_slice_r_root_name = kKvCacheSliceRRootName;
 
 constexpr char cache_k31[] = "kv_cache_k_31";
 constexpr char cache_k25[] = "kv_cache_k_25";
@@ -259,7 +261,8 @@ LlmLiteRtNpuCompiledModelExecutor::AllocateTextDecoderBuffers(
       for (auto input_name : decode_sig->InputNames()) {
         if (absl::StartsWith(input_name, kv_cache_k_root_name) ||
             absl::StartsWith(input_name, kv_cache_v_root_name) ||
-            absl::StartsWith(input_name, kv_cache_c_root_name)) {
+            absl::StartsWith(input_name, kv_cache_c_root_name) ||
+            absl::StartsWith(input_name, kv_cache_r_root_name)) {
           auto tensor = decode_sig->InputTensor(input_name);
           if (tensor.HasValue()) {
             auto type = tensor->RankedTensorType();
@@ -307,7 +310,8 @@ LlmLiteRtNpuCompiledModelExecutor::AllocateTextDecoderBuffers(
   for (auto input_name : decode_sig.InputNames()) {
     if (absl::StartsWith(input_name, kv_cache_k_root_name) ||
         absl::StartsWith(input_name, kv_cache_v_root_name) ||
-        absl::StartsWith(input_name, kv_cache_c_root_name)) {
+        absl::StartsWith(input_name, kv_cache_c_root_name) ||
+        absl::StartsWith(input_name, kv_cache_r_root_name)) {
       if (!input_kv_cache_buffers.contains(input_name)) {
         LITERT_ASSIGN_OR_RETURN(auto kv_buf,
                                 text_decoder_compiled_model.CreateInputBuffer(
@@ -330,7 +334,8 @@ LlmLiteRtNpuCompiledModelExecutor::AllocateTextDecoderBuffers(
   for (auto input_name : prefill_sig.InputNames()) {
     if (absl::StartsWith(input_name, kv_cache_k_root_name) ||
         absl::StartsWith(input_name, kv_cache_v_root_name) ||
-        absl::StartsWith(input_name, kv_cache_c_root_name)) {
+        absl::StartsWith(input_name, kv_cache_c_root_name) ||
+        absl::StartsWith(input_name, kv_cache_r_root_name)) {
       if (!input_kv_cache_buffers.contains(input_name)) {
         LITERT_ASSIGN_OR_RETURN(auto kv_buf,
                                 text_decoder_compiled_model.CreateInputBuffer(
@@ -352,7 +357,8 @@ LlmLiteRtNpuCompiledModelExecutor::AllocateTextDecoderBuffers(
   for (auto output_name : prefill_sig.OutputNames()) {
     if (absl::StartsWith(output_name, kv_cache_slice_k_root_name) ||
         absl::StartsWith(output_name, kv_cache_slice_v_root_name) ||
-        absl::StartsWith(output_name, kv_cache_slice_c_root_name)) {
+        absl::StartsWith(output_name, kv_cache_slice_c_root_name) ||
+        absl::StartsWith(output_name, kv_cache_slice_r_root_name)) {
       LITERT_ASSIGN_OR_RETURN(auto slice_buf,
                               text_decoder_compiled_model.CreateOutputBuffer(
                                   prefill_signatures.prefill, output_name));
@@ -364,7 +370,8 @@ LlmLiteRtNpuCompiledModelExecutor::AllocateTextDecoderBuffers(
   for (auto output_name : decode_sig.OutputNames()) {
     if (absl::StartsWith(output_name, kv_cache_slice_k_root_name) ||
         absl::StartsWith(output_name, kv_cache_slice_v_root_name) ||
-        absl::StartsWith(output_name, kv_cache_slice_c_root_name)) {
+        absl::StartsWith(output_name, kv_cache_slice_c_root_name) ||
+        absl::StartsWith(output_name, kv_cache_slice_r_root_name)) {
       LITERT_ASSIGN_OR_RETURN(auto slice_buf,
                               text_decoder_compiled_model.CreateOutputBuffer(
                                   decode_signature, output_name));
@@ -387,7 +394,8 @@ LlmLiteRtNpuCompiledModelExecutor::AllocateTextDecoderBuffers(
     for (auto output_name : verify_sig->OutputNames()) {
       if (absl::StartsWith(output_name, kv_cache_slice_k_root_name) ||
           absl::StartsWith(output_name, kv_cache_slice_v_root_name) ||
-          absl::StartsWith(output_name, kv_cache_slice_c_root_name)) {
+          absl::StartsWith(output_name, kv_cache_slice_c_root_name) ||
+          absl::StartsWith(output_name, kv_cache_slice_r_root_name)) {
         LITERT_ASSIGN_OR_RETURN(auto slice_buf,
                                 text_decoder_compiled_model.CreateOutputBuffer(
                                     verify_signature, output_name));
@@ -3187,7 +3195,8 @@ LlmLiteRtNpuCompiledModelExecutor::CloneContext() const {
        ActiveContextGroup().input_kv_cache_buffers) {
     if (absl::StartsWith(name, kv_cache_k_root_name) ||
         absl::StartsWith(name, kv_cache_v_root_name) ||
-        absl::StartsWith(name, kv_cache_c_root_name)) {
+        absl::StartsWith(name, kv_cache_c_root_name) ||
+        absl::StartsWith(name, kv_cache_r_root_name)) {
       LITERT_ASSIGN_OR_RETURN(auto buffer_copy, CopyTensorBuffer(env_, buffer));
       kv_cache_buffers.insert_or_assign(name, std::move(buffer_copy));
     }
