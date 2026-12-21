@@ -2665,7 +2665,6 @@ TEST_F(TasksCustomSamplingTest,
   ASSERT_TRUE(decoded_ids.HasValue());
   decoded_ids->Write<int>({345, 345});
 
-  std::vector<std::string> step_results;
   absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback = nullptr;
 
   ASSERT_OK_AND_ASSIGN(

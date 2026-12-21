@@ -310,7 +310,7 @@ TEST(FakeLlmExecutorTest, DecodeDelay) {
   EXPECT_OK(fake_llm_executor.Prefill(inputs));
 
   const absl::Time start = absl::Now();
-  ASSERT_OK_AND_ASSIGN(auto output_tokens, fake_llm_executor.Decode());
+  ASSERT_OK(fake_llm_executor.Decode());
   const absl::Duration elapsed = absl::Now() - start;
   EXPECT_GE(elapsed, delay);
 }
