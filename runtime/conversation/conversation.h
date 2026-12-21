@@ -932,6 +932,11 @@ class Conversation {
   // user turn (including the generation prompt).
   bool checkpoint_after_user_prefill_ ABSL_GUARDED_BY(history_mutex_) = false;
 
+  // Whether at least one model reply since the saved channel content checkpoint
+  // contained channel content whose KV-cache stripping was deferred while a
+  // tool-call turn remained in progress.
+  bool has_unfiltered_channel_content_ ABSL_GUARDED_BY(history_mutex_) = false;
+
   // Set when WaitUntilDone() times out so ~Conversation() cancels without
   // waiting a second Engine::kDefaultTimeout.
   std::atomic<bool> wait_timed_out_{false};

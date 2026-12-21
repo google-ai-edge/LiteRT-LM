@@ -76,6 +76,20 @@ namespace {
 constexpr absl::string_view kChannelsKey = "channels";
 constexpr absl::string_view kChannelContentCheckpoint =
     "channel_content_checkpoint";
+constexpr absl::string_view kToolCallsKey = "tool_calls";
+constexpr absl::string_view kRoleKey = "role";
+constexpr absl::string_view kToolRole = "tool";
+
+bool HasToolCalls(const Message& message) {
+  const auto it = message.find(kToolCallsKey);
+  return it != message.end() && it->is_array() && !it->empty();
+}
+
+bool IsToolMessage(const Message& message) {
+  const auto it = message.find(kRoleKey);
+  return it != message.end() && it->is_string() &&
+         it->get_ref<const std::string&>() == kToolRole;
+}
 
 bool IsEmptyInputError(const absl::Status& status) {
   return absl::IsInvalidArgument(status) &&
@@ -977,6 +991,31 @@ absl::Status Conversation::SendMessageAsync(
   ABSL_RETURN_IF_ERROR(
       ValidateVisualTokenBudgetForEngine(optional_args, engine_));
 
+  // If a previous tool-call turn deferred stripping its channel content and the
+  // caller starts a new non-tool message instead of continuing with a tool
+  // response, strip the deferred channel content from the KV cache first.
+  bool flush_deferred_channel_content = false;
+  if (config_.filter_channel_content_from_kv_cache() &&
+      !IsToolMessage(message)) {
+    absl::MutexLock lock(history_mutex_);  // NOLINT
+    flush_deferred_channel_content = has_unfiltered_channel_content_;
+  }
+  if (flush_deferred_channel_content) {
+    ABSL_RETURN_IF_ERROR(WaitUntilDone());
+    std::vector<InputData> refill_session_inputs;
+    {
+      absl::MutexLock lock(history_mutex_);  // NOLINT
+      if (has_unfiltered_channel_content_) {
+        ABSL_ASSIGN_OR_RETURN(refill_session_inputs,
+                              RewindAndGetInputDataVector(optional_args));
+      }
+    }
+    if (!refill_session_inputs.empty()) {
+      ABSL_RETURN_IF_ERROR(
+          IgnoreEmptyInputError(session_->RunPrefill(refill_session_inputs)));
+    }
+  }
+
   bool prev_is_appending_message = false;
   {
     absl::MutexLock lock(history_mutex_);  // NOLINT
@@ -989,32 +1028,42 @@ absl::Status Conversation::SendMessageAsync(
 
   bool was_history_empty = false;
   bool is_appending_message = false;
+  std::optional<int> prev_checkpoint_message_index;
+  bool prev_checkpoint_after_user_prefill = false;
   {
     absl::MutexLock lock(history_mutex_);  // NOLINT
     was_history_empty = history_.empty();
     history_.push_back(message);
     is_appending_message = is_appending_message_;
+    prev_checkpoint_message_index = checkpoint_message_index_;
+    prev_checkpoint_after_user_prefill = checkpoint_after_user_prefill_;
   }
 
   // Removes the messages of this turn from the history, e.g. when the turn is
   // cancelled or its input could not be prefilled.
-  auto remove_turn_from_history = [this, prev_is_appending_message]() {
-    absl::MutexLock lock(history_mutex_);
-    if (!history_.empty()) {
-      history_.pop_back();
-    }
-    is_appending_message_ = prev_is_appending_message;
-    checkpoint_message_index_ = std::nullopt;
-    checkpoint_after_user_prefill_ = false;
-  };
+  auto remove_turn_from_history =
+      [this, prev_is_appending_message, prev_checkpoint_message_index,
+       prev_checkpoint_after_user_prefill]() {
+        absl::MutexLock lock(history_mutex_);
+        if (!history_.empty()) {
+          history_.pop_back();
+        }
+        is_appending_message_ = prev_is_appending_message;
+        checkpoint_message_index_ = prev_checkpoint_message_index;
+        checkpoint_after_user_prefill_ = prev_checkpoint_after_user_prefill;
+      };
 
   // If the prompt template itself opens a channel at the end of the user
   // prefill (e.g. `<think>\n`), save the checkpoint before prefilling the user
   // message so that the open channel start tag can also be stripped on rewind.
   // Otherwise, the checkpoint is saved after prefilling the user message
   // (PostUserPrefill) right before decoding starts.
+  // Preserve any existing checkpoint from an active tool-call turn so that
+  // thoughts from earlier rounds in the same turn can still be stripped once
+  // the turn ends.
   if (config_.filter_channel_content_from_kv_cache() &&
       !config_.GetChannels().empty() && !is_appending_message &&
+      !prev_checkpoint_message_index.has_value() &&
       open_channel_name.has_value()) {
     // `SaveCheckpoint` and `SaveContext` read session state synchronously on
     // the calling thread rather than scheduling a dependent task, so wait for
@@ -1180,14 +1229,33 @@ absl::Status Conversation::SendMessageAsync(
         {
           absl::MutexLock lock(history_mutex_);
           history_.push_back(complete_message);
-          if (!config_.filter_channel_content_from_kv_cache() ||
-              !complete_message.contains(kChannelsKey)) {
+          if (!config_.filter_channel_content_from_kv_cache()) {
+            checkpoint_message_index_ = std::nullopt;
+            checkpoint_after_user_prefill_ = false;
+            has_unfiltered_channel_content_ = false;
+            return;
+          }
+          const bool has_channels = complete_message.contains(kChannelsKey);
+          if (HasToolCalls(complete_message)) {
+            // Keep channel content (e.g. thoughts) in the KV cache while the
+            // tool-call turn is still in progress. It will be stripped once the
+            // turn finishes with a non-tool-call reply or before the next
+            // non-tool message is prefilled.
+            if (has_channels) {
+              has_unfiltered_channel_content_ = true;
+            } else if (!has_unfiltered_channel_content_) {
+              checkpoint_message_index_ = std::nullopt;
+              checkpoint_after_user_prefill_ = false;
+            }
+            return;
+          }
+          if (!has_channels && !has_unfiltered_channel_content_) {
             checkpoint_message_index_ = std::nullopt;
             checkpoint_after_user_prefill_ = false;
             return;
           }
 
-          // Rewind to the checkpoint and prepare to refill the model response
+          // Rewind to the checkpoint and prepare to refill the turn's replies
           // without channel content.
           refill_session_inputs = RewindAndGetInputDataVector(optional_args);
         }
@@ -1327,17 +1395,24 @@ absl::Status Conversation::SendMessageAsync(
               if (config_.filter_channel_content_from_kv_cache() &&
                   !config_.GetChannels().empty() &&
                   !open_channel_name.has_value()) {
-                auto save_status =
-                    config_.enable_rewinding()
-                        ? session_->SaveCheckpoint(kChannelContentCheckpoint)
-                        : session_->SaveContext(kChannelContentCheckpoint);
-                if (!save_status.ok()) {
-                  (*callback)(save_status);
-                  return;
+                bool has_active_checkpoint = false;
+                {
+                  absl::MutexLock lock(history_mutex_);
+                  has_active_checkpoint = checkpoint_message_index_.has_value();
                 }
-                absl::MutexLock lock(history_mutex_);
-                checkpoint_message_index_ = history_.size();
-                checkpoint_after_user_prefill_ = true;
+                if (!has_active_checkpoint) {
+                  auto save_status =
+                      config_.enable_rewinding()
+                          ? session_->SaveCheckpoint(kChannelContentCheckpoint)
+                          : session_->SaveContext(kChannelContentCheckpoint);
+                  if (!save_status.ok()) {
+                    (*callback)(save_status);
+                    return;
+                  }
+                  absl::MutexLock lock(history_mutex_);
+                  checkpoint_message_index_ = history_.size();
+                  checkpoint_after_user_prefill_ = true;
+                }
               }
 
               // Run decode.
@@ -1669,6 +1744,7 @@ Conversation::RewindAndGetInputDataVector(const OptionalArgs& optional_args) {
   // Clear the checkpoint message index.
   checkpoint_message_index_ = std::nullopt;
   checkpoint_after_user_prefill_ = false;
+  has_unfiltered_channel_content_ = false;
 
   return input_data_vector;
 }
