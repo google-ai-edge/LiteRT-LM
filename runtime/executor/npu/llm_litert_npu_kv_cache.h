@@ -15,8 +15,11 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LM_RUNTIME_EXECUTOR_NPU_LLM_LITERT_NPU_KV_CACHE_H_
 #define THIRD_PARTY_ODML_LITERT_LM_RUNTIME_EXECUTOR_NPU_LLM_LITERT_NPU_KV_CACHE_H_
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
+#include <vector>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
@@ -30,6 +33,10 @@
 #include "runtime/proto/executor_metadata.pb.h"
 
 namespace litert::lm {
+
+namespace internal {
+struct StageUpdatePlan;
+}  // namespace internal
 
 // Extracts the KV cache init value from ModelResources metadata if available.
 int64_t GetKvCacheInitValue(ModelResources& resources);
@@ -104,11 +111,12 @@ struct CacheUpdateSignatures {
 // =============================================================================
 class NpuKVCache {
  public:
-  NpuKVCache() = default;
+  NpuKVCache();
+  ~NpuKVCache();
   NpuKVCache(const NpuKVCache&) = delete;
   NpuKVCache& operator=(const NpuKVCache&) = delete;
-  NpuKVCache(NpuKVCache&&) = default;
-  NpuKVCache& operator=(NpuKVCache&&) = default;
+  NpuKVCache(NpuKVCache&&) noexcept;
+  NpuKVCache& operator=(NpuKVCache&&) noexcept;
 
   // --- Lifecycle & Creation ---
   static absl::StatusOr<NpuKVCache> Create(
@@ -137,7 +145,10 @@ class NpuKVCache {
     compiled_model_ = compiled_model;
   }
 
-  void SetLayout(const NpuGraphLayout* layout) { layout_ = layout; }
+  void SetLayout(const NpuGraphLayout* layout) {
+    layout_ = layout;
+    InvalidateStagePlans();
+  }
   const NpuGraphLayout* GetLayout() const { return layout_; }
 
   // --- Stage 1: Prefill ---
@@ -224,20 +235,17 @@ class NpuKVCache {
   // --- Accessors ---
   KVCacheUpdateMethod GetMethod() const { return method_; }
   const InferenceContext& Context() const { return cache_update_context_; }
-  InferenceContext ReleaseContext() { return std::move(cache_update_context_); }
+  InferenceContext ReleaseContext() {
+    InvalidateStagePlans();
+    return std::move(cache_update_context_);
+  }
 
  private:
   explicit NpuKVCache(
       KVCacheUpdateMethod method, const ::litert::CompiledModel* compiled_model,
       InferenceContext cache_update_context,
       absl::flat_hash_map<absl::string_view, HWQuantParams> kv_quant_params,
-      const NpuGraphLayout* layout, int64_t kv_cache_init_value = 0)
-      : method_(method),
-        compiled_model_(compiled_model),
-        cache_update_context_(std::move(cache_update_context)),
-        kv_quant_params_(std::move(kv_quant_params)),
-        layout_(layout),
-        kv_cache_init_value_(kv_cache_init_value) {}
+      const NpuGraphLayout* layout, int64_t kv_cache_init_value = 0);
 
   KVCacheUpdateMethod method_ = KVCacheUpdateMethod::kModel;
   const ::litert::CompiledModel* compiled_model_ = nullptr;
@@ -245,6 +253,20 @@ class NpuKVCache {
   absl::flat_hash_map<absl::string_view, HWQuantParams> kv_quant_params_;
   const NpuGraphLayout* layout_ = nullptr;
   int64_t kv_cache_init_value_ = 0;
+
+  absl::Status RunStageHWUpdate(
+      absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>&
+          in_buffers,
+      absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>&
+          out_buffers,
+      std::unique_ptr<internal::StageUpdatePlan>& plan,
+      int num_valid_tokens = -1);
+  void InvalidateStagePlans();
+
+  std::unique_ptr<internal::StageUpdatePlan> prefill_plan_;
+  std::unique_ptr<internal::StageUpdatePlan> decode_plan_;
+  std::unique_ptr<internal::StageUpdatePlan> verify_plan_;
+  std::vector<float> dequant_scratch_;
 };
 
 }  // namespace litert::lm
