@@ -62,6 +62,8 @@ internal object LiteRtLmJni {
    * @param useHwMaskingForNpu Whether to use handwritten masking for NPU.
    * @param useHwCacheUpdateForNpu Whether to use handwritten KV-cache update for NPU.
    * @param useHwPleForNpu Whether to use handwritten PLE for NPU.
+   * @param visionWarmup Whether to warm up the vision encoder on engine creation. When null, warm
+   *   up only if the vision backend is NPU.
    * @return A pointer to the native engine instance.
    */
   external fun nativeCreateEngine(
@@ -89,6 +91,7 @@ internal object LiteRtLmJni {
     useHwMaskingForNpu: Boolean? = null,
     useHwCacheUpdateForNpu: Boolean? = null,
     useHwPleForNpu: Boolean? = null,
+    visionWarmup: Boolean? = null,
   ): Long
 
   /**

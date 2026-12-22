@@ -1030,7 +1030,7 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEngine)(
     jobject speculative_lenience, jobject gpu_use_ir_model,
     jobject enable_neon_for_npu_greedy_sampling,
     jobject use_hw_masking_for_npu, jobject use_hw_cache_update_for_npu,
-    jobject use_hw_ple_for_npu) {
+    jobject use_hw_ple_for_npu, jobject vision_warmup) {
   const char* model_path_chars = env->GetStringUTFChars(model_path, nullptr);
   std::string model_path_str(model_path_chars);
   env->ReleaseStringUTFChars(model_path, model_path_chars);
@@ -1143,6 +1143,16 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateEngine)(
       vision_backend_optional.has_value()) {
     settings->GetMutableVisionExecutorSettings()->SetLitertDispatchLibDir(
         vision_npu_native_library_dir_str);
+  }
+
+  if (vision_backend_optional.has_value()) {
+    // Warm up the vision encoder on creation by default only for NPU.
+    std::optional<bool> vision_warmup_opt =
+        GetOptionalBoolean(env, vision_warmup);
+    settings->GetMutableVisionExecutorSettings()->SetWarmupOnCreate(
+        vision_warmup_opt.value_or(
+            settings->GetVisionExecutorSettings()->GetEncoderBackend() ==
+            Backend::NPU));
   }
 
   const char* audio_npu_native_library_dir_chars =

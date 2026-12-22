@@ -187,6 +187,18 @@ object ExperimentalFlags {
    * this value will not affect any existing [Engine], [Conversation], or [Session] instances.
    */
   var useHwPleForNpu: Boolean? = null
+
+  /**
+   * Whether to warm up the vision encoder when the [Engine] is created.
+   *
+   * If null, warm up only when the vision backend is [Backend.NPU]. If true or false, force the
+   * warmup on or off. Warmup adds to the [Engine.initialize] time but shortens the first image
+   * request.
+   *
+   * Note: This flag is read only when a new [Engine] is created. Changing this value will not
+   * affect any existing [Engine], [Conversation], or [Session] instances.
+   */
+  var visionWarmup: Boolean? = null
 }
 
 // Mark this annotation itself as requiring opt-in

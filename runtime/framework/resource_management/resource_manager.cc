@@ -28,6 +28,7 @@
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/functional/function_ref.h"  // from @com_google_absl
+#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -1011,11 +1012,26 @@ absl::StatusOr<std::unique_ptr<ResourceManager>> ResourceManager::Create(
   }
   ABSL_ASSIGN_OR_RETURN(LlmExecutorSettings llm_executor_settings,
                         llm_executor->GetExecutorSettings());
+  const bool warmup_vision_on_create =
+      vision_executor == nullptr && vision_executor_settings != nullptr &&
+      vision_executor_settings->GetWarmupOnCreate();
   auto llm_resource_manager = std::make_unique<ResourceManager>(
       model_resources, std::move(llm_executor),
       std::move(vision_executor_settings), std::move(audio_executor_settings),
       std::move(llm_executor_settings), litert_env, std::move(audio_executor),
       std::move(vision_executor));
+  if (warmup_vision_on_create) {
+    // The vision executor warms up inside its Create(), so load it eagerly
+    // here to pay the warm-up cost at engine creation rather than at the
+    // first image session. Failure is non-fatal: the first image session
+    // retries the load lazily.
+    if (absl::Status status = llm_resource_manager->TryLoadingVisionExecutor();
+        !status.ok()) {
+      ABSL_LOG(WARNING) << "Failed to load vision executor at creation, "
+                           "will retry lazily: "
+                        << status;
+    }
+  }
   return llm_resource_manager;
 }
 
