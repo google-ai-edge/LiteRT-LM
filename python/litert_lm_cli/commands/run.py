@@ -306,7 +306,9 @@ def run_interactive(
           seed=seed,
       )
 
-    cache_dir_val = common.cache_dir_value_from_cache_mode(cache)
+    cache_dir_val = common.cache_dir_value_from_cache_mode(
+        cache, model_path=None if is_android else model_obj.model_path
+    )
 
     if is_android:
       if not _HAS_ADB:
