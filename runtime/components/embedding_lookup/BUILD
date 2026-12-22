@@ -65,6 +65,7 @@ cc_library(
         "@litert//litert/cc/options:litert_intel_openvino_options",
         "@litert//litert/cc/options:litert_mediatek_options",
         "@litert//litert/cc/options:litert_qualcomm_options",
+        "@litert//litert/cc/options:litert_runtime_options",
         "@litert//litert/cc/options:litert_samsung_options",
         "//runtime/util:litert_status_util",
     ],
