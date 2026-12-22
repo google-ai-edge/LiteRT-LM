@@ -51,6 +51,32 @@ using NvidiaCopyTensorBuffersFn =
 inline constexpr char kNvidiaCopyTensorBuffersSymbol[] =
     "LiteRtDispatchNvidiaCopyTensorBuffers";
 
+// `LiteRtDispatchNvidiaCopyTensorBuffersAsync` of NVIDIA's dispatch library,
+// under its name there: as the function above, but it returns once the copies
+// are queued on the device. The dispatch library waits for them before any
+// later call into it observes or changes a buffer, so they are done wherever
+// they can be seen. A device error of a queued copy fails the call that waits
+// for it.
+inline constexpr char kNvidiaCopyTensorBuffersAsyncSymbol[] =
+    "LiteRtDispatchNvidiaCopyTensorBuffersAsync";
+
+// The device copy functions of a dispatch library.
+struct NvidiaDeviceCopyFunctions {
+  // `LiteRtDispatchNvidiaCopyTensorBuffers`. Must not be null.
+  NvidiaCopyTensorBuffersFn copy = nullptr;
+  // `LiteRtDispatchNvidiaCopyTensorBuffersAsync`; null for a dispatch library
+  // without it.
+  NvidiaCopyTensorBuffersFn copy_async = nullptr;
+};
+
+// How a device copier copies.
+struct NvidiaTensorBufferCopierOptions {
+  // Queues the copies with `NvidiaDeviceCopyFunctions::copy_async`, if there
+  // is one, instead of waiting for them. `CreateTensorBufferCopierForNvidia()`
+  // sets it for LITERT_NVIDIA_MTP_ASYNC_COPY=1.
+  bool async_copy = false;
+};
+
 // Creates a copier that copies on NVIDIA's device with `copy_tensor_buffers`.
 // It refuses the batches that every copier refuses, before the device sees
 // them. A batch that the device does not support is copied with host locks
@@ -63,12 +89,23 @@ inline constexpr char kNvidiaCopyTensorBuffersSymbol[] =
 std::unique_ptr<TensorBufferCopier> CreateNvidiaTensorBufferCopier(
     NvidiaCopyTensorBuffersFn copy_tensor_buffers);
 
+// As above, with the functions and the options spelled out: the copier above
+// is the one of `{.copy = copy_tensor_buffers}` and of default options. What
+// the comment above says of the device holds for whichever function copies.
+std::unique_ptr<TensorBufferCopier> CreateNvidiaTensorBufferCopier(
+    const NvidiaDeviceCopyFunctions& functions,
+    const NvidiaTensorBufferCopierOptions& options);
+
 // Creates the copier for a model on NVIDIA's backend: the device copier, with
 // the function of the dispatch library that the LiteRT runtime has loaded from
 // `dispatch_library_dir`, or the host copier if that library is not loaded,
 // exports no such function, or the environment variable
 // LITERT_NVIDIA_MTP_DEVICE_COPY is 0. Never loads a dispatch library itself: a
 // second instance would not share the device state of the buffers.
+//
+// With LITERT_NVIDIA_MTP_ASYNC_COPY=1 (read once per process), the device
+// copier queues its copies without waiting for them, if the dispatch library
+// exports the function for that.
 std::unique_ptr<TensorBufferCopier> CreateTensorBufferCopierForNvidia(
     absl::string_view dispatch_library_dir);
 

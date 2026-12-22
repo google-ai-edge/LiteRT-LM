@@ -188,5 +188,168 @@ TEST(TensorBufferCopierForNvidiaTest, CopiesOnTheHostWithoutADispatchLibrary) {
   EXPECT_THAT(Values(dst), ElementsAre(1.0f, 2.0f));
 }
 
+// The function of the device that queues copies without waiting for them,
+// apart from the one that waits (`Device()`).
+FakeDevice& AsyncDevice() {
+  static FakeDevice* const device = new FakeDevice();
+  return *device;
+}
+
+LiteRtStatus FakeCopyTensorBuffersAsync(const NvidiaTensorBufferCopy* copies,
+                                        size_t num_copies) {
+  AsyncDevice().calls.emplace_back(copies, copies + num_copies);
+  return AsyncDevice().status;
+}
+
+class NvidiaTensorBufferCopierOptionsTest
+    : public NvidiaTensorBufferCopierTest {
+ protected:
+  void SetUp() override {
+    NvidiaTensorBufferCopierTest::SetUp();
+    AsyncDevice() = FakeDevice();
+  }
+
+  // A device with both functions.
+  static NvidiaDeviceCopyFunctions BothFunctions() {
+    return {.copy = &FakeCopyTensorBuffers,
+            .copy_async = &FakeCopyTensorBuffersAsync};
+  }
+
+  // Expects `copies` to be the two copies of `Copies()`.
+  void ExpectTheCopies(const std::vector<NvidiaTensorBufferCopy>& copies) {
+    ASSERT_THAT(copies, SizeIs(2));
+    EXPECT_EQ(copies[0].src, src_.Get());
+    EXPECT_EQ(copies[0].src_offset, 1 * kFloat);
+    EXPECT_EQ(copies[0].dst, dst_.Get());
+    EXPECT_EQ(copies[0].dst_offset, 2 * kFloat);
+    EXPECT_EQ(copies[0].size, 2 * kFloat);
+    EXPECT_EQ(copies[1].src, dst_.Get());
+    EXPECT_EQ(copies[1].src_offset, 0);
+    EXPECT_EQ(copies[1].dst, dst_.Get());
+    EXPECT_EQ(copies[1].dst_offset, kFloat);
+    EXPECT_EQ(copies[1].size, kFloat);
+  }
+};
+
+TEST_F(NvidiaTensorBufferCopierOptionsTest,
+       DefaultOffCallsOnlyTheBlockingFunctionWithTheSameCopies) {
+  // Default options, on a device that could queue copies.
+  const std::unique_ptr<TensorBufferCopier> copier =
+      CreateNvidiaTensorBufferCopier(BothFunctions(),
+                                     NvidiaTensorBufferCopierOptions());
+
+  ASSERT_OK(copier->Copy(Copies()));
+  ASSERT_OK(copier->Copy(Copies()));
+
+  EXPECT_THAT(AsyncDevice().calls, IsEmpty());
+  ASSERT_THAT(Device().calls, SizeIs(2));
+  ExpectTheCopies(Device().calls[0]);
+  ExpectTheCopies(Device().calls[1]);
+  EXPECT_THAT(Values(dst_), ElementsAre(-1.0f, -2.0f, -3.0f, -4.0f));
+  EXPECT_TRUE(copier->stays_on_device());
+}
+
+TEST_F(NvidiaTensorBufferCopierOptionsTest,
+       DefaultOffIsWhatTheOneFunctionCopierDoes) {
+  // The copier of the fixture has the blocking function only.
+  ASSERT_OK(copier_->Copy(Copies()));
+
+  EXPECT_THAT(AsyncDevice().calls, IsEmpty());
+  ASSERT_THAT(Device().calls, SizeIs(1));
+  ExpectTheCopies(Device().calls[0]);
+}
+
+TEST_F(NvidiaTensorBufferCopierOptionsTest,
+       AsyncCopyCallsOnlyTheAsyncFunctionWithTheSameCopies) {
+  const std::unique_ptr<TensorBufferCopier> copier =
+      CreateNvidiaTensorBufferCopier(BothFunctions(), {.async_copy = true});
+
+  ASSERT_OK(copier->Copy(Copies()));
+  ASSERT_OK(copier->Copy(Copies()));
+
+  EXPECT_THAT(Device().calls, IsEmpty());
+  ASSERT_THAT(AsyncDevice().calls, SizeIs(2));
+  ExpectTheCopies(AsyncDevice().calls[0]);
+  ExpectTheCopies(AsyncDevice().calls[1]);
+  // No host lock copied anything.
+  EXPECT_THAT(Values(dst_), ElementsAre(-1.0f, -2.0f, -3.0f, -4.0f));
+  EXPECT_TRUE(copier->stays_on_device());
+}
+
+TEST_F(NvidiaTensorBufferCopierOptionsTest,
+       AsyncCopyWithoutTheAsyncFunctionCallsTheBlockingOne) {
+  const std::unique_ptr<TensorBufferCopier> copier =
+      CreateNvidiaTensorBufferCopier({.copy = &FakeCopyTensorBuffers},
+                                     {.async_copy = true});
+
+  ASSERT_OK(copier->Copy(Copies()));
+
+  EXPECT_THAT(AsyncDevice().calls, IsEmpty());
+  ASSERT_THAT(Device().calls, SizeIs(1));
+  ExpectTheCopies(Device().calls[0]);
+  EXPECT_TRUE(copier->stays_on_device());
+}
+
+TEST_F(NvidiaTensorBufferCopierOptionsTest,
+       AsyncCopyDoesNotCallTheDeviceForNoCopiesOrAnInvalidBatch) {
+  const std::unique_ptr<TensorBufferCopier> copier =
+      CreateNvidiaTensorBufferCopier(BothFunctions(), {.async_copy = true});
+  std::vector<TensorBufferRegionCopy> invalid = Copies();
+  invalid[1].size = 0;
+
+  EXPECT_OK(copier->Copy({}));
+  EXPECT_THAT(copier->Copy(invalid),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  EXPECT_THAT(Device().calls, IsEmpty());
+  EXPECT_THAT(AsyncDevice().calls, IsEmpty());
+  EXPECT_THAT(Values(dst_), ElementsAre(-1.0f, -2.0f, -3.0f, -4.0f));
+}
+
+TEST_F(NvidiaTensorBufferCopierOptionsTest,
+       AsyncCopyCopiesOnTheHostWhatTheDeviceDoesNot) {
+  const std::unique_ptr<TensorBufferCopier> copier =
+      CreateNvidiaTensorBufferCopier(BothFunctions(), {.async_copy = true});
+  AsyncDevice().status = kLiteRtStatusErrorUnsupported;
+
+  ASSERT_OK(copier->Copy(Copies()));
+
+  // The whole batch on the host, as after the function that waits; the device
+  // was not asked a second time.
+  EXPECT_THAT(AsyncDevice().calls, SizeIs(1));
+  EXPECT_THAT(Device().calls, IsEmpty());
+  EXPECT_THAT(Values(dst_), ElementsAre(-1.0f, -1.0f, 2.0f, 3.0f));
+  EXPECT_FALSE(copier->stays_on_device());
+
+  // The next batch is offered to the same function again.
+  AsyncDevice().status = kLiteRtStatusOk;
+  ASSERT_OK(copier->Copy(Copies()));
+  EXPECT_THAT(AsyncDevice().calls, SizeIs(2));
+  EXPECT_THAT(Device().calls, IsEmpty());
+  EXPECT_THAT(Values(dst_), ElementsAre(-1.0f, -1.0f, 2.0f, 3.0f));
+}
+
+TEST_F(NvidiaTensorBufferCopierOptionsTest,
+       AsyncCopyReturnsTheErrorsOfTheDeviceLikeTheBlockingCopy) {
+  const std::unique_ptr<TensorBufferCopier> copier =
+      CreateNvidiaTensorBufferCopier(BothFunctions(), {.async_copy = true});
+
+  AsyncDevice().status = kLiteRtStatusErrorInvalidArgument;
+  EXPECT_THAT(copier->Copy(Copies()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  for (const LiteRtStatus status :
+       {kLiteRtStatusErrorRuntimeFailure,
+        kLiteRtStatusErrorMemoryAllocationFailure}) {
+    AsyncDevice().status = status;
+    EXPECT_THAT(copier->Copy(Copies()), StatusIs(absl::StatusCode::kInternal));
+  }
+
+  // Never repaired on the host, never retried with the other function.
+  EXPECT_THAT(AsyncDevice().calls, SizeIs(3));
+  EXPECT_THAT(Device().calls, IsEmpty());
+  EXPECT_THAT(Values(dst_), ElementsAre(-1.0f, -2.0f, -3.0f, -4.0f));
+  EXPECT_TRUE(copier->stays_on_device());
+}
+
 }  // namespace
 }  // namespace litert::lm::nvidia

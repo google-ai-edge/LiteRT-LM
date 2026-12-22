@@ -395,6 +395,7 @@ cc_test(
         ":tensor_buffer_copier",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@litert//litert/cc:litert_tensor_buffer",
         "@litert//litert/test:matchers",

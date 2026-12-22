@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <utility>
@@ -240,6 +241,28 @@ absl::Status CheckTensorBufferRegionCopies(
 
 std::unique_ptr<TensorBufferCopier> CreateHostTensorBufferCopier() {
   return std::make_unique<HostTensorBufferCopier>();
+}
+
+MtpOptIn ParseMtpOptIn(const char* value) {
+  if (value == nullptr) {
+    return MtpOptIn::kOff;
+  }
+  const absl::string_view text(value);
+  if (text.empty() || text == "0") {
+    return MtpOptIn::kOff;
+  }
+  return text == "1" ? MtpOptIn::kOn : MtpOptIn::kMalformed;
+}
+
+bool ReadMtpOptIn(const char* variable,
+                  void (*warn)(absl::string_view message)) {
+  const char* value = std::getenv(variable);
+  const MtpOptIn opt_in = ParseMtpOptIn(value);
+  if (opt_in == MtpOptIn::kMalformed && warn != nullptr) {
+    warn(absl::StrCat("NVIDIA speculative backend: ", variable, "=", value,
+                      " is neither 1 nor 0, and is taken as 0."));
+  }
+  return opt_in == MtpOptIn::kOn;
 }
 
 }  // namespace litert::lm::nvidia
