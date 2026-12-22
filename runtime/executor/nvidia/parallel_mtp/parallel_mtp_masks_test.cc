@@ -36,6 +36,7 @@
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/test/matchers.h"  // from @litert
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
+#include "runtime/executor/nvidia/parallel_mtp/testing/fake_model_test_utils.h"
 #include "runtime/proto/executor_metadata.pb.h"
 
 namespace litert::lm::nvidia {
@@ -471,6 +472,75 @@ TEST(ParallelMtpMasksTest, FilledUnusedSlotsAreFilledLikeDraftedOnes) {
   EXPECT_THAT(inputs.input_pos, ElementsAre(10, 11, 12, 13));
   EXPECT_EQ(inputs.MaskRow(0), "111111111100|1111");
   EXPECT_EQ(inputs.LocalRow(3), "11000000|1111");
+}
+
+// T-M4: every convention fills what an independent implementation fills,
+// which walks the positions that the base model's caches hold.
+TEST(ParallelMtpMasksTest, TM4EveryConventionEqualsTheReferenceMasks) {
+  std::vector<ParallelMtpMaskConvention> conventions;
+  for (const DraftVisibility draft_visibility :
+       {DraftVisibility::kCausal, DraftVisibility::kBidirectional,
+        DraftVisibility::kSelfOnly}) {
+    for (const LocalWindow local_window :
+         {LocalWindow::kQueryRelative, LocalWindow::kAnchorRelative}) {
+      for (const int position_offset : {0, -1, 1, -2}) {
+        for (const UnusedSlots unused_slots :
+             {UnusedSlots::kMasked, UnusedSlots::kFilled}) {
+          conventions.push_back({.draft_visibility = draft_visibility,
+                                 .local_window = local_window,
+                                 .position_offset = position_offset,
+                                 .unused_slots = unused_slots});
+        }
+      }
+    }
+  }
+  // Rings with and without the slack of a verify pass, windows of one
+  // position and of the whole ring, and a geometry without a ring.
+  std::vector<ParallelMtpGeometry> geometries;
+  for (const int num_slots : {1, 2, 4}) {
+    geometries.push_back({.slot_size = num_slots, .global_context = 9});
+    for (const int ring : {1, 3, 5}) {
+      for (const int window : {1, 2, ring}) {
+        geometries.push_back({.slot_size = num_slots,
+                              .global_context = 3 * ring + 2,
+                              .local_ring = ring,
+                              .sliding_window = window});
+      }
+    }
+  }
+  int num_compared = 0;
+  for (const ParallelMtpGeometry& geometry : geometries) {
+    Inputs inputs(geometry);
+    for (const ParallelMtpMaskConvention& convention : conventions) {
+      // From the first position to the last one of the context, which covers
+      // every ring offset several times.
+      for (int position = 1; position <= geometry.global_context; ++position) {
+        for (int num_drafts = 1; num_drafts <= geometry.slot_size;
+             ++num_drafts) {
+          ASSERT_THAT(Fill(geometry, convention, position, num_drafts, inputs),
+                      IsOk());
+          const ReferenceParallelMtpMaskData reference =
+              ReferenceParallelMtpMasks(geometry, convention, position,
+                                        num_drafts);
+          const std::string where = absl::StrCat(
+              FormatParallelMtpMaskConvention(convention), " slots ",
+              geometry.slot_size, " ring ", geometry.local_ring, " window ",
+              geometry.sliding_window, " position ", position, " drafts ",
+              num_drafts);
+          ASSERT_THAT(inputs.input_pos,
+                      ::testing::ElementsAreArray(reference.input_pos))
+              << where;
+          ASSERT_THAT(inputs.mask, ::testing::ElementsAreArray(reference.mask))
+              << where;
+          ASSERT_THAT(inputs.local_mask,
+                      ::testing::ElementsAreArray(reference.local_mask))
+              << where;
+          ++num_compared;
+        }
+      }
+    }
+  }
+  EXPECT_GT(num_compared, 10000);
 }
 
 // T-M5: invalid arguments, which leave the inputs as they were.
