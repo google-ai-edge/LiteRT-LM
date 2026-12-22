@@ -154,6 +154,7 @@ cc_library(
         "//runtime/executor:llm_litert_compiled_model_executor_factory",
         "//runtime/executor:nvidia_mtp_drafter_support",
         "//runtime/executor:speculative_decoding_mode",
+        "//runtime/executor/nvidia/parallel_mtp:parallel_mtp_drafter",
         "//runtime/executor/nvidia/stateful_mtp:stateful_mtp_drafter",
         "//runtime/proto:llm_metadata_cc_proto",
         "//runtime/util:litert_status_util",
@@ -166,6 +167,7 @@ cc_test(
     name = "speculative_backend_test",
     srcs = ["speculative_backend_test.cc"],
     data = [
+        "//runtime/executor/nvidia/parallel_mtp/testdata:fake_models",
         "//runtime/executor/nvidia/stateful_mtp/testdata:fake_models",
         "//runtime/testdata",
         "//runtime/testdata:checksum_fake_lm_models",
@@ -204,6 +206,7 @@ cc_test(
         "//runtime/executor:llm_executor_settings",
         "//runtime/executor:llm_litert_compiled_model_executor_factory",
         "//runtime/executor:speculative_decoding_mode",
+        "//runtime/executor/nvidia/parallel_mtp/testing:fake_model_test_utils",
         "//runtime/executor/nvidia/stateful_mtp:fake_model_test_utils",
         "//runtime/proto:executor_metadata_cc_proto",
         "//runtime/proto:llm_metadata_cc_proto",
