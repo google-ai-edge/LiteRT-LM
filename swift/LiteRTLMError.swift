@@ -53,7 +53,7 @@ public enum LiteRTLMStatusCode: Int, CaseIterable, Sendable {
 ///
 /// - A native failure, of a blocking call or of a stream, has the code of the native status.
 /// - Using a closed or cancelled `Session` or `Conversation`, or starting an operation while a
-///   `Session` stream is running: `.failedPrecondition`.
+///   `Session` stream or `Conversation` turn is in progress: `.failedPrecondition`.
 /// - An invalid argument or configuration value detected by the Swift API, e.g. empty session
 ///   inputs: `.invalidArgument`.
 /// - Exceeding the recurring tool call limit: `.resourceExhausted`.
@@ -491,6 +491,9 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
   /// Specific errors related to `Conversation`.
   public enum ConversationError: Error, LocalizedError, Equatable {
     case notAlive
+    /// Another turn (`sendMessage` or `sendMessageStream`) is already in progress on this
+    /// conversation. Wait until it finishes before starting another turn.
+    case turnInProgress
     case failedToSerializeMessage
     case invalidResponse(String)
     case recurringToolCallLimitExceeded(limit: Int)
@@ -509,6 +512,8 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
       switch self {
       case .notAlive:
         return "Conversation is not alive."
+      case .turnInProgress:
+        return "Another turn is in progress on the conversation."
       case .failedToSerializeMessage:
         return "Failed to serialize message to JSON string."
       case .invalidResponse(let details):
@@ -539,7 +544,7 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
     /// The status code of the error. See `LiteRTLMError.statusCode`.
     var statusCode: LiteRTLMStatusCode? {
       switch self {
-      case .notAlive, .benchmarkNotEnabled, .responseFormatNotEnabled:
+      case .notAlive, .turnInProgress, .benchmarkNotEnabled, .responseFormatNotEnabled:
         return .failedPrecondition
       case .invalidResponse(let details):
         return LiteRTLMError.statusCode(ofDetails: details)
@@ -559,6 +564,7 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
     public static func == (lhs: ConversationError, rhs: ConversationError) -> Bool {
       switch (lhs, rhs) {
       case (.notAlive, .notAlive),
+        (.turnInProgress, .turnInProgress),
         (.failedToSerializeMessage, .failedToSerializeMessage),
         (.benchmarkNotEnabled, .benchmarkNotEnabled),
         (.benchmarkInfoUnavailable, .benchmarkInfoUnavailable),
