@@ -21,8 +21,7 @@ load(":tensor_api_runner.bzl", "tensor_api_litert_lm_binary")
 package(
     default_hdrs_check = "strict",
     default_visibility = [
-        "//:clients",
-        "//:internal",
+        "//visibility:public",
     ],
 )
 
@@ -31,10 +30,14 @@ licenses(["notice"])
 exports_files(
     ["tensor_api_runner.bzl"],
     visibility = [
-        "//:clients",
-        "//:internal",
+        "//visibility:public",
     ],
 )
+
+_NOT_WINDOWS = select({
+    "@platforms//os:windows": ["@platforms//:incompatible"],
+    "//conditions:default": [],
+})
 
 # TAP requests affected targets explicitly, so incompatible targets must also be
 # filtered out of the buildable units of other platforms via tags.
@@ -58,6 +61,8 @@ cc_library(
         "tensor_api_llm_executor.h",
         "tensor_api_model_resources.h",
     ],
+    tags = ["nowindows"],
+    target_compatible_with = _NOT_WINDOWS,
     deps = [
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:nullability",
@@ -119,6 +124,8 @@ cc_library(
 # family takes its `<model>_decoder` target here.
 cc_library(
     name = "tensor_api_backend",
+    tags = ["nowindows"],
+    target_compatible_with = _NOT_WINDOWS,
     deps = [
         ":tensor_api_llm_executor",
         "@litert//tensor/models/gemma4:gemma4_decoder",
@@ -232,9 +239,7 @@ cc_test(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
-        "@flatbuffers//include/flatbuffers:buffer",
-        "@flatbuffers//include/flatbuffers:flatbuffer_builder",
-        "@flatbuffers//include/flatbuffers:vector",
+        "@flatbuffers//:runtime_cc",
         "@litert//litert/cc:litert_macros",
         "@litert//litert/cc:litert_tensor_buffer",
         "@litert//tensor/models/common:tensor_api_decoder",

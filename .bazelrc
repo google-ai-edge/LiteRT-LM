@@ -426,6 +426,9 @@ build:avx_win --copt=/arch:AVX
 # --enable_platform_specific_config (do not add --config=windows here, which
 # expands repeatable build:windows copts/linkopts twice).
 build:linux_x86_64 --copt=-mavx2
+# llama.cpp's x86 AVX2 kernels require FMA and F16C alongside AVX2.
+build:linux_x86_64 --per_file_copt=external/llama_cpp/.*@-mfma
+build:linux_x86_64 --per_file_copt=external/llama_cpp/.*@-mf16c
 build:windows_x86_64 --copt=/arch:AVX2
 
 # Windows ARM64 (native or cross-compiled from x86_64) with MSVC.
