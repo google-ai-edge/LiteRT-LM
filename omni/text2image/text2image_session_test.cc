@@ -15,6 +15,8 @@
 #include "omni/text2image/text2image_session.h"
 
 #include <cstdint>
+#include <filesystem>  // NOLINT
+#include <fstream>
 #include <memory>
 #include <string>
 #include <utility>
@@ -43,6 +45,7 @@
 #include "omni/omni_engine.h"
 #include "omni/omni_registry.h"
 #include "omni/omni_session.h"
+#include "omni/testing/test_bundle_utils.h"
 #include "omni/text2image/bonsai_flux2.h"
 #include "omni/text2image/flux2/flux2_factory.h"
 #include "omni/text2image/flux2/flux2_model_config.h"
@@ -53,6 +56,7 @@
 #include "runtime/framework/threadpool.h"
 #include "runtime/proto/text2image_metadata.pb.h"
 #include "runtime/proto/text2image_session_config.pb.h"
+#include "schema/core/litertlm_header_schema_generated.h"
 #include "support/util/test_utils.h"  // IWYU pragma: keep for ASSERT_OK
 
 namespace litert::omni::text2image {
@@ -927,6 +931,106 @@ TEST(Text2ImageConfigResolutionTest,
     absl::SetFlag(&FLAGS_flux2_klein_vae_gpu_precision, "invalid");
     EXPECT_THAT(ResolveFlux2KleinConfigForTesting(meta, OmniEngine::Settings{}),
                 StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
+TEST_F(Text2ImageSessionTest,
+       Flux2KleinAndBonsaiFactoriesRejectMismatchedImgSizeBeforeCompilation) {
+  const std::filesystem::path dir =
+      std::filesystem::path(::testing::TempDir()) / "t2i_early_size_factory";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  absl::Cleanup rm_dir = [&] { std::filesystem::remove_all(dir); };
+
+  // Write bundles carrying only Text2ImageMetadataProto (img_size=256) and NO
+  // TFLite graphs: reaching InitFlux2Resources would return NotFound/Internal
+  // for missing model sections, whereas the early check ahead of
+  // InitFlux2Resources returns InvalidArgument naming both 512 and 256.
+  const std::filesystem::path klein_path = dir / "klein_meta_only.litertlm";
+  {
+    lm::proto::Text2ImageMetadata meta;
+    meta.mutable_image_gen_model_type()
+        ->mutable_flux2_klein()
+        ->mutable_flux2_params()
+        ->set_img_size(256);
+    TestBundleSection meta_sec{
+        .data_type = lm::schema::AnySectionDataType_Text2ImageMetadataProto,
+        .bytes = meta.SerializeAsString(),
+    };
+    ASSERT_OK(WriteLitertLmTestBundle(klein_path, {meta_sec}));
+  }
+  const std::filesystem::path bonsai_path = dir / "bonsai_meta_only.litertlm";
+  {
+    lm::proto::Text2ImageMetadata meta;
+    meta.mutable_image_gen_model_type()
+        ->mutable_bonsai_flux2()
+        ->mutable_flux2_params()
+        ->set_img_size(256);
+    TestBundleSection meta_sec{
+        .data_type = lm::schema::AnySectionDataType_Text2ImageMetadataProto,
+        .bytes = meta.SerializeAsString(),
+    };
+    ASSERT_OK(WriteLitertLmTestBundle(bonsai_path, {meta_sec}));
+  }
+
+  lm::proto::Text2ImageSessionConfig mismatch_cfg;
+  mismatch_cfg.set_width(512);
+  mismatch_cfg.set_height(512);
+
+  OmniEngine::Settings klein_settings;
+  klein_settings.model_path = klein_path.string();
+  klein_settings.cache_dir = ":nocache";
+  EXPECT_THAT(
+      OmniEngine::Create("flux2-klein", klein_settings, &mismatch_cfg),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               testing::AllOf(HasSubstr("512"), HasSubstr("256"))));
+
+  OmniEngine::Settings bonsai_settings;
+  bonsai_settings.model_path = bonsai_path.string();
+  bonsai_settings.cache_dir = ":nocache";
+  EXPECT_THAT(
+      OmniEngine::Create("bonsai-flux2", bonsai_settings, &mismatch_cfg),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               testing::AllOf(HasSubstr("512"), HasSubstr("256"))));
+
+  // Missing bundle returns NotFoundError even when a non-default --img_size is
+  // requested (must not validate against default config.img_size before
+  // checking for the bundle).
+  const std::filesystem::path empty_dir = dir / "empty_model_dir";
+  std::filesystem::create_directories(empty_dir);
+  lm::proto::Text2ImageSessionConfig non_default_cfg;
+  non_default_cfg.set_width(256);
+  non_default_cfg.set_height(256);
+  for (const absl::string_view model_name : {"flux2-klein", "bonsai-flux2"}) {
+    OmniEngine::Settings missing_settings;
+    missing_settings.model_path = empty_dir.string();
+    missing_settings.cache_dir = ":nocache";
+    EXPECT_THAT(
+        OmniEngine::Create(model_name, missing_settings, &non_default_cfg),
+        StatusIs(absl::StatusCode::kNotFound));
+  }
+
+  // End-to-end check that NVIDIA NPU `:nocache` rejection in
+  // `InitFlux2Resources` is reached and surfaced with `InvalidArgumentError`
+  // through both FLUX.2 factories (while `FailedPreconditionError` propagation
+  // from `InitFlux2Resources` is covered in `flux2_test.cc`).
+  const std::filesystem::path dispatch_dir = dir / "dispatch";
+  std::filesystem::create_directories(dispatch_dir);
+  {
+    std::ofstream fake_lib(dispatch_dir / "libLiteRtDispatch_Nvidia.so");
+    ASSERT_TRUE(fake_lib.good());
+  }
+  for (const auto& [model_name, path] :
+       std::vector<std::pair<absl::string_view, std::filesystem::path>>{
+           {"flux2-klein", klein_path}, {"bonsai-flux2", bonsai_path}}) {
+    OmniEngine::Settings npu_settings;
+    npu_settings.model_path = path.string();
+    npu_settings.backend = OmniEngine::Settings::Backend::kNpu;
+    npu_settings.litert_dispatch_lib_dir = dispatch_dir.string();
+    npu_settings.cache_dir = ":nocache";
+    EXPECT_THAT(OmniEngine::Create(model_name, npu_settings),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("--cache_dir=:nocache")));
   }
 }
 

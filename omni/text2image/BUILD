@@ -65,6 +65,7 @@ cc_library(
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/types:span",
         "//omni/base:io_types",
+        "//omni/utils:npy_reader",
         "//omni/utils:tensor_utils",
     ],
 )
@@ -80,6 +81,7 @@ cc_test(
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/types:span",
         "//omni/base:io_types",
+        "//omni/utils:npy_reader",
         "//support/util:test_utils",
     ],
 )
@@ -334,12 +336,14 @@ cc_test(
         "//omni/base:io_types",
         "//omni/base:model_resources",
         "//omni/base:stage",
+        "//omni/testing:test_bundle_utils",
         "//omni/text2image/flux2:flux2_factory",
         "//omni/text2image/flux2:flux2_model_config",
         "//runtime/components:model_resources",
         "//runtime/framework:threadpool",
         "//runtime/proto:text2image_metadata_cc_proto",
         "//runtime/proto:text2image_session_config_cc_proto",
+        "//schema/core:litertlm_header_schema",
         "//support/util:test_utils",
     ],
 )

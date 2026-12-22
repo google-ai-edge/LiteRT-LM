@@ -16,9 +16,11 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <ratio>
 #include <string>
 #include <utility>
 #include <vector>
@@ -37,6 +39,7 @@
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#include "omni/base/io_types.h"
 #include "omni/base/litert_runner.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/flux2/flux2_math.h"
@@ -293,6 +296,7 @@ absl::Status KleinTextEncoderStage::ScheduleInternal() {
   if (!prompt.ok()) {
     return prompt.status();
   }
+  const auto encode_start = std::chrono::steady_clock::now();
   const Text2ImagePrompt& prompt_req = *prompt;
 
   ABSL_ASSIGN_OR_RETURN(std::vector<int> user_tokens,
@@ -339,9 +343,18 @@ absl::Status KleinTextEncoderStage::ScheduleInternal() {
       InterleaveThreeEncoderTaps(taps[0], taps[1], taps[2], seq_len,
                                  hidden_dim_));
 
+  const auto encode_end = std::chrono::steady_clock::now();
+  ImageGenTiming timing;
+  timing.text_encode_ms =
+      std::chrono::duration<double, std::milli>(encode_end - encode_start)
+          .count();
+  timing.pipeline_start = encode_start;
+  timing.has_pipeline_start = true;
+
   TextEncoderOutput output;
   output.metadata = prompt_req.metadata;
   output.prompt_embeds = std::move(prompt_embeds);
+  output.timing = std::move(timing);
   PushOutput(std::move(output));
   return absl::OkStatus();
 }
