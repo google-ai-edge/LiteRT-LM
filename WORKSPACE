@@ -232,6 +232,24 @@ http_archive(
     url = "https://github.com/bazelbuild/rules_android/releases/download/v0.7.2/rules_android-v0.7.2.tar.gz",
 )
 
+# build_bazel_rules_android (must be declared before tf_workspace to override TF's
+# variant, whose patch_cmds use `sed -i` — that fails on Windows runners with an
+# empty stderr and aborts every //c:litert-lm analysis there). Same v0.6.0 pin
+# and patch content as TF's workspace2.bzl, with the in-place edits rewritten as
+# redirect+mv — the same Windows-safe form the rules_android override above uses.
+http_archive(
+    name = "build_bazel_rules_android",
+    patch_cmds = [
+        "sed -e 's|@androidsdk//:sdk|:toolchain_type|g' toolchains/android_sdk/BUILD > toolchains/android_sdk/BUILD.tmp && mv toolchains/android_sdk/BUILD.tmp toolchains/android_sdk/BUILD",
+        "sed -e 's|:bootclasspath_android_only|@rules_java//toolchains:platformclasspath|g' tools/jdk/BUILD > tools/jdk/BUILD.tmp && mv tools/jdk/BUILD.tmp tools/jdk/BUILD",
+        "sed -e '/@bazel_gazelle/d; /gazelle(/d' BUILD > BUILD.tmp && mv BUILD.tmp BUILD",
+        "sed -e 's|jars = \\[.*\\]|jars = []|g; s|runtime_deps = \\[.*\\]|runtime_deps = []|g; /r8:desugar/d; /:d8_desugar_params/d; /:full_desugar_jdk_libs_config_json/d' tools/android/BUILD > tools/android/BUILD.tmp && mv tools/android/BUILD.tmp tools/android/BUILD",
+    ],
+    sha256 = "af84b69ab3d16dd1a41056286e6511f147a94ccea995603e13e934c915c1631c",
+    strip_prefix = "rules_android-0.6.0",
+    url = "https://github.com/bazelbuild/rules_android/releases/download/v0.6.0/rules_android-v0.6.0.tar.gz",
+)
+
 # Go rules and Gazelle for rules_android (must be declared before tf_workspace to override ancient versions)
 http_archive(
     name = "io_bazel_rules_go",
@@ -259,6 +277,30 @@ http_archive(
     sha256 = TENSORFLOW_SHA256,
     strip_prefix = "tensorflow-" + TENSORFLOW_REF,
     url = "https://github.com/tensorflow/tensorflow/archive/" + TENSORFLOW_REF + ".tar.gz",
+)
+
+# Portable SIMD with runtime dispatch, used by the image preprocessor.
+# Dual-licensed Apache-2.0 / BSD-3-Clause.
+# Must be declared before `tf_workspace2()`: TensorFlow's `com_google_highway()`
+# already claims the `@highway` repo with its own `build.patch`, and a later
+# declaration in this file never takes effect (`tf_http_archive` only skips, it
+# never re-declares). Highway is linked statically under Windows monolithic
+# builds without `/arch:AVX2`, so its Bazel `BUILD` has to stop exporting
+# `HWY_SHARED_DEFINE` to consumers — otherwise `pixel_convert.cc` declares
+# `hwy::SupportedTargets` / `hwy::GetChosenTarget` as `__declspec(dllimport)`
+# and `//c:litert-lm` fails with LNK2019 on the `__imp_` symbols.
+# TF's patch is applied first (it owns the `include_prefix` / public-header
+# layout TF and XLA expect); ours removes the MSVC `DEFINES` block.
+http_archive(
+    name = "highway",
+    patch_args = ["-p1"],
+    patches = [
+        "@org_tensorflow//third_party/com_google_highway:build.patch",
+        "@//third_party/highway:highway.patch",
+    ],
+    sha256 = "e72241ac9524bb653ae52ced768b508045d4438726a303f10181a38f764a453c",
+    strip_prefix = "highway-1.4.0",
+    url = "https://github.com/google/highway/archive/refs/tags/1.4.0.tar.gz",
 )
 
 # Pre-declare a no-op `@local_config_android` before `tf_workspace1()` so
@@ -683,19 +725,6 @@ http_archive(
     sha256 = "119b9f3cca3e50225dc946ed1acd1b7a160943bc8bf549760109cea4e4e7c836",
     strip_prefix = "stb-f58f558c120e9b32c217290b80bad1a0729fbb2c",
     url = "https://github.com/nothings/stb/archive/f58f558c120e9b32c217290b80bad1a0729fbb2c.zip",
-)
-
-# Portable SIMD with runtime dispatch, used by the image preprocessor.
-# Dual-licensed Apache-2.0 / BSD-3-Clause.
-# Patch out HWY_SHARED_DEFINE on MSVC/clang-cl since LiteRT-LM links Highway
-# statically under Windows monolithic builds (avoids LNK2019 on __imp_hwy::*).
-http_archive(
-    name = "highway",
-    patch_args = ["-p1"],
-    patches = ["@//third_party/highway:highway.patch"],
-    sha256 = "e72241ac9524bb653ae52ced768b508045d4438726a303f10181a38f764a453c",
-    strip_prefix = "highway-1.4.0",
-    url = "https://github.com/google/highway/archive/refs/tags/1.4.0.tar.gz",
 )
 
 http_archive(
