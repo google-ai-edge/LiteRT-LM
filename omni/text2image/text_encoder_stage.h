@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,7 @@ struct TextEncoderOutput {
   // populated when `TextEncoderConfig::encode_negative_prompt` is true.
   std::vector<float> negative_prompt_embeds;
   int negative_active_len = 0;
+  std::optional<ImageGenTiming> timing;
 };
 
 // Configuration for `TextEncoderStage`.

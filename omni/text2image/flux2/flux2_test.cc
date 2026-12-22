@@ -12,27 +12,46 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
+#include <cstdlib>
+#include <filesystem>  // NOLINT
+#include <fstream>
+#include <initializer_list>
+#include <ios>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <ratio>
 #include <string>
+#include <system_error>  // NOLINT
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
+#include "absl/cleanup/cleanup.h"  // from @com_google_absl
+#include "absl/log/log_entry.h"  // from @com_google_absl
+#include "absl/log/log_sink.h"  // from @com_google_absl
+#include "absl/log/log_sink_registry.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/litert_common.h"  // from @litert
+#include "litert/c/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/litert_element_type.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_layout.h"  // from @litert
@@ -41,11 +60,15 @@
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/options/litert_gpu_options.h"  // from @litert
+#include "litert/vendors/nvidia/cache_layout.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/litert_runner.h"
 #include "omni/base/mock_litert_runner.h"
 #include "omni/base/model_resources.h"
+#include "omni/base/model_utils.h"
+#include "omni/base/nvidia_npu.h"
 #include "omni/base/stage.h"
+#include "omni/testing/test_bundle_utils.h"
 #include "omni/text2image/flux2/flux2_denoiser_stage.h"
 #include "omni/text2image/flux2/flux2_factory.h"
 #include "omni/text2image/flux2/flux2_math.h"
@@ -54,10 +77,16 @@
 #include "omni/text2image/flux2/klein_denoiser_stage.h"
 #include "omni/text2image/flux2/klein_text_encoder_stage.h"
 #include "omni/text2image/prompt_source.h"
+#include "omni/text2image/text2image_math.h"
 #include "omni/text2image/text2image_session.h"
 #include "omni/text2image/text_encoder_stage.h"
+#include "omni/utils/npy_reader.h"
+#include "omni/utils/tensor_utils.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/proto/text2image_session_config.pb.h"
+#include "runtime/util/file_util.h"
+#include "runtime/util/nvidia_cache_env.h"
+#include "schema/core/litertlm_header_schema_generated.h"
 #include "support/tokenizer/tokenizer.h"
 #include "support/util/test_utils.h"  // IWYU pragma: keep for ASSERT_OK
 
@@ -66,6 +95,8 @@ namespace {
 
 using ::absl_testing::StatusIs;
 using ::testing::_;
+using ::testing::AllOf;
+using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::FloatNear;
 using ::testing::HasSubstr;
@@ -1555,5 +1586,2423 @@ TEST(Flux2ModelConfigTest, PopulateFlux2ConfigFromProtoParsesGpuPrecision) {
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+class CapturingLogSink : public absl::LogSink {
+ public:
+  void Send(const absl::LogEntry& entry) override {
+    absl::MutexLock lock(mu_);
+    messages_.emplace_back(entry.text_message());
+  }
+
+  std::vector<std::string> Messages() const {
+    absl::MutexLock lock(mu_);
+    return messages_;
+  }
+
+ private:
+  mutable absl::Mutex mu_;
+  std::vector<std::string> messages_ ABSL_GUARDED_BY(mu_);
+};
+
+void RestoreEnvVar(absl::string_view name,
+                   const std::optional<std::string>& value) {
+  if (value.has_value()) {
+    lm::SetNvidiaEnvValue(name, *value);
+  } else {
+    lm::UnsetNvidiaEnvValue(name);
+  }
+}
+
+absl::Status WriteMinimalKleinTestBundle(const std::filesystem::path& path) {
+  const std::string tiny_tflite = BuildMinimalTfliteModelBuffer(
+      {TestTensorSpec{.name = "x", .dims = {1, 2}}},
+      {TestTensorSpec{
+          .name = "y", .dims = {1, 2}, .float_values = {0.f, 0.f}}});
+  std::vector<TestBundleSection> sections = {
+      MakeGenericBinarySection("qwen_embed_fp16.bin", std::string(16, '\0')),
+      MakeTfLiteModelSection("tf_lite_text_encoder_0", tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_text_encoder_1", tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_text_encoder_2", tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_diffusion_transformer_initial",
+                             tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_diffusion_transformer_double_block_0",
+                             tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_diffusion_transformer_double_block_1",
+                             tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_diffusion_transformer_single_block_0",
+                             tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_diffusion_transformer_single_block_1",
+                             tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_diffusion_transformer_single_block_2",
+                             tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_diffusion_transformer_single_block_3",
+                             tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_diffusion_transformer_final",
+                             tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_image_decoder", tiny_tflite),
+  };
+  return WriteLitertLmTestBundle(path, sections);
+}
+
+TEST(Flux2NvidiaNpuTest, InitKleinResourcesDrivesAll12GraphsStrictAndFallback) {
+  const std::filesystem::path root =
+      std::filesystem::path(::testing::TempDir()) / "flux2_nvidia_npu_test";
+  std::filesystem::remove_all(root);
+  const std::filesystem::path dispatch_dir = root / "dispatch";
+  const std::filesystem::path cache_dir = root / "cache";
+  const std::filesystem::path read_only_dir = root / "read_only";
+  const std::filesystem::path bundle_path = root / "klein_test.litertlm";
+  const std::filesystem::path ro_bundle_path =
+      read_only_dir / "klein_test.litertlm";
+  std::filesystem::create_directories(dispatch_dir);
+  std::filesystem::create_directories(cache_dir);
+  std::filesystem::create_directories(read_only_dir);
+  {
+    std::ofstream fake_lib(dispatch_dir / "libLiteRtDispatch_Nvidia.so");
+    ASSERT_TRUE(fake_lib.good());
+  }
+  ASSERT_OK(WriteMinimalKleinTestBundle(bundle_path));
+  ASSERT_OK(WriteMinimalKleinTestBundle(ro_bundle_path));
+
+  const std::optional<std::string> orig_policy =
+      lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar);
+  absl::Cleanup cleanup = [&] {
+    RestoreEnvVar(kNvidiaPartitionPolicyEnvVar, orig_policy);
+    std::error_code ec;
+    if (std::filesystem::exists(read_only_dir, ec)) {
+      std::filesystem::permissions(read_only_dir,
+                                   std::filesystem::perms::owner_write,
+                                   std::filesystem::perm_options::add, ec);
+    }
+    std::filesystem::remove_all(root, ec);
+  };
+  lm::UnsetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar);
+
+  ASSERT_OK_AND_ASSIGN(auto lm_res,
+                       CreateLmModelResources(bundle_path.string()));
+  auto env = Environment::Create({});
+  ASSERT_TRUE(env.HasValue());
+  auto shared_env = std::make_shared<Environment>(std::move(*env));
+
+  // 1. Every uncached state (:nocache, empty cache_dir + read-only model dir,
+  // bare filename + empty cache_dir) is rejected on NVIDIA NPU with
+  // InvalidArgumentError naming --cache_dir; explicit unwritable cache_dir
+  // propagates PermissionDeniedError.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = true;
+    EXPECT_THAT(
+        InitFlux2Resources(
+            cfg, bundle_path.string(), ":nocache", lm::Backend::NPU,
+            /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 AllOf(HasSubstr("--cache_dir"), HasSubstr(":nocache"))));
+
+    // Bare filename with empty cache_dir (uncached).
+    EXPECT_THAT(
+        InitFlux2Resources(
+            cfg, "nonexistent_bare_klein.litertlm", /*cache_dir=*/"",
+            lm::Backend::NPU, /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("--cache_dir")));
+
+    // Explicit unwritable cache_dir keeps PermissionDeniedError.
+    EXPECT_THAT(
+        InitFlux2Resources(
+            cfg, bundle_path.string(), "/non/existent/cache/dir",
+            lm::Backend::NPU, /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false),
+        StatusIs(absl::StatusCode::kPermissionDenied));
+
+    // Read-only model dir with empty cache_dir.
+    std::filesystem::permissions(read_only_dir,
+                                 std::filesystem::perms::owner_write |
+                                     std::filesystem::perms::group_write |
+                                     std::filesystem::perms::others_write,
+                                 std::filesystem::perm_options::remove);
+    if (!lm::IsDirectoryWritable(read_only_dir.string())) {  // Not as root.
+      EXPECT_THAT(
+          InitFlux2Resources(
+              cfg, ro_bundle_path.string(), /*cache_dir=*/"", lm::Backend::NPU,
+              /*num_threads=*/2, *shared_env, *resources,
+              /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+              /*npu_allow_cpu_fallback=*/false),
+          StatusIs(absl::StatusCode::kInvalidArgument,
+                   HasSubstr("--cache_dir")));
+    }
+    std::filesystem::permissions(read_only_dir,
+                                 std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::add);
+  }
+
+  // 2. Strict NVIDIA path via fake compiler: all 12 Klein graphs see
+  // LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion,
+  // npu_require_full_acceleration=true, and log OMNI_NPU_GRAPH lines.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = true;
+    CapturingLogSink sink;
+    absl::AddLogSink(&sink);
+    absl::Cleanup remove_sink = [&] { absl::RemoveLogSink(&sink); };
+
+    std::vector<std::string> compiled_names;
+    ASSERT_OK(InitFlux2ResourcesForTesting(
+        cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/2, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/false,
+        [&](::litert::Environment&, const ModelOptions& opts, absl::string_view,
+            absl::string_view resource_name,
+            ModelResources&) -> absl::StatusOr<bool> {
+          compiled_names.emplace_back(resource_name);
+          lm::NvidiaEnvMutex().AssertHeld();
+          EXPECT_EQ(lm::GetNvidiaEnvValueLocked(kNvidiaPartitionPolicyEnvVar),
+                    "diffusion");
+          EXPECT_EQ(opts.litert_dispatch_lib_dir, dispatch_dir.string());
+          EXPECT_TRUE(opts.npu_require_full_acceleration);
+          return true;
+        }));
+    // Partition policy env var is restored after compilation.
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar),
+              std::nullopt);
+    EXPECT_THAT(
+        compiled_names,
+        ElementsAre("flux2_textenc_0", "flux2_textenc_1", "flux2_textenc_2",
+                    "flux2_dit_initial", "flux2_dit_double_0",
+                    "flux2_dit_double_1", "flux2_dit_single_0",
+                    "flux2_dit_single_1", "flux2_dit_single_2",
+                    "flux2_dit_single_3", "flux2_dit_final", "flux2_vae"));
+    int npu_graph_lines = 0;
+    for (const std::string& msg : sink.Messages()) {
+      if (absl::StrContains(msg, "OMNI_NPU_GRAPH ")) {
+        ++npu_graph_lines;
+        EXPECT_THAT(msg, HasSubstr("\"fully_accelerated\":true"));
+      }
+    }
+    EXPECT_EQ(npu_graph_lines, 12);
+  }
+
+  // 3. Strict mode fails with FailedPreconditionError naming the graph that was
+  // not fully accelerated.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = true;
+    EXPECT_THAT(
+        InitFlux2ResourcesForTesting(
+            cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+            /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false,
+            [](::litert::Environment&, const ModelOptions&, absl::string_view,
+               absl::string_view resource_name,
+               ModelResources&) -> absl::StatusOr<bool> {
+              return resource_name != "flux2_dit_single_2";
+            }),
+        StatusIs(absl::StatusCode::kFailedPrecondition,
+                 HasSubstr("flux2_dit_single_2")));
+  }
+
+  // 3b. A compile error preserves the status code and original message while
+  // naming the failing graph, adding the --npu_allow_cpu_fallback hint in
+  // strict mode, logging OMNI_NPU_GRAPH, and restoring the policy env var.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = true;
+    CapturingLogSink sink;
+    absl::AddLogSink(&sink);
+    absl::Cleanup remove_sink = [&] { absl::RemoveLogSink(&sink); };
+    EXPECT_THAT(
+        InitFlux2ResourcesForTesting(
+            cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+            /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false,
+            [](::litert::Environment&, const ModelOptions&, absl::string_view,
+               absl::string_view resource_name,
+               ModelResources&) -> absl::StatusOr<bool> {
+              if (resource_name == "flux2_textenc_1") {
+                return absl::InternalError("boom");
+              }
+              return true;
+            }),
+        StatusIs(absl::StatusCode::kInternal,
+                 AllOf(HasSubstr("flux2_textenc_1"), HasSubstr("boom"),
+                       HasSubstr("--npu_allow_cpu_fallback"))));
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar),
+              std::nullopt);
+    EXPECT_THAT(sink.Messages(),
+                Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_textenc_1\","
+                         "\"fully_accelerated\":false}"));
+  }
+
+  // 3c. Real-path strict compilation (no compiler hook): when LiteRT rejects
+  // unaccelerated ops on NPU, the error names flux2_textenc_0, keeps LiteRT's
+  // message and --npu_allow_cpu_fallback hint, logs OMNI_NPU_GRAPH, and does
+  // not insert the rejected model into `resources`.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = true;
+    CapturingLogSink sink;
+    absl::AddLogSink(&sink);
+    absl::Cleanup remove_sink = [&] { absl::RemoveLogSink(&sink); };
+
+    absl::Status status = InitFlux2Resources(
+        cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/1, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/false);
+    ASSERT_FALSE(status.ok());
+    EXPECT_FALSE(resources->HasCompiledModel("flux2_textenc_0"));
+    EXPECT_THAT(status.message(), HasSubstr("flux2_textenc_0"));
+    EXPECT_THAT(status.message(), HasSubstr("--npu_allow_cpu_fallback"));
+    EXPECT_THAT(status.message(), HasSubstr("Failed to compile"));
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar),
+              std::nullopt);
+    EXPECT_THAT(sink.Messages(),
+                Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_textenc_0\","
+                         "\"fully_accelerated\":false}"));
+  }
+
+  // 4. With npu_allow_cpu_fallback=true, real compilation of all 12 graphs
+  // succeeds on CPU fallback and logs 12 OMNI_NPU_GRAPH lines.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = true;
+    CapturingLogSink sink;
+    absl::AddLogSink(&sink);
+    absl::Cleanup remove_sink = [&] { absl::RemoveLogSink(&sink); };
+
+    ASSERT_OK(InitFlux2Resources(
+        cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/1, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/true));
+    EXPECT_TRUE(resources->HasCompiledModel("flux2_textenc_0"));
+    EXPECT_TRUE(resources->HasCompiledModel("flux2_dit_single_3"));
+    EXPECT_TRUE(resources->HasCompiledModel("flux2_vae"));
+    int npu_graph_lines = 0;
+    for (const std::string& msg : sink.Messages()) {
+      if (absl::StrContains(msg, "OMNI_NPU_GRAPH ")) {
+        ++npu_graph_lines;
+        EXPECT_THAT(msg, HasSubstr("\"fully_accelerated\":false"));
+      }
+    }
+    EXPECT_EQ(npu_graph_lines, 12);
+  }
+}
+
+absl::Status WriteMinimalBonsaiTestBundle(const std::filesystem::path& path) {
+  const std::string tiny_tflite = BuildMinimalTfliteModelBuffer(
+      {TestTensorSpec{.name = "x", .dims = {1, 2}}},
+      {TestTensorSpec{
+          .name = "y", .dims = {1, 2}, .float_values = {0.f, 0.f}}});
+  lm::proto::Text2ImageMetadata meta;
+  meta.mutable_image_gen_model_type()
+      ->mutable_bonsai_flux2()
+      ->mutable_flux2_params()
+      ->set_img_size(512);
+  std::vector<TestBundleSection> sections = {
+      TestBundleSection{
+          .data_type = lm::schema::AnySectionDataType_Text2ImageMetadataProto,
+          .bytes = meta.SerializeAsString(),
+      },
+      MakeTfLiteModelSection("tf_lite_text_encoder", tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_image_denoiser", tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_image_decoder", tiny_tflite),
+  };
+  return WriteLitertLmTestBundle(path, sections);
+}
+
+TEST(Flux2NvidiaNpuTest, InitBonsaiResourcesDrivesAll3GraphsStrictAndFallback) {
+  const std::filesystem::path root =
+      std::filesystem::path(::testing::TempDir()) /
+      "flux2_bonsai_nvidia_npu_test";
+  std::filesystem::remove_all(root);
+  const std::filesystem::path dispatch_dir = root / "dispatch";
+  const std::filesystem::path cache_dir = root / "cache";
+  const std::filesystem::path read_only_dir = root / "read_only";
+  const std::filesystem::path bundle_path = root / "bonsai_test.litertlm";
+  const std::filesystem::path ro_bundle_path =
+      read_only_dir / "bonsai_test.litertlm";
+  std::filesystem::create_directories(dispatch_dir);
+  std::filesystem::create_directories(cache_dir);
+  std::filesystem::create_directories(read_only_dir);
+  {
+    std::ofstream fake_lib(dispatch_dir / "libLiteRtDispatch_Nvidia.so");
+    ASSERT_TRUE(fake_lib.good());
+  }
+  ASSERT_OK(WriteMinimalBonsaiTestBundle(bundle_path));
+  ASSERT_OK(WriteMinimalBonsaiTestBundle(ro_bundle_path));
+
+  const std::optional<std::string> orig_policy =
+      lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar);
+  absl::Cleanup cleanup = [&] {
+    RestoreEnvVar(kNvidiaPartitionPolicyEnvVar, orig_policy);
+    std::error_code ec;
+    if (std::filesystem::exists(read_only_dir, ec)) {
+      std::filesystem::permissions(read_only_dir,
+                                   std::filesystem::perms::owner_write,
+                                   std::filesystem::perm_options::add, ec);
+    }
+    std::filesystem::remove_all(root, ec);
+  };
+  lm::UnsetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar);
+
+  ASSERT_OK_AND_ASSIGN(auto lm_res,
+                       CreateLmModelResources(bundle_path.string()));
+  auto env = Environment::Create({});
+  ASSERT_TRUE(env.HasValue());
+  auto shared_env = std::make_shared<Environment>(std::move(*env));
+
+  // 1. Every uncached state (:nocache, empty cache_dir + read-only model dir,
+  // bare filename + empty cache_dir) is rejected on NVIDIA NPU with
+  // InvalidArgumentError naming --cache_dir; explicit unwritable cache_dir
+  // propagates PermissionDeniedError.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    EXPECT_THAT(
+        InitFlux2Resources(
+            cfg, bundle_path.string(), ":nocache", lm::Backend::NPU,
+            /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 AllOf(HasSubstr("--cache_dir"), HasSubstr(":nocache"))));
+
+    // Bare filename with empty cache_dir (uncached).
+    EXPECT_THAT(
+        InitFlux2Resources(
+            cfg, "nonexistent_bare_bonsai.litertlm", /*cache_dir=*/"",
+            lm::Backend::NPU, /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("--cache_dir")));
+
+    // Explicit unwritable cache_dir keeps PermissionDeniedError.
+    EXPECT_THAT(
+        InitFlux2Resources(
+            cfg, bundle_path.string(), "/non/existent/cache/dir",
+            lm::Backend::NPU, /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false),
+        StatusIs(absl::StatusCode::kPermissionDenied));
+
+    // Read-only model dir with empty cache_dir.
+    std::filesystem::permissions(read_only_dir,
+                                 std::filesystem::perms::owner_write |
+                                     std::filesystem::perms::group_write |
+                                     std::filesystem::perms::others_write,
+                                 std::filesystem::perm_options::remove);
+    if (!lm::IsDirectoryWritable(read_only_dir.string())) {  // Not as root.
+      EXPECT_THAT(
+          InitFlux2Resources(
+              cfg, ro_bundle_path.string(), /*cache_dir=*/"", lm::Backend::NPU,
+              /*num_threads=*/2, *shared_env, *resources,
+              /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+              /*npu_allow_cpu_fallback=*/false),
+          StatusIs(absl::StatusCode::kInvalidArgument,
+                   HasSubstr("--cache_dir")));
+    }
+    std::filesystem::permissions(read_only_dir,
+                                 std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::add);
+  }
+
+  // 2. Strict NVIDIA path via fake compiler: all 3 Bonsai graphs see
+  // LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion,
+  // npu_require_full_acceleration=true, and log one OMNI_NPU_GRAPH line each.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    CapturingLogSink sink;
+    absl::AddLogSink(&sink);
+    absl::Cleanup remove_sink = [&] { absl::RemoveLogSink(&sink); };
+
+    std::vector<std::string> compiled_names;
+    ASSERT_OK(InitFlux2ResourcesForTesting(
+        cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/2, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/false,
+        [&](::litert::Environment&, const ModelOptions& opts, absl::string_view,
+            absl::string_view resource_name,
+            ModelResources&) -> absl::StatusOr<bool> {
+          compiled_names.emplace_back(resource_name);
+          lm::NvidiaEnvMutex().AssertHeld();
+          EXPECT_EQ(lm::GetNvidiaEnvValueLocked(kNvidiaPartitionPolicyEnvVar),
+                    "diffusion");
+          EXPECT_EQ(opts.litert_dispatch_lib_dir, dispatch_dir.string());
+          EXPECT_TRUE(opts.npu_require_full_acceleration);
+          return true;
+        }));
+    // Partition policy env var is restored after compilation.
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar),
+              std::nullopt);
+    EXPECT_FALSE(cfg.is_klein);
+    EXPECT_THAT(compiled_names,
+                ElementsAre("flux2_textenc", "flux2_dit", "flux2_vae"));
+    int npu_graph_lines = 0;
+    const std::vector<std::string> messages = sink.Messages();
+    for (const std::string& msg : messages) {
+      if (absl::StrContains(msg, "OMNI_NPU_GRAPH ")) {
+        ++npu_graph_lines;
+        EXPECT_THAT(msg, HasSubstr("\"fully_accelerated\":true"));
+      }
+    }
+    EXPECT_EQ(npu_graph_lines, 3);
+    EXPECT_THAT(messages,
+                Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_textenc\","
+                         "\"fully_accelerated\":true}"));
+    EXPECT_THAT(messages, Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_dit\","
+                                   "\"fully_accelerated\":true}"));
+    EXPECT_THAT(messages, Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_vae\","
+                                   "\"fully_accelerated\":true}"));
+  }
+
+  // 2b. Per-graph policy scoping: when initially unset, an interleaved CPU
+  // graph sees the env var restored to unset immediately after the preceding
+  // NVIDIA NPU graph finishes compiling, and the env var is restored again
+  // after the final NVIDIA NPU graph. Caller-set overrides are preserved.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    cfg.textenc_backend = lm::Backend::NPU;
+    cfg.dit_backend = lm::Backend::CPU;
+    cfg.vae_backend = lm::Backend::NPU;
+
+    std::vector<std::pair<std::string, std::string>> observed_policies;
+    ASSERT_OK(InitFlux2ResourcesForTesting(
+        cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/2, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/false,
+        [&](::litert::Environment&, const ModelOptions& opts, absl::string_view,
+            absl::string_view resource_name,
+            ModelResources&) -> absl::StatusOr<bool> {
+          std::optional<std::string> policy;
+          if (IsNvidiaNpu(opts.backend, opts.litert_dispatch_lib_dir)) {
+            lm::NvidiaEnvMutex().AssertHeld();
+            policy = lm::GetNvidiaEnvValueLocked(kNvidiaPartitionPolicyEnvVar);
+          } else {
+            policy = lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar);
+          }
+          observed_policies.emplace_back(std::string(resource_name),
+                                         policy.value_or("<unset>"));
+          return true;
+        }));
+    EXPECT_THAT(observed_policies,
+                ElementsAre(std::pair<std::string, std::string>(
+                                "flux2_textenc", "diffusion"),
+                            std::pair<std::string, std::string>(
+                                "flux2_dit", "<unset>"),
+                            std::pair<std::string, std::string>(
+                                "flux2_vae", "diffusion")));
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar),
+              std::nullopt);
+  }
+
+  // 2c. Explicit caller-set policy env var is preserved during and after
+  // compilation.
+  {
+    lm::SetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar, "default");
+    absl::Cleanup clear_policy = [&] {
+      lm::UnsetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar);
+    };
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    ASSERT_OK(InitFlux2ResourcesForTesting(
+        cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/2, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/false,
+        [&](::litert::Environment&, const ModelOptions&, absl::string_view,
+            absl::string_view, ModelResources&) -> absl::StatusOr<bool> {
+          lm::NvidiaEnvMutex().AssertHeld();
+          EXPECT_EQ(lm::GetNvidiaEnvValueLocked(kNvidiaPartitionPolicyEnvVar),
+                    "default");
+          return true;
+        }));
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar), "default");
+  }
+
+  // 3. Strict mode fails with FailedPreconditionError naming the graph that was
+  // not fully accelerated, and restores the policy env var.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    EXPECT_THAT(
+        InitFlux2ResourcesForTesting(
+            cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+            /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false,
+            [](::litert::Environment&, const ModelOptions&, absl::string_view,
+               absl::string_view resource_name,
+               ModelResources&) -> absl::StatusOr<bool> {
+              return resource_name != "flux2_dit";
+            }),
+        StatusIs(absl::StatusCode::kFailedPrecondition,
+                 HasSubstr("flux2_dit")));
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar),
+              std::nullopt);
+  }
+
+  // 3b. A compile error preserves the status code and original message while
+  // naming the failing graph, adding the --npu_allow_cpu_fallback hint in
+  // strict mode, logging OMNI_NPU_GRAPH, and restoring the policy env var.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    CapturingLogSink sink;
+    absl::AddLogSink(&sink);
+    absl::Cleanup remove_sink = [&] { absl::RemoveLogSink(&sink); };
+    EXPECT_THAT(
+        InitFlux2ResourcesForTesting(
+            cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+            /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false,
+            [](::litert::Environment&, const ModelOptions&, absl::string_view,
+               absl::string_view resource_name,
+               ModelResources&) -> absl::StatusOr<bool> {
+              if (resource_name == "flux2_dit") {
+                return absl::InternalError("boom");
+              }
+              return true;
+            }),
+        StatusIs(absl::StatusCode::kInternal,
+                 AllOf(HasSubstr("flux2_dit"), HasSubstr("boom"),
+                       HasSubstr("--npu_allow_cpu_fallback"))));
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar),
+              std::nullopt);
+    EXPECT_THAT(sink.Messages(),
+                Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_dit\","
+                         "\"fully_accelerated\":false}"));
+  }
+
+  // 3c. Real-path strict compilation (no compiler hook): when LiteRT rejects
+  // unaccelerated ops on NPU, the error names flux2_textenc, keeps LiteRT's
+  // message and --npu_allow_cpu_fallback hint, restores the policy env var,
+  // logs OMNI_NPU_GRAPH, and does not insert the rejected model into
+  // `resources`.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    CapturingLogSink sink;
+    absl::AddLogSink(&sink);
+    absl::Cleanup remove_sink = [&] { absl::RemoveLogSink(&sink); };
+
+    absl::Status status = InitFlux2Resources(
+        cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/1, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/false);
+    ASSERT_FALSE(status.ok());
+    EXPECT_FALSE(resources->HasCompiledModel("flux2_textenc"));
+    EXPECT_THAT(status.message(), HasSubstr("flux2_textenc"));
+    EXPECT_THAT(status.message(), HasSubstr("--npu_allow_cpu_fallback"));
+    EXPECT_THAT(status.message(), HasSubstr("Failed to compile"));
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar),
+              std::nullopt);
+    EXPECT_THAT(sink.Messages(),
+                Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_textenc\","
+                         "\"fully_accelerated\":false}"));
+  }
+
+  // 4. With npu_allow_cpu_fallback=true, real compilation of all 3 graphs
+  // succeeds on CPU fallback, logs 3 OMNI_NPU_GRAPH lines, and restores the
+  // policy env var.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    CapturingLogSink sink;
+    absl::AddLogSink(&sink);
+    absl::Cleanup remove_sink = [&] { absl::RemoveLogSink(&sink); };
+
+    ASSERT_OK(InitFlux2Resources(
+        cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/1, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/true));
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar),
+              std::nullopt);
+    EXPECT_TRUE(resources->HasCompiledModel("flux2_textenc"));
+    EXPECT_TRUE(resources->HasCompiledModel("flux2_dit"));
+    EXPECT_TRUE(resources->HasCompiledModel("flux2_vae"));
+    int npu_graph_lines = 0;
+    const std::vector<std::string> messages = sink.Messages();
+    for (const std::string& msg : messages) {
+      if (absl::StrContains(msg, "OMNI_NPU_GRAPH ")) {
+        ++npu_graph_lines;
+        EXPECT_THAT(msg, HasSubstr("\"fully_accelerated\":false"));
+      }
+    }
+    EXPECT_EQ(npu_graph_lines, 3);
+    EXPECT_THAT(messages,
+                Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_textenc\","
+                         "\"fully_accelerated\":false}"));
+    EXPECT_THAT(messages, Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_dit\","
+                                   "\"fully_accelerated\":false}"));
+    EXPECT_THAT(messages, Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_vae\","
+                                   "\"fully_accelerated\":false}"));
+  }
+}
+
+TEST_F(Flux2StagesTest, EndToEndStagesRecordAccurateTimingFields) {
+  Flux2ModelConfig config;
+  config.seq_len = 16;
+  config.prompt_dim = 8;
+  config.img_size = 16;
+  config.packed_ch = 128;
+  config.steps = 2;
+  config.default_seed = 42;
+
+  static constexpr int kTextSleepMs = 80;
+  static constexpr int kStepSleepMs = 60;
+  static constexpr int kVaeSleepMs = 80;
+
+  PushPromptSource prompt_source(ImageGenInputMetadata{
+      .width = 16, .height = 16, .num_inference_steps = 2, .seed = 42});
+  auto textenc_runner = std::make_unique<MockLiteRtRunner>();
+  ExpectBuffers(
+      *textenc_runner,
+      {{ElementType::Int32, {1, config.seq_len}, 4},
+       {ElementType::Int32, {1, config.seq_len}, 4}},
+      {{ElementType::Float32, {1, config.seq_len, config.prompt_dim}, 4}});
+  EXPECT_CALL(*textenc_runner, Run(absl::string_view(""), _, _))
+      .WillOnce([&config](absl::string_view, absl::Span<const TensorBuffer>,
+                          absl::Span<const TensorBuffer> outputs) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(kTextSleepMs));
+        std::vector<float> embeds(config.seq_len * config.prompt_dim, 0.25f);
+        auto& out = const_cast<TensorBuffer&>(outputs[0]);
+        EXPECT_TRUE(out.Write<float>(embeds).HasValue());
+        return absl::OkStatus();
+      });
+
+  TextEncoderStage::Config textenc_config;
+  textenc_config.seq_len = config.seq_len;
+  ASSERT_OK_AND_ASSIGN(
+      auto textenc_stage,
+      TextEncoderStage::Create(&prompt_source,
+                               std::make_unique<FakeTokenizer>(
+                                   support::TokenIds{1, 2}),
+                               std::move(textenc_runner), textenc_config));
+
+  auto dit_runner = std::make_unique<MockLiteRtRunner>();
+  ExpectBuffers(
+      *dit_runner,
+      {{ElementType::Float32, {1, 1, 128}, 4},
+       {ElementType::Float32, {1, config.seq_len, config.prompt_dim}, 4},
+       {ElementType::Float32, {1}, 4},
+       {ElementType::Float32, {1, 4}, 4},
+       {ElementType::Float32, {config.seq_len, 4}, 4}},
+      {{ElementType::Float32, {1, 1, 128}, 4}});
+  std::vector<double> actual_step_ms;
+  EXPECT_CALL(*dit_runner, Run(absl::string_view(""), _, _))
+      .WillRepeatedly(
+          [&actual_step_ms](absl::string_view, absl::Span<const TensorBuffer>,
+                            absl::Span<const TensorBuffer> outputs) {
+        const auto start = std::chrono::steady_clock::now();
+        std::this_thread::sleep_for(std::chrono::milliseconds(kStepSleepMs));
+        const auto end = std::chrono::steady_clock::now();
+        actual_step_ms.push_back(
+            std::chrono::duration<double, std::milli>(end - start).count());
+        std::vector<float> velocity(128, 0.0f);
+        auto& out = const_cast<TensorBuffer&>(outputs[0]);
+        EXPECT_TRUE(out.Write<float>(velocity).HasValue());
+        return absl::OkStatus();
+      });
+  ASSERT_OK_AND_ASSIGN(
+      auto denoiser_stage,
+      Flux2DenoiserStage::Create(textenc_stage.get(), config,
+                                 std::move(dit_runner)));
+
+  auto vae_runner = std::make_unique<MockLiteRtRunner>();
+  ExpectBuffers(*vae_runner, {{ElementType::Float32, {1, 32, 2, 2}, 4}},
+                {{ElementType::Float32, {1, 3, 16, 16}, 4}});
+  EXPECT_CALL(*vae_runner, Run(absl::string_view(""), _, _))
+      .WillOnce([](absl::string_view, absl::Span<const TensorBuffer>,
+                   absl::Span<const TensorBuffer> outputs) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(kVaeSleepMs));
+        std::vector<float> rgb(3 * 16 * 16, 0.0f);
+        auto& out = const_cast<TensorBuffer&>(outputs[0]);
+        EXPECT_TRUE(out.Write<float>(rgb).HasValue());
+        return absl::OkStatus();
+      });
+  ASSERT_OK_AND_ASSIGN(
+      auto vae_stage,
+      Flux2VaeDecoderStage::Create(denoiser_stage.get(), config,
+                                   std::move(vae_runner)));
+
+  ASSERT_OK(prompt_source.PushPrompt("timing test"));
+  const auto t0 = std::chrono::steady_clock::now();
+  ASSERT_OK(textenc_stage->Schedule());
+  const auto t1 = std::chrono::steady_clock::now();
+  ASSERT_OK(denoiser_stage->Schedule());
+  const auto t2 = std::chrono::steady_clock::now();
+  ASSERT_OK(vae_stage->Schedule());
+  const auto t3 = std::chrono::steady_clock::now();
+
+  const double actual_text_ms =
+      std::chrono::duration<double, std::milli>(t1 - t0).count();
+  const double actual_denoise_ms =
+      std::chrono::duration<double, std::milli>(t2 - t1).count();
+  const double actual_vae_ms =
+      std::chrono::duration<double, std::milli>(t3 - t2).count();
+  const double actual_total_ms =
+      std::chrono::duration<double, std::milli>(t3 - t0).count();
+
+  ASSERT_OK_AND_ASSIGN(Output out, vae_stage->GetOutput());
+  ASSERT_TRUE(std::holds_alternative<ImageOutput>(out));
+  const ImageOutput& img = std::get<ImageOutput>(out);
+  ASSERT_TRUE(img.timing.has_value());
+  const ImageGenTiming& t = *img.timing;
+  EXPECT_EQ(t.img_size, 16);
+  EXPECT_EQ(t.steps, 2);
+  EXPECT_EQ(t.seed, 42);
+  ASSERT_EQ(t.denoise_step_ms.size(), 2);
+  ASSERT_EQ(actual_step_ms.size(), 2);
+  EXPECT_GE(t.text_encode_ms, kTextSleepMs * 0.9);
+  EXPECT_LE(t.text_encode_ms, actual_text_ms + 5.0);
+  for (size_t i = 0; i < t.denoise_step_ms.size(); ++i) {
+    EXPECT_GE(t.denoise_step_ms[i], kStepSleepMs * 0.9);
+    EXPECT_GE(t.denoise_step_ms[i], actual_step_ms[i] - 0.5);
+  }
+  EXPECT_LE(t.denoise_step_ms[0] + t.denoise_step_ms[1],
+            actual_denoise_ms + 5.0);
+  EXPECT_GE(t.vae_decode_ms, kVaeSleepMs * 0.9);
+  EXPECT_LE(t.vae_decode_ms, actual_vae_ms + 5.0);
+  const double stage_sum = t.text_encode_ms + t.denoise_step_ms[0] +
+                           t.denoise_step_ms[1] + t.vae_decode_ms;
+  EXPECT_GE(t.total_ms, stage_sum - 0.5);
+  EXPECT_LE(t.total_ms, actual_total_ms + 5.0);
+}
+
+TEST_F(Flux2StagesTest, SeedZeroHonouredByKleinAndBonsaiDenoisers) {
+  // 1. ResolveDefaultPromptParams marks explicit seed=0.
+  {
+    lm::proto::Text2ImageSessionConfig base_cfg;
+    base_cfg.set_seed(0);
+    lm::proto::Text2ImageSessionConfig empty_override;
+    ImageGenInputMetadata model_defaults{.width = 256,
+                                         .height = 256,
+                                         .num_inference_steps = 4,
+                                         .seed = 42};
+    const ImageGenInputMetadata resolved = ResolveDefaultPromptParams(
+        base_cfg, empty_override, model_defaults);
+    EXPECT_EQ(resolved.seed, 0);
+    EXPECT_TRUE(resolved.has_explicit_seed);
+  }
+
+  const std::vector<float> expected_seed0 =
+      SampleGaussianLatents(/*count=*/128, /*seed=*/0);
+  const std::vector<float> default_seed42 =
+      SampleGaussianLatents(/*count=*/128, /*seed=*/42);
+  ASSERT_NE(expected_seed0, default_seed42);
+
+  // 2. Bonsai Flux2DenoiserStage honours explicit seed=0 even when
+  // config.default_seed is 42.
+  {
+    Flux2ModelConfig config;
+    config.seq_len = 16;
+    config.prompt_dim = 8;
+    config.img_size = 16;
+    config.packed_ch = 128;
+    config.steps = 1;
+    config.default_seed = 42;
+
+    PushPromptSource prompt_source(ImageGenInputMetadata{
+        .width = 16,
+        .height = 16,
+        .num_inference_steps = 1,
+        .seed = 0,
+        .has_explicit_seed = true});
+    auto textenc_runner = std::make_unique<MockLiteRtRunner>();
+    ExpectBuffers(
+        *textenc_runner,
+        {{ElementType::Int32, {1, config.seq_len}, 4},
+         {ElementType::Int32, {1, config.seq_len}, 4}},
+        {{ElementType::Float32, {1, config.seq_len, config.prompt_dim}, 4}});
+    EXPECT_CALL(*textenc_runner, Run(absl::string_view(""), _, _))
+        .WillOnce([&config](absl::string_view, absl::Span<const TensorBuffer>,
+                            absl::Span<const TensorBuffer> outputs) {
+          std::vector<float> embeds(config.seq_len * config.prompt_dim, 0.0f);
+          auto& out = const_cast<TensorBuffer&>(outputs[0]);
+          EXPECT_TRUE(out.Write<float>(embeds).HasValue());
+          return absl::OkStatus();
+        });
+    TextEncoderStage::Config textenc_config;
+    textenc_config.seq_len = config.seq_len;
+    ASSERT_OK_AND_ASSIGN(
+        auto textenc_stage,
+        TextEncoderStage::Create(&prompt_source,
+                                 std::make_unique<FakeTokenizer>(
+                                     support::TokenIds{1}),
+                                 std::move(textenc_runner), textenc_config));
+
+    auto dit_runner = std::make_unique<MockLiteRtRunner>();
+    ExpectBuffers(
+        *dit_runner,
+        {{ElementType::Float32, {1, 1, 128}, 4},
+         {ElementType::Float32, {1, config.seq_len, config.prompt_dim}, 4},
+         {ElementType::Float32, {1}, 4},
+         {ElementType::Float32, {1, 4}, 4},
+         {ElementType::Float32, {config.seq_len, 4}, 4}},
+        {{ElementType::Float32, {1, 1, 128}, 4}});
+    std::vector<float> seen_hidden(128, 0.0f);
+    EXPECT_CALL(*dit_runner, Run(absl::string_view(""), _, _))
+        .WillOnce([&](absl::string_view, absl::Span<const TensorBuffer> inputs,
+                      absl::Span<const TensorBuffer> outputs) {
+          EXPECT_TRUE(const_cast<TensorBuffer&>(inputs[0])
+                          .Read<float>(absl::MakeSpan(seen_hidden))
+                          .HasValue());
+          std::vector<float> zero_vel(128, 0.0f);
+          EXPECT_TRUE(const_cast<TensorBuffer&>(outputs[0])
+                          .Write<float>(zero_vel)
+                          .HasValue());
+          return absl::OkStatus();
+        });
+    ASSERT_OK_AND_ASSIGN(
+        auto denoiser_stage,
+        Flux2DenoiserStage::Create(textenc_stage.get(), config,
+                                   std::move(dit_runner)));
+
+    ASSERT_OK(prompt_source.PushPrompt("seed zero bonsai"));
+    ASSERT_OK(textenc_stage->Schedule());
+    ASSERT_OK(denoiser_stage->Schedule());
+    ASSERT_OK_AND_ASSIGN(auto out, denoiser_stage->GetOutput());
+    EXPECT_EQ(out.metadata.seed, 0);
+    ASSERT_TRUE(out.timing.has_value());
+    EXPECT_EQ(out.timing->seed, 0);
+    EXPECT_EQ(seen_hidden, expected_seed0);
+    EXPECT_EQ(out.packed_latents, expected_seed0);
+  }
+
+  // 3. KleinDenoiserStage honours explicit seed=0 even when config.default_seed
+  // is 42.
+  {
+    Flux2ModelConfig config;
+    config.is_klein = true;
+    config.seq_len = 8;
+    config.prompt_dim = 12;
+    config.img_size = 16;
+    config.packed_ch = 128;
+    config.steps = 1;
+    config.default_seed = 42;
+    constexpr int kHiddenDim = 4;
+    constexpr int kNumHeads = 2;
+    constexpr int kQwenHeadDim = 4;
+    constexpr int kDitHiddenDim = 8;
+    constexpr int kDitHeadDim = 128;
+    const int kJointTokens = config.seq_len + 1;
+
+    std::vector<uint16_t> embed_u16(1024 * kHiddenDim, 0x3800);
+    absl::string_view embed_table_bytes(
+        reinterpret_cast<const char*>(embed_u16.data()),
+        embed_u16.size() * sizeof(uint16_t));
+    PushPromptSource prompt_source(ImageGenInputMetadata{
+        .width = 16,
+        .height = 16,
+        .num_inference_steps = 1,
+        .seed = 0,
+        .has_explicit_seed = true});
+
+    std::array<std::unique_ptr<LiteRtRunner>, 3> textenc_runners;
+    for (int i = 0; i < 3; ++i) {
+      auto runner = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *runner,
+          {{ElementType::Float32, {1, config.seq_len, kHiddenDim}, 4},
+           {ElementType::Float32,
+            {1, kNumHeads, config.seq_len, config.seq_len},
+            4},
+           {ElementType::Float32, {1, config.seq_len, kQwenHeadDim}, 4},
+           {ElementType::Float32, {1, config.seq_len, kQwenHeadDim}, 4}},
+          {{ElementType::Float32, {1, config.seq_len, kHiddenDim}, 4}});
+      EXPECT_CALL(*runner, Run(absl::string_view(""), _, _))
+          .WillOnce([&](absl::string_view, absl::Span<const TensorBuffer>,
+                        absl::Span<const TensorBuffer> outputs) {
+            std::vector<float> zeros(config.seq_len * kHiddenDim, 0.0f);
+            EXPECT_TRUE(const_cast<TensorBuffer&>(outputs[0])
+                            .Write<float>(zeros)
+                            .HasValue());
+            return absl::OkStatus();
+          });
+      textenc_runners[i] = std::move(runner);
+    }
+    KleinTextEncoderStage::Config textenc_config;
+    textenc_config.framing.seq_len = config.seq_len;
+    textenc_config.framing.prefix_token_ids = {1};
+    textenc_config.framing.suffix_token_ids = {2};
+    textenc_config.framing.pad_token_id = 0;
+    textenc_config.prompt_dim = config.prompt_dim;
+    ASSERT_OK_AND_ASSIGN(
+        auto textenc_stage,
+        KleinTextEncoderStage::Create(
+            &prompt_source,
+            std::make_unique<FakeTokenizer>(support::TokenIds{10}),
+            std::move(textenc_runners), embed_table_bytes, textenc_config));
+
+    auto write_zeros = [](absl::string_view, absl::Span<const TensorBuffer>,
+                          absl::Span<const TensorBuffer> outputs) {
+      for (const auto& out_const : outputs) {
+        auto& out = const_cast<TensorBuffer&>(out_const);
+        auto sz = out.PackedSize();
+        EXPECT_TRUE(sz.HasValue());
+        std::vector<float> zeros(*sz / sizeof(float), 0.0f);
+        EXPECT_TRUE(out.Write<float>(zeros).HasValue());
+      }
+      return absl::OkStatus();
+    };
+
+    KleinDenoiserStage::Runners dit_runners;
+    std::vector<float> seen_hidden(128, 0.0f);
+    auto init_runner = std::make_unique<MockLiteRtRunner>();
+    ExpectBuffers(
+        *init_runner,
+        {{ElementType::Float32, {1, 1, config.packed_ch}, 4},
+         {ElementType::Float32, {1, config.seq_len, config.prompt_dim}, 4},
+         {ElementType::Float32, {1}, 4}},
+        {{ElementType::Float32, {1, 1, kDitHiddenDim}, 4},
+         {ElementType::Float32, {1, config.seq_len, kDitHiddenDim}, 4},
+         {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+         {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+         {ElementType::Float32, {1, 3 * kDitHiddenDim}, 4},
+         {ElementType::Float32, {1, kDitHiddenDim}, 4}});
+    EXPECT_CALL(*init_runner, Run(absl::string_view(""), _, _))
+        .WillOnce([&](absl::string_view, absl::Span<const TensorBuffer> inputs,
+                      absl::Span<const TensorBuffer> outputs) {
+          EXPECT_TRUE(const_cast<TensorBuffer&>(inputs[0])
+                          .Read<float>(absl::MakeSpan(seen_hidden))
+                          .HasValue());
+          return write_zeros("", inputs, outputs);
+        });
+    dit_runners.initial = std::move(init_runner);
+
+    for (int i = 0; i < 2; ++i) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, 1, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, config.seq_len, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4}},
+          {{ElementType::Float32, {1, 1, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, config.seq_len, kDitHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _)).WillOnce(write_zeros);
+      dit_runners.double_blocks[i] = std::move(r);
+    }
+    for (int i = 0; i < 4; ++i) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, kJointTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, 3 * kDitHiddenDim}, 4}},
+          {{ElementType::Float32, {1, kJointTokens, kDitHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _)).WillOnce(write_zeros);
+      dit_runners.single_blocks[i] = std::move(r);
+    }
+    auto final_runner = std::make_unique<MockLiteRtRunner>();
+    ExpectBuffers(
+        *final_runner,
+        {{ElementType::Float32, {1, kJointTokens, kDitHiddenDim}, 4},
+         {ElementType::Float32, {1, kDitHiddenDim}, 4}},
+        {{ElementType::Float32, {1, 1, config.packed_ch}, 4}});
+    EXPECT_CALL(*final_runner, Run(absl::string_view(""), _, _))
+        .WillOnce(write_zeros);
+    dit_runners.final_stage = std::move(final_runner);
+
+    ASSERT_OK_AND_ASSIGN(
+        auto denoiser_stage,
+        KleinDenoiserStage::Create(textenc_stage.get(), config,
+                                   std::move(dit_runners)));
+    ASSERT_OK(prompt_source.PushPrompt("seed zero klein"));
+    ASSERT_OK(textenc_stage->Schedule());
+    ASSERT_OK(denoiser_stage->Schedule());
+    ASSERT_OK_AND_ASSIGN(auto out, denoiser_stage->GetOutput());
+    EXPECT_EQ(out.metadata.seed, 0);
+    ASSERT_TRUE(out.timing.has_value());
+    EXPECT_EQ(out.timing->seed, 0);
+    EXPECT_EQ(seen_hidden, expected_seed0);
+    EXPECT_EQ(out.packed_latents, expected_seed0);
+  }
+}
+
+std::string MakeTestNpyV1Float32(absl::Span<const int64_t> shape,
+                                 absl::Span<const float> data) {
+  std::string shape_str = "(";
+  for (size_t i = 0; i < shape.size(); ++i) {
+    if (i > 0) shape_str.append(", ");
+    shape_str.append(std::to_string(shape[i]));
+  }
+  if (shape.size() == 1) shape_str.push_back(',');
+  shape_str.push_back(')');
+  std::string dict =
+      "{'descr': '<f4', 'fortran_order': False, 'shape': " + shape_str + ", }";
+  const size_t pad = (64 - ((10 + dict.size() + 1) % 64)) % 64;
+  dict.append(pad, ' ');
+  dict.push_back('\n');
+  std::string out("\x93NUMPY\x01\x00", 8);
+  const uint16_t hlen = static_cast<uint16_t>(dict.size());
+  out.push_back(static_cast<char>(hlen & 0xFF));
+  out.push_back(static_cast<char>((hlen >> 8) & 0xFF));
+  out.append(dict);
+  if (!data.empty()) {
+    out.append(reinterpret_cast<const char*>(data.data()),
+               data.size() * sizeof(float));
+  }
+  return out;
+}
+
+class MutablePromptSource : public PromptSource {
+ public:
+  void Push(Text2ImagePrompt prompt) { PushOutput(std::move(prompt)); }
+  void Finish() override {}
+
+ protected:
+  bool NeedScheduleInternal() const override { return false; }
+  absl::Status ScheduleInternal() override {
+    SetState(State::kIdle);
+    return absl::OkStatus();
+  }
+};
+
+TEST_F(Flux2StagesTest,
+       InitLatentPathInjectsTransposedSliceIntoKleinAndBonsaiDenoisers) {
+  // Grid G=2 (img_size=32, 4 spatial tokens), K=3 slices using an RNG-free
+  // index pattern: x[k,p,i,j] = k*524288 + p*4096 + i*64 + j.
+  constexpr int kK = 3;
+  constexpr int kC = 128;
+  constexpr int kGrid = 2;
+  constexpr int kTokens = kGrid * kGrid;
+  constexpr int kLatentElems = kTokens * kC;
+  std::vector<float> npy_data(static_cast<size_t>(kK) * kLatentElems);
+  for (int k = 0; k < kK; ++k) {
+    for (int p = 0; p < kC; ++p) {
+      for (int i = 0; i < kGrid; ++i) {
+        for (int j = 0; j < kGrid; ++j) {
+          const size_t idx =
+              (((static_cast<size_t>(k) * kC + p) * kGrid + i) * kGrid) + j;
+          npy_data[idx] =
+              static_cast<float>(k * 524288 + p * 4096 + i * 64 + j);
+        }
+      }
+    }
+  }
+
+  const std::filesystem::path dir =
+      std::filesystem::path(::testing::TempDir()) / "flux2_init_latent_test";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  absl::Cleanup rm_dir = [&] { std::filesystem::remove_all(dir); };
+  const std::filesystem::path npy_path = dir / "latents_k3_g2.npy";
+  {
+    const std::string bytes =
+        MakeTestNpyV1Float32({kK, kC, kGrid, kGrid}, npy_data);
+    std::ofstream f(npy_path, std::ios::binary);
+    f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    ASSERT_TRUE(f.good());
+  }
+
+  ASSERT_OK_AND_ASSIGN(const NpyFloat32Array loaded,
+                       ReadNpyFloat32File(npy_path.string()));
+  // Image 4 wraps modulo K=3 to slice k=1.
+  ASSERT_OK_AND_ASSIGN(const absl::Span<const float> slice1,
+                       GetInitLatentNpySlice(loaded, /*image_index=*/4));
+  InitLatentTensor init_tensor{
+      .source_shape = loaded.shape,
+      .channels = kC,
+      .grid_h = kGrid,
+      .grid_w = kGrid,
+      .nchw_data = std::make_shared<const std::vector<float>>(slice1.begin(),
+                                                              slice1.end()),
+  };
+  std::vector<float> expected_packed(kLatentElems);
+  for (int h = 0; h < kGrid; ++h) {
+    for (int w = 0; w < kGrid; ++w) {
+      for (int p = 0; p < kC; ++p) {
+        expected_packed[static_cast<size_t>(h * kGrid + w) * kC + p] =
+            static_cast<float>(1 * 524288 + p * 4096 + h * 64 + w);
+      }
+    }
+  }
+
+  // 1. Bonsai Flux2DenoiserStage uses transposed slice, echoes requested seed,
+  // and rejects mismatched shape with InvalidArgument.
+  {
+    Flux2ModelConfig config;
+    config.seq_len = 16;
+    config.prompt_dim = 8;
+    config.img_size = 32;
+    config.packed_ch = kC;
+    config.steps = 1;
+    config.default_seed = 42;
+
+    MutablePromptSource prompt_source;
+    auto text_runner = std::make_unique<MockLiteRtRunner>();
+    ExpectBuffers(
+        *text_runner,
+        {{ElementType::Int32, {1, config.seq_len}, 4},
+         {ElementType::Int32, {1, config.seq_len}, 4}},
+        {{ElementType::Float32, {1, config.seq_len, config.prompt_dim}, 4}});
+    EXPECT_CALL(*text_runner, Run(absl::string_view(""), _, _))
+        .Times(2)
+        .WillRepeatedly([&](absl::string_view, absl::Span<const TensorBuffer>,
+                            absl::Span<const TensorBuffer> outputs) {
+          std::vector<float> zeros(config.seq_len * config.prompt_dim, 0.0f);
+          EXPECT_TRUE(const_cast<TensorBuffer&>(outputs[0])
+                          .Write<float>(zeros)
+                          .HasValue());
+          return absl::OkStatus();
+        });
+    TextEncoderStage::Config te_cfg;
+    te_cfg.seq_len = config.seq_len;
+    ASSERT_OK_AND_ASSIGN(
+        auto textenc_stage,
+        TextEncoderStage::Create(
+            &prompt_source,
+            std::make_unique<FakeTokenizer>(support::TokenIds{1}),
+            std::move(text_runner), te_cfg));
+
+    std::vector<float> seen_hidden(kLatentElems, 0.0f);
+    auto dit_runner = std::make_unique<MockLiteRtRunner>();
+    ExpectBuffers(
+        *dit_runner,
+        {{ElementType::Float32, {1, kTokens, kC}, 4},
+         {ElementType::Float32, {1, config.seq_len, config.prompt_dim}, 4},
+         {ElementType::Float32, {1}, 4},
+         {ElementType::Float32, {1, kTokens, 4}, 4},
+         {ElementType::Float32, {1, config.seq_len, 4}, 4}},
+        {{ElementType::Float32, {1, kTokens, kC}, 4}});
+    EXPECT_CALL(*dit_runner, Run(absl::string_view(""), _, _))
+        .WillOnce([&](absl::string_view, absl::Span<const TensorBuffer> inputs,
+                      absl::Span<const TensorBuffer> outputs) {
+          EXPECT_TRUE(const_cast<TensorBuffer&>(inputs[0])
+                          .Read<float>(absl::MakeSpan(seen_hidden))
+                          .HasValue());
+          std::vector<float> zero_vel(kLatentElems, 0.0f);
+          EXPECT_TRUE(const_cast<TensorBuffer&>(outputs[0])
+                          .Write<float>(zero_vel)
+                          .HasValue());
+          return absl::OkStatus();
+        });
+    ASSERT_OK_AND_ASSIGN(
+        auto denoiser_stage,
+        Flux2DenoiserStage::Create(textenc_stage.get(), config,
+                                   std::move(dit_runner)));
+
+    prompt_source.Push(Text2ImagePrompt{
+        .metadata =
+            ImageGenInputMetadata{
+                .width = 32,
+                .height = 32,
+                .num_inference_steps = 1,
+                .seed = 46,
+                .has_explicit_seed = true,
+                .init_latent = init_tensor,
+            },
+        .text = "init latent bonsai",
+    });
+    ASSERT_OK(textenc_stage->Schedule());
+    ASSERT_OK(denoiser_stage->Schedule());
+    ASSERT_OK_AND_ASSIGN(auto out, denoiser_stage->GetOutput());
+    EXPECT_EQ(seen_hidden, expected_packed);
+    EXPECT_EQ(out.packed_latents, expected_packed);
+    EXPECT_EQ(out.metadata.seed, 46);
+    ASSERT_TRUE(out.timing.has_value());
+    EXPECT_EQ(out.timing->seed, 46);
+    EXPECT_FALSE(out.metadata.init_latent.has_value());
+
+    // Mismatched latent shape fails with InvalidArgument naming expected vs
+    // actual.
+    ImageGenInputMetadata wrong_meta;
+    wrong_meta.init_latent = InitLatentTensor{
+        .source_shape = {1, kC, 4, 4},
+        .channels = kC,
+        .grid_h = 4,
+        .grid_w = 4,
+        .nchw_data =
+            std::make_shared<const std::vector<float>>(kC * 4 * 4, 0.0f),
+    };
+    prompt_source.Push(
+        Text2ImagePrompt{.metadata = wrong_meta, .text = "bad shape bonsai"});
+    ASSERT_OK(textenc_stage->Schedule());
+    EXPECT_THAT(denoiser_stage->Schedule(),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         testing::AllOf(HasSubstr("(K>=1, 128, 2, 2)"),
+                                        HasSubstr("(1, 128, 4, 4)"))));
+  }
+
+  // 2. KleinDenoiserStage uses transposed slice on first hidden input, echoes
+  // seed, and leaves unset-flag path byte-identical to RNG.
+  {
+    Flux2ModelConfig config;
+    config.is_klein = true;
+    config.seq_len = 8;
+    config.prompt_dim = 12;
+    config.img_size = 32;
+    config.packed_ch = kC;
+    config.steps = 1;
+    config.default_seed = 42;
+    constexpr int kHiddenDim = 4;
+    constexpr int kNumHeads = 2;
+    constexpr int kQwenHeadDim = 4;
+    constexpr int kDitHiddenDim = 8;
+    constexpr int kDitHeadDim = 128;
+    const int kJointTokens = config.seq_len + kTokens;
+
+    std::vector<uint16_t> embed_u16(1024 * kHiddenDim, 0x3800);
+    absl::string_view embed_table_bytes(
+        reinterpret_cast<const char*>(embed_u16.data()),
+        embed_u16.size() * sizeof(uint16_t));
+    MutablePromptSource prompt_source;
+
+    std::array<std::unique_ptr<LiteRtRunner>, 3> textenc_runners;
+    for (int i = 0; i < 3; ++i) {
+      auto runner = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *runner,
+          {{ElementType::Float32, {1, config.seq_len, kHiddenDim}, 4},
+           {ElementType::Float32,
+            {1, kNumHeads, config.seq_len, config.seq_len},
+            4},
+           {ElementType::Float32, {1, config.seq_len, kQwenHeadDim}, 4},
+           {ElementType::Float32, {1, config.seq_len, kQwenHeadDim}, 4}},
+          {{ElementType::Float32, {1, config.seq_len, kHiddenDim}, 4}});
+      EXPECT_CALL(*runner, Run(absl::string_view(""), _, _))
+          .Times(2)
+          .WillRepeatedly([&](absl::string_view, absl::Span<const TensorBuffer>,
+                              absl::Span<const TensorBuffer> outputs) {
+            std::vector<float> zeros(config.seq_len * kHiddenDim, 0.0f);
+            EXPECT_TRUE(const_cast<TensorBuffer&>(outputs[0])
+                            .Write<float>(zeros)
+                            .HasValue());
+            return absl::OkStatus();
+          });
+      textenc_runners[i] = std::move(runner);
+    }
+    KleinTextEncoderStage::Config textenc_config;
+    textenc_config.framing.seq_len = config.seq_len;
+    textenc_config.framing.prefix_token_ids = {1};
+    textenc_config.framing.suffix_token_ids = {2};
+    textenc_config.framing.pad_token_id = 0;
+    textenc_config.prompt_dim = config.prompt_dim;
+    ASSERT_OK_AND_ASSIGN(
+        auto textenc_stage,
+        KleinTextEncoderStage::Create(
+            &prompt_source,
+            std::make_unique<FakeTokenizer>(support::TokenIds{10}),
+            std::move(textenc_runners), embed_table_bytes, textenc_config));
+
+    auto write_zeros = [](absl::string_view, absl::Span<const TensorBuffer>,
+                          absl::Span<const TensorBuffer> outputs) {
+      for (const auto& out_const : outputs) {
+        auto& out = const_cast<TensorBuffer&>(out_const);
+        auto sz = out.PackedSize();
+        EXPECT_TRUE(sz.HasValue());
+        std::vector<float> zeros(*sz / sizeof(float), 0.0f);
+        EXPECT_TRUE(out.Write<float>(zeros).HasValue());
+      }
+      return absl::OkStatus();
+    };
+
+    KleinDenoiserStage::Runners dit_runners;
+    std::vector<std::vector<float>> seen_hiddens;
+    auto init_runner = std::make_unique<MockLiteRtRunner>();
+    ExpectBuffers(
+        *init_runner,
+        {{ElementType::Float32, {1, kTokens, kC}, 4},
+         {ElementType::Float32, {1, config.seq_len, config.prompt_dim}, 4},
+         {ElementType::Float32, {1}, 4}},
+        {{ElementType::Float32, {1, kTokens, kDitHiddenDim}, 4},
+         {ElementType::Float32, {1, config.seq_len, kDitHiddenDim}, 4},
+         {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+         {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+         {ElementType::Float32, {1, 3 * kDitHiddenDim}, 4},
+         {ElementType::Float32, {1, kDitHiddenDim}, 4}});
+    EXPECT_CALL(*init_runner, Run(absl::string_view(""), _, _))
+        .Times(2)
+        .WillRepeatedly([&](absl::string_view,
+                            absl::Span<const TensorBuffer> inputs,
+                            absl::Span<const TensorBuffer> outputs) {
+          std::vector<float> buf(kLatentElems, 0.0f);
+          EXPECT_TRUE(const_cast<TensorBuffer&>(inputs[0])
+                          .Read<float>(absl::MakeSpan(buf))
+                          .HasValue());
+          seen_hiddens.push_back(std::move(buf));
+          return write_zeros("", inputs, outputs);
+        });
+    dit_runners.initial = std::move(init_runner);
+
+    for (int i = 0; i < 2; ++i) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, kTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, config.seq_len, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4}},
+          {{ElementType::Float32, {1, kTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, config.seq_len, kDitHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .Times(2)
+          .WillRepeatedly(write_zeros);
+      dit_runners.double_blocks[i] = std::move(r);
+    }
+    for (int i = 0; i < 4; ++i) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, kJointTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, 3 * kDitHiddenDim}, 4}},
+          {{ElementType::Float32, {1, kJointTokens, kDitHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .Times(2)
+          .WillRepeatedly(write_zeros);
+      dit_runners.single_blocks[i] = std::move(r);
+    }
+    auto final_runner = std::make_unique<MockLiteRtRunner>();
+    ExpectBuffers(
+        *final_runner,
+        {{ElementType::Float32, {1, kJointTokens, kDitHiddenDim}, 4},
+         {ElementType::Float32, {1, kDitHiddenDim}, 4}},
+        {{ElementType::Float32, {1, kTokens, kC}, 4}});
+    EXPECT_CALL(*final_runner, Run(absl::string_view(""), _, _))
+        .Times(2)
+        .WillRepeatedly(write_zeros);
+    dit_runners.final_stage = std::move(final_runner);
+
+    ASSERT_OK_AND_ASSIGN(
+        auto denoiser_stage,
+        KleinDenoiserStage::Create(textenc_stage.get(), config,
+                                   std::move(dit_runners)));
+
+    // Run 1: with init_latent (slice k=1).
+    prompt_source.Push(Text2ImagePrompt{
+        .metadata =
+            ImageGenInputMetadata{
+                .width = 32,
+                .height = 32,
+                .num_inference_steps = 1,
+                .seed = 46,
+                .has_explicit_seed = true,
+                .init_latent = init_tensor,
+            },
+        .text = "init latent klein",
+    });
+    ASSERT_OK(textenc_stage->Schedule());
+    ASSERT_OK(denoiser_stage->Schedule());
+    ASSERT_OK_AND_ASSIGN(auto out1, denoiser_stage->GetOutput());
+    ASSERT_EQ(seen_hiddens.size(), 1);
+    EXPECT_EQ(seen_hiddens[0], expected_packed);
+    EXPECT_EQ(out1.packed_latents, expected_packed);
+    EXPECT_EQ(out1.metadata.seed, 46);
+    ASSERT_TRUE(out1.timing.has_value());
+    EXPECT_EQ(out1.timing->seed, 46);
+
+    // Run 2: without init_latent -> byte-identical to SampleGaussianLatents.
+    prompt_source.Push(Text2ImagePrompt{
+        .metadata =
+            ImageGenInputMetadata{
+                .width = 32,
+                .height = 32,
+                .num_inference_steps = 1,
+                .seed = 46,
+                .has_explicit_seed = true,
+            },
+        .text = "rng fallback klein",
+    });
+    ASSERT_OK(textenc_stage->Schedule());
+    ASSERT_OK(denoiser_stage->Schedule());
+    ASSERT_OK_AND_ASSIGN(auto out2, denoiser_stage->GetOutput());
+    ASSERT_EQ(seen_hiddens.size(), 2);
+    const std::vector<float> expected_rng =
+        SampleGaussianLatents(kLatentElems, 46);
+    ASSERT_EQ(seen_hiddens[1].size(), expected_rng.size());
+    const auto* seen_bytes =
+        reinterpret_cast<const uint8_t*>(seen_hiddens[1].data());
+    const auto* expected_bytes =
+        reinterpret_cast<const uint8_t*>(expected_rng.data());
+    EXPECT_TRUE(std::equal(
+        seen_bytes, seen_bytes + seen_hiddens[1].size() * sizeof(float),
+        expected_bytes));
+    EXPECT_EQ(out2.packed_latents, expected_rng);
+  }
+}
+
+TEST_F(Flux2StagesTest, KleinR512AndR1024MetadataEndToEndWithFakeGraphs) {
+  // Verifies R512 (img_size=512, seq_len=512) and R1024 (img_size=1024,
+  // seq_len=512) run end-to-end across KleinTextEncoderStage,
+  // KleinDenoiserStage, and Flux2VaeDecoderStage with no code changes.
+  for (const int img_size : {512, 1024}) {
+    lm::proto::Flux2Klein proto;
+    auto* params = proto.mutable_flux2_params();
+    params->set_img_size(img_size);
+    params->set_seq_len(512);
+    params->set_packed_ch(128);
+    params->set_prompt_dim(12);
+    params->set_default_steps(1);
+
+    Flux2ModelConfig config;
+    ASSERT_OK(PopulateFlux2ConfigFromProto(proto, config));
+    ASSERT_TRUE(config.is_klein);
+    ASSERT_EQ(config.img_size, img_size);
+    ASSERT_EQ(config.seq_len, 512);
+
+    const int grid = img_size / 16;
+    const int tokens = grid * grid;
+    const int joint_tokens = config.seq_len + tokens;
+    const int latent_h = img_size / 8;
+    constexpr int kHiddenDim = 4;
+    constexpr int kNumHeads = 1;
+    constexpr int kQwenHeadDim = 4;
+    constexpr int kDitHiddenDim = 8;
+    constexpr int kDitHeadDim = 8;
+
+    std::vector<uint16_t> embed_u16(64 * kHiddenDim, 0x3800);
+    absl::string_view embed_table_bytes(
+        reinterpret_cast<const char*>(embed_u16.data()),
+        embed_u16.size() * sizeof(uint16_t));
+    PushPromptSource prompt_source(ImageGenInputMetadata{
+        .width = img_size,
+        .height = img_size,
+        .num_inference_steps = 1,
+        .seed = 42,
+        .has_explicit_seed = true});
+
+    auto write_zeros = [](absl::string_view, absl::Span<const TensorBuffer>,
+                          absl::Span<const TensorBuffer> outputs) {
+      for (const auto& out_const : outputs) {
+        auto& out = const_cast<TensorBuffer&>(out_const);
+        auto sz = out.PackedSize();
+        EXPECT_TRUE(sz.HasValue());
+        std::vector<float> zeros(*sz / sizeof(float), 0.0f);
+        EXPECT_TRUE(out.Write<float>(zeros).HasValue());
+      }
+      return absl::OkStatus();
+    };
+
+    std::array<std::unique_ptr<LiteRtRunner>, 3> textenc_runners;
+    for (int i = 0; i < 3; ++i) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, config.seq_len, kHiddenDim}, 4},
+           {ElementType::Float32,
+            {1, kNumHeads, config.seq_len, config.seq_len},
+            4},
+           {ElementType::Float32, {1, config.seq_len, kQwenHeadDim}, 4},
+           {ElementType::Float32, {1, config.seq_len, kQwenHeadDim}, 4}},
+          {{ElementType::Float32, {1, config.seq_len, kHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _)).WillOnce(write_zeros);
+      textenc_runners[i] = std::move(r);
+    }
+    KleinTextEncoderStage::Config te_cfg;
+    te_cfg.framing.seq_len = config.seq_len;
+    te_cfg.framing.prefix_token_ids = {1};
+    te_cfg.framing.suffix_token_ids = {2};
+    te_cfg.framing.pad_token_id = 0;
+    te_cfg.prompt_dim = config.prompt_dim;
+    ASSERT_OK_AND_ASSIGN(
+        auto textenc_stage,
+        KleinTextEncoderStage::Create(
+            &prompt_source,
+            std::make_unique<FakeTokenizer>(support::TokenIds{10, 11}),
+            std::move(textenc_runners), embed_table_bytes, te_cfg));
+
+    KleinDenoiserStage::Runners dit_runners;
+    {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, tokens, config.packed_ch}, 4},
+           {ElementType::Float32, {1, config.seq_len, config.prompt_dim}, 4},
+           {ElementType::Float32, {1}, 4}},
+          {{ElementType::Float32, {1, tokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, config.seq_len, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 3 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kDitHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _)).WillOnce(write_zeros);
+      dit_runners.initial = std::move(r);
+    }
+    for (int i = 0; i < 2; ++i) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, tokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, config.seq_len, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, joint_tokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, joint_tokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4}},
+          {{ElementType::Float32, {1, tokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, config.seq_len, kDitHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _)).WillOnce(write_zeros);
+      dit_runners.double_blocks[i] = std::move(r);
+    }
+    for (int i = 0; i < 4; ++i) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, joint_tokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, joint_tokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, joint_tokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, 3 * kDitHiddenDim}, 4}},
+          {{ElementType::Float32, {1, joint_tokens, kDitHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _)).WillOnce(write_zeros);
+      dit_runners.single_blocks[i] = std::move(r);
+    }
+    {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, joint_tokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kDitHiddenDim}, 4}},
+          {{ElementType::Float32, {1, tokens, config.packed_ch}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _)).WillOnce(write_zeros);
+      dit_runners.final_stage = std::move(r);
+    }
+    ASSERT_OK_AND_ASSIGN(
+        auto denoiser_stage,
+        KleinDenoiserStage::Create(textenc_stage.get(), config,
+                                   std::move(dit_runners)));
+
+    auto vae_runner = std::make_unique<MockLiteRtRunner>();
+    ExpectBuffers(
+        *vae_runner,
+        {{ElementType::Float32, {1, 32, latent_h, latent_h}, 4}},
+        {{ElementType::Float32, {1, 3, img_size, img_size}, 4}});
+    EXPECT_CALL(*vae_runner, Run(absl::string_view(""), _, _))
+        .WillOnce(write_zeros);
+    ASSERT_OK_AND_ASSIGN(
+        auto vae_stage,
+        Flux2VaeDecoderStage::Create(denoiser_stage.get(), config,
+                                     std::move(vae_runner)));
+
+    ASSERT_OK(prompt_source.PushPrompt("high-res klein test"));
+    ASSERT_OK(textenc_stage->Schedule());
+    ASSERT_OK(denoiser_stage->Schedule());
+    ASSERT_OK(vae_stage->Schedule());
+    ASSERT_OK_AND_ASSIGN(auto out, vae_stage->GetOutput());
+    const auto& img = std::get<ImageOutput>(out);
+    EXPECT_EQ(img.width, img_size);
+    EXPECT_EQ(img.height, img_size);
+    EXPECT_EQ(img.channels, 3);
+    EXPECT_EQ(img.rgb_data.size(),
+              static_cast<size_t>(3) * img_size * img_size);
+    ASSERT_TRUE(img.timing.has_value());
+    EXPECT_EQ(img.timing->img_size, img_size);
+    EXPECT_EQ(img.timing->steps, 1);
+    EXPECT_EQ(img.timing->seed, 42);
+  }
+}
+
+TEST(Flux2FactoryTest, EarlySizeMismatchRejectsBeforeAnyGraphCompilation) {
+  const std::filesystem::path dir =
+      std::filesystem::path(::testing::TempDir()) / "flux2_early_size_test";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  absl::Cleanup rm_dir = [&] { std::filesystem::remove_all(dir); };
+
+  const std::string tiny_tflite = BuildMinimalTfliteModelBuffer(
+      {TestTensorSpec{.name = "x", .dims = {1, 2}}},
+      {TestTensorSpec{
+          .name = "y", .dims = {1, 2}, .float_values = {0.f, 0.f}}});
+
+  // 1. Klein bundle with static img_size = 256.
+  const std::filesystem::path klein_bundle = dir / "klein_256.litertlm";
+  {
+    lm::proto::Text2ImageMetadata meta;
+    meta.mutable_image_gen_model_type()
+        ->mutable_flux2_klein()
+        ->mutable_flux2_params()
+        ->set_img_size(256);
+    TestBundleSection meta_sec{
+        .data_type = lm::schema::AnySectionDataType_Text2ImageMetadataProto,
+        .bytes = meta.SerializeAsString(),
+    };
+    std::vector<TestBundleSection> sections = {
+        meta_sec,
+        MakeGenericBinarySection("qwen_embed_fp16.bin", std::string(16, '\0')),
+        MakeTfLiteModelSection("tf_lite_text_encoder_0", tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_text_encoder_1", tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_text_encoder_2", tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_diffusion_transformer_initial",
+                               tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_diffusion_transformer_double_block_0",
+                               tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_diffusion_transformer_double_block_1",
+                               tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_diffusion_transformer_single_block_0",
+                               tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_diffusion_transformer_single_block_1",
+                               tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_diffusion_transformer_single_block_2",
+                               tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_diffusion_transformer_single_block_3",
+                               tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_diffusion_transformer_final",
+                               tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_image_decoder", tiny_tflite),
+    };
+    ASSERT_OK(WriteLitertLmTestBundle(klein_bundle, sections));
+  }
+
+  // 2. Bonsai bundle with static img_size = 256.
+  const std::filesystem::path bonsai_bundle = dir / "bonsai_256.litertlm";
+  {
+    lm::proto::Text2ImageMetadata meta;
+    meta.mutable_image_gen_model_type()
+        ->mutable_bonsai_flux2()
+        ->mutable_flux2_params()
+        ->set_img_size(256);
+    TestBundleSection meta_sec{
+        .data_type = lm::schema::AnySectionDataType_Text2ImageMetadataProto,
+        .bytes = meta.SerializeAsString(),
+    };
+    std::vector<TestBundleSection> sections = {
+        meta_sec,
+        MakeTfLiteModelSection("tf_lite_text_encoder", tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_image_denoiser", tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_image_decoder", tiny_tflite),
+    };
+    ASSERT_OK(WriteLitertLmTestBundle(bonsai_bundle, sections));
+  }
+
+  auto env = Environment::Create({});
+  ASSERT_TRUE(env.HasValue());
+  auto shared_env = std::make_shared<Environment>(std::move(*env));
+
+  for (const bool is_klein : {true, false}) {
+    const std::filesystem::path& bundle =
+        is_klein ? klein_bundle : bonsai_bundle;
+    const int expected_graphs = is_klein ? 12 : 3;
+    ASSERT_OK_AND_ASSIGN(auto lm_res, CreateLmModelResources(bundle.string()));
+
+    // Mismatched square --img_size=512 fails with InvalidArgument naming both
+    // 512 and 256, with ZERO compile calls.
+    {
+      auto resources = std::make_shared<ModelResources>(shared_env);
+      resources->SetLmModelResources(lm_res);
+      Flux2ModelConfig cfg;
+      cfg.is_klein = is_klein;
+      lm::proto::Text2ImageSessionConfig session_cfg;
+      session_cfg.set_width(512);
+      session_cfg.set_height(512);
+      int compile_calls = 0;
+      EXPECT_THAT(
+          InitFlux2ResourcesForTesting(
+              cfg, bundle.string(), ":nocache", lm::Backend::CPU, 1,
+              *shared_env, *resources, false, "", false,
+              [&](::litert::Environment&, const ModelOptions&,
+                  absl::string_view, absl::string_view,
+                  ModelResources&) -> absl::StatusOr<bool> {
+                ++compile_calls;
+                return true;
+              },
+              &session_cfg),
+          StatusIs(absl::StatusCode::kInvalidArgument,
+                   testing::AllOf(HasSubstr("512"), HasSubstr("256"))));
+      EXPECT_EQ(compile_calls, 0);
+    }
+
+    // Non-square session dims fail with InvalidArgument naming both sizes and
+    // ZERO compile calls.
+    {
+      auto resources = std::make_shared<ModelResources>(shared_env);
+      resources->SetLmModelResources(lm_res);
+      Flux2ModelConfig cfg;
+      cfg.is_klein = is_klein;
+      lm::proto::Text2ImageSessionConfig session_cfg;
+      session_cfg.set_width(512);
+      session_cfg.set_height(256);
+      int compile_calls = 0;
+      EXPECT_THAT(
+          InitFlux2ResourcesForTesting(
+              cfg, bundle.string(), ":nocache", lm::Backend::CPU, 1,
+              *shared_env, *resources, false, "", false,
+              [&](::litert::Environment&, const ModelOptions&,
+                  absl::string_view, absl::string_view,
+                  ModelResources&) -> absl::StatusOr<bool> {
+                ++compile_calls;
+                return true;
+              },
+              &session_cfg),
+          StatusIs(absl::StatusCode::kInvalidArgument,
+                   testing::AllOf(HasSubstr("512x256"), HasSubstr("256x256"))));
+      EXPECT_EQ(compile_calls, 0);
+    }
+
+    // Unset (0) and matching (256) sizes proceed to compile all graphs.
+    for (const int req_size : {0, 256}) {
+      auto resources = std::make_shared<ModelResources>(shared_env);
+      resources->SetLmModelResources(lm_res);
+      Flux2ModelConfig cfg;
+      cfg.is_klein = is_klein;
+      lm::proto::Text2ImageSessionConfig session_cfg;
+      if (req_size > 0) {
+        session_cfg.set_width(req_size);
+        session_cfg.set_height(req_size);
+      }
+      int compile_calls = 0;
+      ASSERT_OK(InitFlux2ResourcesForTesting(
+          cfg, bundle.string(), ":nocache", lm::Backend::CPU, 1, *shared_env,
+          *resources, false, "", false,
+          [&](::litert::Environment&, const ModelOptions&, absl::string_view,
+              absl::string_view, ModelResources&) -> absl::StatusOr<bool> {
+            ++compile_calls;
+            return true;
+          },
+          &session_cfg));
+      EXPECT_EQ(compile_calls, expected_graphs);
+    }
+  }
+}
+
+TEST(Flux2FactoryTest, ValidateFlux2SessionImageSizeRejectsMismatchedProto) {
+  Flux2ModelConfig cfg;
+  cfg.img_size = 512;
+  lm::proto::Text2ImageMetadata wrong_proto;
+  EXPECT_THAT(ValidateFlux2SessionImageSize(cfg, &wrong_proto),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Text2ImageSessionConfig")));
+}
+
+TEST_F(Flux2StagesTest,
+       KleinDeviceResidentSharesHandlesAndMatchesHostPathBitForBit) {
+  const std::optional<std::string> orig_val =
+      lm::GetNvidiaEnvValue(kNvidiaOmniDeviceResidentEnvVar);
+  absl::Cleanup restore_env = [&] {
+    RestoreEnvVar(kNvidiaOmniDeviceResidentEnvVar, orig_val);
+  };
+
+  struct RunResult {
+    std::vector<float> prompt_embeds;
+    std::vector<float> packed_latents;
+    std::vector<std::string> call_sequence;
+    std::array<LiteRtTensorBuffer, 3> te_hidden_in = {};
+    std::array<LiteRtTensorBuffer, 3> te_mask_in = {};
+    std::array<LiteRtTensorBuffer, 3> te_cos_in = {};
+    std::array<LiteRtTensorBuffer, 3> te_sin_in = {};
+    std::array<LiteRtTensorBuffer, 3> te_hidden_out = {};
+    std::array<LiteRtTensorBuffer, 6> init_out = {};
+    std::array<LiteRtTensorBuffer, 2> dbl_img_in = {};
+    std::array<LiteRtTensorBuffer, 2> dbl_txt_in = {};
+    std::array<LiteRtTensorBuffer, 2> dbl_cos_in = {};
+    std::array<LiteRtTensorBuffer, 2> dbl_sin_in = {};
+    std::array<LiteRtTensorBuffer, 2> dbl_mod_img_in = {};
+    std::array<LiteRtTensorBuffer, 2> dbl_mod_txt_in = {};
+    std::array<LiteRtTensorBuffer, 2> dbl_img_out = {};
+    std::array<LiteRtTensorBuffer, 2> dbl_txt_out = {};
+    std::array<LiteRtTensorBuffer, 4> sgl_joint_in = {};
+    std::array<LiteRtTensorBuffer, 4> sgl_cos_in = {};
+    std::array<LiteRtTensorBuffer, 4> sgl_sin_in = {};
+    std::array<LiteRtTensorBuffer, 4> sgl_mod_in = {};
+    std::array<LiteRtTensorBuffer, 4> sgl_joint_out = {};
+    LiteRtTensorBuffer final_joint_in = nullptr;
+    LiteRtTensorBuffer final_temb_in = nullptr;
+    void* joint_a_ptr = nullptr;
+    void* dbl1_txt_out_ptr = nullptr;
+    void* dbl1_img_out_ptr = nullptr;
+    bool has_joint_a_anchor = false;
+  };
+
+  auto run_pipeline =
+      [&](const char* env_value, LiteRtTensorBufferType target_buf_type,
+          const Environment* denoiser_env,
+          const TensorBuffer* shared_joint_a = nullptr,
+          bool unaligned_joint_a = false,
+          bool mismatched_dbl1_shape = false) -> absl::StatusOr<RunResult> {
+    if (env_value == nullptr) {
+      lm::UnsetNvidiaEnvValue(kNvidiaOmniDeviceResidentEnvVar);
+    } else {
+      lm::SetNvidiaEnvValue(kNvidiaOmniDeviceResidentEnvVar, env_value);
+    }
+
+    Flux2ModelConfig config;
+    config.is_klein = true;
+    config.seq_len = 8;
+    config.prompt_dim = 12;  // 3 * kHiddenDim
+    config.img_size = 32;    // grid=2, tokens=4
+    config.packed_ch = 128;
+    config.steps = 2;
+    config.default_seed = 42;
+    constexpr int kHiddenDim = 4;
+    constexpr int kNumHeads = 2;
+    constexpr int kQwenHeadDim = 4;
+    constexpr int kTokens = 4;
+    constexpr int kDitHiddenDim = 8;  // txt_bytes = 8 * 8 * 4 = 256 (aligned!)
+    constexpr int kDitHeadDim = 8;
+    const int kJointTokens = config.seq_len + kTokens;
+    const size_t kJointElems =
+        static_cast<size_t>(kJointTokens) * kDitHiddenDim;
+
+    // 256-byte aligned backing storage for `single_in[0][joint]` so
+    // `TryAliasDouble1OutputsIntoJoint` passes alignment checks cleanly.
+    std::vector<uint8_t> aligned_storage(kJointElems * sizeof(float) + 512, 0);
+    uintptr_t raw_addr = reinterpret_cast<uintptr_t>(aligned_storage.data());
+    uintptr_t aligned_addr = (raw_addr + 255) & ~uintptr_t{255};
+    if (unaligned_joint_a) {
+      aligned_addr += 64;
+    }
+    void* joint_a_backing = reinterpret_cast<void*>(aligned_addr);
+
+    std::vector<uint16_t> embed_u16(1024 * kHiddenDim, 0x3C00);  // 1.0f
+    for (size_t i = 0; i < embed_u16.size(); ++i) {
+      embed_u16[i] = static_cast<uint16_t>((i % 2 == 0) ? 0x3C00 : 0x3800);
+    }
+    absl::string_view embed_table_bytes(
+        reinterpret_cast<const char*>(embed_u16.data()),
+        embed_u16.size() * sizeof(uint16_t));
+    PushPromptSource prompt_source(ImageGenInputMetadata{
+        .width = 32,
+        .height = 32,
+        .num_inference_steps = 2,
+        .seed = 42,
+        .has_explicit_seed = true});
+
+    auto read_all = [](const TensorBuffer& buf) {
+      auto& mut = const_cast<TensorBuffer&>(buf);
+      auto sz = mut.PackedSize();
+      EXPECT_TRUE(sz.HasValue());
+      std::vector<float> vals(*sz / sizeof(float), 0.0f);
+      EXPECT_TRUE(mut.Read<float>(absl::MakeSpan(vals)).HasValue());
+      return vals;
+    };
+    auto write_all = [](const TensorBuffer& buf, absl::Span<const float> vals) {
+      auto& mut = const_cast<TensorBuffer&>(buf);
+      EXPECT_TRUE(mut.Write<float>(vals).HasValue());
+    };
+    auto get_host_ptr = [](const TensorBuffer& buf) -> void* {
+      auto& mut = const_cast<TensorBuffer&>(buf);
+      auto locked = mut.Lock(TensorBuffer::LockMode::kRead);
+      EXPECT_TRUE(locked.HasValue());
+      void* p = *locked;
+      EXPECT_TRUE(mut.Unlock().HasValue());
+      return p;
+    };
+
+    RunResult res;
+    std::array<std::unique_ptr<LiteRtRunner>, 3> textenc_runners;
+    for (int s = 0; s < 3; ++s) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, config.seq_len, kHiddenDim}, 4},
+           {ElementType::Float32,
+            {1, kNumHeads, config.seq_len, config.seq_len},
+            4},
+           {ElementType::Float32, {1, config.seq_len, kQwenHeadDim}, 4},
+           {ElementType::Float32, {1, config.seq_len, kQwenHeadDim}, 4}},
+          {{ElementType::Float32, {1, config.seq_len, kHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .WillOnce([&, s](absl::string_view,
+                           absl::Span<const TensorBuffer> ins,
+                           absl::Span<const TensorBuffer> outs) {
+            res.call_sequence.push_back(absl::StrCat("textenc_", s));
+            res.te_hidden_in[s] = ins[0].Get();
+            res.te_mask_in[s] = ins[1].Get();
+            res.te_cos_in[s] = ins[2].Get();
+            res.te_sin_in[s] = ins[3].Get();
+            res.te_hidden_out[s] = outs[0].Get();
+            auto h = read_all(ins[0]);
+            auto mask = read_all(ins[1]);
+            auto cos = read_all(ins[2]);
+            auto sin = read_all(ins[3]);
+            std::vector<float> out_v(h.size());
+            for (size_t i = 0; i < h.size(); ++i) {
+              out_v[i] = h[i] * 1.1f + 0.01f * (s + 1) +
+                         0.001f * cos[i % cos.size()] +
+                         0.001f * sin[i % sin.size()] +
+                         (mask[i % mask.size()] == 0.0f ? 0.05f : -0.02f);
+            }
+            write_all(outs[0], out_v);
+            return absl::OkStatus();
+          });
+      textenc_runners[s] = std::move(r);
+    }
+
+    KleinTextEncoderStage::Config te_cfg;
+    te_cfg.framing.seq_len = config.seq_len;
+    te_cfg.framing.prefix_token_ids = {1};
+    te_cfg.framing.suffix_token_ids = {2};
+    te_cfg.framing.pad_token_id = 0;
+    te_cfg.prompt_dim = config.prompt_dim;
+    ABSL_ASSIGN_OR_RETURN(
+        auto textenc_stage,
+        KleinTextEncoderStage::CreateForTesting(
+            &prompt_source,
+            std::make_unique<FakeTokenizer>(support::TokenIds{7, 9}),
+            std::move(textenc_runners), embed_table_bytes, te_cfg,
+            target_buf_type));
+
+    KleinDenoiserStage::Runners dit_runners;
+    {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, kTokens, config.packed_ch}, 4},
+           {ElementType::Float32, {1, config.seq_len, config.prompt_dim}, 4},
+           {ElementType::Float32, {1}, 4}},
+          {{ElementType::Float32, {1, kTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, config.seq_len, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 3 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kDitHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .Times(2)
+          .WillRepeatedly([&](absl::string_view,
+                              absl::Span<const TensorBuffer> ins,
+                              absl::Span<const TensorBuffer> outs) {
+            res.call_sequence.push_back("dit_initial");
+            for (size_t k = 0; k < 6; ++k) res.init_out[k] = outs[k].Get();
+            auto hidden = read_all(ins[0]);
+            auto enc = read_all(ins[1]);
+            auto t = read_all(ins[2]);
+            std::vector<float> img_o(kTokens * kDitHiddenDim);
+            for (size_t i = 0; i < img_o.size(); ++i) {
+              img_o[i] = hidden[i % hidden.size()] * 0.5f + t[0] * 0.1f;
+            }
+            std::vector<float> txt_o(config.seq_len * kDitHiddenDim);
+            for (size_t i = 0; i < txt_o.size(); ++i) {
+              txt_o[i] = enc[i % enc.size()] * 0.25f + t[0] * 0.2f;
+            }
+            std::vector<float> mod_img(6 * kDitHiddenDim, 0.3f + t[0]);
+            std::vector<float> mod_txt(6 * kDitHiddenDim, -0.2f + t[0]);
+            std::vector<float> mod_sgl(3 * kDitHiddenDim, 0.4f + t[0]);
+            std::vector<float> temb(kDitHiddenDim, 0.5f + t[0]);
+            write_all(outs[0], img_o);
+            write_all(outs[1], txt_o);
+            write_all(outs[2], mod_img);
+            write_all(outs[3], mod_txt);
+            write_all(outs[4], mod_sgl);
+            write_all(outs[5], temb);
+            return absl::OkStatus();
+          });
+      dit_runners.initial = std::move(r);
+    }
+
+    for (int d = 0; d < 2; ++d) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      // When `mismatched_dbl1_shape` is true, give double_block_1 an
+      // equivalent-element-count 2D image input shape `[1, kTokens*kDitHiddenDim]`
+      // so `TryLinkDeviceBuffers` rejects the shape mismatch and falls back to
+      // host transfer cleanly.
+      const std::vector<int32_t> img_in_dims =
+          (d == 1 && mismatched_dbl1_shape)
+              ? std::vector<int32_t>{1, kTokens * kDitHiddenDim}
+              : std::vector<int32_t>{1, kTokens, kDitHiddenDim};
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, img_in_dims, 4},
+           {ElementType::Float32, {1, config.seq_len, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4}},
+          {{ElementType::Float32, {1, kTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, config.seq_len, kDitHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .Times(2)
+          .WillRepeatedly([&, d](absl::string_view,
+                                 absl::Span<const TensorBuffer> ins,
+                                 absl::Span<const TensorBuffer> outs) {
+            res.call_sequence.push_back(absl::StrCat("dit_double_", d));
+            res.dbl_img_in[d] = ins[0].Get();
+            res.dbl_txt_in[d] = ins[1].Get();
+            res.dbl_cos_in[d] = ins[2].Get();
+            res.dbl_sin_in[d] = ins[3].Get();
+            res.dbl_mod_img_in[d] = ins[4].Get();
+            res.dbl_mod_txt_in[d] = ins[5].Get();
+            res.dbl_img_out[d] = outs[0].Get();
+            res.dbl_txt_out[d] = outs[1].Get();
+            if (d == 1) {
+              res.dbl1_img_out_ptr = get_host_ptr(outs[0]);
+              res.dbl1_txt_out_ptr = get_host_ptr(outs[1]);
+            }
+            auto img = read_all(ins[0]);
+            auto txt = read_all(ins[1]);
+            auto cos = read_all(ins[2]);
+            auto sin = read_all(ins[3]);
+            auto mi = read_all(ins[4]);
+            auto mt = read_all(ins[5]);
+            for (size_t i = 0; i < img.size(); ++i) {
+              img[i] = img[i] + 0.1f * mi[i % mi.size()] +
+                       0.01f * cos[i % cos.size()] + 0.05f * (d + 1);
+            }
+            for (size_t i = 0; i < txt.size(); ++i) {
+              txt[i] = txt[i] + 0.1f * mt[i % mt.size()] +
+                       0.01f * sin[i % sin.size()] - 0.03f * (d + 1);
+            }
+            write_all(outs[0], img);
+            write_all(outs[1], txt);
+            return absl::OkStatus();
+          });
+      dit_runners.double_blocks[d] = std::move(r);
+    }
+
+    for (int s = 0; s < 4; ++s) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      if (s == 0) {
+        // Provide a 256-byte aligned host buffer for `single_in[0][joint]`.
+        EXPECT_CALL(*r, CreateInputBuffers(absl::string_view("")))
+            .WillOnce([&](absl::string_view)
+                          -> absl::StatusOr<std::vector<TensorBuffer>> {
+              std::vector<TensorBuffer> bufs;
+              auto j_buf = TensorBuffer::CreateFromHostMemory(
+                  *env_,
+                  RankedTensorType(
+                      ElementType::Float32,
+                      Layout(Dimensions({1, kJointTokens, kDitHiddenDim}))),
+                  joint_a_backing, kJointElems * sizeof(float));
+              EXPECT_TRUE(j_buf.HasValue());
+              bufs.push_back(std::move(*j_buf));
+              auto make_managed = [&](std::initializer_list<int32_t> dims) {
+                size_t elems = 1;
+                for (int32_t d : dims) elems *= d;
+                auto b = TensorBuffer::CreateManaged(
+                    *env_, TensorBufferType::kHostMemory,
+                    RankedTensorType(ElementType::Float32, Layout(dims)),
+                    elems * sizeof(float));
+                EXPECT_TRUE(b.HasValue());
+                return std::move(*b);
+              };
+              bufs.push_back(make_managed({1, kJointTokens, 1, kDitHeadDim}));
+              bufs.push_back(make_managed({1, kJointTokens, 1, kDitHeadDim}));
+              bufs.push_back(make_managed({1, 3 * kDitHiddenDim}));
+              return bufs;
+            });
+        EXPECT_CALL(*r, CreateOutputBuffers(absl::string_view("")))
+            .WillOnce([&](absl::string_view)
+                          -> absl::StatusOr<std::vector<TensorBuffer>> {
+              std::vector<TensorBuffer> bufs;
+              auto b = TensorBuffer::CreateManaged(
+                  *env_, TensorBufferType::kHostMemory,
+                  RankedTensorType(
+                      ElementType::Float32,
+                      Layout(Dimensions({1, kJointTokens, kDitHiddenDim}))),
+                  kJointElems * sizeof(float));
+              EXPECT_TRUE(b.HasValue());
+              bufs.push_back(std::move(*b));
+              return bufs;
+            });
+      } else {
+        ExpectBuffers(
+            *r,
+            {{ElementType::Float32, {1, kJointTokens, kDitHiddenDim}, 4},
+             {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+             {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+             {ElementType::Float32, {1, 3 * kDitHiddenDim}, 4}},
+            {{ElementType::Float32, {1, kJointTokens, kDitHiddenDim}, 4}});
+      }
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .Times(2)
+          .WillRepeatedly([&, s](absl::string_view,
+                                 absl::Span<const TensorBuffer> ins,
+                                 absl::Span<const TensorBuffer> outs) {
+            res.call_sequence.push_back(absl::StrCat("dit_single_", s));
+            res.sgl_joint_in[s] = ins[0].Get();
+            res.sgl_cos_in[s] = ins[1].Get();
+            res.sgl_sin_in[s] = ins[2].Get();
+            res.sgl_mod_in[s] = ins[3].Get();
+            res.sgl_joint_out[s] = outs[0].Get();
+            if (s == 0) {
+              res.joint_a_ptr = get_host_ptr(ins[0]);
+            }
+            // Input and output buffers must never alias inside one block.
+            EXPECT_NE(ins[0].Get(), outs[0].Get());
+            auto j = read_all(ins[0]);
+            auto cos = read_all(ins[1]);
+            auto sin = read_all(ins[2]);
+            auto m = read_all(ins[3]);
+            std::vector<float> jo(j.size());
+            for (size_t i = 0; i < j.size(); ++i) {
+              jo[i] = j[i] * 0.95f + 0.05f * m[i % m.size()] +
+                      0.005f * (cos[i % cos.size()] - sin[i % sin.size()]) +
+                      0.02f * (s + 1);
+            }
+            write_all(outs[0], jo);
+            return absl::OkStatus();
+          });
+      dit_runners.single_blocks[s] = std::move(r);
+    }
+
+    {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, kJointTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kDitHiddenDim}, 4}},
+          {{ElementType::Float32, {1, kTokens, config.packed_ch}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .Times(2)
+          .WillRepeatedly([&](absl::string_view,
+                              absl::Span<const TensorBuffer> ins,
+                              absl::Span<const TensorBuffer> outs) {
+            res.call_sequence.push_back("dit_final");
+            res.final_joint_in = ins[0].Get();
+            res.final_temb_in = ins[1].Get();
+            auto j = read_all(ins[0]);
+            auto temb = read_all(ins[1]);
+            std::vector<float> vel(kTokens * config.packed_ch);
+            for (size_t i = 0; i < vel.size(); ++i) {
+              vel[i] = j[i % j.size()] * 0.2f + temb[i % temb.size()] * 0.1f;
+            }
+            write_all(outs[0], vel);
+            return absl::OkStatus();
+          });
+      dit_runners.final_stage = std::move(r);
+    }
+
+    ABSL_ASSIGN_OR_RETURN(
+        auto denoiser_stage,
+        KleinDenoiserStage::CreateForTesting(
+            textenc_stage.get(), config, std::move(dit_runners), {},
+            denoiser_env, target_buf_type, shared_joint_a));
+    res.has_joint_a_anchor =
+        denoiser_stage->DuplicateJointAAnchor().has_value();
+
+    ABSL_RETURN_IF_ERROR(
+        prompt_source.PushPrompt("device residency bit exactness"));
+    ABSL_RETURN_IF_ERROR(textenc_stage->Schedule());
+    ABSL_RETURN_IF_ERROR(denoiser_stage->Schedule());
+    ABSL_ASSIGN_OR_RETURN(auto out, denoiser_stage->GetOutput());
+    res.packed_latents = std::move(out.packed_latents);
+    return res;
+  };
+
+  // (a1) Non-CUDA host buffers with production CUDA target type + switch ON:
+  // zero links formed (base behavior).
+  ASSERT_OK_AND_ASSIGN(
+      const RunResult base_non_cuda,
+      run_pipeline("1", ::litert::nvidia::kNvidiaCudaTensorBufferType,
+                   env_.get()));
+  EXPECT_NE(base_non_cuda.te_mask_in[0], base_non_cuda.te_mask_in[1]);
+  EXPECT_NE(base_non_cuda.te_hidden_out[0], base_non_cuda.te_hidden_in[1]);
+  EXPECT_NE(base_non_cuda.init_out[0], base_non_cuda.dbl_img_in[0]);
+  EXPECT_NE(base_non_cuda.sgl_joint_out[0], base_non_cuda.sgl_joint_in[1]);
+
+  auto expect_bit_equal = [](absl::Span<const float> a,
+                             absl::Span<const float> b) {
+    ASSERT_EQ(a.size(), b.size());
+    const auto* ab = reinterpret_cast<const uint8_t*>(a.data());
+    const auto* bb = reinterpret_cast<const uint8_t*>(b.data());
+    EXPECT_TRUE(std::equal(ab, ab + a.size() * sizeof(float), bb));
+  };
+
+  // (a2) Switch OFF (=0) even when buffer type matches: identical call sequence
+  // and bit-identical latents, zero links formed.
+  ASSERT_OK_AND_ASSIGN(
+      const RunResult switch_off,
+      run_pipeline("0", kLiteRtTensorBufferTypeHostMemory, env_.get()));
+  EXPECT_EQ(switch_off.call_sequence, base_non_cuda.call_sequence);
+  expect_bit_equal(switch_off.packed_latents, base_non_cuda.packed_latents);
+  EXPECT_NE(switch_off.te_mask_in[0], switch_off.te_mask_in[1]);
+  EXPECT_NE(switch_off.init_out[0], switch_off.dbl_img_in[0]);
+  EXPECT_NE(switch_off.sgl_joint_out[0], switch_off.sgl_joint_in[1]);
+
+  // (b1) Switch ON (default unset) with matching buffers + env: bit-identical
+  // final latents AND all expected handles shared + zero-copy [text; image]
+  // aliasing onto joint_a + static ping-pong!
+  ASSERT_OK_AND_ASSIGN(
+      const RunResult resident_on,
+      run_pipeline(nullptr, kLiteRtTensorBufferTypeHostMemory, env_.get()));
+  EXPECT_EQ(resident_on.call_sequence, base_non_cuda.call_sequence);
+  expect_bit_equal(resident_on.packed_latents, base_non_cuda.packed_latents);
+  // Text encoder shared handles.
+  EXPECT_EQ(resident_on.te_cos_in[1], resident_on.te_cos_in[0]);
+  EXPECT_EQ(resident_on.te_cos_in[2], resident_on.te_cos_in[0]);
+  EXPECT_EQ(resident_on.te_sin_in[1], resident_on.te_sin_in[0]);
+  EXPECT_EQ(resident_on.te_sin_in[2], resident_on.te_sin_in[0]);
+  EXPECT_EQ(resident_on.te_mask_in[1], resident_on.te_mask_in[0]);
+  EXPECT_EQ(resident_on.te_mask_in[2], resident_on.te_mask_in[0]);
+  EXPECT_EQ(resident_on.te_hidden_in[1], resident_on.te_hidden_out[0]);
+  EXPECT_EQ(resident_on.te_hidden_in[2], resident_on.te_hidden_out[1]);
+  // Denoiser RoPE + initial fan-out + double chain.
+  EXPECT_EQ(resident_on.dbl_cos_in[1], resident_on.dbl_cos_in[0]);
+  EXPECT_EQ(resident_on.dbl_sin_in[1], resident_on.dbl_sin_in[0]);
+  for (int s = 0; s < 4; ++s) {
+    EXPECT_EQ(resident_on.sgl_cos_in[s], resident_on.dbl_cos_in[0]);
+    EXPECT_EQ(resident_on.sgl_sin_in[s], resident_on.dbl_sin_in[0]);
+    EXPECT_EQ(resident_on.sgl_mod_in[s], resident_on.init_out[4]);
+  }
+  EXPECT_EQ(resident_on.dbl_img_in[0], resident_on.init_out[0]);
+  EXPECT_EQ(resident_on.dbl_txt_in[0], resident_on.init_out[1]);
+  EXPECT_EQ(resident_on.dbl_mod_img_in[0], resident_on.init_out[2]);
+  EXPECT_EQ(resident_on.dbl_mod_img_in[1], resident_on.init_out[2]);
+  EXPECT_EQ(resident_on.dbl_mod_txt_in[0], resident_on.init_out[3]);
+  EXPECT_EQ(resident_on.dbl_mod_txt_in[1], resident_on.init_out[3]);
+  EXPECT_EQ(resident_on.final_temb_in, resident_on.init_out[5]);
+  EXPECT_EQ(resident_on.dbl_img_in[1], resident_on.dbl_img_out[0]);
+  EXPECT_EQ(resident_on.dbl_txt_in[1], resident_on.dbl_txt_out[0]);
+  // Zero-copy [text; image] concat aliasing onto joint_a.
+  ASSERT_TRUE(resident_on.has_joint_a_anchor);
+  EXPECT_EQ(resident_on.dbl1_txt_out_ptr, resident_on.joint_a_ptr);
+  EXPECT_EQ(resident_on.dbl1_img_out_ptr,
+            static_cast<uint8_t*>(resident_on.joint_a_ptr) + 256);
+  // Static ping-pong: joint_a (s0.in, s1.out, s2.in, s3.out, final.in) vs
+  // joint_b (s0.out, s1.in, s2.out, s3.in).
+  const LiteRtTensorBuffer joint_a = resident_on.sgl_joint_in[0];
+  const LiteRtTensorBuffer joint_b = resident_on.sgl_joint_out[0];
+  EXPECT_NE(joint_a, joint_b);
+  EXPECT_EQ(resident_on.sgl_joint_in[1], joint_b);
+  EXPECT_EQ(resident_on.sgl_joint_out[1], joint_a);
+  EXPECT_EQ(resident_on.sgl_joint_in[2], joint_a);
+  EXPECT_EQ(resident_on.sgl_joint_out[2], joint_b);
+  EXPECT_EQ(resident_on.sgl_joint_in[3], joint_b);
+  EXPECT_EQ(resident_on.sgl_joint_out[3], joint_a);
+  EXPECT_EQ(resident_on.final_joint_in, joint_a);
+
+  // (b2) Graceful fallback for [text; image] concat when env == nullptr:
+  // other handles stay shared and final latents remain bit-identical.
+  ASSERT_OK_AND_ASSIGN(
+      const RunResult resident_no_env,
+      run_pipeline("1", kLiteRtTensorBufferTypeHostMemory,
+                   /*denoiser_env=*/nullptr));
+  EXPECT_FALSE(resident_no_env.has_joint_a_anchor);
+  EXPECT_NE(resident_no_env.dbl1_txt_out_ptr, resident_no_env.joint_a_ptr);
+  EXPECT_EQ(resident_no_env.sgl_joint_in[1], resident_no_env.sgl_joint_out[0]);
+  EXPECT_EQ(resident_no_env.final_joint_in, resident_no_env.sgl_joint_out[3]);
+  expect_bit_equal(resident_no_env.packed_latents,
+                   base_non_cuda.packed_latents);
+
+  // (b3) Unaligned joint_a and shape-mismatched double_block_1 fall back
+  // cleanly without linking incompatible handles, preserving bit-exact output.
+  ASSERT_OK_AND_ASSIGN(
+      const RunResult unaligned_and_mismatched,
+      run_pipeline("1", kLiteRtTensorBufferTypeHostMemory, env_.get(),
+                   /*shared_joint_a=*/nullptr, /*unaligned_joint_a=*/true,
+                   /*mismatched_dbl1_shape=*/true));
+  EXPECT_FALSE(unaligned_and_mismatched.has_joint_a_anchor);
+  EXPECT_NE(unaligned_and_mismatched.dbl_img_in[1],
+            unaligned_and_mismatched.dbl_img_out[0]);
+  EXPECT_NE(unaligned_and_mismatched.dbl1_txt_out_ptr,
+            unaligned_and_mismatched.joint_a_ptr);
+  EXPECT_EQ(unaligned_and_mismatched.packed_latents,
+            base_non_cuda.packed_latents);
+
+  // (b4) Reusing a shared_joint_a buffer across a second session pins the exact
+  // same backing handle across sessions.
+  std::vector<uint8_t> shared_storage(12 * 8 * sizeof(float) + 512, 0);
+  uintptr_t shared_addr =
+      (reinterpret_cast<uintptr_t>(shared_storage.data()) + 255) &
+      ~uintptr_t{255};
+  auto shared_joint_buf = TensorBuffer::CreateFromHostMemory(
+      *env_,
+      RankedTensorType(ElementType::Float32, Layout(Dimensions({1, 12, 8}))),
+      reinterpret_cast<void*>(shared_addr), 12 * 8 * sizeof(float));
+  ASSERT_TRUE(shared_joint_buf.HasValue());
+  ASSERT_OK_AND_ASSIGN(
+      const RunResult reused_joint,
+      run_pipeline("1", kLiteRtTensorBufferTypeHostMemory, env_.get(),
+                   &*shared_joint_buf));
+  EXPECT_EQ(reused_joint.sgl_joint_in[0], shared_joint_buf->Get());
+  EXPECT_EQ(reused_joint.joint_a_ptr, reinterpret_cast<void*>(shared_addr));
+  EXPECT_EQ(reused_joint.dbl1_txt_out_ptr,
+            reinterpret_cast<void*>(shared_addr));
+  EXPECT_EQ(reused_joint.packed_latents, base_non_cuda.packed_latents);
+
+  // (b5) Incompatible caller-supplied shared_joint_a fails TryLinkDeviceBuffers
+  // and must skip zero-copy aliasing instead of aliasing onto an unanchored
+  // stage buffer, while preserving bit-exact output.
+  auto wrong_shape_joint = TensorBuffer::CreateFromHostMemory(
+      *env_,
+      RankedTensorType(ElementType::Float32, Layout(Dimensions({1, 6, 8}))),
+      reinterpret_cast<void*>(shared_addr), 6 * 8 * sizeof(float));
+  ASSERT_TRUE(wrong_shape_joint.HasValue());
+  ASSERT_OK_AND_ASSIGN(
+      const RunResult incompatible_joint,
+      run_pipeline("1", kLiteRtTensorBufferTypeHostMemory, env_.get(),
+                   &*wrong_shape_joint));
+  EXPECT_FALSE(incompatible_joint.has_joint_a_anchor);
+  EXPECT_NE(incompatible_joint.sgl_joint_in[0], wrong_shape_joint->Get());
+  EXPECT_NE(incompatible_joint.dbl1_txt_out_ptr,
+            incompatible_joint.joint_a_ptr);
+  EXPECT_EQ(incompatible_joint.packed_latents, base_non_cuda.packed_latents);
+}
+
+TEST_F(Flux2StagesTest, TryLinkDeviceBuffersRejectsShapeSizeAndStrideMismatch) {
+  auto make_buf = [&](std::initializer_list<int32_t> dims, size_t bytes,
+                      const litert::Strides& strides = {}) {
+    Layout layout =
+        strides.empty() ? Layout(Dimensions(dims))
+                        : Layout(Dimensions(dims), strides);
+    auto b = TensorBuffer::CreateManaged(
+        *env_, TensorBufferType::kHostMemory,
+        RankedTensorType(ElementType::Float32, std::move(layout)), bytes);
+    EXPECT_TRUE(b.HasValue());
+    return std::move(*b);
+  };
+
+  TensorBuffer src = make_buf({1, 2, 4}, 8 * sizeof(float));
+  TensorBuffer same = make_buf({1, 2, 4}, 8 * sizeof(float));
+  EXPECT_TRUE(
+      TryLinkDeviceBuffers(src, same, kLiteRtTensorBufferTypeHostMemory));
+  EXPECT_EQ(same.Get(), src.Get());
+
+  // Same element count (8) but different rank/shape must not link.
+  TensorBuffer diff_shape = make_buf({1, 8}, 8 * sizeof(float));
+  const LiteRtTensorBuffer orig_diff_shape = diff_shape.Get();
+  EXPECT_FALSE(
+      TryLinkDeviceBuffers(src, diff_shape, kLiteRtTensorBufferTypeHostMemory));
+  EXPECT_EQ(diff_shape.Get(), orig_diff_shape);
+
+  // Larger backing byte size must not link.
+  TensorBuffer padded = make_buf({1, 2, 4}, 16 * sizeof(float));
+  const LiteRtTensorBuffer orig_padded = padded.Get();
+  EXPECT_FALSE(
+      TryLinkDeviceBuffers(src, padded, kLiteRtTensorBufferTypeHostMemory));
+  EXPECT_EQ(padded.Get(), orig_padded);
+
+  // Non-dense strides fail IsDenseRowMajorLayout and TryLinkDeviceBuffers.
+  EXPECT_TRUE(IsDenseRowMajorLayout(Layout(Dimensions({1, 2, 4}))));
+  EXPECT_TRUE(IsDenseRowMajorLayout(
+      Layout(Dimensions({1, 2, 4}), litert::Strides({8, 4, 1}))));
+  EXPECT_FALSE(IsDenseRowMajorLayout(
+      Layout(Dimensions({1, 2, 4}), litert::Strides({16, 8, 1}))));
+}
 }  // namespace
 }  // namespace litert::omni::text2image

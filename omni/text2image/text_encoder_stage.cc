@@ -15,9 +15,11 @@
 #include "omni/text2image/text_encoder_stage.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <ratio>
 #include <utility>
 #include <vector>
 
@@ -289,6 +291,7 @@ absl::Status TextEncoderStage::ScheduleInternal() {
   if (!prompt.ok()) {
     return prompt.status();
   }
+  const auto encode_start = std::chrono::steady_clock::now();
   const Text2ImagePrompt& prompt_req = *prompt;
 
   TextEncoderOutput output;
@@ -308,6 +311,15 @@ absl::Status TextEncoderStage::ScheduleInternal() {
     output.negative_prompt_embeds = std::move(encoded_negative.embeds);
     output.negative_active_len = encoded_negative.active_len;
   }
+
+  const auto encode_end = std::chrono::steady_clock::now();
+  ImageGenTiming timing;
+  timing.text_encode_ms =
+      std::chrono::duration<double, std::milli>(encode_end - encode_start)
+          .count();
+  timing.pipeline_start = encode_start;
+  timing.has_pipeline_start = true;
+  output.timing = std::move(timing);
 
   PushOutput(std::move(output));
   return absl::OkStatus();

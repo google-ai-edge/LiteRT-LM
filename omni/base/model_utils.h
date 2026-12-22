@@ -84,6 +84,9 @@ struct ModelOptions {
   std::string cache_dir;
   // Directory containing LiteRT NPU dispatch / compiler plugin libraries.
   std::string litert_dispatch_lib_dir;
+  // When true on NVIDIA NPU, disables CPU fallback and rejects partial
+  // compilation so the graph must be fully accelerated.
+  bool npu_require_full_acceleration = false;
   // Execution backend (e.g., CPU, GPU, NPU).
   lm::Backend backend = lm::Backend::CPU;
   // Number of threads for CPU execution.
@@ -447,7 +450,8 @@ absl::StatusOr<size_t> ResolveSignatureArgInputIndex(
 ModelOptions MakeModelOptions(
     absl::string_view model_dir, absl::string_view cache_dir,
     lm::Backend backend, int num_threads, bool force_fp32_on_gpu = false,
-    std::optional<GpuOptions::Precision> gpu_precision = std::nullopt);
+    std::optional<GpuOptions::Precision> gpu_precision = std::nullopt,
+    absl::string_view litert_dispatch_lib_dir = "");
 
 // Returns `existing_resources` if non-null, otherwise locates `.litertlm` in
 // `model_path` and opens shared `lm::ModelResources`.
