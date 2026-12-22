@@ -93,6 +93,11 @@ absl::StatusOr<std::unique_ptr<LlmExecutor>> CreateSpeculativeDrafterExecutor(
 // cannot be inspected, or a backend that another executor is registered for,
 // leaves the run to the stock executor.
 //
+// A run on the backend whose environment asks for prefill host options (see
+// prefill_host.h) gets them from that executor, or from the prefill host
+// executor, which is registered for it if the run has no such drafter (see
+// `UpdatePrefillHostBackendRegistration()`).
+//
 // The arguments are those of the command line: the backend name, the path of
 // the model file, the directory of LiteRT's dispatch library (empty for the
 // model's directory), the speculative decoding mode and the deprecated switch
@@ -124,6 +129,17 @@ void MaybeRegisterSpeculativeBackendWithKinds(
 bool UpdateSpeculativeBackendRegistration(
     const SpeculativeBackendRequest& request, ModelResources* resources,
     std::vector<SpeculativeDrafterKind> kinds);
+
+// For a run whose environment asks for prefill host options (see
+// prefill_host.h) and that the executor of a drafter does not take: removes
+// the registration of an earlier call, and registers the prefill host
+// executor (prefill_host_executor.h) for the backend of `request`, if that is
+// the NPU route with NVIDIA's dispatch library (or the CPU with
+// `test_on_cpu`), the environment asks for such an option, and no other
+// executor is registered for the backend. Returns whether the executor is
+// registered now. `MaybeRegisterSpeculativeBackend()` calls it; for tests.
+bool UpdatePrefillHostBackendRegistration(
+    const SpeculativeBackendRequest& request);
 
 }  // namespace litert::lm::nvidia
 
