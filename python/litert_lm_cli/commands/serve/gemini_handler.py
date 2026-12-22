@@ -361,6 +361,7 @@ class GeminiHandler(util.CORSRequestHandler):
           messages=inputs.context_messages,
           tools=inputs.tools or None,
           automatic_tool_calling=False,
+          allow_file_paths=False,
       ) as conv:
         response = conv.send_message(inputs.last_msg)
         click.echo(click.style("Raw Engine Response:", fg="magenta"))
@@ -411,6 +412,7 @@ class GeminiHandler(util.CORSRequestHandler):
           messages=inputs.context_messages,
           tools=inputs.tools or None,
           automatic_tool_calling=False,
+          allow_file_paths=False,
       ) as conv:
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
