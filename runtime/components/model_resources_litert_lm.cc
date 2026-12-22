@@ -438,13 +438,13 @@ ModelResourcesLitertLm::GetTFLiteModelSectionFileRegion(
 absl::StatusOr<FileRegion>
 ModelResourcesLitertLm::GetTFLiteModelSectionFileRegion(
     absl::string_view model_type_str) {
-  ABSL_ASSIGN_OR_RETURN(
-      auto location,
-      litert_lm_loader_->GetSectionLocation(
-          BufferKey(schema::AnySectionDataType_TFLiteModel, model_type_str)));
+  const BufferKey key(schema::AnySectionDataType_TFLiteModel, model_type_str);
+  ABSL_ASSIGN_OR_RETURN(auto location,
+                        litert_lm_loader_->GetSectionLocation(key));
   return FileRegion{
       .offset = location.first,
       .size = location.second - location.first,
+      .is_mapped = litert_lm_loader_->IsSectionMapped(key),
   };
 }
 

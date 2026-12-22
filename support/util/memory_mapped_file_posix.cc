@@ -111,15 +111,14 @@ absl::StatusOr<std::unique_ptr<MemoryMappedFile>> MemoryMappedFile::Create(
   const uint64_t mapping_offset = offset - alignment_gap;
   const uint64_t mapping_length = length + alignment_gap;
 
-#ifdef __APPLE__
   const int prot =
       access == Access::kRead ? PROT_READ : (PROT_READ | PROT_WRITE);
+#ifdef __APPLE__
   const int flags = access == Access::kRead ? MAP_SHARED : MAP_PRIVATE;
-  void* data = mmap(nullptr, mapping_length, prot, flags, file, mapping_offset);
 #else
-  void* data = mmap(nullptr, mapping_length, PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE, file, mapping_offset);
+  const int flags = MAP_PRIVATE;
 #endif
+  void* data = mmap(nullptr, mapping_length, prot, flags, file, mapping_offset);
   RET_CHECK_NE(data, MAP_FAILED) << "Failed to map, error: " << strerror(errno);
   RET_CHECK_NE(data, nullptr) << "Failed to map.";
 #ifdef __APPLE__
