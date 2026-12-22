@@ -34,6 +34,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/functional/any_invocable.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
@@ -359,6 +360,28 @@ class SlowPrefillChunkFakeLlmExecutor : public FakeLlmExecutor {
   int num_chunks_;
   absl::Duration chunk_delay_;
   bool record_progress_;
+};
+
+// A fake LLM executor whose prefill blocks until `release` is notified, so a
+// test can hold back the tasks that depend on the prefill.
+class BlockingPrefillFakeLlmExecutor : public FakeLlmExecutor {
+ public:
+  BlockingPrefillFakeLlmExecutor(int vocab_size,
+                                 std::vector<std::vector<int>> prefill_tokens,
+                                 std::vector<std::vector<int>> decode_tokens,
+                                 absl::Notification* release)
+      : FakeLlmExecutor(vocab_size, std::move(prefill_tokens),
+                        std::move(decode_tokens)),
+        release_(release) {}
+
+  absl::Status Prefill(const ExecutorInputs& inputs,
+                       const ExecutorPrefillParams& prefill_params) override {
+    release_->WaitForNotification();
+    return FakeLlmExecutor::Prefill(inputs);
+  }
+
+ private:
+  absl::Notification* release_;
 };
 
 // Returns a callback that records the terminal status of a task.
@@ -690,6 +713,72 @@ TEST_P(ExecutionManagerTest, ThreadedPrefillRunsOnLargeStack) {
   EXPECT_GE(stack_size.load(std::memory_order_seq_cst), size_t{1024 * 1024});
 }
 #endif  // defined(__APPLE__) || defined(__linux__)
+
+// The caller may free the target texts as soon as `AddTextScoringTask`
+// returns, for example after a timed-out wait, while the scoring task runs
+// later, so the task must not read the caller's strings.
+TEST_P(ExecutionManagerTest, TextScoringTaskDoesNotReadCallerTargetsLater) {
+  absl::Notification release_prefill;
+  std::vector<std::string> scored_texts;
+  // Background tasks use `release_prefill` and `scored_texts`, so on every
+  // exit path, including a failed assertion, unblock the prefill and destroy
+  // the execution manager (which waits for its tasks) before they go away.
+  absl::Cleanup stop_tasks = [this, &release_prefill] {
+    if (!release_prefill.HasBeenNotified()) {
+      release_prefill.Notify();
+    }
+    execution_manager_.reset();
+  };
+  CreateExecutionManager(std::make_unique<BlockingPrefillFakeLlmExecutor>(
+      kVocabSize, std::vector<std::vector<int>>{{1, 2, 3}},
+      std::vector<std::vector<int>>{{4}}, &release_prefill));
+  ASSERT_OK_AND_ASSIGN(auto session_config, CreateDefaultSessionConfig());
+  ASSERT_OK_AND_ASSIGN(const SessionId session_id,
+                       execution_manager_->RegisterNewSession(session_config));
+
+  std::vector<InputData> inputs;
+  ASSERT_OK_AND_ASSIGN(auto input_text,
+                       tokenizer_->TokenIdsToTensorBuffer({1, 2, 3}));
+  inputs.push_back(InputText(std::move(input_text)));
+  ASSERT_OK_AND_ASSIGN(const TaskId prefill_task_id,
+                       execution_manager_->GetNewTaskId());
+  ASSERT_OK(execution_manager_->AddPrefillTask(
+      session_id, prefill_task_id, std::move(inputs),
+      /*dependency_task_ids=*/{}, std::make_shared<std::atomic<bool>>(false),
+      [](absl::StatusOr<Responses> responses) {}));
+
+  // Long enough to be heap-allocated, so reading it after it is freed is a
+  // use-after-free that sanitizers report.
+  constexpr absl::string_view kTarget = "a target text longer than SSO";
+  EXPECT_CALL(*tokenizer_, TextToTokenIds(testing::_))
+      .WillRepeatedly([&scored_texts](absl::string_view text) {
+        scored_texts.push_back(std::string(text));
+        return std::vector<int>{4};
+      });
+
+  ASSERT_OK_AND_ASSIGN(const TaskId scoring_task_id,
+                       execution_manager_->GetNewTaskId());
+  {
+    std::vector<std::string> caller_targets = {std::string(kTarget)};
+    std::vector<absl::string_view> target_views(caller_targets.begin(),
+                                                caller_targets.end());
+    ASSERT_OK(execution_manager_->AddTextScoringTask(
+        session_id, scoring_task_id,
+        /*dep_tasks=*/{prefill_task_id}, target_views,
+        /*store_token_lengths=*/true,
+        std::make_shared<std::atomic<bool>>(false),
+        [](absl::StatusOr<Responses> responses) {}));
+    // The scoring task cannot start yet: it waits for the blocked prefill.
+    // Change the caller's text before freeing it, so a task that borrowed it
+    // fails even without a sanitizer.
+    caller_targets[0].assign(kTarget.size(), 'x');
+  }
+
+  release_prefill.Notify();
+  EXPECT_OK(
+      execution_manager_->WaitUntilDone(scoring_task_id, absl::Seconds(3)));
+  EXPECT_THAT(scored_texts, ElementsAre(kTarget));
+}
 
 TEST_P(ExecutionManagerTest, AddPrefillTaskWithAudioModality) {
   auto fake_llm_executor = CreateDefaultFakeLlmExecutor();
