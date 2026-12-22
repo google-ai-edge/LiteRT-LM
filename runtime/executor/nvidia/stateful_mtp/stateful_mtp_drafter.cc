@@ -38,6 +38,7 @@
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/numbers.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/str_join.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
@@ -67,6 +68,7 @@
 #include "runtime/executor/llm_litert_verifier.h"
 #include "runtime/executor/nvidia/speculative_drafter.h"
 #include "runtime/executor/nvidia/speculative_drafter_kind.h"
+#include "runtime/executor/nvidia/state_digest.h"
 #include "runtime/executor/nvidia/stateful_mtp/ring_attention_mask.h"
 #include "runtime/executor/nvidia/stateful_mtp/rolling_state_verifier.h"
 #include "runtime/executor/nvidia/tensor_buffer_copier.h"
@@ -98,6 +100,8 @@ constexpr char kEnvDraftTokens[] = "LITERT_NVIDIA_MTP_DRAFT_TOKENS";
 constexpr char kEnvPromptRows[] = "LITERT_NVIDIA_MTP_PROMPT_ROWS";
 constexpr char kEnvKvInPlace[] = "LITERT_NVIDIA_MTP_KV_IN_PLACE";
 constexpr char kEnvRingGuard[] = "LITERT_NVIDIA_MTP_RING_GUARD";
+constexpr char kEnvPolicyStats[] = "LITERT_NVIDIA_MTP_POLICY_STATS";
+constexpr char kEnvStateDigest[] = "LITERT_NVIDIA_MTP_STATE_DIGEST";
 
 absl::StatusOr<std::optional<int>> ParseOptionalEnvInt(const char* name,
                                                        int min_value) {
@@ -280,6 +284,17 @@ absl::Status CheckDrafterKvBufferCompatibility(
   return CheckStateBufferCompatibility(kPrimeSignature, prime_checks);
 }
 
+absl::StatusOr<StatefulMtpPolicyOptions> StatefulMtpPolicyOptionsFromEnv() {
+  StatefulMtpPolicyOptions options;
+  ABSL_ASSIGN_OR_RETURN(std::optional<bool> log_stats,
+                        ParseOptionalEnvBool(kEnvPolicyStats));
+  options.log_stats = log_stats.value_or(false);
+  ABSL_ASSIGN_OR_RETURN(std::optional<bool> state_digest,
+                        ParseOptionalEnvBool(kEnvStateDigest));
+  options.state_digest = state_digest.value_or(false);
+  return options;
+}
+
 bool IsStatefulMtpDrafterModel(const Model& drafter_model) {
   auto sig_or = drafter_model.FindSignature(kStepSignature);
   if (!sig_or.HasValue()) return false;
@@ -346,6 +361,8 @@ SpeculativeDrafterKind StatefulMtpDrafterKind() {
         if (ring_guard.has_value()) {
           options.verifier_options.enable_ring_guard = *ring_guard;
         }
+        ABSL_ASSIGN_OR_RETURN(options.policy_options,
+                              StatefulMtpPolicyOptionsFromEnv());
         return StatefulMtpDrafter::Create(host, options);
       },
   };
@@ -357,7 +374,8 @@ StatefulMtpDrafter::StatefulMtpDrafter(
     int num_draft_steps, int hidden_dim, int ring_size, int prompt_rows,
     bool kv_in_place, SignatureBuffers step,
     std::optional<SignatureBuffers> prime, std::vector<std::string> kv_names,
-    std::vector<TensorBuffer> kv_bank_a, std::vector<TensorBuffer> kv_bank_b)
+    std::vector<TensorBuffer> kv_bank_a, std::vector<TensorBuffer> kv_bank_b,
+    const StatefulMtpPolicyOptions& policy_options)
     : mtp_model_(std::move(mtp_model)),
       embedding_lookup_(embedding_lookup),
       copier_(copier),
@@ -373,7 +391,11 @@ StatefulMtpDrafter::StatefulMtpDrafter(
       kv_names_(std::move(kv_names)),
       kv_bank_a_(std::move(kv_bank_a)),
       kv_bank_b_(std::move(kv_bank_b)),
-      slot_pos_(static_cast<size_t>(ring_size), -1) {}
+      slot_pos_(static_cast<size_t>(ring_size), -1),
+      policy_options_(policy_options) {
+  policy_stats_.rounds_by_drafts.assign(
+      static_cast<size_t>(num_draft_steps) + 1, 0);
+}
 
 StatefulMtpDrafter::~StatefulMtpDrafter() {
   const TimingStats stats = timing_stats();
@@ -386,6 +408,47 @@ StatefulMtpDrafter::~StatefulMtpDrafter() {
                  << absl::ToDoubleMilliseconds(stats.hidden_copy_time)
                  << " host_fill_ms="
                  << absl::ToDoubleMilliseconds(stats.host_fill_time);
+  if (policy_options_.log_stats || policy_options_.state_digest) {
+    ABSL_LOG(INFO) << PolicyStatsSummary();
+  }
+}
+
+std::string StatefulMtpDrafter::PolicyStatsSummary() const {
+  const PolicyStats& stats = policy_stats_;
+  // Rounds by their number of drafts, from one draft on.
+  const absl::Span<const int64_t> rounds_by_drafts =
+      absl::MakeConstSpan(stats.rounds_by_drafts).subspan(1);
+  std::string summary = absl::StrCat(
+      "StatefulMtpDrafter policy: rounds=", stats.rounds,
+      " rounds_by_drafts=", absl::StrJoin(rounds_by_drafts, "/"),
+      " verify=", verifier_->signature_key(), ":", stats.verify_passes, ":",
+      absl::ToDoubleMilliseconds(stats.verify_time),
+      " drafter_runs=", stats.drafter_runs,
+      " drafter_ms=", absl::ToDoubleMilliseconds(stats.drafting_time),
+      " round_ms=", absl::ToDoubleMilliseconds(stats.round_time),
+      " emitted=", stats.emitted);
+  if (policy_options_.state_digest) {
+    absl::StrAppend(&summary,
+                    " hidden_digest=", FormatHex64(hidden_digest_.value()),
+                    " digest_rows=", digest_rows_);
+  }
+  return summary;
+}
+
+absl::Status StatefulMtpDrafter::RecordHiddenDigest(
+    int position, int num_rows, const TensorBuffer& hidden_buf) {
+  if (!policy_options_.state_digest || num_rows <= 0) return absl::OkStatus();
+  const size_t byte_count = static_cast<size_t>(num_rows) * hidden_row_bytes_;
+  LITERT_ASSIGN_OR_RETURN(const size_t packed_size, hidden_buf.PackedSize());
+  RET_CHECK_GE(packed_size, byte_count);
+  LITERT_ASSIGN_OR_RETURN(auto lock_and_ptr,
+                          TensorBufferScopedLock::Create<uint8_t>(
+                              hidden_buf, TensorBuffer::LockMode::kRead));
+  hidden_digest_.UpdateInt32(static_cast<int32_t>(position));
+  hidden_digest_.UpdateInt32(static_cast<int32_t>(num_rows));
+  hidden_digest_.UpdateBytes(lock_and_ptr.second, byte_count);
+  digest_rows_ += num_rows;
+  return absl::OkStatus();
 }
 
 StatefulMtpDrafter::TimingStats StatefulMtpDrafter::timing_stats() const {
@@ -594,7 +657,7 @@ absl::StatusOr<std::unique_ptr<StatefulMtpDrafter>> StatefulMtpDrafter::Create(
       step_shape.ring_size, options.prompt_rows, kv_in_place,
       std::move(step_buffers), std::move(prime_buffers),
       std::move(step_shape.kv_names), std::move(kv_bank_a),
-      std::move(kv_bank_b)));
+      std::move(kv_bank_b), options.policy_options));
 }
 
 void StatefulMtpDrafter::Reset() {
@@ -902,6 +965,8 @@ absl::Status StatefulMtpDrafter::Prime(
     primed_token_id_ = token_id;
     primed_from_prime_ = last_used_prime;
     primed_proj_row_ = last_proj_row;
+    ABSL_RETURN_IF_ERROR(
+        RecordHiddenDigest(decode_pos, /*num_rows=*/1, decode_hidden));
     return absl::OkStatus();
   }
 
@@ -925,6 +990,8 @@ absl::Status StatefulMtpDrafter::Prime(
     primed_token_id_ = token_id;
     primed_from_prime_ = false;
     primed_proj_row_ = 0;
+    ABSL_RETURN_IF_ERROR(
+        RecordHiddenDigest(decode_pos, /*num_rows=*/1, decode_hidden));
     return absl::OkStatus();
   }
 
@@ -984,6 +1051,8 @@ absl::Status StatefulMtpDrafter::Prime(
   primed_token_id_ = token_id;
   primed_from_prime_ = false;
   primed_proj_row_ = 0;
+  ABSL_RETURN_IF_ERROR(
+      RecordHiddenDigest(decode_pos, /*num_rows=*/1, decode_hidden));
   return absl::OkStatus();
 }
 
@@ -1003,6 +1072,7 @@ absl::StatusOr<std::vector<std::vector<int>>> StatefulMtpDrafter::Draft(
   }
 
   const absl::Time drafting_start = absl::Now();
+  const int64_t drafter_runs_before = prime_runs_ + step_runs_;
   int first_draft = -1;
   TensorBuffer* proj_buf = nullptr;
   int proj_row = 0;
@@ -1103,6 +1173,13 @@ absl::StatusOr<std::vector<std::vector<int>>> StatefulMtpDrafter::Draft(
         constrained_decoder->SetState(0, std::move(pass.constraint_state)));
   }
 
+  if (policy_options_.state_digest) {
+    ABSL_ASSIGN_OR_RETURN(TensorBuffer * kept_hidden,
+                          verifier_->GetOutputBuffer(kTargetHiddenOutput));
+    ABSL_RETURN_IF_ERROR(
+        RecordHiddenDigest(position, 1 + pass.num_accepted, *kept_hidden));
+  }
+
   std::vector<int> accepted_drafts(drafts.begin(),
                                    drafts.begin() + pass.num_accepted);
   pending_verify_prime_.emplace(PendingVerifyPrime{
@@ -1123,6 +1200,15 @@ absl::StatusOr<std::vector<std::vector<int>>> StatefulMtpDrafter::Draft(
       .drafting_time = drafting_time,
       .verify_time = verify_time,
   };
+  ++policy_stats_.rounds;
+  ++policy_stats_.rounds_by_drafts[static_cast<size_t>(
+      std::clamp(round_drafts, 0, num_draft_steps_))];
+  ++policy_stats_.verify_passes;
+  policy_stats_.verify_time += verify_time;
+  policy_stats_.drafter_runs += prime_runs_ + step_runs_ - drafter_runs_before;
+  policy_stats_.drafting_time += drafting_time;
+  policy_stats_.round_time += absl::Now() - drafting_start;
+  policy_stats_.emitted += pass.num_accepted + 1;
   return std::vector<std::vector<int>>{std::move(output_tokens)};
 }
 

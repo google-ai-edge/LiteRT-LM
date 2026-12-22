@@ -83,6 +83,7 @@ cc_test(
         ":tensor_buffer_copier",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@litert//litert/c:litert_common",
         "@litert//litert/cc:litert_tensor_buffer",
@@ -154,6 +155,7 @@ cc_library(
         "//runtime/executor:llm_litert_compiled_model_executor_factory",
         "//runtime/executor:nvidia_mtp_drafter_support",
         "//runtime/executor:speculative_decoding_mode",
+        "//runtime/executor/nvidia/parallel_mtp:parallel_mtp_drafter",
         "//runtime/executor/nvidia/stateful_mtp:stateful_mtp_drafter",
         "//runtime/proto:llm_metadata_cc_proto",
         "//runtime/util:litert_status_util",
@@ -166,6 +168,7 @@ cc_test(
     name = "speculative_backend_test",
     srcs = ["speculative_backend_test.cc"],
     data = [
+        "//runtime/executor/nvidia/parallel_mtp/testdata:fake_models",
         "//runtime/executor/nvidia/stateful_mtp/testdata:fake_models",
         "//runtime/testdata",
         "//runtime/testdata:checksum_fake_lm_models",
@@ -204,6 +207,7 @@ cc_test(
         "//runtime/executor:llm_executor_settings",
         "//runtime/executor:llm_litert_compiled_model_executor_factory",
         "//runtime/executor:speculative_decoding_mode",
+        "//runtime/executor/nvidia/parallel_mtp/testing:fake_model_test_utils",
         "//runtime/executor/nvidia/stateful_mtp:fake_model_test_utils",
         "//runtime/proto:executor_metadata_cc_proto",
         "//runtime/proto:llm_metadata_cc_proto",
@@ -244,6 +248,7 @@ cc_library(
         ":positional_drafter",
         ":speculative_drafter",
         ":speculative_drafter_kind",
+        ":state_digest",
         ":tensor_buffer_copier",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log:absl_log",
@@ -361,6 +366,97 @@ cc_library(
 )
 
 cc_library(
+    name = "state_digest",
+    hdrs = ["state_digest.h"],
+    deps = ["@com_google_absl//absl/strings"],
+)
+
+cc_test(
+    name = "state_digest_test",
+    srcs = ["state_digest_test.cc"],
+    tags = [
+        "noandroid",
+        "noios",
+        "nomacos",
+        "nowindows",
+    ],
+    deps = [
+        ":state_digest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "stateful_mtp_e2e_test_utils",
+    testonly = True,
+    hdrs = ["stateful_mtp_e2e_test_utils.h"],
+    deps = [
+        ":speculative_backend",
+        ":speculative_drafter",
+        ":speculative_drafter_executor",
+        ":speculative_drafter_kind",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_macros",
+        "//runtime/components:model_resources",
+        "//runtime/components:random_state",
+        "//runtime/components:sampler_params_util",
+        "//runtime/components/constrained_decoding:constrained_decoder",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/executor:executor_stats",
+        "//runtime/executor:llm_executor",
+        "//runtime/executor:llm_executor_io_types",
+        "//runtime/executor:llm_executor_settings",
+        "//runtime/executor:speculative_decoding_mode",
+        "//runtime/executor/nvidia/stateful_mtp:fake_model_test_utils",
+        "//runtime/executor/nvidia/stateful_mtp:stateful_mtp_drafter",
+        "//runtime/proto:sampler_params_cc_proto",
+        "//runtime/util:convert_tensor_buffer",
+    ],
+)
+
+cc_test(
+    name = "stateful_mtp_policy_e2e_test",
+    srcs = ["stateful_mtp_policy_e2e_test.cc"],
+    data = [
+        "//runtime/executor/nvidia/stateful_mtp/testdata:fake_models",
+    ],
+    tags = [
+        "noandroid",
+        "noios",
+        "nomacos",
+        "nowindows",
+    ],
+    deps = [
+        ":speculative_backend",
+        ":speculative_drafter_executor",
+        ":speculative_drafter_kind",
+        ":state_digest",
+        ":stateful_mtp_e2e_test_utils",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/base:log_severity",
+        "@com_google_absl//absl/log:scoped_mock_log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/time",
+        "//runtime/components/constrained_decoding:constrained_decoder",
+        "//runtime/components/constrained_decoding:fake_constraint",
+        "//runtime/executor:executor_stats",
+        "//runtime/executor:llm_executor",
+        "//runtime/executor:llm_executor_io_types",
+        "//runtime/executor:speculative_decoding_mode",
+        "//runtime/executor/nvidia/stateful_mtp:fake_model_test_utils",
+        "//runtime/executor/nvidia/stateful_mtp:stateful_mtp_drafter",
+        "//runtime/util:test_utils",
+    ],
+)
+
+cc_library(
     name = "tensor_buffer_copier",
     srcs = ["tensor_buffer_copier.cc"],
     hdrs = ["tensor_buffer_copier.h"],
@@ -392,6 +488,7 @@ cc_test(
         ":tensor_buffer_copier",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@litert//litert/cc:litert_tensor_buffer",
         "@litert//litert/test:matchers",
