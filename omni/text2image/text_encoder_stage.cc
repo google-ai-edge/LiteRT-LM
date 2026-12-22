@@ -15,9 +15,11 @@
 #include "omni/text2image/text_encoder_stage.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <ratio>
 #include <utility>
 #include <vector>
 
@@ -41,6 +43,7 @@
 #include "omni/base/litert_runner.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/prompt_source.h"
+#include "omni/text2image/stage_dump.h"
 #include "omni/utils/tensor_utils.h"
 #include "support/tokenizer/tokenizer.h"
 
@@ -289,7 +292,19 @@ absl::Status TextEncoderStage::ScheduleInternal() {
   if (!prompt.ok()) {
     return prompt.status();
   }
+  const auto encode_start = std::chrono::steady_clock::now();
   const Text2ImagePrompt& prompt_req = *prompt;
+
+  std::shared_ptr<StageDumpContext> stage_dump;
+  if (!prompt_req.metadata.stage_dump_dir.empty()) {
+    stage_dump = std::make_shared<StageDumpContext>(
+        prompt_req.metadata.stage_dump_dir,
+        prompt_req.metadata.stage_dump_image_index);
+  }
+  const absl::string_view dump_resource =
+      config_.stage_dump_resource_name.empty()
+          ? absl::string_view("flux2_textenc")
+          : absl::string_view(config_.stage_dump_resource_name);
 
   TextEncoderOutput output;
   output.metadata = prompt_req.metadata;
@@ -299,6 +314,11 @@ absl::Status TextEncoderStage::ScheduleInternal() {
                                      absl::MakeSpan(output_buffers_)));
   output.prompt_embeds = std::move(encoded_prompt.embeds);
   output.active_len = encoded_prompt.active_len;
+  if (stage_dump != nullptr && config_.encode_negative_prompt) {
+    ABSL_RETURN_IF_ERROR(stage_dump->DumpGraphOutputs(
+        dump_resource, config_.stage_dump_output_names,
+        absl::MakeSpan(output_buffers_)));
+  }
   if (config_.encode_negative_prompt) {
     ABSL_ASSIGN_OR_RETURN(
         EncodedPrompt encoded_negative,
@@ -307,7 +327,27 @@ absl::Status TextEncoderStage::ScheduleInternal() {
                      absl::MakeSpan(output_buffers_)));
     output.negative_prompt_embeds = std::move(encoded_negative.embeds);
     output.negative_active_len = encoded_negative.active_len;
+    if (stage_dump != nullptr) {
+      ABSL_RETURN_IF_ERROR(stage_dump->DumpGraphOutputs(
+          dump_resource, config_.stage_dump_output_names,
+          absl::MakeSpan(output_buffers_)));
+    }
   }
+
+  const auto encode_end = std::chrono::steady_clock::now();
+  if (stage_dump != nullptr && !config_.encode_negative_prompt) {
+    ABSL_RETURN_IF_ERROR(stage_dump->DumpGraphOutputs(
+        dump_resource, config_.stage_dump_output_names,
+        absl::MakeSpan(output_buffers_)));
+  }
+  ImageGenTiming timing;
+  timing.text_encode_ms =
+      std::chrono::duration<double, std::milli>(encode_end - encode_start)
+          .count();
+  timing.pipeline_start = encode_start;
+  timing.has_pipeline_start = true;
+  output.timing = std::move(timing);
+  output.stage_dump = std::move(stage_dump);
 
   PushOutput(std::move(output));
   return absl::OkStatus();
