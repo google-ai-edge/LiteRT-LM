@@ -15,6 +15,7 @@
 #include "runtime/executor/npu/llm_litert_npu_embedder.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -24,6 +25,11 @@
 #include <optional>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #if defined(__ANDROID__) && defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -309,6 +315,175 @@ absl::StatusOr<ContextT> CreateEmbedderContextHelper(
       std::move(verify_output_buffers));
 }
 
+#if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)
+#if defined(__APPLE__)
+using MincoreVecT = char;
+#else
+using MincoreVecT = unsigned char;
+#endif
+
+size_t GetOsPageSize() {
+  static const size_t kPageSize = []() {
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps > 0 && std::has_single_bit(static_cast<size_t>(ps))) {
+      return static_cast<size_t>(ps);
+    }
+    return size_t{4096};
+  }();
+  return kPageSize;
+}
+
+bool IsPageResident(uintptr_t page_start, size_t page_size) {
+  MincoreVecT resident = 0;
+  // If mincore fails (e.g., restricted sandbox), conservatively treat the page
+  // as non-resident so MADV_WILLNEED still runs.
+  return mincore(reinterpret_cast<void*>(page_start), page_size, &resident) ==
+             0 &&
+         (resident & 1) != 0;
+}
+
+void AdviseWillNeed(uintptr_t start, uintptr_t end) {
+  if (end > start) {
+    (void)madvise(reinterpret_cast<void*>(start), end - start, MADV_WILLNEED);
+  }
+}
+
+void PrefetchSortedTableRows(uintptr_t base,
+                             absl::Span<const size_t> sorted_unique_ids,
+                             size_t row_bytes, size_t page_size) {
+  const uintptr_t page_mask = ~(page_size - 1);
+  uintptr_t cur_start = 0;
+  uintptr_t cur_end = 0;
+  for (size_t id : sorted_unique_ids) {
+    const uintptr_t row_start = base + id * row_bytes;
+    const uintptr_t page_start = row_start & page_mask;
+    const uintptr_t page_end =
+        (row_start + row_bytes + page_size - 1) & page_mask;
+    if (cur_end == 0) {
+      cur_start = page_start;
+      cur_end = page_end;
+    } else if (page_start <= cur_end) {
+      if (page_end > cur_end) {
+        cur_end = page_end;
+      }
+    } else {
+      AdviseWillNeed(cur_start, cur_end);
+      cur_start = page_start;
+      cur_end = page_end;
+    }
+  }
+  AdviseWillNeed(cur_start, cur_end);
+}
+
+void PrefetchTables(const uint8_t* const* table_ptrs,
+                    const HWQuantizationParams* quant_params, int num_tables,
+                    absl::Span<const size_t> sorted_unique_ids,
+                    size_t row_size_bytes, size_t page_size) {
+  for (int table_idx = 0; table_idx < num_tables; ++table_idx) {
+    if (table_ptrs[table_idx] != nullptr) {
+      PrefetchSortedTableRows(
+          reinterpret_cast<uintptr_t>(table_ptrs[table_idx]), sorted_unique_ids,
+          row_size_bytes, page_size);
+    }
+    if (quant_params != nullptr && quant_params[table_idx].is_per_channel &&
+        quant_params[table_idx].scales != nullptr) {
+      PrefetchSortedTableRows(
+          reinterpret_cast<uintptr_t>(quant_params[table_idx].scales),
+          sorted_unique_ids, sizeof(float), page_size);
+    }
+  }
+}
+
+// Submits asynchronous OS readahead hints (MADV_WILLNEED) for the coalesced
+// file-backed pages touched by PLE lookups. Without this, cold mmap'd PLE
+// tables (~1.4 GB across 35 tables on Gemma-4-E2B) trigger serialized
+// queue-depth-1 major page faults on flash because CPU hardware prefetch
+// (PRFM / absl::PrefetchToLocalCache) drops on unmapped PTEs. Probing table 0
+// with mincore() filters out token IDs whose pages are already resident in the
+// OS page cache, avoiding redundant madvise syscalls on warm prompts and warm
+// decode tokens while still parallelizing cold-token I/O across all tables.
+void PrefetchPlePages(absl::Span<const int> token_ids,
+                      const uint8_t* const* table_ptrs,
+                      const HWQuantizationParams* quant_params, int num_tables,
+                      size_t row_size_bytes, int vocab_size) {
+  if (token_ids.empty() || num_tables <= 0 || row_size_bytes == 0 ||
+      table_ptrs == nullptr) {
+    return;
+  }
+  const size_t page_size = GetOsPageSize();
+  const uintptr_t page_mask = ~(page_size - 1);
+  auto clamp_id = [vocab_size](int raw_id) -> size_t {
+    return (raw_id >= 0 && raw_id < vocab_size) ? static_cast<size_t>(raw_id)
+                                                : size_t{0};
+  };
+
+  if (token_ids.size() == 1) {
+    const size_t id = clamp_id(token_ids[0]);
+    if (table_ptrs[0] != nullptr) {
+      const uintptr_t row_start =
+          reinterpret_cast<uintptr_t>(table_ptrs[0]) + id * row_size_bytes;
+      const uintptr_t first_page = row_start & page_mask;
+      const uintptr_t last_page = (row_start + row_size_bytes - 1) & page_mask;
+      if (IsPageResident(first_page, page_size) &&
+          (last_page == first_page || IsPageResident(last_page, page_size))) {
+        return;
+      }
+    }
+    PrefetchTables(table_ptrs, quant_params, num_tables,
+                   absl::MakeConstSpan(&id, 1), row_size_bytes, page_size);
+    return;
+  }
+
+  std::vector<size_t> unique_ids;
+  unique_ids.reserve(token_ids.size());
+  for (int raw_id : token_ids) {
+    unique_ids.push_back(clamp_id(raw_id));
+  }
+  absl::c_sort(unique_ids);
+  unique_ids.erase(std::unique(unique_ids.begin(), unique_ids.end()),
+                   unique_ids.end());
+
+  // Probe table 0 with mincore() once per distinct page to skip already-warm
+  // token IDs across all tables (35x fewer syscalls on warm prompts).
+  std::vector<size_t> cold_ids;
+  if (table_ptrs[0] != nullptr) {
+    cold_ids.reserve(unique_ids.size());
+    const uintptr_t base0 = reinterpret_cast<uintptr_t>(table_ptrs[0]);
+    uintptr_t last_probed_page = std::numeric_limits<uintptr_t>::max();
+    bool last_page_cold = true;
+    for (size_t id : unique_ids) {
+      const uintptr_t row_start = base0 + id * row_size_bytes;
+      const uintptr_t first_page = row_start & page_mask;
+      const uintptr_t last_page = (row_start + row_size_bytes - 1) & page_mask;
+      bool is_cold = false;
+      if (first_page == last_probed_page) {
+        is_cold = last_page_cold;
+      } else {
+        is_cold = !IsPageResident(first_page, page_size);
+        last_probed_page = first_page;
+        last_page_cold = is_cold;
+      }
+      if (!is_cold && last_page != first_page) {
+        is_cold = !IsPageResident(last_page, page_size);
+        last_probed_page = last_page;
+        last_page_cold = is_cold;
+      }
+      if (is_cold) {
+        cold_ids.push_back(id);
+      }
+    }
+    if (cold_ids.empty()) {
+      return;
+    }
+  } else {
+    cold_ids = std::move(unique_ids);
+  }
+
+  PrefetchTables(table_ptrs, quant_params, num_tables, cold_ids, row_size_bytes,
+                 page_size);
+}
+#endif
+
 }  // namespace
 
 absl::Status HWPerLayerEmbeddingLookup(
@@ -333,6 +508,13 @@ absl::Status HWPerLayerEmbeddingLookup(
         absl::StrCat("Unsupported table element type: ",
                      static_cast<int>(ple_table_element_type)));
   }
+
+#if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)
+  if (token_ids != nullptr && num_tokens > 0) {
+    PrefetchPlePages(absl::MakeConstSpan(token_ids, num_tokens), table_ptrs,
+                     quant_params, num_tables, row_size_bytes, kVocabSize);
+  }
+#endif
 
   for (int t = 0; t < num_tokens; ++t) {
     size_t id = 0;  // Default to 0 as in model
