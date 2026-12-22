@@ -22,7 +22,7 @@
   "devDependencies": {
     "@types/jasmine": "^6.0.0",
     "@webgpu/types": "^0.1.69",
-    "jasmine": "^6.2.0",
+    "jasmine": "^7.0.0",
     "ts-node": "^10.9.2",
     "typescript": "^6.0.3",
     "vite": "^6.4.2"
