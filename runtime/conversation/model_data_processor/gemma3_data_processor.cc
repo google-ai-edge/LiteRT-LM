@@ -211,8 +211,12 @@ Gemma3DataProcessor::ToInputDataVectorImpl(
       {1, config_.image_tensor_height, config_.image_tensor_width, 3}));
   return ProcessMultimodalPrompt(
       rendered_template_prompt, messages, image_preprocessor_.get(),
-      audio_preprocessor_.get(), multi_config, image_preprocess_parameter,
-      /*visual_token_budget=*/std::nullopt, args.dry_run);
+      audio_preprocessor_.get(), multi_config,
+      MultimodalPromptProcessingOptions{
+          .image_params = std::move(image_preprocess_parameter),
+          .dry_run = args.dry_run,
+          .file_path_access = GetFilePathAccess(),
+      });
 }
 
 absl::StatusOr<Message> Gemma3DataProcessor::ToMessageImpl(

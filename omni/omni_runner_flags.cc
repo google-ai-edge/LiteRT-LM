@@ -42,6 +42,9 @@ ABSL_FLAG(std::string, cache_dir, "/tmp/omni_cache",
 ABSL_FLAG(std::string, litert_dispatch_lib_dir, "",
           "Directory containing LiteRT NPU dispatch libraries. If empty, "
           "defaults to the model file's parent directory.");
+ABSL_FLAG(bool, npu_allow_cpu_fallback, false,
+          "When true on NVIDIA NPU, permits CPU fallback instead of requiring "
+          "every graph to be fully accelerated.");
 
 // Input & output flags.
 ABSL_FLAG(std::string, audio_path, "",
@@ -106,6 +109,26 @@ ABSL_FLAG(int, img_size, 0,
 ABSL_FLAG(int, steps, 4, "Number of denoising steps for Text-to-Image.");
 ABSL_FLAG(uint64_t, seed, 42,
           "Random seed for Text-to-Image or Any-to-Any image generation.");
+ABSL_FLAG(std::string, init_latent_path, "",
+          "Optional path to a float32 C-order little-endian .npy file of shape "
+          "(K, 128, H/16, W/16) with K >= 1 supplying initial denoiser latents "
+          "for Text-to-Image models instead of RNG.");
+ABSL_FLAG(std::string, final_latent_path, "",
+          "Optional debug output path for saving final denoised latents (after "
+          "the last step, before BN denormalization and unpatchify) as NPY 1.0 "
+          "'<f4' C-order (1, 128, H/16, W/16); uses <stem>_<iii>.npy when "
+          "--num_images > 1.");
+ABSL_FLAG(std::string, stage_dump_dir, "",
+          "Optional debug directory for Text-to-Image models. When non-empty, "
+          "writes initial packed latents and every graph invocation's output "
+          "tensors as NPY 1.0 '<f4' files under <dir>/img<iii>/. Timings of a "
+          "dump run are not valid.");
+ABSL_FLAG(int, num_images, 1,
+          "Number of images to generate in a single session for Text-to-Image "
+          "models.");
+ABSL_FLAG(std::string, prompts_file, "",
+          "Optional path to a UTF-8 file containing one Text-to-Image prompt "
+          "per line; image i uses line i mod P.");
 
 namespace litert::omni {
 
@@ -119,6 +142,7 @@ OmniRunnerOptions BuildOmniRunnerOptionsFromFlags() {
   options.cache_dir = absl::GetFlag(FLAGS_cache_dir);
   options.litert_dispatch_lib_dir =
       absl::GetFlag(FLAGS_litert_dispatch_lib_dir);
+  options.npu_allow_cpu_fallback = absl::GetFlag(FLAGS_npu_allow_cpu_fallback);
 
   options.audio_path = absl::GetFlag(FLAGS_audio_path);
   options.image_path = absl::GetFlag(FLAGS_image_path);
@@ -145,6 +169,11 @@ OmniRunnerOptions BuildOmniRunnerOptionsFromFlags() {
   options.img_size = absl::GetFlag(FLAGS_img_size);
   options.steps = absl::GetFlag(FLAGS_steps);
   options.seed = absl::GetFlag(FLAGS_seed);
+  options.init_latent_path = absl::GetFlag(FLAGS_init_latent_path);
+  options.final_latent_path = absl::GetFlag(FLAGS_final_latent_path);
+  options.stage_dump_dir = absl::GetFlag(FLAGS_stage_dump_dir);
+  options.num_images = absl::GetFlag(FLAGS_num_images);
+  options.prompts_file = absl::GetFlag(FLAGS_prompts_file);
   return options;
 }
 
