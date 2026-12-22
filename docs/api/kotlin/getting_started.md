@@ -78,6 +78,25 @@ of Kotlin. The actual metadata version is 2.4.0, but the compiler version 2.2.0
 can read versions up to 2.3.0`. 0.16.1 carries metadata 2.3.0 and builds with
 Kotlin 2.2 or newer.
 
+Starting in `0.21.0`, `litertlm-android` depends on
+`com.google.ai.edge.litert:litert-ynnpack` (a drop-in replacement for
+`com.google.ai.edge.litert:litert` with YNNPACK CPU acceleration) and
+`litert-gpu`. If your app also depends on `litert` or `litert-gpu`, replace
+`litert` with `litert-ynnpack` and exclude `litert` from `litert-gpu` (or
+exclude `litert-ynnpack` from `litertlm-android` and set
+`ExperimentalFlags.enableYnnpack = false` before creating `Engine` if you prefer
+standard `litert` without YNNPACK):
+
+```kotlin
+dependencies {
+    implementation("com.google.ai.edge.litertlm:litertlm-android:latest.release")
+    implementation("com.google.ai.edge.litert:litert-ynnpack:2.5.0") // instead of litert
+    implementation("com.google.ai.edge.litert:litert-gpu:2.5.0") {
+        exclude(group = "com.google.ai.edge.litert", module = "litert")
+    }
+}
+```
+
 ### 2. Initialize the Engine
 
 The `Engine` is the entry point to the API. Initialize it with the model path
