@@ -41,8 +41,12 @@
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
 #include "runtime/executor/llm_executor.h"
 #include "runtime/executor/llm_executor_settings.h"
+#include "runtime/executor/llm_litert_compiled_model_executor.h"
 #include "runtime/executor/llm_litert_compiled_model_executor_factory.h"
 #include "runtime/executor/nvidia/nvidia_tensor_buffer_copier.h"
+#include "runtime/executor/nvidia/parallel_mtp/parallel_mtp_drafter.h"
+#include "runtime/executor/nvidia/prefill_host.h"
+#include "runtime/executor/nvidia/prefill_host_executor.h"
 #include "runtime/executor/nvidia/speculative_drafter_executor.h"
 #include "runtime/executor/nvidia/speculative_drafter_kind.h"
 #include "runtime/executor/nvidia/stateful_mtp/stateful_mtp_drafter.h"
@@ -132,10 +136,35 @@ absl::StatusOr<std::unique_ptr<ModelResources>> OpenModel(
   return BuildLiteRtCompiledModelResources(model_assets);
 }
 
+// Opens the model at `model_path` and registers the executor of its drafter
+// for `request`, if one of `kinds` runs it. Whether it is registered now.
+bool RegisterForDrafter(const SpeculativeBackendRequest& request,
+                        const std::string& model_path,
+                        std::vector<SpeculativeDrafterKind> kinds) {
+  const absl::Time start = absl::Now();
+  absl::StatusOr<std::unique_ptr<ModelResources>> resources =
+      OpenModel(model_path);
+  if (!resources.ok()) {
+    ABSL_LOG(WARNING) << "NVIDIA speculative backend: cannot inspect the "
+                         "model, which is left to the stock executor: "
+                      << resources.status();
+    return false;
+  }
+  const bool registered = UpdateSpeculativeBackendRegistration(
+      request, resources->get(), std::move(kinds));
+  ABSL_LOG(INFO) << "NVIDIA speculative backend: inspected the model's "
+                    "drafter in "
+                 << absl::ToDoubleMilliseconds(absl::Now() - start) << " ms: "
+                 << (registered ? "registered" : "left to the stock executor");
+  return registered;
+}
+
 }  // namespace
 
 std::vector<SpeculativeDrafterKind> BuiltinSpeculativeDrafterKinds() {
-  return {StatefulMtpDrafterKind()};
+  // No drafter model is of both kinds: each kind tells its drafters by what
+  // only they have.
+  return {StatefulMtpDrafterKind(), ParallelMtpDrafterKind()};
 }
 
 const SpeculativeDrafterKind* ShouldUseSpeculativeBackend(
@@ -210,6 +239,16 @@ absl::StatusOr<std::unique_ptr<LlmExecutor>> CreateSpeculativeDrafterExecutor(
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<LlmExecutor> stock_executor,
                         CreateLlmLiteRtCompiledModelExecutor(
                             base_settings, owned_env->env, resources));
+  // What the environment asks of the stock executor's prefill is applied
+  // before the drafter is created with the stock executor's parts.
+  std::unique_ptr<PrefillHost> prefill_host;
+  const PrefillHostOptions host_options = PrefillHostOptions::FromEnvironment();
+  if (auto* stock = dynamic_cast<LlmLiteRtCompiledModelExecutorBase*>(
+          stock_executor.get());
+      stock != nullptr && host_options.Any()) {
+    ABSL_ASSIGN_OR_RETURN(prefill_host,
+                          PrefillHost::Create(host_options, *stock, resources));
+  }
   // On NVIDIA's backend the copies stay on the device where its dispatch
   // library, which the stock executor has loaded by now, can copy there.
   std::unique_ptr<TensorBufferCopier> copier =
@@ -222,7 +261,7 @@ absl::StatusOr<std::unique_ptr<LlmExecutor>> CreateSpeculativeDrafterExecutor(
       std::unique_ptr<SpeculativeDrafterExecutor> executor,
       SpeculativeDrafterExecutor::Create(
           std::move(owned_env), std::move(stock_executor), std::move(copier),
-          *kind, resources, executor_settings));
+          *kind, resources, executor_settings, std::move(prefill_host)));
   ABSL_LOG(INFO) << "NVIDIA speculative backend: running the " << kind->name
                  << " drafter.";
   return executor;
@@ -250,7 +289,11 @@ void MaybeRegisterSpeculativeBackendWithKinds(
                                     .deprecated_enable = deprecated_enable,
                                     .test_on_cpu = test_on_cpu};
   const absl::StatusOr<Backend> parsed_backend = GetBackendFromString(backend);
-  if (!parsed_backend.ok() || kinds.empty() || !SpeculationRequested(request)) {
+  const bool speculation = !kinds.empty() && SpeculationRequested(request);
+  // A run that asks for prefill host options gets the executor of this
+  // package too, with or without a drafter.
+  const bool prefill_host = PrefillHostOptions::FromEnvironment().Any();
+  if (!parsed_backend.ok() || !(speculation || prefill_host)) {
     return;
   }
   request.backend = *parsed_backend;
@@ -268,21 +311,46 @@ void MaybeRegisterSpeculativeBackendWithKinds(
     return;
   }
 
-  const absl::Time start = absl::Now();
-  absl::StatusOr<std::unique_ptr<ModelResources>> resources =
-      OpenModel(model_path);
-  if (!resources.ok()) {
-    ABSL_LOG(WARNING) << "NVIDIA speculative backend: cannot inspect the "
-                         "model, which is left to the stock executor: "
-                      << resources.status();
+  if (speculation &&
+      RegisterForDrafter(request, model_path, std::move(kinds))) {
     return;
   }
-  const bool registered = UpdateSpeculativeBackendRegistration(
-      request, resources->get(), std::move(kinds));
-  ABSL_LOG(INFO) << "NVIDIA speculative backend: inspected the model's "
-                    "drafter in "
-                 << absl::ToDoubleMilliseconds(absl::Now() - start) << " ms: "
-                 << (registered ? "registered" : "left to the stock executor");
+  if (prefill_host && UpdatePrefillHostBackendRegistration(request)) {
+    ABSL_LOG(INFO) << "NVIDIA prefill host: registered for the prefill "
+                      "options of the environment.";
+  }
+}
+
+bool UpdatePrefillHostBackendRegistration(
+    const SpeculativeBackendRequest& request) {
+  RemoveOwnRegistration();
+  const bool on_nvidia_route =
+      request.backend == Backend::NPU && request.has_nvidia_dispatch_library;
+  const bool on_test_route =
+      request.test_on_cpu && request.backend == Backend::CPU;
+  if (!(on_nvidia_route || on_test_route) ||
+      !PrefillHostOptions::FromEnvironment().Any()) {
+    return false;
+  }
+  ExecutorBackendRegistry& registry = ExecutorBackendRegistry::Instance();
+  if (registry.IsRegistered(request.backend)) {
+    ABSL_LOG(WARNING) << "NVIDIA prefill host: another executor is registered "
+                         "for the backend; not used.";
+    return false;
+  }
+  const absl::Status status = registry.TryRegister(
+      request.backend,
+      [](const LlmExecutorSettings& executor_settings,
+         ModelResources& model_resources) {
+        return CreatePrefillHostExecutor(executor_settings, model_resources);
+      },
+      StockRouteTraits());
+  if (!status.ok()) {
+    ABSL_LOG(WARNING) << "NVIDIA prefill host: not registered: " << status;
+    return false;
+  }
+  RegisteredBackend() = request.backend;
+  return true;
 }
 
 bool UpdateSpeculativeBackendRegistration(
