@@ -90,6 +90,36 @@ absl::Status CheckStateBufferCompatibility(
     absl::string_view signature_key,
     absl::Span<const StateBufferCompatibilityCheck> checks);
 
+// Where the successful `Verify()` calls of a `RollingStateVerifier` spent
+// their time, with `RollingStateVerifier::Options::timing_stats`. The times of
+// a call add up to the call: `prep_time`, `pass_time`, the rollback,
+// `commit_time`.
+struct RollingStateVerifierTimingStats {
+  int64_t passes = 0;
+  // Passes that rolled the rolling states back.
+  int64_t rollbacks = 0;
+  // Passes that kept every row.
+  int64_t full = 0;
+  // `kept[i]`: passes that kept `i + 1` rows (the pending token and `i`
+  // drafts). `width()` entries.
+  std::vector<int64_t> kept;
+  // From the start of `Verify()` to the pass.
+  absl::Duration prep_time = absl::ZeroDuration();
+  // The pass of the base model's verifier: filling its inputs, the run,
+  // sampling, acceptance.
+  absl::Duration pass_time = absl::ZeroDuration();
+  // Of `pass_time`: binding the buffers of this verifier before the run.
+  absl::Duration bind_time = absl::ZeroDuration();
+  // Of `pass_time`: the run of the verify signature.
+  absl::Duration run_time = absl::ZeroDuration();
+  // The rollback copies: `rollback_time()`.
+  absl::Duration rollback_time = absl::ZeroDuration();
+  // Committing the run to the state, after the rollback.
+  absl::Duration commit_time = absl::ZeroDuration();
+  // The bytes that the rollbacks copied.
+  int64_t rollback_bytes = 0;
+};
+
 // Wraps one `LlmLiteRtVerifier` for a verify signature that emits per-row
 // rolling verify states (`kv_cache_vstep<t>_<suffix>`) and/or maintains
 // micro-block position rings without step outputs.
@@ -110,6 +140,11 @@ class RollingStateVerifier {
     // When true, binds scratch copies of rolling states as verify inputs to
     // avoid in-place read-after-write aliasing on backends that require it.
     bool copy_rolling_inputs = false;
+    // Times the parts of every pass (`TimingStats`) and logs them in one line
+    // when the verifier is destroyed. Unset: as LITERT_NVIDIA_MTP_STATS=1 asks
+    // for, which is read once per process. Without it, the verifier reads no
+    // clock beyond the one around a rollback and logs no such line.
+    std::optional<bool> timing_stats;
   };
 
   // Counts of each state class discovered in the verify signature.
@@ -128,6 +163,10 @@ class RollingStateVerifier {
     std::unique_ptr<Constraint::State> constraint_state;
   };
 
+  // Where the successful `Verify()` calls spent their time, with
+  // `Options::timing_stats`.
+  using TimingStats = RollingStateVerifierTimingStats;
+
   static absl::StatusOr<std::unique_ptr<RollingStateVerifier>> Create(
       const SpeculativeDrafterHost& host,
       std::optional<int> requested_draft_tokens);
@@ -143,6 +182,16 @@ class RollingStateVerifier {
   }
   int64_t rollbacks() const { return rollbacks_; }
   absl::Duration rollback_time() const { return rollback_time_; }
+
+  // The statistics so far; nullopt without `Options::timing_stats`.
+  std::optional<TimingStats> timing_stats() const;
+
+  // The line that a verifier with `Options::timing_stats` logs when it is
+  // destroyed:
+  //   RollingStateVerifier timing: passes=<n> rollbacks=<n> full=<n>
+  //   kept=[<n>,...] prep_ms=<x> pass_ms=<x> bind_ms=<x> run_ms=<x>
+  //   rollback_ms=<x> commit_ms=<x> rollback_bytes=<n>
+  static std::string FormatTimingStats(const TimingStats& stats);
 
   // Returns the maximum number of draft tokens a round starting at `position`
   // may verify (`0 .. width() - 1`). Equals `width() - 1` when no unstepped
@@ -175,7 +224,7 @@ class RollingStateVerifier {
   struct PassContext;
 
   RollingStateVerifier(CompiledModel& base_model, TensorBufferCopier& copier,
-                       bool enable_ring_guard,
+                       bool enable_ring_guard, bool timing_stats,
                        StatePlanSummary state_plan_summary,
                        std::vector<int> ring_sizes,
                        std::unique_ptr<PassContext> pass_context,
@@ -193,6 +242,9 @@ class RollingStateVerifier {
   std::unique_ptr<LlmLiteRtVerifier> verifier_;
   int64_t rollbacks_ = 0;
   absl::Duration rollback_time_ = absl::ZeroDuration();
+  // Engaged with `Options::timing_stats`. Its `rollbacks` and `rollback_time`
+  // are kept above and filled in by `timing_stats()`.
+  std::optional<TimingStats> timing_;
 };
 
 }  // namespace litert::lm::nvidia

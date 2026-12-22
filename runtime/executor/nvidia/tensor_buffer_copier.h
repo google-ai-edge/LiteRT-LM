@@ -117,6 +117,12 @@ MtpOptIn ParseMtpOptIn(const char* value);
 bool ReadMtpOptIn(const char* variable,
                   void (*warn)(absl::string_view message));
 
+// Whether LITERT_NVIDIA_MTP_STATS=1 asks for the timing statistics that the
+// rolling state verifier and the device copier log when they are destroyed.
+// The variable is read at the first call in the process, with `warn` as
+// `ReadMtpOptIn()` uses it, and the answer is kept. Thread-safe.
+bool MtpStatsOptedIn(void (*warn)(absl::string_view message));
+
 }  // namespace litert::lm::nvidia
 
 #endif  // THIRD_PARTY_ODML_LITERT_LM_RUNTIME_EXECUTOR_NVIDIA_TENSOR_BUFFER_COPIER_H_

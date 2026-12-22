@@ -16,6 +16,7 @@
 #define THIRD_PARTY_ODML_LITERT_LM_RUNTIME_EXECUTOR_NVIDIA_NVIDIA_TENSOR_BUFFER_COPIER_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 
 #include "absl/strings/string_view.h"  // from @com_google_absl
@@ -60,6 +61,26 @@ inline constexpr char kNvidiaCopyTensorBuffersSymbol[] =
 inline constexpr char kNvidiaCopyTensorBuffersAsyncSymbol[] =
     "LiteRtDispatchNvidiaCopyTensorBuffersAsync";
 
+// What the dispatch library did with the copies it was asked to queue, in the
+// process so far. The layout is that of
+// `LiteRtDispatchNvidiaTensorBufferCopyStats` of the dispatch library's
+// `tensor_buffer_copy_c_api.h`, repeated here like `NvidiaTensorBufferCopy`.
+struct NvidiaTensorBufferCopyStats {
+  uint64_t queued_calls;        // Calls that returned without waiting.
+  uint64_t queued_copies;       // The entries of those calls.
+  uint64_t queued_bytes;        // The bytes of those entries.
+  uint64_t joins;               // Waits for queued copies.
+  uint64_t joins_that_waited;   // Of those, the copies were still running.
+  uint64_t blocking_fallbacks;  // Calls that waited for their copies.
+};
+
+// `LiteRtDispatchNvidiaGetTensorBufferCopyStats` of NVIDIA's dispatch library,
+// and the name it has there.
+using NvidiaGetTensorBufferCopyStatsFn =
+    LiteRtStatus (*)(NvidiaTensorBufferCopyStats* stats);
+inline constexpr char kNvidiaGetTensorBufferCopyStatsSymbol[] =
+    "LiteRtDispatchNvidiaGetTensorBufferCopyStats";
+
 // The device copy functions of a dispatch library.
 struct NvidiaDeviceCopyFunctions {
   // `LiteRtDispatchNvidiaCopyTensorBuffers`. Must not be null.
@@ -67,6 +88,10 @@ struct NvidiaDeviceCopyFunctions {
   // `LiteRtDispatchNvidiaCopyTensorBuffersAsync`; null for a dispatch library
   // without it.
   NvidiaCopyTensorBuffersFn copy_async = nullptr;
+  // `LiteRtDispatchNvidiaGetTensorBufferCopyStats`; null for a dispatch
+  // library without it. Only called for
+  // `NvidiaTensorBufferCopierOptions::stats`.
+  NvidiaGetTensorBufferCopyStatsFn get_stats = nullptr;
 };
 
 // How a device copier copies.
@@ -75,6 +100,24 @@ struct NvidiaTensorBufferCopierOptions {
   // is one, instead of waiting for them. `CreateTensorBufferCopierForNvidia()`
   // sets it for LITERT_NVIDIA_MTP_ASYNC_COPY=1.
   bool async_copy = false;
+
+  // Counts and times the copies, and reports them in one line when the copier
+  // is destroyed:
+  //   NVIDIA tensor buffer copier: calls=<n> copies=<n> bytes=<n> wall_ms=<x>
+  //   host_fallbacks=<n> async=<0|1>
+  // for the batches that passed the copier's checks, their entries and bytes,
+  // the time spent in `Copy()`, the batches copied with host locks, and
+  // whether the copies are queued. With
+  // `NvidiaDeviceCopyFunctions::get_stats`, the line goes on with what the
+  // dispatch library counted:
+  //   queued_calls=<n> joins=<n> joins_that_waited=<n> blocking_fallbacks=<n>
+  // `CreateTensorBufferCopierForNvidia()` sets it for
+  // LITERT_NVIDIA_MTP_STATS=1. Without it, the copier reads no clock and calls
+  // no `get_stats`.
+  bool stats = false;
+
+  // Where the line of `stats` goes; logged at INFO when null.
+  void (*report_stats)(absl::string_view line) = nullptr;
 };
 
 // Creates a copier that copies on NVIDIA's device with `copy_tensor_buffers`.
@@ -105,7 +148,8 @@ std::unique_ptr<TensorBufferCopier> CreateNvidiaTensorBufferCopier(
 //
 // With LITERT_NVIDIA_MTP_ASYNC_COPY=1 (read once per process), the device
 // copier queues its copies without waiting for them, if the dispatch library
-// exports the function for that.
+// exports the function for that. With LITERT_NVIDIA_MTP_STATS=1 (the same),
+// it logs the line of `NvidiaTensorBufferCopierOptions::stats`.
 std::unique_ptr<TensorBufferCopier> CreateTensorBufferCopierForNvidia(
     absl::string_view dispatch_library_dir);
 

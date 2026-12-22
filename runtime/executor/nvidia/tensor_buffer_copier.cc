@@ -265,4 +265,9 @@ bool ReadMtpOptIn(const char* variable,
   return opt_in == MtpOptIn::kOn;
 }
 
+bool MtpStatsOptedIn(void (*warn)(absl::string_view message)) {
+  static const bool opted_in = ReadMtpOptIn("LITERT_NVIDIA_MTP_STATS", warn);
+  return opted_in;
+}
+
 }  // namespace litert::lm::nvidia

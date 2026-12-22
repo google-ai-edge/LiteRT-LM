@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -440,6 +441,28 @@ TEST(ReadMtpOptInTest, NeedsNobodyToWarn) {
   const ScopedTestVariable variable("2");
 
   EXPECT_FALSE(ReadMtpOptIn(ScopedTestVariable::kName, /*warn=*/nullptr));
+}
+
+TEST(MtpStatsOptedInTest, KeepsWhatItReadFirst) {
+  constexpr char kVariable[] = "LITERT_NVIDIA_MTP_STATS";
+  // Whatever the test runs with: the first call of the process reads it.
+  const char* initial = std::getenv(kVariable);
+  const std::optional<std::string> initial_value =
+      initial != nullptr ? std::optional<std::string>(initial) : std::nullopt;
+  const bool first = MtpStatsOptedIn(&RecordWarning);
+  EXPECT_EQ(first, ParseMtpOptIn(initial) == MtpOptIn::kOn);
+
+  // Neither the opposite value nor a malformed one changes the answer, and
+  // nothing is read, so nothing is warned of.
+  Warnings().clear();
+  SetTestEnv(kVariable, first ? "0" : "1");
+  EXPECT_EQ(MtpStatsOptedIn(&RecordWarning), first);
+  SetTestEnv(kVariable, "banana");
+  EXPECT_EQ(MtpStatsOptedIn(&RecordWarning), first);
+  EXPECT_THAT(Warnings(), ::testing::IsEmpty());
+
+  SetTestEnv(kVariable,
+             initial_value.has_value() ? initial_value->c_str() : nullptr);
 }
 
 }  // namespace
