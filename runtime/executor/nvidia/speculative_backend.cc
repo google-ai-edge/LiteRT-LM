@@ -43,6 +43,7 @@
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_litert_compiled_model_executor_factory.h"
 #include "runtime/executor/nvidia/nvidia_tensor_buffer_copier.h"
+#include "runtime/executor/nvidia/parallel_mtp/parallel_mtp_drafter.h"
 #include "runtime/executor/nvidia/speculative_drafter_executor.h"
 #include "runtime/executor/nvidia/speculative_drafter_kind.h"
 #include "runtime/executor/nvidia/stateful_mtp/stateful_mtp_drafter.h"
@@ -135,7 +136,9 @@ absl::StatusOr<std::unique_ptr<ModelResources>> OpenModel(
 }  // namespace
 
 std::vector<SpeculativeDrafterKind> BuiltinSpeculativeDrafterKinds() {
-  return {StatefulMtpDrafterKind()};
+  // No drafter model is of both kinds: each kind tells its drafters by what
+  // only they have.
+  return {StatefulMtpDrafterKind(), ParallelMtpDrafterKind()};
 }
 
 const SpeculativeDrafterKind* ShouldUseSpeculativeBackend(
