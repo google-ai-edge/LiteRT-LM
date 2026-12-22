@@ -147,6 +147,16 @@ class PromptInputSource : public PromptSource {
       if (const auto* meta =
               std::get_if<OmniSession::ImageGenInputMetadata>(&input)) {
         current_params_ = *meta;
+        if (current_params_.width <= 0) {
+          current_params_.width = default_params_.width;
+        }
+        if (current_params_.height <= 0) {
+          current_params_.height = default_params_.height;
+        }
+        if (current_params_.num_inference_steps <= 0) {
+          current_params_.num_inference_steps =
+              default_params_.num_inference_steps;
+        }
         continue;
       }
       const auto* text_input = std::get_if<OmniSession::TextInput>(&input);
@@ -226,6 +236,9 @@ ImageGenInputMetadata ResolveDefaultPromptParams(
                   : (base_config.has_seed()
                          ? static_cast<uint64_t>(base_config.seed())
                          : model_defaults.seed),
+      .has_explicit_seed = override_config.has_seed() ||
+                           base_config.has_seed() ||
+                           model_defaults.has_explicit_seed,
   };
   if (params.width <= 0) {
     params.width = model_defaults.width;

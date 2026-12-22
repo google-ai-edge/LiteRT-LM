@@ -16,9 +16,11 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <ratio>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,13 +36,18 @@
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#include "litert/vendors/nvidia/cache_layout.h"  // from @litert
+#include "omni/base/io_types.h"
 #include "omni/base/litert_runner.h"
+#include "omni/base/nvidia_npu.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/flux2/flux2_math.h"
 #include "omni/text2image/prompt_source.h"
+#include "omni/text2image/stage_dump.h"
 #include "omni/text2image/text_encoder_stage.h"
 #include "omni/utils/tensor_utils.h"
 #include "support/tokenizer/tokenizer.h"
@@ -141,6 +148,18 @@ KleinTextEncoderStage::Create(
     std::unique_ptr<support::Tokenizer> absl_nonnull tokenizer,
     std::array<std::unique_ptr<LiteRtRunner>, 3> shard_runners,
     absl::string_view embed_table_fp16, const Config& config) {
+  return CreateForTesting(prompt_source, std::move(tokenizer),
+                          std::move(shard_runners), embed_table_fp16, config,
+                          ::litert::nvidia::kNvidiaCudaTensorBufferType);
+}
+
+absl::StatusOr<std::unique_ptr<KleinTextEncoderStage>>
+KleinTextEncoderStage::CreateForTesting(
+    Stage<Text2ImagePrompt>* absl_nonnull prompt_source,
+    std::unique_ptr<support::Tokenizer> absl_nonnull tokenizer,
+    std::array<std::unique_ptr<LiteRtRunner>, 3> shard_runners,
+    absl::string_view embed_table_fp16, const Config& config,
+    LiteRtTensorBufferType device_resident_buffer_type) {
   ABSL_RETURN_IF_ERROR(ValidateFramingConfig(config.framing));
   if (config.prompt_dim <= 0 || config.prompt_dim % 3 != 0) {
     return absl::InvalidArgumentError(absl::StrFormat(
@@ -244,21 +263,48 @@ KleinTextEncoderStage::Create(
                             absl::StrCat(shard_label, " sin")));
   }
 
+  DeviceResidentLinks device_links;
+  std::array<bool, 3> cos_shared = {false, false, false};
+  std::array<bool, 3> sin_shared = {false, false, false};
+  if (IsNvidiaOmniDeviceResidentEnabled()) {
+    const auto& idx0 = config.shard_input_indices[0];
+    for (size_t s = 1; s < 3; ++s) {
+      const auto& idxs = config.shard_input_indices[s];
+      cos_shared[s] = TryLinkDeviceBuffers(shard_input_buffers[0][idx0.cos],
+                                           shard_input_buffers[s][idxs.cos],
+                                           device_resident_buffer_type);
+      sin_shared[s] = TryLinkDeviceBuffers(shard_input_buffers[0][idx0.sin],
+                                           shard_input_buffers[s][idxs.sin],
+                                           device_resident_buffer_type);
+      device_links.mask_shared_with_shard0[s] = TryLinkDeviceBuffers(
+          shard_input_buffers[0][idx0.attention_mask],
+          shard_input_buffers[s][idxs.attention_mask],
+          device_resident_buffer_type);
+      device_links.hidden_linked_from_prev[s] = TryLinkDeviceBuffers(
+          shard_output_buffers[s - 1][0], shard_input_buffers[s][idxs.hidden],
+          device_resident_buffer_type);
+    }
+  }
+
   ABSL_ASSIGN_OR_RETURN(
       auto rope,
       BuildQwen3RotaryPosEmbed(seq_len, inferred_head_dim, config.rope_theta));
   for (size_t s = 0; s < 3; ++s) {
     const auto& idx = config.shard_input_indices[s];
-    LITERT_RETURN_IF_ERROR(shard_input_buffers[s][idx.cos].Write<float>(
-        absl::MakeConstSpan(rope.first)));
-    LITERT_RETURN_IF_ERROR(shard_input_buffers[s][idx.sin].Write<float>(
-        absl::MakeConstSpan(rope.second)));
+    if (!cos_shared[s]) {
+      LITERT_RETURN_IF_ERROR(shard_input_buffers[s][idx.cos].Write<float>(
+          absl::MakeConstSpan(rope.first)));
+    }
+    if (!sin_shared[s]) {
+      LITERT_RETURN_IF_ERROR(shard_input_buffers[s][idx.sin].Write<float>(
+          absl::MakeConstSpan(rope.second)));
+    }
   }
 
   return absl::WrapUnique(new KleinTextEncoderStage(
       prompt_source, std::move(tokenizer), std::move(shard_runners),
       std::move(shard_input_buffers), std::move(shard_output_buffers),
-      embed_table_fp16, config, hidden_dim, inferred_num_heads));
+      embed_table_fp16, config, hidden_dim, inferred_num_heads, device_links));
 }
 
 KleinTextEncoderStage::KleinTextEncoderStage(
@@ -268,7 +314,7 @@ KleinTextEncoderStage::KleinTextEncoderStage(
     std::array<std::vector<TensorBuffer>, 3> shard_input_buffers,
     std::array<std::vector<TensorBuffer>, 3> shard_output_buffers,
     absl::string_view embed_table_fp16, Config config, int hidden_dim,
-    int num_heads)
+    int num_heads, DeviceResidentLinks device_links)
     : prompt_source_(*prompt_source),
       tokenizer_(std::move(tokenizer)),
       shard_runners_(std::move(shard_runners)),
@@ -277,7 +323,8 @@ KleinTextEncoderStage::KleinTextEncoderStage(
       embed_table_fp16_(embed_table_fp16),
       config_(std::move(config)),
       hidden_dim_(hidden_dim),
-      num_heads_(num_heads) {}
+      num_heads_(num_heads),
+      device_links_(device_links) {}
 
 bool KleinTextEncoderStage::NeedScheduleInternal() const {
   return prompt_source_.HasOutput();
@@ -293,6 +340,7 @@ absl::Status KleinTextEncoderStage::ScheduleInternal() {
   if (!prompt.ok()) {
     return prompt.status();
   }
+  const auto encode_start = std::chrono::steady_clock::now();
   const Text2ImagePrompt& prompt_req = *prompt;
 
   ABSL_ASSIGN_OR_RETURN(std::vector<int> user_tokens,
@@ -319,14 +367,18 @@ absl::Status KleinTextEncoderStage::ScheduleInternal() {
 
   for (size_t s = 0; s < 3; ++s) {
     const auto& idx = config_.shard_input_indices[s];
-    const absl::Span<const float> shard_in =
-        (s == 0) ? absl::MakeConstSpan(hidden)
-                 : absl::MakeConstSpan(taps[s - 1]);
-    LITERT_RETURN_IF_ERROR(
-        shard_input_buffers_[s][idx.hidden].Write<float>(shard_in));
-    LITERT_RETURN_IF_ERROR(
-        shard_input_buffers_[s][idx.attention_mask].Write<float>(
-            absl::MakeConstSpan(attention_mask)));
+    if (!device_links_.hidden_linked_from_prev[s]) {
+      const absl::Span<const float> shard_in =
+          (s == 0) ? absl::MakeConstSpan(hidden)
+                   : absl::MakeConstSpan(taps[s - 1]);
+      LITERT_RETURN_IF_ERROR(
+          shard_input_buffers_[s][idx.hidden].Write<float>(shard_in));
+    }
+    if (!device_links_.mask_shared_with_shard0[s]) {
+      LITERT_RETURN_IF_ERROR(
+          shard_input_buffers_[s][idx.attention_mask].Write<float>(
+              absl::MakeConstSpan(attention_mask)));
+    }
 
     ABSL_RETURN_IF_ERROR(shard_runners_[s]->Run("", shard_input_buffers_[s],
                                                 shard_output_buffers_[s]));
@@ -339,9 +391,30 @@ absl::Status KleinTextEncoderStage::ScheduleInternal() {
       InterleaveThreeEncoderTaps(taps[0], taps[1], taps[2], seq_len,
                                  hidden_dim_));
 
+  const auto encode_end = std::chrono::steady_clock::now();
+  std::shared_ptr<StageDumpContext> stage_dump;
+  if (!prompt_req.metadata.stage_dump_dir.empty()) {
+    stage_dump = std::make_shared<StageDumpContext>(
+        prompt_req.metadata.stage_dump_dir,
+        prompt_req.metadata.stage_dump_image_index);
+    for (size_t s = 0; s < 3; ++s) {
+      ABSL_RETURN_IF_ERROR(stage_dump->DumpGraphOutputs(
+          absl::StrCat("flux2_textenc_", s), config_.shard_output_names[s],
+          absl::MakeSpan(shard_output_buffers_[s])));
+    }
+  }
+  ImageGenTiming timing;
+  timing.text_encode_ms =
+      std::chrono::duration<double, std::milli>(encode_end - encode_start)
+          .count();
+  timing.pipeline_start = encode_start;
+  timing.has_pipeline_start = true;
+
   TextEncoderOutput output;
   output.metadata = prompt_req.metadata;
   output.prompt_embeds = std::move(prompt_embeds);
+  output.timing = std::move(timing);
+  output.stage_dump = std::move(stage_dump);
   PushOutput(std::move(output));
   return absl::OkStatus();
 }
