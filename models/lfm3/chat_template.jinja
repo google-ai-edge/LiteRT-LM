@@ -1,0 +1,114 @@
+{%- macro render_value(v) -%}
+    {%- if v is string -%}
+        {{- v -}}
+    {%- elif v is boolean -%}
+        {{- 'true' if v else 'false' -}}
+    {%- elif v is none -%}
+        {{- 'null' -}}
+    {%- elif v is mapping or (v is sequence and v is not string) -%}
+        {{- v | tojson -}}
+    {%- else -%}
+        {{- v | string -}}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- macro format_content(content) -%}
+    {%- if content -%}
+        {%- for item in content -%}
+            {%- if item['type'] == 'text' -%}
+                {{- item['text'] -}}
+            {%- elif item['type'] == 'image' -%}
+                {{- '<|vision_start|><|image|><|vision_end|>' -}}
+            {%- elif item['type'] == 'video' -%}
+                {{- '<|vision_start|><|video|><|vision_end|>' -}}
+            {%- elif item['type'] == 'tool_response' -%}
+                {{- render_value(item['response']) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- macro tool_to_json(tool) -%}
+    {%- set fn = tool['function'] if 'function' in tool else tool -%}
+    {%- set ns_t = namespace(first=true) -%}
+    {{- '{' -}}
+    {%- for k, v in fn | items -%}
+        {%- if k != 'defer_loading' -%}
+            {%- if not ns_t.first -%}{{- ', ' -}}{%- endif -%}
+            {%- set ns_t.first = false -%}
+            {{- k | tojson -}}{{- ': ' -}}{{- v | tojson -}}
+        {%- endif -%}
+    {%- endfor -%}
+    {{- '}' -}}
+{%- endmacro -%}
+
+{%- macro render_tool_calls(tool_calls) -%}
+    {%- for tool_call in tool_calls -%}
+        {%- if not loop.first -%}{{- '\n\n' -}}{%- endif -%}
+        {%- set func = tool_call['function'] if 'function' in tool_call else tool_call -%}
+        {%- set func_args = func['arguments'] if 'arguments' in func else none -%}
+        {{- '<tool_call>\n<function=' + func['name'] + '>\n' -}}
+        {%- if func_args is mapping -%}
+            {%- for arg_name, arg_value in func_args | items -%}
+                {{- '<parameter=' + arg_name + '>\n' + render_value(arg_value) + '\n</parameter>\n' -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '</function>\n</tool_call>' -}}
+    {%- endfor -%}
+{%- endmacro -%}
+
+{{- bos_token -}}
+{%- set is_first_system = messages and messages[0]['role'] == 'system' -%}
+{%- set loop_messages = messages[1:] if is_first_system else messages -%}
+{%- set system_content = format_content(messages[0]['content']) if is_first_system and 'content' in messages[0] and messages[0]['content'] else '' -%}
+{%- if tools -%}
+    {%- set tools_ns = namespace(lines=[]) -%}
+    {%- for tool in tools -%}
+        {%- set fn = tool['function'] if 'function' in tool else tool -%}
+        {%- set is_deferred = ('defer_loading' in fn and fn['defer_loading']) or ('defer_loading' in tool and tool['defer_loading']) -%}
+        {%- if not is_deferred -%}
+            {%- set tools_ns.lines = tools_ns.lines + [tool_to_json(fn)] -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {%- if tools_ns.lines -%}
+        {%- set system_content = system_content + ('\n\n' if system_content else '') + '<tools>\n' + (tools_ns.lines | join('\n')) + '\n</tools>' -%}
+    {%- endif -%}
+{%- endif -%}
+{%- if system_content -%}
+    {{- '<|im_start|>system\n' + system_content + '<|im_end|>\n' -}}
+{%- endif -%}
+
+{%- for message in loop_messages -%}
+    {%- if message['role'] == 'assistant' -%}
+        {%- set content = format_content(message['content']) if 'content' in message and message['content'] else '' -%}
+        {{- '<|im_start|>assistant\n' -}}
+        {%- if '</think>' not in content -%}
+            {{- '<think></think>' -}}
+        {%- endif -%}
+        {{- content -}}
+        {%- if 'tool_calls' in message and message['tool_calls'] -%}
+            {{- render_tool_calls(message['tool_calls']) -}}
+        {%- endif -%}
+        {{- '<|im_end|>\n' -}}
+    {%- elif message['role'] == 'tool' -%}
+        {%- if 'content' in message and message['content'] -%}
+            {%- for item in message['content'] -%}
+                {{- '<|im_start|>tool\n<tool_response>\n' + format_content([item]) + '\n</tool_response><|im_end|>\n' -}}
+            {%- endfor -%}
+        {%- else -%}
+            {{- '<|im_start|>tool\n<tool_response>\n\n</tool_response><|im_end|>\n' -}}
+        {%- endif -%}
+    {%- else -%}
+        {%- set content = format_content(message['content']) if 'content' in message and message['content'] else '' -%}
+        {{- '<|im_start|>' + message['role'] + '\n' + content + '<|im_end|>\n' -}}
+    {%- endif -%}
+{%- endfor -%}
+
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {%- if enable_thinking | default(true) -%}
+        {{- '<think>' -}}
+    {%- else -%}
+        {{- '<think></think>' -}}
+    {%- endif -%}
+{%- endif -%}
