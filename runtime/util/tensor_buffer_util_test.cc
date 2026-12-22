@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -26,6 +27,12 @@
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/internal/litert_tensor_buffer_registry.h"  // from @litert
+#include "litert/c/litert_common.h"  // from @litert
+#include "litert/c/litert_custom_tensor_buffer.h"  // from @litert
+#include "litert/c/litert_environment_options.h"  // from @litert
+#include "litert/c/litert_model_types.h"  // from @litert
+#include "litert/c/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/litert_element_type.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_layout.h"  // from @litert
@@ -434,6 +441,235 @@ TEST(TensorBufferUtilTest,
                 DeviceTensorBufferCopyBackend::kWebGpu, override_fn.previous),
             &DummyWebGpuCopyCallback);
 }
+
+#if defined(LITERT_HAS_CUSTOM_TENSOR_BUFFER_COPY)
+struct FakeDeviceMemoryInfo : HwMemoryInfo {
+  void* data = nullptr;
+  size_t bytes = 0;
+};
+
+int g_device_lock_count = 0;
+int g_device_copy_count = 0;
+
+LiteRtStatus CreateFakeDeviceMemory(LiteRtGpuDeviceId, LiteRtGpuQueueId,
+                                    const LiteRtRankedTensorType*,
+                                    LiteRtTensorBufferType, size_t bytes,
+                                    size_t, HwMemoryInfoPtr* hw_memory_info) {
+  auto* info = new FakeDeviceMemoryInfo();
+  info->data = std::calloc(bytes, 1);
+  info->bytes = bytes;
+  info->memory_handle = info->data;
+  *hw_memory_info = info;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus DestroyFakeDeviceMemory(HwMemoryInfoPtr hw_memory_info) {
+  auto* info = static_cast<FakeDeviceMemoryInfo*>(hw_memory_info);
+  std::free(info->data);
+  delete info;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LockFakeDeviceMemory(HwMemoryInfoPtr hw_memory_info,
+                                  LiteRtTensorBufferLockMode,
+                                  void** host_memory_ptr) {
+  ++g_device_lock_count;
+  *host_memory_ptr = static_cast<FakeDeviceMemoryInfo*>(hw_memory_info)->data;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus UnlockFakeDeviceMemory(HwMemoryInfoPtr) { return kLiteRtStatusOk; }
+
+LiteRtStatus CopyFakeDeviceMemory(HwMemoryInfoPtr dst_memory_info,
+                                  HwMemoryInfoPtr src_memory_info) {
+  if (dst_memory_info == nullptr || src_memory_info == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  auto* dst = static_cast<FakeDeviceMemoryInfo*>(dst_memory_info);
+  auto* src = static_cast<FakeDeviceMemoryInfo*>(src_memory_info);
+  if (dst->bytes < src->bytes) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  ++g_device_copy_count;
+  std::memcpy(dst->data, src->data, src->bytes);
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus RegisterFakeDeviceMemory(litert::Environment& env,
+                                      CopyCustomTensorBuffer copy_func) {
+  return LiteRtRegisterTensorBufferHandlersWithCopy(
+      env.Get(), kLiteRtTensorBufferTypeUserCustomBuffer,
+      CreateFakeDeviceMemory, DestroyFakeDeviceMemory, LockFakeDeviceMemory,
+      UnlockFakeDeviceMemory, /*clear_func=*/nullptr, /*import_func=*/nullptr,
+      copy_func, kLiteRtEnvOptionTagNull, kLiteRtEnvOptionTagNull);
+}
+
+TEST(TensorBufferUtilTest, CopyTensorBufferSameDeviceUsesDeviceToDeviceCopy) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, litert::Environment::Create({}));
+  ASSERT_EQ(RegisterFakeDeviceMemory(env, CopyFakeDeviceMemory),
+            kLiteRtStatusOk);
+  const auto custom_type =
+      static_cast<TensorBufferType>(kLiteRtTensorBufferTypeUserCustomBuffer);
+  const RankedTensorType tensor_type = MakeRankedTensorType<int32_t>({4});
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto dev_src,
+      TensorBuffer::CreateManaged(env, custom_type, tensor_type,
+                                  4 * sizeof(int32_t)));
+  const std::vector<int32_t> values = {7, 14, 21, 28};
+  LITERT_ASSERT_OK(dev_src.Write<int32_t>(values));
+
+  g_device_lock_count = 0;
+  g_device_copy_count = 0;
+  ASSERT_OK_AND_ASSIGN(auto dev_copy_default, CopyTensorBuffer(env, dev_src));
+  EXPECT_EQ(g_device_copy_count, 1);
+  EXPECT_EQ(g_device_lock_count, 0);
+  EXPECT_THAT(dev_copy_default.BufferType(), IsOkAndHolds(Eq(custom_type)));
+  EXPECT_THAT(CopyFromTensorBuffer<int32_t>(dev_copy_default),
+              IsOkAndHolds(ElementsAre(7, 14, 21, 28)));
+
+  g_device_lock_count = 0;
+  g_device_copy_count = 0;
+  ASSERT_OK_AND_ASSIGN(auto dev_copy_explicit,
+                       CopyTensorBuffer(env, dev_src, custom_type));
+  EXPECT_EQ(g_device_copy_count, 1);
+  EXPECT_EQ(g_device_lock_count, 0);
+  EXPECT_THAT(dev_copy_explicit.BufferType(), IsOkAndHolds(Eq(custom_type)));
+  EXPECT_THAT(CopyFromTensorBuffer<int32_t>(dev_copy_explicit),
+              IsOkAndHolds(ElementsAre(7, 14, 21, 28)));
+}
+
+TEST(TensorBufferUtilTest,
+     CopyTensorBufferSameDeviceWithStridesAndFallbackWithoutCopyHandler) {
+  const auto custom_type =
+      static_cast<TensorBufferType>(kLiteRtTensorBufferTypeUserCustomBuffer);
+  const RankedTensorType strided_device_type(
+      ElementType::Int32, Layout(Dimensions({2, 2}), Strides({4, 1})));
+  constexpr size_t kPackedSize = 4 * sizeof(int32_t);
+  constexpr size_t kHardwareSize = 64;
+
+  // 1. With `copy_func`: strided device metadata still uses 0-lock device copy.
+  {
+    LITERT_ASSERT_OK_AND_ASSIGN(auto env, litert::Environment::Create({}));
+    ASSERT_EQ(RegisterFakeDeviceMemory(env, CopyFakeDeviceMemory),
+              kLiteRtStatusOk);
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto dev_src,
+        TensorBuffer::CreateManaged(env, custom_type, strided_device_type,
+                                    kHardwareSize));
+    const std::vector<int32_t> values = {5, 10, 15, 20};
+    LITERT_ASSERT_OK(dev_src.Write<int32_t>(values));
+
+    g_device_lock_count = 0;
+    g_device_copy_count = 0;
+    ASSERT_OK_AND_ASSIGN(auto dev_copy, CopyTensorBuffer(env, dev_src));
+    EXPECT_EQ(g_device_copy_count, 1);
+    EXPECT_EQ(g_device_lock_count, 0);
+    EXPECT_THAT(dev_copy.PackedSize(), IsOkAndHolds(Eq(kPackedSize)));
+    EXPECT_THAT(CopyFromTensorBuffer<int32_t>(dev_copy),
+                IsOkAndHolds(ElementsAre(5, 10, 15, 20)));
+  }
+
+  // 2. Without `copy_func`: falls back cleanly to host-staged PackedSize copy.
+  {
+    LITERT_ASSERT_OK_AND_ASSIGN(auto env, litert::Environment::Create({}));
+    ASSERT_EQ(RegisterFakeDeviceMemory(env, /*copy_func=*/nullptr),
+              kLiteRtStatusOk);
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto dev_src,
+        TensorBuffer::CreateManaged(env, custom_type, strided_device_type,
+                                    kHardwareSize));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto dev_dst,
+        TensorBuffer::CreateManaged(env, custom_type, strided_device_type,
+                                    kHardwareSize));
+    const std::vector<int32_t> values = {11, 22, 33, 44};
+    LITERT_ASSERT_OK(dev_src.Write<int32_t>(values));
+
+    g_device_lock_count = 0;
+    g_device_copy_count = 0;
+    ASSERT_OK_AND_ASSIGN(auto dev_copy, CopyTensorBuffer(env, dev_src));
+    EXPECT_EQ(g_device_copy_count, 0);
+    EXPECT_EQ(g_device_lock_count, 2);
+    EXPECT_THAT(CopyFromTensorBuffer<int32_t>(dev_copy),
+                IsOkAndHolds(ElementsAre(11, 22, 33, 44)));
+
+    g_device_lock_count = 0;
+    ASSERT_OK(CopyTensorBufferContents(dev_dst, dev_src));
+    EXPECT_EQ(g_device_lock_count, 2);
+    EXPECT_THAT(CopyFromTensorBuffer<int32_t>(dev_dst),
+                IsOkAndHolds(ElementsAre(11, 22, 33, 44)));
+  }
+}
+
+TEST(TensorBufferUtilTest,
+     CopyTensorBufferCrossDeviceFallsBackToHostStaging) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, litert::Environment::Create({}));
+  ASSERT_EQ(RegisterFakeDeviceMemory(env, CopyFakeDeviceMemory),
+            kLiteRtStatusOk);
+  const auto custom_type =
+      static_cast<TensorBufferType>(kLiteRtTensorBufferTypeUserCustomBuffer);
+  const RankedTensorType tensor_type = MakeRankedTensorType<int32_t>({4});
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto dev_src,
+      TensorBuffer::CreateManaged(env, custom_type, tensor_type,
+                                  4 * sizeof(int32_t)));
+  const std::vector<int32_t> values = {3, 6, 9, 12};
+  LITERT_ASSERT_OK(dev_src.Write<int32_t>(values));
+
+  g_device_lock_count = 0;
+  g_device_copy_count = 0;
+  ASSERT_OK_AND_ASSIGN(
+      auto host_copy,
+      CopyTensorBuffer(env, dev_src, TensorBufferType::kHostMemory));
+  EXPECT_EQ(g_device_copy_count, 0);
+  EXPECT_EQ(g_device_lock_count, 1);
+  EXPECT_THAT(host_copy.BufferType(),
+              IsOkAndHolds(Eq(TensorBufferType::kHostMemory)));
+  EXPECT_THAT(CopyFromTensorBuffer<int32_t>(host_copy),
+              IsOkAndHolds(ElementsAre(3, 6, 9, 12)));
+
+  g_device_lock_count = 0;
+  g_device_copy_count = 0;
+  ASSERT_OK_AND_ASSIGN(auto back_to_dev,
+                       CopyTensorBuffer(env, host_copy, custom_type));
+  EXPECT_EQ(g_device_copy_count, 0);
+  EXPECT_EQ(g_device_lock_count, 1);
+  EXPECT_THAT(back_to_dev.BufferType(), IsOkAndHolds(Eq(custom_type)));
+  EXPECT_THAT(CopyFromTensorBuffer<int32_t>(back_to_dev),
+              IsOkAndHolds(ElementsAre(3, 6, 9, 12)));
+}
+
+TEST(TensorBufferUtilTest,
+     CopyTensorBufferContentsSameDeviceUsesDeviceToDeviceCopy) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, litert::Environment::Create({}));
+  ASSERT_EQ(RegisterFakeDeviceMemory(env, CopyFakeDeviceMemory),
+            kLiteRtStatusOk);
+  const auto custom_type =
+      static_cast<TensorBufferType>(kLiteRtTensorBufferTypeUserCustomBuffer);
+  const RankedTensorType tensor_type = MakeRankedTensorType<int32_t>({4});
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto dev_src,
+      TensorBuffer::CreateManaged(env, custom_type, tensor_type,
+                                  4 * sizeof(int32_t)));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto dev_dst,
+      TensorBuffer::CreateManaged(env, custom_type, tensor_type,
+                                  4 * sizeof(int32_t)));
+  const std::vector<int32_t> values = {100, 200, 300, 400};
+  LITERT_ASSERT_OK(dev_src.Write<int32_t>(values));
+
+  g_device_lock_count = 0;
+  g_device_copy_count = 0;
+  ASSERT_OK(CopyTensorBufferContents(dev_dst, dev_src));
+  EXPECT_EQ(g_device_copy_count, 1);
+  EXPECT_EQ(g_device_lock_count, 0);
+  EXPECT_THAT(CopyFromTensorBuffer<int32_t>(dev_dst),
+              IsOkAndHolds(ElementsAre(100, 200, 300, 400)));
+}
+#endif  // defined(LITERT_HAS_CUSTOM_TENSOR_BUFFER_COPY)
 
 }  // namespace
 }  // namespace litert::lm
