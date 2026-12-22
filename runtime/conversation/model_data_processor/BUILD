@@ -128,6 +128,7 @@ cc_test(
         "//support/preprocessor/testdata",
     ],
     deps = [
+        ":data_utils",
         ":multimodal_processor_helper",
         ":processor_test_utils",
         "@com_google_googletest//:gtest_main",
