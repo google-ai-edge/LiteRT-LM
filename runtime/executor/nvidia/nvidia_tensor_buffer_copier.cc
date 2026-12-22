@@ -39,12 +39,16 @@ namespace {
 
 class NvidiaTensorBufferCopier : public TensorBufferCopier {
  public:
-  // `library` is the dispatch library of `copy_tensor_buffers`, kept loaded
-  // for the copier's lifetime, if the copier got the function from one.
-  NvidiaTensorBufferCopier(NvidiaCopyTensorBuffersFn copy_tensor_buffers,
+  // `library` is the dispatch library of `functions`, kept loaded for the
+  // copier's lifetime, if the copier got the functions from one.
+  NvidiaTensorBufferCopier(const NvidiaDeviceCopyFunctions& functions,
+                           const NvidiaTensorBufferCopierOptions& options,
                            std::optional<SharedLibrary> library)
       : library_(std::move(library)),
-        copy_tensor_buffers_(copy_tensor_buffers),
+        copy_tensor_buffers_(options.async_copy &&
+                                     functions.copy_async != nullptr
+                                 ? functions.copy_async
+                                 : functions.copy),
         host_copier_(CreateHostTensorBufferCopier()) {}
 
   absl::Status Copy(absl::Span<const TensorBufferRegionCopy> copies) override {
@@ -100,6 +104,8 @@ class NvidiaTensorBufferCopier : public TensorBufferCopier {
  private:
   // Declared first: the function below is the library's.
   std::optional<SharedLibrary> library_;
+  // The function that copies: the one that waits for the copies, or the one
+  // that queues them.
   NvidiaCopyTensorBuffersFn copy_tensor_buffers_;
   std::unique_ptr<TensorBufferCopier> host_copier_;
   bool stays_on_device_ = true;
@@ -109,6 +115,15 @@ class NvidiaTensorBufferCopier : public TensorBufferCopier {
 bool DeviceCopyTurnedOff() {
   const char* value = std::getenv("LITERT_NVIDIA_MTP_DEVICE_COPY");
   return value != nullptr && absl::string_view(value) == "0";
+}
+
+// Whether LITERT_NVIDIA_MTP_ASYNC_COPY asks for device copies that are not
+// waited for. Read once per process.
+bool AsyncCopyOptedIn() {
+  static const bool opted_in = ReadMtpOptIn(
+      "LITERT_NVIDIA_MTP_ASYNC_COPY",
+      [](absl::string_view message) { ABSL_LOG(WARNING) << message; });
+  return opted_in;
 }
 
 // The NVIDIA dispatch library that the runtime has loaded from `directory`,
@@ -144,7 +159,15 @@ std::optional<SharedLibrary> LoadedNvidiaDispatchLibrary(
 
 std::unique_ptr<TensorBufferCopier> CreateNvidiaTensorBufferCopier(
     NvidiaCopyTensorBuffersFn copy_tensor_buffers) {
-  return std::make_unique<NvidiaTensorBufferCopier>(copy_tensor_buffers,
+  return CreateNvidiaTensorBufferCopier(
+      NvidiaDeviceCopyFunctions{.copy = copy_tensor_buffers},
+      NvidiaTensorBufferCopierOptions());
+}
+
+std::unique_ptr<TensorBufferCopier> CreateNvidiaTensorBufferCopier(
+    const NvidiaDeviceCopyFunctions& functions,
+    const NvidiaTensorBufferCopierOptions& options) {
+  return std::make_unique<NvidiaTensorBufferCopier>(functions, options,
                                                     std::nullopt);
 }
 
@@ -174,9 +197,28 @@ std::unique_ptr<TensorBufferCopier> CreateTensorBufferCopierForNvidia(
                          "slow.";
     return CreateHostTensorBufferCopier();
   }
+  NvidiaDeviceCopyFunctions functions{.copy = *copy_tensor_buffers};
+  NvidiaTensorBufferCopierOptions options;
+  if (AsyncCopyOptedIn()) {
+    auto copy_async = library->LookupSymbol<NvidiaCopyTensorBuffersFn>(
+        kNvidiaCopyTensorBuffersAsyncSymbol);
+    if (copy_async.HasValue() && *copy_async != nullptr) {
+      functions.copy_async = *copy_async;
+      options.async_copy = true;
+      ABSL_LOG(INFO) << "NVIDIA speculative backend: queuing tensor buffer "
+                        "copies on the device without waiting for them, as "
+                        "LITERT_NVIDIA_MTP_ASYNC_COPY=1 asks for.";
+    } else {
+      ABSL_LOG(WARNING) << "NVIDIA speculative backend: the dispatch library "
+                           "exports no "
+                        << kNvidiaCopyTensorBuffersAsyncSymbol
+                        << "; waiting for every tensor buffer copy, whatever "
+                           "LITERT_NVIDIA_MTP_ASYNC_COPY=1 asks for.";
+    }
+  }
   ABSL_LOG(INFO) << "NVIDIA speculative backend: copying tensor buffers on "
                     "the device.";
-  return std::make_unique<NvidiaTensorBufferCopier>(*copy_tensor_buffers,
+  return std::make_unique<NvidiaTensorBufferCopier>(functions, options,
                                                     std::move(library));
 }
 

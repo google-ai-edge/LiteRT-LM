@@ -231,6 +231,19 @@ LiteRtLmStatusCode litert_lm_conversation_config_set_stream_tool_calls(
     LiteRtLmConversationConfig* config, bool stream_tool_calls,
     const char* channel_name);
 
+// Sets whether loading media from filesystem paths ("path") in messages is
+// allowed. Defaults to true when unset; set to false when processing untrusted
+// messages.
+// @param config The config to modify.
+// @param allow_file_paths Whether to allow loading media from file paths.
+// @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
+//   `config` is NULL.
+//
+// Added in version 1.3.0.
+LITERT_LM_C_API_EXPORT
+LiteRtLmStatusCode litert_lm_conversation_config_set_allow_file_paths(
+    LiteRtLmConversationConfig* config, bool allow_file_paths);
+
 // Creates a default LiteRT LM Thinking Config (enabled with infinite budget
 // -1).
 //
