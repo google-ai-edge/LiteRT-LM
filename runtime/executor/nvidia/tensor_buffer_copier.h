@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 
@@ -45,7 +46,9 @@ class TensorBufferCopier {
 
   // Applies `copies` in order. The result equals locking the buffers and
   // copying the bytes on the host. Buffers may be outputs of runs still in
-  // flight; the copies happen after them.
+  // flight; the copies happen after them. The copies may be in flight
+  // themselves when the call returns: every later use of the buffers through
+  // LiteRT (a run, a lock, another copy) comes after them.
   //
   // Every entry is checked before the first byte is copied, and a call that
   // fails a check copies nothing. InvalidArgument for an entry
@@ -95,6 +98,30 @@ struct TensorBufferByteRange {
 TensorBuffer::LockMode HostCopyLockMode(
     size_t packed_size, bool is_source,
     std::vector<TensorBufferByteRange> written);
+
+// How an environment variable reads that opts in to a mechanism of the NVIDIA
+// speculative backend (LITERT_NVIDIA_MTP_...).
+enum class MtpOptIn {
+  kOff,        // Not set, empty, or "0".
+  kOn,         // "1".
+  kMalformed,  // Anything else, which leaves the mechanism off.
+};
+
+// `value` is the variable's value, or null if the variable is not set.
+MtpOptIn ParseMtpOptIn(const char* value);
+
+// Whether the environment variable `variable` opts in now. Hands a malformed
+// value to `warn`, in a message that names the variable; `warn` may be null.
+// The callers read a variable once per process and keep the answer: the
+// mechanisms do not change under a running model.
+bool ReadMtpOptIn(const char* variable,
+                  void (*warn)(absl::string_view message));
+
+// Whether LITERT_NVIDIA_MTP_STATS=1 asks for the timing statistics that the
+// rolling state verifier and the device copier log when they are destroyed.
+// The variable is read at the first call in the process, with `warn` as
+// `ReadMtpOptIn()` uses it, and the answer is kept. Thread-safe.
+bool MtpStatsOptedIn(void (*warn)(absl::string_view message));
 
 }  // namespace litert::lm::nvidia
 

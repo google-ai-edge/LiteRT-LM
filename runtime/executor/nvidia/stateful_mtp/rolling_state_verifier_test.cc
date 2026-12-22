@@ -26,12 +26,14 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/litert_common.h"  // from @litert
 #include "litert/cc/litert_common.h"  // from @litert
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
@@ -753,6 +755,387 @@ TEST(RollingStateVerifierTest, CheckStateBufferCompatibilityCases) {
                              HasSubstr("3 incompatible state tensor"),
                              HasSubstr("first: kv_cache_c_0"),
                              HasSubstr("--speculative_decoding=off"))));
+}
+
+// A host copier that remembers the batches it was given.
+class RecordingCopier : public TensorBufferCopier {
+ public:
+  // One copy of a batch, with the sizes of its buffers.
+  struct Entry {
+    LiteRtTensorBuffer src = nullptr;
+    size_t src_offset = 0;
+    size_t src_packed_size = 0;
+    LiteRtTensorBuffer dst = nullptr;
+    size_t dst_offset = 0;
+    size_t dst_packed_size = 0;
+    size_t size = 0;
+  };
+
+  absl::Status Copy(absl::Span<const TensorBufferRegionCopy> copies) override {
+    if (fail_copies_) {
+      return absl::InternalError("the copy failed");
+    }
+    std::vector<Entry> batch;
+    batch.reserve(copies.size());
+    for (const TensorBufferRegionCopy& copy : copies) {
+      LITERT_ASSIGN_OR_RETURN(const size_t src_size, copy.src->PackedSize());
+      LITERT_ASSIGN_OR_RETURN(const size_t dst_size, copy.dst->PackedSize());
+      batch.push_back(Entry{.src = copy.src->Get(),
+                            .src_offset = copy.src_offset,
+                            .src_packed_size = src_size,
+                            .dst = copy.dst->Get(),
+                            .dst_offset = copy.dst_offset,
+                            .dst_packed_size = dst_size,
+                            .size = copy.size});
+    }
+    batches_.push_back(std::move(batch));
+    return inner_->Copy(copies);
+  }
+  bool stays_on_device() const override { return inner_->stays_on_device(); }
+
+  const std::vector<std::vector<Entry>>& batches() const { return batches_; }
+  // Makes `Copy()` fail, copying nothing, from now on.
+  void set_fail_copies(bool fail_copies) { fail_copies_ = fail_copies; }
+
+ private:
+  std::unique_ptr<TensorBufferCopier> inner_ = CreateHostTensorBufferCopier();
+  std::vector<std::vector<Entry>> batches_;
+  bool fail_copies_ = false;
+};
+
+// What a pass of `RunFiveRounds()` did.
+struct RoundRecord {
+  int kept = 0;
+  int next_token = -1;
+  // The batches the copier got during the pass.
+  size_t copy_batches = 0;
+};
+
+// Verifies five rounds of drafts after the first token of `expected` with
+// `verifier`, whose copier is `copier`: as many drafts as a round may have,
+// the last one wrong in rounds 0 and 3. On the fake base model with passes of
+// four rows, the passes then keep 2, 1, 4, 3 and 1 rows: full ones, partial
+// ones, and ones that the micro-block guard leaves no draft. Then decodes one
+// plain step.
+void RunFiveRounds(VerifierHarness& h, RollingStateVerifier& verifier,
+                   const RecordingCopier& copier,
+                   const std::vector<int>& expected,
+                   std::vector<RoundRecord>& rounds) {
+  int pos = 0;
+  for (int round = 0; round < 5; ++round) {
+    SCOPED_TRACE(::testing::Message() << "round=" << round);
+    const int k = verifier.max_draft_tokens(pos);
+    const bool miss_last = (round == 0 || round == 3) && k > 0;
+    std::vector<int> drafts;
+    for (int i = 0; i < k; ++i) {
+      const int truth = expected[pos + 1 + i];
+      drafts.push_back(miss_last && i == k - 1 ? (truth + 1) % kFakeVocabSize
+                                               : truth);
+    }
+    const size_t batches_before = copier.batches().size();
+    ASSERT_OK_AND_ASSIGN(
+        auto result,
+        verifier.Verify(pos, expected[pos], drafts, *h.state, nullptr, nullptr,
+                        0.0f, absl::MakeConstSpan(expected.data(), pos)));
+    const int want_accepted = miss_last ? k - 1 : k;
+    ASSERT_EQ(result.num_accepted, want_accepted);
+    ASSERT_EQ(result.next_token, expected[pos + want_accepted + 1]);
+    rounds.push_back(
+        RoundRecord{.kept = 1 + result.num_accepted,
+                    .next_token = result.next_token,
+                    .copy_batches = copier.batches().size() - batches_before});
+    pos += want_accepted + 1;
+  }
+  ASSERT_THAT(h.PlainDecodeStep(pos, expected[pos],
+                                absl::MakeConstSpan(expected.data(), pos)),
+              IsOkAndHolds(expected[pos + 1]));
+}
+
+TEST(RollingStateVerifierTest,
+     DefaultOffCopiesEveryRollingStateWholeOncePerPassThatIsNotFull) {
+  const std::vector<int> expected = FakeBaseContinuation({3}, 20);
+  ASSERT_OK_AND_ASSIGN(auto h, CreateHarness("fake_base.tflite"));
+  RecordingCopier copier;
+  SpeculativeDrafterHost host = h->MakeHost();
+  host.copier = &copier;
+  // Default options but for the width.
+  ASSERT_OK_AND_ASSIGN(auto verifier,
+                       RollingStateVerifier::Create(host, /*requested=*/3));
+  const size_t rolling_states =
+      static_cast<size_t>(verifier->state_plan_summary().rolling_states);
+  ASSERT_GT(rolling_states, 0u);
+
+  std::vector<RoundRecord> rounds;
+  ASSERT_NO_FATAL_FAILURE(
+      RunFiveRounds(*h, *verifier, copier, expected, rounds));
+
+  // The copier gets nothing but the rollbacks: one batch per pass that kept
+  // fewer rows than the pass has, none for a full pass.
+  ASSERT_THAT(rounds, ::testing::SizeIs(5));
+  EXPECT_THAT((std::vector<int>{rounds[0].kept, rounds[1].kept, rounds[2].kept,
+                                rounds[3].kept, rounds[4].kept}),
+              ElementsAre(2, 1, 4, 3, 1));
+  size_t non_full_passes = 0;
+  for (const RoundRecord& round : rounds) {
+    if (round.kept < verifier->width()) {
+      ++non_full_passes;
+      EXPECT_EQ(round.copy_batches, 1u);
+    } else {
+      EXPECT_EQ(round.copy_batches, 0u);
+    }
+  }
+  ASSERT_THAT(copier.batches(), ::testing::SizeIs(non_full_passes));
+  EXPECT_EQ(verifier->rollbacks(), static_cast<int64_t>(non_full_passes));
+  // Each batch copies every rolling state once, whole, into a buffer of its
+  // own.
+  for (const std::vector<RecordingCopier::Entry>& batch : copier.batches()) {
+    ASSERT_THAT(batch, ::testing::SizeIs(rolling_states));
+    absl::flat_hash_set<LiteRtTensorBuffer> destinations;
+    for (const RecordingCopier::Entry& entry : batch) {
+      EXPECT_EQ(entry.src_offset, 0u);
+      EXPECT_EQ(entry.dst_offset, 0u);
+      EXPECT_GT(entry.size, 0u);
+      EXPECT_EQ(entry.size, entry.src_packed_size);
+      EXPECT_EQ(entry.size, entry.dst_packed_size);
+      EXPECT_NE(entry.src, entry.dst);
+      destinations.insert(entry.dst);
+    }
+    EXPECT_THAT(destinations, ::testing::SizeIs(rolling_states));
+  }
+}
+
+TEST(RollingStateVerifierTest, TimingStatsAreOffUnlessAskedFor) {
+  const std::vector<int> expected = FakeBaseContinuation({3}, 20);
+  ASSERT_OK_AND_ASSIGN(auto h, CreateHarness("fake_base.tflite"));
+  RecordingCopier copier;
+  SpeculativeDrafterHost host = h->MakeHost();
+  host.copier = &copier;
+  ASSERT_OK_AND_ASSIGN(auto verifier, RollingStateVerifier::Create(
+                                          host, RollingStateVerifier::Options{
+                                                    .requested_draft_tokens = 3,
+                                                    .timing_stats = false,
+                                                }));
+  EXPECT_FALSE(verifier->timing_stats().has_value());
+
+  std::vector<RoundRecord> rounds;
+  ASSERT_NO_FATAL_FAILURE(
+      RunFiveRounds(*h, *verifier, copier, expected, rounds));
+  EXPECT_FALSE(verifier->timing_stats().has_value());
+
+  // Without the option, the environment decides.
+  ASSERT_OK_AND_ASSIGN(auto by_default,
+                       RollingStateVerifier::Create(host, /*requested=*/3));
+  EXPECT_EQ(by_default->timing_stats().has_value(),
+            MtpStatsOptedIn(/*warn=*/nullptr));
+}
+
+TEST(RollingStateVerifierTest, TimingStatsCountPassesKeptRowsAndRollbacks) {
+  const std::vector<int> expected = FakeBaseContinuation({3}, 20);
+  // The same rounds without and with the statistics.
+  std::vector<RoundRecord> untimed_rounds;
+  {
+    ASSERT_OK_AND_ASSIGN(auto h, CreateHarness("fake_base.tflite"));
+    RecordingCopier copier;
+    SpeculativeDrafterHost host = h->MakeHost();
+    host.copier = &copier;
+    ASSERT_OK_AND_ASSIGN(
+        auto verifier,
+        RollingStateVerifier::Create(host, RollingStateVerifier::Options{
+                                               .requested_draft_tokens = 3,
+                                               .timing_stats = false,
+                                           }));
+    ASSERT_NO_FATAL_FAILURE(
+        RunFiveRounds(*h, *verifier, copier, expected, untimed_rounds));
+  }
+  ASSERT_OK_AND_ASSIGN(auto h, CreateHarness("fake_base.tflite"));
+  RecordingCopier copier;
+  SpeculativeDrafterHost host = h->MakeHost();
+  host.copier = &copier;
+  ASSERT_OK_AND_ASSIGN(auto verifier, RollingStateVerifier::Create(
+                                          host, RollingStateVerifier::Options{
+                                                    .requested_draft_tokens = 3,
+                                                    .timing_stats = true,
+                                                }));
+  ASSERT_TRUE(verifier->timing_stats().has_value());
+  EXPECT_EQ(verifier->timing_stats()->passes, 0);
+  EXPECT_THAT(verifier->timing_stats()->kept, ElementsAre(0, 0, 0, 0));
+
+  std::vector<RoundRecord> rounds;
+  ASSERT_NO_FATAL_FAILURE(
+      RunFiveRounds(*h, *verifier, copier, expected, rounds));
+
+  // The statistics change nothing of what the passes do.
+  ASSERT_THAT(rounds, ::testing::SizeIs(untimed_rounds.size()));
+  std::vector<int64_t> want_kept(static_cast<size_t>(verifier->width()), 0);
+  int64_t want_full = 0;
+  for (size_t i = 0; i < rounds.size(); ++i) {
+    EXPECT_EQ(rounds[i].kept, untimed_rounds[i].kept);
+    EXPECT_EQ(rounds[i].next_token, untimed_rounds[i].next_token);
+    EXPECT_EQ(rounds[i].copy_batches, untimed_rounds[i].copy_batches);
+    ++want_kept[static_cast<size_t>(rounds[i].kept - 1)];
+    if (rounds[i].kept == verifier->width()) ++want_full;
+  }
+  int64_t want_rollback_bytes = 0;
+  for (const std::vector<RecordingCopier::Entry>& batch : copier.batches()) {
+    for (const RecordingCopier::Entry& entry : batch) {
+      want_rollback_bytes += static_cast<int64_t>(entry.size);
+    }
+  }
+
+  ASSERT_TRUE(verifier->timing_stats().has_value());
+  const RollingStateVerifier::TimingStats stats = *verifier->timing_stats();
+  EXPECT_EQ(stats.passes, 5);
+  EXPECT_THAT(stats.kept, ElementsAre(2, 1, 1, 1));
+  EXPECT_EQ(stats.kept, want_kept);
+  EXPECT_EQ(stats.full, 1);
+  EXPECT_EQ(stats.full, want_full);
+  EXPECT_EQ(stats.rollbacks, 4);
+  EXPECT_EQ(stats.rollbacks, verifier->rollbacks());
+  EXPECT_EQ(stats.rollbacks, static_cast<int64_t>(copier.batches().size()));
+  EXPECT_EQ(stats.passes, stats.full + stats.rollbacks);
+  EXPECT_GT(stats.rollback_bytes, 0);
+  EXPECT_EQ(stats.rollback_bytes, want_rollback_bytes);
+  EXPECT_EQ(stats.rollback_time, verifier->rollback_time());
+  EXPECT_GT(stats.prep_time, absl::ZeroDuration());
+  EXPECT_GT(stats.run_time, absl::ZeroDuration());
+  EXPECT_GE(stats.bind_time, absl::ZeroDuration());
+  EXPECT_GE(stats.commit_time, absl::ZeroDuration());
+  // The pass holds the binding and the run.
+  EXPECT_GE(stats.pass_time, stats.bind_time + stats.run_time);
+}
+
+// Expects that `stats` are exactly `want`: no pass was counted in between,
+// in no field.
+void ExpectSameTimingStats(const RollingStateVerifier::TimingStats& stats,
+                           const RollingStateVerifier::TimingStats& want) {
+  EXPECT_EQ(stats.passes, want.passes);
+  EXPECT_EQ(stats.rollbacks, want.rollbacks);
+  EXPECT_EQ(stats.full, want.full);
+  EXPECT_EQ(stats.kept, want.kept);
+  EXPECT_EQ(stats.prep_time, want.prep_time);
+  EXPECT_EQ(stats.pass_time, want.pass_time);
+  EXPECT_EQ(stats.bind_time, want.bind_time);
+  EXPECT_EQ(stats.run_time, want.run_time);
+  EXPECT_EQ(stats.rollback_time, want.rollback_time);
+  EXPECT_EQ(stats.commit_time, want.commit_time);
+  EXPECT_EQ(stats.rollback_bytes, want.rollback_bytes);
+}
+
+TEST(RollingStateVerifierTest, TimingStatsLeaveOutAPassWhoseRunFails) {
+  const std::vector<int> expected = FakeBaseContinuation({3}, 20);
+  ASSERT_OK_AND_ASSIGN(auto h, CreateHarness("fake_base.tflite"));
+  RecordingCopier copier;
+  SpeculativeDrafterHost host = h->MakeHost();
+  host.copier = &copier;
+  // Runs the verify signature like the verifier's own runner, or fails.
+  bool fail_runs = false;
+  host.make_verify_pass_runner = [&]() -> LlmLiteRtVerifier::PassRunner {
+    return [&](absl::string_view signature_key,
+               absl::flat_hash_map<absl::string_view, TensorBuffer>& inputs,
+               absl::flat_hash_map<absl::string_view, TensorBuffer>& outputs)
+               -> absl::Status {
+      if (fail_runs) {
+        return absl::InternalError("the run failed");
+      }
+      bool async = true;
+      LITERT_RETURN_IF_ERROR(
+          h->base_model->RunAsync(signature_key, inputs, outputs, async));
+      return absl::OkStatus();
+    };
+  };
+  ASSERT_OK_AND_ASSIGN(auto verifier, RollingStateVerifier::Create(
+                                          host, RollingStateVerifier::Options{
+                                                    .requested_draft_tokens = 3,
+                                                    .timing_stats = true,
+                                                }));
+
+  // A pass that succeeds: two drafts at position 0, the second one wrong.
+  ASSERT_EQ(verifier->max_draft_tokens(0), 2);
+  const std::vector<int> drafts = {expected[1],
+                                   (expected[2] + 1) % kFakeVocabSize};
+  ASSERT_OK_AND_ASSIGN(
+      auto first, verifier->Verify(0, expected[0], drafts, *h->state, nullptr,
+                                   nullptr, 0.0f, {}));
+  ASSERT_EQ(first.num_accepted, 1);
+  ASSERT_TRUE(verifier->timing_stats().has_value());
+  const RollingStateVerifier::TimingStats after_first =
+      *verifier->timing_stats();
+  EXPECT_EQ(after_first.passes, 1);
+
+  // A pass whose run fails, after the verifier bound its buffers.
+  fail_runs = true;
+  EXPECT_THAT(verifier->Verify(2, expected[2], {}, *h->state, nullptr, nullptr,
+                               0.0f, absl::MakeConstSpan(expected.data(), 2)),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("run failed")));
+  ASSERT_TRUE(verifier->timing_stats().has_value());
+  ExpectSameTimingStats(*verifier->timing_stats(), after_first);
+
+  // The pass after it counts as any other, and nothing of the failed one.
+  fail_runs = false;
+  ASSERT_OK_AND_ASSIGN(
+      auto second,
+      verifier->Verify(2, expected[2], {}, *h->state, nullptr, nullptr, 0.0f,
+                       absl::MakeConstSpan(expected.data(), 2)));
+  EXPECT_EQ(second.next_token, expected[3]);
+  const RollingStateVerifier::TimingStats stats = *verifier->timing_stats();
+  EXPECT_EQ(stats.passes, 2);
+  EXPECT_THAT(stats.kept, ElementsAre(1, 1, 0, 0));
+  EXPECT_GT(stats.run_time, after_first.run_time);
+  EXPECT_GE(stats.pass_time, stats.bind_time + stats.run_time);
+  EXPECT_GE(stats.pass_time - after_first.pass_time,
+            (stats.bind_time - after_first.bind_time) +
+                (stats.run_time - after_first.run_time));
+}
+
+TEST(RollingStateVerifierTest, TimingStatsLeaveOutAPassWhoseRollbackFails) {
+  const std::vector<int> expected = FakeBaseContinuation({3}, 20);
+  ASSERT_OK_AND_ASSIGN(auto h, CreateHarness("fake_base.tflite"));
+  RecordingCopier copier;
+  SpeculativeDrafterHost host = h->MakeHost();
+  host.copier = &copier;
+  ASSERT_OK_AND_ASSIGN(auto verifier, RollingStateVerifier::Create(
+                                          host, RollingStateVerifier::Options{
+                                                    .requested_draft_tokens = 3,
+                                                    .timing_stats = true,
+                                                }));
+  ASSERT_TRUE(verifier->timing_stats().has_value());
+  const RollingStateVerifier::TimingStats before = *verifier->timing_stats();
+
+  // The pass runs, and keeps fewer rows than it has; the rollback fails.
+  ASSERT_EQ(verifier->max_draft_tokens(0), 2);
+  const std::vector<int> drafts = {expected[1],
+                                   (expected[2] + 1) % kFakeVocabSize};
+  copier.set_fail_copies(true);
+  EXPECT_THAT(verifier->Verify(0, expected[0], drafts, *h->state, nullptr,
+                               nullptr, 0.0f, {}),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("copy failed")));
+
+  ASSERT_TRUE(verifier->timing_stats().has_value());
+  ExpectSameTimingStats(*verifier->timing_stats(), before);
+  EXPECT_EQ(verifier->timing_stats()->passes, 0);
+  EXPECT_EQ(verifier->timing_stats()->run_time, absl::ZeroDuration());
+  EXPECT_EQ(verifier->rollbacks(), 0);
+}
+
+TEST(RollingStateVerifierTest, FormatsTimingStatsInOneLine) {
+  const RollingStateVerifier::TimingStats stats{
+      .passes = 7,
+      .rollbacks = 3,
+      .full = 4,
+      .kept = {1, 2, 0, 4},
+      .prep_time = absl::Microseconds(1500),
+      .pass_time = absl::Milliseconds(40),
+      .bind_time = absl::Microseconds(250),
+      .run_time = absl::Milliseconds(35),
+      .rollback_time = absl::Milliseconds(2),
+      .commit_time = absl::ZeroDuration(),
+      .rollback_bytes = 4096,
+  };
+
+  EXPECT_EQ(RollingStateVerifier::FormatTimingStats(stats),
+            "RollingStateVerifier timing: passes=7 rollbacks=3 full=4 "
+            "kept=[1,2,0,4] prep_ms=1.5 pass_ms=40 bind_ms=0.25 run_ms=35 "
+            "rollback_ms=2 commit_ms=0 rollback_bytes=4096");
 }
 
 }  // namespace
