@@ -560,6 +560,7 @@ def get_or_create_server_conversation(
         sampler_config=sampler_config,
         thinking_config=thinking_config,
         constrained_decoding_config=constrained_decoding_config,
+        allow_file_paths=False,
     ).__enter__()
     if cache_server is not None:
       cache_server.litert_lm_conversation = conv
