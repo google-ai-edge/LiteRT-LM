@@ -69,11 +69,11 @@ class StateInterface {
         "CopyLocalOrRecurrentState not implemented");
   }
 
-  // Copies the contents of the local/recurrent state buffers present in `other`
-  // into this state's existing buffers in place, leaving any position-indexed
-  // global KV cache buffers untouched.
-  virtual absl::Status RestoreLocalOrRecurrentState(
-      const StateInterface& other) {
+  // Restores the local/recurrent state buffers present in `other` into this
+  // state, leaving any position-indexed global KV cache buffers untouched.
+  // May move host-backed buffers out of `other`; callers must not reuse
+  // `other` after calling this method.
+  virtual absl::Status RestoreLocalOrRecurrentState(StateInterface& other) {
     return absl::UnimplementedError(
         "RestoreLocalOrRecurrentState not implemented");
   }
