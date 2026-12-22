@@ -985,6 +985,7 @@ TEST(OmniRunnerFlagsTest, BuildsOptionsAndRunsFromFlags) {
   absl::SetFlag(&FLAGS_num_threads, 6);
   absl::SetFlag(&FLAGS_cache_dir, ":nocache");
   absl::SetFlag(&FLAGS_litert_dispatch_lib_dir, "/tmp/dispatch");
+  absl::SetFlag(&FLAGS_npu_allow_cpu_fallback, true);
   absl::SetFlag(&FLAGS_audio_path, "/tmp/in.wav");
   absl::SetFlag(&FLAGS_image_path, "/tmp/in.png");
   absl::SetFlag(&FLAGS_text, "prompt");
@@ -1015,6 +1016,7 @@ TEST(OmniRunnerFlagsTest, BuildsOptionsAndRunsFromFlags) {
   EXPECT_EQ(opts.num_threads, 6);
   EXPECT_EQ(opts.cache_dir, ":nocache");
   EXPECT_EQ(opts.litert_dispatch_lib_dir, "/tmp/dispatch");
+  EXPECT_TRUE(opts.npu_allow_cpu_fallback);
   EXPECT_EQ(opts.audio_path, "/tmp/in.wav");
   EXPECT_EQ(opts.image_path, "/tmp/in.png");
   EXPECT_EQ(opts.text, "prompt");
@@ -1078,6 +1080,7 @@ TEST(OmniRunnerFlagsTest, BuildsOptionsAndRunsFromFlags) {
   EXPECT_THAT(err.str(), HasSubstr("ERROR:"));
 
   absl::SetFlag(&FLAGS_gpu_precision, "");
+  absl::SetFlag(&FLAGS_npu_allow_cpu_fallback, false);
   EXPECT_EQ(RunOmniRunnerFromFlags(), 0);
   EXPECT_EQ(captured.settings.gpu_precision, std::nullopt);
 }

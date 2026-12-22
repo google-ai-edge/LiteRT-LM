@@ -1815,7 +1815,6 @@ cc_library(
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -1851,6 +1850,7 @@ cc_library(
         "//runtime/components:sampling_uniforms",
         "//runtime/proto:sampler_params_cc_proto",
         "//runtime/util:litert_status_util",
+        "//runtime/util:nvidia_cache_env",
         "//runtime/util:nvidia_dispatch_library",
     ],
 )
