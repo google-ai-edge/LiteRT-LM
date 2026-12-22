@@ -38,8 +38,13 @@ namespace litert::lm {
 using ::nlohmann::ordered_json;
 
 absl::StatusOr<std::unique_ptr<MemoryMappedFile>> LoadMediaBytes(
-    const ordered_json& item) {
+    const ordered_json& item, FilePathAccess file_path_access) {
   if (item.contains("path")) {
+    if (file_path_access != FilePathAccess::kAllowed) {
+      return absl::InvalidArgumentError(
+          "Loading content from a filesystem 'path' is disabled; "
+          "use 'blob' with base64-encoded data instead.");
+    }
     if (!item["path"].is_string()) {
       return absl::InvalidArgumentError("Media `path` must be a string.");
     }
@@ -66,7 +71,7 @@ absl::StatusOr<std::unique_ptr<MemoryMappedFile>> LoadMediaBytes(
 }
 
 absl::StatusOr<std::unique_ptr<MemoryMappedFile>> LoadItemData(
-    const ordered_json& item) {
+    const ordered_json& item, FilePathAccess file_path_access) {
   if (!item.contains("type")) {
     // If `item` doesn't contain a type, it won't be loaded.
     return nullptr;
@@ -85,7 +90,7 @@ absl::StatusOr<std::unique_ptr<MemoryMappedFile>> LoadItemData(
       return absl::InvalidArgumentError(
           "Audio or image item must contain a path or blob.");
     }
-    return LoadMediaBytes(item);
+    return LoadMediaBytes(item, file_path_access);
   } else if (item["type"] == "tool_response") {
     return nullptr;
   }

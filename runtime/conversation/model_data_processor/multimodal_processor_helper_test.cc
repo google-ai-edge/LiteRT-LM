@@ -29,6 +29,7 @@
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "litert/cc/litert_layout.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#include "runtime/conversation/model_data_processor/data_utils.h"
 #include "runtime/conversation/model_data_processor/test_utils.h"
 #include "runtime/engine/io_types.h"
 #include "runtime/util/test_utils.h"  // NOLINT
@@ -72,7 +73,9 @@ TEST_F(MultimodalProcessorHelperTest, ProcessTextOnly) {
   ASSERT_OK_AND_ASSIGN(
       const std::vector<InputData> input_data,
       ProcessMultimodalPrompt(prompt, messages, image_preprocessor_.get(),
-                              audio_preprocessor_.get(), config, image_params));
+                              audio_preprocessor_.get(), config, image_params,
+                              /*visual_token_budget=*/std::nullopt,
+                              /*dry_run=*/false, FilePathAccess::kAllowed));
 
   InputText expected_text("Hello world");
   EXPECT_THAT(input_data, ElementsAre(HasInputText(&expected_text)));
@@ -103,7 +106,9 @@ TEST_F(MultimodalProcessorHelperTest, ProcessImage) {
   ASSERT_OK_AND_ASSIGN(
       const std::vector<InputData> input_data,
       ProcessMultimodalPrompt(prompt, messages, image_preprocessor_.get(),
-                              audio_preprocessor_.get(), config, image_params));
+                              audio_preprocessor_.get(), config, image_params,
+                              /*visual_token_budget=*/std::nullopt,
+                              /*dry_run=*/false, FilePathAccess::kAllowed));
 
   InputText expected_text1("Here is an image: image_prefix_<boi>");
   ImagePreprocessParameter img_params;
@@ -145,7 +150,9 @@ TEST_F(MultimodalProcessorHelperTest, ProcessAudio) {
   ASSERT_OK_AND_ASSIGN(
       const std::vector<InputData> input_data,
       ProcessMultimodalPrompt(prompt, messages, image_preprocessor_.get(),
-                              audio_preprocessor_.get(), config, image_params));
+                              audio_preprocessor_.get(), config, image_params,
+                              /*visual_token_budget=*/std::nullopt,
+                              /*dry_run=*/false, FilePathAccess::kAllowed));
 
   InputText expected_text1("Listen to this: audio_prefix_<boa>");
   ASSERT_OK_AND_ASSIGN(
@@ -195,7 +202,9 @@ TEST_F(MultimodalProcessorHelperTest, ProcessMultimodal) {
   ASSERT_OK_AND_ASSIGN(
       const std::vector<InputData> input_data,
       ProcessMultimodalPrompt(prompt, messages, image_preprocessor_.get(),
-                              audio_preprocessor_.get(), config, image_params));
+                              audio_preprocessor_.get(), config, image_params,
+                              /*visual_token_budget=*/std::nullopt,
+                              /*dry_run=*/false, FilePathAccess::kAllowed));
 
   InputText expected_text1("Show: img_<boi>");
   ImagePreprocessParameter img_params;
@@ -244,7 +253,9 @@ TEST_F(MultimodalProcessorHelperTest, ProcessImagePatchify) {
   ASSERT_OK_AND_ASSIGN(
       const std::vector<InputData> input_data,
       ProcessMultimodalPrompt(prompt, messages, image_preprocessor_.get(),
-                              audio_preprocessor_.get(), config, image_params));
+                              audio_preprocessor_.get(), config, image_params,
+                              /*visual_token_budget=*/std::nullopt,
+                              /*dry_run=*/false, FilePathAccess::kAllowed));
 
   InputText expected_text1("Here is ");
   ImagePreprocessParameter img_params;
@@ -288,7 +299,8 @@ TEST_F(MultimodalProcessorHelperTest, ProcessImageVisualTokenBudget) {
       const std::vector<InputData> input_data,
       ProcessMultimodalPrompt(prompt, messages, image_preprocessor_.get(),
                               audio_preprocessor_.get(), config, image_params,
-                              visual_token_budget));
+                              visual_token_budget, /*dry_run=*/false,
+                              FilePathAccess::kAllowed));
 
   InputText expected_text1("Here is ");
   ImagePreprocessParameter img_params;
@@ -331,7 +343,8 @@ TEST_F(MultimodalProcessorHelperTest, ProcessImageVisualTokenBudgetInvalid) {
   EXPECT_THAT(
       ProcessMultimodalPrompt(prompt, messages, image_preprocessor_.get(),
                               audio_preprocessor_.get(), config, image_params,
-                              visual_token_budget),
+                              visual_token_budget, /*dry_run=*/false,
+                              FilePathAccess::kAllowed),
       testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
@@ -386,7 +399,9 @@ TEST_F(MultimodalProcessorHelperTest, MissingPreprocessorForImage) {
 
   EXPECT_THAT(
       ProcessMultimodalPrompt(prompt, messages, /*image_preprocessor=*/nullptr,
-                              audio_preprocessor_.get(), config, image_params),
+                              audio_preprocessor_.get(), config, image_params,
+                              /*visual_token_budget=*/std::nullopt,
+                              /*dry_run=*/false, FilePathAccess::kAllowed),
       testing::status::StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
@@ -407,7 +422,9 @@ TEST_F(MultimodalProcessorHelperTest, MissingPreprocessorForAudio) {
 
   EXPECT_THAT(ProcessMultimodalPrompt(
                   prompt, messages, image_preprocessor_.get(),
-                  /*audio_preprocessor=*/nullptr, config, image_params),
+                  /*audio_preprocessor=*/nullptr, config, image_params,
+                  /*visual_token_budget=*/std::nullopt, /*dry_run=*/false,
+                  FilePathAccess::kAllowed),
               testing::status::StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
@@ -425,7 +442,9 @@ TEST_F(MultimodalProcessorHelperTest, MismatchImageCountLess) {
 
   EXPECT_THAT(
       ProcessMultimodalPrompt(prompt, messages, image_preprocessor_.get(),
-                              audio_preprocessor_.get(), config, image_params),
+                              audio_preprocessor_.get(), config, image_params,
+                              /*visual_token_budget=*/std::nullopt,
+                              /*dry_run=*/false, FilePathAccess::kAllowed),
       testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
@@ -446,7 +465,9 @@ TEST_F(MultimodalProcessorHelperTest, MismatchImageCountMore) {
 
   EXPECT_THAT(
       ProcessMultimodalPrompt(prompt, messages, image_preprocessor_.get(),
-                              audio_preprocessor_.get(), config, image_params),
+                              audio_preprocessor_.get(), config, image_params,
+                              /*visual_token_budget=*/std::nullopt,
+                              /*dry_run=*/false, FilePathAccess::kAllowed),
       testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
@@ -464,7 +485,9 @@ TEST_F(MultimodalProcessorHelperTest, MismatchAudioCountLess) {
 
   EXPECT_THAT(
       ProcessMultimodalPrompt(prompt, messages, image_preprocessor_.get(),
-                              audio_preprocessor_.get(), config, image_params),
+                              audio_preprocessor_.get(), config, image_params,
+                              /*visual_token_budget=*/std::nullopt,
+                              /*dry_run=*/false, FilePathAccess::kAllowed),
       testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
@@ -485,7 +508,9 @@ TEST_F(MultimodalProcessorHelperTest, MismatchAudioCountMore) {
 
   EXPECT_THAT(
       ProcessMultimodalPrompt(prompt, messages, image_preprocessor_.get(),
-                              audio_preprocessor_.get(), config, image_params),
+                              audio_preprocessor_.get(), config, image_params,
+                              /*visual_token_budget=*/std::nullopt,
+                              /*dry_run=*/false, FilePathAccess::kAllowed),
       testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
@@ -523,13 +548,13 @@ TEST_F(MultimodalProcessorHelperTest, DryRunPatchifiedImageMatchesFull) {
       ProcessMultimodalPrompt(prompt, messages, image_preprocessor_.get(),
                               audio_preprocessor_.get(), config, image_params,
                               /*visual_token_budget=*/std::nullopt,
-                              /*dry_run=*/false));
+                              /*dry_run=*/false, FilePathAccess::kAllowed));
   ASSERT_OK_AND_ASSIGN(
       const std::vector<InputData> dry_run,
       ProcessMultimodalPrompt(prompt, messages, image_preprocessor_.get(),
                               audio_preprocessor_.get(), config, image_params,
                               /*visual_token_budget=*/std::nullopt,
-                              /*dry_run=*/true));
+                              /*dry_run=*/true, FilePathAccess::kAllowed));
 
   InputText expected_text("Here is ");
   EXPECT_THAT(dry_run, ElementsAre(HasInputText(&expected_text), testing::_,
@@ -565,7 +590,7 @@ TEST_F(MultimodalProcessorHelperTest, DryRunFixedSizeImageIsNotDecoded) {
       ProcessMultimodalPrompt(prompt, messages, image_preprocessor_.get(),
                               audio_preprocessor_.get(), config, image_params,
                               /*visual_token_budget=*/std::nullopt,
-                              /*dry_run=*/true));
+                              /*dry_run=*/true, FilePathAccess::kAllowed));
 
   // A fixed-size image always consumes the same number of tokens, so it is
   // passed through undecoded.
@@ -593,13 +618,13 @@ TEST_F(MultimodalProcessorHelperTest, DryRunAudioMatchesFull) {
       ProcessMultimodalPrompt(prompt, messages, image_preprocessor_.get(),
                               audio_preprocessor_.get(), config, image_params,
                               /*visual_token_budget=*/std::nullopt,
-                              /*dry_run=*/false));
+                              /*dry_run=*/false, FilePathAccess::kAllowed));
   ASSERT_OK_AND_ASSIGN(
       const std::vector<InputData> dry_run,
       ProcessMultimodalPrompt(prompt, messages, image_preprocessor_.get(),
                               audio_preprocessor_.get(), config, image_params,
                               /*visual_token_budget=*/std::nullopt,
-                              /*dry_run=*/true));
+                              /*dry_run=*/true, FilePathAccess::kAllowed));
 
   EXPECT_THAT(dry_run, ElementsAre(testing::_, HasInputAudioEnd()));
   ASSERT_OK_AND_ASSIGN(
@@ -648,7 +673,7 @@ TEST_F(MultimodalProcessorHelperTest, DryRunAudioFallsBackToFullPreprocessing) {
       ProcessMultimodalPrompt(prompt, messages, image_preprocessor_.get(),
                               &fallback_preprocessor, config, image_params,
                               /*visual_token_budget=*/std::nullopt,
-                              /*dry_run=*/true));
+                              /*dry_run=*/true, FilePathAccess::kAllowed));
 
   ASSERT_OK_AND_ASSIGN(
       InputAudio expected_audio,
@@ -737,7 +762,8 @@ TEST_F(MultimodalProcessorHelperTest, PreprocessVideoFramesChecksSizes) {
                        LoadVideoFrames(video, 2.0));
   ASSERT_OK_AND_ASSIGN(
       std::vector<InputImage> images,
-      PreprocessVideoFrames(*image_preprocessor_, frames, PatchifyParams()));
+      PreprocessVideoFrames(*image_preprocessor_, frames, PatchifyParams(),
+                            FilePathAccess::kDisabled));
   EXPECT_EQ(images.size(), 2);
 
   const json mixed_video = {
@@ -745,7 +771,8 @@ TEST_F(MultimodalProcessorHelperTest, PreprocessVideoFramesChecksSizes) {
   ASSERT_OK_AND_ASSIGN(std::vector<VideoFrame> mixed,
                        LoadVideoFrames(mixed_video, 2.0));
   EXPECT_THAT(
-      PreprocessVideoFrames(*image_preprocessor_, mixed, PatchifyParams()),
+      PreprocessVideoFrames(*image_preprocessor_, mixed, PatchifyParams(),
+                            FilePathAccess::kDisabled),
       testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
@@ -765,11 +792,13 @@ TEST_F(MultimodalProcessorHelperTest, PreprocessVideoFramesRejectsBadPixels) {
     ASSERT_OK_AND_ASSIGN(std::vector<VideoFrame> frames,
                          LoadVideoFrames(video, 2.0));
     EXPECT_THAT(
-        PreprocessVideoFrames(*image_preprocessor_, frames, PatchifyParams()),
+        PreprocessVideoFrames(*image_preprocessor_, frames, PatchifyParams(),
+                              FilePathAccess::kDisabled),
         testing::status::StatusIs(absl::StatusCode::kInvalidArgument))
         << frame.dump();
     EXPECT_THAT(
-        PreprocessVideoFrames(*image_preprocessor_, frames, dry_run_params),
+        PreprocessVideoFrames(*image_preprocessor_, frames, dry_run_params,
+                              FilePathAccess::kDisabled),
         testing::status::StatusIs(absl::StatusCode::kInvalidArgument))
         << frame.dump();
   }
@@ -782,7 +811,8 @@ TEST_F(MultimodalProcessorHelperTest, TemporalPairAndRepeatedFrame) {
                        LoadVideoFrames(video, 2.0));
   ASSERT_OK_AND_ASSIGN(
       std::vector<InputImage> images,
-      PreprocessVideoFrames(*image_preprocessor_, frames, PatchifyParams()));
+      PreprocessVideoFrames(*image_preprocessor_, frames, PatchifyParams(),
+                            FilePathAccess::kDisabled));
 
   ASSERT_OK_AND_ASSIGN(InputImage pair,
                        CreateTemporalPairImage(images[0], images[1]));
@@ -800,6 +830,73 @@ TEST_F(MultimodalProcessorHelperTest, TemporalPairAndRepeatedFrame) {
       const auto* still_tensors,
       std::get<InputImage>(input_data[1]).GetPreprocessedImageTensorMap());
   EXPECT_TRUE(still_tensors->contains("images_t1"));
+}
+
+TEST_F(MultimodalProcessorHelperTest, RejectsPathWhenAllowFilePathsFalse) {
+  std::string image_path = GetImageTestdataPath("apple.bmp");
+  std::string audio_path = GetImageTestdataPath("audio_sample.wav");
+
+  const json image_messages =
+      json::array({{{"role", "user"},
+                    {"content",
+                     {{{"type", "text"}, {"text", "Show: "}},
+                      {{"type", "image"}, {"path", image_path}}}}}});
+  MultimodalPromptProcessingConfig image_config = {
+      .delimiter_regex = "(<img>)",
+      .image_token_regex = "<img>",
+      .boi_token = "<boi>",
+  };
+  ImagePreprocessParameter image_params;
+  image_params.SetTargetDimensions(Dimensions({1, 224, 128, 3}));
+  EXPECT_THAT(ProcessMultimodalPrompt("Show: <img>", image_messages,
+                                      image_preprocessor_.get(),
+                                      audio_preprocessor_.get(), image_config,
+                                      MultimodalPromptProcessingOptions{
+                                          .image_params = image_params,
+                                          .file_path_access =
+                                              FilePathAccess::kDisabled,
+                                      }),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  // Defaults to FilePathAccess::kDisabled when omitted.
+  EXPECT_THAT(ProcessMultimodalPrompt("Show: <img>", image_messages,
+                                      image_preprocessor_.get(),
+                                      audio_preprocessor_.get(), image_config,
+                                      MultimodalPromptProcessingOptions{
+                                          .image_params = image_params,
+                                      }),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(ProcessMultimodalPrompt("Show: <img>", image_messages,
+                                      image_preprocessor_.get(),
+                                      audio_preprocessor_.get(), image_config,
+                                      image_params),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  const json audio_messages =
+      json::array({{{"role", "user"},
+                    {"content",
+                     {{{"type", "text"}, {"text", "Listen: "}},
+                      {{"type", "audio"}, {"path", audio_path}}}}}});
+  MultimodalPromptProcessingConfig audio_config = {
+      .delimiter_regex = "(<audio>)",
+      .audio_token_regex = "<audio>",
+      .boa_token = "<boa>",
+  };
+  EXPECT_THAT(ProcessMultimodalPrompt("Listen: <audio>", audio_messages,
+                                      /*image_preprocessor=*/nullptr,
+                                      audio_preprocessor_.get(), audio_config,
+                                      MultimodalPromptProcessingOptions{
+                                          .file_path_access =
+                                              FilePathAccess::kDisabled,
+                                      }),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  const json video = {{"frames", json::array({{{"path", image_path}}})}};
+  ASSERT_OK_AND_ASSIGN(std::vector<VideoFrame> frames,
+                       LoadVideoFrames(video, 2.0));
+  EXPECT_THAT(
+      PreprocessVideoFrames(*image_preprocessor_, frames, PatchifyParams(),
+                            FilePathAccess::kDisabled),
+      testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace
