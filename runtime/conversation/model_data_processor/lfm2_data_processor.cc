@@ -91,10 +91,14 @@ absl::StatusOr<std::vector<InputData>> Lfm2DataProcessor::ToInputDataVectorImpl(
       .mean = config_.normalization_mean,
       .std = config_.normalization_std,
       .rescale_factor = config_.normalization_rescale_factor});
-  return ProcessMultimodalPrompt(
-      rendered_template_prompt, messages, image_preprocessor_.get(),
-      /*audio_preprocessor=*/nullptr, multi_config, image_params,
-      /*visual_token_budget=*/std::nullopt, args.dry_run);
+  return ProcessMultimodalPrompt(rendered_template_prompt, messages,
+                                 image_preprocessor_.get(),
+                                 /*audio_preprocessor=*/nullptr, multi_config,
+                                 MultimodalPromptProcessingOptions{
+                                     .image_params = std::move(image_params),
+                                     .dry_run = args.dry_run,
+                                     .file_path_access = GetFilePathAccess(),
+                                 });
 }
 
 absl::StatusOr<Message> Lfm2DataProcessor::ToMessageImpl(
