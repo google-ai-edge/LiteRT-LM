@@ -23,6 +23,7 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "nlohmann/json_fwd.hpp"  // from @nlohmann_json
+#include "runtime/conversation/model_data_processor/data_utils.h"
 #include "runtime/engine/io_types.h"
 #include "support/preprocessor/audio_preprocessor.h"
 #include "support/preprocessor/image_preprocessor.h"
@@ -83,13 +84,16 @@ absl::StatusOr<std::vector<VideoFrame>> LoadVideoFrames(
 //   image_preprocessor: The image preprocessor.
 //   frames: The frames, e.g. from LoadVideoFrames().
 //   parameter: The image preprocessing parameters for every frame.
+//   file_path_access: Whether loading encoded frames from `"path"` is
+//     permitted.
 // returns:
 //   One preprocessed image per frame, or an InvalidArgumentError if a frame is
 //   malformed or the frames resize to different sizes.
 absl::StatusOr<std::vector<InputImage>> PreprocessVideoFrames(
     ImagePreprocessor& image_preprocessor,
     const std::vector<VideoFrame>& frames,
-    const ImagePreprocessParameter& parameter);
+    const ImagePreprocessParameter& parameter,
+    FilePathAccess file_path_access);
 
 // Creates the input of a two-frame vision encoder call: the tensors of
 // `frame_0` (e.g. `images`, `positions_xy`) plus the `images` tensor of
@@ -162,6 +166,8 @@ struct VideoExpandContext {
   std::optional<int> visual_token_budget = std::nullopt;
   // Whether to only dry run preprocessing (e.g. for token counting).
   bool dry_run = false;
+  // Whether loading frames from filesystem paths ("path") is allowed.
+  FilePathAccess file_path_access = FilePathAccess::kDisabled;
 };
 
 // Expands one `"type": "video"` content item into model inputs. Implemented by
@@ -202,6 +208,8 @@ struct MultimodalPromptProcessingOptions {
   // Expands `"type": "video"` items matched by `config.video_token_regex`.
   // If null, video items are rejected.
   const VideoInputExpander* video_expander = nullptr;
+  // Whether loading media from filesystem paths ("path") is allowed.
+  FilePathAccess file_path_access = FilePathAccess::kDisabled;
 };
 
 // The core generic preprocessing loop.
@@ -239,6 +247,7 @@ absl::StatusOr<std::vector<InputData>> ProcessMultimodalPrompt(
 //   image_params: The parameters for image preprocessing.
 //   visual_token_budget: Optional budget for maximum visual tokens per image.
 //   dry_run: Whether to only dry run the media preprocessing.
+//   file_path_access: Whether loading media from `"path"` is permitted.
 // returns:
 //   A vector of InputData objects representing the preprocessed prompt, or an
 //   error if preprocessing fails or placeholders do not match items.
@@ -250,7 +259,8 @@ absl::StatusOr<std::vector<InputData>> ProcessMultimodalPrompt(
     const MultimodalPromptProcessingConfig& config,
     std::optional<ImagePreprocessParameter> image_params = std::nullopt,
     std::optional<int> visual_token_budget = std::nullopt,
-    bool dry_run = false);
+    bool dry_run = false,
+    FilePathAccess file_path_access = FilePathAccess::kDisabled);
 
 }  // namespace litert::lm
 

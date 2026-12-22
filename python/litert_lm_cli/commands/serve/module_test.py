@@ -15,6 +15,7 @@
 """Unit tests for the LiteRT-LM serve command."""
 
 import contextlib
+import http.client
 import http.server
 import io
 import json
@@ -144,6 +145,7 @@ if "litert_lm_cli" in sys.modules:
   ].model = mock_model_mod
 
 from litert_lm_cli.commands.serve import gemini_handler
+from litert_lm_cli.commands.serve import module as serve_module
 from litert_lm_cli.commands.serve import openai_chat_completions
 from litert_lm_cli.commands.serve import openai_common
 from litert_lm_cli.commands.serve import openai_embeddings
@@ -441,6 +443,9 @@ class ServeTest(parameterized.TestCase):
       )
       self.assertNotIn("finishReason", events[0]["candidates"][0])
       self.assertEqual(events[1]["candidates"][0]["finishReason"], "MAX_TOKENS")
+      self.assertEqual(mock_engine_instance.create_conversation.call_count, 2)
+      for call in mock_engine_instance.create_conversation.call_args_list:
+        self.assertIs(call.kwargs["allow_file_paths"], False)
     finally:
       server.shutdown()
       thread.join()
@@ -1798,6 +1803,9 @@ class ServeTest(parameterized.TestCase):
         self.assertIn("event: response.output_text.delta", raw)
         self.assertIn("event: response.completed", raw)
         self.assertIn("data: [DONE]", raw)
+      self.assertEqual(mock_engine_instance.create_conversation.call_count, 2)
+      for call in mock_engine_instance.create_conversation.call_args_list:
+        self.assertIs(call.kwargs["allow_file_paths"], False)
     finally:
       server.shutdown()
       thread.join()
@@ -2656,11 +2664,14 @@ class ServeTest(parameterized.TestCase):
             "image_url": {"url": "data:image/png;base64,aGVsbG8="},
         })
     )
-    self.assertIsNotNone(
-        openai_embeddings._parse_embedding_content_part(
-            {"type": "image_url", "image_url": {"url": "file:///tmp/test.png"}}
-        )
-    )
+    with self.assertRaises(ValueError):
+      openai_embeddings._parse_embedding_content_part(
+          {"type": "image_url", "image_url": {"url": "file:///tmp/test.png"}}
+      )
+    with self.assertRaises(ValueError):
+      openai_embeddings._parse_embedding_content_part(
+          {"type": "image_url", "image_url": {"url": "/tmp/test.png"}}
+      )
     with self.assertRaises(ValueError):
       openai_embeddings._parse_embedding_content_part(
           {"type": "image_url", "image_url": {"url": "data:image/png,raw"}}
@@ -2675,21 +2686,19 @@ class ServeTest(parameterized.TestCase):
             {"type": "image", "blob": "aGVsbG8="}
         )
     )
-    self.assertIsNotNone(
-        openai_embeddings._parse_embedding_content_part(
-            {"type": "image", "path": "/tmp/a.png"}
-        )
-    )
+    with self.assertRaises(ValueError):
+      openai_embeddings._parse_embedding_content_part(
+          {"type": "image", "path": "/tmp/a.png"}
+      )
     self.assertIsNotNone(
         openai_embeddings._parse_embedding_content_part(
             {"type": "audio", "blob": "aGVsbG8="}
         )
     )
-    self.assertIsNotNone(
-        openai_embeddings._parse_embedding_content_part(
-            {"type": "audio", "path": "/tmp/a.wav"}
-        )
-    )
+    with self.assertRaises(ValueError):
+      openai_embeddings._parse_embedding_content_part(
+          {"type": "audio", "path": "/tmp/a.wav"}
+      )
     with self.assertRaises(ValueError):
       openai_embeddings._parse_embedding_content_part({"type": "unknown"})
     with self.assertRaises(ValueError):
@@ -2736,10 +2745,6 @@ class ServeTest(parameterized.TestCase):
                 "image_url": {"url": "data:image/png;base64,aGVsbG8="},
             },
             {
-                "type": "image_url",
-                "image_url": {"url": "file:///tmp/test.png"},
-            },
-            {
                 "type": "input_audio",
                 "input_audio": {"data": "aGVsbG8="},
             },
@@ -2747,17 +2752,61 @@ class ServeTest(parameterized.TestCase):
         ],
     }
     translated_user = openai_common.translate_openai_message(multimodal_msg)
-    self.assertLen(translated_user["content"], 6)
+    self.assertLen(translated_user["content"], 5)
     self.assertEqual(
         translated_user["content"][2], {"type": "image", "blob": "aGVsbG8="}
     )
     self.assertEqual(
-        translated_user["content"][3],
-        {"type": "image", "path": "/tmp/test.png"},
+        translated_user["content"][3], {"type": "audio", "blob": "aGVsbG8="}
     )
-    self.assertEqual(
-        translated_user["content"][4], {"type": "audio", "blob": "aGVsbG8="}
-    )
+
+    for bad_msg in (
+        {
+            "role": "user",
+            "content": [{
+                "type": "image_url",
+                "image_url": {"url": "file:///tmp/test.png"},
+            }],
+        },
+        {
+            "role": "user",
+            "content": [{
+                "type": "image_url",
+                "image_url": {"url": "/etc/passwd"},
+            }],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "image", "path": "/etc/passwd"}],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "audio", "path": "/etc/passwd"}],
+        },
+        {
+            "role": "user",
+            "content": [{
+                "type": "video",
+                "frames": [{"path": "/etc/passwd"}],
+            }],
+        },
+        {
+            "role": "user",
+            "content": {"type": "image", "path": "/etc/passwd"},
+        },
+        {
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "call_1",
+                "function": {"name": "search", "arguments": "{}"},
+            }],
+            "content": [{"type": "image", "path": "/etc/passwd"}],
+        },
+    ):
+      with self.assertRaises(
+          ValueError, msg=f"Expected ValueError for {bad_msg}"
+      ):
+        openai_common.translate_openai_message(bad_msg)
 
     with self.assertRaises(ValueError):
       openai_common.translate_openai_message({
@@ -5040,6 +5089,597 @@ class ServeTest(parameterized.TestCase):
       server.close_conversation()
       server.shutdown()
       thread.join()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="chat_completions_image_path",
+          endpoint="/v1/chat/completions",
+          payload={
+              "model": "gemma3-1b",
+              "messages": [{
+                  "role": "user",
+                  "content": [{"type": "image", "path": "/etc/passwd"}],
+              }],
+          },
+      ),
+      dict(
+          testcase_name="chat_completions_file_url",
+          endpoint="/v1/chat/completions",
+          payload={
+              "model": "gemma3-1b",
+              "messages": [{
+                  "role": "user",
+                  "content": [{
+                      "type": "image_url",
+                      "image_url": {"url": "file:///etc/passwd"},
+                  }],
+              }],
+          },
+      ),
+      dict(
+          testcase_name="chat_completions_dict_content_path",
+          endpoint="/v1/chat/completions",
+          payload={
+              "model": "gemma3-1b",
+              "messages": [{
+                  "role": "user",
+                  "content": {"type": "image", "path": "/etc/passwd"},
+              }],
+          },
+      ),
+      dict(
+          testcase_name="responses_image_path",
+          endpoint="/v1/responses",
+          payload={
+              "model": "gemma3-1b",
+              "input": {
+                  "role": "user",
+                  "content": [{"type": "image", "path": "/etc/passwd"}],
+              },
+          },
+      ),
+      dict(
+          testcase_name="embeddings_image_path",
+          endpoint="/v1/embeddings",
+          payload={
+              "model": "embedding-gemma",
+              "input": {"type": "image", "path": "/etc/passwd"},
+          },
+      ),
+      dict(
+          testcase_name="embeddings_file_url",
+          endpoint="/v1/embeddings",
+          payload={
+              "model": "embedding-gemma",
+              "input": {
+                  "type": "image_url",
+                  "image_url": {"url": "file:///etc/passwd"},
+              },
+          },
+      ),
+  )
+  def test_openai_endpoints_reject_local_file_paths(self, endpoint, payload):
+    mock_engine_instance = mock.create_autospec(
+        interfaces.AbstractEngine, instance=True
+    )
+    self.enter_context(
+        mock.patch.object(
+            openai_handler.OpenAIHandler,
+            "_get_engine",
+            autospec=True,
+            return_value=mock_engine_instance,
+        )
+    )
+
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+      req = urllib.request.Request(
+          f"http://127.0.0.1:{port}{endpoint}",
+          data=json.dumps(payload).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with self.assertRaises(urllib.error.HTTPError) as cm:
+        urllib.request.urlopen(req)
+      self.assertEqual(cm.exception.code, 400)
+      mock_engine_instance.create_conversation.assert_not_called()
+    finally:
+      server.shutdown()
+      thread.join()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="loopback_ipv4",
+          url="http://127.0.0.1/img.png",
+          addr="127.0.0.1",
+      ),
+      dict(
+          testcase_name="metadata_link_local",
+          url="http://169.254.169.254/latest/meta-data/",
+          addr="169.254.169.254",
+      ),
+      dict(
+          testcase_name="private_ipv4",
+          url="http://10.0.0.1/internal.png",
+          addr="10.0.0.1",
+      ),
+      dict(
+          testcase_name="loopback_ipv6",
+          url="http://[::1]/img.png",
+          addr="::1",
+      ),
+      dict(
+          testcase_name="cgnat_ipv4",
+          url="http://100.64.0.1/img.png",
+          addr="100.64.0.1",
+      ),
+      dict(
+          testcase_name="site_local_ipv6",
+          url="http://[fec0::1]/img.png",
+          addr="fec0::1",
+      ),
+      dict(
+          testcase_name="ipv4_mapped_loopback",
+          url="http://[::ffff:127.0.0.1]/img.png",
+          addr="::ffff:127.0.0.1",
+      ),
+  )
+  def test_download_image_bytes_blocks_non_public_ips(self, url, addr):
+    with mock.patch.object(
+        socket,
+        "getaddrinfo",
+        return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", (addr, 80))],
+    ):
+      with self.assertRaisesRegex(ValueError, "non-public IP"):
+        openai_common.download_image_bytes(url)
+
+  def test_download_image_bytes_enforces_size_limit(self):
+    mock_resp = mock.MagicMock()
+    mock_resp.__enter__.return_value = mock_resp
+    mock_resp.read.return_value = b"x" * 11
+    mock_opener = mock.MagicMock()
+    mock_opener.open.return_value = mock_resp
+    with (
+        mock.patch.object(
+            socket,
+            "getaddrinfo",
+            return_value=[(
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                ("93.184.216.34", 80),
+            )],
+        ),
+        mock.patch.object(
+            urllib.request, "OpenerDirector", return_value=mock_opener
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, "maximum allowed size"):
+        openai_common.download_image_bytes(
+            "http://example.com/big.png", max_bytes=10
+        )
+
+  def test_download_image_bytes_allows_public_ip_within_limit(self):
+    mock_resp = mock.MagicMock()
+    mock_resp.__enter__.return_value = mock_resp
+    mock_resp.read.return_value = b"pngbytes"
+    mock_opener = mock.MagicMock()
+    mock_opener.open.return_value = mock_resp
+    with (
+        mock.patch.object(
+            socket,
+            "getaddrinfo",
+            return_value=[(
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                ("93.184.216.34", 80),
+            )],
+        ),
+        mock.patch.object(
+            urllib.request, "OpenerDirector", return_value=mock_opener
+        ),
+    ):
+      self.assertEqual(
+          openai_common.download_image_bytes("http://example.com/ok.png"),
+          b"pngbytes",
+      )
+
+  def test_serve_create_conversation_disables_file_paths(self):
+    mock_engine_instance = mock.create_autospec(
+        interfaces.AbstractEngine, instance=True
+    )
+    mock_conv = mock.MagicMock()
+    mock_engine_instance.create_conversation.return_value.__enter__.return_value = (
+        mock_conv
+    )
+    with util.get_or_create_server_conversation(
+        server=None,
+        engine=mock_engine_instance,
+        context_messages=[],
+        prompt={"role": "user", "content": "hi"},
+        tools=None,
+        sampler_config=None,
+        thinking_config=None,
+        constrained_decoding_config=None,
+    ):
+      pass
+    mock_engine_instance.create_conversation.assert_called_once()
+    self.assertIs(
+        mock_engine_instance.create_conversation.call_args.kwargs[
+            "allow_file_paths"
+        ],
+        False,
+    )
+
+  def test_download_image_bytes_pinned_http_end_to_end(self):
+    class _ImageHandler(http.server.BaseHTTPRequestHandler):
+
+      def do_GET(self):  # pylint: disable=invalid-name
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.end_headers()
+        self.wfile.write(b"real-png-bytes")
+
+      def log_message(self, format, *args):
+        pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _ImageHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+      with mock.patch.object(
+          socket,
+          "getaddrinfo",
+          return_value=[
+              (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))
+          ],
+      ):
+        data = openai_common.download_image_bytes(
+            f"http://example.com:{port}/img.png", allow_private_ips=True
+        )
+      self.assertEqual(data, b"real-png-bytes")
+    finally:
+      server.shutdown()
+      thread.join()
+
+  def test_pinned_https_connection_uses_pinned_ip_and_sni(self):
+    mock_ctx = mock.MagicMock()
+    mock_sock = mock.MagicMock()
+    mock_wrapped = mock.MagicMock()
+    mock_ctx.wrap_socket.return_value = mock_wrapped
+    conn = openai_common._PinnedHTTPSConnection(
+        "example.com",
+        443,
+        pinned_ip="93.184.216.34",
+        context=mock_ctx,
+    )
+    with mock.patch.object(
+        socket, "create_connection", return_value=mock_sock
+    ) as mock_create:
+      conn.connect()
+    mock_create.assert_called_once_with(("93.184.216.34", 443), mock.ANY, None)
+    mock_ctx.wrap_socket.assert_called_once_with(
+        mock_sock, server_hostname="example.com"
+    )
+    self.assertIs(conn.sock, mock_wrapped)
+
+  def test_pinned_handlers_reject_non_public_ip_on_open(self):
+    with mock.patch.object(
+        socket,
+        "getaddrinfo",
+        return_value=[
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))
+        ],
+    ):
+      http_handler = openai_common._PinnedHTTPHandler(allow_private_ips=False)
+      with self.assertRaisesRegex(ValueError, "non-public IP"):
+        http_handler.http_open(
+            urllib.request.Request("http://metadata.internal/latest")
+        )
+      https_handler = openai_common._PinnedHTTPSHandler(allow_private_ips=False)
+      with self.assertRaisesRegex(ValueError, "non-public IP"):
+        https_handler.https_open(
+            urllib.request.Request("https://metadata.internal/latest")
+        )
+
+  def test_download_image_bytes_rejects_non_http_redirect(self):
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+
+      def do_GET(self):  # pylint: disable=invalid-name
+        self.send_response(302)
+        self.send_header("Location", "ftp://169.254.169.254/latest")
+        self.end_headers()
+
+      def log_message(self, format, *args):
+        pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+      with mock.patch.object(
+          socket,
+          "getaddrinfo",
+          return_value=[
+              (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))
+          ],
+      ) as mock_getaddrinfo:
+        with self.assertRaisesRegex(ValueError, "unsupported URL scheme"):
+          openai_common.download_image_bytes(
+              f"http://example.com:{port}/img.png", allow_private_ips=True
+          )
+      # Only resolved once inside _PinnedHTTPHandler (no redundant pre-check).
+      example_lookups = [
+          c
+          for c in mock_getaddrinfo.call_args_list
+          if c.args[0] == "example.com"
+      ]
+      self.assertLen(example_lookups, 1)
+    finally:
+      server.shutdown()
+      thread.join()
+
+  def test_download_image_bytes_follows_bounded_http_redirect(self):
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+
+      def do_GET(self):  # pylint: disable=invalid-name
+        if self.path == "/redirect":
+          self.send_response(302)
+          self.send_header("Location", "/img.png")
+          self.end_headers()
+        elif self.path == "/img.png":
+          self.send_response(200)
+          self.send_header("Content-Type", "image/png")
+          self.end_headers()
+          self.wfile.write(b"redirected-png-bytes")
+        else:
+          self.send_error(404)
+
+      def log_message(self, format, *args):
+        pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+      with mock.patch.object(
+          socket,
+          "getaddrinfo",
+          return_value=[
+              (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))
+          ],
+      ) as mock_getaddrinfo:
+        data = openai_common.download_image_bytes(
+            f"http://example.com:{port}/redirect", allow_private_ips=True
+        )
+      self.assertEqual(data, b"redirected-png-bytes")
+      example_lookups = [
+          c
+          for c in mock_getaddrinfo.call_args_list
+          if c.args[0] == "example.com"
+      ]
+      self.assertLen(example_lookups, 2)
+    finally:
+      server.shutdown()
+      thread.join()
+
+  def test_download_image_bytes_rejects_redirect_to_non_public_ip(self):
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+
+      def do_GET(self):  # pylint: disable=invalid-name
+        self.send_response(302)
+        self.send_header("Location", "http://metadata.internal/latest")
+        self.end_headers()
+
+      def log_message(self, format, *args):
+        pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+
+      def _fake_getaddrinfo(host, port_arg, *args, **kwargs):
+        del port_arg, args, kwargs
+        if host in ("example.com", "127.0.0.1"):
+          return [
+              (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))
+          ]
+        return [(
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+            6,
+            "",
+            ("169.254.169.254", 80),
+        )]
+
+      orig_is_disallowed = openai_common._is_disallowed_ip
+
+      def _allow_only_loopback_example(ip):
+        if str(ip) == "127.0.0.1":
+          return False
+        return orig_is_disallowed(ip)
+
+      with (
+          mock.patch.object(
+              socket, "getaddrinfo", side_effect=_fake_getaddrinfo
+          ),
+          mock.patch.object(
+              openai_common,
+              "_is_disallowed_ip",
+              side_effect=_allow_only_loopback_example,
+          ),
+      ):
+        with self.assertRaisesRegex(ValueError, "non-public IP"):
+          openai_common.download_image_bytes(
+              f"http://example.com:{port}/redirect", allow_private_ips=False
+          )
+    finally:
+      server.shutdown()
+      thread.join()
+
+  def test_download_image_bytes_rejects_excessive_redirects(self):
+    class _LoopRedirectHandler(http.server.BaseHTTPRequestHandler):
+      counter = 0
+
+      def do_GET(self):  # pylint: disable=invalid-name
+        _LoopRedirectHandler.counter += 1
+        self.send_response(302)
+        self.send_header("Location", f"/hop/{_LoopRedirectHandler.counter}")
+        self.end_headers()
+
+      def log_message(self, format, *args):
+        pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _LoopRedirectHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+      with mock.patch.object(
+          socket,
+          "getaddrinfo",
+          return_value=[
+              (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))
+          ],
+      ):
+        with self.assertRaisesRegex(ValueError, "Too many redirects"):
+          openai_common.download_image_bytes(
+              f"http://example.com:{port}/hop/0", allow_private_ips=True
+          )
+    finally:
+      server.shutdown()
+      thread.join()
+
+  def test_download_image_bytes_respects_allow_private_image_urls_setting(self):
+    self.addCleanup(openai_common.set_allow_private_image_urls, False)
+    with mock.patch.object(
+        socket,
+        "getaddrinfo",
+        return_value=[
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 80))
+        ],
+    ):
+      with self.assertRaisesRegex(ValueError, "non-public IP"):
+        openai_common.download_image_bytes("http://[::1]/img.png")
+
+      openai_common.set_allow_private_image_urls(True)
+      mock_resp = mock.MagicMock()
+      mock_resp.__enter__.return_value = mock_resp
+      mock_resp.read.return_value = b"ok"
+      mock_opener = mock.MagicMock()
+      mock_opener.open.return_value = mock_resp
+      with mock.patch.object(
+          urllib.request, "OpenerDirector", return_value=mock_opener
+      ):
+        self.assertEqual(
+            openai_common.download_image_bytes("http://[::1]/img.png"),
+            b"ok",
+        )
+
+  def test_bounded_redirect_handler_closes_without_reading_body(self):
+    handler = openai_common._BoundedSSRFRedirectHandler()
+    mock_parent = mock.MagicMock()
+    mock_parent.open.return_value = b"final"
+    handler.add_parent(mock_parent)
+    mock_fp = mock.MagicMock()
+    req = urllib.request.Request("http://example.com/start")
+    headers = http.client.HTTPMessage()
+    headers["Location"] = "http://example.com/next"
+    res = handler.http_error_302(req, mock_fp, 302, "Found", headers)
+    self.assertEqual(res, b"final")
+    mock_fp.close.assert_called_once()
+    mock_fp.read.assert_not_called()
+    mock_parent.open.assert_called_once()
+
+  def test_bounded_redirect_handler_closes_fp_on_invalid_location(self):
+    handler = openai_common._BoundedSSRFRedirectHandler()
+    mock_fp = mock.MagicMock()
+    req = urllib.request.Request("http://example.com/start")
+    headers = http.client.HTTPMessage()
+    headers["Location"] = "https:///invalid"
+    with self.assertRaises(ValueError):
+      handler.http_error_302(req, mock_fp, 302, "Found", headers)
+    mock_fp.close.assert_called_once()
+    mock_fp.read.assert_not_called()
+
+  def test_serve_allow_private_image_urls_flag_resets_on_exit(self):
+    self.addCleanup(openai_common.set_allow_private_image_urls, False)
+    seen_during_run = []
+
+    def _fake_run_server(*args, **kwargs):
+      del args, kwargs
+      seen_during_run.append(openai_common._ALLOW_PRIVATE_IMAGE_URLS)
+      raise RuntimeError("stop")
+
+    with mock.patch.object(
+        serve_module, "run_server", side_effect=_fake_run_server
+    ):
+      callback = serve_module.serve.callback
+      self.assertIsNotNone(callback)
+      assert callback is not None
+      with self.assertRaisesRegex(RuntimeError, "stop"):
+        callback(
+            host="127.0.0.1",
+            port=9379,
+            api="openai",
+            cors_origin=(),
+            verbose=False,
+            allow_private_image_urls=True,
+        )
+    self.assertEqual(seen_during_run, [True])
+    self.assertFalse(openai_common._ALLOW_PRIVATE_IMAGE_URLS)
+
+  def test_chat_completions_rejects_loopback_image_url_by_default(self):
+    mock_engine_instance = mock.create_autospec(
+        interfaces.AbstractEngine, instance=True
+    )
+    self.enter_context(
+        mock.patch.object(
+            openai_handler.OpenAIHandler,
+            "_get_engine",
+            autospec=True,
+            return_value=mock_engine_instance,
+        )
+    )
+    server = util.LiteRTLMServer(("127.0.0.1", 0), openai_handler.OpenAIHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+      payload = {
+          "model": "gemma3-1b",
+          "messages": [{
+              "role": "user",
+              "content": [{
+                  "type": "image_url",
+                  "image_url": {"url": "http://[::1]:12345/img.png"},
+              }],
+          }],
+      }
+      req = urllib.request.Request(
+          f"http://127.0.0.1:{port}/v1/chat/completions",
+          data=json.dumps(payload).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with self.assertRaises(urllib.error.HTTPError) as cm:
+        urllib.request.urlopen(req)
+      self.assertEqual(cm.exception.code, 400)
+      mock_engine_instance.create_conversation.assert_not_called()
+    finally:
+      server.shutdown()
+      thread.join()
+
 
 if __name__ == "__main__":
   absltest.main()

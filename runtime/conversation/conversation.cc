@@ -440,7 +440,7 @@ absl::StatusOr<ConversationConfig> ConversationConfig::CreateInternal(
     bool return_error_on_max_tokens_reached,
     std::optional<ThinkingConfig> thinking_config, bool stream_tool_calls,
     const std::string& stream_tool_calls_channel_name,
-    std::optional<bool> enable_rewinding) {
+    std::optional<bool> enable_rewinding, bool allow_file_paths) {
   if (preface.has_value()) {
     ABSL_RETURN_IF_ERROR(ValidatePreface(*preface));
   }
@@ -533,7 +533,7 @@ absl::StatusOr<ConversationConfig> ConversationConfig::CreateInternal(
       filter_channel_content_from_kv_cache, wait_for_channel_content_refill,
       return_error_on_parse_failure, return_error_on_max_tokens_reached,
       thinking_config, stream_tool_calls, stream_tool_calls_channel_name,
-      resolved_enable_rewinding);
+      resolved_enable_rewinding, allow_file_paths);
 }
 
 absl::StatusOr<std::string>
