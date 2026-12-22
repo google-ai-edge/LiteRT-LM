@@ -18,12 +18,14 @@
 #include <array>
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "litert/c/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "omni/base/litert_runner.h"
 #include "omni/base/stage.h"
@@ -51,6 +53,8 @@ struct KleinTextEncoderConfig {
   float rope_theta = 1000000.0f;
   // Input buffer indices for each of the 3 text encoder shards.
   std::array<ShardInputIndices, 3> shard_input_indices = {};
+  // Optional signature output tensor names per shard for `--stage_dump_dir`.
+  std::array<std::vector<std::string>, 3> shard_output_names = {};
 };
 
 // Stage 1 for sharded FLUX.2-klein models:
@@ -77,6 +81,15 @@ class KleinTextEncoderStage
       std::array<std::unique_ptr<LiteRtRunner>, 3> shard_runners,
       absl::string_view embed_table_fp16, const Config& config = {});
 
+  // Test-only factory that allows overriding the device-resident buffer type
+  // match predicate (defaults to `kNvidiaCudaTensorBufferType` in `Create`).
+  static absl::StatusOr<std::unique_ptr<KleinTextEncoderStage>>
+  CreateForTesting(Stage<Text2ImagePrompt>* absl_nonnull prompt_source,
+                   std::unique_ptr<support::Tokenizer> absl_nonnull tokenizer,
+                   std::array<std::unique_ptr<LiteRtRunner>, 3> shard_runners,
+                   absl::string_view embed_table_fp16, const Config& config,
+                   LiteRtTensorBufferType device_resident_buffer_type);
+
   ~KleinTextEncoderStage() override = default;
 
  protected:
@@ -85,6 +98,11 @@ class KleinTextEncoderStage
   absl::Status ScheduleInternal() override;
 
  private:
+  struct DeviceResidentLinks {
+    std::array<bool, 3> mask_shared_with_shard0 = {false, false, false};
+    std::array<bool, 3> hidden_linked_from_prev = {false, false, false};
+  };
+
   KleinTextEncoderStage(
       Stage<Text2ImagePrompt>* absl_nonnull prompt_source,
       std::unique_ptr<support::Tokenizer> absl_nonnull tokenizer,
@@ -92,7 +110,7 @@ class KleinTextEncoderStage
       std::array<std::vector<TensorBuffer>, 3> shard_input_buffers,
       std::array<std::vector<TensorBuffer>, 3> shard_output_buffers,
       absl::string_view embed_table_fp16, Config config, int hidden_dim,
-      int num_heads);
+      int num_heads, DeviceResidentLinks device_links);
 
   Stage<Text2ImagePrompt>& prompt_source_;
   const std::unique_ptr<support::Tokenizer> absl_nonnull tokenizer_;
@@ -103,6 +121,7 @@ class KleinTextEncoderStage
   const Config config_;
   const int hidden_dim_;
   const int num_heads_;
+  const DeviceResidentLinks device_links_;
 };
 
 }  // namespace litert::omni::text2image
