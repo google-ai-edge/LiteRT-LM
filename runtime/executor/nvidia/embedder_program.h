@@ -72,6 +72,11 @@ class EmbedderIntegerProgram {
   // The elements of the output.
   size_t num_outputs() const { return num_outputs_; }
 
+  // The integers that the operators compare and compute with: the elements
+  // of their INT32 constants of at most 64 elements, each once, in increasing
+  // order. Inputs next to them are where the output is most likely to change.
+  const std::vector<int32_t>& constants() const { return constants_; }
+
   // Computes the output for `inputs`, the elements of the subgraph's inputs
   // one input after the other (a BOOL as 0 or 1). `output` gets the elements
   // of the output (a BOOL as 0 or 1).
@@ -146,6 +151,7 @@ class EmbedderIntegerProgram {
   std::vector<int32_t> values_;
   std::vector<uint32_t> indices_;
   std::vector<Instruction> instructions_;
+  std::vector<int32_t> constants_;
 };
 
 // An embedder: integer operators from the token ids to row ids, the lookup
@@ -186,6 +192,12 @@ class EmbedderProgram {
   // The rows that it looks up for one input, and the rows of the table.
   size_t num_rows() const { return ids_.num_outputs(); }
   int32_t table_rows() const { return table_rows_; }
+
+  // The integers that the operators before the lookup compare and compute
+  // with: see `EmbedderIntegerProgram::constants()`.
+  const std::vector<int32_t>& integer_constants() const {
+    return ids_.constants();
+  }
 
   // Computes the output of the embedder for `tokens` into `output`.
   //

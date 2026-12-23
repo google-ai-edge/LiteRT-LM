@@ -47,6 +47,8 @@ namespace {
 // More integers than the operators of any embedder compute: a bound on what
 // a graph can ask the program to hold. (A table is not held, and has none.)
 constexpr size_t kMaxValues = size_t{1} << 24;
+// The constants of at most this many elements are listed by `constants()`.
+constexpr size_t kMaxListedConstantElements = 64;
 
 // More parameters than an operator has.
 constexpr size_t kMaxParameters = 64;
@@ -491,6 +493,13 @@ class EmbedderIntegerProgramBuilder {
       }
     } else {
       std::memcpy(values, bytes.data(), bytes.size());
+      if (info.size <= kMaxListedConstantElements) {
+        std::vector<int32_t>& constants = program_.constants_;
+        constants.insert(constants.end(), values, values + info.size);
+        std::sort(constants.begin(), constants.end());
+        constants.erase(std::unique(constants.begin(), constants.end()),
+                        constants.end());
+      }
     }
     return &values_
                 .emplace(tensor, Value{.offset = offset,

@@ -36,6 +36,7 @@
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/llm_litert_compiled_model_executor.h"
 #include "runtime/executor/nvidia/executor_internals.h"
+#include "runtime/executor/nvidia/fast_embeddings.h"
 #include "runtime/executor/nvidia/prefill_digest.h"
 
 namespace litert::lm::nvidia {
@@ -78,13 +79,17 @@ size_t NumTokens(const ExecutorInputs& inputs) {
 PrefillHostOptions PrefillHostOptions::FromEnvironment() {
   return PrefillHostOptions{
       .digest = IsOn("LITERT_NVIDIA_PREFILL_DIGEST"),
+      .fast_embeddings = IsOn("LITERT_NVIDIA_FAST_EMBEDDINGS"),
   };
 }
 
 absl::StatusOr<std::unique_ptr<PrefillHost>> PrefillHost::Create(
     const PrefillHostOptions& options,
-    LlmLiteRtCompiledModelExecutorBase& executor,
-    ModelResources& /*resources*/) {
+    LlmLiteRtCompiledModelExecutorBase& executor, ModelResources& resources) {
+  if (options.fast_embeddings) {
+    // An embedder that keeps its stock lookup is logged there.
+    ApplyFastEmbeddings(executor, resources);
+  }
   const ModelSignatures& signatures =
       ExecutorInternals::prefill_signatures(executor);
   return absl::WrapUnique(new PrefillHost(

@@ -161,12 +161,17 @@ class EmbedderGraph {
   // blocks are written as the shape [1, block] or, with `block_size_only`, as
   // the block size alone, which is the older form.
   // With `with_zero_points` the table also has zero points, all of them 0.
+  // With `external` the model does not hold the values and the scales: they
+  // are in `ExternalBytes()`, as in a section of the model's file.
   int Table(int32_t rows, int32_t columns, int bits, int32_t block,
             const std::vector<uint8_t>& values,
             const std::vector<uint16_t>& scales, bool block_size_only = false,
-            bool with_zero_points = false) {
-    const int scales_tensor = Tensor(
-        {rows, columns / block}, tflite::TensorType_FLOAT16, BytesOf(scales));
+            bool with_zero_points = false, bool external = false) {
+    const int scales_tensor =
+        external ? ExternalTensor({rows, columns / block},
+                                  tflite::TensorType_FLOAT16, BytesOf(scales))
+                 : Tensor({rows, columns / block}, tflite::TensorType_FLOAT16,
+                          BytesOf(scales));
     const int zero_points =
         with_zero_points
             ? Tensor({rows, columns / block}, tflite::TensorType_INT8,
@@ -183,10 +188,19 @@ class EmbedderGraph {
     const auto quantization = tflite::CreateQuantizationParameters(
         builder_, 0, 0, 0, 0, tflite::QuantizationDetails_BlockwiseQuantization,
         blockwise.Union(), 0);
-    return Tensor({rows, columns},
-                  bits == 4 ? tflite::TensorType_INT4 : tflite::TensorType_INT2,
-                  values, quantization);
+    const tflite::TensorType type =
+        bits == 4 ? tflite::TensorType_INT4 : tflite::TensorType_INT2;
+    return external
+               ? ExternalTensor({rows, columns}, type, values, quantization)
+               : Tensor({rows, columns}, type, values, quantization);
   }
+
+  // The bytes of the constants that the model keeps out of its own bytes, one
+  // after the other: the section of the model's file for its weights.
+  const std::vector<uint8_t>& ExternalBytes() const { return external_bytes_; }
+
+  // The name of the group of those constants: that of a model's own weights.
+  static constexpr char kExternalGroup[] = "tflite_weights";
 
   // The lookup of the rows `ids` of `table`: FLOAT32 of `shape`.
   int Lookup(int ids, int table, Shape shape) {
@@ -216,7 +230,13 @@ class EmbedderGraph {
         builder_, /*version=*/3, builder_.CreateVector(opcodes_),
         builder_.CreateVector({subgraph}), builder_.CreateString("test"),
         builder_.CreateVector(buffers_), /*metadata_buffer=*/0, /*metadata=*/0,
-        builder_.CreateVector({signature}));
+        builder_.CreateVector({signature}),
+        external_buffers_.empty()
+            ? 0
+            : builder_.CreateVector({tflite::CreateExternalBufferGroup(
+                  builder_, builder_.CreateString(kExternalGroup))}),
+        external_buffers_.empty() ? 0
+                                  : builder_.CreateVector(external_buffers_));
     tflite::FinishModelBuffer(builder_, model);
     return std::vector<uint8_t>(
         builder_.GetBufferPointer(),
@@ -251,6 +271,26 @@ class EmbedderGraph {
     return index;
   }
 
+  // A constant whose bytes are appended to `external_bytes_`, at a multiple
+  // of 64 bytes, which is how LiteRT wants the memory of a tensor aligned.
+  int ExternalTensor(
+      Shape shape, tflite::TensorType type, const std::vector<uint8_t>& bytes,
+      flatbuffers::Offset<tflite::QuantizationParameters> quantization = 0) {
+    external_bytes_.resize((external_bytes_.size() + 63) / 64 * 64);
+    const uint32_t id = static_cast<uint32_t>(external_buffers_.size()) + 1;
+    external_buffers_.push_back(tflite::CreateExternalBuffer(
+        builder_, id, /*group=*/0, /*offset=*/external_bytes_.size(),
+        /*length=*/bytes.size()));
+    external_bytes_.insert(external_bytes_.end(), bytes.begin(), bytes.end());
+    const int index = static_cast<int>(tensors_.size());
+    tensors_.push_back(tflite::CreateTensor(
+        builder_, builder_.CreateVector(shape), type, /*buffer=*/0,
+        builder_.CreateString(NameOf(index)), quantization,
+        /*is_variable=*/false, /*sparsity=*/0, /*shape_signature=*/0,
+        /*has_rank=*/false, /*variant_tensors=*/0, id));
+    return index;
+  }
+
   int Op(tflite::BuiltinOperator code, std::vector<int> inputs, Shape shape,
          tflite::TensorType type,
          tflite::BuiltinOptions options_type = tflite::BuiltinOptions_NONE,
@@ -276,6 +316,8 @@ class EmbedderGraph {
   std::vector<flatbuffers::Offset<tflite::Operator>> ops_;
   std::vector<flatbuffers::Offset<tflite::OperatorCode>> opcodes_;
   std::vector<int32_t> inputs_;
+  std::vector<flatbuffers::Offset<tflite::ExternalBuffer>> external_buffers_;
+  std::vector<uint8_t> external_bytes_;
 };
 
 // A table for the tiny embedders below: values and scales that differ from
@@ -286,6 +328,10 @@ struct TinyTable {
   int32_t columns = 8;
   int32_t block = 4;
   int bits = 4;
+  // Scales of 1 to 4 only, for embeddings that are small integers.
+  bool small_integers = false;
+  // The blocks as a block size alone, the older notation.
+  bool older_notation = false;
 
   std::vector<uint8_t> Values() const {
     std::vector<uint8_t> values(static_cast<size_t>(rows) * columns * bits / 8);
@@ -304,7 +350,11 @@ struct TinyTable {
     for (uint16_t& scale : scales) {
       state = state * 1664525u + 1013904223u;
       scale = static_cast<uint16_t>(state >> 16);
-      if ((scale & 0x7c00) == 0x7c00) {
+      if (small_integers) {
+        // 1, 2, 3 and 4 as FLOAT16.
+        constexpr uint16_t kIntegers[] = {0x3c00, 0x4000, 0x4200, 0x4400};
+        scale = kIntegers[scale & 3];
+      } else if ((scale & 0x7c00) == 0x7c00) {
         scale &= 0xbfff;  // Not an infinity or a NaN.
       }
     }
@@ -313,7 +363,7 @@ struct TinyTable {
 
   int AddTo(EmbedderGraph& graph, bool block_size_only = false) const {
     return graph.Table(rows, columns, bits, block, Values(), Scales(),
-                       block_size_only);
+                       block_size_only || older_notation);
   }
 };
 
@@ -326,13 +376,18 @@ struct TinyWindowedEmbedder {
   bool output_row_ids = false;
   // Adds an operator that the embedder program does not know.
   bool with_unknown_operator = false;
+  // If positive, the ids from this bound count as the ids from 0 again.
+  int32_t remap_bound = 0;
+  // If not negative, an id that moves the rows of every window that has it.
+  int32_t special_id = -1;
 };
 
 // A tiny embedder of the structure of the per-layer embedders: from a window
 // of three token ids, [1, 3], with integer operators of every kind that
 // those have, `layers` row ids; their rows of a table; and a reshape, to
 // FLOAT32 [1, 1, layers, columns]. Negative ids (padding is -1) count as 0,
-// and padding changes the rows.
+// and padding changes the rows. Two options make it treat some ids apart, as
+// embedders do: a bound from which ids are remapped, and a special id.
 inline std::vector<uint8_t> BuildTinyWindowedEmbedder(
     const TinyWindowedEmbedder& embedder = {}) {
   constexpr auto kBool = tflite::TensorType_BOOL;
@@ -347,8 +402,28 @@ inline std::vector<uint8_t> BuildTinyWindowedEmbedder(
       graph.Plain(tflite::BuiltinOperator_EQUAL,
                   {tokens, graph.Int32s({}, {-1})}, {1, 3}, kBool);
   // The tokens without the negative ids, and how many of them are padding.
-  const int clean = graph.Reshape(
+  int clean = graph.Reshape(
       graph.Select(/*broadcasts=*/true, negative, zero, tokens, {1, 3}), {3});
+  if (embedder.remap_bound > 0) {
+    const int bound = graph.Int32s({}, {embedder.remap_bound});
+    clean = graph.Select(
+        /*broadcasts=*/false,
+        graph.Plain(tflite::BuiltinOperator_LESS, {clean, bound}, {3}, kBool),
+        clean, graph.Arithmetic(tflite::BuiltinOperator_SUB, clean, bound, {3}),
+        {3});
+  }
+  // How many tokens of the window are the special id.
+  int num_special = -1;
+  if (embedder.special_id >= 0) {
+    num_special = graph.Sum(
+        graph.Select(
+            /*broadcasts=*/true,
+            graph.Plain(tflite::BuiltinOperator_EQUAL,
+                        {tokens, graph.Int32s({}, {embedder.special_id})},
+                        {1, 3}, kBool),
+            one, zero, {1, 3}),
+        graph.Int32s({2}, {0, 1}), /*keep_dims=*/false, {});
+  }
   const int num_padding =
       graph.Sum(graph.Select(/*broadcasts=*/true, padding, one, zero, {1, 3}),
                 graph.Int32s({2}, {0, 1}), /*keep_dims=*/false, {});
@@ -405,6 +480,13 @@ inline std::vector<uint8_t> BuildTinyWindowedEmbedder(
         graph.Arithmetic(tflite::BuiltinOperator_MUL, num_padding,
                          graph.Int32s({}, {13 + layer}), {}),
         {1});
+    if (num_special >= 0) {
+      sum = graph.Arithmetic(
+          tflite::BuiltinOperator_ADD, sum,
+          graph.Arithmetic(tflite::BuiltinOperator_MUL, num_special,
+                           graph.Int32s({}, {29 + layer}), {}),
+          {1});
+    }
     sum = graph.Select(
         /*broadcasts=*/false, ends_differ, sum,
         graph.Arithmetic(tflite::BuiltinOperator_ADD, sum, one, {1}), {1});

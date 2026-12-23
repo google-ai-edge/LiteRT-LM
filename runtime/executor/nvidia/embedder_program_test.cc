@@ -1307,6 +1307,56 @@ TEST(EmbedderProgramTest, ComputesATinyWindowedEmbedder) {
       windows);
 }
 
+TEST(EmbedderProgramTest, ComputesTheIdsAtTheEdgesOfWhatAnEmbedderTreatsApart) {
+  // An embedder that remaps the ids from 40 and for which the id 50 is
+  // special, over ids up to 63: every window of padding, another negative id,
+  // the first ids, the bound, the special id and the largest id, each with
+  // its neighbours.
+  const std::vector<int> ids = {-2, -1, 0, 1, 39, 40, 41, 49, 50, 51, 62, 63};
+  std::vector<std::vector<int>> windows;
+  for (const int a : ids) {
+    for (const int b : ids) {
+      for (const int c : ids) {
+        windows.push_back({a, b, c});
+      }
+    }
+  }
+  const TinyWindowedEmbedder embedder = {.remap_bound = 40, .special_id = 50};
+  ExpectTheStockLookupsEmbeddings(BuildTinyWindowedEmbedder(embedder), windows);
+
+  // The embedder does treat them apart.
+  Interpreter interpreter(BuildTinyWindowedEmbedder(embedder));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<EmbedderProgram> program,
+                       EmbedderProgram::Create(interpreter.model()));
+  const auto row_ids_of = [&](std::vector<int32_t> window) {
+    std::vector<int32_t> row_ids(program->num_rows());
+    EXPECT_TRUE(program->RunRowIds(window, absl::MakeSpan(row_ids)));
+    return row_ids;
+  };
+  EXPECT_EQ(row_ids_of({3, 2, 40}), row_ids_of({3, 2, 0}));
+  EXPECT_EQ(row_ids_of({3, 2, 41}), row_ids_of({3, 2, 1}));
+  EXPECT_NE(row_ids_of({3, 2, 39}), row_ids_of({3, 2, 40}));
+  EXPECT_NE(row_ids_of({3, 2, 50}), row_ids_of({3, 2, 10}));
+}
+
+TEST(EmbedderProgramTest, GivesTheConstantsOfItsIntegerOperators) {
+  Interpreter interpreter(BuildTinyWindowedEmbedder({.table = {.rows = 64},
+                                                     .layers = 1,
+                                                     .remap_bound = 900,
+                                                     .special_id = 1000}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<EmbedderProgram> program,
+                       EmbedderProgram::Create(interpreter.model()));
+  // Each once, in increasing order: among them the padding id, the bound,
+  // the special id and the rows of the table, and not the parameters of an
+  // operator such as the axes of a sum.
+  const std::vector<int32_t>& constants = program->integer_constants();
+  EXPECT_TRUE(std::is_sorted(constants.begin(), constants.end()));
+  EXPECT_EQ(std::adjacent_find(constants.begin(), constants.end()),
+            constants.end());
+  EXPECT_THAT(constants, testing::IsSupersetOf({-1, 0, 1, 64, 900, 1000}));
+  EXPECT_THAT(constants, testing::Not(testing::Contains(2)));
+}
+
 TEST(EmbedderProgramTest, ComputesATinyTextEmbedder) {
   const TinyTable table;
   std::vector<std::vector<int>> tokens;

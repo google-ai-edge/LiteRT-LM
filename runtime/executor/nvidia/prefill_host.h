@@ -45,8 +45,13 @@ struct PrefillHostOptions {
   // computes for every prefill turn (see `PrefillDigest`).
   bool digest = false;
 
+  // LITERT_NVIDIA_FAST_EMBEDDINGS: compute the embeddings of the tokens with
+  // an embedder program in place of the embedders' graphs (see
+  // fast_embeddings.h).
+  bool fast_embeddings = false;
+
   // Whether anything is asked for.
-  bool Any() const { return digest; }
+  bool Any() const { return digest || fast_embeddings; }
 
   static PrefillHostOptions FromEnvironment();
 };
