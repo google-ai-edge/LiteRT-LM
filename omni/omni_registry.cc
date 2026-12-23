@@ -20,12 +20,19 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <system_error>  // NOLINT
 #include <utility>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "absl/base/no_destructor.h"  // from @com_google_absl
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -45,6 +52,7 @@
 #include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/base/model_cache.h"
 #include "omni/base/model_utils.h"
+#include "omni/base/nvidia_npu.h"
 #include "omni/omni_engine.h"
 #include "omni/omni_session.h"
 #include "runtime/components/model_resources.h"
@@ -55,7 +63,9 @@
 #include "runtime/proto/speech2text_metadata.pb.h"
 #include "runtime/proto/text2image_metadata.pb.h"
 #include "runtime/proto/text2speech_metadata.pb.h"
+#include "runtime/util/file_util.h"
 #include "runtime/util/litert_lm_loader.h"
+#include "runtime/util/nvidia_cache_env.h"
 #include "runtime/util/scoped_file.h"
 #include "tflite/delegates/xnnpack/xnnpack_delegate.h"  // from @litert
 
@@ -106,6 +116,191 @@ absl::StatusOr<std::shared_ptr<lm::ModelResources>> OpenLitertLmResources(
   ABSL_ASSIGN_OR_RETURN(auto resources,
                         lm::ModelResourcesLitertLm::Create(std::move(loader)));
   return std::shared_ptr<lm::ModelResources>(std::move(resources));
+}
+
+// Resolves a user-scoped, private cache directory for NVIDIA compiler and
+// runtime caches when neither `model_path` nor `cache_dir` was explicitly
+// specified (avoiding the shared `/tmp/omni_models` default on multi-user
+// POSIX systems).
+std::string ResolveDefaultUserNvidiaCacheDir() {
+#if !defined(_WIN32)
+  std::filesystem::path base;
+  {
+    // Hold `NvidiaEnvMutex()` across both `GetNvidiaEnvValueLocked` and
+    // `std::filesystem::temp_directory_path` (which reads `TMPDIR` via
+    // `std::getenv` on POSIX) so concurrent `setenv`/`unsetenv` cannot race.
+    absl::MutexLock lock(lm::NvidiaEnvMutex());
+    if (const auto xdg = lm::GetNvidiaEnvValueLocked("XDG_CACHE_HOME");
+        xdg.has_value() && !xdg->empty()) {
+      base = std::filesystem::path(*xdg) / "litert_omni";
+    } else if (const auto home = lm::GetNvidiaEnvValueLocked("HOME");
+               home.has_value() && !home->empty()) {
+      base = std::filesystem::path(*home) / ".cache" / "litert_omni";
+    } else {
+      std::error_code ec;
+      std::filesystem::path tmp = std::filesystem::temp_directory_path(ec);
+      if (ec || tmp.empty()) {
+        tmp = "/tmp";
+      }
+      base =
+          tmp / absl::StrCat("litert_omni_", static_cast<uint64_t>(geteuid()));
+    }
+  }
+  const absl::StatusOr<std::filesystem::path> safe_base =
+      lm::EnsureSafeNvidiaCacheDir(base);
+  if (safe_base.ok() && lm::IsDirectoryWritable(safe_base->string())) {
+    return safe_base->string();
+  }
+#endif
+  return "";
+}
+
+// Returns true if `dir` is a safe, private directory for placing implicit
+// NVIDIA caches alongside a model without risking cache poisoning on shared
+// POSIX directories (such as `/tmp` or foreign/group-writable directories).
+bool IsPrivateImplicitNvidiaCacheDir(absl::string_view dir) {
+  if (dir.empty()) {
+    return false;
+  }
+#if defined(_WIN32)
+  return true;
+#else
+  std::string normalized(dir);
+  while (normalized.size() > 1 && normalized.back() == '/') {
+    normalized.pop_back();
+  }
+  struct stat st {};
+  if (lstat(normalized.c_str(), &st) != 0) {
+    return false;
+  }
+  return !S_ISLNK(st.st_mode) && S_ISDIR(st.st_mode) &&
+         st.st_uid == geteuid() && (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+#endif
+}
+
+// Prepares validated NVIDIA cache subdirectories under `base_cache_dir`:
+// `<base_cache_dir>/nvidia/litert` for LiteRT's `CompilationCache` and
+// `<base_cache_dir>/nvidia/{aot,runtime,cuda}` for NVIDIA's compiler, dispatch,
+// and CUDA JIT caches. Returns the validated `kCompilerCacheDir` path, or an
+// empty string when caching is disabled or unsupported on this platform.
+absl::StatusOr<std::string> PrepareNvidiaCacheDirs(
+    absl::string_view base_cache_dir) {
+  if (base_cache_dir.empty() ||
+      !lm::IsNvidiaCachePathSupported(base_cache_dir)) {
+    if (!base_cache_dir.empty()) {
+      ABSL_LOG(INFO) << "NVIDIA's backend keeps no engine cache: on Windows it "
+                        "requires an ASCII-only cache directory, which '"
+                     << base_cache_dir << "' is not.";
+    }
+    ABSL_RETURN_IF_ERROR(SetNvidiaCacheEnvIfUnset(""));
+    return std::string();
+  }
+  const std::filesystem::path litert_cache_dir =
+      std::filesystem::path(std::string(base_cache_dir)) / "nvidia" / "litert";
+  // Validate the LiteRT compilation cache subdirectory first so validation
+  // failures leave managed NVIDIA env vars untouched, and export the
+  // validated absolute path.
+  ABSL_ASSIGN_OR_RETURN(const std::filesystem::path safe_litert_cache_dir,
+                        lm::EnsureSafeNvidiaCacheDir(litert_cache_dir));
+  if (!lm::IsNvidiaCachePathSupported(safe_litert_cache_dir.string())) {
+    ABSL_LOG(INFO) << "NVIDIA's backend keeps no engine cache: on Windows it "
+                      "requires an ASCII-only cache directory, which '"
+                   << safe_litert_cache_dir.string() << "' is not.";
+    ABSL_RETURN_IF_ERROR(SetNvidiaCacheEnvIfUnset(""));
+    return std::string();
+  }
+  ABSL_RETURN_IF_ERROR(SetNvidiaCacheEnvIfUnset(base_cache_dir));
+  return safe_litert_cache_dir.string();
+}
+
+// Resolves the writable compiler cache directory for NVIDIA NPU engines.
+// Unlike `ResolveModelCache`, handles directory-based standalone `.tflite`
+// models without requiring `GetFileCacheIdentifier` and avoids defaulting into
+// shared `/tmp/omni_models`.
+absl::StatusOr<std::string> ResolveNvidiaCompilerCacheDir(
+    absl::string_view model_name, const OmniEngine::Settings& raw_settings,
+    const OmniEngine::Settings& resolved_settings) {
+  if (resolved_settings.cache_dir == kNoCacheDir) {
+    return std::string();
+  }
+  const std::string resolved_litertlm =
+      ResolveLitertLmPath(resolved_settings.model_path);
+  const absl::string_view cache_model_path =
+      resolved_litertlm.empty()
+          ? absl::string_view(resolved_settings.model_path)
+          : absl::string_view(resolved_litertlm);
+
+  std::error_code ec;
+  const bool model_path_is_dir =
+      !cache_model_path.empty() &&
+      std::filesystem::is_directory(std::string(cache_model_path), ec);
+
+  if (!resolved_settings.cache_dir.empty()) {
+    std::string dir = resolved_settings.cache_dir;
+    if (!lm::IsNvidiaCachePathSupported(dir)) {
+      ABSL_LOG(INFO) << "NVIDIA's backend keeps no engine cache: on Windows it "
+                        "requires an ASCII-only cache directory, which '"
+                     << dir << "' is not.";
+      return std::string();
+    }
+    if (!std::filesystem::exists(dir, ec)) {
+      // Create missing explicit cache directories with mode 0700 on POSIX so
+      // subsequent ancestor permission validation succeeds under any umask.
+      (void)lm::EnsureSafeNvidiaCacheDir(dir);
+    }
+    if (!lm::IsDirectoryWritable(dir)) {
+      std::filesystem::path model_dir;
+      if (model_path_is_dir) {
+        model_dir = std::filesystem::path(std::string(cache_model_path));
+      } else if (!cache_model_path.empty()) {
+        model_dir =
+            std::filesystem::path(std::string(cache_model_path)).parent_path();
+        if (model_dir.empty()) {
+          model_dir = ".";
+        }
+      }
+      std::error_code eq_ec;
+      if (!model_dir.empty() &&
+          std::filesystem::equivalent(model_dir, dir, eq_ec)) {
+        ABSL_LOG(WARNING)
+            << "cache_dir " << dir
+            << " is not writable; compiled-model caches disabled.";
+        return std::string();
+      }
+      return absl::PermissionDeniedError(absl::StrCat(
+          "cache_dir is not a writable directory: ", dir,
+          ". Set cache_dir to \":nocache\" to disable compiled-model caches."));
+    }
+    return dir;
+  }
+
+  // Empty `cache_dir`: when caller also omitted `model_path`,
+  // `ResolveEngineSettings` defaulted it under shared `/tmp/omni_models`;
+  // place NVIDIA compiler caches in a user-scoped 0700 directory instead.
+  if (raw_settings.model_path.empty()) {
+    return ResolveDefaultUserNvidiaCacheDir();
+  }
+  std::string implicit_dir;
+  if (model_path_is_dir) {
+    if (lm::IsDirectoryWritable(cache_model_path)) {
+      implicit_dir = std::string(cache_model_path);
+    }
+  } else {
+    ABSL_ASSIGN_OR_RETURN(
+        const ModelCacheConfig resolved_cache,
+        ResolveModelCache(model_name, cache_model_path, /*cache_dir=*/""));
+    implicit_dir = resolved_cache.dir;
+  }
+  if (implicit_dir.empty()) {
+    return std::string();
+  }
+  if (!lm::IsNvidiaCachePathSupported(implicit_dir)) {
+    return std::string();
+  }
+  if (!IsPrivateImplicitNvidiaCacheDir(implicit_dir)) {
+    return ResolveDefaultUserNvidiaCacheDir();
+  }
+  return implicit_dir;
 }
 
 OmniEngine::Settings ResolveEngineSettings(
@@ -598,8 +793,9 @@ OmniRegistry::CreateSessionFactory(
                     metadata, merged_metadata);
 
   // Must outlive `env_options` because `EnvironmentOptions::Option` stores an
-  // unowned `const char*` pointing into `library_dir`.
+  // unowned `const char*` pointing into `library_dir` / `compiler_cache_dir`.
   std::string library_dir;
+  std::string compiler_cache_dir;
   std::vector<EnvironmentOptions::Option> env_options;
   if (resolved_settings.backend == OmniEngine::Settings::Backend::kNpu) {
     library_dir =
@@ -613,6 +809,45 @@ OmniRegistry::CreateSessionFactory(
           {EnvironmentOptions::Tag::kDispatchLibraryDir, library_dir.c_str()});
       env_options.push_back({EnvironmentOptions::Tag::kCompilerPluginLibraryDir,
                              library_dir.c_str()});
+    }
+    if (IsNvidiaNpu(lm::Backend::NPU, library_dir)) {
+      ABSL_ASSIGN_OR_RETURN(
+          std::string base_cache_dir,
+          ResolveNvidiaCompilerCacheDir(resolved_model_name,
+                                        settings_with_defaults,
+                                        resolved_settings));
+      absl::StatusOr<std::string> prepared_cache =
+          PrepareNvidiaCacheDirs(base_cache_dir);
+      if (!prepared_cache.ok()) {
+        if (!resolved_settings.cache_dir.empty()) {
+          return prepared_cache.status();
+        }
+        // Implicit cache_dir (derived from model_path) failed safety validation
+        // (e.g., `<model_dir>/nvidia` is a symlink or owned by another user).
+        // Fall back to a private user-scoped directory, or disable caches if
+        // that is also unavailable, rather than aborting model loading.
+        ABSL_LOG(WARNING)
+            << "Implicit NVIDIA cache directory '" << base_cache_dir
+            << "' failed safety validation (" << prepared_cache.status()
+            << "); falling back to user-scoped cache directory.";
+        const std::string fallback_dir = ResolveDefaultUserNvidiaCacheDir();
+        if (!fallback_dir.empty()) {
+          prepared_cache = PrepareNvidiaCacheDirs(fallback_dir);
+        }
+        if (!prepared_cache.ok()) {
+          ABSL_LOG(WARNING)
+              << "Fallback NVIDIA cache directory unavailable ("
+              << prepared_cache.status()
+              << "); disabling NVIDIA compiled-model caches.";
+          ABSL_RETURN_IF_ERROR(SetNvidiaCacheEnvIfUnset(""));
+          prepared_cache = std::string();
+        }
+      }
+      compiler_cache_dir = std::move(*prepared_cache);
+      if (!compiler_cache_dir.empty()) {
+        env_options.push_back({EnvironmentOptions::Tag::kCompilerCacheDir,
+                               compiler_cache_dir.c_str()});
+      }
     }
   }
   LITERT_ASSIGN_OR_RETURN(Environment env,
