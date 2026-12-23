@@ -176,20 +176,22 @@ public final class Session: @unchecked Sendable {
   /// It can be called several times to add the inputs in chunks before calling `runDecode()` or
   /// `runDecodeStream()`. It returns when the prefill step is done.
   ///
-  /// - Parameter inputs: The inputs to prefill. Must not be empty: the native session rejects
-  ///   empty inputs.
-  /// - Throws: A `LiteRTLMError` if the session is not alive, `inputs` is empty or invalid, or the
-  ///   prefill step fails.
+  /// - Parameter inputs: The inputs to prefill. Must not be empty: the native session rejects empty
+  ///   inputs.
+  /// - Throws: `LiteRTLMError.session(.cancelled)` if it is cancelled with `cancel()`, or another
+  ///   `LiteRTLMError` if the session is not alive, `inputs` is empty or invalid, or the prefill
+  ///   step fails.
   public func runPrefill(_ inputs: [InputData]) async throws {
     guard !inputs.isEmpty else {
       throw LiteRTLMError.session(.invalidInput("inputs must not be empty"))
     }
-    try withOperation { handle in
+    try withBlockingOperation { handle in
       try withCInputData(inputs) { cInputs, count in
         try LiteRTLMError.check(
           litert_lm_session_run_prefill(handle, cInputs, count), "litert_lm_session_run_prefill",
           operationError)
       }
+      try throwIfCancelled()
     }
   }
 
@@ -198,14 +200,17 @@ public final class Session: @unchecked Sendable {
   /// It returns when the decode step is done.
   ///
   /// - Returns: The generated text.
-  /// - Throws: A `LiteRTLMError` if the session is not alive or the decode step fails.
+  /// - Throws: `LiteRTLMError.session(.cancelled)` if it is cancelled with `cancel()`, instead of
+  ///   returning the text generated until then, or another `LiteRTLMError` if the session is not
+  ///   alive or the decode step fails.
   public func runDecode() async throws -> String {
-    return try withOperation { handle in
+    return try withBlockingOperation { handle in
       let responses = try LiteRTLMError.create("litert_lm_session_run_decode", operationError) {
         out in
         litert_lm_session_run_decode(handle, out)
       }
       defer { litert_lm_responses_delete(responses) }
+      try throwIfCancelled()
       return try responseText(responses)
     }
   }
@@ -226,8 +231,8 @@ public final class Session: @unchecked Sendable {
     }
   }
 
-  /// Adds inputs to the session and generates a response, running both the prefill and the
-  /// decode steps.
+  /// Adds inputs to the session and generates a response, running both the prefill and the decode
+  /// steps.
   ///
   /// It returns when the response is generated.
   ///
@@ -236,13 +241,14 @@ public final class Session: @unchecked Sendable {
   ///   only run the decode step on the inputs added by `runPrefill(_:)`, call `runDecode()` or
   ///   `runDecodeStream()` instead.
   /// - Returns: The generated text.
-  /// - Throws: A `LiteRTLMError` if the session is not alive, `inputs` is empty or invalid, or
-  ///   generation fails.
+  /// - Throws: `LiteRTLMError.session(.cancelled)` if it is cancelled with `cancel()`, instead of
+  ///   returning the text generated until then, or another `LiteRTLMError` if the session is not
+  ///   alive, `inputs` is empty or invalid, or generation fails.
   public func generateContent(_ inputs: [InputData]) async throws -> String {
     guard !inputs.isEmpty else {
       throw LiteRTLMError.session(.invalidInput("inputs must not be empty"))
     }
-    return try withOperation { handle in
+    return try withBlockingOperation { handle in
       try withCInputData(inputs) { cInputs, count in
         let responses = try LiteRTLMError.create(
           "litert_lm_session_generate_content", operationError
@@ -250,6 +256,7 @@ public final class Session: @unchecked Sendable {
           litert_lm_session_generate_content(handle, cInputs, count, out)
         }
         defer { litert_lm_responses_delete(responses) }
+        try throwIfCancelled()
         return try responseText(responses)
       }
     }
@@ -297,15 +304,16 @@ public final class Session: @unchecked Sendable {
   ///   - storeTokenLengths: Whether to return the number of tokens of each target text in
   ///     `TextScore.tokenLength`.
   /// - Returns: The scores of the target texts, in the order of `targets`.
-  /// - Throws: A `LiteRTLMError` if the session is not alive, `targets` is empty or invalid, or
-  ///   scoring fails.
+  /// - Throws: `LiteRTLMError.session(.cancelled)` if it is cancelled with `cancel()`, or another
+  ///   `LiteRTLMError` if the session is not alive, `targets` is empty or invalid, or scoring
+  ///   fails.
   public func runTextScoring(
     _ targets: [String], storeTokenLengths: Bool = false
   ) async throws -> [TextScore] {
     guard !targets.isEmpty else {
       throw LiteRTLMError.session(.invalidInput("targets must not be empty"))
     }
-    return try withOperation { handle in
+    return try withBlockingOperation { handle in
       let cTargets = targets.map { strdup($0) }
       defer { cTargets.forEach { free($0) } }
       var cTargetPointers = cTargets.map { $0.map { UnsafePointer($0) } }
@@ -318,20 +326,21 @@ public final class Session: @unchecked Sendable {
         }
       }
       defer { litert_lm_responses_delete(responses) }
+      try throwIfCancelled()
       return try textScores(responses, targets: targets)
     }
   }
 
-  /// Cancels the running operation, e.g. a stream, which then throws
-  /// `LiteRTLMError.session(.cancelled)`.
+  /// Cancels the running operation, a stream or a blocking operation, which then throws
+  /// `LiteRTLMError.session(.cancelled)`, whose `statusCode` is `.cancelled`.
   ///
   /// The session can't be used afterwards (`isAlive` is `false`), because the native session must
   /// not be reused after a cancellation: its operations throw `LiteRTLMError.session(.notAlive)`.
-  /// Clone the session before running an operation that may be cancelled to keep its state.
-  /// Calling it again has no effect.
+  /// Clone the session before running an operation that may be cancelled to keep its state. Calling
+  /// it again has no effect.
   ///
-  /// - Throws: `LiteRTLMError.session(.notAlive)` if the session is closed, or a `LiteRTLMError`
-  ///   if the cancellation request fails.
+  /// - Throws: `LiteRTLMError.session(.notAlive)` if the session is closed, or a `LiteRTLMError` if
+  ///   the cancellation request fails.
   public func cancel() throws {
     stateLock.lock()
     defer { stateLock.unlock() }
@@ -407,6 +416,42 @@ public final class Session: @unchecked Sendable {
     }
     stateLock.unlock()
     return try body(handle)
+  }
+
+  /// Runs the blocking operation `body` with the native session while holding `operationLock`, like
+  /// `withOperation(_:)`. `body` calls `throwIfCancelled()` when its native call returns, before it
+  /// reads the result, so a result that `cancel()` cut short isn't returned.
+  ///
+  /// - Throws: `LiteRTLMError.session(.cancelled)` if the operation was cancelled with `cancel()`
+  ///   while it ran: `body` throws an error with the status code `.cancelled`, or an error without
+  ///   a status code after the cancellation. Other errors of `body`, e.g. native failures with
+  ///   another status code or `.invalidInput`, and the errors of `withOperation(_:)` are thrown as
+  ///   they are.
+  func withBlockingOperation<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+    return try withOperation { handle in
+      do {
+        return try body(handle)
+      } catch let error as LiteRTLMError
+        where error.statusCode == .cancelled || (error.statusCode == nil && isCancelledNow)
+      {
+        throw LiteRTLMError.session(.cancelled)
+      }
+    }
+  }
+
+  /// Throws `LiteRTLMError.session(.cancelled)` if the session was cancelled. Called by the body of
+  /// `withBlockingOperation(_:)`, while it holds `operationLock`, so only a `cancel()` during that
+  /// operation can fail it.
+  func throwIfCancelled() throws {
+    if isCancelledNow {
+      throw LiteRTLMError.session(.cancelled)
+    }
+  }
+
+  private var isCancelledNow: Bool {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return isCancelled
   }
 
   /// Starts a stream with `start`, which calls the native streaming function `functionName` with
@@ -542,7 +587,7 @@ private func sessionStreamCallback(userData: UnsafeMutableRawPointer?, chunk: Op
       nil, "litert_lm_stream_chunk_get_error", makeError
     ) { litert_lm_stream_chunk_get_error(chunk, $0) }
     if let errorMessage {
-      throw streamError(
+      throw sessionStreamError(
         LiteRTLMError.statusCode(ofChunk: chunk), String(cString: errorMessage),
         functionName: context.functionName)
     }
@@ -567,14 +612,12 @@ private func sessionStreamCallback(userData: UnsafeMutableRawPointer?, chunk: Op
 }
 
 /// Returns the error of a stream started by the native function `functionName` whose chunk carries
-/// the status code `code` and the native error message `message`.
-///
-/// The message is the string form of the native status, e.g. "CANCELLED: ..." for a cancelled
-/// stream, which maps to `LiteRTLMError.session(.cancelled)`.
-private func streamError(
+/// the status code `code` and the native error message `message`:
+/// `LiteRTLMError.session(.cancelled)` for a cancelled stream.
+func sessionStreamError(
   _ code: LiteRTLMStatusCode, _ message: String, functionName: String
 ) -> LiteRTLMError {
-  if message.hasPrefix("CANCELLED") {
+  if code == .cancelled {
     return .session(.cancelled)
   }
   return .session(.streamFailed(LiteRTLMError.failureDetails(functionName, code, message)))
