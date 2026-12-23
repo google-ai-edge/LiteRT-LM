@@ -50,6 +50,7 @@
 #include "runtime/executor/mtp_gating_policy.h"
 #include "runtime/executor/nvidia/executor_internals.h"
 #include "runtime/executor/nvidia/positional_drafter.h"
+#include "runtime/executor/nvidia/prefill_host.h"
 #include "runtime/executor/nvidia/speculative_drafter.h"
 #include "runtime/executor/nvidia/speculative_drafter_kind.h"
 #include "runtime/executor/nvidia/state_digest.h"
@@ -150,12 +151,14 @@ SpeculativeDrafterExecutor::Create(std::unique_ptr<OwnedEnvironment> owned_env,
                                    std::unique_ptr<TensorBufferCopier> copier,
                                    const SpeculativeDrafterKind& kind,
                                    ModelResources& resources,
-                                   const LlmExecutorSettings& caller_settings) {
+                                   const LlmExecutorSettings& caller_settings,
+                                   std::unique_ptr<PrefillHost> prefill_host) {
   // Locals die in the reverse order of their declaration on every return
   // below, whereas the order in which parameters die depends on the platform:
   // the stock executor must die before the environment that it lives in.
   std::unique_ptr<OwnedEnvironment> env_owner = std::move(owned_env);
   std::unique_ptr<LlmExecutor> inner_owner = std::move(inner);
+  std::unique_ptr<PrefillHost> host_owner = std::move(prefill_host);
   std::unique_ptr<TensorBufferCopier> copier_owner = std::move(copier);
   auto* base =
       dynamic_cast<LlmLiteRtCompiledModelExecutorBase*>(inner_owner.get());
@@ -179,6 +182,7 @@ SpeculativeDrafterExecutor::Create(std::unique_ptr<OwnedEnvironment> owned_env,
       std::move(env_owner), std::move(inner_owner), base,
       std::move(copier_owner), caller_settings, log_policy_stats,
       state_digest));
+  executor->prefill_host_ = std::move(host_owner);
   const SpeculativeDrafterHost host{
       .env = *env,
       .resources = resources,
@@ -298,6 +302,9 @@ void SpeculativeDrafterExecutor::KeepCallerSettings(
 void SpeculativeDrafterExecutor::OnGraphRunStart(
     absl::string_view signature,
     absl::flat_hash_map<absl::string_view, TensorBuffer>& input_buffers) {
+  if (prefill_host_ != nullptr) {
+    prefill_host_->OnGraphRunStart(signature, input_buffers);
+  }
   if (!absl::StartsWith(signature, kPrefillSignaturePrefix)) {
     return;
   }
@@ -407,7 +414,12 @@ absl::Status SpeculativeDrafterExecutor::Prefill(
                             .current_step == 0);
   starting_prefill_.reset();
   last_prefill_.reset();
-  const absl::Status status = inner_->Prefill(inputs, prefill_params);
+  const absl::Status status =
+      prefill_host_ == nullptr
+          ? inner_->Prefill(inputs, prefill_params)
+          : prefill_host_->RunTurn(inputs, [&] {
+              return inner_->Prefill(inputs, prefill_params);
+            });
   if (!status.ok()) {
     // Nothing of a failed prefill is kept.
     starting_prefill_.reset();

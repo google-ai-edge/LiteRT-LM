@@ -41,6 +41,7 @@
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_litert_compiled_model_executor.h"
 #include "runtime/executor/nvidia/positional_drafter.h"
+#include "runtime/executor/nvidia/prefill_host.h"
 #include "runtime/executor/nvidia/speculative_drafter.h"
 #include "runtime/executor/nvidia/speculative_drafter_kind.h"
 #include "runtime/executor/nvidia/state_digest.h"
@@ -87,6 +88,10 @@ class SpeculativeDrafterExecutor : public LlmExecutor {
   // own it, or null if the caller keeps it alive. `resources` must outlive the
   // executor.
   //
+  // `prefill_host` is the one created for `inner`, if the run asks for
+  // `PrefillHostOptions`: the prefills of `inner` are then run as its turns,
+  // and it sees the inputs of the model runs of `inner` first.
+  //
   // Fails with FailedPrecondition if `inner` is not a stock compiled model
   // executor.
   static absl::StatusOr<std::unique_ptr<SpeculativeDrafterExecutor>> Create(
@@ -94,7 +99,8 @@ class SpeculativeDrafterExecutor : public LlmExecutor {
       std::unique_ptr<LlmExecutor> inner,
       std::unique_ptr<TensorBufferCopier> copier,
       const SpeculativeDrafterKind& kind, ModelResources& resources,
-      const LlmExecutorSettings& caller_settings);
+      const LlmExecutorSettings& caller_settings,
+      std::unique_ptr<PrefillHost> prefill_host = nullptr);
 
   ~SpeculativeDrafterExecutor() override;
 
@@ -336,6 +342,10 @@ class SpeculativeDrafterExecutor : public LlmExecutor {
   // The stock executor of the base model.
   std::unique_ptr<LlmExecutor> inner_owner_;
   LlmLiteRtCompiledModelExecutorBase* inner_;
+
+  // What the run's `PrefillHostOptions` ask of the stock executor's prefill,
+  // or null. Declared after the stock executor, which it refers to.
+  std::unique_ptr<PrefillHost> prefill_host_;
 
   // Copies between the buffers of the base model and of the drafter.
   std::unique_ptr<TensorBufferCopier> copier_;

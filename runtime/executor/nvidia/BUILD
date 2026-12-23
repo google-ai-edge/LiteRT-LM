@@ -50,6 +50,78 @@ cc_library(
 )
 
 cc_library(
+    name = "host_test_util",
+    testonly = True,
+    hdrs = ["host_test_util.h"],
+    deps = [
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/log:log_entry",
+        "@com_google_absl//absl/log:log_sink",
+        "@com_google_absl//absl/log:log_sink_registry",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@litert//litert/cc:litert_macros",
+        "//runtime/components:sampler_params_util",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/executor:llm_executor",
+        "//runtime/executor:llm_executor_io_types",
+        "//runtime/executor:llm_executor_settings",
+        "//runtime/executor:speculative_decoding_mode",
+        "//runtime/executor/nvidia/stateful_mtp:fake_model_test_utils",
+        "//runtime/util:convert_tensor_buffer",
+        "//runtime/util:litert_status_util",
+    ],
+)
+
+cc_test(
+    name = "host_executor_test",
+    srcs = ["host_executor_test.cc"],
+    data = [
+        "//runtime/executor/nvidia/stateful_mtp/testdata:fake_models",
+    ],
+    tags = [
+        "noandroid",
+        "noios",
+        "nomacos",
+        "nowindows",
+    ],
+    deps = [
+        ":host_test_util",
+        ":prefill_host",
+        ":prefill_host_executor",
+        ":speculative_backend",
+        ":speculative_drafter_executor",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/test:matchers",
+        "//runtime/components:model_resources",
+        "//runtime/components:sampler",
+        "//runtime/executor:executor_backend_registry",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/executor:executor_stats",
+        "//runtime/executor:llm_executor",
+        "//runtime/executor:llm_executor_io_types",
+        "//runtime/executor:llm_executor_processed_tokens",
+        "//runtime/executor:llm_executor_settings",
+        "//runtime/executor:llm_litert_compiled_model_executor",
+        "//runtime/executor:llm_litert_compiled_model_executor_factory",
+        "//runtime/executor:run_options",
+        "//runtime/executor:speculative_decoding_mode",
+        "//runtime/executor/nvidia/stateful_mtp:fake_model_test_utils",
+        "//runtime/proto:sampler_params_cc_proto",
+        "//runtime/util:test_utils",
+    ],
+)
+
+cc_library(
     name = "nvidia_tensor_buffer_copier",
     srcs = ["nvidia_tensor_buffer_copier.cc"],
     hdrs = ["nvidia_tensor_buffer_copier.h"],
@@ -93,6 +165,101 @@ cc_test(
 )
 
 cc_library(
+    name = "prefill_digest",
+    srcs = ["prefill_digest.cc"],
+    hdrs = ["prefill_digest.h"],
+    deps = [
+        "@com_google_absl//absl/crc:crc32c",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_test(
+    name = "prefill_digest_test",
+    srcs = ["prefill_digest_test.cc"],
+    data = [
+        "//runtime/executor/nvidia/stateful_mtp/testdata:fake_models",
+    ],
+    tags = [
+        "noandroid",
+        "noios",
+        "nomacos",
+        "nowindows",
+    ],
+    deps = [
+        ":host_test_util",
+        ":prefill_digest",
+        ":prefill_host_executor",
+        ":speculative_backend",
+        ":speculative_drafter_executor",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/strings:string_view",
+        "//runtime/executor:executor_backend_registry",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/executor:llm_executor",
+        "//runtime/executor:speculative_decoding_mode",
+        "//runtime/executor/nvidia/stateful_mtp:fake_model_test_utils",
+        "//runtime/util:test_utils",
+    ],
+)
+
+cc_library(
+    name = "prefill_host",
+    srcs = ["prefill_host.cc"],
+    hdrs = ["prefill_host.h"],
+    deps = [
+        ":executor_internals",
+        ":prefill_digest",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "//runtime/components:model_resources",
+        "//runtime/executor:litert_compiled_model_executor_utils",
+        "//runtime/executor:llm_executor_io_types",
+        "//runtime/executor:llm_litert_compiled_model_executor",
+    ],
+)
+
+cc_library(
+    name = "prefill_host_executor",
+    srcs = ["prefill_host_executor.cc"],
+    hdrs = ["prefill_host_executor.h"],
+    deps = [
+        ":prefill_host",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "//runtime/components:model_resources",
+        "//runtime/engine:engine_settings",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/executor:executor_stats",
+        "//runtime/executor:llm_executor",
+        "//runtime/executor:llm_executor_io_types",
+        "//runtime/executor:llm_executor_processed_tokens",
+        "//runtime/executor:llm_executor_settings",
+        "//runtime/executor:llm_litert_compiled_model_executor",
+        "//runtime/executor:llm_litert_compiled_model_executor_factory",
+        "//runtime/executor:run_options",
+        "//runtime/util:litert_util",
+    ],
+)
+
+cc_library(
     name = "scripted_drafter",
     testonly = True,
     hdrs = ["scripted_drafter.h"],
@@ -131,6 +298,8 @@ cc_library(
     visibility = ["//runtime/engine:__pkg__"],
     deps = [
         ":nvidia_tensor_buffer_copier",
+        ":prefill_host",
+        ":prefill_host_executor",
         ":speculative_drafter_executor",
         ":speculative_drafter_kind",
         ":tensor_buffer_copier",
@@ -152,6 +321,7 @@ cc_library(
         "//runtime/executor:litert_compiled_model_executor_utils",
         "//runtime/executor:llm_executor",
         "//runtime/executor:llm_executor_settings",
+        "//runtime/executor:llm_litert_compiled_model_executor",
         "//runtime/executor:llm_litert_compiled_model_executor_factory",
         "//runtime/executor:nvidia_mtp_drafter_support",
         "//runtime/executor:speculative_decoding_mode",
@@ -246,6 +416,7 @@ cc_library(
     deps = [
         ":executor_internals",
         ":positional_drafter",
+        ":prefill_host",
         ":speculative_drafter",
         ":speculative_drafter_kind",
         ":state_digest",
