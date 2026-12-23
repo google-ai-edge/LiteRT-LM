@@ -14,6 +14,7 @@
 
 #include "omni/text2image/flux3/flux3_denoiser_stage.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>  // NOLINT
@@ -807,6 +808,274 @@ TEST(Flux3DenoiserStageTest,
     EXPECT_FLOAT_EQ(seen_enc[0], 12.5f);
     EXPECT_FALSE(handover->IsInUse());
   }
+}
+
+TEST(Flux3DenoiserStageTest,
+     CachesStaticWindowMasksOnHitAndUpdatesOnWindowChange) {
+  auto env_or = Environment::Create({});
+  ASSERT_TRUE(env_or.HasValue());
+  const Environment& env = *env_or;
+
+  constexpr int kImgSize = 32;
+  constexpr int kGrid = kImgSize / 16;
+  constexpr int kImgTokens = kGrid * kGrid;
+  constexpr int kTextWindow = 16;
+  constexpr int kJointTokens = kTextWindow + kImgTokens;
+  constexpr int kDitDim = 8;
+  constexpr int kPromptDim = 16;
+  constexpr int kPackedCh = 128;
+  constexpr int kRopeDim = 16;
+
+  FakeTextEncoderSource te_source;
+  Flux3DenoiserStage::Runners runners;
+  int prompt_idx = 0;
+  std::vector<std::vector<float>> seen_txt_masks;
+  std::vector<std::vector<float>> seen_joint_masks;
+
+  // dit_initial
+  {
+    auto r = std::make_unique<MockLiteRtRunner>();
+    EXPECT_CALL(*r, CreateInputBuffers(absl::string_view("")))
+        .WillOnce([&](absl::string_view)
+                      -> absl::StatusOr<std::vector<TensorBuffer>> {
+          std::vector<TensorBuffer> bufs;
+          bufs.push_back(MakeHostFloatBuffer(env, {1, kImgTokens, kPackedCh}));
+          bufs.push_back(
+              MakeHostFloatBuffer(env, {1, kTextWindow, kPromptDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1}));
+          return bufs;
+        });
+    EXPECT_CALL(*r, CreateOutputBuffers(absl::string_view("")))
+        .WillOnce([&](absl::string_view)
+                      -> absl::StatusOr<std::vector<TensorBuffer>> {
+          std::vector<TensorBuffer> bufs;
+          bufs.push_back(MakeHostFloatBuffer(env, {1, kImgTokens, kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, kTextWindow, kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, 1, 3 * kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, 1, 3 * kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, 1, 3 * kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, 1, 3 * kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, 1, kDitDim}));
+          return bufs;
+        });
+    EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+        .Times(3)
+        .WillRepeatedly([&](absl::string_view, absl::Span<const TensorBuffer>,
+                            absl::Span<const TensorBuffer> outs) {
+          std::vector<float> img_out(static_cast<size_t>(kImgTokens) * kDitDim,
+                                     2.0f);
+          EXPECT_TRUE(const_cast<TensorBuffer&>(outs[0])
+                          .Write<float>(absl::MakeConstSpan(img_out))
+                          .HasValue());
+          return absl::OkStatus();
+        });
+    runners.initial = std::move(r);
+  }
+
+  // 1 txt_mode runner: inspects txt_mask and plants a sentinel after prompt 0
+  // to verify prompt 1 (same natural_window) skips rewriting while prompt 2
+  // (different natural_window) overwrites it.
+  {
+    auto r = std::make_unique<MockLiteRtRunner>();
+    EXPECT_CALL(*r, CreateInputBuffers(absl::string_view("")))
+        .WillOnce([&](absl::string_view)
+                      -> absl::StatusOr<std::vector<TensorBuffer>> {
+          std::vector<TensorBuffer> bufs;
+          bufs.push_back(MakeHostFloatBuffer(env, {1, kTextWindow, kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, 1, 3 * kDitDim}));
+          bufs.push_back(
+              MakeHostFloatBuffer(env, {1, kTextWindow, 1, kRopeDim}));
+          bufs.push_back(
+              MakeHostFloatBuffer(env, {1, kTextWindow, 1, kRopeDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, 1, 1, kTextWindow}));
+          return bufs;
+        });
+    EXPECT_CALL(*r, CreateOutputBuffers(absl::string_view("")))
+        .WillOnce([&](absl::string_view)
+                      -> absl::StatusOr<std::vector<TensorBuffer>> {
+          std::vector<TensorBuffer> bufs;
+          bufs.push_back(MakeHostFloatBuffer(env, {1, kTextWindow, kDitDim}));
+          return bufs;
+        });
+    EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+        .Times(3)
+        .WillRepeatedly([&](absl::string_view,
+                            absl::Span<const TensorBuffer> ins,
+                            absl::Span<const TensorBuffer>) {
+          std::vector<float> mask(kTextWindow, 0.0f);
+          EXPECT_TRUE(const_cast<TensorBuffer&>(ins[4])
+                          .Read<float>(absl::MakeSpan(mask))
+                          .HasValue());
+          seen_txt_masks.push_back(mask);
+          if (prompt_idx == 0) {
+            // Plant a sentinel after prompt 0 finishes reading its mask.
+            mask[0] = 42.0f;
+            EXPECT_TRUE(const_cast<TensorBuffer&>(ins[4])
+                            .Write<float>(absl::MakeConstSpan(mask))
+                            .HasValue());
+          }
+          return absl::OkStatus();
+        });
+    runners.txt_mode.push_back(std::move(r));
+  }
+
+  // 1 single_block runner: same sentinel check for joint_mask.
+  {
+    auto r = std::make_unique<MockLiteRtRunner>();
+    EXPECT_CALL(*r, CreateInputBuffers(absl::string_view("")))
+        .WillOnce([&](absl::string_view)
+                      -> absl::StatusOr<std::vector<TensorBuffer>> {
+          std::vector<TensorBuffer> bufs;
+          bufs.push_back(MakeHostFloatBuffer(env, {1, kImgTokens, kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, kTextWindow, kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, 1, 3 * kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, 1, 3 * kDitDim}));
+          bufs.push_back(
+              MakeHostFloatBuffer(env, {1, kJointTokens, 1, kRopeDim}));
+          bufs.push_back(
+              MakeHostFloatBuffer(env, {1, kJointTokens, 1, kRopeDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, 1, 1, kJointTokens}));
+          return bufs;
+        });
+    EXPECT_CALL(*r, CreateOutputBuffers(absl::string_view("")))
+        .WillOnce([&](absl::string_view)
+                      -> absl::StatusOr<std::vector<TensorBuffer>> {
+          std::vector<TensorBuffer> bufs;
+          bufs.push_back(MakeHostFloatBuffer(env, {1, kImgTokens, kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, kTextWindow, kDitDim}));
+          return bufs;
+        });
+    EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+        .Times(3)
+        .WillRepeatedly([&](absl::string_view,
+                            absl::Span<const TensorBuffer> ins,
+                            absl::Span<const TensorBuffer> outs) {
+          std::vector<float> mask(kJointTokens, 0.0f);
+          EXPECT_TRUE(const_cast<TensorBuffer&>(ins[6])
+                          .Read<float>(absl::MakeSpan(mask))
+                          .HasValue());
+          seen_joint_masks.push_back(mask);
+          if (prompt_idx == 0) {
+            mask[0] = 99.0f;
+            EXPECT_TRUE(const_cast<TensorBuffer&>(ins[6])
+                            .Write<float>(absl::MakeConstSpan(mask))
+                            .HasValue());
+          }
+          std::vector<float> img(static_cast<size_t>(kImgTokens) * kDitDim);
+          EXPECT_TRUE(const_cast<TensorBuffer&>(ins[0])
+                          .Read<float>(absl::MakeSpan(img))
+                          .HasValue());
+          EXPECT_TRUE(const_cast<TensorBuffer&>(outs[0])
+                          .Write<float>(absl::MakeConstSpan(img))
+                          .HasValue());
+          return absl::OkStatus();
+        });
+    runners.single_blocks.push_back(std::move(r));
+  }
+
+  // dit_final
+  {
+    auto r = std::make_unique<MockLiteRtRunner>();
+    EXPECT_CALL(*r, CreateInputBuffers(absl::string_view("")))
+        .WillOnce([&](absl::string_view)
+                      -> absl::StatusOr<std::vector<TensorBuffer>> {
+          std::vector<TensorBuffer> bufs;
+          bufs.push_back(MakeHostFloatBuffer(env, {1, kImgTokens, kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, 1, kDitDim}));
+          return bufs;
+        });
+    EXPECT_CALL(*r, CreateOutputBuffers(absl::string_view("")))
+        .WillOnce([&](absl::string_view)
+                      -> absl::StatusOr<std::vector<TensorBuffer>> {
+          std::vector<TensorBuffer> bufs;
+          bufs.push_back(MakeHostFloatBuffer(env, {1, kImgTokens, kPackedCh}));
+          return bufs;
+        });
+    EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+        .Times(3)
+        .WillRepeatedly([&](absl::string_view,
+                            absl::Span<const TensorBuffer> ins,
+                            absl::Span<const TensorBuffer> outs) {
+          std::vector<float> img(static_cast<size_t>(kImgTokens) * kDitDim);
+          EXPECT_TRUE(const_cast<TensorBuffer&>(ins[0])
+                          .Read<float>(absl::MakeSpan(img))
+                          .HasValue());
+          std::vector<float> vel(static_cast<size_t>(kImgTokens) * kPackedCh,
+                                 img[0]);
+          EXPECT_TRUE(const_cast<TensorBuffer&>(outs[0])
+                          .Write<float>(absl::MakeConstSpan(vel))
+                          .HasValue());
+          return absl::OkStatus();
+        });
+    runners.final_stage = std::move(r);
+  }
+
+  Flux3DenoiserStage::Config cfg;
+  cfg.img_size = kImgSize;
+  cfg.packed_ch = kPackedCh;
+  cfg.dit_hidden_dim = kDitDim;
+  cfg.prompt_dim = kPromptDim;
+  cfg.text_window = kTextWindow;
+  cfg.pad_multiple = 8;
+  cfg.steps = 1;
+  cfg.default_seed = 7;
+  cfg.flow_shift = 6.93f;
+  cfg.dit_rope_axes_dim = {4, 4, 4, 4};
+  cfg.dit_rope_theta = 10000.0f;
+  cfg.image_rope_scale = 0.5f;
+
+  ASSERT_OK_AND_ASSIGN(auto stage, Flux3DenoiserStage::CreateForTesting(
+                                       &te_source, cfg, std::move(runners),
+                                       kLiteRtTensorBufferTypeHostMemory));
+
+  // Prompt 0 (active_len=6 -> natural_window=8),
+  // Prompt 1 (active_len=7 -> natural_window=8, cache hit),
+  // Prompt 2 (active_len=11 -> natural_window=16, cache miss).
+  const std::array<int, 3> active_lens = {6, 7, 11};
+  for (int p = 0; p < 3; ++p) {
+    prompt_idx = p;
+    TextEncoderOutput te_out;
+    te_out.active_len = active_lens[p];
+    te_out.prompt_embeds.assign(static_cast<size_t>(kTextWindow) * kPromptDim,
+                                0.5f);
+    te_out.metadata.num_inference_steps = 0;
+    te_out.metadata.init_latent = InitLatentTensor{
+        .source_shape = {1, kPackedCh, kGrid, kGrid},
+        .channels = kPackedCh,
+        .grid_h = kGrid,
+        .grid_w = kGrid,
+        .nchw_data = std::make_shared<const std::vector<float>>(
+            static_cast<size_t>(kPackedCh) * kGrid * kGrid, 10.0f),
+    };
+    te_source.Push(std::move(te_out));
+    ASSERT_OK(stage->Schedule());
+    ASSERT_OK_AND_ASSIGN(DenoisedLatents denoised, stage->GetOutput());
+    EXPECT_NEAR(denoised.packed_latents[0], 8.0f, 1e-4f);
+  }
+
+  ASSERT_EQ(seen_txt_masks.size(), 3);
+  ASSERT_EQ(seen_joint_masks.size(), 3);
+  ASSERT_OK_AND_ASSIGN(const std::vector<float> expected_txt_w8,
+                       BuildFlux3StaticWindowTextMask(kTextWindow, 8));
+  ASSERT_OK_AND_ASSIGN(
+      const std::vector<float> expected_joint_w8,
+      BuildFlux3StaticWindowJointMask(kTextWindow, 8, kImgTokens));
+  ASSERT_OK_AND_ASSIGN(const std::vector<float> expected_txt_w16,
+                       BuildFlux3StaticWindowTextMask(kTextWindow, 16));
+  ASSERT_OK_AND_ASSIGN(
+      const std::vector<float> expected_joint_w16,
+      BuildFlux3StaticWindowJointMask(kTextWindow, 16, kImgTokens));
+
+  EXPECT_EQ(seen_txt_masks[0], expected_txt_w8);
+  EXPECT_EQ(seen_joint_masks[0], expected_joint_w8);
+  // Prompt 1 hit the cache, so the sentinels planted after prompt 0 remain.
+  EXPECT_FLOAT_EQ(seen_txt_masks[1][0], 42.0f);
+  EXPECT_FLOAT_EQ(seen_joint_masks[1][0], 99.0f);
+  // Prompt 2 missed the cache and overwrote with the full natural_window=16
+  // masks.
+  EXPECT_EQ(seen_txt_masks[2], expected_txt_w16);
+  EXPECT_EQ(seen_joint_masks[2], expected_joint_w16);
 }
 
 }  // namespace

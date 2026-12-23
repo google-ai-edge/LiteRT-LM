@@ -289,6 +289,55 @@ TEST(Flux2MathTest, UnpatchifyAndConvertNchwToRgb888) {
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST(Flux2MathTest, UnpatchifyLatentsIntoMatchesScalarFormulaAndValidates) {
+  constexpr int kGridH = 2;
+  constexpr int kGridW = 3;
+  constexpr int kOutH = kGridH * 2;
+  constexpr int kOutW = kGridW * 2;
+  std::vector<float> scale(128);
+  std::vector<float> shift(128);
+  for (int p = 0; p < 128; ++p) {
+    scale[p] = 0.5f + 0.01f * static_cast<float>(p);
+    shift[p] = -0.25f + 0.005f * static_cast<float>(p);
+  }
+  std::vector<float> packed(static_cast<size_t>(kGridH) * kGridW * 128);
+  for (size_t i = 0; i < packed.size(); ++i) {
+    packed[i] = static_cast<float>(static_cast<int>(i % 29) - 14) * 0.125f;
+  }
+
+  std::vector<float> out(packed.size(), -999.0f);
+  ASSERT_OK(UnpatchifyLatentsInto(packed, kGridH, kGridW, scale, shift,
+                                  absl::MakeSpan(out)));
+  ASSERT_OK_AND_ASSIGN(std::vector<float> alloc_out,
+                       UnpatchifyLatents(packed, kGridH, kGridW, scale, shift));
+  EXPECT_EQ(out, alloc_out);
+
+  // Verify every single element against the exact reference formula.
+  for (int h = 0; h < kGridH; ++h) {
+    for (int w = 0; w < kGridW; ++w) {
+      const size_t tok = static_cast<size_t>(h * kGridW + w);
+      for (int c = 0; c < 32; ++c) {
+        for (int ph = 0; ph < 2; ++ph) {
+          for (int pw = 0; pw < 2; ++pw) {
+            const int p = (c * 2 + ph) * 2 + pw;
+            const float expected = packed[tok * 128 + p] * scale[p] + shift[p];
+            const size_t nchw_idx =
+                (static_cast<size_t>(c) * kOutH + (h * 2 + ph)) * kOutW +
+                (w * 2 + pw);
+            EXPECT_FLOAT_EQ(out[nchw_idx], expected);
+          }
+        }
+      }
+    }
+  }
+
+  // Output span size mismatch is rejected.
+  std::vector<float> wrong_out(packed.size() - 1, 0.0f);
+  EXPECT_THAT(UnpatchifyLatentsInto(packed, kGridH, kGridW, scale, shift,
+                                    absl::MakeSpan(wrong_out)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 TEST(Flux2ModelConfigTest, DefaultBnVectorsHave128Elements) {
   EXPECT_EQ(DefaultFlux2LatentBnScale().size(), 128);
   EXPECT_EQ(DefaultFlux2LatentBnShift().size(), 128);
@@ -6398,6 +6447,136 @@ TEST_F(Flux2StagesTest, DenoisersRejectUndersizedPromptEmbedsOnHostPath) {
                 StatusIs(absl::StatusCode::kInvalidArgument,
                          HasSubstr("prompt_embeds size")));
   }
+}
+
+TEST_F(Flux2StagesTest,
+       Flux2DenoiserStagePreservesStaticPositionIdsAcrossPrompts) {
+  Flux2ModelConfig config;
+  config.seq_len = 8;
+  config.prompt_dim = 4;
+  config.img_size = 32;  // 2x2 grid = 4 tokens.
+  config.packed_ch = 128;
+  config.steps = 2;
+  config.default_seed = 42;
+
+  constexpr int kGridDim = 2;
+  constexpr int kTokens = kGridDim * kGridDim;
+  constexpr size_t kLatentElems = static_cast<size_t>(kTokens) * 128;
+  const std::vector<float> expected_img_ids =
+      BuildImagePositionIds(kGridDim, kGridDim);
+  const std::vector<float> expected_txt_ids =
+      BuildTextPositionIds(config.seq_len);
+
+  class FakeTeStage : public SingleThreadedStageWithDeque<TextEncoderOutput> {
+   public:
+    void Push(TextEncoderOutput out) { PushOutput(std::move(out)); }
+
+   protected:
+    bool NeedScheduleInternal() const override { return false; }
+    absl::Status ScheduleInternal() override { return absl::OkStatus(); }
+  };
+
+  FakeTeStage te_stage;
+  auto dit_runner = std::make_unique<MockLiteRtRunner>();
+  ExpectBuffers(
+      *dit_runner,
+      {{ElementType::Float32, {1, kTokens, 128}, 4},
+       {ElementType::Float32, {1, config.seq_len, config.prompt_dim}, 4},
+       {ElementType::Float32, {1}, 4},
+       {ElementType::Float32, {kTokens, 4}, 4},
+       {ElementType::Float32, {config.seq_len, 4}, 4}},
+      {{ElementType::Float32, {1, kTokens, 128}, 4}});
+
+  int run_calls = 0;
+  EXPECT_CALL(*dit_runner, Run(absl::string_view(""), _, _))
+      .Times(4)  // 2 prompts x 2 steps.
+      .WillRepeatedly([&](absl::string_view,
+                          absl::Span<const TensorBuffer> inputs,
+                          absl::Span<const TensorBuffer> outputs) {
+        ++run_calls;
+        std::vector<float> got_img_ids(expected_img_ids.size(), -1.0f);
+        std::vector<float> got_txt_ids(expected_txt_ids.size(), -1.0f);
+        EXPECT_TRUE(const_cast<TensorBuffer&>(inputs[3])
+                        .Read<float>(absl::MakeSpan(got_img_ids))
+                        .HasValue());
+        EXPECT_TRUE(const_cast<TensorBuffer&>(inputs[4])
+                        .Read<float>(absl::MakeSpan(got_txt_ids))
+                        .HasValue());
+        EXPECT_EQ(got_img_ids, expected_img_ids);
+        EXPECT_EQ(got_txt_ids, expected_txt_ids);
+
+        // Constant velocity 2.0 on prompt 1 (runs 1-2) and 3.0 on prompt 2
+        // (runs 3-4). Sum(dt) = -1 -> final_lat = init_lat - vel.
+        const float vel_val = (run_calls <= 2) ? 2.0f : 3.0f;
+        std::vector<float> vel(kLatentElems, vel_val);
+        EXPECT_TRUE(
+            const_cast<TensorBuffer&>(outputs[0]).Write<float>(vel).HasValue());
+        return absl::OkStatus();
+      });
+
+  ASSERT_OK_AND_ASSIGN(
+      auto denoiser,
+      Flux2DenoiserStage::Create(&te_stage, config, std::move(dit_runner)));
+
+  for (int p = 0; p < 2; ++p) {
+    TextEncoderOutput te_out;
+    te_out.prompt_embeds.assign(config.seq_len * config.prompt_dim, 0.25f);
+    te_out.metadata.num_inference_steps = 0;
+    te_out.metadata.init_latent = InitLatentTensor{
+        .source_shape = {1, 128, kGridDim, kGridDim},
+        .channels = 128,
+        .grid_h = kGridDim,
+        .grid_w = kGridDim,
+        .nchw_data = std::make_shared<const std::vector<float>>(kLatentElems,
+                                                                10.0f),
+    };
+    te_stage.Push(std::move(te_out));
+    ASSERT_OK(denoiser->Schedule());
+    ASSERT_OK_AND_ASSIGN(DenoisedLatents out, denoiser->GetOutput());
+    ASSERT_EQ(out.packed_latents.size(), kLatentElems);
+    EXPECT_NEAR(out.packed_latents[0], (p == 0) ? 8.0f : 7.0f, 1e-4f);
+  }
+}
+
+TEST(Flux2MathTest, RejectsOversizedOrMismatchedInputsBeforeAllocating) {
+  const std::vector<float> bn_scale(128, 1.0f);
+  const std::vector<float> bn_shift(128, 0.0f);
+  const std::vector<float> small_packed(128, 0.0f);
+  std::vector<float> small_out(128, 0.0f);
+
+  // Oversized grid dimensions must fail validation without allocating.
+  EXPECT_THAT(UnpatchifyLatents(small_packed, /*grid_h=*/100000,
+                                /*grid_w=*/100000, bn_scale, bn_shift),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(UnpatchifyLatentsInto(small_packed, /*grid_h=*/65536,
+                                    /*grid_w=*/512, bn_scale, bn_shift,
+                                    absl::MakeSpan(small_out)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  // Patch multiplication overflow (`grid_h * 2 > INT_MAX`).
+  EXPECT_THAT(
+      UnpatchifyLatents(small_packed,
+                        /*grid_h=*/std::numeric_limits<int>::max() / 2 + 1,
+                        /*grid_w=*/1, bn_scale, bn_shift),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  // Mismatched bn_scale/bn_shift fails before allocation.
+  EXPECT_THAT(UnpatchifyLatents(small_packed, /*grid_h=*/100000,
+                                /*grid_w=*/100000, std::vector<float>(10, 1.0f),
+                                bn_shift),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  // Oversized causal mask fails before allocation.
+  EXPECT_THAT(BuildCausalPaddingAttentionMask(/*seq_len=*/100000,
+                                              /*active_len=*/1,
+                                              /*num_heads=*/1),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(BuildCausalPaddingAttentionMask(/*seq_len=*/4,
+                                              /*active_len=*/5,
+                                              /*num_heads=*/100000000),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  // Oversized / invalid embedding lookup fails before allocation.
+  const std::vector<int32_t> tokens(1000, 0);
+  EXPECT_THAT(LookupFp16TokenEmbeddings(tokens, /*fp16_table_bytes=*/"",
+                                        /*hidden_dim=*/100000000),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

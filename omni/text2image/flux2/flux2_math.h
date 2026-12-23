@@ -45,6 +45,16 @@ std::vector<float> BuildTextPositionIds(int seq_len);
 
 // Applies per-packed-channel BatchNorm affine transform
 // (`z = lat * bn_scale + bn_shift`) and 2x2 unpatchifies packed latents of
+// shape `[1, grid_h * grid_w, 128]` directly into `out` (NCHW VAE latents of
+// shape `[1, 32, 2 * grid_h, 2 * grid_w]`).
+absl::Status UnpatchifyLatentsInto(absl::Span<const float> packed_latents,
+                                   int grid_h, int grid_w,
+                                   absl::Span<const float> bn_scale,
+                                   absl::Span<const float> bn_shift,
+                                   absl::Span<float> out);
+
+// Applies per-packed-channel BatchNorm affine transform
+// (`z = lat * bn_scale + bn_shift`) and 2x2 unpatchifies packed latents of
 // shape `[1, grid_h * grid_w, 128]` into NCHW VAE latents of shape
 // `[1, 32, 2 * grid_h, 2 * grid_w]`.
 absl::StatusOr<std::vector<float>> UnpatchifyLatents(

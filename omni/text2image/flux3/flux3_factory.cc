@@ -27,6 +27,7 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/options/litert_gpu_options.h"  // from @litert
@@ -409,19 +410,19 @@ absl::Status CreateFlux3Components(
       .stage_dump_resource_name = "vae_decoder",
       .stage_dump_output_names = GetSignatureOutputNameList(*vae_model),
   };
-  VaeDecoderStage::UnpackLatentsFn unpack_latents =
+  VaeDecoderStage::UnpackLatentsIntoFn unpack_latents_into =
       [grid_dim, bn_scale = config.latent_bn_scale,
-       bn_shift = config.latent_bn_shift](const DenoisedLatents& denoised)
-      -> absl::StatusOr<std::vector<float>> {
-    return UnpatchifyLatents(denoised.packed_latents, grid_dim, grid_dim,
-                             bn_scale, bn_shift);
+       bn_shift = config.latent_bn_shift](
+          const DenoisedLatents& denoised,
+          absl::Span<float> out) -> absl::Status {
+    return UnpatchifyLatentsInto(denoised.packed_latents, grid_dim, grid_dim,
+                                 bn_scale, bn_shift, out);
   };
-  ABSL_ASSIGN_OR_RETURN(
-      auto vae_decoder,
-      VaeDecoderStage::Create(
-          denoiser.get(), std::move(vae_cfg),
-          std::make_unique<LiteRtRunnerImpl>(vae_model.get()),
-          std::move(unpack_latents)));
+  ABSL_ASSIGN_OR_RETURN(auto vae_decoder,
+                        VaeDecoderStage::CreateInto(
+                            denoiser.get(), std::move(vae_cfg),
+                            std::make_unique<LiteRtRunnerImpl>(vae_model.get()),
+                            std::move(unpack_latents_into)));
 
   *output_stage = vae_decoder.get();
   stages.push_back(std::move(prompt_source));

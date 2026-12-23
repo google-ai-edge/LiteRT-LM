@@ -46,7 +46,7 @@ class Flux2VaeDecoderStage : public VaeDecoderStage {
   Flux2VaeDecoderStage(Stage<DenoisedLatents>* absl_nonnull denoiser,
                        Config vae_config,
                        std::unique_ptr<LiteRtRunner> absl_nonnull runner,
-                       UnpackLatentsFn unpack_latents,
+                       UnpackLatentsIntoFn unpack_latents_into,
                        std::vector<TensorBuffer> input_buffers,
                        std::vector<TensorBuffer> output_buffers);
 };

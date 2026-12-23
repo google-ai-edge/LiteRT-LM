@@ -40,11 +40,20 @@ namespace {
 
 // Maps a normalized activation `v` in `[-1, 1]` to an 8-bit channel value in
 // `[0, 255]`, clamping out-of-range values and mapping non-finite (`NaN`)
-// values to `0`.
-uint8_t FloatToUint8Channel(float v) {
-  const float clamped = std::clamp(v * 0.5f + 0.5f, 0.0f, 1.0f);
-  return static_cast<uint8_t>(
-      std::lround(std::isfinite(clamped) ? clamped * 255.0f : 0.0f));
+// values to `0`. Written branchlessly without `std::lround` so the pixel loop
+// auto-vectorizes cleanly while remaining bit-identical to `std::lround` for
+// all IEEE-754 float32 inputs.
+inline uint8_t FloatToUint8Channel(float v) {
+  const float x = v * 0.5f + 0.5f;
+  // `x > 0.0f` is false for `NaN`, `-Inf`, and `x <= 0`, mapping them to `0`.
+  const float lo = x > 0.0f ? x : 0.0f;
+  // `lo < 1.0f` is false for `+Inf` and `lo >= 1`, clamping them to `1`.
+  const float clamped = lo < 1.0f ? lo : 1.0f;
+  // Adding `std::nextafter(0.5f, 0.0f)` (`0x1.fffffep-2f`) before truncation
+  // matches `std::lround(clamped * 255.0f)` across all float32 values in
+  // `[0, 255]`, including `0x1.fffffep-2f` itself where `+ 0.5f` rounds to 1.
+  constexpr float kHalfMinusOneUlp = 0x1.fffffep-2f;
+  return static_cast<uint8_t>(clamped * 255.0f + kHalfMinusOneUlp);
 }
 
 // Validates positive patchable latent dimensions (`channels`, `latent_h`,

@@ -97,6 +97,66 @@ TEST(Text2ImageMathTest, ConvertNchwToRgb888ClampsAndHandlesNonFinite) {
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("overflow")));
 }
 
+TEST(Text2ImageMathTest, ConvertNchwToRgb888MatchesLroundReferenceExactly) {
+  auto lround_ref = [](float v) -> uint8_t {
+    const float clamped = std::clamp(v * 0.5f + 0.5f, 0.0f, 1.0f);
+    return static_cast<uint8_t>(
+        std::lround(std::isfinite(clamped) ? clamped * 255.0f : 0.0f));
+  };
+
+  std::vector<float> samples = {
+      std::numeric_limits<float>::quiet_NaN(),
+      -std::numeric_limits<float>::quiet_NaN(),
+      std::numeric_limits<float>::infinity(),
+      -std::numeric_limits<float>::infinity(),
+      std::numeric_limits<float>::max(),
+      std::numeric_limits<float>::lowest(),
+      std::numeric_limits<float>::denorm_min(),
+      -std::numeric_limits<float>::denorm_min(),
+      -0.0f,
+      0.0f,
+      -1.0f,
+      1.0f,
+      -2.0f,
+      2.0f,
+  };
+  // Include every midpoint `(k + 0.5) / 255` and its +/-2 ULP neighbors
+  // (specifically covering `v = -1 + 1/255` where `clamped * 255 == 0.5 - 1ulp`
+  // would round up under naive `+ 0.5f`).
+  for (int k = 0; k < 255; ++k) {
+    const double unit = (static_cast<double>(k) + 0.5) / 255.0;
+    const float v_mid = static_cast<float>((unit - 0.5) * 2.0);
+    samples.push_back(v_mid);
+    float lo = v_mid;
+    float hi = v_mid;
+    for (int step = 0; step < 2; ++step) {
+      lo = std::nextafter(lo, -2.0f);
+      hi = std::nextafter(hi, 2.0f);
+      samples.push_back(lo);
+      samples.push_back(hi);
+    }
+  }
+  // Dense sweep across `[-1.25, 1.25]`.
+  for (int i = 0; i <= 2500; ++i) {
+    samples.push_back(-1.25f + 2.5f * static_cast<float>(i) / 2500.0f);
+  }
+  // Pad to a multiple of 3 for NCHW `[1, 3, 1, width]`.
+  while (samples.size() % 3 != 0) {
+    samples.push_back(0.0f);
+  }
+  const int width = static_cast<int>(samples.size() / 3);
+  ASSERT_OK_AND_ASSIGN(std::vector<uint8_t> actual,
+                       ConvertNchwToRgb888(samples, /*height=*/1, width));
+  ASSERT_EQ(actual.size(), samples.size());
+  for (int i = 0; i < width; ++i) {
+    EXPECT_EQ(actual[i * 3 + 0], lround_ref(samples[i])) << "R idx=" << i;
+    EXPECT_EQ(actual[i * 3 + 1], lround_ref(samples[width + i]))
+        << "G idx=" << i;
+    EXPECT_EQ(actual[i * 3 + 2], lround_ref(samples[2 * width + i]))
+        << "B idx=" << i;
+  }
+}
+
 TEST(Text2ImageMathTest, BuildMultiAxisRotaryPosEmbedValuesAndValidation) {
   // 2 tokens, 3 axes with dimensions [2, 2, 4] -> total dim 8 per token.
   const std::vector<float> joint_ids = {

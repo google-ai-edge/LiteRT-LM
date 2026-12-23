@@ -777,12 +777,14 @@ absl::Status Flux3DenoiserStage::ScheduleInternal() {
   int real_len = cond->active_len;
   if (real_len <= 0) {
     if (prompt_embeds_on_device) {
-      std::vector<float> host_embeds(enc_elems, 0.0f);
-      LITERT_RETURN_IF_ERROR(buffers_.initial_in[init_idx.enc].Read<float>(
-          absl::MakeSpan(host_embeds)));
+      LITERT_ASSIGN_OR_RETURN(auto enc_lock,
+                              TensorBufferScopedLock::Create<const float>(
+                                  buffers_.initial_in[init_idx.enc],
+                                  TensorBuffer::LockMode::kRead));
       ABSL_ASSIGN_OR_RETURN(real_len,
-                            CountActiveCaptionTokens(host_embeds, txt_tokens,
-                                                     config_.prompt_dim));
+                            CountActiveCaptionTokens(
+                                absl::MakeConstSpan(enc_lock.second, enc_elems),
+                                txt_tokens, config_.prompt_dim));
     } else {
       ABSL_ASSIGN_OR_RETURN(
           real_len, CountActiveCaptionTokens(cond->prompt_embeds, txt_tokens,
@@ -792,31 +794,37 @@ absl::Status Flux3DenoiserStage::ScheduleInternal() {
   ABSL_ASSIGN_OR_RETURN(const int natural_window,
                         ComputeFlux3NaturalWindow(
                             real_len, config_.pad_multiple, txt_tokens));
-  ABSL_ASSIGN_OR_RETURN(
-      const std::vector<float> txt_mask,
-      BuildFlux3StaticWindowTextMask(txt_tokens, natural_window));
-  ABSL_ASSIGN_OR_RETURN(
-      const std::vector<float> joint_mask,
-      BuildFlux3StaticWindowJointMask(txt_tokens, natural_window, img_tokens));
 
   const size_t num_txt = runners_.txt_mode.size();
   const size_t num_img = runners_.img_mode.size();
   const size_t num_sgl = runners_.single_blocks.size();
-  for (size_t i = 0; i < num_txt; ++i) {
-    if (!device_links_.txt_mask_shared_with_first[i]) {
-      const auto& idx = config_.input_indices.txt_mode[i];
-      LITERT_RETURN_IF_ERROR(
-          buffers_.txt_mode_in[i][idx.txt_mask].Write<float>(
-              absl::MakeConstSpan(txt_mask)));
+  if (natural_window != last_natural_window_) {
+    // Invalidate before writing so a partial write error forces a full rewrite
+    // on the next image.
+    last_natural_window_ = -1;
+    ABSL_ASSIGN_OR_RETURN(
+        const std::vector<float> txt_mask,
+        BuildFlux3StaticWindowTextMask(txt_tokens, natural_window));
+    ABSL_ASSIGN_OR_RETURN(const std::vector<float> joint_mask,
+                          BuildFlux3StaticWindowJointMask(
+                              txt_tokens, natural_window, img_tokens));
+    for (size_t i = 0; i < num_txt; ++i) {
+      if (!device_links_.txt_mask_shared_with_first[i]) {
+        const auto& idx = config_.input_indices.txt_mode[i];
+        LITERT_RETURN_IF_ERROR(
+            buffers_.txt_mode_in[i][idx.txt_mask].Write<float>(
+                absl::MakeConstSpan(txt_mask)));
+      }
     }
-  }
-  for (size_t i = 0; i < num_sgl; ++i) {
-    if (!device_links_.single_mask_shared_with_first[i]) {
-      const auto& idx = config_.input_indices.single_blocks[i];
-      LITERT_RETURN_IF_ERROR(
-          buffers_.single_in[i][idx.joint_mask].Write<float>(
-              absl::MakeConstSpan(joint_mask)));
+    for (size_t i = 0; i < num_sgl; ++i) {
+      if (!device_links_.single_mask_shared_with_first[i]) {
+        const auto& idx = config_.input_indices.single_blocks[i];
+        LITERT_RETURN_IF_ERROR(
+            buffers_.single_in[i][idx.joint_mask].Write<float>(
+                absl::MakeConstSpan(joint_mask)));
+      }
     }
+    last_natural_window_ = natural_window;
   }
 
   ABSL_ASSIGN_OR_RETURN(
@@ -824,7 +832,6 @@ absl::Status Flux3DenoiserStage::ScheduleInternal() {
       ResolveInitialPackedLatents(cond->metadata, grid, grid, config_.packed_ch,
                                   seed));
   const size_t latent_elems = lat.size();
-  std::vector<float> velocity(latent_elems, 0.0f);
 
   std::shared_ptr<StageDumpContext> stage_dump = cond->stage_dump;
   if (stage_dump == nullptr && !cond->metadata.stage_dump_dir.empty()) {
@@ -835,16 +842,6 @@ absl::Status Flux3DenoiserStage::ScheduleInternal() {
     ABSL_RETURN_IF_ERROR(
         stage_dump->DumpInitLatent(lat, img_tokens, config_.packed_ch));
   }
-
-  const size_t img_hidden_elems = static_cast<size_t>(img_tokens) * dit_dim;
-  const size_t txt_hidden_elems = static_cast<size_t>(txt_tokens) * dit_dim;
-  std::vector<float> image(img_hidden_elems, 0.0f);
-  std::vector<float> text(txt_hidden_elems, 0.0f);
-  std::vector<float> img_early_mod(elem_counts_.img_early_mod, 0.0f);
-  std::vector<float> txt_early_mod(elem_counts_.txt_early_mod, 0.0f);
-  std::vector<float> img_single_mod(elem_counts_.img_single_mod, 0.0f);
-  std::vector<float> txt_single_mod(elem_counts_.txt_single_mod, 0.0f);
-  std::vector<float> image_temb(elem_counts_.image_temb, 0.0f);
 
   bool need_host_img_early_mod = false;
   for (const bool linked : device_links_.img_mod_from_initial) {
@@ -862,6 +859,7 @@ absl::Status Flux3DenoiserStage::ScheduleInternal() {
   for (const bool linked : device_links_.single_txt_mod_from_initial) {
     need_host_txt_single_mod = need_host_txt_single_mod || !linked;
   }
+  const bool need_host_image_temb = !device_links_.final_temb_from_initial;
   const bool need_host_initial_image =
       (num_img > 0)
           ? !device_links_.img_image_from_prev[0]
@@ -871,6 +869,35 @@ absl::Status Flux3DenoiserStage::ScheduleInternal() {
       (num_txt > 0)
           ? !device_links_.txt_text_from_prev[0]
           : (num_sgl > 0 ? !device_links_.single_text_from_prev[0] : false);
+  bool need_host_image = !device_links_.final_image_from_prev;
+  for (const bool linked : device_links_.img_image_from_prev) {
+    need_host_image = need_host_image || !linked;
+  }
+  for (const bool linked : device_links_.single_image_from_prev) {
+    need_host_image = need_host_image || !linked;
+  }
+  bool need_host_text = false;
+  for (const bool linked : device_links_.txt_text_from_prev) {
+    need_host_text = need_host_text || !linked;
+  }
+  for (const bool linked : device_links_.single_text_from_prev) {
+    need_host_text = need_host_text || !linked;
+  }
+
+  const size_t img_hidden_elems = static_cast<size_t>(img_tokens) * dit_dim;
+  const size_t txt_hidden_elems = static_cast<size_t>(txt_tokens) * dit_dim;
+  std::vector<float> image(need_host_image ? img_hidden_elems : 0, 0.0f);
+  std::vector<float> text(need_host_text ? txt_hidden_elems : 0, 0.0f);
+  std::vector<float> img_early_mod(
+      need_host_img_early_mod ? elem_counts_.img_early_mod : 0, 0.0f);
+  std::vector<float> txt_early_mod(
+      need_host_txt_early_mod ? elem_counts_.txt_early_mod : 0, 0.0f);
+  std::vector<float> img_single_mod(
+      need_host_img_single_mod ? elem_counts_.img_single_mod : 0, 0.0f);
+  std::vector<float> txt_single_mod(
+      need_host_txt_single_mod ? elem_counts_.txt_single_mod : 0, 0.0f);
+  std::vector<float> image_temb(
+      need_host_image_temb ? elem_counts_.image_temb : 0, 0.0f);
 
   ImageGenTiming timing = cond->timing.value_or(ImageGenTiming{});
   timing.img_size = config_.img_size;
@@ -1067,13 +1094,19 @@ absl::Status Flux3DenoiserStage::ScheduleInternal() {
           config_.resource_names.final_stage, config_.output_names.final_stage,
           absl::MakeSpan(buffers_.final_out)));
     }
-    LITERT_RETURN_IF_ERROR(
-        buffers_.final_out[0].Read<float>(absl::MakeSpan(velocity)));
 
-    // 6. Euler step: lat = lat + (sigma_next - sigma_cur) * velocity.
-    const float dt = sigma_next - sigma_cur;
-    for (size_t k = 0; k < latent_elems; ++k) {
-      lat[k] += dt * velocity[k];
+    // 6. Euler step directly from locked velocity output:
+    // lat = lat + (sigma_next - sigma_cur) * velocity.
+    {
+      LITERT_ASSIGN_OR_RETURN(
+          auto vel_lock,
+          TensorBufferScopedLock::Create<const float>(
+              buffers_.final_out[0], TensorBuffer::LockMode::kRead));
+      const float* vel = vel_lock.second;
+      const float dt = sigma_next - sigma_cur;
+      for (size_t k = 0; k < latent_elems; ++k) {
+        lat[k] += dt * vel[k];
+      }
     }
 
     const auto step_end = std::chrono::steady_clock::now();

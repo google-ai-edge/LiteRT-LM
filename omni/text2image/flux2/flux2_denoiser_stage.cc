@@ -132,6 +132,15 @@ Flux2DenoiserStage::CreateForTesting(
   ABSL_RETURN_IF_ERROR(ValidateFloatBuffer(output_buffers[0], latent_elements,
                                            "Flux2DenoiserStage output"));
 
+  // Precompute static position IDs once and populate `img_ids` / `txt_ids`.
+  const std::vector<float> img_ids = BuildImagePositionIds(
+      static_cast<int>(grid_dim), static_cast<int>(grid_dim));
+  const std::vector<float> txt_ids = BuildTextPositionIds(config.seq_len);
+  LITERT_RETURN_IF_ERROR(input_buffers[input_indices.img_ids].Write<float>(
+      absl::MakeConstSpan(img_ids)));
+  LITERT_RETURN_IF_ERROR(input_buffers[input_indices.txt_ids].Write<float>(
+      absl::MakeConstSpan(txt_ids)));
+
   std::shared_ptr<DeviceBufferHandover> prompt_embeds_handover;
   if (IsNvidiaOmniDeviceResidentEnabled() &&
       TryGetDeviceBufferAddress(input_buffers[input_indices.enc],
@@ -235,8 +244,6 @@ absl::Status Flux2DenoiserStage::ScheduleInternal() {
 
   ABSL_ASSIGN_OR_RETURN(std::vector<float> sigmas,
                         ComputeFlowMatchSigmas(steps, tokens));
-  std::vector<float> img_ids = BuildImagePositionIds(grid_h, grid_w);
-  std::vector<float> txt_ids = BuildTextPositionIds(config_.seq_len);
 
   const size_t latent_elements = static_cast<size_t>(tokens) * packed_ch;
   const uint64_t seed =
@@ -255,7 +262,6 @@ absl::Status Flux2DenoiserStage::ScheduleInternal() {
   if (stage_dump != nullptr) {
     ABSL_RETURN_IF_ERROR(stage_dump->DumpInitLatent(lat, tokens, packed_ch));
   }
-  std::vector<float> velocity(latent_elements, 0.0f);
 
   ImageGenTiming timing = cond->timing.value_or(ImageGenTiming{});
   timing.img_size = width;
@@ -263,14 +269,6 @@ absl::Status Flux2DenoiserStage::ScheduleInternal() {
   timing.seed = seed;
   timing.denoise_step_ms.clear();
   timing.denoise_step_ms.reserve(steps);
-
-  // Write inputs that remain constant across Euler steps; defer the host `enc`
-  // write to step 0 right before `Run()` so setup failures cannot leave a
-  // deferred `host_dirty_` write unconsumed.
-  LITERT_RETURN_IF_ERROR(input_buffers_[input_indices_.img_ids].Write<float>(
-      absl::MakeConstSpan(img_ids)));
-  LITERT_RETURN_IF_ERROR(input_buffers_[input_indices_.txt_ids].Write<float>(
-      absl::MakeConstSpan(txt_ids)));
 
   for (int step = 0; step < steps; ++step) {
     const auto step_start = std::chrono::steady_clock::now();
@@ -296,11 +294,15 @@ absl::Status Flux2DenoiserStage::ScheduleInternal() {
       }
     }
 
-    LITERT_RETURN_IF_ERROR(
-        output_buffers_[0].Read<float>(absl::MakeSpan(velocity)));
-
-    for (size_t i = 0; i < latent_elements; ++i) {
-      lat[i] += dt * velocity[i];
+    {
+      LITERT_ASSIGN_OR_RETURN(
+          auto vel_lock,
+          TensorBufferScopedLock::Create<const float>(
+              output_buffers_[0], TensorBuffer::LockMode::kRead));
+      const float* vel = vel_lock.second;
+      for (size_t i = 0; i < latent_elements; ++i) {
+        lat[i] += dt * vel[i];
+      }
     }
     const auto step_end = std::chrono::steady_clock::now();
     if (stage_dump != nullptr) {

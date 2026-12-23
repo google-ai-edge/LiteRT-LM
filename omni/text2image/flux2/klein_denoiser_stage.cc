@@ -779,7 +779,6 @@ absl::Status KleinDenoiserStage::ScheduleInternal() {
   if (stage_dump != nullptr) {
     ABSL_RETURN_IF_ERROR(stage_dump->DumpInitLatent(lat, tokens, packed_ch));
   }
-  std::vector<float> velocity(latent_elements, 0.0f);
 
   const bool need_host_initial_image =
       !device_links_.double0_image_from_initial;
@@ -1005,12 +1004,17 @@ absl::Status KleinDenoiserStage::ScheduleInternal() {
 
     ABSL_RETURN_IF_ERROR(
         runners_.final_stage->Run("", buffers_.final_in, buffers_.final_out));
-    LITERT_RETURN_IF_ERROR(
-        buffers_.final_out[0].Read<float>(absl::MakeSpan(velocity)));
 
-    // 6. FlowMatch Euler step update.
-    for (size_t i = 0; i < latent_elements; ++i) {
-      lat[i] += dt * velocity[i];
+    // 6. FlowMatch Euler step update directly from locked velocity output.
+    {
+      LITERT_ASSIGN_OR_RETURN(
+          auto vel_lock,
+          TensorBufferScopedLock::Create<const float>(
+              buffers_.final_out[0], TensorBuffer::LockMode::kRead));
+      const float* vel = vel_lock.second;
+      for (size_t i = 0; i < latent_elements; ++i) {
+        lat[i] += dt * vel[i];
+      }
     }
     const auto step_end = std::chrono::steady_clock::now();
     if (stage_dump != nullptr) {

@@ -209,6 +209,7 @@ class Flux3DenoiserStage
   const ElementCounts elem_counts_;
   const DeviceResidentLinks device_links_;
   std::shared_ptr<DeviceBufferHandover> prompt_embeds_handover_;
+  int last_natural_window_ = -1;
 };
 
 }  // namespace litert::omni::text2image
