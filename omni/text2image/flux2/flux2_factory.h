@@ -32,6 +32,7 @@
 #include "omni/base/stage.h"
 #include "omni/text2image/flux2/flux2_model_config.h"
 #include "omni/text2image/prompt_source.h"
+#include "omni/text2image/t2i_compile_utils.h"
 #include "omni/text2image/text2image_session.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/proto/text2image_metadata.pb.h"
@@ -79,10 +80,7 @@ absl::Status InitFlux2Resources(
 // Hook used by tests to observe `ModelOptions`, environment variables, and
 // acceleration checks for every graph registered by `InitFlux2Resources`.
 // Returns whether the compiled graph is fully accelerated on non-CPU hardware.
-using Flux2GraphCompilerFn = absl::AnyInvocable<absl::StatusOr<bool>(
-    ::litert::Environment& env, const ModelOptions& options,
-    absl::string_view model_buffer, absl::string_view resource_name,
-    ModelResources& resources)>;
+using Flux2GraphCompilerFn = T2iGraphCompilerFn;
 
 absl::Status InitFlux2ResourcesForTesting(
     Flux2ModelConfig& config, absl::string_view model_folder,

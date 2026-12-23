@@ -24,22 +24,17 @@
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
-#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
-#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
-#include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
-#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/litert_runner.h"
-#include "omni/base/model_cache.h"
 #include "omni/base/model_resources.h"
 #include "omni/base/model_utils.h"
 #include "omni/base/nvidia_npu.h"
@@ -51,6 +46,7 @@
 #include "omni/text2image/flux2/klein_denoiser_stage.h"
 #include "omni/text2image/flux2/klein_text_encoder_stage.h"
 #include "omni/text2image/prompt_source.h"
+#include "omni/text2image/t2i_compile_utils.h"
 #include "omni/text2image/text2image_session.h"
 #include "omni/text2image/text_encoder_stage.h"
 #include "runtime/components/model_resources.h"
@@ -59,43 +55,10 @@
 #include "runtime/proto/image_gen_model_type.pb.h"
 #include "runtime/proto/text2image_metadata.pb.h"
 #include "runtime/proto/text2image_session_config.pb.h"
-#include "runtime/util/nvidia_cache_env.h"
 #include "support/tokenizer/tokenizer.h"
 
 namespace litert::omni::text2image {
 namespace {
-
-absl::StatusOr<size_t> ResolveSignatureArgInputIndex(
-    const CompiledModel& model, size_t arg_index,
-    absl::string_view fallback_name = "") {
-  const std::string exact_arg = absl::StrCat("args_", arg_index);
-  const std::string suffixed_arg = absl::StrCat("_", exact_arg);
-  const std::string prefixed_arg = absl::StrCat("args_", arg_index, ":");
-  auto names_res = model.GetSignatureInputNames();
-  if (names_res.HasValue()) {
-    const auto& names = *names_res;
-    for (size_t i = 0; i < names.size(); ++i) {
-      if (names[i] == exact_arg || absl::EndsWith(names[i], suffixed_arg) ||
-          absl::StrContains(names[i], prefixed_arg)) {
-        return i;
-      }
-    }
-    if (!fallback_name.empty()) {
-      for (size_t i = 0; i < names.size(); ++i) {
-        if (names[i] == fallback_name) {
-          return i;
-        }
-      }
-    }
-    if (arg_index < names.size()) {
-      return arg_index;
-    }
-    return absl::NotFoundError(absl::StrCat(
-        "Input argument ", exact_arg, " exceeds model signature input count (",
-        names.size(), ")."));
-  }
-  return arg_index;
-}
 
 constexpr std::array<lm::proto::Text2ImageMetadata::TfLiteModelType, 3>
     kTextEncTypes = {
@@ -132,102 +95,8 @@ absl::Status RegisterCompiledModel(
     Flux2GraphCompilerFn* absl_nullable graph_compiler) {
   LITERT_ASSIGN_OR_RETURN(absl::string_view buffer,
                           lm_resources.GetTFLiteModelBuffer(model_type));
-  const bool is_nvidia =
-      IsNvidiaNpu(options.backend, options.litert_dispatch_lib_dir);
-  auto wrap_nvidia_compile_error = [&](const absl::Status& status) {
-    if (!is_nvidia) {
-      return status;
-    }
-    ABSL_LOG(INFO) << absl::StrFormat(
-        "OMNI_NPU_GRAPH {\"name\":\"%s\",\"fully_accelerated\":false}",
-        resource_name);
-    return absl::Status(
-        status.code(),
-        absl::StrCat("NVIDIA NPU graph '", resource_name,
-                     "' failed to compile: ", status.message(),
-                     options.npu_require_full_acceleration
-                         ? "; pass --npu_allow_cpu_fallback to permit CPU "
-                           "fallback."
-                         : ""));
-  };
-  bool fully_accelerated = false;
-  std::optional<CompiledModel> compiled_model;
-  auto compile_graph = [&]() -> absl::Status {
-    if (graph_compiler != nullptr) {
-      absl::StatusOr<bool> compiled_or =
-          (*graph_compiler)(env, options, buffer, resource_name, resources);
-      if (!compiled_or.ok()) {
-        return wrap_nvidia_compile_error(compiled_or.status());
-      }
-      fully_accelerated = *compiled_or;
-      return absl::OkStatus();
-    }
-    absl::StatusOr<CompiledModel> compiled_or =
-        CreateCompiledModelFromBuffer(env, options, buffer, resource_name);
-    if (!compiled_or.ok()) {
-      return wrap_nvidia_compile_error(compiled_or.status());
-    }
-    compiled_model.emplace(std::move(*compiled_or));
-    return absl::OkStatus();
-  };
-  if (is_nvidia) {
-    // Serialize NVIDIA graph compilation with other LiteRT-LM / Omni NVIDIA
-    // env helpers via `lm::NvidiaEnvMutex()`. Construct
-    // `partition_policy_guard` AFTER `env_lock` so the guard restores the env
-    // var before unlocking.
-    absl::MutexLock env_lock(lm::NvidiaEnvMutex());
-    ScopedEnvVar partition_policy_guard = ScopedEnvVar::CreateWhileHoldingLock(
-        kNvidiaPartitionPolicyEnvVar, kNvidiaPartitionPolicyDiffusion);
-    ABSL_RETURN_IF_ERROR(compile_graph());
-  } else {
-    ABSL_RETURN_IF_ERROR(compile_graph());
-  }
-  if (is_nvidia && compiled_model.has_value()) {
-    auto accel = compiled_model->IsNonCpuFullyAccelerated();
-    if (!accel.HasValue()) {
-      if (options.npu_require_full_acceleration) {
-        return wrap_nvidia_compile_error(absl::InternalError(absl::StrCat(
-            "Failed to query acceleration status: ", accel.Error().Message())));
-      }
-      ABSL_LOG(WARNING) << "Failed to query NVIDIA NPU acceleration status "
-                           "for graph '"
-                        << resource_name << "': " << accel.Error().Message();
-      fully_accelerated = false;
-    } else {
-      fully_accelerated = *accel;
-    }
-  }
-  if (is_nvidia) {
-    ABSL_LOG(INFO) << absl::StrFormat(
-        "OMNI_NPU_GRAPH {\"name\":\"%s\",\"fully_accelerated\":%s}",
-        resource_name, fully_accelerated ? "true" : "false");
-    if (options.npu_require_full_acceleration && !fully_accelerated) {
-      return absl::FailedPreconditionError(absl::StrCat(
-          "NVIDIA NPU graph '", resource_name,
-          "' is not fully accelerated; pass --npu_allow_cpu_fallback to permit "
-          "CPU fallback."));
-    }
-  }
-  if (compiled_model.has_value()) {
-    ABSL_RETURN_IF_ERROR(resources.AddCompiledModel(
-        resource_name,
-        std::make_shared<CompiledModel>(std::move(*compiled_model))));
-  }
-  return absl::OkStatus();
-}
-
-std::vector<std::string> GetSignatureOutputNameList(
-    const CompiledModel& model) {
-  std::vector<std::string> out;
-  auto names = model.GetSignatureOutputNames();
-  if (!names.HasValue()) {
-    return out;
-  }
-  out.reserve(names->size());
-  for (const auto& name : *names) {
-    out.emplace_back(name.data(), name.size());
-  }
-  return out;
+  return CompileAndRegisterT2iGraph(env, options, buffer, resource_name,
+                                    resources, graph_compiler);
 }
 
 absl::Status CreateKleinComponents(
@@ -533,20 +402,8 @@ absl::Status InitFlux2ResourcesImpl(
       IsNvidiaNpu(dit_backend, litert_dispatch_lib_dir) ||
       IsNvidiaNpu(vae_backend, litert_dispatch_lib_dir);
   if (uses_nvidia_npu) {
-    const std::string resolved_litertlm = ResolveLitertLmPath(model_folder);
-    const absl::string_view cache_model_path =
-        resolved_litertlm.empty() ? model_folder
-                                  : absl::string_view(resolved_litertlm);
-    ABSL_ASSIGN_OR_RETURN(
-        const ModelCacheConfig resolved_cache,
-        ResolveModelCache("flux2", cache_model_path, cache_dir));
-    if (resolved_cache.dir.empty()) {
-      return absl::InvalidArgumentError(
-          "FLUX.2 on NVIDIA NPU requires a writable cache directory so "
-          "TensorRT-RTX engines are cached on disk instead of being recompiled "
-          "and embedded in memory on every run; pass a writable --cache_dir "
-          "(not --cache_dir=:nocache).");
-    }
+    ABSL_RETURN_IF_ERROR(ValidateNvidiaNpuT2iCacheDir(
+        "flux2", "FLUX.2", model_folder, cache_dir));
   }
 
   ABSL_ASSIGN_OR_RETURN(
@@ -628,34 +485,8 @@ absl::StatusOr<Flux2ResolvedGpuPrecisions> ResolveFlux2GpuPrecisionsForTesting(
 absl::Status ValidateFlux2SessionImageSize(
     const Flux2ModelConfig& config,
     const MessageLite* absl_nullable session_config) {
-  if (session_config == nullptr) {
-    return absl::OkStatus();
-  }
-  lm::proto::Text2ImageSessionConfig parsed;
-  if (session_config->GetTypeName() != parsed.GetTypeName()) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "Expected Text2ImageSessionConfig for FLUX.2 session_config, got '",
-        session_config->GetTypeName(), "'."));
-  }
-  parsed.CheckTypeAndMergeFrom(*session_config);
-  const int width = parsed.width();
-  const int height = parsed.height();
-  if (width == 0 && height == 0) {
-    return absl::OkStatus();
-  }
-  if (width <= 0 || height <= 0 || width != height) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "FLUX.2 requires square image dimensions matching bundle static "
-        "img_size %dx%d, got %dx%d.",
-        config.img_size, config.img_size, width, height));
-  }
-  if (width != config.img_size) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "Requested --img_size %dx%d does not match FLUX.2 bundle static "
-        "img_size %dx%d (pass --img_size=0 or --img_size=%d).",
-        width, height, config.img_size, config.img_size, config.img_size));
-  }
-  return absl::OkStatus();
+  return ValidateSquareSessionImageSize(config.img_size, "FLUX.2",
+                                        session_config);
 }
 
 absl::Status InitFlux2Resources(

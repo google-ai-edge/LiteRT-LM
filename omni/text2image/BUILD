@@ -41,6 +41,34 @@ cc_library(
 )
 
 cc_library(
+    name = "t2i_compile_utils",
+    srcs = ["t2i_compile_utils.cc"],
+    hdrs = ["t2i_compile_utils.h"],
+    deps = [
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/functional:any_invocable",
+        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@litert//litert/cc:litert_compiled_model",
+        "@litert//litert/cc:litert_environment",
+        "//omni:omni_session",
+        "//omni/base:model_cache",
+        "//omni/base:model_resources",
+        "//omni/base:model_utils",
+        "//omni/base:nvidia_npu",
+        "//runtime/components:model_resources",
+        "//runtime/proto:text2image_session_config_cc_proto",
+        "//runtime/util:nvidia_cache_env",
+    ],
+)
+
+cc_library(
     name = "io_types",
     hdrs = ["io_types.h"],
     deps = [
@@ -330,12 +358,46 @@ cc_library(
     alwayslink = 1,
 )
 
+cc_library(
+    name = "flux3_klein",
+    srcs = ["flux3_klein.cc"],
+    hdrs = ["flux3_klein.h"],
+    deps = [
+        ":text2image_session",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_options",
+        "@litert//litert/cc/options:litert_gpu_options",
+        "//omni:omni_engine_header",
+        "//omni:omni_registry",
+        "//omni:omni_session",
+        "//omni/base:io_types",
+        "//omni/base:model_resources",
+        "//omni/base:model_utils",
+        "//omni/text2image/flux3:flux3_factory",
+        "//omni/text2image/flux3:flux3_model_config",
+        "//runtime/components:model_resources",
+        "//runtime/proto:image_gen_model_type_cc_proto",
+        "//runtime/proto:text2image_metadata_cc_proto",
+    ],
+    alwayslink = 1,
+)
+
 cc_test(
     name = "text2image_session_test",
     srcs = ["text2image_session_test.cc"],
     deps = [
         ":bonsai_flux2",  # build_cleaner: keep
         ":flux2_klein",  # build_cleaner: keep
+        ":flux3_klein",  # build_cleaner: keep
         ":image_decoder",
         ":prompt_source",
         ":text2image_session",
@@ -378,6 +440,7 @@ cc_binary(
     deps = [
         ":bonsai_flux2",  # build_cleaner: keep
         ":flux2_klein",  # build_cleaner: keep
+        ":flux3_klein",  # build_cleaner: keep
         "@com_google_absl//absl/flags:flag",
         "@com_google_absl//absl/flags:parse",
         "@com_google_absl//absl/log:absl_log",

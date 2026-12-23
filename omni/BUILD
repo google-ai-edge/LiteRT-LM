@@ -396,6 +396,7 @@ omni_runner_binary(
         "//omni/speech2text:whisper",  # build_cleaner: keep
         "//omni/text2image:bonsai_flux2",  # build_cleaner: keep
         "//omni/text2image:flux2_klein",  # build_cleaner: keep
+        "//omni/text2image:flux3_klein",  # build_cleaner: keep
         "//omni/text2speech:kokoro",  # build_cleaner: keep
         "//omni/text2speech:qwen3_tts",  # build_cleaner: keep
     ],
