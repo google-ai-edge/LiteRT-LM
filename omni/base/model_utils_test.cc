@@ -988,5 +988,98 @@ TEST(ModelUtilsTest, CreateCompiledModelBindsTfLiteWeightsSection) {
   EXPECT_NE(compiled, nullptr);
 }
 
+TEST(ModelUtilsTest,
+     CreateCompilationOptionsConfiguresNvidiaNpuStrictAndFallback) {
+  const std::filesystem::path root =
+      std::filesystem::path(::testing::TempDir()) / "model_utils_nvidia_npu";
+  std::filesystem::remove_all(root);
+  const std::filesystem::path dispatch_dir = root / "dispatch";
+  const std::filesystem::path cache_dir = root / "cache";
+  const std::filesystem::path model_file = root / "model.litertlm";
+  std::filesystem::create_directories(dispatch_dir);
+  std::filesystem::create_directories(cache_dir);
+  {
+    std::ofstream lib(dispatch_dir / "libLiteRtDispatch_Nvidia.so");
+    ASSERT_TRUE(lib.good());
+    std::ofstream model(model_file);
+    model << "fake";
+    ASSERT_TRUE(model.good());
+  }
+  absl::Cleanup cleanup = [&] { std::filesystem::remove_all(root); };
+
+  // MakeModelOptions forwards trailing litert_dispatch_lib_dir.
+  ModelOptions strict_opts = MakeModelOptions(
+      root.string(), cache_dir.string(), lm::Backend::NPU, /*num_threads=*/6,
+      /*force_fp32_on_gpu=*/false, /*gpu_precision=*/std::nullopt,
+      dispatch_dir.string());
+  EXPECT_EQ(strict_opts.litert_dispatch_lib_dir, dispatch_dir.string());
+  EXPECT_FALSE(strict_opts.npu_require_full_acceleration);
+
+  // Strict NVIDIA NPU: kNpu only, RejectPartialCompilation=true, no mobile NPU
+  // options, no CPU/XNNPack cache configured.
+  strict_opts.npu_require_full_acceleration = true;
+  ASSERT_OK_AND_ASSIGN(
+      Options comp_strict,
+      CreateCompilationOptions(strict_opts, "nv_strict", model_file.string()));
+  auto strict_accel = comp_strict.GetHardwareAccelerators();
+  ASSERT_TRUE(strict_accel.HasValue());
+  EXPECT_EQ(*strict_accel, static_cast<int>(HwAccelerators::kNpu));
+  auto compiler_opts = comp_strict.GetCompilerOptions();
+  ASSERT_TRUE(compiler_opts.HasValue());
+  auto reject_partial = compiler_opts->GetRejectPartialCompilation();
+  ASSERT_TRUE(reject_partial.HasValue());
+  EXPECT_TRUE(*reject_partial);
+#if !defined(LITERT_DISABLE_NPU)
+  auto strict_qnn = comp_strict.GetOptions<qualcomm::QualcommOptions>();
+  ASSERT_TRUE(strict_qnn.HasValue());
+  EXPECT_EQ(strict_qnn->GetHtpPerformanceMode(),
+            qualcomm::QualcommOptions::HtpPerformanceMode::kDefault);
+  auto strict_gt = comp_strict.GetOptions<google_tensor::GoogleTensorOptions>();
+  ASSERT_TRUE(strict_gt.HasValue());
+  EXPECT_EQ(strict_gt->GetPerformanceMode(),
+            google_tensor::GoogleTensorOptions::PerformanceMode::kBalanced);
+#endif  // !defined(LITERT_DISABLE_NPU)
+  auto strict_cpu = comp_strict.GetOptions<CpuOptions>();
+  ASSERT_TRUE(strict_cpu.HasValue());
+  auto strict_xnn_cache = strict_cpu->GetXNNPackWeightCachePath();
+  EXPECT_TRUE(!strict_xnn_cache.HasValue() || strict_xnn_cache->empty());
+
+  // Non-strict NVIDIA NPU (fallback allowed): kNpu|kCpu, no mobile NPU options,
+  // CPU options and XNNPack cache configured.
+  ModelOptions fallback_opts = strict_opts;
+  fallback_opts.npu_require_full_acceleration = false;
+  ASSERT_OK_AND_ASSIGN(Options comp_fallback,
+                       CreateCompilationOptions(fallback_opts, "nv_fallback",
+                                                model_file.string()));
+  auto fallback_accel = comp_fallback.GetHardwareAccelerators();
+  ASSERT_TRUE(fallback_accel.HasValue());
+  EXPECT_EQ(*fallback_accel,
+            (HwAccelerators::kNpu | HwAccelerators::kCpu).value);
+  auto fallback_compiler = comp_fallback.GetCompilerOptions();
+  ASSERT_TRUE(fallback_compiler.HasValue());
+  auto fallback_reject = fallback_compiler->GetRejectPartialCompilation();
+  EXPECT_TRUE(!fallback_reject.HasValue() || !*fallback_reject);
+#if !defined(LITERT_DISABLE_NPU)
+  auto fallback_qnn = comp_fallback.GetOptions<qualcomm::QualcommOptions>();
+  ASSERT_TRUE(fallback_qnn.HasValue());
+  EXPECT_EQ(fallback_qnn->GetHtpPerformanceMode(),
+            qualcomm::QualcommOptions::HtpPerformanceMode::kDefault);
+  auto fallback_gt =
+      comp_fallback.GetOptions<google_tensor::GoogleTensorOptions>();
+  ASSERT_TRUE(fallback_gt.HasValue());
+  EXPECT_EQ(fallback_gt->GetPerformanceMode(),
+            google_tensor::GoogleTensorOptions::PerformanceMode::kBalanced);
+#endif  // !defined(LITERT_DISABLE_NPU)
+  auto fallback_cpu = comp_fallback.GetOptions<CpuOptions>();
+  ASSERT_TRUE(fallback_cpu.HasValue());
+  auto fallback_threads = fallback_cpu->GetNumThreads();
+  ASSERT_TRUE(fallback_threads.HasValue());
+  EXPECT_EQ(*fallback_threads, 6);
+  auto fallback_xnn_cache = fallback_cpu->GetXNNPackWeightCachePath();
+  ASSERT_TRUE(fallback_xnn_cache.HasValue());
+  EXPECT_THAT(std::string(*fallback_xnn_cache),
+              testing::EndsWith(".xnnpack_cache"));
+}
+
 }  // namespace
 }  // namespace litert::omni
