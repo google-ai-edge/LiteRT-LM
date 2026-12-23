@@ -209,6 +209,7 @@ cc_test(
         "//runtime/executor:executor_settings_base",
         "//runtime/executor:llm_executor_settings",
         "//runtime/executor:llm_litert_verifier",
+        "//runtime/executor:state_interface",
         "//runtime/executor/litert:state",
         "//runtime/executor/nvidia:speculative_drafter_kind",
         "//runtime/executor/nvidia:tensor_buffer_copier",
