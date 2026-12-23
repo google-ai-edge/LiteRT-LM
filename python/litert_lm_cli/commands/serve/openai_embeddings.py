@@ -55,7 +55,7 @@ Sample cURL commands:
         }
       }'
 
-4. Image Embedding (via local file path):
+4. Image Embedding (via HTTPS URL):
     curl http://127.0.0.1:9379/v1/embeddings \
       -H "Content-Type: application/json" \
       -d '{
@@ -63,7 +63,7 @@ Sample cURL commands:
         "input": {
           "type": "image_url",
           "image_url": {
-            "url": "file:///path/to/image.png"
+            "url": "https://example.com/image.png"
           }
         }
       }'
@@ -106,11 +106,11 @@ Sample cURL commands:
         "input": [
           [{
             "type": "image_url",
-            "image_url": {"url": "file:///path/to/image1.png"}
+            "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAA..."}
           }],
           [{
             "type": "image_url",
-            "image_url": {"url": "file:///path/to/image2.png"}
+            "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAA..."}
           }]
         ]
       }'
@@ -122,7 +122,6 @@ import base64
 import math
 import struct
 from typing import Any
-import urllib.request
 
 import litert_lm
 from litert_lm_cli.commands.serve import openai_common
@@ -165,26 +164,33 @@ def _parse_embedding_content_part(part: Any) -> str | litert_lm.Content:
             "Unsupported data URL format (only base64 is supported)"
         )
       if url.startswith(("http://", "https://")):
-        with urllib.request.urlopen(url, timeout=10) as response:
-          return litert_lm.Content.ImageBytes(response.read())
-      path = url
-      if path.startswith("file://"):
-        path = path[7:]
-      return litert_lm.Content.ImageFile(path)
+        return litert_lm.Content.ImageBytes(
+            openai_common.download_image_bytes(url)
+        )
+      raise ValueError(
+          "Local file paths and file:// URLs are not allowed in image_url; "
+          "use data: base64 or http(s) URLs instead."
+      )
     if part_type == "input_audio":
       input_audio = part.get("input_audio", {})
       data = input_audio.get("data", "")
       return litert_lm.Content.AudioBytes(base64.b64decode(data))
     if part_type == "image":
+      if "path" in part:
+        raise ValueError(
+            "Loading media from a filesystem 'path' is disabled; "
+            "use 'blob' with base64-encoded data instead."
+        )
       if "blob" in part:
         return litert_lm.Content.ImageBytes(base64.b64decode(part["blob"]))
-      if "path" in part:
-        return litert_lm.Content.ImageFile(part["path"])
     if part_type == "audio":
+      if "path" in part:
+        raise ValueError(
+            "Loading media from a filesystem 'path' is disabled; "
+            "use 'blob' with base64-encoded data instead."
+        )
       if "blob" in part:
         return litert_lm.Content.AudioBytes(base64.b64decode(part["blob"]))
-      if "path" in part:
-        return litert_lm.Content.AudioFile(part["path"])
     raise ValueError(f"Unsupported content part type: {part_type!r}")
   raise ValueError(f"Unsupported input element type: {type(part).__name__}")
 
