@@ -27,23 +27,26 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
-#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/litert_runner.h"
 #include "omni/base/model_resources.h"
 #include "omni/base/model_utils.h"
+#include "omni/base/nvidia_npu.h"
 #include "omni/base/stage.h"
+#include "omni/omni_session.h"
 #include "omni/text2image/flux2/flux2_denoiser_stage.h"
 #include "omni/text2image/flux2/flux2_model_config.h"
 #include "omni/text2image/flux2/flux2_vae_decoder_stage.h"
 #include "omni/text2image/flux2/klein_denoiser_stage.h"
 #include "omni/text2image/flux2/klein_text_encoder_stage.h"
 #include "omni/text2image/prompt_source.h"
+#include "omni/text2image/t2i_compile_utils.h"
 #include "omni/text2image/text2image_session.h"
 #include "omni/text2image/text_encoder_stage.h"
 #include "runtime/components/model_resources.h"
@@ -56,38 +59,6 @@
 
 namespace litert::omni::text2image {
 namespace {
-
-absl::StatusOr<size_t> ResolveSignatureArgInputIndex(
-    const CompiledModel& model, size_t arg_index,
-    absl::string_view fallback_name = "") {
-  const std::string exact_arg = absl::StrCat("args_", arg_index);
-  const std::string suffixed_arg = absl::StrCat("_", exact_arg);
-  const std::string prefixed_arg = absl::StrCat("args_", arg_index, ":");
-  auto names_res = model.GetSignatureInputNames();
-  if (names_res.HasValue()) {
-    const auto& names = *names_res;
-    for (size_t i = 0; i < names.size(); ++i) {
-      if (names[i] == exact_arg || absl::EndsWith(names[i], suffixed_arg) ||
-          absl::StrContains(names[i], prefixed_arg)) {
-        return i;
-      }
-    }
-    if (!fallback_name.empty()) {
-      for (size_t i = 0; i < names.size(); ++i) {
-        if (names[i] == fallback_name) {
-          return i;
-        }
-      }
-    }
-    if (arg_index < names.size()) {
-      return arg_index;
-    }
-    return absl::NotFoundError(absl::StrCat(
-        "Input argument ", exact_arg, " exceeds model signature input count (",
-        names.size(), ")."));
-  }
-  return arg_index;
-}
 
 constexpr std::array<lm::proto::Text2ImageMetadata::TfLiteModelType, 3>
     kTextEncTypes = {
@@ -120,14 +91,12 @@ absl::Status RegisterCompiledModel(
     ::litert::Environment& env, lm::ModelResources& lm_resources,
     const ModelOptions& options,
     lm::proto::Text2ImageMetadata::TfLiteModelType model_type,
-    absl::string_view resource_name, ModelResources& resources) {
+    absl::string_view resource_name, ModelResources& resources,
+    Flux2GraphCompilerFn* absl_nullable graph_compiler) {
   LITERT_ASSIGN_OR_RETURN(absl::string_view buffer,
                           lm_resources.GetTFLiteModelBuffer(model_type));
-  LITERT_ASSIGN_OR_RETURN(
-      auto compiled,
-      CreateCompiledModelFromBuffer(env, options, buffer, resource_name));
-  return resources.AddCompiledModel(
-      resource_name, std::make_shared<CompiledModel>(std::move(compiled)));
+  return CompileAndRegisterT2iGraph(env, options, buffer, resource_name,
+                                    resources, graph_compiler);
 }
 
 absl::Status CreateKleinComponents(
@@ -161,6 +130,8 @@ absl::Status CreateKleinComponents(
     ABSL_ASSIGN_OR_RETURN(
         textenc_config.shard_input_indices[i].sin,
         ResolveSignatureArgInputIndex(*shard_model, 3, "sin"));
+    textenc_config.shard_output_names[i] =
+        GetSignatureOutputNameList(*shard_model);
     textenc_runners[i] = std::make_unique<LiteRtRunnerImpl>(shard_model.get());
   }
   ABSL_ASSIGN_OR_RETURN(
@@ -171,6 +142,7 @@ absl::Status CreateKleinComponents(
 
   KleinDenoiserStage::Runners dit_runners;
   KleinDenoiserStage::InputIndices dit_indices;
+  KleinDenoiserStage::OutputNames dit_output_names;
 
   ABSL_ASSIGN_OR_RETURN(std::shared_ptr<CompiledModel> initial_model,
                         resources.GetCompiledModel("flux2_dit_initial"));
@@ -182,6 +154,7 @@ absl::Status CreateKleinComponents(
       ResolveSignatureArgInputIndex(*initial_model, 1, "enc"));
   ABSL_ASSIGN_OR_RETURN(dit_indices.initial.t,
                         ResolveSignatureArgInputIndex(*initial_model, 2, "t"));
+  dit_output_names.initial = GetSignatureOutputNameList(*initial_model);
   dit_runners.initial =
       std::make_unique<LiteRtRunnerImpl>(initial_model.get());
 
@@ -204,6 +177,7 @@ absl::Status CreateKleinComponents(
     ABSL_ASSIGN_OR_RETURN(
         dit_indices.double_blocks[i].mod_txt,
         ResolveSignatureArgInputIndex(*dbl_model, 5, "mod_txt"));
+    dit_output_names.double_blocks[i] = GetSignatureOutputNameList(*dbl_model);
     dit_runners.double_blocks[i] =
         std::make_unique<LiteRtRunnerImpl>(dbl_model.get());
   }
@@ -222,6 +196,7 @@ absl::Status CreateKleinComponents(
     ABSL_ASSIGN_OR_RETURN(
         dit_indices.single_blocks[i].mod_single,
         ResolveSignatureArgInputIndex(*sgl_model, 3, "mod_single"));
+    dit_output_names.single_blocks[i] = GetSignatureOutputNameList(*sgl_model);
     dit_runners.single_blocks[i] =
         std::make_unique<LiteRtRunnerImpl>(sgl_model.get());
   }
@@ -233,13 +208,29 @@ absl::Status CreateKleinComponents(
       ResolveSignatureArgInputIndex(*final_model, 0, "joint"));
   ABSL_ASSIGN_OR_RETURN(dit_indices.final_stage.temb,
                         ResolveSignatureArgInputIndex(*final_model, 1, "temb"));
+  dit_output_names.final_stage = GetSignatureOutputNameList(*final_model);
   dit_runners.final_stage =
       std::make_unique<LiteRtRunnerImpl>(final_model.get());
 
+  constexpr absl::string_view kSharedJointABufferKey =
+      "flux2_dit_single_0_joint_a";
+  auto shared_joint_a = resources.GetSharedBuffer(kSharedJointABufferKey);
+  if (!shared_joint_a.ok() && !absl::IsNotFound(shared_joint_a.status())) {
+    return shared_joint_a.status();
+  }
   ABSL_ASSIGN_OR_RETURN(
       auto denoiser,
-      KleinDenoiserStage::Create(text_encoder.get(), config,
-                                 std::move(dit_runners), dit_indices));
+      KleinDenoiserStage::Create(
+          text_encoder.get(), config, std::move(dit_runners), dit_indices,
+          resources.environment().get(), std::move(dit_output_names),
+          shared_joint_a.ok() ? &*shared_joint_a : nullptr));
+  if (absl::IsNotFound(shared_joint_a.status())) {
+    if (std::optional<TensorBuffer> anchor = denoiser->DuplicateJointAAnchor();
+        anchor.has_value()) {
+      ABSL_RETURN_IF_ERROR(
+          resources.SetSharedBuffer(kSharedJointABufferKey, std::move(*anchor)));
+    }
+  }
 
   ABSL_ASSIGN_OR_RETURN(std::shared_ptr<CompiledModel> vae_model,
                         resources.GetCompiledModel("flux2_vae"));
@@ -247,7 +238,8 @@ absl::Status CreateKleinComponents(
       auto vae_decoder,
       Flux2VaeDecoderStage::Create(
           denoiser.get(), config,
-          std::make_unique<LiteRtRunnerImpl>(vae_model.get())));
+          std::make_unique<LiteRtRunnerImpl>(vae_model.get()),
+          GetSignatureOutputNameList(*vae_model)));
 
   *output_stage = vae_decoder.get();
   stages.push_back(std::move(prompt_source));
@@ -268,6 +260,9 @@ absl::Status CreateBonsaiComponents(
                         resources.GetCompiledModel("flux2_textenc"));
   TextEncoderStage::Config textenc_config;
   textenc_config.seq_len = config.seq_len;
+  textenc_config.stage_dump_resource_name = "flux2_textenc";
+  textenc_config.stage_dump_output_names =
+      GetSignatureOutputNameList(*textenc_model);
   ABSL_ASSIGN_OR_RETURN(
       textenc_config.input_indices.input_ids,
       ResolveSignatureArgInputIndex(*textenc_model, 0, "input_ids"));
@@ -299,7 +294,8 @@ absl::Status CreateBonsaiComponents(
       auto denoiser,
       Flux2DenoiserStage::Create(
           text_encoder.get(), config,
-          std::make_unique<LiteRtRunnerImpl>(dit_model.get()), dit_indices));
+          std::make_unique<LiteRtRunnerImpl>(dit_model.get()), dit_indices,
+          GetSignatureOutputNameList(*dit_model)));
 
   ABSL_ASSIGN_OR_RETURN(std::shared_ptr<CompiledModel> vae_model,
                         resources.GetCompiledModel("flux2_vae"));
@@ -307,7 +303,8 @@ absl::Status CreateBonsaiComponents(
       auto vae_decoder,
       Flux2VaeDecoderStage::Create(
           denoiser.get(), config,
-          std::make_unique<LiteRtRunnerImpl>(vae_model.get())));
+          std::make_unique<LiteRtRunnerImpl>(vae_model.get()),
+          GetSignatureOutputNameList(*vae_model)));
 
   *output_stage = vae_decoder.get();
   // The first stage must be `PromptSource`.
@@ -359,21 +356,14 @@ absl::StatusOr<Flux2ResolvedGpuPrecisions> ResolveFlux2GpuPrecisions(
   };
 }
 
-}  // namespace
-
-absl::StatusOr<Flux2ResolvedGpuPrecisions> ResolveFlux2GpuPrecisionsForTesting(
-    const Flux2ModelConfig& config,
-    const lm::proto::Text2ImageMetadata* absl_nullable embedded_metadata) {
-  return ResolveFlux2GpuPrecisions(config, embedded_metadata);
-}
-
-absl::Status InitFlux2Resources(Flux2ModelConfig& config,
-                                absl::string_view model_folder,
-                                absl::string_view cache_dir,
-                                lm::Backend backend, int num_threads,
-                                ::litert::Environment& env,
-                                ModelResources& resources,
-                                bool use_embedded_precision_defaults) {
+absl::Status InitFlux2ResourcesImpl(
+    Flux2ModelConfig& config, absl::string_view model_folder,
+    absl::string_view cache_dir, lm::Backend backend, int num_threads,
+    ::litert::Environment& env, ModelResources& resources,
+    bool use_embedded_precision_defaults,
+    absl::string_view litert_dispatch_lib_dir, bool npu_allow_cpu_fallback,
+    Flux2GraphCompilerFn* absl_nullable graph_compiler,
+    const MessageLite* absl_nullable session_config) {
   if (!resources.HasLmModelResources()) {
     return absl::NotFoundError(
         absl::StrCat("No .litertlm model container found in: ", model_folder));
@@ -395,6 +385,7 @@ absl::Status InitFlux2Resources(Flux2ModelConfig& config,
       PopulateFlux2ArchConfigFromProto(model_type.flux2_klein(), config);
     }
   }
+  ABSL_RETURN_IF_ERROR(ValidateFlux2SessionImageSize(config, session_config));
   if (!config.is_klein &&
       lm_resources
           ->GetTFLiteModelBuffer(lm::proto::Text2ImageMetadata::
@@ -406,21 +397,33 @@ absl::Status InitFlux2Resources(Flux2ModelConfig& config,
   const lm::Backend textenc_backend = config.textenc_backend.value_or(backend);
   const lm::Backend dit_backend = config.dit_backend.value_or(backend);
   const lm::Backend vae_backend = config.vae_backend.value_or(backend);
+  const bool uses_nvidia_npu =
+      IsNvidiaNpu(textenc_backend, litert_dispatch_lib_dir) ||
+      IsNvidiaNpu(dit_backend, litert_dispatch_lib_dir) ||
+      IsNvidiaNpu(vae_backend, litert_dispatch_lib_dir);
+  if (uses_nvidia_npu) {
+    ABSL_RETURN_IF_ERROR(ValidateNvidiaNpuT2iCacheDir(
+        "flux2", "FLUX.2", model_folder, cache_dir));
+  }
+
   ABSL_ASSIGN_OR_RETURN(
       const Flux2ResolvedGpuPrecisions precisions,
       ResolveFlux2GpuPrecisions(
           config,
           use_embedded_precision_defaults ? embedded_metadata : nullptr));
 
-  ModelOptions textenc_options =
-      MakeModelOptions(model_folder, cache_dir, textenc_backend, num_threads,
-                       /*force_fp32_on_gpu=*/false, precisions.textenc);
-  ModelOptions dit_options =
-      MakeModelOptions(model_folder, cache_dir, dit_backend, num_threads,
-                       /*force_fp32_on_gpu=*/false, precisions.dit);
-  ModelOptions vae_options =
-      MakeModelOptions(model_folder, cache_dir, vae_backend, num_threads,
-                       /*force_fp32_on_gpu=*/false, precisions.vae);
+  ModelOptions textenc_options = MakeModelOptions(
+      model_folder, cache_dir, textenc_backend, num_threads,
+      /*force_fp32_on_gpu=*/false, precisions.textenc, litert_dispatch_lib_dir);
+  textenc_options.npu_require_full_acceleration = !npu_allow_cpu_fallback;
+  ModelOptions dit_options = MakeModelOptions(
+      model_folder, cache_dir, dit_backend, num_threads,
+      /*force_fp32_on_gpu=*/false, precisions.dit, litert_dispatch_lib_dir);
+  dit_options.npu_require_full_acceleration = !npu_allow_cpu_fallback;
+  ModelOptions vae_options = MakeModelOptions(
+      model_folder, cache_dir, vae_backend, num_threads,
+      /*force_fp32_on_gpu=*/false, precisions.vae, litert_dispatch_lib_dir);
+  vae_options.npu_require_full_acceleration = !npu_allow_cpu_fallback;
 
   if (config.is_klein) {
     ABSL_RETURN_IF_ERROR(
@@ -429,46 +432,89 @@ absl::Status InitFlux2Resources(Flux2ModelConfig& config,
     for (size_t i = 0; i < kTextEncTypes.size(); ++i) {
       ABSL_RETURN_IF_ERROR(RegisterCompiledModel(
           env, *lm_resources, textenc_options, kTextEncTypes[i],
-          absl::StrCat("flux2_textenc_", i), resources));
+          absl::StrCat("flux2_textenc_", i), resources, graph_compiler));
     }
 
     ABSL_RETURN_IF_ERROR(RegisterCompiledModel(
         env, *lm_resources, dit_options,
         lm::proto::Text2ImageMetadata::TF_LITE_DIFFUSION_TRANSFORMER_INITIAL,
-        "flux2_dit_initial", resources));
+        "flux2_dit_initial", resources, graph_compiler));
 
     for (size_t i = 0; i < kDoubleBlockTypes.size(); ++i) {
       ABSL_RETURN_IF_ERROR(RegisterCompiledModel(
           env, *lm_resources, dit_options, kDoubleBlockTypes[i],
-          absl::StrCat("flux2_dit_double_", i), resources));
+          absl::StrCat("flux2_dit_double_", i), resources, graph_compiler));
     }
 
     for (size_t i = 0; i < kSingleBlockTypes.size(); ++i) {
       ABSL_RETURN_IF_ERROR(RegisterCompiledModel(
           env, *lm_resources, dit_options, kSingleBlockTypes[i],
-          absl::StrCat("flux2_dit_single_", i), resources));
+          absl::StrCat("flux2_dit_single_", i), resources, graph_compiler));
     }
 
     ABSL_RETURN_IF_ERROR(RegisterCompiledModel(
         env, *lm_resources, dit_options,
         lm::proto::Text2ImageMetadata::TF_LITE_DIFFUSION_TRANSFORMER_FINAL,
-        "flux2_dit_final", resources));
+        "flux2_dit_final", resources, graph_compiler));
   } else {
     ABSL_RETURN_IF_ERROR(RegisterCompiledModel(
         env, *lm_resources, textenc_options,
         lm::proto::Text2ImageMetadata::TF_LITE_TEXT_ENCODER, "flux2_textenc",
-        resources));
+        resources, graph_compiler));
     ABSL_RETURN_IF_ERROR(RegisterCompiledModel(
         env, *lm_resources, dit_options,
         lm::proto::Text2ImageMetadata::TF_LITE_IMAGE_DENOISER, "flux2_dit",
-        resources));
+        resources, graph_compiler));
   }
 
   ABSL_RETURN_IF_ERROR(RegisterCompiledModel(
       env, *lm_resources, vae_options,
       lm::proto::Text2ImageMetadata::TF_LITE_IMAGE_DECODER, "flux2_vae",
-      resources));
+      resources, graph_compiler));
   return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::StatusOr<Flux2ResolvedGpuPrecisions> ResolveFlux2GpuPrecisionsForTesting(
+    const Flux2ModelConfig& config,
+    const lm::proto::Text2ImageMetadata* absl_nullable embedded_metadata) {
+  return ResolveFlux2GpuPrecisions(config, embedded_metadata);
+}
+
+absl::Status ValidateFlux2SessionImageSize(
+    const Flux2ModelConfig& config,
+    const MessageLite* absl_nullable session_config) {
+  return ValidateSquareSessionImageSize(config.img_size, "FLUX.2",
+                                        session_config);
+}
+
+absl::Status InitFlux2Resources(
+    Flux2ModelConfig& config, absl::string_view model_folder,
+    absl::string_view cache_dir, lm::Backend backend, int num_threads,
+    ::litert::Environment& env, ModelResources& resources,
+    bool use_embedded_precision_defaults,
+    absl::string_view litert_dispatch_lib_dir, bool npu_allow_cpu_fallback,
+    const MessageLite* absl_nullable session_config) {
+  return InitFlux2ResourcesImpl(config, model_folder, cache_dir, backend,
+                                num_threads, env, resources,
+                                use_embedded_precision_defaults,
+                                litert_dispatch_lib_dir, npu_allow_cpu_fallback,
+                                /*graph_compiler=*/nullptr, session_config);
+}
+
+absl::Status InitFlux2ResourcesForTesting(
+    Flux2ModelConfig& config, absl::string_view model_folder,
+    absl::string_view cache_dir, lm::Backend backend, int num_threads,
+    ::litert::Environment& env, ModelResources& resources,
+    bool use_embedded_precision_defaults,
+    absl::string_view litert_dispatch_lib_dir, bool npu_allow_cpu_fallback,
+    Flux2GraphCompilerFn graph_compiler,
+    const MessageLite* absl_nullable session_config) {
+  return InitFlux2ResourcesImpl(
+      config, model_folder, cache_dir, backend, num_threads, env, resources,
+      use_embedded_precision_defaults, litert_dispatch_lib_dir,
+      npu_allow_cpu_fallback, &graph_compiler, session_config);
 }
 
 absl::Status CreateFlux2Components(
