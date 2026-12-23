@@ -41,6 +41,7 @@
 #include "runtime/executor/nvidia/positional_drafter.h"
 #include "runtime/executor/nvidia/speculative_drafter.h"
 #include "runtime/executor/nvidia/speculative_drafter_kind.h"
+#include "runtime/executor/nvidia/state_digest.h"
 #include "runtime/executor/nvidia/stateful_mtp/rolling_state_verifier.h"
 #include "runtime/executor/nvidia/tensor_buffer_copier.h"
 #include "runtime/executor/run_options.h"
@@ -52,6 +53,24 @@ namespace litert::lm::nvidia {
 // Default maximum prefill prompt-tail rows primed into the drafter KV ring.
 inline constexpr int kDefaultStatefulMtpPromptRows = 64;
 
+// What a `StatefulMtpDrafter` reports of its rounds. None of these options
+// changes the tokens that are emitted.
+struct StatefulMtpPolicyOptions {
+  // Logs the lifetime statistics of the rounds when the drafter is destroyed
+  // (`LITERT_NVIDIA_MTP_POLICY_STATS=1`). Changes nothing else.
+  bool log_stats = false;
+  // Computes a lifetime FNV-1a 64 digest over the kept `mtp_hidden` rows and
+  // logs the statistics with `hidden_digest` and `digest_rows`
+  // (`LITERT_NVIDIA_MTP_STATE_DIGEST=1`). Observation only.
+  bool state_digest = false;
+};
+
+// Reads the options from the environment: off where a variable is unset,
+// empty or `0`. Fails with InvalidArgument, naming the variable, for a value
+// that is not valid. Reads `LITERT_NVIDIA_MTP_POLICY_STATS` and
+// `LITERT_NVIDIA_MTP_STATE_DIGEST`.
+absl::StatusOr<StatefulMtpPolicyOptions> StatefulMtpPolicyOptionsFromEnv();
+
 // Options for `StatefulMtpDrafter::Create()`.
 struct StatefulMtpDrafterOptions {
   // Requested drafts per round (nullopt selects narrowest verify width - 1).
@@ -62,6 +81,8 @@ struct StatefulMtpDrafterOptions {
   std::optional<bool> kv_in_place;
   // Additional options forwarded to `RollingStateVerifier`.
   RollingStateVerifier::Options verifier_options;
+  // What the drafter reports of its rounds.
+  StatefulMtpPolicyOptions policy_options;
 };
 
 // Returns true iff `drafter_model` exposes the stateful MTP drafter contract:
@@ -79,8 +100,9 @@ absl::Status PrepareStatefulMtpBaseSettings(
 
 // Returns the `SpeculativeDrafterKind` for stateful MTP drafters. Reads
 // optional environment knobs `LITERT_NVIDIA_MTP_DRAFT_TOKENS`,
-// `LITERT_NVIDIA_MTP_PROMPT_ROWS`, `LITERT_NVIDIA_MTP_KV_IN_PLACE`, and
-// `LITERT_NVIDIA_MTP_RING_GUARD`.
+// `LITERT_NVIDIA_MTP_PROMPT_ROWS`, `LITERT_NVIDIA_MTP_KV_IN_PLACE`,
+// `LITERT_NVIDIA_MTP_RING_GUARD`, and those of
+// `StatefulMtpPolicyOptionsFromEnv()`, once per drafter that it creates.
 SpeculativeDrafterKind StatefulMtpDrafterKind();
 
 // Per-KV-tensor supported buffer types for drafter creation checks.
@@ -170,6 +192,35 @@ class StatefulMtpDrafter : public SpeculativeDrafter, public PositionalDrafter {
   absl::Span<const int> slot_positions() const { return slot_pos_; }
   TimingStats timing_stats() const;
 
+  // The lifetime statistics of the rounds.
+  struct PolicyStats {
+    // The rounds, and `rounds_by_drafts[k]` of them with `k` drafts, for `k`
+    // in `[0, num_draft_steps()]`.
+    int64_t rounds = 0;
+    std::vector<int64_t> rounds_by_drafts;
+    // The verify passes and their time.
+    int64_t verify_passes = 0;
+    absl::Duration verify_time = absl::ZeroDuration();
+    // The drafter runs of the rounds and the time of drafting. A run of
+    // `Prime()` belongs to the plain step that it follows, and is not here.
+    int64_t drafter_runs = 0;
+    absl::Duration drafting_time = absl::ZeroDuration();
+    // The time of the rounds, and the tokens that they emitted.
+    absl::Duration round_time = absl::ZeroDuration();
+    int64_t emitted = 0;
+  };
+  const PolicyStats& policy_stats() const { return policy_stats_; }
+  // The text that is logged for them on destruction with
+  // `StatefulMtpPolicyOptions::log_stats` or `state_digest`.
+  std::string PolicyStatsSummary() const;
+  const StatefulMtpPolicyOptions& policy_options() const {
+    return policy_options_;
+  }
+  // With `StatefulMtpPolicyOptions::state_digest`: the digest of the kept
+  // `mtp_hidden` rows, and their number.
+  uint64_t hidden_digest() const { return hidden_digest_.value(); }
+  int64_t digest_rows() const { return digest_rows_; }
+
  private:
   struct SignatureBuffers {
     int rows = 0;
@@ -200,7 +251,14 @@ class StatefulMtpDrafter : public SpeculativeDrafter, public PositionalDrafter {
                      std::optional<SignatureBuffers> prime,
                      std::vector<std::string> kv_names,
                      std::vector<TensorBuffer> kv_bank_a,
-                     std::vector<TensorBuffer> kv_bank_b);
+                     std::vector<TensorBuffer> kv_bank_b,
+                     const StatefulMtpPolicyOptions& policy_options);
+
+  // With `StatefulMtpPolicyOptions::state_digest`, adds `position`,
+  // `num_rows` and the bytes of rows `[0, num_rows)` of `hidden_buf` to the
+  // digest.
+  absl::Status RecordHiddenDigest(int position, int num_rows,
+                                  const TensorBuffer& hidden_buf);
 
   absl::StatusOr<int> RunMtpWithHiddenCopies(
       bool use_prime, absl::Span<const int> positions,
@@ -254,6 +312,13 @@ class StatefulMtpDrafter : public SpeculativeDrafter, public PositionalDrafter {
   int64_t prompt_rows_primed_ = 0;
   absl::Duration hidden_copy_time_ = absl::ZeroDuration();
   absl::Duration host_fill_time_ = absl::ZeroDuration();
+
+  const StatefulMtpPolicyOptions policy_options_;
+  PolicyStats policy_stats_;
+  // Lifetime FNV-1a 64 digest over kept `mtp_hidden` rows
+  // (`LITERT_NVIDIA_MTP_STATE_DIGEST=1`).
+  Fnv1a64 hidden_digest_;
+  int64_t digest_rows_ = 0;
 };
 
 }  // namespace litert::lm::nvidia

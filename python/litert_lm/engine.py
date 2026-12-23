@@ -402,6 +402,7 @@ class Engine(interfaces.AbstractEngine):
       speculative_decoding_config: (
           interfaces.SpeculativeDecodingConfig | None
       ) = None,
+      allow_file_paths: bool | None = None,
   ) -> Conversation:
     warn_enable_speculative_decoding_deprecated(enable_speculative_decoding)
     self._check_open()
@@ -515,6 +516,14 @@ class Engine(interfaces.AbstractEngine):
             "litert_lm_conversation_config_set_filter_channel_content_from_kv_cache",
             conv_config,
             filter_channel_content_from_kv_cache,
+        )
+
+      if allow_file_paths is not None:
+        call_checked(
+            self._lib,
+            "litert_lm_conversation_config_set_allow_file_paths",
+            conv_config,
+            allow_file_paths,
         )
 
       if thinking_config is not None:
