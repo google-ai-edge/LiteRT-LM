@@ -157,8 +157,23 @@ class ModelDataProcessor {
     return return_error_on_parse_failure_;
   }
 
+  // Sets whether loading media from filesystem paths ("path") is allowed.
+  void SetAllowFilePaths(bool allow_file_paths) {
+    file_path_access_ = allow_file_paths ? FilePathAccess::kAllowed
+                                         : FilePathAccess::kDisabled;
+  }
+
+  // Sets whether loading media from filesystem paths ("path") is allowed.
+  void SetFilePathAccess(FilePathAccess file_path_access) {
+    file_path_access_ = file_path_access;
+  }
+
+  // Returns whether loading media from filesystem paths ("path") is allowed.
+  FilePathAccess GetFilePathAccess() const { return file_path_access_; }
+
  private:
   bool return_error_on_parse_failure_ = true;
+  FilePathAccess file_path_access_ = FilePathAccess::kAllowed;
 };
 
 // TypeSafeModelDataProcessor is a ModelDataProcessor that expects a specific
@@ -232,6 +247,7 @@ class TypeSafeModelDataProcessor : public ModelDataProcessor {
           "The other ModelDataProcessor is not of the expected type.");
     }
     SetReturnErrorOnParseFailure(typed_other->ReturnErrorOnParseFailure());
+    SetFilePathAccess(typed_other->GetFilePathAccess());
     return this->CloneStateImpl(*typed_other);
   }
 
