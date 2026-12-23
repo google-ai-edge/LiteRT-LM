@@ -793,14 +793,43 @@ class RecordingCopier : public TensorBufferCopier {
   }
   bool stays_on_device() const override { return inner_->stays_on_device(); }
 
+  // The deferred runs and the token feed of a copier: counted, and refused as
+  // a copier without them refuses them.
+  bool SupportsDeferredRuns() const override {
+    ++deferred_calls_;
+    return TensorBufferCopier::SupportsDeferredRuns();
+  }
+  absl::Status BeginDeferred() override {
+    ++deferred_calls_;
+    return TensorBufferCopier::BeginDeferred();
+  }
+  absl::Status EndDeferred() override {
+    ++deferred_calls_;
+    return TensorBufferCopier::EndDeferred();
+  }
+  bool CanFeedTokenEmbeddings(const TensorBuffer& embeddings) const override {
+    ++deferred_calls_;
+    return TensorBufferCopier::CanFeedTokenEmbeddings(embeddings);
+  }
+  absl::Status FeedTokenEmbedding(const TokenSource& token,
+                                  TensorBuffer& embeddings,
+                                  size_t dst_offset) override {
+    ++deferred_calls_;
+    return TensorBufferCopier::FeedTokenEmbedding(token, embeddings,
+                                                  dst_offset);
+  }
+
   const std::vector<std::vector<Entry>>& batches() const { return batches_; }
   // Makes `Copy()` fail, copying nothing, from now on.
   void set_fail_copies(bool fail_copies) { fail_copies_ = fail_copies; }
+  // The calls of the members for deferred runs and the token feed.
+  int deferred_calls() const { return deferred_calls_; }
 
  private:
   std::unique_ptr<TensorBufferCopier> inner_ = CreateHostTensorBufferCopier();
   std::vector<std::vector<Entry>> batches_;
   bool fail_copies_ = false;
+  mutable int deferred_calls_ = 0;
 };
 
 // What a pass of `RunFiveRounds()` did.
@@ -902,6 +931,8 @@ TEST(RollingStateVerifierTest,
     }
     EXPECT_THAT(destinations, ::testing::SizeIs(rolling_states));
   }
+  // The verifier asks the copier for nothing but copies.
+  EXPECT_EQ(copier.deferred_calls(), 0);
 }
 
 TEST(RollingStateVerifierTest, TimingStatsAreOffUnlessAskedFor) {

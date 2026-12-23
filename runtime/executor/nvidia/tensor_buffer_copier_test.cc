@@ -465,5 +465,42 @@ TEST(MtpStatsOptedInTest, KeepsWhatItReadFirst) {
              initial_value.has_value() ? initial_value->c_str() : nullptr);
 }
 
+TEST(HostTensorBufferCopierTest, DefaultOffHasNoDeferredRuns) {
+  const std::unique_ptr<TensorBufferCopier> copier =
+      CreateHostTensorBufferCopier();
+
+  EXPECT_FALSE(copier->SupportsDeferredRuns());
+  EXPECT_THAT(copier->BeginDeferred(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(copier->EndDeferred(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  // Refusing a scope leaves the copier as it was.
+  TensorBuffer src = MakeBuffer<float>({1.0f, 2.0f});
+  TensorBuffer dst = MakeBuffer<float>({-1.0f, -2.0f});
+  const std::vector<TensorBufferRegionCopy> copies = {
+      {.src = &src, .dst = &dst, .size = 2 * kFloat}};
+  ASSERT_OK(copier->Copy(copies));
+  EXPECT_THAT(Values<float>(dst), ElementsAre(1.0f, 2.0f));
+}
+
+TEST(HostTensorBufferCopierTest, DefaultOffFeedsNoTokenEmbeddings) {
+  const std::unique_ptr<TensorBufferCopier> copier =
+      CreateHostTensorBufferCopier();
+  TensorBuffer embeddings = MakeBuffer<float>({-1.0f, -2.0f, -3.0f, -4.0f});
+  TensorBuffer ids = MakeBuffer<int32_t>({7, 8});
+
+  EXPECT_FALSE(copier->CanFeedTokenEmbeddings(embeddings));
+  // A token of the host, and one of a buffer.
+  EXPECT_THAT(copier->FeedTokenEmbedding(TokenSource{.id = 7}, embeddings,
+                                         /*dst_offset=*/0),
+              StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(copier->FeedTokenEmbedding(TokenSource{.ids = &ids, .index = 1},
+                                         embeddings, /*dst_offset=*/2 * kFloat),
+              StatusIs(absl::StatusCode::kUnimplemented));
+
+  EXPECT_THAT(Values<float>(embeddings),
+              ElementsAre(-1.0f, -2.0f, -3.0f, -4.0f));
+}
+
 }  // namespace
 }  // namespace litert::lm::nvidia

@@ -208,6 +208,24 @@ class HostTensorBufferCopier : public TensorBufferCopier {
 
 }  // namespace
 
+absl::Status TensorBufferCopier::BeginDeferred() {
+  return absl::FailedPreconditionError(
+      "This tensor buffer copier has no deferred runs.");
+}
+
+absl::Status TensorBufferCopier::EndDeferred() {
+  return absl::FailedPreconditionError(
+      "This tensor buffer copier has no deferred runs, so no deferred scope "
+      "is open.");
+}
+
+absl::Status TensorBufferCopier::FeedTokenEmbedding(const TokenSource& token,
+                                                    TensorBuffer& embeddings,
+                                                    size_t dst_offset) {
+  return absl::UnimplementedError(
+      "This tensor buffer copier feeds no token embeddings.");
+}
+
 TensorBuffer::LockMode HostCopyLockMode(
     size_t packed_size, bool is_source,
     std::vector<TensorBufferByteRange> written) {

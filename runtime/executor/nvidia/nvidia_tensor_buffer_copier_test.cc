@@ -477,5 +477,30 @@ TEST_F(NvidiaTensorBufferCopierStatsTest,
                   "wall_ms=0 host_fallbacks=0 async=0"));
 }
 
+TEST_F(NvidiaTensorBufferCopierOptionsTest,
+       DefaultOffHasNoDeferredRunsAndFeedsNoTokenEmbeddings) {
+  // Neither the copier that waits for its copies nor the one that queues them.
+  for (const bool async_copy : {false, true}) {
+    const std::unique_ptr<TensorBufferCopier> copier =
+        CreateNvidiaTensorBufferCopier(BothFunctions(),
+                                       {.async_copy = async_copy});
+
+    EXPECT_FALSE(copier->SupportsDeferredRuns());
+    EXPECT_THAT(copier->BeginDeferred(),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+    EXPECT_THAT(copier->EndDeferred(),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+    EXPECT_FALSE(copier->CanFeedTokenEmbeddings(dst_));
+    EXPECT_THAT(copier->FeedTokenEmbedding(TokenSource{.id = 3}, dst_,
+                                           /*dst_offset=*/0),
+                StatusIs(absl::StatusCode::kUnimplemented));
+  }
+
+  // None of it reached the device or changed a buffer.
+  EXPECT_THAT(Device().calls, IsEmpty());
+  EXPECT_THAT(AsyncDevice().calls, IsEmpty());
+  EXPECT_THAT(Values(dst_), ElementsAre(-1.0f, -2.0f, -3.0f, -4.0f));
+}
+
 }  // namespace
 }  // namespace litert::lm::nvidia
