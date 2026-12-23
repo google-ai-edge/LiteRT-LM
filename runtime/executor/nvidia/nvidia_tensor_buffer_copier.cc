@@ -83,15 +83,26 @@ class NvidiaTensorBufferCopier : public TensorBufferCopier {
         copy_tensor_buffers_(queues_copies_ ? functions.copy_async
                                             : functions.copy),
         get_stats_(functions.get_stats),
+        get_defer_stats_(functions.get_defer_stats),
         report_stats_(options.report_stats),
         host_copier_(CreateHostTensorBufferCopier()) {
     if (options.stats) {
       stats_.emplace();
     }
+    if (options.deferred_runs && functions.defer_begin != nullptr &&
+        functions.defer_end != nullptr) {
+      defer_begin_ = functions.defer_begin;
+      defer_end_ = functions.defer_end;
+    }
   }
 
   // Reports the line of `NvidiaTensorBufferCopierOptions::stats`.
   ~NvidiaTensorBufferCopier() override {
+    if (in_deferred_scope_ && defer_end_() != kLiteRtStatusOk) {
+      // Closed all the same: the thread's later runs are not in it.
+      ABSL_LOG(WARNING) << "NVIDIA speculative backend: a model run that was "
+                           "queued in a deferred scope failed on the device.";
+    }
     if (!stats_.has_value()) {
       return;
     }
@@ -107,6 +118,12 @@ class NvidiaTensorBufferCopier : public TensorBufferCopier {
                       " joins=", device.joins,
                       " joins_that_waited=", device.joins_that_waited,
                       " blocking_fallbacks=", device.blocking_fallbacks);
+    }
+    NvidiaDeferStats deferred{};
+    if (get_defer_stats_ != nullptr &&
+        get_defer_stats_(&deferred) == kLiteRtStatusOk) {
+      absl::StrAppend(&line, " deferred_runs=", deferred.deferred_runs,
+                      " defer_joins=", deferred.joins);
     }
     if (report_stats_ != nullptr) {
       report_stats_(line);
@@ -176,6 +193,45 @@ class NvidiaTensorBufferCopier : public TensorBufferCopier {
 
   bool stays_on_device() const override { return stays_on_device_; }
 
+  bool SupportsDeferredRuns() const override { return defer_begin_ != nullptr; }
+
+  absl::Status BeginDeferred() override {
+    if (!SupportsDeferredRuns()) {
+      return TensorBufferCopier::BeginDeferred();
+    }
+    if (in_deferred_scope_) {
+      return absl::FailedPreconditionError(
+          "This tensor buffer copier has a deferred scope open.");
+    }
+    if (const LiteRtStatus status = defer_begin_(); status != kLiteRtStatusOk) {
+      // The one reason the dispatch library has.
+      return absl::FailedPreconditionError(absl::StrCat(
+          "NVIDIA's dispatch library opened no deferred scope: the thread "
+          "has one open (status ",
+          static_cast<int>(status), ")."));
+    }
+    in_deferred_scope_ = true;
+    return absl::OkStatus();
+  }
+
+  absl::Status EndDeferred() override {
+    if (!in_deferred_scope_) {
+      return SupportsDeferredRuns()
+                 ? absl::FailedPreconditionError(
+                       "This tensor buffer copier has no deferred scope open.")
+                 : TensorBufferCopier::EndDeferred();
+    }
+    // The dispatch library closes its scope whether the runs succeeded or not.
+    in_deferred_scope_ = false;
+    if (const LiteRtStatus status = defer_end_(); status != kLiteRtStatusOk) {
+      return absl::InternalError(absl::StrCat(
+          "A run that NVIDIA's dispatch library queued in a deferred scope "
+          "failed on the device, or the scope was not this thread's (status ",
+          static_cast<int>(status), ")."));
+    }
+    return absl::OkStatus();
+  }
+
  private:
   // Declared first: the functions below are the library's.
   std::optional<SharedLibrary> library_;
@@ -187,7 +243,15 @@ class NvidiaTensorBufferCopier : public TensorBufferCopier {
   // May be null.
   NvidiaGetTensorBufferCopyStatsFn get_stats_;
   // May be null.
+  NvidiaGetDeferStatsFn get_defer_stats_;
+  // May be null.
   void (*report_stats_)(absl::string_view line);
+  // Both set, for a copier with deferred runs, or both null.
+  NvidiaDeferScopeFn defer_begin_ = nullptr;
+  NvidiaDeferScopeFn defer_end_ = nullptr;
+  // Whether `BeginDeferred()` opened a scope that `EndDeferred()` has not
+  // closed.
+  bool in_deferred_scope_ = false;
   std::unique_ptr<TensorBufferCopier> host_copier_;
   bool stays_on_device_ = true;
   // Engaged with `NvidiaTensorBufferCopierOptions::stats`.
@@ -208,6 +272,14 @@ void LogWarning(absl::string_view message) { ABSL_LOG(WARNING) << message; }
 bool AsyncCopyOptedIn() {
   static const bool opted_in =
       ReadMtpOptIn("LITERT_NVIDIA_MTP_ASYNC_COPY", &LogWarning);
+  return opted_in;
+}
+
+// Whether LITERT_NVIDIA_MTP_DEFERRED_RUNS asks for model runs that return
+// before they completed. Read once per process.
+bool DeferredRunsOptedIn() {
+  static const bool opted_in =
+      ReadMtpOptIn("LITERT_NVIDIA_MTP_DEFERRED_RUNS", &LogWarning);
   return opted_in;
 }
 
@@ -301,12 +373,40 @@ std::unique_ptr<TensorBufferCopier> CreateTensorBufferCopierForNvidia(
                            "LITERT_NVIDIA_MTP_ASYNC_COPY=1 asks for.";
     }
   }
+  if (DeferredRunsOptedIn()) {
+    auto defer_begin =
+        library->LookupSymbol<NvidiaDeferScopeFn>(kNvidiaDeferBeginSymbol);
+    auto defer_end =
+        library->LookupSymbol<NvidiaDeferScopeFn>(kNvidiaDeferEndSymbol);
+    if (defer_begin.HasValue() && *defer_begin != nullptr &&
+        defer_end.HasValue() && *defer_end != nullptr) {
+      functions.defer_begin = *defer_begin;
+      functions.defer_end = *defer_end;
+      options.deferred_runs = true;
+      ABSL_LOG(INFO) << "NVIDIA speculative backend: model runs may return "
+                        "before they completed where a drafter asks for it, "
+                        "as LITERT_NVIDIA_MTP_DEFERRED_RUNS=1 asks for.";
+    } else {
+      ABSL_LOG(WARNING) << "NVIDIA speculative backend: the dispatch library "
+                           "exports no "
+                        << kNvidiaDeferBeginSymbol << " and "
+                        << kNvidiaDeferEndSymbol
+                        << "; every model run completes before it returns, "
+                           "whatever LITERT_NVIDIA_MTP_DEFERRED_RUNS=1 asks "
+                           "for.";
+    }
+  }
   if (MtpStatsOptedIn(&LogWarning)) {
     options.stats = true;
     auto get_stats = library->LookupSymbol<NvidiaGetTensorBufferCopyStatsFn>(
         kNvidiaGetTensorBufferCopyStatsSymbol);
     if (get_stats.HasValue()) {
       functions.get_stats = *get_stats;
+    }
+    auto get_defer_stats = library->LookupSymbol<NvidiaGetDeferStatsFn>(
+        kNvidiaGetDeferStatsSymbol);
+    if (get_defer_stats.HasValue()) {
+      functions.get_defer_stats = *get_defer_stats;
     }
   }
   ABSL_LOG(INFO) << "NVIDIA speculative backend: copying tensor buffers on "

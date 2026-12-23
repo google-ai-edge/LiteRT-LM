@@ -81,6 +81,36 @@ using NvidiaGetTensorBufferCopyStatsFn =
 inline constexpr char kNvidiaGetTensorBufferCopyStatsSymbol[] =
     "LiteRtDispatchNvidiaGetTensorBufferCopyStats";
 
+// `LiteRtDispatchNvidiaDeferBegin` and `LiteRtDispatchNvidiaDeferEnd` of
+// NVIDIA's dispatch library, and the names they have there. The first opens a
+// scope on the calling thread, in which a model run may return once its work
+// is queued on the device; the dispatch library waits for such a run before
+// any later call into it observes or changes a buffer that the run reads or
+// writes, or queues work. The second waits for every such run and closes the
+// scope. Both fail with kLiteRtStatusErrorRuntimeFailure when the thread's
+// scope is not what they need; the second also when such a run failed.
+using NvidiaDeferScopeFn = LiteRtStatus (*)();
+inline constexpr char kNvidiaDeferBeginSymbol[] =
+    "LiteRtDispatchNvidiaDeferBegin";
+inline constexpr char kNvidiaDeferEndSymbol[] = "LiteRtDispatchNvidiaDeferEnd";
+
+// What the dispatch library did in those scopes, in the process so far. The
+// layout is that of `LiteRtDispatchNvidiaDeferStats` of the dispatch library's
+// `deferred_run_c_api.h`, repeated here like `NvidiaTensorBufferCopy`.
+struct NvidiaDeferStats {
+  uint64_t scopes;         // Scopes opened.
+  uint64_t deferred_runs;  // Runs that returned before they completed.
+  uint64_t joins;          // Waits asked for while such a run was pending,
+                           // and ends of scopes.
+  uint64_t joins_that_found_runs;  // Of those, the ones that waited for one.
+};
+
+// `LiteRtDispatchNvidiaGetDeferStats` of NVIDIA's dispatch library, and the
+// name it has there.
+using NvidiaGetDeferStatsFn = LiteRtStatus (*)(NvidiaDeferStats* stats);
+inline constexpr char kNvidiaGetDeferStatsSymbol[] =
+    "LiteRtDispatchNvidiaGetDeferStats";
+
 // The device copy functions of a dispatch library.
 struct NvidiaDeviceCopyFunctions {
   // `LiteRtDispatchNvidiaCopyTensorBuffers`. Must not be null.
@@ -92,6 +122,14 @@ struct NvidiaDeviceCopyFunctions {
   // library without it. Only called for
   // `NvidiaTensorBufferCopierOptions::stats`.
   NvidiaGetTensorBufferCopyStatsFn get_stats = nullptr;
+  // `LiteRtDispatchNvidiaDeferBegin` and `LiteRtDispatchNvidiaDeferEnd`; null
+  // for a dispatch library without them. Only called for
+  // `NvidiaTensorBufferCopierOptions::deferred_runs`.
+  NvidiaDeferScopeFn defer_begin = nullptr;
+  NvidiaDeferScopeFn defer_end = nullptr;
+  // `LiteRtDispatchNvidiaGetDeferStats`; null for a dispatch library without
+  // it. Only called for `NvidiaTensorBufferCopierOptions::stats`.
+  NvidiaGetDeferStatsFn get_defer_stats = nullptr;
 };
 
 // How a device copier copies.
@@ -111,13 +149,24 @@ struct NvidiaTensorBufferCopierOptions {
   // `NvidiaDeviceCopyFunctions::get_stats`, the line goes on with what the
   // dispatch library counted:
   //   queued_calls=<n> joins=<n> joins_that_waited=<n> blocking_fallbacks=<n>
+  // and with `NvidiaDeviceCopyFunctions::get_defer_stats` with
+  //   deferred_runs=<n> defer_joins=<n>
+  // for `NvidiaDeferStats::deferred_runs` and `NvidiaDeferStats::joins`.
   // `CreateTensorBufferCopierForNvidia()` sets it for
   // LITERT_NVIDIA_MTP_STATS=1. Without it, the copier reads no clock and calls
-  // no `get_stats`.
+  // neither `get_stats` nor `get_defer_stats`.
   bool stats = false;
 
   // Where the line of `stats` goes; logged at INFO when null.
   void (*report_stats)(absl::string_view line) = nullptr;
+
+  // Has the deferred runs of `TensorBufferCopier::BeginDeferred()`, with
+  // `NvidiaDeviceCopyFunctions::defer_begin` and `defer_end`, if both are
+  // there: the scope of the copier is the scope of the dispatch library, on
+  // the thread that opens it. `CreateTensorBufferCopierForNvidia()` sets it
+  // for LITERT_NVIDIA_MTP_DEFERRED_RUNS=1. Without it, the copier calls
+  // neither function.
+  bool deferred_runs = false;
 };
 
 // Creates a copier that copies on NVIDIA's device with `copy_tensor_buffers`.
@@ -149,7 +198,10 @@ std::unique_ptr<TensorBufferCopier> CreateNvidiaTensorBufferCopier(
 // With LITERT_NVIDIA_MTP_ASYNC_COPY=1 (read once per process), the device
 // copier queues its copies without waiting for them, if the dispatch library
 // exports the function for that. With LITERT_NVIDIA_MTP_STATS=1 (the same),
-// it logs the line of `NvidiaTensorBufferCopierOptions::stats`.
+// it logs the line of `NvidiaTensorBufferCopierOptions::stats`. With
+// LITERT_NVIDIA_MTP_DEFERRED_RUNS=1 (the same), it has the deferred runs of
+// `TensorBufferCopier::BeginDeferred()`, if the dispatch library exports the
+// functions for them.
 std::unique_ptr<TensorBufferCopier> CreateTensorBufferCopierForNvidia(
     absl::string_view dispatch_library_dir);
 

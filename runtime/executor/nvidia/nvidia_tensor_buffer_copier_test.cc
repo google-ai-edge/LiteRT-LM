@@ -502,5 +502,246 @@ TEST_F(NvidiaTensorBufferCopierOptionsTest,
   EXPECT_THAT(Values(dst_), ElementsAre(-1.0f, -2.0f, -3.0f, -4.0f));
 }
 
+// The deferred scope functions of the tests: how often they were called, and
+// what they answer.
+struct FakeDeferScope {
+  int begins = 0;
+  int ends = 0;
+  int get_stats_calls = 0;
+  LiteRtStatus begin_status = kLiteRtStatusOk;
+  LiteRtStatus end_status = kLiteRtStatusOk;
+};
+
+FakeDeferScope& DeferScope() {
+  static FakeDeferScope* const scope = new FakeDeferScope();
+  return *scope;
+}
+
+LiteRtStatus FakeDeferBegin() {
+  ++DeferScope().begins;
+  return DeferScope().begin_status;
+}
+
+LiteRtStatus FakeDeferEnd() {
+  ++DeferScope().ends;
+  return DeferScope().end_status;
+}
+
+LiteRtStatus FakeGetDeferStats(NvidiaDeferStats* stats) {
+  ++DeferScope().get_stats_calls;
+  *stats = NvidiaDeferStats{.scopes = 21,
+                            .deferred_runs = 22,
+                            .joins = 23,
+                            .joins_that_found_runs = 24};
+  return kLiteRtStatusOk;
+}
+
+class NvidiaTensorBufferCopierDeferredTest
+    : public NvidiaTensorBufferCopierStatsTest {
+ protected:
+  void SetUp() override {
+    NvidiaTensorBufferCopierStatsTest::SetUp();
+    DeferScope() = FakeDeferScope();
+  }
+
+  // A device with every function, those of the deferred scope included.
+  static NvidiaDeviceCopyFunctions DeferFunctions() {
+    NvidiaDeviceCopyFunctions functions = AllFunctions();
+    functions.defer_begin = &FakeDeferBegin;
+    functions.defer_end = &FakeDeferEnd;
+    functions.get_defer_stats = &FakeGetDeferStats;
+    return functions;
+  }
+};
+
+TEST_F(NvidiaTensorBufferCopierDeferredTest,
+       DefaultOffHasNoDeferredRunsAndCallsNoScopeFunction) {
+  // Default options, on a device that has the scope.
+  for (const bool async_copy : {false, true}) {
+    std::unique_ptr<TensorBufferCopier> copier = CreateNvidiaTensorBufferCopier(
+        DeferFunctions(),
+        {.async_copy = async_copy, .report_stats = &ReportStats});
+
+    EXPECT_FALSE(copier->SupportsDeferredRuns());
+    EXPECT_THAT(copier->BeginDeferred(),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+    ASSERT_OK(copier->Copy(Copies()));
+    EXPECT_THAT(copier->EndDeferred(),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+    copier.reset();
+  }
+
+  EXPECT_EQ(DeferScope().begins, 0);
+  EXPECT_EQ(DeferScope().ends, 0);
+  EXPECT_EQ(DeferScope().get_stats_calls, 0);
+  EXPECT_THAT(Stats().lines, IsEmpty());
+  // The copies went where they go without the scope functions.
+  EXPECT_THAT(Device().calls, SizeIs(1));
+  EXPECT_THAT(AsyncDevice().calls, SizeIs(1));
+}
+
+TEST_F(NvidiaTensorBufferCopierDeferredTest,
+       DeferredRunsOpenAndCloseTheScopeOfTheDispatchLibrary) {
+  std::unique_ptr<TensorBufferCopier> copier =
+      CreateNvidiaTensorBufferCopier(DeferFunctions(), {.deferred_runs = true});
+
+  EXPECT_TRUE(copier->SupportsDeferredRuns());
+  EXPECT_EQ(DeferScope().begins, 0);
+
+  ASSERT_OK(copier->BeginDeferred());
+  EXPECT_EQ(DeferScope().begins, 1);
+  EXPECT_EQ(DeferScope().ends, 0);
+  // A copy in the scope is the device's, as outside of it.
+  ASSERT_OK(copier->Copy(Copies()));
+  ASSERT_THAT(Device().calls, SizeIs(1));
+  ExpectTheCopies(Device().calls[0]);
+  ASSERT_OK(copier->EndDeferred());
+  EXPECT_EQ(DeferScope().begins, 1);
+  EXPECT_EQ(DeferScope().ends, 1);
+
+  // The token feed is no part of it.
+  EXPECT_FALSE(copier->CanFeedTokenEmbeddings(dst_));
+  EXPECT_THAT(copier->FeedTokenEmbedding(TokenSource{.id = 3}, dst_,
+                                         /*dst_offset=*/0),
+              StatusIs(absl::StatusCode::kUnimplemented));
+  // Nothing is left to close.
+  copier.reset();
+  EXPECT_EQ(DeferScope().ends, 1);
+  // No host lock copied anything.
+  EXPECT_THAT(Values(dst_), ElementsAre(-1.0f, -2.0f, -3.0f, -4.0f));
+}
+
+TEST_F(NvidiaTensorBufferCopierDeferredTest,
+       DeferredRunsNeedBothScopeFunctions) {
+  NvidiaDeviceCopyFunctions no_begin = DeferFunctions();
+  no_begin.defer_begin = nullptr;
+  NvidiaDeviceCopyFunctions no_end = DeferFunctions();
+  no_end.defer_end = nullptr;
+  for (const NvidiaDeviceCopyFunctions& functions :
+       {no_begin, no_end, AllFunctions()}) {
+    std::unique_ptr<TensorBufferCopier> copier =
+        CreateNvidiaTensorBufferCopier(functions, {.deferred_runs = true});
+
+    EXPECT_FALSE(copier->SupportsDeferredRuns());
+    EXPECT_THAT(copier->BeginDeferred(),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+    EXPECT_THAT(copier->EndDeferred(),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+    // It copies all the same.
+    ASSERT_OK(copier->Copy(Copies()));
+    copier.reset();
+  }
+
+  EXPECT_EQ(DeferScope().begins, 0);
+  EXPECT_EQ(DeferScope().ends, 0);
+  EXPECT_THAT(Device().calls, SizeIs(3));
+}
+
+TEST_F(NvidiaTensorBufferCopierDeferredTest, HasOneDeferredScopeAtATime) {
+  const std::unique_ptr<TensorBufferCopier> copier =
+      CreateNvidiaTensorBufferCopier(DeferFunctions(), {.deferred_runs = true});
+
+  // No scope to close, and the dispatch library is not asked.
+  EXPECT_THAT(copier->EndDeferred(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_EQ(DeferScope().ends, 0);
+
+  ASSERT_OK(copier->BeginDeferred());
+  // Not a second one, and the first one stays open.
+  EXPECT_THAT(copier->BeginDeferred(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_EQ(DeferScope().begins, 1);
+  ASSERT_OK(copier->EndDeferred());
+  EXPECT_THAT(copier->EndDeferred(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_EQ(DeferScope().ends, 1);
+
+  // A new one after the end.
+  ASSERT_OK(copier->BeginDeferred());
+  ASSERT_OK(copier->EndDeferred());
+  EXPECT_EQ(DeferScope().begins, 2);
+  EXPECT_EQ(DeferScope().ends, 2);
+}
+
+TEST_F(NvidiaTensorBufferCopierDeferredTest,
+       ReturnsWhatTheDispatchLibrarySaysOfTheScope) {
+  const std::unique_ptr<TensorBufferCopier> copier =
+      CreateNvidiaTensorBufferCopier(DeferFunctions(), {.deferred_runs = true});
+
+  // The dispatch library opens no scope: the copier has none either.
+  DeferScope().begin_status = kLiteRtStatusErrorRuntimeFailure;
+  EXPECT_THAT(copier->BeginDeferred(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(copier->EndDeferred(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_EQ(DeferScope().begins, 1);
+  EXPECT_EQ(DeferScope().ends, 0);
+
+  // A run of the scope failed: the end says so, and the scope is closed.
+  DeferScope().begin_status = kLiteRtStatusOk;
+  DeferScope().end_status = kLiteRtStatusErrorRuntimeFailure;
+  ASSERT_OK(copier->BeginDeferred());
+  EXPECT_THAT(copier->EndDeferred(), StatusIs(absl::StatusCode::kInternal));
+  EXPECT_EQ(DeferScope().ends, 1);
+  EXPECT_THAT(copier->EndDeferred(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_EQ(DeferScope().ends, 1);
+
+  DeferScope().end_status = kLiteRtStatusOk;
+  ASSERT_OK(copier->BeginDeferred());
+  ASSERT_OK(copier->EndDeferred());
+}
+
+TEST_F(NvidiaTensorBufferCopierDeferredTest, ClosesAnOpenScopeWhenDestroyed) {
+  std::unique_ptr<TensorBufferCopier> copier =
+      CreateNvidiaTensorBufferCopier(DeferFunctions(), {.deferred_runs = true});
+  ASSERT_OK(copier->BeginDeferred());
+
+  copier.reset();
+
+  EXPECT_EQ(DeferScope().begins, 1);
+  EXPECT_EQ(DeferScope().ends, 1);
+}
+
+TEST_F(NvidiaTensorBufferCopierDeferredTest,
+       ReportsTheDeferredRunsOfTheDispatchLibrary) {
+  std::unique_ptr<TensorBufferCopier> copier = CreateNvidiaTensorBufferCopier(
+      DeferFunctions(),
+      {.stats = true, .report_stats = &ReportStats, .deferred_runs = true});
+
+  ASSERT_OK(copier->Copy(Copies()));
+  // The dispatch library is asked once, when the copier is destroyed.
+  EXPECT_EQ(DeferScope().get_stats_calls, 0);
+  copier.reset();
+
+  EXPECT_EQ(DeferScope().get_stats_calls, 1);
+  ASSERT_THAT(Stats().lines, SizeIs(1));
+  EXPECT_THAT(Stats().lines[0],
+              ::testing::MatchesRegex(
+                  "NVIDIA tensor buffer copier: calls=1 copies=2 bytes=12 "
+                  "wall_ms=[0-9.e+-]+ host_fallbacks=0 async=0 "
+                  "queued_calls=11 joins=14 joins_that_waited=15 "
+                  "blocking_fallbacks=16 deferred_runs=22 defer_joins=23"));
+}
+
+TEST_F(NvidiaTensorBufferCopierDeferredTest,
+       ReportsTheDeferredRunsWithoutTheOptionAndTheOtherCounts) {
+  // The counts are the process's: reported by a copier without deferred runs
+  // too, and without the dispatch library's counts of the copies.
+  std::unique_ptr<TensorBufferCopier> copier = CreateNvidiaTensorBufferCopier(
+      {.copy = &FakeCopyTensorBuffers, .get_defer_stats = &FakeGetDeferStats},
+      {.stats = true, .report_stats = &ReportStats});
+
+  copier.reset();
+
+  EXPECT_EQ(DeferScope().get_stats_calls, 1);
+  ASSERT_THAT(Stats().lines, SizeIs(1));
+  EXPECT_THAT(Stats().lines[0],
+              ::testing::MatchesRegex(
+                  "NVIDIA tensor buffer copier: calls=0 copies=0 bytes=0 "
+                  "wall_ms=0 host_fallbacks=0 async=0 deferred_runs=22 "
+                  "defer_joins=23"));
+}
+
 }  // namespace
 }  // namespace litert::lm::nvidia
