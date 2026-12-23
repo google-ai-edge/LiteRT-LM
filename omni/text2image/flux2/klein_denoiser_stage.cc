@@ -15,10 +15,12 @@
 #include "omni/text2image/flux2/klein_denoiser_stage.h"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <ratio>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,6 +38,7 @@
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#include "omni/base/io_types.h"
 #include "omni/base/litert_runner.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/flux2/flux2_math.h"
@@ -403,8 +406,13 @@ absl::Status KleinDenoiserStage::ScheduleInternal() {
   const size_t mod_single_elements = 3 * static_cast<size_t>(dit_hidden_dim_);
 
   const uint64_t seed =
-      cond->metadata.seed > 0 ? cond->metadata.seed : config_.default_seed;
-  std::vector<float> lat = SampleGaussianLatents(latent_elements, seed);
+      (cond->metadata.has_explicit_seed || cond->metadata.seed > 0)
+          ? cond->metadata.seed
+          : config_.default_seed;
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<float> lat,
+      ResolveInitialPackedLatents(cond->metadata, grid_h, grid_w, packed_ch,
+                                  seed));
   std::vector<float> velocity(latent_elements, 0.0f);
 
   std::vector<float> image(img_hidden_elements, 0.0f);
@@ -415,11 +423,19 @@ absl::Status KleinDenoiserStage::ScheduleInternal() {
   std::vector<float> temb(static_cast<size_t>(dit_hidden_dim_), 0.0f);
   std::vector<float> joint(joint_hidden_elements, 0.0f);
 
+  ImageGenTiming timing = cond->timing.value_or(ImageGenTiming{});
+  timing.img_size = width;
+  timing.steps = steps;
+  timing.seed = seed;
+  timing.denoise_step_ms.clear();
+  timing.denoise_step_ms.reserve(steps);
+
   LITERT_RETURN_IF_ERROR(
       buffers_.initial_in[input_indices_.initial.enc].Write<float>(
           absl::MakeConstSpan(cond->prompt_embeds)));
 
   for (int step = 0; step < steps; ++step) {
+    const auto step_start = std::chrono::steady_clock::now();
     const float sigma_cur = sigmas[step];
     const float sigma_next = sigmas[step + 1];
     const float dt = sigma_next - sigma_cur;
@@ -513,15 +529,22 @@ absl::Status KleinDenoiserStage::ScheduleInternal() {
     for (size_t i = 0; i < latent_elements; ++i) {
       lat[i] += dt * velocity[i];
     }
+    const auto step_end = std::chrono::steady_clock::now();
+    timing.denoise_step_ms.push_back(
+        std::chrono::duration<double, std::milli>(step_end - step_start)
+            .count());
   }
 
   DenoisedLatents output;
   output.metadata = cond->metadata;
+  output.metadata.init_latent.reset();
   output.metadata.width = width;
   output.metadata.height = height;
   output.metadata.num_inference_steps = steps;
   output.metadata.seed = seed;
+  output.metadata.has_explicit_seed = true;
   output.packed_latents = std::move(lat);
+  output.timing = std::move(timing);
 
   PushOutput(std::move(output));
   return absl::OkStatus();

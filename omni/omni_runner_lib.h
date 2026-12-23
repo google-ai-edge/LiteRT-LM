@@ -15,13 +15,17 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LM_OMNI_OMNI_RUNNER_LIB_H_
 #define THIRD_PARTY_ODML_LITERT_LM_OMNI_OMNI_RUNNER_LIB_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <ostream>
 #include <string>
 
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
+#include "omni/base/io_types.h"
 
 namespace litert::omni {
 
@@ -36,6 +40,7 @@ struct OmniRunnerOptions {
   int num_threads = 4;
   std::string cache_dir = "/tmp/omni_cache";
   std::string litert_dispatch_lib_dir;
+  bool npu_allow_cpu_fallback = false;
 
   // Input & output options.
   std::string audio_path;
@@ -69,7 +74,30 @@ struct OmniRunnerOptions {
   int img_size = 0;
   int steps = 4;
   uint64_t seed = 42;
+  std::string init_latent_path;
+  int num_images = 1;
+  std::string prompts_file;
 };
+
+// Formats the output path for image `image_index` out of `num_images`:
+// returns `base_path` (or `default_path` if empty) when `num_images <= 1`, and
+// `<parent>/<stem>_<iii><ext>` (3-digit zero-padded, defaulting extension to
+// `default_ext` when absent) when `num_images > 1`.
+std::string FormatIndexedOutputPath(
+    absl::string_view base_path, int num_images, size_t image_index,
+    absl::string_view default_path = "/tmp/omni_output.png",
+    absl::string_view default_ext = ".png");
+
+// Formats a single-line `OMNI_T2I_CONFIG {...}` JSON startup report for
+// Text-to-Image runs. `nvidia_env` holds sorted `LITERT_NVIDIA_*` variables.
+std::string FormatOmniT2iConfigLine(
+    const OmniRunnerOptions& options, absl::string_view resolved_model_name,
+    absl::string_view resolved_model_path,
+    const std::map<std::string, std::string>& nvidia_env);
+
+// Formats a single-line `OMNI_T2I_TIMING {...}` JSON report for stdout.
+std::string FormatOmniT2iTimingLine(const ImageGenTiming& timing,
+                                    double init_ms);
 
 // Executes the Omni runner workflow for `options` against models registered in
 // `OmniRegistry`, writing user-facing output and summaries to `out`.
