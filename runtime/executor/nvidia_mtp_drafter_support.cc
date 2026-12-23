@@ -24,7 +24,6 @@
 #include <fstream>
 #include <functional>
 #include <limits>
-#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -35,16 +34,12 @@
 #include <vector>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
-#include "absl/base/attributes.h"  // from @com_google_absl
 #include "absl/base/call_once.h"  // from @com_google_absl
-#include "absl/base/const_init.h"  // from @com_google_absl
-#include "absl/base/no_destructor.h"  // from @com_google_absl
 #include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
-#include "absl/strings/ascii.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_join.h"  // from @com_google_absl
@@ -80,12 +75,9 @@
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/proto/sampler_params.pb.h"
+#include "runtime/util/nvidia_cache_env.h"
 #include "runtime/util/nvidia_dispatch_library.h"
 #include "runtime/util/status_macros.h"
-
-#if defined(_WIN32)
-#include <windows.h>
-#endif
 
 namespace litert::lm {
 namespace {
@@ -336,134 +328,42 @@ absl::StatusOr<std::optional<std::string>> DispatchLibraryDir(
   return std::optional<std::string>(*directory_string);
 }
 
-// The environment variables that tell NVIDIA's compiler plugin and dispatch
-// library where their engine caches are: the model file that identifies a
-// cached engine, and the two cache folders.
-constexpr char kAotModelPathVariable[] =
-    "LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH";
-constexpr char kAotCacheDirVariable[] = "LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR";
-constexpr char kRuntimeCacheDirVariable[] =
-    "LITERT_NVIDIA_DISPATCH_RUNTIME_CACHE_DIR";
-
-// The older names that the two libraries read when the model file or the
-// runtime cache folder has no value under the name above.
-constexpr const char* kOlderCacheVariables[] = {
-    "G4MODEL",
-    "LITERT_NVIDIA_TENSORRT_RUNTIME_CACHE_DIR",
-};
-
 // The names of the cache folders next to the model file.
 constexpr char kAotCacheDirName[] = "litert_nvidia_tensorrt_aot_cache";
 constexpr char kRuntimeCacheDirName[] = "litert_nvidia_dispatch_runtime_cache";
 
-// The values that SetDefaultNvidiaCacheLocations gave the cache variables for
-// the model that loaded last, by variable name.
-ABSL_CONST_INIT absl::Mutex default_cache_values_mutex(absl::kConstInit);
-std::map<std::string, std::string>& DefaultCacheValues()
-    ABSL_EXCLUSIVE_LOCKS_REQUIRED(default_cache_values_mutex) {
-  static absl::NoDestructor<std::map<std::string, std::string>> values;
-  return *values;
-}
-
-// The value of the environment variable `name`, or nullopt if it has none.
-std::optional<std::string> EnvironmentValue(const char* name) {
-#if defined(_WIN32)
-  // A Windows process can hold several copies of the C runtime, each with its
-  // own copy of the environment: this library's, and the one that DLLs share
-  // (ucrtbase.dll), which Python writes to. The environment of the process has
-  // what any of them set.
-  std::string value;
-  DWORD size = GetEnvironmentVariableA(name, nullptr, 0);
-  while (size > value.size()) {
-    value.resize(size);
-    size = GetEnvironmentVariableA(name, value.data(), size);
-  }
-  value.resize(size);
-  if (value.empty()) {
-    return std::nullopt;
-  }
-  return value;
-#else
-  const char* value = std::getenv(name);
-  if (value == nullptr) {
-    return std::nullopt;
-  }
-  return std::string(value);
-#endif
-}
-
-// Gives the environment variable `name` the value `value`, or takes it out of
-// the environment for an empty `value`.
-void SetEnvironmentValue(const char* name, const std::string& value) {
-#if defined(_WIN32)
-  _putenv_s(name, value.c_str());
-  // NVIDIA's libraries read the environment of the C runtime that DLLs share.
-  // That is another copy than the one above when this library holds its own C
-  // runtime.
-  if (const HMODULE shared_runtime = GetModuleHandleA("ucrtbase.dll")) {
-    using PutEnv = int(__cdecl*)(const char*, const char*);
-    if (const auto put_env = reinterpret_cast<PutEnv>(
-            GetProcAddress(shared_runtime, "_putenv_s"))) {
-      put_env(name, value.c_str());
-    }
-  }
-#else
-  if (value.empty()) {
-    unsetenv(name);
-  } else {
-    setenv(name, value.c_str(), /*overwrite=*/1);
-  }
-#endif
-}
-
-// Gives the cache variable `name` the value `value` for the process.
-void SetDefaultCacheValue(const char* name, const std::string& value)
-    ABSL_EXCLUSIVE_LOCKS_REQUIRED(default_cache_values_mutex) {
-  SetEnvironmentValue(name, value);
-  DefaultCacheValues()[name] = value;
-}
-
-// Takes the values that SetDefaultCacheValue gave the cache variables out of
-// the environment. A variable that got another value since keeps it.
-void ClearDefaultCacheValues()
-    ABSL_EXCLUSIVE_LOCKS_REQUIRED(default_cache_values_mutex) {
-  for (const auto& [name, value] : DefaultCacheValues()) {
-    if (EnvironmentValue(name.c_str()) == value) {
-      SetEnvironmentValue(name.c_str(), "");
-    }
-  }
-  DefaultCacheValues().clear();
-}
-
 // Whether the environment names a cache location itself.
-bool EnvironmentNamesCacheLocations() {
-  for (const char* name : {kAotModelPathVariable, kAotCacheDirVariable,
-                           kRuntimeCacheDirVariable}) {
-    if (EnvironmentValue(name).has_value()) {
-      return true;
-    }
-  }
-  for (const char* name : kOlderCacheVariables) {
-    if (EnvironmentValue(name).has_value()) {
+bool EnvironmentNamesCacheLocations()
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(NvidiaEnvMutex()) {
+  for (const absl::string_view name :
+       {kNvidiaAotModelPathEnvVar, kNvidiaAotCacheDirEnvVar,
+        kNvidiaRuntimeCacheDirEnvVar, kNvidiaLegacyAotModelPathEnvVar,
+        kNvidiaLegacyRuntimeCacheDirEnvVar}) {
+    if (GetNvidiaEnvValueLocked(name).has_value()) {
       return true;
     }
   }
   return false;
 }
 
-// Creates the folder `path` if it is not there. Returns whether files can be
-// created in the folder, by creating one: on Windows the access rights of a
-// folder do not show in its attributes.
-bool CreateWritableDirectory(const std::filesystem::path& path) {
-  std::error_code error;
-  std::filesystem::create_directories(path, error);
-  if (error) {
-    return false;
+// Creates the folder `path` if it is not there. Returns the validated,
+// normalized absolute path if files can be created in the folder, by creating
+// one: on Windows the access rights of a folder do not show in its attributes.
+std::optional<std::filesystem::path> CreateWritableDirectory(
+    const std::filesystem::path& path) {
+  const absl::StatusOr<std::filesystem::path> safe_dir =
+      EnsureSafeNvidiaCacheDir(path);
+  if (!safe_dir.ok()) {
+    return std::nullopt;
   }
-  const std::filesystem::path probe = path / "write_test";
+  std::error_code error;
+  const std::filesystem::path probe = *safe_dir / "write_test";
   const bool created = std::ofstream(probe).is_open();
   std::filesystem::remove(probe, error);
-  return created;
+  if (!created) {
+    return std::nullopt;
+  }
+  return *safe_dir;
 }
 
 }  // namespace
@@ -492,9 +392,9 @@ absl::StatusOr<std::optional<SharedLibrary>> LoadedDispatchLibrary(
 }
 
 void SetDefaultNvidiaCacheLocations(const ModelAssets& model_assets) {
-  absl::MutexLock lock(&default_cache_values_mutex);
+  absl::MutexLock lock(NvidiaEnvMutex());
   // The locations of the model that loaded before are not this model's.
-  ClearDefaultCacheValues();
+  ClearManagedNvidiaCacheEnvLocked();
   if (EnvironmentNamesCacheLocations()) {
     return;
   }
@@ -502,33 +402,41 @@ void SetDefaultNvidiaCacheLocations(const ModelAssets& model_assets) {
   if (!model_path.ok()) {
     return;
   }
-#if defined(_WIN32)
-  // NVIDIA's libraries open the paths in the code page of the process, and the
-  // model path is UTF-8: the two agree on ASCII characters only.
-  if (!absl::c_all_of(*model_path, absl::ascii_isascii)) {
+  if (!IsNvidiaCachePathSupported(*model_path)) {
     ABSL_LOG(INFO) << "NVIDIA's backend keeps no engine cache: on Windows it "
                       "needs a model path of ASCII characters only, which "
                    << *model_path << " is not.";
     return;
   }
-#endif
   const std::filesystem::path model_dir =
       std::filesystem::path(std::string(*model_path)).parent_path();
   const std::filesystem::path aot_cache_dir = model_dir / kAotCacheDirName;
   const std::filesystem::path runtime_cache_dir =
       model_dir / kRuntimeCacheDirName;
-  if (!CreateWritableDirectory(aot_cache_dir) ||
-      !CreateWritableDirectory(runtime_cache_dir)) {
+  const std::optional<std::filesystem::path> safe_aot_cache_dir =
+      CreateWritableDirectory(aot_cache_dir);
+  const std::optional<std::filesystem::path> safe_runtime_cache_dir =
+      CreateWritableDirectory(runtime_cache_dir);
+  if (!safe_aot_cache_dir.has_value() || !safe_runtime_cache_dir.has_value()) {
     ABSL_LOG(INFO) << "NVIDIA's backend keeps no engine cache: the folder of "
                    << *model_path << " cannot be written to.";
     return;
   }
+  if (!IsNvidiaCachePathSupported(safe_aot_cache_dir->string()) ||
+      !IsNvidiaCachePathSupported(safe_runtime_cache_dir->string())) {
+    ABSL_LOG(INFO) << "NVIDIA's backend keeps no engine cache: on Windows it "
+                      "needs a model path of ASCII characters only, which "
+                   << safe_aot_cache_dir->string() << " is not.";
+    return;
+  }
   ABSL_LOG(INFO) << "NVIDIA's backend keeps its engine caches in "
-                 << aot_cache_dir.string() << " and "
-                 << runtime_cache_dir.string() << ".";
-  SetDefaultCacheValue(kAotModelPathVariable, std::string(*model_path));
-  SetDefaultCacheValue(kAotCacheDirVariable, aot_cache_dir.string());
-  SetDefaultCacheValue(kRuntimeCacheDirVariable, runtime_cache_dir.string());
+                 << safe_aot_cache_dir->string() << " and "
+                 << safe_runtime_cache_dir->string() << ".";
+  SetManagedNvidiaCacheEnvLocked(kNvidiaAotModelPathEnvVar, *model_path);
+  SetManagedNvidiaCacheEnvLocked(kNvidiaAotCacheDirEnvVar,
+                                 safe_aot_cache_dir->string());
+  SetManagedNvidiaCacheEnvLocked(kNvidiaRuntimeCacheDirEnvVar,
+                                 safe_runtime_cache_dir->string());
 }
 
 absl::Status SelectDefaultNvidiaSignatures(
