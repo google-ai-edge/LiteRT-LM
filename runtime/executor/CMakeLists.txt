@@ -725,6 +725,7 @@ target_link_libraries(runtime_executor_nvidia_mtp_drafter_support
     LiteRTLM::Runtime::Components::SamplingCpuUtil
     LiteRTLM::Runtime::Components::SamplingUniforms
     LiteRTLM::Runtime::Util::FileUtil
+    LiteRTLM::Runtime::Util::NvidiaCacheEnv
     LiteRTLM::Generated::Protobuf
     LITERTLM_DEPS
 )
