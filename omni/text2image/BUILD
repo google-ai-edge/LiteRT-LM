@@ -65,6 +65,7 @@ cc_library(
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/types:span",
         "//omni/base:io_types",
+        "//omni/utils:npy_reader",
         "//omni/utils:tensor_utils",
     ],
 )
@@ -80,6 +81,7 @@ cc_test(
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/types:span",
         "//omni/base:io_types",
+        "//omni/utils:npy_reader",
         "//support/util:test_utils",
     ],
 )

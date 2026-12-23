@@ -109,6 +109,16 @@ ABSL_FLAG(int, img_size, 0,
 ABSL_FLAG(int, steps, 4, "Number of denoising steps for Text-to-Image.");
 ABSL_FLAG(uint64_t, seed, 42,
           "Random seed for Text-to-Image or Any-to-Any image generation.");
+ABSL_FLAG(std::string, init_latent_path, "",
+          "Optional path to a float32 C-order little-endian .npy file of shape "
+          "(K, 128, H/16, W/16) with K >= 1 supplying initial denoiser latents "
+          "for Text-to-Image models instead of RNG.");
+ABSL_FLAG(int, num_images, 1,
+          "Number of images to generate in a single session for Text-to-Image "
+          "models.");
+ABSL_FLAG(std::string, prompts_file, "",
+          "Optional path to a UTF-8 file containing one Text-to-Image prompt "
+          "per line; image i uses line i mod P.");
 
 namespace litert::omni {
 
@@ -149,6 +159,9 @@ OmniRunnerOptions BuildOmniRunnerOptionsFromFlags() {
   options.img_size = absl::GetFlag(FLAGS_img_size);
   options.steps = absl::GetFlag(FLAGS_steps);
   options.seed = absl::GetFlag(FLAGS_seed);
+  options.init_latent_path = absl::GetFlag(FLAGS_init_latent_path);
+  options.num_images = absl::GetFlag(FLAGS_num_images);
+  options.prompts_file = absl::GetFlag(FLAGS_prompts_file);
   return options;
 }
 

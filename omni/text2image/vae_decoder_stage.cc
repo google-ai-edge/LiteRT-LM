@@ -14,10 +14,12 @@
 
 #include "omni/text2image/vae_decoder_stage.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <ratio>
 #include <string>
 #include <utility>
 #include <vector>
@@ -160,6 +162,7 @@ absl::Status VaeDecoderStage::ScheduleInternal() {
     return denoised.status();
   }
 
+  const auto vae_start = std::chrono::steady_clock::now();
   ABSL_ASSIGN_OR_RETURN(std::vector<float> z_nchw, unpack_latents_(*denoised));
   if (z_nchw.size() != config_.expected_latent_elements) {
     return absl::InvalidArgumentError(
@@ -187,12 +190,39 @@ absl::Status VaeDecoderStage::ScheduleInternal() {
                     absl::MakeConstSpan(lock_and_addr.second, nchw_elements),
                     height, width));
   }
+  const auto vae_end = std::chrono::steady_clock::now();
 
   ImageOutput image;
   image.width = width;
   image.height = height;
   image.channels = 3;
   image.rgb_data = std::move(rgb888);
+
+  ImageGenTiming timing = denoised->timing.value_or(ImageGenTiming{});
+  if (!denoised->timing.has_value()) {
+    timing.seed = denoised->metadata.seed;
+  }
+  if (timing.img_size <= 0) {
+    timing.img_size = width;
+  }
+  if (timing.steps <= 0) {
+    timing.steps = denoised->metadata.num_inference_steps;
+  }
+  timing.vae_decode_ms =
+      std::chrono::duration<double, std::milli>(vae_end - vae_start).count();
+  if (timing.has_pipeline_start) {
+    timing.total_ms =
+        std::chrono::duration<double, std::milli>(vae_end -
+                                                  timing.pipeline_start)
+            .count();
+  } else {
+    double sum_ms = timing.text_encode_ms + timing.vae_decode_ms;
+    for (double step_ms : timing.denoise_step_ms) {
+      sum_ms += step_ms;
+    }
+    timing.total_ms = sum_ms;
+  }
+  image.timing = std::move(timing);
 
   PushOutput(std::move(image));
   return absl::OkStatus();
