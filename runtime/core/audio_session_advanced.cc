@@ -249,9 +249,11 @@ AudioSessionAdvanced::CloneAsyncLocked(
       execution_manager_lock->RegisterNewSession(
           session_info_->session_config, session_info_->benchmark_info));
 
+  auto cancelled = std::make_shared<std::atomic<bool>>(false);
   ABSL_RETURN_IF_ERROR(execution_manager_lock->AddCloneSessionTask(
-      session_id_, task_id, last_task_ids_, session_id,
-      std::make_shared<std::atomic<bool>>(false), std::move(callback)));
+      session_id_, task_id, last_task_ids_, session_id, cancelled,
+      std::move(callback)));
+  CancelIfSessionCancelled(*cancelled);
 
   last_task_ids_ = {task_id};
 

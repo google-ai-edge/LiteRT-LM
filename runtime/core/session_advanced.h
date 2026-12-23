@@ -206,26 +206,13 @@ class SessionAdvanced : public SessionInterface {
   // Get the current step of the session.
   absl::StatusOr<int> GetCurrentStep() const override;
 
-  // Cancels the ongoing inference process.
-  //
-  // NOTE: Reusing the session after calling CancelProcess() is neither
-  // recommended nor supported. Calling CancelProcess() leaves the session
-  // state poisoned, and subsequent operations may fail or behave incorrectly.
+  // Cancels the ongoing inference process. If the session has no in-flight
+  // task, it does nothing and the session stays usable. See `SessionInterface`
+  // for the status codes that the interrupted and the later calls return.
   //
   // TODO(b/450903294): Add rollback history support for Session and
   // Conversation.
-  void CancelProcess() override {
-    ABSL_VLOG(1) << "SessionAdvanced::CancelProcess";
-    auto execution_manager_lock = execution_manager_.lock();
-    if (execution_manager_lock == nullptr) {
-      ABSL_LOG(ERROR) << "Execution manager is not available.";
-      return;
-    }
-    auto status = execution_manager_lock->CancelAllTasksInSession(session_id_);
-    if (!status.ok()) {
-      ABSL_LOG(ERROR) << "Failed to cancel all tasks in session: " << status;
-    }
-  }
+  void CancelProcess() override;
 
   const SessionConfig& GetSessionConfig() const override {
     return session_info_->session_config;
@@ -301,6 +288,20 @@ class SessionAdvanced : public SessionInterface {
     }
   }
 
+  // Returns FAILED_PRECONDITION if `CancelProcess()` interrupted work of the
+  // session, since such a session can only be deleted.
+  absl::Status CheckNotCancelled() const;
+
+  // Cancels the task just scheduled with `task_cancelled` if the session was
+  // cancelled meanwhile, e.g. by a `CancelProcess()` that ran between
+  // `CheckNotCancelled()` and the scheduling, which could not see the task.
+  void CancelIfSessionCancelled(std::atomic<bool>& task_cancelled) const;
+
+  // Cancels the in-flight tasks of the session, even if there are none, and
+  // marks the session as cancelled. Used when a blocking call stops waiting
+  // for its task (e.g. on stall timeout).
+  void CancelInFlightWork();
+
   // The implementation of CloneAsync which assumes mutex_ is locked.
   virtual absl::StatusOr<std::unique_ptr<SessionInterface>> CloneAsyncLocked(
       absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback)
@@ -360,6 +361,11 @@ class SessionAdvanced : public SessionInterface {
   // releases immediately instead of waiting a second Engine::kDefaultTimeout.
   std::shared_ptr<std::atomic<bool>> wait_timed_out_ =
       std::make_shared<std::atomic<bool>>(false);
+
+  // Set when `CancelProcess()` interrupts in-flight work (or a blocking call
+  // stops waiting for its task). Once set, the session only accepts calls that
+  // read its state, wait for it, or delete it.
+  std::atomic<bool> process_cancelled_{false};
 };
 
 }  // namespace litert::lm
