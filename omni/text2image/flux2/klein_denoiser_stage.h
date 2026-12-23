@@ -18,11 +18,15 @@
 #include <array>
 #include <cstddef>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "litert/c/litert_tensor_buffer_types.h"  // from @litert
+#include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "omni/base/litert_runner.h"
 #include "omni/base/stage.h"
@@ -64,6 +68,14 @@ struct KleinDenoiserInputIndices {
   Final final_stage;
 };
 
+// Optional signature output tensor names per subgraph for `--stage_dump_dir`.
+struct KleinDenoiserOutputNames {
+  std::vector<std::string> initial;
+  std::array<std::vector<std::string>, 2> double_blocks = {};
+  std::array<std::vector<std::string>, 4> single_blocks = {};
+  std::vector<std::string> final_stage;
+};
+
 // Stage 2 for sharded FLUX.2-klein models:
 // Orchestrates the 8 DiT subgraphs (`dit_initial`, `dit_double_block_0..1`,
 // `dit_single_block_0..3`, `dit_final`) across the FlowMatch Euler integration
@@ -72,6 +84,7 @@ class KleinDenoiserStage
     : public SingleThreadedStageWithDeque<DenoisedLatents> {
  public:
   using InputIndices = KleinDenoiserInputIndices;
+  using OutputNames = KleinDenoiserOutputNames;
 
   struct Runners {
     std::unique_ptr<LiteRtRunner> initial;
@@ -83,7 +96,26 @@ class KleinDenoiserStage
   static absl::StatusOr<std::unique_ptr<KleinDenoiserStage>> Create(
       Stage<TextEncoderOutput>* absl_nonnull text_encoder,
       const Flux2ModelConfig& config, Runners runners,
-      InputIndices input_indices = {});
+      InputIndices input_indices = {},
+      const Environment* absl_nullable env = nullptr,
+      OutputNames output_names = {},
+      const TensorBuffer* absl_nullable shared_joint_a = nullptr);
+
+  // Test-only factory that allows overriding the device-resident buffer type
+  // match predicate (defaults to `kNvidiaCudaTensorBufferType` in `Create`).
+  static absl::StatusOr<std::unique_ptr<KleinDenoiserStage>> CreateForTesting(
+      Stage<TextEncoderOutput>* absl_nonnull text_encoder,
+      const Flux2ModelConfig& config, Runners runners,
+      InputIndices input_indices, const Environment* absl_nullable env,
+      LiteRtTensorBufferType device_resident_buffer_type,
+      OutputNames output_names = {},
+      const TensorBuffer* absl_nullable shared_joint_a = nullptr);
+
+  // Returns a duplicate handle to the backing `joint_a` allocation when
+  // zero-copy `[text; image]` aliasing is active so `ModelResources` can keep
+  // it alive for the lifetime of its long-lived `CompiledModel`s and reuse it
+  // across sessions.
+  std::optional<TensorBuffer> DuplicateJointAAnchor() const;
 
   ~KleinDenoiserStage() override = default;
 
@@ -94,6 +126,9 @@ class KleinDenoiserStage
 
  private:
   struct Buffers {
+    // Declared FIRST (destroyed LAST) so the backing `joint_a` allocation
+    // outlives any non-owning offset views stored in `double_out[1]`.
+    std::optional<TensorBuffer> joint_a_anchor;
     std::vector<TensorBuffer> initial_in;
     std::vector<TensorBuffer> initial_out;
     std::array<std::vector<TensorBuffer>, 2> double_in;
@@ -104,18 +139,39 @@ class KleinDenoiserStage
     std::vector<TensorBuffer> final_out;
   };
 
+  struct DeviceResidentLinks {
+    bool double0_image_from_initial = false;
+    bool double0_text_from_initial = false;
+    std::array<bool, 2> double_mod_img_from_initial = {false, false};
+    std::array<bool, 2> double_mod_txt_from_initial = {false, false};
+    std::array<bool, 4> single_mod_from_initial = {false, false, false, false};
+    bool final_temb_from_initial = false;
+    bool double1_image_from_double0 = false;
+    bool double1_text_from_double0 = false;
+    bool double1_concat_in_place = false;
+    std::array<bool, 4> single_joint_from_prev = {false, false, false, false};
+    bool final_joint_from_single3 = false;
+  };
+
   KleinDenoiserStage(Stage<TextEncoderOutput>* absl_nonnull text_encoder,
                      Flux2ModelConfig config, Runners runners,
                      InputIndices input_indices, Buffers buffers,
-                     int dit_hidden_dim, bool initial_outputs_temb);
+                     int dit_hidden_dim, bool initial_outputs_temb,
+                     DeviceResidentLinks device_links,
+                     OutputNames output_names);
 
   Stage<TextEncoderOutput>& text_encoder_;
   const Flux2ModelConfig config_;
-  Runners runners_;
   const InputIndices input_indices_;
+  // Declared BEFORE `runners_` (destroyed AFTER `runners_`) so owned runners
+  // release any references to `double_out[1]` offset views before `buffers_`
+  // destroys `joint_a_anchor`.
   Buffers buffers_;
+  Runners runners_;
   const int dit_hidden_dim_;
   const bool initial_outputs_temb_;
+  const DeviceResidentLinks device_links_;
+  const OutputNames output_names_;
 };
 
 }  // namespace litert::omni::text2image

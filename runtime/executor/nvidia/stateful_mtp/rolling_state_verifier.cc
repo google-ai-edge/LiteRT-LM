@@ -17,9 +17,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <random>
 #include <set>
 #include <string>
 #include <utility>
@@ -72,6 +75,63 @@ constexpr absl::string_view kPrefillPrefix = "prefill";
 constexpr absl::string_view kVerifyPrefix = "verify";
 constexpr absl::string_view kVstepPrefix = "kv_cache_vstep";
 constexpr absl::string_view kStatePrefix = "kv_cache_";
+
+// What `MtpStatsOptedIn()` has to say of a malformed LITERT_NVIDIA_MTP_STATS.
+void LogWarning(absl::string_view message) { ABSL_LOG(WARNING) << message; }
+
+// Whether LITERT_NVIDIA_MTP_VERIFY_PREPARE asks for
+// `RollingStateVerifier::Options::prepare`. Read once per process.
+bool PrepareOptedIn() {
+  static const bool opted_in =
+      ReadMtpOptIn("LITERT_NVIDIA_MTP_VERIFY_PREPARE", &LogWarning);
+  return opted_in;
+}
+
+// Whether a pass with `buffers` binds the state buffers of `bound`: the same
+// names, each with the same underlying buffer.
+bool SameStateBuffers(const LitertState::StateBuffers& buffers,
+                      const LitertState::StateBuffers& bound) {
+  const auto same = [](const auto& map, const auto& bound_map) {
+    if (map.size() != bound_map.size()) {
+      return false;
+    }
+    for (const auto& [name, buffer] : map) {
+      const auto it = bound_map.find(name);
+      if (it == bound_map.end() || it->second.Get() != buffer.Get()) {
+        return false;
+      }
+    }
+    return true;
+  };
+  return same(buffers.input_buffers, bound.input_buffers) &&
+         same(buffers.output_buffers, bound.output_buffers);
+}
+
+// Gives the rows from `first_row` on of `buffer`, an embedding input of a
+// pass of `width` rows, the embeddings of `tokens`, which follow `preceding`,
+// as the pass's lookup of all its rows gives them. With `zero_padding`, the
+// rows after the tokens are zeroed, which is what the base model's verifier
+// leaves there; the lookup leaves the default embedding.
+absl::Status FillLateRows(EmbeddingLookupManager& lookup, TensorBuffer& buffer,
+                          absl::Span<const int> tokens, int first_row,
+                          absl::Span<const int> preceding, int width,
+                          bool zero_padding) {
+  ABSL_RETURN_IF_ERROR(lookup.LookupPrefill(
+      tokens, &buffer, static_cast<size_t>(first_row), preceding));
+  const int num_rows = first_row + static_cast<int>(tokens.size());
+  if (!zero_padding || num_rows >= width) {
+    return absl::OkStatus();
+  }
+  LITERT_ASSIGN_OR_RETURN(const size_t packed_size, buffer.PackedSize());
+  const size_t row_size = packed_size / static_cast<size_t>(width);
+  LITERT_ASSIGN_OR_RETURN(
+      auto lock_and_address,
+      TensorBufferScopedLock::Create(buffer, TensorBuffer::LockMode::kWrite));
+  std::memset(static_cast<char*>(lock_and_address.second) +
+                  static_cast<size_t>(num_rows) * row_size,
+              0, static_cast<size_t>(width - num_rows) * row_size);
+  return absl::OkStatus();
+}
 
 // Parses `kv_cache_vstep<t>_<suffix>` into `(t, "kv_cache_<suffix>")`.
 absl::StatusOr<std::pair<int, std::string>> ParseVstepOutputName(
@@ -272,6 +332,76 @@ struct RollingStateVerifier::PassContext {
   // Valid only during a single `Verify()` call.
   absl::Span<const int> current_pass_ids;
   absl::Span<const int> current_preceding_tokens;
+
+  // The step-state outputs bound so far.
+  int64_t step_output_binds = 0;
+
+  // With `Options::timing_stats`: when the pass runner of the `Verify()` call
+  // under way got to each of its steps. A `Verify()` call that succeeds ran
+  // the runner, and counts the times between them.
+  struct RunnerTimes {
+    absl::Time entry;
+    absl::Time step_outputs_bound;
+    absl::Time inputs_copied;
+    absl::Time run_start;
+    absl::Time run_end;
+  };
+  bool time_runs = false;
+  RunnerTimes times;
+
+  // For `Prepare()`: the lookup and the input of the token embeddings; the
+  // input is unset for a signature that takes token ids.
+  EmbeddingLookupManager* embedding_lookup = nullptr;
+  std::optional<std::string> embeddings_input_name;
+  // `Prepare()` is under way: the runner does all but the run, which it
+  // leaves to `StartPostponedRun()`.
+  bool postpone = false;
+  // What the runner of the postponed run was given. The maps are the base
+  // model verifier's own, which live as long as this.
+  std::string postponed_signature_key;
+  absl::flat_hash_map<absl::string_view, TensorBuffer>* postponed_inputs =
+      nullptr;
+  absl::flat_hash_map<absl::string_view, TensorBuffer>* postponed_outputs =
+      nullptr;
+
+  // Starts the run that the runner postponed, as the runner starts one.
+  absl::Status StartPostponedRun() {
+    if (inner_runner != nullptr) {
+      return inner_runner(postponed_signature_key, *postponed_inputs,
+                          *postponed_outputs);
+    }
+    bool async = true;
+    LITERT_RETURN_IF_ERROR(base_model.RunAsync(
+        postponed_signature_key, *postponed_inputs, *postponed_outputs, async));
+    return absl::OkStatus();
+  }
+};
+
+// A pass that `Prepare()` prepared, up to its run.
+struct RollingStateVerifier::PreparedPass {
+  // What the `Verify()` call that completes the pass has to match.
+  int position = 0;
+  int pending_token = 0;
+  std::vector<int> known_drafts;
+  int num_drafts = 0;
+  const StateInterface* state = nullptr;
+  std::vector<int> preceding_tokens;
+  // The state buffers that the pass binds.
+  LitertState::StateBuffers state_buffers;
+
+  // With `Options::timing_stats`, for the statistics of the pass: the time of
+  // `Prepare()` before the base model's verifier, the times in it (`fill`,
+  // the three steps of the binding, and `tail`, after the binding), and those
+  // of `Verify()` (the rows left to it, the run, sampling and acceptance).
+  absl::Duration prep_time = absl::ZeroDuration();
+  absl::Duration fill_time = absl::ZeroDuration();
+  absl::Duration vstep_bind_time = absl::ZeroDuration();
+  absl::Duration input_copy_time = absl::ZeroDuration();
+  absl::Duration ple_refill_time = absl::ZeroDuration();
+  absl::Duration tail_time = absl::ZeroDuration();
+  absl::Duration late_time = absl::ZeroDuration();
+  absl::Duration run_time = absl::ZeroDuration();
+  absl::Duration sample_time = absl::ZeroDuration();
 };
 
 absl::StatusOr<SelectedVerifySignature> SelectRollingVerifySignature(
@@ -339,8 +469,9 @@ absl::Status CheckStateBufferCompatibility(
 
 RollingStateVerifier::RollingStateVerifier(
     CompiledModel& base_model, TensorBufferCopier& copier,
-    bool enable_ring_guard, StatePlanSummary state_plan_summary,
-    std::vector<int> ring_sizes, std::unique_ptr<PassContext> pass_context,
+    bool enable_ring_guard, bool timing_stats, bool prepare,
+    StatePlanSummary state_plan_summary, std::vector<int> ring_sizes,
+    std::unique_ptr<PassContext> pass_context,
     std::unique_ptr<LlmLiteRtVerifier> verifier)
     : base_model_(base_model),
       copier_(copier),
@@ -348,9 +479,56 @@ RollingStateVerifier::RollingStateVerifier(
       state_plan_summary_(state_plan_summary),
       ring_sizes_(std::move(ring_sizes)),
       pass_context_(std::move(pass_context)),
-      verifier_(std::move(verifier)) {}
+      verifier_(std::move(verifier)),
+      prepare_(prepare) {
+  if (timing_stats) {
+    timing_ = TimingStats{};
+    timing_->kept.assign(static_cast<size_t>(width()), 0);
+  }
+}
 
-RollingStateVerifier::~RollingStateVerifier() = default;
+RollingStateVerifier::~RollingStateVerifier() {
+  if (const std::optional<TimingStats> stats = timing_stats();
+      stats.has_value()) {
+    ABSL_LOG(INFO) << FormatTimingStats(*stats);
+  }
+}
+
+std::optional<RollingStateVerifier::TimingStats>
+RollingStateVerifier::timing_stats() const {
+  if (!timing_.has_value()) {
+    return std::nullopt;
+  }
+  TimingStats stats = *timing_;
+  stats.rollbacks = rollbacks_;
+  stats.rollback_time = rollback_time_;
+  return stats;
+}
+
+int64_t RollingStateVerifier::step_output_binds() const {
+  return pass_context_->step_output_binds;
+}
+
+std::string RollingStateVerifier::FormatTimingStats(const TimingStats& stats) {
+  return absl::StrCat(
+      "RollingStateVerifier timing: passes=", stats.passes,
+      " rollbacks=", stats.rollbacks, " full=", stats.full, " kept=[",
+      absl::StrJoin(stats.kept, ","), "]",
+      " prep_ms=", absl::ToDoubleMilliseconds(stats.prep_time),
+      " pass_ms=", absl::ToDoubleMilliseconds(stats.pass_time),
+      " bind_ms=", absl::ToDoubleMilliseconds(stats.bind_time),
+      " run_ms=", absl::ToDoubleMilliseconds(stats.run_time),
+      " rollback_ms=", absl::ToDoubleMilliseconds(stats.rollback_time),
+      " commit_ms=", absl::ToDoubleMilliseconds(stats.commit_time),
+      " fill_ms=", absl::ToDoubleMilliseconds(stats.fill_time),
+      " vstep_bind_ms=", absl::ToDoubleMilliseconds(stats.vstep_bind_time),
+      " input_copy_ms=", absl::ToDoubleMilliseconds(stats.input_copy_time),
+      " ple_refill_ms=", absl::ToDoubleMilliseconds(stats.ple_refill_time),
+      " sample_ms=", absl::ToDoubleMilliseconds(stats.sample_time),
+      " prepared=", stats.prepared,
+      " late_ms=", absl::ToDoubleMilliseconds(stats.late_time),
+      " rollback_bytes=", stats.rollback_bytes);
+}
 
 absl::StatusOr<std::unique_ptr<RollingStateVerifier>>
 RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
@@ -511,6 +689,10 @@ RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
     inner_runner = host.make_verify_pass_runner();
   }
 
+  const bool timing_stats = options.timing_stats.has_value()
+                                ? *options.timing_stats
+                                : MtpStatsOptedIn(&LogWarning);
+
   auto pass_context = std::make_unique<PassContext>(PassContext{
       .base_model = host.base_model,
       .copier = *host.copier,
@@ -521,6 +703,11 @@ RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
       .rolling_states = std::move(rolling_states),
       .inner_runner = std::move(inner_runner),
   });
+  pass_context->time_runs = timing_stats;
+  pass_context->embedding_lookup = host.embedding_lookup;
+  pass_context->embeddings_input_name = sig_names.input_embeddings;
+  const bool prepare =
+      options.prepare.has_value() ? *options.prepare : PrepareOptedIn();
 
   PassContext* raw_ctx = pass_context.get();
   LlmLiteRtVerifier::PassRunner wrapped_runner =
@@ -529,6 +716,9 @@ RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
           absl::flat_hash_map<absl::string_view, TensorBuffer>& input_buffers,
           absl::flat_hash_map<absl::string_view, TensorBuffer>& output_buffers)
       -> absl::Status {
+    if (raw_ctx->time_runs) {
+      raw_ctx->times.entry = absl::Now();
+    }
     // 1. Bind fixed `kv_cache_vstep*` output buffers (never pre-filled).
     for (RollingStateEntry& entry : raw_ctx->rolling_states) {
       for (size_t t = 0; t < entry.vstep_buffers.size(); ++t) {
@@ -537,10 +727,14 @@ RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
                                 entry.vstep_buffers[t].Duplicate());
         output_buffers.insert_or_assign(absl::string_view(entry.vstep_names[t]),
                                         std::move(dup));
+        ++raw_ctx->step_output_binds;
       }
     }
 
     // 2. Optional CPU read-after-write guard for in-place rolling states.
+    if (raw_ctx->time_runs) {
+      raw_ctx->times.step_outputs_bound = absl::Now();
+    }
     if (raw_ctx->copy_rolling_inputs && !raw_ctx->rolling_states.empty()) {
       std::vector<TensorBufferRegionCopy> input_copies;
       input_copies.reserve(raw_ctx->rolling_states.size());
@@ -571,6 +765,9 @@ RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
     }
 
     // 3. Refill windowed per-layer embeddings with `preceding_tokens`.
+    if (raw_ctx->time_runs) {
+      raw_ctx->times.inputs_copied = absl::Now();
+    }
     if (raw_ctx->ple_is_windowed && raw_ctx->ple_input_name.has_value()) {
       auto it = input_buffers.find(*raw_ctx->ple_input_name);
       if (it == input_buffers.end()) {
@@ -584,6 +781,22 @@ RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
     }
 
     // 4. Invoke the wrapped base-model pass runner.
+    if (raw_ctx->time_runs) {
+      raw_ctx->times.run_start = absl::Now();
+    }
+    if (raw_ctx->postpone) {
+      // `Prepare()`: the run is `StartPostponedRun()`'s, with these buffers.
+      raw_ctx->postponed_signature_key = std::string(signature_key);
+      raw_ctx->postponed_inputs = &input_buffers;
+      raw_ctx->postponed_outputs = &output_buffers;
+      return absl::OkStatus();
+    }
+    // Notes the end of the run, however it ends.
+    const absl::Cleanup time_run = [raw_ctx] {
+      if (raw_ctx->time_runs) {
+        raw_ctx->times.run_end = absl::Now();
+      }
+    };
     if (raw_ctx->inner_runner != nullptr) {
       return raw_ctx->inner_runner(signature_key, input_buffers,
                                    output_buffers);
@@ -602,8 +815,9 @@ RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
           host.executor_metadata, std::move(wrapped_runner)));
 
   return absl::WrapUnique(new RollingStateVerifier(
-      host.base_model, *host.copier, options.enable_ring_guard, summary,
-      std::move(ring_sizes), std::move(pass_context), std::move(verifier)));
+      host.base_model, *host.copier, options.enable_ring_guard, timing_stats,
+      prepare, summary, std::move(ring_sizes), std::move(pass_context),
+      std::move(verifier)));
 }
 
 int RollingStateVerifier::max_draft_tokens(int position) const {
@@ -632,6 +846,10 @@ absl::StatusOr<RollingStateVerifier::Result> RollingStateVerifier::Verify(
     DraftConstraintStates* absl_nullable constraint_states,
     RandomState* absl_nullable random_state, float lenience,
     absl::Span<const int> preceding_tokens) {
+  // What `Prepare()` prepared is for this call, or for none.
+  std::unique_ptr<PreparedPass> prepared = std::move(prepared_);
+  const bool timed = timing_.has_value();
+  const absl::Time verify_start = timed ? absl::Now() : absl::UnixEpoch();
   if (position < 0) {
     return absl::InvalidArgumentError(
         absl::StrCat("Verify position must be >= 0, got ", position, "."));
@@ -677,6 +895,19 @@ absl::StatusOr<RollingStateVerifier::Result> RollingStateVerifier::Verify(
   LitertState::StateBuffers state_buffers =
       RekeyStateBuffers(owned_state_keys_, std::move(raw_state_buffers));
 
+  if (prepared != nullptr &&
+      !(constraint_states == nullptr && lenience == 0.0f &&
+        prepared->position == position &&
+        prepared->pending_token == pending_token && prepared->state == &state &&
+        static_cast<int>(drafts.size()) == prepared->num_drafts &&
+        std::equal(prepared->known_drafts.begin(), prepared->known_drafts.end(),
+                   drafts.begin()) &&
+        absl::c_equal(prepared->preceding_tokens, preceding_tokens) &&
+        SameStateBuffers(state_buffers, prepared->state_buffers))) {
+    // Not the call that the pass was prepared for: the pass starts over.
+    prepared.reset();
+  }
+
   std::vector<int> pass_ids;
   pass_ids.reserve(1 + drafts.size());
   pass_ids.push_back(pending_token);
@@ -689,15 +920,23 @@ absl::StatusOr<RollingStateVerifier::Result> RollingStateVerifier::Verify(
     pass_context_->current_preceding_tokens = {};
   });
 
+  const absl::Time pass_start = timed ? absl::Now() : absl::UnixEpoch();
   ABSL_ASSIGN_OR_RETURN(
       VerifyPassResult pass,
-      verifier_->Verify(
-          position, pending_token, drafts, state_buffers, constraint_states,
-          random_state != nullptr ? &random_state->sampling : nullptr,
-          verifier_lenience));
+      prepared != nullptr
+          ? CompletePreparedPass(
+                *prepared, drafts,
+                random_state != nullptr ? &random_state->sampling : nullptr)
+          : verifier_->Verify(
+                position, pending_token, drafts, state_buffers,
+                constraint_states,
+                random_state != nullptr ? &random_state->sampling : nullptr,
+                verifier_lenience));
+  const absl::Time pass_end = timed ? absl::Now() : absl::UnixEpoch();
   RET_CHECK(pass.outcome.next_token.has_value());
 
   const int kept = 1 + pass.outcome.num_accepted;
+  int64_t rollback_bytes = 0;
   if (kept < width() && !pass_context_->rolling_states.empty()) {
     std::vector<TensorBufferRegionCopy> rollback_copies;
     rollback_copies.reserve(pass_context_->rolling_states.size());
@@ -714,6 +953,7 @@ absl::StatusOr<RollingStateVerifier::Result> RollingStateVerifier::Verify(
           .dst_offset = 0,
           .size = entry.byte_size,
       });
+      rollback_bytes += static_cast<int64_t>(entry.byte_size);
     }
     const absl::Time rollback_start = absl::Now();
     ABSL_RETURN_IF_ERROR(copier_.Copy(rollback_copies));
@@ -723,7 +963,53 @@ absl::StatusOr<RollingStateVerifier::Result> RollingStateVerifier::Verify(
 
   // The rollback wrote into the buffers of the pass, so they become the state
   // only now.
+  const absl::Time commit_start = timed ? absl::Now() : absl::UnixEpoch();
   litert_state->CommitRun();
+  if (timed) {
+    ++timing_->passes;
+    if (kept == width()) {
+      ++timing_->full;
+    }
+    ++timing_->kept[static_cast<size_t>(kept - 1)];
+    if (prepared != nullptr) {
+      // The pass was split between `Prepare()` and this call, with other work
+      // in between: its times are the sums of its steps.
+      ++timing_->prepared;
+      const absl::Duration bind_time = prepared->vstep_bind_time +
+                                       prepared->input_copy_time +
+                                       prepared->ple_refill_time;
+      const absl::Duration sample_time =
+          prepared->tail_time + prepared->sample_time;
+      timing_->prep_time += prepared->prep_time + (pass_start - verify_start);
+      timing_->pass_time +=
+          prepared->fill_time + bind_time + prepared->run_time + sample_time;
+      timing_->fill_time += prepared->fill_time;
+      timing_->vstep_bind_time += prepared->vstep_bind_time;
+      timing_->input_copy_time += prepared->input_copy_time;
+      timing_->ple_refill_time += prepared->ple_refill_time;
+      timing_->bind_time += bind_time;
+      timing_->run_time += prepared->run_time;
+      timing_->sample_time += sample_time;
+      timing_->late_time += prepared->late_time;
+    } else {
+      timing_->prep_time += pass_start - verify_start;
+      timing_->pass_time += pass_end - pass_start;
+      // The pass ran the runner, so its times are those of this pass. They
+      // split the pass without a gap: fill, bind (in three steps), run,
+      // sample.
+      const PassContext::RunnerTimes& times = pass_context_->times;
+      timing_->fill_time += times.entry - pass_start;
+      timing_->vstep_bind_time += times.step_outputs_bound - times.entry;
+      timing_->input_copy_time +=
+          times.inputs_copied - times.step_outputs_bound;
+      timing_->ple_refill_time += times.run_start - times.inputs_copied;
+      timing_->bind_time += times.run_start - times.entry;
+      timing_->run_time += times.run_end - times.run_start;
+      timing_->sample_time += pass_end - times.run_end;
+    }
+    timing_->commit_time += absl::Now() - commit_start;
+    timing_->rollback_bytes += rollback_bytes;
+  }
   return Result{
       .num_accepted = pass.outcome.num_accepted,
       .next_token = *pass.outcome.next_token,
@@ -735,6 +1021,167 @@ absl::StatusOr<RollingStateVerifier::Result> RollingStateVerifier::Verify(
 absl::StatusOr<TensorBuffer*> RollingStateVerifier::GetOutputBuffer(
     absl::string_view name) {
   return verifier_->GetOutputBuffer(name);
+}
+
+bool RollingStateVerifier::CanPrepare() const {
+  const PassContext& context = *pass_context_;
+  return prepare_ && !context.copy_rolling_inputs &&
+         context.embeddings_input_name.has_value() &&
+         context.embedding_lookup != nullptr &&
+         (!context.ple_input_name.has_value() ||
+          context.per_layer_embedding_lookup != nullptr);
+}
+
+absl::Status RollingStateVerifier::Prepare(
+    int position, int pending_token, absl::Span<const int> known_drafts,
+    int num_drafts, StateInterface& state,
+    absl::Span<const int> preceding_tokens) {
+  prepared_.reset();
+  if (!CanPrepare()) {
+    return absl::OkStatus();
+  }
+  const bool timed = timing_.has_value();
+  const absl::Time prepare_start = timed ? absl::Now() : absl::UnixEpoch();
+  if (position < 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Verify position must be >= 0, got ", position, "."));
+  }
+  const int allowed_drafts = max_draft_tokens(position);
+  if (num_drafts > allowed_drafts) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "RollingStateVerifier (", signature_key(), ") allows at most ",
+        allowed_drafts, " drafts at position ", position, ", got ", num_drafts,
+        "."));
+  }
+  if (static_cast<int>(known_drafts.size()) > num_drafts) {
+    return absl::InvalidArgumentError(absl::StrCat("A pass of ", num_drafts,
+                                                   " drafts cannot be prepared "
+                                                   "with ",
+                                                   known_drafts.size(),
+                                                   " known drafts."));
+  }
+  auto* litert_state = dynamic_cast<LitertState*>(&state);
+  if (litert_state == nullptr) {
+    return absl::InvalidArgumentError(
+        "RollingStateVerifier requires a LitertState.");
+  }
+
+  ABSL_ASSIGN_OR_RETURN(
+      LitertState::StateBuffers raw_state_buffers,
+      litert_state->GetStateBuffers(base_model_, signature_key()));
+  auto prepared = std::make_unique<PreparedPass>();
+  prepared->position = position;
+  prepared->pending_token = pending_token;
+  prepared->known_drafts.assign(known_drafts.begin(), known_drafts.end());
+  prepared->num_drafts = num_drafts;
+  prepared->state = &state;
+  prepared->preceding_tokens.assign(preceding_tokens.begin(),
+                                    preceding_tokens.end());
+  prepared->state_buffers =
+      RekeyStateBuffers(owned_state_keys_, std::move(raw_state_buffers));
+
+  // The rows of the drafts that are not known yet take the pending token, a
+  // token that has an embedding, until `Verify()` fills them in.
+  std::vector<int> pass_ids;
+  pass_ids.reserve(static_cast<size_t>(1 + num_drafts));
+  pass_ids.push_back(pending_token);
+  pass_ids.insert(pass_ids.end(), known_drafts.begin(), known_drafts.end());
+  pass_ids.resize(static_cast<size_t>(1 + num_drafts), pending_token);
+
+  PassContext& context = *pass_context_;
+  context.current_pass_ids = pass_ids;
+  context.current_preceding_tokens = prepared->preceding_tokens;
+  context.postpone = true;
+  const absl::Cleanup clear_pass_context = [&context] {
+    context.current_pass_ids = {};
+    context.current_preceding_tokens = {};
+    context.postpone = false;
+  };
+  const absl::Time fill_start = timed ? absl::Now() : absl::UnixEpoch();
+  ABSL_RETURN_IF_ERROR(
+      verifier_->Run(position, pass_ids, prepared->state_buffers));
+  if (timed) {
+    const PassContext::RunnerTimes& times = context.times;
+    prepared->prep_time = fill_start - prepare_start;
+    prepared->fill_time = times.entry - fill_start;
+    prepared->vstep_bind_time = times.step_outputs_bound - times.entry;
+    prepared->input_copy_time = times.inputs_copied - times.step_outputs_bound;
+    prepared->ple_refill_time = times.run_start - times.inputs_copied;
+    prepared->tail_time = absl::Now() - times.run_start;
+  }
+  prepared_ = std::move(prepared);
+  return absl::OkStatus();
+}
+
+absl::StatusOr<VerifyPassResult> RollingStateVerifier::CompletePreparedPass(
+    PreparedPass& prepared, absl::Span<const int> drafts,
+    std::default_random_engine* absl_nullable rng) {
+  const bool timed = timing_.has_value();
+  PassContext& context = *pass_context_;
+  const absl::Time late_start = timed ? absl::Now() : absl::UnixEpoch();
+  const size_t num_known = prepared.known_drafts.size();
+  if (num_known < drafts.size()) {
+    // The rows from `first_row` on take the drafts that `Prepare()` did not
+    // know. A lookup of the whole pass has seen the tokens of the rows before
+    // them when it gets there.
+    const int first_row = 1 + static_cast<int>(num_known);
+    const absl::Span<const int> late_tokens = drafts.subspan(num_known);
+    std::vector<int> earlier_rows;
+    earlier_rows.reserve(static_cast<size_t>(first_row));
+    earlier_rows.push_back(prepared.pending_token);
+    earlier_rows.insert(earlier_rows.end(), drafts.begin(),
+                        drafts.begin() + num_known);
+
+    const auto embeddings =
+        context.postponed_inputs->find(*context.embeddings_input_name);
+    RET_CHECK(embeddings != context.postponed_inputs->end());
+    ABSL_RETURN_IF_ERROR(FillLateRows(*context.embedding_lookup,
+                                      embeddings->second, late_tokens,
+                                      first_row, earlier_rows, width(),
+                                      /*zero_padding=*/true));
+    if (context.ple_input_name.has_value()) {
+      const auto per_layer =
+          context.postponed_inputs->find(*context.ple_input_name);
+      RET_CHECK(per_layer != context.postponed_inputs->end());
+      if (context.ple_is_windowed) {
+        // The runner refilled these embeddings with windows that reach back
+        // beyond the pass, into the caller's preceding tokens, and zeroed
+        // nothing.
+        std::vector<int> preceding = prepared.preceding_tokens;
+        preceding.insert(preceding.end(), earlier_rows.begin(),
+                         earlier_rows.end());
+        ABSL_RETURN_IF_ERROR(FillLateRows(*context.per_layer_embedding_lookup,
+                                          per_layer->second, late_tokens,
+                                          first_row, preceding, width(),
+                                          /*zero_padding=*/false));
+      } else {
+        ABSL_RETURN_IF_ERROR(FillLateRows(*context.per_layer_embedding_lookup,
+                                          per_layer->second, late_tokens,
+                                          first_row, earlier_rows, width(),
+                                          /*zero_padding=*/true));
+      }
+    }
+  }
+
+  const absl::Time run_start = timed ? absl::Now() : absl::UnixEpoch();
+  ABSL_RETURN_IF_ERROR(context.StartPostponedRun());
+  const absl::Time run_end = timed ? absl::Now() : absl::UnixEpoch();
+
+  // As `LlmLiteRtVerifier::Verify()` samples and accepts for a pass without
+  // constraint and lenience, in its order.
+  ABSL_ASSIGN_OR_RETURN(std::vector<int> pass_tokens,
+                        verifier_->MaskAndSample({}, rng));
+  const int num_draft_inputs =
+      std::min(width() - 1, static_cast<int>(drafts.size()));
+  pass_tokens.resize(static_cast<size_t>(num_draft_inputs + 1));
+  VerifyPassResult result;
+  result.outcome = EvaluateVerifyPass(pass_tokens, drafts, num_draft_inputs);
+  if (timed) {
+    prepared.late_time = run_start - late_start;
+    prepared.run_time = run_end - run_start;
+    prepared.sample_time = absl::Now() - run_end;
+  }
+  return result;
 }
 
 }  // namespace litert::lm::nvidia
