@@ -1050,6 +1050,11 @@ void ExpectSameTimingStats(const RollingStateVerifier::TimingStats& stats,
   EXPECT_EQ(stats.rollback_time, want.rollback_time);
   EXPECT_EQ(stats.commit_time, want.commit_time);
   EXPECT_EQ(stats.rollback_bytes, want.rollback_bytes);
+  EXPECT_EQ(stats.fill_time, want.fill_time);
+  EXPECT_EQ(stats.vstep_bind_time, want.vstep_bind_time);
+  EXPECT_EQ(stats.input_copy_time, want.input_copy_time);
+  EXPECT_EQ(stats.ple_refill_time, want.ple_refill_time);
+  EXPECT_EQ(stats.sample_time, want.sample_time);
 }
 
 TEST(RollingStateVerifierTest, TimingStatsLeaveOutAPassWhoseRunFails) {
@@ -1166,7 +1171,100 @@ TEST(RollingStateVerifierTest, FormatsTimingStatsInOneLine) {
   EXPECT_EQ(RollingStateVerifier::FormatTimingStats(stats),
             "RollingStateVerifier timing: passes=7 rollbacks=3 full=4 "
             "kept=[1,2,0,4] prep_ms=1.5 pass_ms=40 bind_ms=0.25 run_ms=35 "
-            "rollback_ms=2 commit_ms=0 rollback_bytes=4096");
+            "rollback_ms=2 commit_ms=0 fill_ms=0 vstep_bind_ms=0 "
+            "input_copy_ms=0 ple_refill_ms=0 sample_ms=0 rollback_bytes=4096");
+}
+
+TEST(RollingStateVerifierTest, FormatsTheStepsOfAPassInTheTimingStats) {
+  const RollingStateVerifier::TimingStats stats{
+      .passes = 2,
+      .rollbacks = 1,
+      .full = 1,
+      .kept = {0, 1, 1},
+      .prep_time = absl::Microseconds(100),
+      .pass_time = absl::Microseconds(12600),
+      .bind_time = absl::Microseconds(600),
+      .run_time = absl::Milliseconds(10),
+      .rollback_time = absl::Microseconds(300),
+      .commit_time = absl::Microseconds(1),
+      .rollback_bytes = 512,
+      .fill_time = absl::Microseconds(1250),
+      .vstep_bind_time = absl::Microseconds(350),
+      .input_copy_time = absl::Microseconds(50),
+      .ple_refill_time = absl::Microseconds(200),
+      .sample_time = absl::Microseconds(750),
+  };
+
+  EXPECT_EQ(RollingStateVerifier::FormatTimingStats(stats),
+            "RollingStateVerifier timing: passes=2 rollbacks=1 full=1 "
+            "kept=[0,1,1] prep_ms=0.1 pass_ms=12.6 bind_ms=0.6 run_ms=10 "
+            "rollback_ms=0.3 commit_ms=0.001 fill_ms=1.25 vstep_bind_ms=0.35 "
+            "input_copy_ms=0.05 ple_refill_ms=0.2 sample_ms=0.75 "
+            "rollback_bytes=512");
+}
+
+TEST(RollingStateVerifierTest, TimingStatsSplitAPassIntoItsStepsWithoutAGap) {
+  const std::vector<int> expected = FakeBaseContinuation({3}, 20);
+  for (const bool copy_rolling_inputs : {false, true}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "copy_rolling_inputs=" << copy_rolling_inputs);
+    ASSERT_OK_AND_ASSIGN(auto h, CreateHarness("fake_base.tflite"));
+    RecordingCopier copier;
+    SpeculativeDrafterHost host = h->MakeHost();
+    host.copier = &copier;
+    ASSERT_OK_AND_ASSIGN(
+        auto verifier, RollingStateVerifier::Create(
+                           host, RollingStateVerifier::Options{
+                                     .requested_draft_tokens = 3,
+                                     .copy_rolling_inputs = copy_rolling_inputs,
+                                     .timing_stats = true,
+                                 }));
+
+    // Passes that keep 2, 1, 4, 3 and 1 rows; the copier also gets the copies
+    // of the rolling inputs, so only the results are checked here.
+    int pos = 0;
+    for (int round = 0; round < 5; ++round) {
+      const int k = verifier->max_draft_tokens(pos);
+      const bool miss_last = (round == 0 || round == 3) && k > 0;
+      std::vector<int> drafts;
+      for (int i = 0; i < k; ++i) {
+        const int truth = expected[pos + 1 + i];
+        drafts.push_back(miss_last && i == k - 1 ? (truth + 1) % kFakeVocabSize
+                                                 : truth);
+      }
+      ASSERT_OK_AND_ASSIGN(
+          auto result,
+          verifier->Verify(pos, expected[pos], drafts, *h->state, nullptr,
+                           nullptr, 0.0f,
+                           absl::MakeConstSpan(expected.data(), pos)));
+      const int want_accepted = miss_last ? k - 1 : k;
+      ASSERT_EQ(result.num_accepted, want_accepted);
+      pos += want_accepted + 1;
+    }
+
+    ASSERT_TRUE(verifier->timing_stats().has_value());
+    const RollingStateVerifier::TimingStats stats = *verifier->timing_stats();
+    EXPECT_EQ(stats.passes, 5);
+    // The steps are measured between the same instants, so they add up
+    // exactly.
+    EXPECT_EQ(stats.bind_time, stats.vstep_bind_time + stats.input_copy_time +
+                                   stats.ple_refill_time);
+    EXPECT_EQ(stats.pass_time, stats.fill_time + stats.bind_time +
+                                   stats.run_time + stats.sample_time);
+    // The base model's verifier fills four inputs before the binding and
+    // samples after the run; the fake per-layer embedder is windowed, so its
+    // embeddings are refilled.
+    EXPECT_GT(stats.fill_time, absl::ZeroDuration());
+    EXPECT_GT(stats.sample_time, absl::ZeroDuration());
+    EXPECT_GT(stats.vstep_bind_time, absl::ZeroDuration());
+    EXPECT_GT(stats.ple_refill_time, absl::ZeroDuration());
+    EXPECT_GT(stats.run_time, absl::ZeroDuration());
+    if (copy_rolling_inputs) {
+      EXPECT_GT(stats.input_copy_time, absl::ZeroDuration());
+    } else {
+      EXPECT_GE(stats.input_copy_time, absl::ZeroDuration());
+    }
+  }
 }
 
 }  // namespace

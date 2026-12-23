@@ -277,12 +277,18 @@ struct RollingStateVerifier::PassContext {
   absl::Span<const int> current_pass_ids;
   absl::Span<const int> current_preceding_tokens;
 
-  // With `Options::timing_stats`: the time that the pass runner of the
-  // `Verify()` call under way spent before the run of the verify signature,
-  // and in it. `Verify()` resets them, and counts them if it succeeds.
+  // With `Options::timing_stats`: when the pass runner of the `Verify()` call
+  // under way got to each of its steps. A `Verify()` call that succeeds ran
+  // the runner, and counts the times between them.
+  struct RunnerTimes {
+    absl::Time entry;
+    absl::Time step_outputs_bound;
+    absl::Time inputs_copied;
+    absl::Time run_start;
+    absl::Time run_end;
+  };
   bool time_runs = false;
-  absl::Duration bind_time = absl::ZeroDuration();
-  absl::Duration run_time = absl::ZeroDuration();
+  RunnerTimes times;
 };
 
 absl::StatusOr<SelectedVerifySignature> SelectRollingVerifySignature(
@@ -396,6 +402,11 @@ std::string RollingStateVerifier::FormatTimingStats(const TimingStats& stats) {
       " run_ms=", absl::ToDoubleMilliseconds(stats.run_time),
       " rollback_ms=", absl::ToDoubleMilliseconds(stats.rollback_time),
       " commit_ms=", absl::ToDoubleMilliseconds(stats.commit_time),
+      " fill_ms=", absl::ToDoubleMilliseconds(stats.fill_time),
+      " vstep_bind_ms=", absl::ToDoubleMilliseconds(stats.vstep_bind_time),
+      " input_copy_ms=", absl::ToDoubleMilliseconds(stats.input_copy_time),
+      " ple_refill_ms=", absl::ToDoubleMilliseconds(stats.ple_refill_time),
+      " sample_ms=", absl::ToDoubleMilliseconds(stats.sample_time),
       " rollback_bytes=", stats.rollback_bytes);
 }
 
@@ -581,8 +592,9 @@ RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
           absl::flat_hash_map<absl::string_view, TensorBuffer>& input_buffers,
           absl::flat_hash_map<absl::string_view, TensorBuffer>& output_buffers)
       -> absl::Status {
-    const absl::Time bind_start =
-        raw_ctx->time_runs ? absl::Now() : absl::UnixEpoch();
+    if (raw_ctx->time_runs) {
+      raw_ctx->times.entry = absl::Now();
+    }
     // 1. Bind fixed `kv_cache_vstep*` output buffers (never pre-filled).
     for (RollingStateEntry& entry : raw_ctx->rolling_states) {
       for (size_t t = 0; t < entry.vstep_buffers.size(); ++t) {
@@ -595,6 +607,9 @@ RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
     }
 
     // 2. Optional CPU read-after-write guard for in-place rolling states.
+    if (raw_ctx->time_runs) {
+      raw_ctx->times.step_outputs_bound = absl::Now();
+    }
     if (raw_ctx->copy_rolling_inputs && !raw_ctx->rolling_states.empty()) {
       std::vector<TensorBufferRegionCopy> input_copies;
       input_copies.reserve(raw_ctx->rolling_states.size());
@@ -625,6 +640,9 @@ RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
     }
 
     // 3. Refill windowed per-layer embeddings with `preceding_tokens`.
+    if (raw_ctx->time_runs) {
+      raw_ctx->times.inputs_copied = absl::Now();
+    }
     if (raw_ctx->ple_is_windowed && raw_ctx->ple_input_name.has_value()) {
       auto it = input_buffers.find(*raw_ctx->ple_input_name);
       if (it == input_buffers.end()) {
@@ -638,15 +656,13 @@ RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
     }
 
     // 4. Invoke the wrapped base-model pass runner.
-    absl::Time run_start;
     if (raw_ctx->time_runs) {
-      run_start = absl::Now();
-      raw_ctx->bind_time += run_start - bind_start;
+      raw_ctx->times.run_start = absl::Now();
     }
-    // Counts the run when it ends, however it ends.
-    const absl::Cleanup time_run = [raw_ctx, run_start] {
+    // Notes the end of the run, however it ends.
+    const absl::Cleanup time_run = [raw_ctx] {
       if (raw_ctx->time_runs) {
-        raw_ctx->run_time += absl::Now() - run_start;
+        raw_ctx->times.run_end = absl::Now();
       }
     };
     if (raw_ctx->inner_runner != nullptr) {
@@ -700,11 +716,6 @@ absl::StatusOr<RollingStateVerifier::Result> RollingStateVerifier::Verify(
     absl::Span<const int> preceding_tokens) {
   const bool timed = timing_.has_value();
   const absl::Time verify_start = timed ? absl::Now() : absl::UnixEpoch();
-  if (timed) {
-    // What a call that failed left behind is not counted.
-    pass_context_->bind_time = absl::ZeroDuration();
-    pass_context_->run_time = absl::ZeroDuration();
-  }
   if (position < 0) {
     return absl::InvalidArgumentError(
         absl::StrCat("Verify position must be >= 0, got ", position, "."));
@@ -810,8 +821,16 @@ absl::StatusOr<RollingStateVerifier::Result> RollingStateVerifier::Verify(
     ++timing_->kept[static_cast<size_t>(kept - 1)];
     timing_->prep_time += pass_start - verify_start;
     timing_->pass_time += pass_end - pass_start;
-    timing_->bind_time += pass_context_->bind_time;
-    timing_->run_time += pass_context_->run_time;
+    // The pass ran the runner, so its times are those of this pass. They
+    // split the pass without a gap: fill, bind (in three steps), run, sample.
+    const PassContext::RunnerTimes& times = pass_context_->times;
+    timing_->fill_time += times.entry - pass_start;
+    timing_->vstep_bind_time += times.step_outputs_bound - times.entry;
+    timing_->input_copy_time += times.inputs_copied - times.step_outputs_bound;
+    timing_->ple_refill_time += times.run_start - times.inputs_copied;
+    timing_->bind_time += times.run_start - times.entry;
+    timing_->run_time += times.run_end - times.run_start;
+    timing_->sample_time += pass_end - times.run_end;
     timing_->commit_time += absl::Now() - commit_start;
     timing_->rollback_bytes += rollback_bytes;
   }

@@ -93,7 +93,9 @@ absl::Status CheckStateBufferCompatibility(
 // Where the successful `Verify()` calls of a `RollingStateVerifier` spent
 // their time, with `RollingStateVerifier::Options::timing_stats`. The times of
 // a call add up to the call: `prep_time`, `pass_time`, the rollback,
-// `commit_time`.
+// `commit_time`. Those of a pass add up to the pass: `pass_time` is
+// `fill_time`, `bind_time`, `run_time` and `sample_time`, and `bind_time` is
+// `vstep_bind_time`, `input_copy_time` and `ple_refill_time`.
 struct RollingStateVerifierTimingStats {
   int64_t passes = 0;
   // Passes that rolled the rolling states back.
@@ -118,6 +120,20 @@ struct RollingStateVerifierTimingStats {
   absl::Duration commit_time = absl::ZeroDuration();
   // The bytes that the rollbacks copied.
   int64_t rollback_bytes = 0;
+  // Of `pass_time`: from the start of the pass to the binding of this
+  // verifier's buffers, in which the base model's verifier fills the inputs
+  // of the pass.
+  absl::Duration fill_time = absl::ZeroDuration();
+  // Of `bind_time`: binding the outputs of the per-row rolling states.
+  absl::Duration vstep_bind_time = absl::ZeroDuration();
+  // Of `bind_time`: copying the rolling states to scratch inputs
+  // (`Options::copy_rolling_inputs`).
+  absl::Duration input_copy_time = absl::ZeroDuration();
+  // Of `bind_time`: refilling windowed per-layer embeddings.
+  absl::Duration ple_refill_time = absl::ZeroDuration();
+  // Of `pass_time`: from the end of the run to the end of the pass, in
+  // which the base model's verifier samples the rows and accepts drafts.
+  absl::Duration sample_time = absl::ZeroDuration();
 };
 
 // Wraps one `LlmLiteRtVerifier` for a verify signature that emits per-row
@@ -190,7 +206,8 @@ class RollingStateVerifier {
   // destroyed:
   //   RollingStateVerifier timing: passes=<n> rollbacks=<n> full=<n>
   //   kept=[<n>,...] prep_ms=<x> pass_ms=<x> bind_ms=<x> run_ms=<x>
-  //   rollback_ms=<x> commit_ms=<x> rollback_bytes=<n>
+  //   rollback_ms=<x> commit_ms=<x> fill_ms=<x> vstep_bind_ms=<x>
+  //   input_copy_ms=<x> ple_refill_ms=<x> sample_ms=<x> rollback_bytes=<n>
   static std::string FormatTimingStats(const TimingStats& stats);
 
   // Returns the maximum number of draft tokens a round starting at `position`
