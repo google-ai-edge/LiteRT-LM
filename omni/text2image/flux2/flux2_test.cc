@@ -2281,6 +2281,321 @@ TEST(Flux2NvidiaNpuTest, InitBonsaiResourcesDrivesAll3GraphsStrictAndFallback) {
   }
 }
 
+TEST(Flux2NvidiaNpuTest, StageEnvScopesPerStageAndRestoresOnAllExitPaths) {
+  const std::filesystem::path root =
+      std::filesystem::path(::testing::TempDir()) / "flux2_stage_env_test";
+  std::filesystem::remove_all(root);
+  const std::filesystem::path dispatch_dir = root / "dispatch";
+  const std::filesystem::path cache_dir = root / "cache";
+  const std::filesystem::path bonsai_path = root / "bonsai.litertlm";
+  const std::filesystem::path klein_path = root / "klein.litertlm";
+  std::filesystem::create_directories(dispatch_dir);
+  std::filesystem::create_directories(cache_dir);
+  {
+    std::ofstream fake_lib(dispatch_dir / "libLiteRtDispatch_Nvidia.so");
+    ASSERT_TRUE(fake_lib.good());
+  }
+  ASSERT_OK(WriteMinimalBonsaiTestBundle(bonsai_path));
+  ASSERT_OK(WriteMinimalKleinTestBundle(klein_path));
+
+  constexpr absl::string_view kActVar = "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS";
+  constexpr absl::string_view kIslVar =
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS";
+  constexpr absl::string_view kTeVar = "LITERT_NVIDIA_TENSORRT_TEST_STAGE_TE";
+  constexpr absl::string_view kStageEnvKey = kNvidiaOmniStageEnvVar;
+  constexpr absl::string_view kPolicyKey = kNvidiaPartitionPolicyEnvVar;
+
+  auto read_opt = [](absl::string_view key) -> std::optional<std::string> {
+    return lm::GetNvidiaEnvValue(key);
+  };
+  auto read_opt_locked =
+      [](absl::string_view key) -> std::optional<std::string> {
+    lm::NvidiaEnvMutex().AssertHeld();
+    return lm::GetNvidiaEnvValueLocked(key);
+  };
+  auto restore_opt = [](absl::string_view key,
+                        const std::optional<std::string>& val) {
+    if (val.has_value()) {
+      lm::SetNvidiaEnvValue(key, *val);
+    } else {
+      lm::UnsetNvidiaEnvValue(key);
+    }
+  };
+
+  const auto orig_stage = read_opt(kStageEnvKey);
+  const auto orig_policy = read_opt(kPolicyKey);
+  const auto orig_act = read_opt(kActVar);
+  const auto orig_isl = read_opt(kIslVar);
+  const auto orig_te = read_opt(kTeVar);
+  absl::Cleanup cleanup = [&] {
+    restore_opt(kStageEnvKey, orig_stage);
+    restore_opt(kPolicyKey, orig_policy);
+    restore_opt(kActVar, orig_act);
+    restore_opt(kIslVar, orig_isl);
+    restore_opt(kTeVar, orig_te);
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+  };
+
+  lm::UnsetNvidiaEnvValue(kStageEnvKey);
+  lm::UnsetNvidiaEnvValue(kPolicyKey);
+  lm::UnsetNvidiaEnvValue(kActVar);
+  lm::UnsetNvidiaEnvValue(kIslVar);
+  lm::UnsetNvidiaEnvValue(kTeVar);
+
+  ASSERT_OK_AND_ASSIGN(auto bonsai_lm,
+                       CreateLmModelResources(bonsai_path.string()));
+  ASSERT_OK_AND_ASSIGN(auto klein_lm,
+                       CreateLmModelResources(klein_path.string()));
+  auto env = Environment::Create({});
+  ASSERT_TRUE(env.HasValue());
+  auto shared_env = std::make_shared<Environment>(std::move(*env));
+
+  // 1. Applied to ONLY the matching stage graphs (both Bonsai 3-graph and
+  // Klein 12-graph), overwriting a caller-set variable and restoring it to
+  // itself after each graph compile.
+  for (const bool is_klein : {false, true}) {
+    lm::SetNvidiaEnvValue(kActVar, "caller_val");
+    lm::UnsetNvidiaEnvValue(kIslVar);
+    lm::UnsetNvidiaEnvValue(kTeVar);
+    lm::SetNvidiaEnvValue(
+        kStageEnvKey,
+        "textenc:LITERT_NVIDIA_TENSORRT_TEST_STAGE_TE=te_on;"
+        "dit:LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS=bf16;"
+        "vae:LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS=1");
+
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(is_klein ? klein_lm : bonsai_lm);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = is_klein;
+    int seen_te = 0;
+    int seen_dit = 0;
+    int seen_vae = 0;
+    ASSERT_OK(InitFlux2ResourcesForTesting(
+        cfg, (is_klein ? klein_path : bonsai_path).string(), cache_dir.string(),
+        lm::Backend::NPU, /*num_threads=*/2, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/false,
+        [&](::litert::Environment&, const ModelOptions&, absl::string_view,
+            absl::string_view name, ModelResources&) -> absl::StatusOr<bool> {
+          EXPECT_EQ(read_opt_locked(kPolicyKey), "diffusion");
+          if (name == "flux2_textenc" ||
+              absl::StartsWith(name, "flux2_textenc_")) {
+            ++seen_te;
+            EXPECT_EQ(read_opt_locked(kTeVar), "te_on");
+            EXPECT_EQ(read_opt_locked(kActVar), "caller_val");
+            EXPECT_EQ(read_opt_locked(kIslVar), std::nullopt);
+          } else if (name == "flux2_dit" ||
+                     absl::StartsWith(name, "flux2_dit_")) {
+            ++seen_dit;
+            EXPECT_EQ(read_opt_locked(kTeVar), std::nullopt);
+            EXPECT_EQ(read_opt_locked(kActVar), "bf16");
+            EXPECT_EQ(read_opt_locked(kIslVar), std::nullopt);
+          } else if (name == "flux2_vae") {
+            ++seen_vae;
+            EXPECT_EQ(read_opt_locked(kTeVar), std::nullopt);
+            EXPECT_EQ(read_opt_locked(kActVar), "caller_val");
+            EXPECT_EQ(read_opt_locked(kIslVar), "1");
+          } else {
+            ADD_FAILURE() << "Unexpected resource name: " << name;
+          }
+          return true;
+        }));
+    EXPECT_EQ(seen_te, is_klein ? 3 : 1);
+    EXPECT_EQ(seen_dit, is_klein ? 8 : 1);
+    EXPECT_EQ(seen_vae, 1);
+    EXPECT_EQ(read_opt(kActVar), "caller_val");
+    EXPECT_EQ(read_opt(kIslVar), std::nullopt);
+    EXPECT_EQ(read_opt(kTeVar), std::nullopt);
+    EXPECT_EQ(read_opt(kPolicyKey), std::nullopt);
+  }
+
+  // 2. Stage override of PARTITION_POLICY works on dit only and restores
+  // cleanly to unset (and to a caller-set value when pre-set) after
+  // compilation.
+  for (const std::optional<std::string>& initial_policy :
+       {std::optional<std::string>(std::nullopt),
+        std::optional<std::string>("default")}) {
+    restore_opt(kPolicyKey, initial_policy);
+    lm::SetNvidiaEnvValue(kStageEnvKey,
+                          "dit:LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=all");
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(bonsai_lm);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    std::vector<std::pair<std::string, std::string>> policies;
+    ASSERT_OK(InitFlux2ResourcesForTesting(
+        cfg, bonsai_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/2, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/false,
+        [&](::litert::Environment&, const ModelOptions&, absl::string_view,
+            absl::string_view name, ModelResources&) -> absl::StatusOr<bool> {
+          auto p = read_opt_locked(kPolicyKey);
+          policies.emplace_back(std::string(name), p.value_or("<unset>"));
+          return true;
+        }));
+    const std::string expected_other = initial_policy.value_or("diffusion");
+    EXPECT_THAT(
+        policies,
+        ElementsAre(std::pair<std::string, std::string>("flux2_textenc",
+                                                        expected_other),
+                    std::pair<std::string, std::string>("flux2_dit", "all"),
+                    std::pair<std::string, std::string>("flux2_vae",
+                                                        expected_other)));
+    EXPECT_EQ(read_opt(kPolicyKey), initial_policy);
+  }
+  lm::UnsetNvidiaEnvValue(kPolicyKey);
+
+  // 2b. Non-NVIDIA (CPU) graph ignores LITERT_NVIDIA_OMNI_STAGE_ENV.
+  {
+    lm::SetNvidiaEnvValue(kActVar, "caller_cpu");
+    lm::SetNvidiaEnvValue(kStageEnvKey,
+                          "dit:LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS=bf16");
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(bonsai_lm);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    cfg.textenc_backend = lm::Backend::NPU;
+    cfg.dit_backend = lm::Backend::CPU;
+    cfg.vae_backend = lm::Backend::NPU;
+    ASSERT_OK(InitFlux2ResourcesForTesting(
+        cfg, bonsai_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/2, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/false,
+        [&](::litert::Environment&, const ModelOptions& opts, absl::string_view,
+            absl::string_view, ModelResources&) -> absl::StatusOr<bool> {
+          const auto val =
+              IsNvidiaNpu(opts.backend, opts.litert_dispatch_lib_dir)
+                  ? read_opt_locked(kActVar)
+                  : read_opt(kActVar);
+          EXPECT_EQ(val, "caller_cpu");
+          return true;
+        }));
+    EXPECT_EQ(read_opt(kActVar), "caller_cpu");
+  }
+
+  // 3. Restores caller-set values and unset vars on compile error.
+  {
+    lm::SetNvidiaEnvValue(kActVar, "caller_err");
+    lm::UnsetNvidiaEnvValue(kIslVar);
+    lm::SetNvidiaEnvValue(
+        kStageEnvKey,
+        "dit:LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS=bf16;"
+        "dit:LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS=1");
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(bonsai_lm);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    EXPECT_THAT(
+        InitFlux2ResourcesForTesting(
+            cfg, bonsai_path.string(), cache_dir.string(), lm::Backend::NPU,
+            /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false,
+            [&](::litert::Environment&, const ModelOptions&, absl::string_view,
+                absl::string_view name,
+                ModelResources&) -> absl::StatusOr<bool> {
+              if (name == "flux2_dit") {
+                EXPECT_EQ(read_opt_locked(kActVar), "bf16");
+                EXPECT_EQ(read_opt_locked(kIslVar), "1");
+                return absl::InternalError("dit_compile_boom");
+              }
+              return true;
+            }),
+        StatusIs(absl::StatusCode::kInternal, HasSubstr("dit_compile_boom")));
+    EXPECT_EQ(read_opt(kActVar), "caller_err");
+    EXPECT_EQ(read_opt(kIslVar), std::nullopt);
+    EXPECT_EQ(read_opt(kPolicyKey), std::nullopt);
+  }
+
+  // 4. Restores caller-set values and unset vars on strict-mode failure.
+  {
+    lm::SetNvidiaEnvValue(kActVar, "caller_strict");
+    lm::UnsetNvidiaEnvValue(kIslVar);
+    lm::SetNvidiaEnvValue(
+        kStageEnvKey,
+        "dit:LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS=bf16;"
+        "dit:LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS=1");
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(bonsai_lm);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    EXPECT_THAT(
+        InitFlux2ResourcesForTesting(
+            cfg, bonsai_path.string(), cache_dir.string(), lm::Backend::NPU,
+            /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false,
+            [&](::litert::Environment&, const ModelOptions&, absl::string_view,
+                absl::string_view name,
+                ModelResources&) -> absl::StatusOr<bool> {
+              return name != "flux2_dit";
+            }),
+        StatusIs(absl::StatusCode::kFailedPrecondition,
+                 HasSubstr("flux2_dit")));
+    EXPECT_EQ(read_opt(kActVar), "caller_strict");
+    EXPECT_EQ(read_opt(kIslVar), std::nullopt);
+    EXPECT_EQ(read_opt(kPolicyKey), std::nullopt);
+  }
+
+  // 5. Malformed, non-TensorRT, or disallowed stage env entries fail with
+  // InvalidArgument naming LITERT_NVIDIA_OMNI_STAGE_ENV before invoking the
+  // compiler.
+  for (const absl::string_view bad_val :
+       {"bogus:LITERT_NVIDIA_TENSORRT_FOO=1",
+        "dit:LITERT_NVIDIA_DISPATCH_CUDA_GRAPH=0",
+        "dit:LITERT_NVIDIA_TENSORRT_FOO",
+        "textenc:LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS=int8"}) {
+    lm::SetNvidiaEnvValue(kStageEnvKey, bad_val);
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(bonsai_lm);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    int compiles = 0;
+    const absl::Status status = InitFlux2ResourcesForTesting(
+        cfg, bonsai_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/2, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/false,
+        [&](::litert::Environment&, const ModelOptions&, absl::string_view,
+            absl::string_view, ModelResources&) -> absl::StatusOr<bool> {
+          ++compiles;
+          return true;
+        });
+    EXPECT_THAT(status, StatusIs(absl::StatusCode::kInvalidArgument,
+                                 HasSubstr("LITERT_NVIDIA_OMNI_STAGE_ENV")));
+    if (absl::StrContains(bad_val, kNvidiaDiffusionNarrowProductsEnvVar)) {
+      EXPECT_THAT(status.message(),
+                  HasSubstr(kNvidiaDiffusionNarrowProductsEnvVar));
+    }
+    EXPECT_EQ(compiles, 0);
+    EXPECT_EQ(read_opt(kPolicyKey), std::nullopt);
+  }
+
+  // 6. Unset LITERT_NVIDIA_OMNI_STAGE_ENV leaves caller values untouched.
+  {
+    lm::UnsetNvidiaEnvValue(kStageEnvKey);
+    lm::SetNvidiaEnvValue(kActVar, "caller_untouched");
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(bonsai_lm);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    ASSERT_OK(InitFlux2ResourcesForTesting(
+        cfg, bonsai_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/2, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/false,
+        [&](::litert::Environment&, const ModelOptions&, absl::string_view,
+            absl::string_view, ModelResources&) -> absl::StatusOr<bool> {
+          EXPECT_EQ(read_opt_locked(kActVar), "caller_untouched");
+          return true;
+        }));
+    EXPECT_EQ(read_opt(kActVar), "caller_untouched");
+  }
+}
+
 TEST_F(Flux2StagesTest, EndToEndStagesRecordAccurateTimingFields) {
   Flux2ModelConfig config;
   config.seq_len = 16;

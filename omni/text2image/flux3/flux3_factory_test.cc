@@ -44,6 +44,7 @@
 #include "omni/base/io_types.h"
 #include "omni/base/model_resources.h"
 #include "omni/base/model_utils.h"
+#include "omni/base/nvidia_npu.h"
 #include "omni/omni_engine.h"
 #include "omni/omni_registry.h"
 #include "omni/omni_session.h"
@@ -554,6 +555,113 @@ TEST(Flux3FactoryTest, NvidiaNpuStrictCompilePolicyCacheAndSizeChecks) {
             absl::string_view, ModelResources&) -> absl::StatusOr<bool> {
           return false;
         }));
+  }
+
+  // 5. LITERT_NVIDIA_OMNI_STAGE_ENV scopes per stage across FLUX.3 resource
+  // names (`text_encoder_*`, `dit_*`, `vae_decoder`), restores caller-set
+  // values after each compile and on error, and rejects malformed specs.
+  {
+    constexpr absl::string_view kActVar =
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS";
+    constexpr absl::string_view kIslVar =
+        "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS";
+    constexpr absl::string_view kTeVar =
+        "LITERT_NVIDIA_TENSORRT_TEST_FLUX3_TE";
+    constexpr absl::string_view kStageKey = kNvidiaOmniStageEnvVar;
+    auto read_opt = [](absl::string_view key) -> std::optional<std::string> {
+      return lm::GetNvidiaEnvValue(key);
+    };
+    auto read_opt_locked =
+        [](absl::string_view key) -> std::optional<std::string> {
+      lm::NvidiaEnvMutex().AssertHeld();
+      return lm::GetNvidiaEnvValueLocked(key);
+    };
+    auto restore_opt = [](absl::string_view key,
+                          const std::optional<std::string>& val) {
+      if (val.has_value()) {
+        lm::SetNvidiaEnvValue(key, *val);
+      } else {
+        lm::UnsetNvidiaEnvValue(key);
+      }
+    };
+    const auto orig_stage = read_opt(kStageKey);
+    const auto orig_act = read_opt(kActVar);
+    const auto orig_isl = read_opt(kIslVar);
+    const auto orig_te = read_opt(kTeVar);
+    absl::Cleanup restore_stage_env = [&] {
+      restore_opt(kStageKey, orig_stage);
+      restore_opt(kActVar, orig_act);
+      restore_opt(kIslVar, orig_isl);
+      restore_opt(kTeVar, orig_te);
+    };
+
+    lm::SetNvidiaEnvValue(kActVar, "caller_flux3");
+    lm::UnsetNvidiaEnvValue(kIslVar);
+    lm::UnsetNvidiaEnvValue(kTeVar);
+    lm::SetNvidiaEnvValue(
+        kStageKey,
+        "textenc:LITERT_NVIDIA_TENSORRT_TEST_FLUX3_TE=1;"
+        "dit:LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS=bf16;"
+        "vae:LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS=1");
+
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux3ModelConfig cfg;
+    int seen_te = 0;
+    int seen_dit = 0;
+    int seen_vae = 0;
+    ASSERT_OK(InitFlux3ResourcesForTesting(
+        cfg, bundle.string(), (dir / "cache").string(), lm::Backend::NPU, 1,
+        *shared_env, *resources, (dir / "libs").string(),
+        /*npu_allow_cpu_fallback=*/false,
+        [&](::litert::Environment&, const ModelOptions&, absl::string_view,
+            absl::string_view name, ModelResources&) -> absl::StatusOr<bool> {
+          if (absl::StartsWith(name, "text_encoder_")) {
+            ++seen_te;
+            EXPECT_EQ(read_opt_locked(kTeVar), "1");
+            EXPECT_EQ(read_opt_locked(kActVar), "caller_flux3");
+            EXPECT_EQ(read_opt_locked(kIslVar), std::nullopt);
+          } else if (absl::StartsWith(name, "dit_")) {
+            ++seen_dit;
+            EXPECT_EQ(read_opt_locked(kTeVar), std::nullopt);
+            EXPECT_EQ(read_opt_locked(kActVar), "bf16");
+            EXPECT_EQ(read_opt_locked(kIslVar), std::nullopt);
+          } else if (name == "vae_decoder") {
+            ++seen_vae;
+            EXPECT_EQ(read_opt_locked(kTeVar), std::nullopt);
+            EXPECT_EQ(read_opt_locked(kActVar), "caller_flux3");
+            EXPECT_EQ(read_opt_locked(kIslVar), "1");
+          } else {
+            ADD_FAILURE() << "Unexpected FLUX.3 resource name: " << name;
+          }
+          return true;
+        }));
+    EXPECT_EQ(seen_te, 4);
+    EXPECT_EQ(seen_dit, 8);
+    EXPECT_EQ(seen_vae, 1);
+    EXPECT_EQ(read_opt(kActVar), "caller_flux3");
+    EXPECT_EQ(read_opt(kIslVar), std::nullopt);
+    EXPECT_EQ(read_opt(kTeVar), std::nullopt);
+
+    // Malformed stage env rejects before any FLUX.3 graph compiles.
+    lm::SetNvidiaEnvValue(kStageKey, "badstage:LITERT_NVIDIA_TENSORRT_FOO=1");
+    auto err_res = std::make_shared<ModelResources>(shared_env);
+    err_res->SetLmModelResources(lm_res);
+    Flux3ModelConfig err_cfg;
+    int compiles = 0;
+    EXPECT_THAT(
+        InitFlux3ResourcesForTesting(
+            err_cfg, bundle.string(), (dir / "cache").string(),
+            lm::Backend::NPU, 1, *shared_env, *err_res, (dir / "libs").string(),
+            /*npu_allow_cpu_fallback=*/false,
+            [&](::litert::Environment&, const ModelOptions&, absl::string_view,
+                absl::string_view, ModelResources&) -> absl::StatusOr<bool> {
+              ++compiles;
+              return true;
+            }),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 HasSubstr("LITERT_NVIDIA_OMNI_STAGE_ENV")));
+    EXPECT_EQ(compiles, 0);
   }
 }
 

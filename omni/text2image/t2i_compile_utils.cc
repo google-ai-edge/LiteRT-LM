@@ -15,6 +15,7 @@
 #include "omni/text2image/t2i_compile_utils.h"
 
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
@@ -215,11 +217,40 @@ absl::Status CompileAndRegisterT2iGraph(
   if (is_nvidia) {
     // Serialize NVIDIA graph compilation with other LiteRT-LM / Omni NVIDIA
     // env helpers via `lm::NvidiaEnvMutex()`. Construct
-    // `partition_policy_guard` AFTER `env_lock` so the guard restores the env
-    // var before unlocking.
+    // `partition_policy_guard` and `stage_env_guards` AFTER `env_lock` so stage
+    // overrides restore first, then the partition policy restores, and finally
+    // the mutex unlocks.
     absl::MutexLock env_lock(lm::NvidiaEnvMutex());
+    std::map<std::string, std::map<std::string, std::string>> stage_env;
+    if (const std::optional<std::string> raw_stage_env =
+            lm::GetNvidiaEnvValueLocked(kNvidiaOmniStageEnvVar);
+        raw_stage_env.has_value() && !raw_stage_env->empty()) {
+      ABSL_ASSIGN_OR_RETURN(stage_env, ParseNvidiaOmniStageEnv(*raw_stage_env));
+    }
     ScopedEnvVar partition_policy_guard = ScopedEnvVar::CreateWhileHoldingLock(
         kNvidiaPartitionPolicyEnvVar, kNvidiaPartitionPolicyDiffusion);
+    std::vector<ScopedEnvVar> stage_env_guards;
+    // Pop in reverse order so restoration is strictly LIFO even on standard
+    // libraries (such as MSVC) that destroy `std::vector` front-to-back.
+    absl::Cleanup restore_stage_env_lifo = [&stage_env_guards] {
+      while (!stage_env_guards.empty()) {
+        stage_env_guards.pop_back();
+      }
+    };
+    if (!stage_env.empty()) {
+      if (const std::optional<absl::string_view> stage =
+              MatchT2iNpuStageForResource(resource_name);
+          stage.has_value()) {
+        if (auto it = stage_env.find(std::string(*stage));
+            it != stage_env.end()) {
+          stage_env_guards.reserve(it->second.size());
+          for (const auto& [env_name, env_value] : it->second) {
+            stage_env_guards.push_back(ScopedEnvVar::CreateWhileHoldingLock(
+                env_name, env_value, /*overwrite=*/true));
+          }
+        }
+      }
+    }
     ABSL_RETURN_IF_ERROR(compile_graph());
   } else {
     ABSL_RETURN_IF_ERROR(compile_graph());

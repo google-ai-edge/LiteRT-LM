@@ -16,16 +16,21 @@
 #define THIRD_PARTY_ODML_LITERT_LM_OMNI_BASE_NVIDIA_NPU_H_
 
 #include <cstdint>
+#include <map>
+#include <optional>
 #include <string>
 
 #include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/util/nvidia_cache_env.h"
 
 namespace litert::omni {
 
+inline constexpr absl::string_view kNvidiaTensorRtEnvPrefix =
+    "LITERT_NVIDIA_TENSORRT_";
 inline constexpr absl::string_view kNvidiaAotCacheDirEnvVar =
     lm::kNvidiaAotCacheDirEnvVar;
 inline constexpr absl::string_view kNvidiaRuntimeCacheDirEnvVar =
@@ -38,6 +43,10 @@ inline constexpr absl::string_view kNvidiaPartitionPolicyDiffusion =
     "diffusion";
 inline constexpr absl::string_view kNvidiaOmniDeviceResidentEnvVar =
     "LITERT_NVIDIA_OMNI_DEVICE_RESIDENT";
+inline constexpr absl::string_view kNvidiaOmniStageEnvVar =
+    "LITERT_NVIDIA_OMNI_STAGE_ENV";
+inline constexpr absl::string_view kNvidiaDiffusionNarrowProductsEnvVar =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS";
 
 // Returns true when `backend` is NPU and `dispatch_lib_dir` contains NVIDIA's
 // TensorRT-RTX dispatch library (`libLiteRtDispatch_Nvidia.{so,dll}`).
@@ -47,8 +56,10 @@ bool IsNvidiaNpu(lm::Backend backend, absl::string_view dispatch_lib_dir);
 // to `"0"` or `"false"` (case-insensitive). Default ON.
 bool IsNvidiaOmniDeviceResidentEnabled();
 
-// RAII helper that sets environment variable `name` to `value` only if `name`
-// is currently unset or empty, and restores the prior state on destruction.
+// RAII helper that sets environment variable `name` to `value` and restores the
+// prior state on destruction. When `overwrite` is false (default), modifies
+// `name` only if it is currently unset or empty; when `overwrite` is true,
+// always sets `name` and restores any caller-set value (or unsets if absent).
 //
 // Synchronizes with other LiteRT-LM / Omni NVIDIA env helpers via
 // `lm::NvidiaEnvMutex()` and tracks overlapping guards so out-of-order
@@ -60,15 +71,16 @@ bool IsNvidiaOmniDeviceResidentEnabled();
 // variables.
 class ScopedEnvVar {
  public:
-  ScopedEnvVar(absl::string_view name, absl::string_view value);
+  ScopedEnvVar(absl::string_view name, absl::string_view value,
+               bool overwrite = false);
 
   // Creates a `ScopedEnvVar` when the caller already holds
   // `lm::NvidiaEnvMutex()`. The caller MUST keep `lm::NvidiaEnvMutex()` locked
   // until the returned guard is destroyed.
   static ScopedEnvVar CreateWhileHoldingLock(absl::string_view name,
-                                             absl::string_view value)
+                                             absl::string_view value,
+                                             bool overwrite = false)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(lm::NvidiaEnvMutex());
-
   ~ScopedEnvVar();
 
   ScopedEnvVar(const ScopedEnvVar&) = delete;
@@ -83,10 +95,10 @@ class ScopedEnvVar {
  private:
   struct AlreadyLockedTag {};
   ScopedEnvVar(AlreadyLockedTag, absl::string_view name,
-               absl::string_view value)
+               absl::string_view value, bool overwrite)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(lm::NvidiaEnvMutex());
 
-  void InitLocked(absl::string_view value)
+  void InitLocked(absl::string_view value, bool overwrite)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(lm::NvidiaEnvMutex());
   void Restore();
   void RestoreLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(lm::NvidiaEnvMutex());
@@ -114,6 +126,32 @@ class ScopedEnvVar {
 // process, so they follow the model loaded last and assume non-overlapping
 // loads across distinct cache directories.
 absl::Status SetNvidiaCacheEnvIfUnset(absl::string_view cache_dir);
+
+// Returns true when `stage` is one of the valid Text-to-Image NPU stage names:
+// `"textenc"`, `"dit"`, or `"vae"`.
+bool IsValidNpuStageName(absl::string_view stage);
+
+// Validates that `name` is a compile-time `LITERT_NVIDIA_TENSORRT_*` variable.
+// Rejects `LITERT_NVIDIA_DISPATCH_*` and any other prefix with an actionable
+// `InvalidArgumentError` naming `LITERT_NVIDIA_OMNI_STAGE_ENV`.
+absl::Status ValidateNpuStageEnvVarName(absl::string_view name);
+
+// Parses a semicolon-delimited `LITERT_NVIDIA_OMNI_STAGE_ENV` specification
+// (`"<stage>:<NAME>=<VALUE>;..."`) into a deterministic
+// `stage -> (name -> value)` map. Empty input returns an empty map; later
+// entries for the same `(stage, name)` win. Malformed entries, unknown stages,
+// non-`LITERT_NVIDIA_TENSORRT_*` names, and disallowed stage/variable
+// combinations (such as `LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS` on
+// `textenc`) fail with `InvalidArgumentError` naming
+// `LITERT_NVIDIA_OMNI_STAGE_ENV` (and the offending variable).
+absl::StatusOr<std::map<std::string, std::map<std::string, std::string>>>
+ParseNvidiaOmniStageEnv(absl::string_view raw);
+
+// Classifies a Text-to-Image compiled graph resource name (`flux2_textenc*`,
+// `flux2_dit*`, `flux2_vae*`, `text_encoder*`, `dit_*`, `vae_decoder`, `vae_*`)
+// into `"textenc"`, `"dit"`, or `"vae"`, or `std::nullopt` if unrecognized.
+std::optional<absl::string_view> MatchT2iNpuStageForResource(
+    absl::string_view resource_name);
 
 }  // namespace litert::omni
 

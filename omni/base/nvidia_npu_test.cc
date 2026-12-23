@@ -16,6 +16,7 @@
 
 #include <filesystem>  // NOLINT
 #include <fstream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -46,6 +47,10 @@ namespace litert::omni {
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::testing::AllOf;
+using ::testing::HasSubstr;
+using ::testing::Pair;
+using ::testing::UnorderedElementsAre;
 
 class ScopedTempDirRoot {
  public:
@@ -413,6 +418,239 @@ TEST(NvidiaNpuTest, DeviceResidentSwitchDefaultsOnAndHonoursZero) {
 
   SetEnv(kNvidiaOmniDeviceResidentEnvVar, "  FaLsE \t");
   EXPECT_FALSE(IsNvidiaOmniDeviceResidentEnabled());
+}
+
+TEST(NvidiaNpuTest, ScopedEnvVarOverwriteRestoresCallerValueAndUnset) {
+  constexpr absl::string_view kVar = "LITERT_OMNI_TEST_SCOPED_OVERWRITE";
+  const auto orig = GetEnv(kVar);
+  absl::Cleanup restore_orig = [&] { RestoreEnv(kVar, orig); };
+
+  // Unset -> overwrite=true sets value and restores to unset.
+  UnsetEnv(kVar);
+  {
+    ScopedEnvVar guard(kVar, "bf16", /*overwrite=*/true);
+    EXPECT_TRUE(guard.was_applied());
+    EXPECT_EQ(GetEnv(kVar), "bf16");
+  }
+  EXPECT_EQ(GetEnv(kVar), std::nullopt);
+
+  // Caller-set non-empty value -> overwrite=true replaces and restores to
+  // itself.
+  SetEnv(kVar, "caller_value");
+  {
+    ScopedEnvVar guard(kVar, "bf16", /*overwrite=*/true);
+    EXPECT_TRUE(guard.was_applied());
+    EXPECT_EQ(GetEnv(kVar), "bf16");
+  }
+  EXPECT_EQ(GetEnv(kVar), "caller_value");
+
+  // Overwriting with empty value restores the prior caller value.
+  {
+    ScopedEnvVar guard(kVar, "", /*overwrite=*/true);
+    EXPECT_TRUE(guard.was_applied());
+#if defined(_WIN32)
+    EXPECT_EQ(GetEnv(kVar), std::nullopt);
+#else
+    EXPECT_EQ(GetEnv(kVar), "");
+#endif
+  }
+  EXPECT_EQ(GetEnv(kVar), "caller_value");
+
+  // Move transfers ownership and restores caller value once.
+  {
+    std::optional<ScopedEnvVar> moved;
+    {
+      ScopedEnvVar outer(kVar, "moved_stage_val", /*overwrite=*/true);
+      moved.emplace(std::move(outer));
+    }
+    EXPECT_TRUE(moved->was_applied());
+    EXPECT_EQ(GetEnv(kVar), "moved_stage_val");
+  }
+  EXPECT_EQ(GetEnv(kVar), "caller_value");
+
+  // Out-of-order destruction of overlapping overwrite=true guards preserves
+  // the newer guard's value until exit, then restores the caller baseline.
+  {
+    auto first = std::make_unique<ScopedEnvVar>(kVar, "first",
+                                                /*overwrite=*/true);
+    auto second = std::make_unique<ScopedEnvVar>(kVar, "second",
+                                                 /*overwrite=*/true);
+    EXPECT_EQ(GetEnv(kVar), "second");
+    first.reset();
+    EXPECT_EQ(GetEnv(kVar), "second");
+    second.reset();
+    EXPECT_EQ(GetEnv(kVar), "caller_value");
+  }
+}
+
+TEST(NvidiaNpuTest, ParseNvidiaOmniStageEnvValidCasesAndLastWins) {
+  ASSERT_OK_AND_ASSIGN(auto empty, ParseNvidiaOmniStageEnv(""));
+  EXPECT_TRUE(empty.empty());
+
+  ASSERT_OK_AND_ASSIGN(
+      auto parsed,
+      ParseNvidiaOmniStageEnv(
+          "dit:LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS=bf16;"
+          "vae:LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS=1;"
+          "textenc:LITERT_NVIDIA_TENSORRT_DISABLE_OPS=CONV_2D,PAD;"
+          "dit:LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS=fp16;"
+          "dit:LITERT_NVIDIA_TENSORRT_CUSTOM_KV=k=v;"
+          "vae:LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV="));
+  EXPECT_THAT(
+      parsed,
+      UnorderedElementsAre(
+          Pair("textenc",
+               UnorderedElementsAre(
+                   Pair("LITERT_NVIDIA_TENSORRT_DISABLE_OPS", "CONV_2D,PAD"))),
+          Pair("dit",
+               UnorderedElementsAre(
+                   Pair("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", "fp16"),
+                   Pair("LITERT_NVIDIA_TENSORRT_CUSTOM_KV", "k=v"))),
+          Pair("vae",
+               UnorderedElementsAre(
+                   Pair("LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS", "1"),
+                   Pair("LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV", "")))));
+}
+
+TEST(NvidiaNpuTest, ParseNvidiaOmniStageEnvRejectsMalformedAndNonTensorRtVars) {
+  // Unknown or mis-cased stages.
+  EXPECT_THAT(
+      ParseNvidiaOmniStageEnv("encoder:LITERT_NVIDIA_TENSORRT_FOO=1"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("LITERT_NVIDIA_OMNI_STAGE_ENV"),
+                     HasSubstr("encoder"))));
+  EXPECT_THAT(
+      ParseNvidiaOmniStageEnv("DIT:LITERT_NVIDIA_TENSORRT_FOO=1"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("LITERT_NVIDIA_OMNI_STAGE_ENV"),
+                     HasSubstr("DIT"))));
+  EXPECT_THAT(
+      ParseNvidiaOmniStageEnv(":LITERT_NVIDIA_TENSORRT_FOO=1"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("LITERT_NVIDIA_OMNI_STAGE_ENV")));
+
+  // Missing separators or empty segments.
+  EXPECT_THAT(ParseNvidiaOmniStageEnv("dit_LITERT_NVIDIA_TENSORRT_FOO=1"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("LITERT_NVIDIA_OMNI_STAGE_ENV")));
+  EXPECT_THAT(ParseNvidiaOmniStageEnv("dit:LITERT_NVIDIA_TENSORRT_FOO"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("LITERT_NVIDIA_OMNI_STAGE_ENV")));
+  EXPECT_THAT(ParseNvidiaOmniStageEnv(";"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("LITERT_NVIDIA_OMNI_STAGE_ENV")));
+  EXPECT_THAT(
+      ParseNvidiaOmniStageEnv("dit:LITERT_NVIDIA_TENSORRT_FOO=1;"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("LITERT_NVIDIA_OMNI_STAGE_ENV")));
+  EXPECT_THAT(
+      ParseNvidiaOmniStageEnv(
+          "dit:LITERT_NVIDIA_TENSORRT_FOO=1;;vae:LITERT_NVIDIA_TENSORRT_BAR=1"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("LITERT_NVIDIA_OMNI_STAGE_ENV")));
+
+  // Dispatch variables are rejected with an explicit explanation.
+  EXPECT_THAT(
+      ParseNvidiaOmniStageEnv("dit:LITERT_NVIDIA_DISPATCH_CUDA_GRAPH=0"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("LITERT_NVIDIA_OMNI_STAGE_ENV"),
+                     HasSubstr("LITERT_NVIDIA_DISPATCH_CUDA_GRAPH"),
+                     HasSubstr("LITERT_NVIDIA_TENSORRT_"))));
+
+  // Other non-TensorRT prefixes, empty suffix, and invalid characters.
+  EXPECT_THAT(
+      ParseNvidiaOmniStageEnv("dit:PATH=/tmp"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("LITERT_NVIDIA_OMNI_STAGE_ENV"),
+                     HasSubstr("LITERT_NVIDIA_TENSORRT_"))));
+  EXPECT_THAT(
+      ParseNvidiaOmniStageEnv("vae:LITERT_NVIDIA_OMNI_DEVICE_RESIDENT=0"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("LITERT_NVIDIA_OMNI_STAGE_ENV")));
+  EXPECT_THAT(
+      ParseNvidiaOmniStageEnv("dit:LITERT_NVIDIA_TENSORRT_=1"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("LITERT_NVIDIA_OMNI_STAGE_ENV")));
+  EXPECT_THAT(
+      ParseNvidiaOmniStageEnv("dit:LITERT_NVIDIA_TENSORRT_BAD-VAR=1"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("LITERT_NVIDIA_OMNI_STAGE_ENV")));
+  // Lowercase suffixes are rejected so Windows case-insensitive env vars
+  // cannot alias or bypass per-stage restrictions.
+  EXPECT_THAT(
+      ParseNvidiaOmniStageEnv("dit:LITERT_NVIDIA_TENSORRT_foo=1"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("LITERT_NVIDIA_OMNI_STAGE_ENV")));
+  EXPECT_THAT(
+      ParseNvidiaOmniStageEnv(
+          "textenc:LITERT_NVIDIA_TENSORRT_diffusion_narrow_products=int8"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("LITERT_NVIDIA_OMNI_STAGE_ENV")));
+}
+
+TEST(NvidiaNpuTest, ParseNvidiaOmniStageEnvRejectsNarrowProductsOnTextenc) {
+  for (const absl::string_view spec :
+       {"textenc:LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS=int8",
+        "textenc:LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS=fp8",
+        "textenc:LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS=",
+        "dit:LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS=int8;"
+        "textenc:LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS=int8"}) {
+    EXPECT_THAT(
+        ParseNvidiaOmniStageEnv(spec),
+        StatusIs(
+            absl::StatusCode::kInvalidArgument,
+            AllOf(HasSubstr("LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS"),
+                  HasSubstr("LITERT_NVIDIA_OMNI_STAGE_ENV"),
+                  HasSubstr("textenc"))));
+  }
+
+  // Allowed on `dit`.
+  ASSERT_OK_AND_ASSIGN(
+      auto dit_int8,
+      ParseNvidiaOmniStageEnv(
+          "dit:LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS=int8"));
+  EXPECT_THAT(dit_int8,
+              UnorderedElementsAre(Pair(
+                  "dit", UnorderedElementsAre(Pair(
+                             "LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS",
+                             "int8")))));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto dit_fp8,
+      ParseNvidiaOmniStageEnv(
+          "dit:LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS=fp8"));
+  EXPECT_THAT(dit_fp8,
+              UnorderedElementsAre(Pair(
+                  "dit", UnorderedElementsAre(Pair(
+                             "LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS",
+                             "fp8")))));
+}
+
+TEST(NvidiaNpuTest, MatchT2iNpuStageForResourceCoversFlux2BonsaiAndFlux3) {
+  EXPECT_EQ(MatchT2iNpuStageForResource("flux2_textenc"), "textenc");
+  EXPECT_EQ(MatchT2iNpuStageForResource("flux2_textenc_0"), "textenc");
+  EXPECT_EQ(MatchT2iNpuStageForResource("flux2_textenc_2"), "textenc");
+  EXPECT_EQ(MatchT2iNpuStageForResource("text_encoder_0"), "textenc");
+  EXPECT_EQ(MatchT2iNpuStageForResource("text_encoder_7"), "textenc");
+
+  EXPECT_EQ(MatchT2iNpuStageForResource("flux2_dit"), "dit");
+  EXPECT_EQ(MatchT2iNpuStageForResource("flux2_dit_initial"), "dit");
+  EXPECT_EQ(MatchT2iNpuStageForResource("flux2_dit_double_0"), "dit");
+  EXPECT_EQ(MatchT2iNpuStageForResource("flux2_dit_single_3"), "dit");
+  EXPECT_EQ(MatchT2iNpuStageForResource("flux2_dit_final"), "dit");
+  EXPECT_EQ(MatchT2iNpuStageForResource("dit_initial"), "dit");
+  EXPECT_EQ(MatchT2iNpuStageForResource("dit_txt_mode_0"), "dit");
+  EXPECT_EQ(MatchT2iNpuStageForResource("dit_img_mode_1"), "dit");
+  EXPECT_EQ(MatchT2iNpuStageForResource("dit_single_block_9"), "dit");
+  EXPECT_EQ(MatchT2iNpuStageForResource("dit_final"), "dit");
+
+  EXPECT_EQ(MatchT2iNpuStageForResource("flux2_vae"), "vae");
+  EXPECT_EQ(MatchT2iNpuStageForResource("vae_decoder"), "vae");
+
+  EXPECT_EQ(MatchT2iNpuStageForResource(""), std::nullopt);
+  EXPECT_EQ(MatchT2iNpuStageForResource("audio_encoder"), std::nullopt);
+  EXPECT_EQ(MatchT2iNpuStageForResource("flux2_other"), std::nullopt);
+  EXPECT_EQ(MatchT2iNpuStageForResource("dit2"), std::nullopt);
 }
 
 }  // namespace

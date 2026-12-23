@@ -46,6 +46,7 @@ cc_library(
     hdrs = ["t2i_compile_utils.h"],
     deps = [
         "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",

@@ -32,6 +32,7 @@
 #include "absl/strings/ascii.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/str_split.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "omni/base/model_cache.h"
@@ -92,30 +93,32 @@ bool IsNvidiaOmniDeviceResidentEnabled() {
          !absl::EqualsIgnoreCase(sv, "false");
 }
 
-ScopedEnvVar::ScopedEnvVar(absl::string_view name, absl::string_view value)
+ScopedEnvVar::ScopedEnvVar(absl::string_view name, absl::string_view value,
+                           bool overwrite)
     : name_(name) {
   if (name_.empty()) {
     return;
   }
   absl::MutexLock lock(lm::NvidiaEnvMutex());
-  InitLocked(value);
+  InitLocked(value, overwrite);
 }
 
 ScopedEnvVar ScopedEnvVar::CreateWhileHoldingLock(absl::string_view name,
-                                                  absl::string_view value) {
-  return ScopedEnvVar(AlreadyLockedTag{}, name, value);
+                                                  absl::string_view value,
+                                                  bool overwrite) {
+  return ScopedEnvVar(AlreadyLockedTag{}, name, value, overwrite);
 }
 
 ScopedEnvVar::ScopedEnvVar(AlreadyLockedTag, absl::string_view name,
-                           absl::string_view value)
+                           absl::string_view value, bool overwrite)
     : name_(name), caller_holds_lock_(true) {
   if (name_.empty()) {
     return;
   }
-  InitLocked(value);
+  InitLocked(value, overwrite);
 }
 
-void ScopedEnvVar::InitLocked(absl::string_view value) {
+void ScopedEnvVar::InitLocked(absl::string_view value, bool overwrite) {
   const std::optional<std::string> existing =
       lm::GetNvidiaEnvValueLocked(name_);
   auto& state = GetActiveScopedEnvState();
@@ -123,7 +126,7 @@ void ScopedEnvVar::InitLocked(absl::string_view value) {
   const bool has_active_guard =
       stack_it != state.by_var.end() && !stack_it->second.empty();
 
-  if (existing.has_value() && !existing->empty()) {
+  if (!overwrite && existing.has_value() && !existing->empty()) {
     if (has_active_guard && stack_it->second.back().active_value == *existing) {
       // Another active ScopedEnvVar currently owns this value. Register a
       // non-mutating guard entry so out-of-order destruction of the earlier
@@ -355,6 +358,110 @@ absl::Status SetNvidiaCacheEnvIfUnset(absl::string_view cache_dir) {
     });
   }
   return absl::OkStatus();
+}
+
+bool IsValidNpuStageName(absl::string_view stage) {
+  return stage == "textenc" || stage == "dit" || stage == "vae";
+}
+
+absl::Status ValidateNpuStageEnvVarName(absl::string_view name) {
+  if (absl::StartsWith(name, "LITERT_NVIDIA_DISPATCH_")) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Invalid variable '", name, "' in ", kNvidiaOmniStageEnvVar,
+        ": LITERT_NVIDIA_DISPATCH_* variables are read at execution time and "
+        "have no effect when scoped around compilation; only ",
+        kNvidiaTensorRtEnvPrefix, "* compile-time variables are accepted."));
+  }
+  if (!absl::StartsWith(name, kNvidiaTensorRtEnvPrefix) ||
+      name.size() <= kNvidiaTensorRtEnvPrefix.size()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid variable '", name, "' in ",
+                     kNvidiaOmniStageEnvVar,
+                     ": only variables beginning with '",
+                     kNvidiaTensorRtEnvPrefix, "' are accepted."));
+  }
+  for (unsigned char ch : name) {
+    if (!absl::ascii_isupper(ch) && !absl::ascii_isdigit(ch) && ch != '_') {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Invalid variable '", name, "' in ", kNvidiaOmniStageEnvVar,
+          ": environment variable name must contain only uppercase ASCII "
+          "letters, digits, and '_'."));
+    }
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<std::map<std::string, std::map<std::string, std::string>>>
+ParseNvidiaOmniStageEnv(absl::string_view raw) {
+  std::map<std::string, std::map<std::string, std::string>> result;
+  if (raw.empty()) {
+    return result;
+  }
+  for (const absl::string_view entry :
+       absl::StrSplit(raw, ';', absl::AllowEmpty())) {
+    if (entry.empty()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Malformed ", kNvidiaOmniStageEnvVar, " value '", raw,
+          "': empty ';'-delimited entry; expected '<stage>:<NAME>=<VALUE>'."));
+    }
+    const size_t colon = entry.find(':');
+    if (colon == absl::string_view::npos) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Malformed entry '", entry, "' in ", kNvidiaOmniStageEnvVar,
+          ": expected '<stage>:<NAME>=<VALUE>' (stage in {textenc, dit, "
+          "vae})."));
+    }
+    const absl::string_view stage = entry.substr(0, colon);
+    if (!IsValidNpuStageName(stage)) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Unknown stage '", stage, "' in ", kNvidiaOmniStageEnvVar, " entry '",
+          entry, "': expected one of 'textenc', 'dit', or 'vae'."));
+    }
+    const absl::string_view pair = entry.substr(colon + 1);
+    const size_t eq = pair.find('=');
+    if (eq == absl::string_view::npos) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Malformed entry '", entry, "' in ", kNvidiaOmniStageEnvVar,
+          ": expected '<stage>:<NAME>=<VALUE>' with '='."));
+    }
+    const absl::string_view name = pair.substr(0, eq);
+    const absl::string_view value = pair.substr(eq + 1);
+    if (absl::Status status = ValidateNpuStageEnvVarName(name); !status.ok()) {
+      return status;
+    }
+    if (stage == "textenc" && name == kNvidiaDiffusionNarrowProductsEnvVar) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Variable '", kNvidiaDiffusionNarrowProductsEnvVar, "' in ",
+          kNvidiaOmniStageEnvVar,
+          " is not allowed on stage 'textenc' because narrow product "
+          "quantization severely degrades text-encoder quality; scope it to "
+          "the 'dit' stage instead."));
+    }
+    result[std::string(stage)][std::string(name)] = std::string(value);
+  }
+  return result;
+}
+
+std::optional<absl::string_view> MatchT2iNpuStageForResource(
+    absl::string_view resource_name) {
+  if (resource_name == "flux2_textenc" ||
+      absl::StartsWith(resource_name, "flux2_textenc_") ||
+      resource_name == "text_encoder" ||
+      absl::StartsWith(resource_name, "text_encoder_")) {
+    return "textenc";
+  }
+  if (resource_name == "flux2_dit" ||
+      absl::StartsWith(resource_name, "flux2_dit_") || resource_name == "dit" ||
+      absl::StartsWith(resource_name, "dit_")) {
+    return "dit";
+  }
+  if (resource_name == "flux2_vae" ||
+      absl::StartsWith(resource_name, "flux2_vae_") ||
+      resource_name == "vae_decoder" ||
+      absl::StartsWith(resource_name, "vae_")) {
+    return "vae";
+  }
+  return std::nullopt;
 }
 
 }  // namespace litert::omni

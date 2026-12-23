@@ -298,6 +298,7 @@ cc_test(
         "//omni/base:io_types",
         "//omni/base:model_resources",
         "//omni/base:model_utils",
+        "//omni/base:nvidia_npu",
         "//omni/testing:test_bundle_utils",
         "//omni/text2image:flux3_klein",  # build_cleaner: keep
         "//omni/text2image:t2i_compile_utils",

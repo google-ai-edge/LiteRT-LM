@@ -72,7 +72,8 @@ absl::StatusOr<absl::string_view> LoadT2iShardBuffer(
 
 // Compiles `buffer` and registers it into `resources` under `resource_name`.
 // When NVIDIA NPU is active, scopes `LITERT_NVIDIA_TENSORRT_PARTITION_POLICY`
-// to `diffusion`, logs `OMNI_NPU_GRAPH`, and enforces
+// to `diffusion` plus any matching stage entries from
+// `LITERT_NVIDIA_OMNI_STAGE_ENV`, logs `OMNI_NPU_GRAPH`, and enforces
 // `options.npu_require_full_acceleration`.
 absl::Status CompileAndRegisterT2iGraph(
     ::litert::Environment& env, const ModelOptions& options,
