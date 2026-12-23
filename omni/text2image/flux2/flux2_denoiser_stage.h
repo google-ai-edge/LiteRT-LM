@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
@@ -52,7 +53,8 @@ class Flux2DenoiserStage
       Stage<TextEncoderOutput>* absl_nonnull text_encoder,
       const Flux2ModelConfig& config,
       std::unique_ptr<LiteRtRunner> absl_nonnull runner,
-      InputIndices input_indices = DefaultInputIndices());
+      InputIndices input_indices = DefaultInputIndices(),
+      std::vector<std::string> output_names = {});
 
   ~Flux2DenoiserStage() override = default;
 
@@ -69,7 +71,8 @@ class Flux2DenoiserStage
                      std::unique_ptr<LiteRtRunner> absl_nonnull runner,
                      InputIndices input_indices,
                      std::vector<TensorBuffer> input_buffers,
-                     std::vector<TensorBuffer> output_buffers);
+                     std::vector<TensorBuffer> output_buffers,
+                     std::vector<std::string> output_names);
 
   Stage<TextEncoderOutput>& text_encoder_;
   const Flux2ModelConfig config_;
@@ -77,6 +80,7 @@ class Flux2DenoiserStage
   const InputIndices input_indices_;
   std::vector<TensorBuffer> input_buffers_;
   std::vector<TensorBuffer> output_buffers_;
+  const std::vector<std::string> output_names_;
 };
 
 }  // namespace litert::omni::text2image
