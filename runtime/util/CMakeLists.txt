@@ -553,6 +553,25 @@ target_link_libraries(runtime_util_streamed_weights_uploader
 )
 
 # ==============================================================================
+# NVIDIA Cache Env
+# ==============================================================================
+add_litertlm_library(runtime_util_nvidia_cache_env STATIC
+  nvidia_cache_env.cc
+)
+add_library(LiteRTLM::Runtime::Util::NvidiaCacheEnv
+  ALIAS runtime_util_nvidia_cache_env)
+
+target_include_directories(runtime_util_nvidia_cache_env
+  PRIVATE
+    "${LITERTLM_INCLUDE_PATHS}"
+)
+
+target_link_libraries(runtime_util_nvidia_cache_env
+  PUBLIC
+    LITERTLM_DEPS
+)
+
+# ==============================================================================
 # Folder Facade
 # ==============================================================================
 add_library(runtime_util_libs INTERFACE)
@@ -577,6 +596,7 @@ target_link_libraries(runtime_util_libs INTERFACE
   LiteRTLM::Runtime::Util::MetricsUtil
   LiteRTLM::Runtime::Util::ModelAssetBundleResources
   LiteRTLM::Runtime::Util::ModelTypeUtils
+  LiteRTLM::Runtime::Util::NvidiaCacheEnv
   LiteRTLM::Runtime::Util::SafetensorsUtil
   LiteRTLM::Runtime::Util::ScopedFile
   LiteRTLM::Runtime::Util::ScopedFileIo
