@@ -19,14 +19,303 @@ from __future__ import annotations
 import abc
 import base64
 from collections.abc import Mapping, Sequence
+import http.client
+import ipaddress
 import itertools
 import json
+import socket
+import ssl
+import string
 import traceback
 from typing import Any
+import urllib.parse
 import urllib.request
 
 import litert_lm
 from litert_lm_cli import config as cli_config
+
+_MAX_IMAGE_DOWNLOAD_BYTES = 20 * 1024 * 1024
+_ALLOW_PRIVATE_IMAGE_URLS = False
+
+
+def set_allow_private_image_urls(allow: bool) -> None:
+  """Configures whether `download_image_bytes` allows non-public IPs by default."""
+  global _ALLOW_PRIVATE_IMAGE_URLS
+  _ALLOW_PRIVATE_IMAGE_URLS = allow
+
+
+def _is_disallowed_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+  """Returns True if `ip` is non-public (including CGNAT and site-local)."""
+  if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+    ip = ip.ipv4_mapped
+  return (
+      not ip.is_global
+      or ip.is_private
+      or ip.is_loopback
+      or ip.is_link_local
+      or ip.is_multicast
+      or ip.is_reserved
+      or ip.is_unspecified
+      or (isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local)
+  )
+
+
+def _validate_image_url_syntax(url: str) -> urllib.parse.ParseResult:
+  """Validates that `url` is an http(s) URL with a non-empty hostname."""
+  parsed = urllib.parse.urlparse(url)
+  if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    raise ValueError(f"Invalid image URL: {url!r}")
+  return parsed
+
+
+def _resolve_and_validate_image_url(
+    url: str, *, allow_private_ips: bool = False
+) -> str:
+  """Validates an http(s) URL and returns a validated IP string to pin."""
+  parsed = _validate_image_url_syntax(url)
+
+  port = parsed.port or (443 if parsed.scheme == "https" else 80)
+  try:
+    addr_infos = socket.getaddrinfo(
+        parsed.hostname, port, type=socket.SOCK_STREAM
+    )
+  except OSError as e:
+    raise RuntimeError(f"Failed to resolve host for {url!r}: {e!r}") from e
+
+  if not addr_infos:
+    raise RuntimeError(f"No addresses resolved for {url!r}")
+
+  first_ip: str | None = None
+  for _, _, _, _, sockaddr in addr_infos:
+    ip_str = str(sockaddr[0]).split("%", 1)[0]
+    ip = ipaddress.ip_address(ip_str)
+    if not allow_private_ips and _is_disallowed_ip(ip):
+      raise ValueError(
+          f"Image URL resolves to a disallowed non-public IP address: {ip}"
+      )
+    if first_ip is None:
+      first_ip = ip_str
+  assert first_ip is not None
+  return first_ip
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+  """HTTPConnection that connects directly to a pre-validated IP."""
+
+  def __init__(
+      self,
+      host,
+      port=None,
+      *,
+      pinned_ip: str,
+      source_address=None,
+      **kwargs,
+  ):
+    super().__init__(host, port=port, source_address=source_address, **kwargs)
+    self._pinned_ip = pinned_ip
+    self._source_address = source_address
+
+  def connect(self):
+    self.sock = socket.create_connection(
+        (self._pinned_ip, self.port),
+        self.timeout,
+        self._source_address,
+    )
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+  """HTTPSConnection that connects directly to a pre-validated IP with SNI."""
+
+  def __init__(
+      self,
+      host,
+      port=None,
+      *,
+      pinned_ip: str,
+      context: ssl.SSLContext | None = None,
+      source_address=None,
+      **kwargs,
+  ):
+    super().__init__(
+        host,
+        port=port,
+        context=context,
+        source_address=source_address,
+        **kwargs,
+    )
+    self._pinned_ip = pinned_ip
+    self._ssl_context = context or ssl.create_default_context()
+    self._source_address = source_address
+
+  def connect(self):
+    sock = socket.create_connection(
+        (self._pinned_ip, self.port),
+        self.timeout,
+        self._source_address,
+    )
+    try:
+      self.sock = self._ssl_context.wrap_socket(sock, server_hostname=self.host)
+    except Exception:
+      sock.close()
+      raise
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+  """HTTPHandler that validates DNS and pins the IP per request."""
+
+  def __init__(self, *, allow_private_ips: bool = False):
+    super().__init__()
+    self._allow_private_ips = allow_private_ips
+
+  def http_open(self, req):
+    pinned_ip = _resolve_and_validate_image_url(
+        req.full_url, allow_private_ips=self._allow_private_ips
+    )
+    return self.do_open(
+        lambda host, **kwargs: _PinnedHTTPConnection(
+            host, pinned_ip=pinned_ip, **kwargs
+        ),
+        req,
+    )
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+  """HTTPSHandler that validates DNS and pins the IP per request."""
+
+  def __init__(self, *, allow_private_ips: bool = False):
+    self._ssl_context = ssl.create_default_context()
+    super().__init__(context=self._ssl_context)
+    self._allow_private_ips = allow_private_ips
+
+  def https_open(self, req):
+    pinned_ip = _resolve_and_validate_image_url(
+        req.full_url, allow_private_ips=self._allow_private_ips
+    )
+    return self.do_open(
+        lambda host, **kwargs: _PinnedHTTPSConnection(
+            host, pinned_ip=pinned_ip, context=self._ssl_context, **kwargs
+        ),
+        req,
+    )
+
+
+class _BoundedSSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
+  """Follows bounded http(s)-only redirects without reading response bodies."""
+
+  max_repeats = 2
+  max_redirections = 5
+
+  def http_error_302(self, req, fp, code, msg, headers):
+    if "location" in headers:
+      newurl = headers["location"]
+    elif "uri" in headers:
+      newurl = headers["uri"]
+    else:
+      return None
+
+    urlparts = urllib.parse.urlparse(newurl)
+    if urlparts.scheme not in ("http", "https", ""):
+      fp.close()
+      raise ValueError(
+          f"Redirect to unsupported URL scheme is not allowed: {newurl!r}"
+      )
+
+    if not urlparts.path and urlparts.netloc:
+      urlparts = urlparts._replace(path="/")
+    newurl = urllib.parse.urlunparse(urlparts)
+    newurl = urllib.parse.quote(
+        newurl, encoding="iso-8859-1", safe=string.punctuation
+    )
+    newurl = urllib.parse.urljoin(req.full_url, newurl)
+    try:
+      _validate_image_url_syntax(newurl)
+    except ValueError:
+      fp.close()
+      raise
+
+    new = self.redirect_request(req, fp, code, msg, headers, newurl)
+    if new is None:
+      return None
+
+    visited: dict[str, int] | None = getattr(req, "redirect_dict", None)
+    if visited is not None:
+      setattr(new, "redirect_dict", visited)
+      if (
+          visited.get(newurl, 0) >= self.max_repeats
+          or len(visited) >= self.max_redirections
+      ):
+        fp.close()
+        raise ValueError("Too many redirects while downloading image from URL.")
+    else:
+      visited = {}
+      setattr(req, "redirect_dict", visited)
+      setattr(new, "redirect_dict", visited)
+    visited[newurl] = visited.get(newurl, 0) + 1
+
+    # Close without calling fp.read() so a redirect response cannot force an
+    # unbounded body read.
+    fp.close()
+    timeout = getattr(req, "timeout", None)
+    if timeout is None:
+      return self.parent.open(new)
+    return self.parent.open(new, timeout=timeout)
+
+  http_error_301 = http_error_303 = http_error_307 = http_error_308 = (
+      http_error_302
+  )
+
+
+def download_image_bytes(
+    url: str,
+    *,
+    max_bytes: int = _MAX_IMAGE_DOWNLOAD_BYTES,
+    timeout: float = 10.0,
+    allow_private_ips: bool | None = None,
+) -> bytes:
+  """Downloads image bytes from an http(s) URL with SSRF and size guards.
+
+  Args:
+    url: The http:// or https:// URL to download.
+    max_bytes: Maximum allowed response body size in bytes.
+    timeout: Socket timeout in seconds for the HTTP request.
+    allow_private_ips: If True, disables the check blocking private, loopback,
+      link-local, multicast, reserved, and unspecified IP addresses. If None,
+      uses the server-wide setting (False by default).
+
+  Returns:
+    The downloaded image bytes.
+
+  Raises:
+    ValueError: If the URL is invalid, redirects to a non-http(s) scheme or
+      exceeds the redirect limit, resolves to a disallowed non-public IP address
+      (including via redirects), or exceeds `max_bytes`.
+    RuntimeError: If DNS resolution fails or returns no addresses.
+  """
+  _validate_image_url_syntax(url)
+  effective_allow_private_ips = (
+      _ALLOW_PRIVATE_IMAGE_URLS
+      if allow_private_ips is None
+      else allow_private_ips
+  )
+  opener = urllib.request.OpenerDirector()
+  for handler in (
+      urllib.request.ProxyHandler({}),
+      _PinnedHTTPHandler(allow_private_ips=effective_allow_private_ips),
+      _PinnedHTTPSHandler(allow_private_ips=effective_allow_private_ips),
+      _BoundedSSRFRedirectHandler(),
+      urllib.request.HTTPDefaultErrorHandler(),
+      urllib.request.HTTPErrorProcessor(),
+  ):
+    opener.add_handler(handler)
+  with opener.open(url, timeout=timeout) as response:
+    data = response.read(max_bytes + 1)
+  if len(data) > max_bytes:
+    raise ValueError(
+        f"Downloaded image exceeds maximum allowed size of {max_bytes} bytes."
+    )
+  return data
 
 
 def dump_json(data: Any, *, indent: int | None = None) -> str:
@@ -465,6 +754,82 @@ def build_name_by_tool_call_id_map(
   return name_by_tool_call_id
 
 
+def _translate_content_parts(content: list[Any]) -> list[Any]:
+  """Translates a list of OpenAI content parts into LiteRT-LM format."""
+  translated_content = []
+  for part in content:
+    if not isinstance(part, dict):
+      translated_content.append(part)
+      continue
+
+    part_type = part.get("type")
+    if part_type == "text":
+      translated_content.append(part)
+    elif part_type == "image_url":
+      image_url = part.get("image_url", {})
+      url = image_url.get("url", "")
+      if url.startswith("data:"):
+        try:
+          header, data = url.split(",", 1)
+          if "base64" in header:
+            translated_content.append({
+                "type": "image",
+                "blob": data,
+            })
+          else:
+            raise ValueError(
+                "Unsupported data URL format (only base64 is supported)"
+            )
+        except ValueError as e:
+          if "Unsupported data URL format" in str(e):
+            raise
+          raise ValueError("Invalid data URL format") from e
+      elif url.startswith(("http://", "https://")):
+        try:
+          data = download_image_bytes(url)
+          base64_data = base64.b64encode(data).decode("utf-8")
+          translated_content.append({
+              "type": "image",
+              "blob": base64_data,
+          })
+        except ValueError:
+          raise
+        except Exception as e:
+          raise RuntimeError(
+              f"Failed to download image from {url}: {e!r}"
+          ) from e
+      else:
+        raise ValueError(
+            "Local file paths and file:// URLs are not allowed in image_url; "
+            "use data: base64 or http(s) URLs instead."
+        )
+    elif part_type == "input_audio":
+      # The OpenAI Chat Completions API protocol only supports audio input
+      # inline via base64-encoded bytes in the 'data' field (no URL-based
+      # audio).
+      input_audio = part.get("input_audio", {})
+      data = input_audio.get("data", "")
+      translated_content.append({
+          "type": "audio",
+          "blob": data,
+      })
+    else:
+      if "path" in part:
+        raise ValueError(
+            "Loading media from a filesystem 'path' is disabled; "
+            "use 'blob' with base64-encoded data instead."
+        )
+      if part_type == "video" and isinstance(part.get("frames"), list):
+        for frame in part["frames"]:
+          if isinstance(frame, dict) and "path" in frame:
+            raise ValueError(
+                "Loading media from a filesystem 'path' is disabled; "
+                "use 'blob' with base64-encoded data instead."
+            )
+      translated_content.append(part)
+  return translated_content
+
+
 def translate_openai_message(
     msg: Any,
     name_by_tool_call_id: Mapping[str, str] | None = None,
@@ -489,12 +854,11 @@ def translate_openai_message(
       -   If `url` starts with "http://" or "https://", the image is fetched,
           base64 encoded, and translated to
           `{"type": "image", "blob": <base64_data>}`.
-      -   If `url` starts with "file://", it's translated to
-          `{"type": "image", "path": <local_path>}`.
-      -   Other URLs are treated as local paths.
+      -   Local file paths and `file://` URLs are rejected.
   -   `{"type": "input_audio", "input_audio": {"data": "..."}}`:
       Translated to `{"type": "audio", "blob": <base64_data>}`.
-  -   Other content part types are passed through without modification.
+  -   Other content part types are passed through without modification, except
+      that filesystem `"path"` fields are rejected.
 
   Args:
     msg: The message object, expected to be a dictionary.
@@ -506,7 +870,8 @@ def translate_openai_message(
 
   Raises:
     ValueError: If `msg` is not a dictionary, or if an unsupported data URL
-      format is provided for an image, or if a data URL is invalid.
+      format is provided for an image, or if a data URL is invalid, or if a
+      local filesystem path / `file://` URL is provided.
     RuntimeError: If an error occurs while downloading an image from a URL.
   """
   if not isinstance(msg, dict):
@@ -547,10 +912,25 @@ def translate_openai_message(
         }
         for tc in openai_tool_calls
     ]
+    translated_assistant_content: Any = content
+    if isinstance(content, list):
+      translated_assistant_content = _translate_content_parts(content)
+    elif isinstance(content, dict):
+      translated_assistant_content = _translate_content_parts([content])
     return {
         "role": "assistant",
         "tool_calls": litert_tool_calls,
-        **({"content": content} if content else {}),
+        **(
+            {"content": translated_assistant_content}
+            if translated_assistant_content
+            else {}
+        ),
+    }
+
+  if isinstance(content, dict):
+    return {
+        "role": role,
+        "content": _translate_content_parts([content]),
     }
 
   if not isinstance(content, list):
@@ -561,71 +941,9 @@ def translate_openai_message(
       }
     return msg
 
-  translated_content = []
-  for part in content:
-    if not isinstance(part, dict):
-      translated_content.append(part)
-      continue
-
-    part_type = part.get("type")
-    if part_type == "text":
-      translated_content.append(part)
-    elif part_type == "image_url":
-      image_url = part.get("image_url", {})
-      url = image_url.get("url", "")
-      if url.startswith("data:"):
-        try:
-          header, data = url.split(",", 1)
-          if "base64" in header:
-            translated_content.append({
-                "type": "image",
-                "blob": data,
-            })
-          else:
-            raise ValueError(
-                "Unsupported data URL format (only base64 is supported)"
-            )
-        except ValueError as e:
-          if "Unsupported data URL format" in str(e):
-            raise
-          raise ValueError("Invalid data URL format") from e
-      elif url.startswith(("http://", "https://")):
-        try:
-          with urllib.request.urlopen(url, timeout=10) as response:
-            data = response.read()
-            base64_data = base64.b64encode(data).decode("utf-8")
-            translated_content.append({
-                "type": "image",
-                "blob": base64_data,
-            })
-        except Exception as e:
-          raise RuntimeError(
-              f"Failed to download image from {url}: {e!r}"
-          ) from e
-      else:
-        path = url
-        if path.startswith("file://"):
-          path = path[7:]
-        translated_content.append({
-            "type": "image",
-            "path": path,
-        })
-    elif part_type == "input_audio":
-      # The OpenAI Chat Completions API protocol only supports audio input
-      # inline via base64-encoded bytes in the 'data' field (no URL-based
-      # audio).
-      input_audio = part.get("input_audio", {})
-      data = input_audio.get("data", "")
-      translated_content.append({
-          "type": "audio",
-          "blob": data,
-      })
-    else:
-      translated_content.append(part)
-
   return {
       "role": role,
-      "content": translated_content,
+      "content": _translate_content_parts(content),
   }
 
 

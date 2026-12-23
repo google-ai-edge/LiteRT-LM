@@ -267,6 +267,9 @@ cc_library(
     }) + select({
         "//conditions:default": [],
     }) + select({
+        "//build_config:enable_tensor_api": [
+            "//runtime/executor/tensor_api:tensor_api_backend",
+        ],
         "//conditions:default": [],
     }) + select({
         "//conditions:default": [],
@@ -412,6 +415,9 @@ cc_binary(
     ] + select({
         "//conditions:default": [],
     }) + select({
+        "//build_config:enable_tensor_api": [
+            "//runtime/executor/tensor_api:tensor_api_backend",
+        ],
         "//conditions:default": [],
     }) + select({
         "//conditions:default": [],

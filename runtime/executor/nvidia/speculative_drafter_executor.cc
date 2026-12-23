@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <string>
@@ -29,6 +30,7 @@
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
@@ -50,6 +52,7 @@
 #include "runtime/executor/nvidia/positional_drafter.h"
 #include "runtime/executor/nvidia/speculative_drafter.h"
 #include "runtime/executor/nvidia/speculative_drafter_kind.h"
+#include "runtime/executor/nvidia/state_digest.h"
 #include "runtime/executor/nvidia/tensor_buffer_copier.h"
 #include "runtime/executor/speculative_decoding_controller.h"
 #include "runtime/executor/speculative_decoding_mode.h"
@@ -64,6 +67,9 @@ namespace {
 // The signatures of the base model: `prefill_<length>` and `decode`.
 constexpr absl::string_view kPrefillSignaturePrefix = "prefill";
 constexpr absl::string_view kDecodeSignature = "decode";
+
+constexpr char kEnvPolicyStats[] = "LITERT_NVIDIA_MTP_POLICY_STATS";
+constexpr char kEnvStateDigest[] = "LITERT_NVIDIA_MTP_STATE_DIGEST";
 
 using Internals = ExecutorInternals;
 
@@ -105,6 +111,20 @@ ExecutorDecodeParams PlainDecodeParams(
     plain_params.SetMaxNumTokensToEmit(*max_num_tokens_to_emit);
   }
   return plain_params;
+}
+
+// Whether the environment variable `name` is `1`: not if it is unset, empty
+// or `0`. InvalidArgument, naming the variable, for any other value.
+absl::StatusOr<bool> ParseOptionalEnvBool(const char* name) {
+  const char* raw = std::getenv(name);
+  if (raw == nullptr || raw[0] == '\0' || absl::string_view(raw) == "0") {
+    return false;
+  }
+  if (absl::string_view(raw) == "1") {
+    return true;
+  }
+  return absl::InvalidArgumentError(absl::StrCat(
+      "Environment variable ", name, " must be '0' or '1', got '", raw, "'."));
 }
 
 }  // namespace
@@ -149,11 +169,16 @@ SpeculativeDrafterExecutor::Create(std::unique_ptr<OwnedEnvironment> owned_env,
         "A speculative drafter needs a tensor buffer copier and a drafter "
         "kind that creates it.");
   }
+  ABSL_ASSIGN_OR_RETURN(const bool log_policy_stats,
+                        ParseOptionalEnvBool(kEnvPolicyStats));
+  ABSL_ASSIGN_OR_RETURN(const bool state_digest,
+                        ParseOptionalEnvBool(kEnvStateDigest));
   ::litert::Environment* env = base->GetEnvironment();
   RET_CHECK(env != nullptr);
   auto executor = absl::WrapUnique(new SpeculativeDrafterExecutor(
       std::move(env_owner), std::move(inner_owner), base,
-      std::move(copier_owner), caller_settings));
+      std::move(copier_owner), caller_settings, log_policy_stats,
+      state_digest));
   const SpeculativeDrafterHost host{
       .env = *env,
       .resources = resources,
@@ -183,7 +208,8 @@ SpeculativeDrafterExecutor::SpeculativeDrafterExecutor(
     std::unique_ptr<LlmExecutor> inner_owner,
     LlmLiteRtCompiledModelExecutorBase* inner,
     std::unique_ptr<TensorBufferCopier> copier,
-    const LlmExecutorSettings& caller_settings)
+    const LlmExecutorSettings& caller_settings, bool log_policy_stats,
+    bool state_digest)
     : owned_env_(std::move(owned_env)),
       inner_owner_(std::move(inner_owner)),
       inner_(inner),
@@ -193,7 +219,9 @@ SpeculativeDrafterExecutor::SpeculativeDrafterExecutor(
       controller_(caller_settings.GetAdvancedSettings()
                       .value_or(AdvancedSettings())
                       .mtp_gating_config.value_or(MtpGatingConfig()),
-                  caller_settings.GetEffectiveSpeculativeDecodingMode()) {
+                  caller_settings.GetEffectiveSpeculativeDecodingMode()),
+      log_policy_stats_(log_policy_stats),
+      state_digest_(state_digest) {
   KeepCallerSettings(caller_settings);
   inner_->UpdatePreGraphRunCallback(
       [this](absl::string_view signature, int /*current_step*/,
@@ -221,6 +249,41 @@ SpeculativeDrafterExecutor::~SpeculativeDrafterExecutor() {
                  << " verify_ms=" << absl::ToDoubleMilliseconds(verify_time_)
                  << " round_ms=" << absl::ToDoubleMilliseconds(round_time_)
                  << " guard_plain_steps=" << num_guard_plain_steps_;
+  if (log_policy_stats_ || state_digest_) {
+    const StepStats stats = step_stats();
+    std::string policy_line = absl::StrCat(
+        "NVIDIA speculative backend policy: decode_calls=", stats.decode_calls,
+        " decode_ms=", absl::ToDoubleMilliseconds(stats.decode_time),
+        " priming_steps=", stats.priming_steps,
+        " priming_ms=", absl::ToDoubleMilliseconds(stats.priming_time),
+        " guard_plain_steps=", stats.guard_plain_steps,
+        " guard_plain_ms=", absl::ToDoubleMilliseconds(stats.guard_plain_time),
+        " plain_steps=", stats.plain_steps,
+        " plain_ms=", absl::ToDoubleMilliseconds(stats.plain_time),
+        " round_calls=", stats.rounds,
+        " round_ms=", absl::ToDoubleMilliseconds(stats.round_time),
+        " emitted=", stats.emitted_tokens);
+    if (state_digest_) {
+      absl::StrAppend(&policy_line,
+                      " token_digest=", FormatHex64(token_digest_.value()));
+    }
+    ABSL_LOG(INFO) << policy_line;
+  }
+}
+
+SpeculativeDrafterExecutor::StepStats SpeculativeDrafterExecutor::step_stats()
+    const {
+  return StepStats{.decode_calls = num_decode_calls_,
+                   .decode_time = decode_time_,
+                   .emitted_tokens = num_decoded_tokens_,
+                   .priming_steps = num_priming_steps_,
+                   .priming_time = priming_time_,
+                   .guard_plain_steps = num_guard_plain_steps_,
+                   .guard_plain_time = guard_plain_time_,
+                   .plain_steps = num_controller_plain_steps_,
+                   .plain_time = controller_plain_time_,
+                   .rounds = num_rounds_,
+                   .round_time = round_time_};
 }
 
 void SpeculativeDrafterExecutor::KeepCallerSettings(
@@ -405,7 +468,10 @@ SpeculativeDrafterExecutor::SpeculativeStep(
   // first. The step emits its token and leaves nothing running ahead.
   std::vector<int> round_tokens;
   if (!primed) {
+    const absl::Time priming_start = absl::Now();
     ABSL_ASSIGN_OR_RETURN(const int token, PrimeWithPlainStep(decode_params));
+    ++num_priming_steps_;
+    priming_time_ += absl::Now() - priming_start;
     round_tokens.push_back(token);
   }
 
@@ -428,8 +494,10 @@ SpeculativeDrafterExecutor::SpeculativeStep(
     // Avoid a zero-draft verify pass and its state rollback: run one plain
     // decode step and pass its outputs to `Prime()` so the drafter can keep
     // its state across the step.
+    const absl::Time guard_start = absl::Now();
     ABSL_ASSIGN_OR_RETURN(const int token, PrimeWithPlainStep(decode_params));
     ++num_guard_plain_steps_;
+    guard_plain_time_ += absl::Now() - guard_start;
     return std::vector<std::vector<int>>{{token}};
   }
   const std::vector<int> preceding_tokens = PrecedingTokens(
@@ -509,6 +577,26 @@ SpeculativeDrafterExecutor::Decode() {
 
 absl::StatusOr<std::vector<std::vector<int>>>
 SpeculativeDrafterExecutor::Decode(const ExecutorDecodeParams& decode_params) {
+  const absl::Time decode_start = absl::Now();
+  absl::StatusOr<std::vector<std::vector<int>>> tokens =
+      DecodeStep(decode_params);
+  ++num_decode_calls_;
+  decode_time_ += absl::Now() - decode_start;
+  if (tokens.ok() && !tokens->empty()) {
+    const absl::Span<const int> emitted = tokens->front();
+    num_decoded_tokens_ += static_cast<int64_t>(emitted.size());
+    if (state_digest_) {
+      for (int token : emitted) {
+        token_digest_.UpdateInt32(static_cast<int32_t>(token));
+      }
+    }
+  }
+  return tokens;
+}
+
+absl::StatusOr<std::vector<std::vector<int>>>
+SpeculativeDrafterExecutor::DecodeStep(
+    const ExecutorDecodeParams& decode_params) {
   // The drafter continues from its last round only right after it. Cleared up
   // front, so that every error below leaves it cleared.
   const bool was_primed = primed_;
@@ -564,6 +652,10 @@ SpeculativeDrafterExecutor::Decode(const ExecutorDecodeParams& decode_params) {
     tokens = *std::move(round_tokens);
   }
   const absl::Duration step_time = absl::Now() - step_start;
+  if (!decision.speculate) {
+    ++num_controller_plain_steps_;
+    controller_plain_time_ += step_time;
+  }
 
   if (decision.adaptive) {
     RET_CHECK(!tokens.empty());

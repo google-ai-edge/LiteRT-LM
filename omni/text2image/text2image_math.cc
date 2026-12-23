@@ -32,6 +32,7 @@
 #include "absl/types/span.h"  // from @com_google_absl
 #include "omni/base/io_types.h"
 #include "omni/text2image/io_types.h"
+#include "omni/utils/npy_reader.h"
 #include "omni/utils/tensor_utils.h"
 
 namespace litert::omni::text2image {
@@ -83,6 +84,55 @@ std::vector<float> SampleGaussianLatents(size_t count, uint64_t seed) {
     out[i] = dist(rng);
   }
   return out;
+}
+
+absl::StatusOr<std::vector<float>> ResolveInitialPackedLatents(
+    const ImageGenInputMetadata& metadata, int grid_h, int grid_w,
+    int packed_ch, uint64_t seed) {
+  if (grid_h <= 0 || grid_w <= 0 || packed_ch <= 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "ResolveInitialPackedLatents invalid dimensions: grid_h=%d, grid_w=%d, "
+        "packed_ch=%d.",
+        grid_h, grid_w, packed_ch));
+  }
+  ABSL_ASSIGN_OR_RETURN(
+      const int64_t latent_elements,
+      CheckedProductAtMost({grid_h, grid_w, packed_ch}, kMaxFloatBufferElements,
+                           "ResolveInitialPackedLatents"));
+  if (!metadata.init_latent.has_value()) {
+    return SampleGaussianLatents(static_cast<size_t>(latent_elements), seed);
+  }
+
+  const InitLatentTensor& init = *metadata.init_latent;
+  if (!init.source_shape.empty()) {
+    ABSL_RETURN_IF_ERROR(ValidateInitLatentNpyShape(init.source_shape, grid_h,
+                                                    grid_w, packed_ch));
+  }
+  const std::vector<int64_t> slice_shape = {1, init.channels, init.grid_h,
+                                            init.grid_w};
+  ABSL_RETURN_IF_ERROR(
+      ValidateInitLatentNpyShape(slice_shape, grid_h, grid_w, packed_ch));
+  if (init.nchw_data == nullptr) {
+    return absl::InvalidArgumentError(
+        "Initial latent tensor is missing nchw_data.");
+  }
+  const std::vector<float>& nchw = *init.nchw_data;
+  if (nchw.size() != static_cast<size_t>(latent_elements)) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Initial latent tensor expected %d elements for (%d, %d, %d), "
+        "got %zu.",
+        static_cast<int64_t>(latent_elements), packed_ch, grid_h, grid_w,
+        nchw.size()));
+  }
+  for (size_t i = 0; i < nchw.size(); ++i) {
+    if (!std::isfinite(nchw[i])) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Initial latent tensor contains non-finite value at index %zu "
+          "(expected all finite float32 values).",
+          i));
+    }
+  }
+  return TransposeNchwLatentToPacked(nchw, packed_ch, grid_h, grid_w);
 }
 
 absl::StatusOr<std::vector<uint8_t>> ConvertNchwToRgb888(
@@ -378,6 +428,7 @@ DenoisedLatents BuildDenoisedLatents(
     int num_inference_steps, uint64_t seed, std::vector<float> packed_latents) {
   DenoisedLatents output;
   output.metadata = input_metadata;
+  output.metadata.init_latent.reset();
   output.metadata.width = width;
   output.metadata.height = height;
   output.metadata.num_inference_steps = num_inference_steps;
