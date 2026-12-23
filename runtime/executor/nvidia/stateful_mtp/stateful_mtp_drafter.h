@@ -24,6 +24,7 @@
 
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/inlined_vector.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
@@ -31,6 +32,7 @@
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
+#include "litert/cc/litert_options.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "runtime/components/constrained_decoding/constrained_decoder.h"
@@ -43,6 +45,7 @@
 #include "runtime/executor/nvidia/speculative_drafter_kind.h"
 #include "runtime/executor/nvidia/state_digest.h"
 #include "runtime/executor/nvidia/stateful_mtp/rolling_state_verifier.h"
+#include "runtime/executor/nvidia/stateful_mtp/verify_prepare_bridge.h"
 #include "runtime/executor/nvidia/tensor_buffer_copier.h"
 #include "runtime/executor/run_options.h"
 #include "runtime/executor/state_interface.h"
@@ -63,6 +66,14 @@ struct StatefulMtpPolicyOptions {
   // logs the statistics with `hidden_digest` and `digest_rows`
   // (`LITERT_NVIDIA_MTP_STATE_DIGEST=1`). Observation only.
   bool state_digest = false;
+  // Test-only (never set by `StatefulMtpPolicyOptionsFromEnv()`): the
+  // deferred-run and prepare interface in place of the copier's and the
+  // verifier's. With it the verify passes are prepared through it, whatever
+  // the copier and the verifier say. Not owned; must outlive the drafter.
+  VerifyPrepareHooks* verify_prepare_hooks_for_testing = nullptr;
+  // Test-only: if set, a round appends `StartMtp`, `ReadDraftId` and `Verify`
+  // to it as it makes these calls. Not owned; must outlive the drafter.
+  std::vector<std::string>* round_events_for_testing = nullptr;
 };
 
 // Reads the options from the environment: off where a variable is unset,
@@ -221,6 +232,25 @@ class StatefulMtpDrafter : public SpeculativeDrafter, public PositionalDrafter {
   uint64_t hidden_digest() const { return hidden_digest_.value(); }
   int64_t digest_rows() const { return digest_rows_; }
 
+  // The prepared verify pass: the host work of a round's verify pass, done
+  // while the round's last drafter run is in flight. There is no option of
+  // the drafter for it. It is asked for where the verifier can prepare a pass
+  // (`LITERT_NVIDIA_MTP_VERIFY_PREPARE=1`), and it is taken where the copier
+  // also defers runs (`LITERT_NVIDIA_MTP_DEFERRED_RUNS=1`): the same passes
+  // with the same inputs, in another order of host calls.
+  //
+  // Whether it was asked for: the statistics then have its fields.
+  bool verify_prepare_requested() const { return verify_prepare_requested_; }
+  // Whether verify passes are prepared where they can be.
+  bool verify_prepare_available() const {
+    return verify_prepare_hooks_ != nullptr;
+  }
+  // The rounds whose verify pass was prepared, the prepared verify passes,
+  // and the time of the calls that prepared them.
+  int64_t prepared_rounds() const { return prepared_rounds_; }
+  int64_t prepared_passes() const { return prepared_passes_; }
+  absl::Duration prepare_time() const { return prepare_time_; }
+
  private:
   struct SignatureBuffers {
     int rows = 0;
@@ -242,6 +272,24 @@ class StatefulMtpDrafter : public SpeculativeDrafter, public PositionalDrafter {
     int next_token = -1;
   };
 
+  // A drafter run that was started, until its draft id has been read. It owns
+  // what the run was started with.
+  struct MtpRun {
+    // The signature of the run. Not owned.
+    SignatureBuffers* sig = nullptr;
+    // The number of rows of the run that hold tokens.
+    int num_rows = 0;
+    absl::InlinedVector<TensorBufferRegionCopy, 2> hidden_copies;
+    absl::flat_hash_map<absl::string_view, TensorBuffer> inputs;
+    absl::flat_hash_map<absl::string_view, TensorBuffer> outputs;
+    std::optional<::litert::Options> run_options;
+  };
+
+  // A verify pass to prepare while a drafter run is in flight.
+  struct PreparedPass {
+    VerifyPrepareArgs args;
+  };
+
   StatefulMtpDrafter(CompiledModel mtp_model,
                      EmbeddingLookupManager& embedding_lookup,
                      TensorBufferCopier& copier,
@@ -252,7 +300,10 @@ class StatefulMtpDrafter : public SpeculativeDrafter, public PositionalDrafter {
                      std::vector<std::string> kv_names,
                      std::vector<TensorBuffer> kv_bank_a,
                      std::vector<TensorBuffer> kv_bank_b,
-                     const StatefulMtpPolicyOptions& policy_options);
+                     const StatefulMtpPolicyOptions& policy_options,
+                     bool verify_prepare_requested,
+                     std::unique_ptr<VerifyPrepareHooks> owned_hooks,
+                     VerifyPrepareHooks* absl_nullable verify_prepare_hooks);
 
   // With `StatefulMtpPolicyOptions::state_digest`, adds `position`,
   // `num_rows` and the bytes of rows `[0, num_rows)` of `hidden_buf` to the
@@ -260,20 +311,42 @@ class StatefulMtpDrafter : public SpeculativeDrafter, public PositionalDrafter {
   absl::Status RecordHiddenDigest(int position, int num_rows,
                                   const TensorBuffer& hidden_buf);
 
+  void RecordRoundEvent(absl::string_view event);
+
+  // Starts a drafter run into `run`: the copies of the hidden rows, the host
+  // inputs and the run itself, with the bookkeeping of the ring and of the KV
+  // banks. `run` must stay alive until `FinishMtp()` has read the run's draft
+  // id; on an error no run was started.
+  absl::Status StartMtp(bool use_prime, absl::Span<const int> positions,
+                        absl::Span<const int> tokens,
+                        absl::Span<const TensorBufferRegionCopy> hidden_copies,
+                        MtpRun& run);
+
+  // Reads the draft id of the last row of a run that `StartMtp()` started.
+  absl::StatusOr<int> FinishMtp(MtpRun& run);
+
+  // Runs the drafter and returns its draft id. With `prepared`, the run is
+  // deferred and the verify pass `*prepared` is prepared while it is in
+  // flight: the scope of the deferred run holds the start of the run and the
+  // preparation, and the draft id is read after it. The scope is closed and
+  // the draft id is read on every path on which the run was started.
   absl::StatusOr<int> RunMtpWithHiddenCopies(
       bool use_prime, absl::Span<const int> positions,
       absl::Span<const int> tokens,
-      absl::Span<const TensorBufferRegionCopy> hidden_copies);
+      absl::Span<const TensorBufferRegionCopy> hidden_copies,
+      const PreparedPass* absl_nullable prepared = nullptr);
 
-  absl::StatusOr<int> RunMtp(bool use_prime, absl::Span<const int> positions,
-                             absl::Span<const int> tokens,
-                             TensorBuffer& hidden_src, int src_row_offset);
+  absl::StatusOr<int> RunMtp(
+      bool use_prime, absl::Span<const int> positions,
+      absl::Span<const int> tokens, TensorBuffer& hidden_src,
+      int src_row_offset, const PreparedPass* absl_nullable prepared = nullptr);
 
-  absl::StatusOr<int> RunMtpChunks(absl::Span<const int> positions,
-                                   absl::Span<const int> tokens,
-                                   TensorBuffer& hidden_src, int src_row_offset,
-                                   TensorBuffer*& last_proj_buf,
-                                   int& last_proj_row);
+  // `prepared` applies to the last chunk.
+  absl::StatusOr<int> RunMtpChunks(
+      absl::Span<const int> positions, absl::Span<const int> tokens,
+      TensorBuffer& hidden_src, int src_row_offset,
+      TensorBuffer*& last_proj_buf, int& last_proj_row,
+      const PreparedPass* absl_nullable prepared = nullptr);
 
   CompiledModel mtp_model_;
   EmbeddingLookupManager& embedding_lookup_;
@@ -319,6 +392,16 @@ class StatefulMtpDrafter : public SpeculativeDrafter, public PositionalDrafter {
   // (`LITERT_NVIDIA_MTP_STATE_DIGEST=1`).
   Fnv1a64 hidden_digest_;
   int64_t digest_rows_ = 0;
+
+  // Whether the prepared verify pass was asked for, and the deferred-run and
+  // prepare interface if verify passes are prepared: the bridge over the
+  // copier and the verifier (owned), or a test's.
+  const bool verify_prepare_requested_;
+  std::unique_ptr<VerifyPrepareHooks> owned_verify_prepare_hooks_;
+  VerifyPrepareHooks* absl_nullable verify_prepare_hooks_ = nullptr;
+  int64_t prepared_rounds_ = 0;
+  int64_t prepared_passes_ = 0;
+  absl::Duration prepare_time_ = absl::ZeroDuration();
 };
 
 }  // namespace litert::lm::nvidia

@@ -61,8 +61,7 @@ using ::testing::MatchesRegex;
 using ::testing::StartsWith;
 using ::testing::status::StatusIs;
 
-// A number as `absl::StrCat` writes a count or a time in milliseconds.
-constexpr char kNumber[] = "[0-9.e+-]+";
+constexpr const char* kNumber = kNumberRegex;
 
 // The line of the executor, with the token digest or without.
 std::string ExecutorLineRegex(bool with_digest) {
@@ -73,16 +72,6 @@ std::string ExecutorLineRegex(bool with_digest) {
       " guard_plain_ms=", kNumber, " plain_steps=", kNumber,
       " plain_ms=", kNumber, " round_calls=", kNumber, " round_ms=", kNumber,
       " emitted=", kNumber, with_digest ? " token_digest=[0-9a-f]{16}" : "");
-}
-
-// The line of the drafter, with the digest of the hidden rows or without.
-std::string DrafterLineRegex(bool with_digest) {
-  return absl::StrCat(
-      "StatefulMtpDrafter policy: rounds=", kNumber,
-      " rounds_by_drafts=[0-9/]+ verify=[a-z_0-9]+:", kNumber, ":", kNumber,
-      " drafter_runs=", kNumber, " drafter_ms=", kNumber, " round_ms=", kNumber,
-      " emitted=", kNumber,
-      with_digest ? " hidden_digest=[0-9a-f]{16} digest_rows=[0-9]+" : "");
 }
 
 // The steps of the executor by kind and the rounds of the drafter account for

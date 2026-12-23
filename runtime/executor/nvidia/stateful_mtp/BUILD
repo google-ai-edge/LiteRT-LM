@@ -101,10 +101,12 @@ cc_library(
     deps = [
         ":ring_attention_mask",
         ":rolling_state_verifier",
+        ":verify_prepare_bridge",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/status",
@@ -149,6 +151,54 @@ cc_library(
         "//runtime/proto:sampler_params_cc_proto",
         "//runtime/util:convert_tensor_buffer",
         "//runtime/util:litert_status_util",
+    ],
+)
+
+cc_library(
+    name = "verify_prepare_bridge",
+    hdrs = ["verify_prepare_bridge.h"],
+    deps = [
+        ":rolling_state_verifier",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/types:span",
+        "//runtime/executor:state_interface",
+        "//runtime/executor/nvidia:tensor_buffer_copier",
+    ],
+)
+
+cc_library(
+    name = "recording_verify_prepare_hooks",
+    testonly = True,
+    hdrs = ["recording_verify_prepare_hooks.h"],
+    deps = [
+        ":rolling_state_verifier",
+        ":verify_prepare_bridge",
+        "@com_google_absl//absl/status",
+        "//runtime/executor:state_interface",
+    ],
+)
+
+cc_test(
+    name = "verify_prepare_bridge_test",
+    srcs = ["verify_prepare_bridge_test.cc"],
+    tags = [
+        "noandroid",
+        "noios",
+        "nomacos",
+        "nowindows",
+    ],
+    deps = [
+        ":rolling_state_verifier",
+        ":verify_prepare_bridge",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "//runtime/executor:state_interface",
+        "//runtime/executor/nvidia:tensor_buffer_copier",
     ],
 )
 

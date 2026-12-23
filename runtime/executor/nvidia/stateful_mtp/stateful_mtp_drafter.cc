@@ -71,6 +71,7 @@
 #include "runtime/executor/nvidia/state_digest.h"
 #include "runtime/executor/nvidia/stateful_mtp/ring_attention_mask.h"
 #include "runtime/executor/nvidia/stateful_mtp/rolling_state_verifier.h"
+#include "runtime/executor/nvidia/stateful_mtp/verify_prepare_bridge.h"
 #include "runtime/executor/nvidia/tensor_buffer_copier.h"
 #include "runtime/executor/nvidia_mtp_drafter_support.h"
 #include "runtime/executor/run_options.h"
@@ -375,7 +376,10 @@ StatefulMtpDrafter::StatefulMtpDrafter(
     bool kv_in_place, SignatureBuffers step,
     std::optional<SignatureBuffers> prime, std::vector<std::string> kv_names,
     std::vector<TensorBuffer> kv_bank_a, std::vector<TensorBuffer> kv_bank_b,
-    const StatefulMtpPolicyOptions& policy_options)
+    const StatefulMtpPolicyOptions& policy_options,
+    bool verify_prepare_requested,
+    std::unique_ptr<VerifyPrepareHooks> owned_hooks,
+    VerifyPrepareHooks* absl_nullable verify_prepare_hooks)
     : mtp_model_(std::move(mtp_model)),
       embedding_lookup_(embedding_lookup),
       copier_(copier),
@@ -392,7 +396,10 @@ StatefulMtpDrafter::StatefulMtpDrafter(
       kv_bank_a_(std::move(kv_bank_a)),
       kv_bank_b_(std::move(kv_bank_b)),
       slot_pos_(static_cast<size_t>(ring_size), -1),
-      policy_options_(policy_options) {
+      policy_options_(policy_options),
+      verify_prepare_requested_(verify_prepare_requested),
+      owned_verify_prepare_hooks_(std::move(owned_hooks)),
+      verify_prepare_hooks_(verify_prepare_hooks) {
   policy_stats_.rounds_by_drafts.assign(
       static_cast<size_t>(num_draft_steps) + 1, 0);
 }
@@ -432,7 +439,20 @@ std::string StatefulMtpDrafter::PolicyStatsSummary() const {
                     " hidden_digest=", FormatHex64(hidden_digest_.value()),
                     " digest_rows=", digest_rows_);
   }
+  if (verify_prepare_requested_) {
+    absl::StrAppend(&summary, " verify_prepare=",
+                    verify_prepare_hooks_ != nullptr ? "on" : "off",
+                    " prepared_rounds=", prepared_rounds_,
+                    " prepared_passes=", prepared_passes_,
+                    " prepare_ms=", absl::ToDoubleMilliseconds(prepare_time_));
+  }
   return summary;
+}
+
+void StatefulMtpDrafter::RecordRoundEvent(absl::string_view event) {
+  if (policy_options_.round_events_for_testing != nullptr) {
+    policy_options_.round_events_for_testing->emplace_back(event);
+  }
 }
 
 absl::Status StatefulMtpDrafter::RecordHiddenDigest(
@@ -651,13 +671,41 @@ absl::StatusOr<std::unique_ptr<StatefulMtpDrafter>> StatefulMtpDrafter::Create(
                  << " kv_in_place=" << (kv_in_place ? 1 : 0)
                  << " prompt_rows=" << options.prompt_rows;
 
+  // The prepared verify pass has no option of its own here. It is asked for
+  // where the verifier can prepare a pass, and taken where the copier also
+  // defers runs; the two say what their own opt-ins said. A test gives the
+  // interface in their place.
+  std::unique_ptr<VerifyPrepareHooks> owned_verify_prepare_hooks;
+  VerifyPrepareHooks* verify_prepare_hooks =
+      options.policy_options.verify_prepare_hooks_for_testing;
+  bool verify_prepare_requested = verify_prepare_hooks != nullptr;
+  bool deferred_runs = verify_prepare_hooks != nullptr &&
+                       verify_prepare_hooks->SupportsDeferredRuns();
+  if (verify_prepare_hooks == nullptr &&
+      verify_prepare_bridge::CanPrepare(*verifier)) {
+    verify_prepare_requested = true;
+    deferred_runs = verify_prepare_bridge::SupportsDeferredRuns(*host.copier);
+    if (deferred_runs) {
+      owned_verify_prepare_hooks = CreateVerifyPrepareHooks(*host.copier);
+      verify_prepare_hooks = owned_verify_prepare_hooks.get();
+    }
+  }
+  if (verify_prepare_requested) {
+    const bool can_prepare = verify_prepare_hooks != nullptr &&
+                             verify_prepare_hooks->CanPrepare(*verifier);
+    ABSL_LOG(INFO) << "StatefulMtpDrafter: verify prepare: on (deferred runs "
+                   << (deferred_runs ? 1 : 0) << ", verifiers that can prepare "
+                   << (can_prepare ? 1 : 0) << " of 1)";
+  }
+
   return absl::WrapUnique(new StatefulMtpDrafter(
       std::move(mtp_model), *host.embedding_lookup, *host.copier,
       std::move(verifier), num_draft_steps, step_shape.hidden_dim,
       step_shape.ring_size, options.prompt_rows, kv_in_place,
       std::move(step_buffers), std::move(prime_buffers),
       std::move(step_shape.kv_names), std::move(kv_bank_a),
-      std::move(kv_bank_b), options.policy_options));
+      std::move(kv_bank_b), options.policy_options, verify_prepare_requested,
+      std::move(owned_verify_prepare_hooks), verify_prepare_hooks));
 }
 
 void StatefulMtpDrafter::Reset() {
@@ -703,10 +751,11 @@ absl::Status StatefulMtpDrafter::OnPrefill(
   return absl::OkStatus();
 }
 
-absl::StatusOr<int> StatefulMtpDrafter::RunMtpWithHiddenCopies(
+absl::Status StatefulMtpDrafter::StartMtp(
     bool use_prime, absl::Span<const int> positions,
     absl::Span<const int> tokens,
-    absl::Span<const TensorBufferRegionCopy> hidden_copies) {
+    absl::Span<const TensorBufferRegionCopy> hidden_copies, MtpRun& run) {
+  RecordRoundEvent("StartMtp");
   if (use_prime) RET_CHECK(prime_.has_value());
   SignatureBuffers& sig = use_prime ? *prime_ : step_;
   const absl::string_view key = use_prime ? kPrimeSignature : kStepSignature;
@@ -721,9 +770,14 @@ absl::StatusOr<int> StatefulMtpDrafter::RunMtpWithHiddenCopies(
     copied_bytes += copy.size;
   }
   RET_CHECK_EQ(copied_bytes, static_cast<size_t>(n) * hidden_row_bytes_);
+  run.sig = &sig;
+  run.num_rows = n;
+  // The run keeps what the copier and the model are given: a deferred run
+  // may use it after this call.
+  run.hidden_copies.assign(hidden_copies.begin(), hidden_copies.end());
 
   const absl::Time hidden_copy_start = absl::Now();
-  ABSL_RETURN_IF_ERROR(copier_.Copy(hidden_copies));
+  ABSL_RETURN_IF_ERROR(copier_.Copy(run.hidden_copies));
   hidden_copy_time_ += absl::Now() - hidden_copy_start;
 
   const absl::Time host_fill_start = absl::Now();
@@ -763,8 +817,9 @@ absl::StatusOr<int> StatefulMtpDrafter::RunMtpWithHiddenCopies(
   std::vector<TensorBuffer>& kv_out =
       kv_in_place_ ? kv_bank_a_ : (kv_current_is_a_ ? kv_bank_b_ : kv_bank_a_);
 
-  absl::flat_hash_map<absl::string_view, TensorBuffer> run_inputs;
-  absl::flat_hash_map<absl::string_view, TensorBuffer> run_outputs;
+  absl::flat_hash_map<absl::string_view, TensorBuffer>& run_inputs = run.inputs;
+  absl::flat_hash_map<absl::string_view, TensorBuffer>& run_outputs =
+      run.outputs;
   for (auto& [name, buf] : sig.inputs) {
     LITERT_ASSIGN_OR_RETURN(TensorBuffer dup, buf.Duplicate());
     run_inputs.insert_or_assign(name, std::move(dup));
@@ -783,12 +838,12 @@ absl::StatusOr<int> StatefulMtpDrafter::RunMtpWithHiddenCopies(
   }
 
   bool async = true;
-  std::optional<Options> run_options;
   if (run_options_factory_ != nullptr) {
-    ABSL_ASSIGN_OR_RETURN(run_options, CreateRunOptions(*run_options_factory_));
+    ABSL_ASSIGN_OR_RETURN(run.run_options,
+                          CreateRunOptions(*run_options_factory_));
   }
   LITERT_RETURN_IF_ERROR(mtp_model_.RunAsync(
-      key, run_inputs, run_outputs, async, GetRunOptionsPtr(run_options)));
+      key, run_inputs, run_outputs, async, GetRunOptionsPtr(run.run_options)));
   if (!kv_in_place_) kv_current_is_a_ = !kv_current_is_a_;
 
   if (use_prime) {
@@ -796,19 +851,63 @@ absl::StatusOr<int> StatefulMtpDrafter::RunMtpWithHiddenCopies(
   } else {
     ++step_runs_;
   }
-
-  LITERT_ASSIGN_OR_RETURN(std::vector<int32_t> draft_ids,
-                          CopyFromTensorBuffer<int32_t>(
-                              MustFindBuffer(sig.outputs, kDraftIdsOutput)));
-  RET_CHECK_GE(static_cast<int>(draft_ids.size()), n);
-  return static_cast<int>(draft_ids[n - 1]);
+  return absl::OkStatus();
 }
 
-absl::StatusOr<int> StatefulMtpDrafter::RunMtp(bool use_prime,
-                                               absl::Span<const int> positions,
-                                               absl::Span<const int> tokens,
-                                               TensorBuffer& hidden_src,
-                                               int src_row_offset) {
+absl::StatusOr<int> StatefulMtpDrafter::FinishMtp(MtpRun& run) {
+  RecordRoundEvent("ReadDraftId");
+  RET_CHECK(run.sig != nullptr);
+  LITERT_ASSIGN_OR_RETURN(std::vector<int32_t> draft_ids,
+                          CopyFromTensorBuffer<int32_t>(MustFindBuffer(
+                              run.sig->outputs, kDraftIdsOutput)));
+  RET_CHECK_GE(static_cast<int>(draft_ids.size()), run.num_rows);
+  return static_cast<int>(draft_ids[run.num_rows - 1]);
+}
+
+absl::StatusOr<int> StatefulMtpDrafter::RunMtpWithHiddenCopies(
+    bool use_prime, absl::Span<const int> positions,
+    absl::Span<const int> tokens,
+    absl::Span<const TensorBufferRegionCopy> hidden_copies,
+    const PreparedPass* absl_nullable prepared) {
+  // Declared ahead of the scope of a deferred run: what the run was started
+  // with outlives the scope on every path.
+  MtpRun run;
+  if (prepared == nullptr) {
+    ABSL_RETURN_IF_ERROR(
+        StartMtp(use_prime, positions, tokens, hidden_copies, run));
+    return FinishMtp(run);
+  }
+
+  RET_CHECK(verify_prepare_hooks_ != nullptr);
+  RET_CHECK(verifier_ != nullptr);
+  absl::Status prepare_status;
+  absl::Status end_status;
+  {
+    DeferredRunScope<VerifyPrepareHooks> scope(*verify_prepare_hooks_);
+    ABSL_RETURN_IF_ERROR(scope.Begin());
+    // If the run does not start, the scope ends as this returns.
+    ABSL_RETURN_IF_ERROR(
+        StartMtp(use_prime, positions, tokens, hidden_copies, run));
+    const absl::Time prepare_start = absl::Now();
+    prepare_status = verify_prepare_hooks_->Prepare(*verifier_, prepared->args);
+    prepare_time_ += absl::Now() - prepare_start;
+    end_status = scope.End();
+  }
+  // The run was started: its draft id is read whatever the preparation and
+  // the end of the scope returned, so that no run stays in flight.
+  absl::StatusOr<int> draft_id = FinishMtp(run);
+  ABSL_RETURN_IF_ERROR(prepare_status);
+  ABSL_RETURN_IF_ERROR(end_status);
+  if (draft_id.ok()) {
+    ++prepared_passes_;
+  }
+  return draft_id;
+}
+
+absl::StatusOr<int> StatefulMtpDrafter::RunMtp(
+    bool use_prime, absl::Span<const int> positions,
+    absl::Span<const int> tokens, TensorBuffer& hidden_src, int src_row_offset,
+    const PreparedPass* absl_nullable prepared) {
   if (use_prime) RET_CHECK(prime_.has_value());
   SignatureBuffers& sig = use_prime ? *prime_ : step_;
   const int n = static_cast<int>(positions.size());
@@ -822,13 +921,13 @@ absl::StatusOr<int> StatefulMtpDrafter::RunMtp(bool use_prime,
       .size = static_cast<size_t>(n) * hidden_row_bytes_,
   };
   return RunMtpWithHiddenCopies(use_prime, positions, tokens,
-                                absl::MakeConstSpan(&hidden_copy, 1));
+                                absl::MakeConstSpan(&hidden_copy, 1), prepared);
 }
 
 absl::StatusOr<int> StatefulMtpDrafter::RunMtpChunks(
     absl::Span<const int> positions, absl::Span<const int> tokens,
     TensorBuffer& hidden_src, int src_row_offset, TensorBuffer*& last_proj_buf,
-    int& last_proj_row) {
+    int& last_proj_row, const PreparedPass* absl_nullable prepared) {
   const int total = static_cast<int>(positions.size());
   RET_CHECK_GE(total, 1);
   RET_CHECK_EQ(static_cast<int>(tokens.size()), total);
@@ -839,10 +938,12 @@ absl::StatusOr<int> StatefulMtpDrafter::RunMtpChunks(
   while (offset < total) {
     const int chunk = std::min(total - offset, max_chunk);
     const bool use_prime = prime_.has_value() && chunk > 1;
-    ABSL_ASSIGN_OR_RETURN(draft_token,
-                          RunMtp(use_prime, positions.subspan(offset, chunk),
-                                 tokens.subspan(offset, chunk), hidden_src,
-                                 src_row_offset + offset));
+    const bool is_last_chunk = offset + chunk == total;
+    ABSL_ASSIGN_OR_RETURN(
+        draft_token,
+        RunMtp(use_prime, positions.subspan(offset, chunk),
+               tokens.subspan(offset, chunk), hidden_src,
+               src_row_offset + offset, is_last_chunk ? prepared : nullptr));
     SignatureBuffers& sig = use_prime ? *prime_ : step_;
     last_proj_buf = &MustFindBuffer(sig.outputs, kProjectedOutput);
     last_proj_row = chunk - 1;
@@ -1077,38 +1178,23 @@ absl::StatusOr<std::vector<std::vector<int>>> StatefulMtpDrafter::Draft(
   TensorBuffer* proj_buf = nullptr;
   int proj_row = 0;
 
-  // Step 1: Prime always runs (even when `round_drafts == 0`) so the drafter's
-  // ring KV stays contiguous across consecutive rounds.
+  // Step 1: The source of the round's first draft: the rows of the last verify
+  // pass, which a prime run turns into it below, or the draft that `Prime()`
+  // left. No run yet.
+  std::optional<PendingVerifyPrime> pending;
   if (pending_verify_prime_.has_value()) {
-    const PendingVerifyPrime pending = std::move(*pending_verify_prime_);
+    pending = std::move(*pending_verify_prime_);
     pending_verify_prime_.reset();
-    if (pending.start_pos + pending.num_rows != position) {
+    if (pending->start_pos + pending->num_rows != position) {
       return absl::FailedPreconditionError(absl::StrCat(
           "Expected consecutive round at position ",
-          pending.start_pos + pending.num_rows, ", got ", position, "."));
+          pending->start_pos + pending->num_rows, ", got ", position, "."));
     }
-    if (pending.next_token != token_id) {
+    if (pending->next_token != token_id) {
       return absl::FailedPreconditionError(
-          absl::StrCat("Pending token mismatch: expected ", pending.next_token,
+          absl::StrCat("Pending token mismatch: expected ", pending->next_token,
                        ", got ", token_id, "."));
     }
-    ABSL_ASSIGN_OR_RETURN(TensorBuffer * verify_hidden,
-                          verifier_->GetOutputBuffer(kTargetHiddenOutput));
-    std::vector<int> prime_positions;
-    std::vector<int> prime_next_tokens;
-    prime_positions.reserve(static_cast<size_t>(pending.num_rows));
-    prime_next_tokens.reserve(static_cast<size_t>(pending.num_rows));
-    for (int i = 0; i < pending.num_rows; ++i) {
-      prime_positions.push_back(pending.start_pos + i);
-    }
-    prime_next_tokens.insert(prime_next_tokens.end(),
-                             pending.accepted_drafts.begin(),
-                             pending.accepted_drafts.end());
-    prime_next_tokens.push_back(token_id);
-    ABSL_ASSIGN_OR_RETURN(
-        first_draft,
-        RunMtpChunks(prime_positions, prime_next_tokens, *verify_hidden,
-                     /*src_row_offset=*/0, proj_buf, proj_row));
   } else if (primed_first_draft_.has_value()) {
     if (primed_for_position_ != position || primed_token_id_ != token_id) {
       return absl::FailedPreconditionError(absl::StrCat(
@@ -1127,9 +1213,53 @@ absl::StatusOr<std::vector<std::vector<int>>> StatefulMtpDrafter::Draft(
         "StatefulMtpDrafter must be primed before Draft().");
   }
 
-  // Step 2: Draft up to `verifier_->max_draft_tokens(position)` tokens (may be
-  // 0 under the micro-block guard; `first_draft` is then unused).
+  // Step 2: The round drafts up to `verifier_->max_draft_tokens(position)`
+  // tokens (may be 0 under the micro-block guard). The number depends on the
+  // position only, so it is known ahead of the round's first run.
   const int round_drafts = verifier_->max_draft_tokens(position);
+
+  // Step 3: Whether the verify pass is prepared while the round's last
+  // drafter run is in flight: only an unconstrained pass without lenience,
+  // with a draft, that the verifier can prepare. The pass also needs a drafter
+  // run of the round: a round whose only draft `Prime()` left has none.
+  const bool prepared = verify_prepare_hooks_ != nullptr &&
+                        constrained_decoder == nullptr && lenience_ == 0.0f &&
+                        round_drafts >= 1 &&
+                        (pending.has_value() || round_drafts >= 2) &&
+                        verify_prepare_hooks_->CanPrepare(*verifier_);
+
+  // Step 4: The drafter runs. The prime always runs (even when
+  // `round_drafts == 0`) so the drafter's ring KV stays contiguous across
+  // consecutive rounds; then `round_drafts - 1` steps. The last of the runs
+  // is the one under which a prepared pass is prepared.
+  PreparedPass prepared_pass{
+      .args = VerifyPrepareArgs{.position = position,
+                                .pending_token = token_id,
+                                .known_drafts = {},
+                                .round_drafts = round_drafts,
+                                .state = &state,
+                                .preceding_tokens = preceding_tokens}};
+  if (pending.has_value()) {
+    ABSL_ASSIGN_OR_RETURN(TensorBuffer * verify_hidden,
+                          verifier_->GetOutputBuffer(kTargetHiddenOutput));
+    std::vector<int> prime_positions;
+    std::vector<int> prime_next_tokens;
+    prime_positions.reserve(static_cast<size_t>(pending->num_rows));
+    prime_next_tokens.reserve(static_cast<size_t>(pending->num_rows));
+    for (int i = 0; i < pending->num_rows; ++i) {
+      prime_positions.push_back(pending->start_pos + i);
+    }
+    prime_next_tokens.insert(prime_next_tokens.end(),
+                             pending->accepted_drafts.begin(),
+                             pending->accepted_drafts.end());
+    prime_next_tokens.push_back(token_id);
+    ABSL_ASSIGN_OR_RETURN(
+        first_draft,
+        RunMtpChunks(prime_positions, prime_next_tokens, *verify_hidden,
+                     /*src_row_offset=*/0, proj_buf, proj_row,
+                     prepared && round_drafts == 1 ? &prepared_pass : nullptr));
+  }
+  // `first_draft` is unused in a round without drafts.
   std::vector<int> drafts;
   if (round_drafts > 0) {
     drafts.reserve(static_cast<size_t>(round_drafts));
@@ -1137,15 +1267,26 @@ absl::StatusOr<std::vector<std::vector<int>>> StatefulMtpDrafter::Draft(
     for (int k = 1; k < round_drafts; ++k) {
       const int step_pos = position - 1 + k;
       const int prev_draft = drafts.back();
+      const bool prepare_under_step = prepared && k == round_drafts - 1;
+      if (prepare_under_step) {
+        prepared_pass.args.known_drafts = drafts;
+      }
+      RET_CHECK(proj_buf != nullptr);
       ABSL_ASSIGN_OR_RETURN(
           const int next_draft,
           RunMtp(/*use_prime=*/false, absl::MakeConstSpan(&step_pos, 1),
-                 absl::MakeConstSpan(&prev_draft, 1), *proj_buf, proj_row));
+                 absl::MakeConstSpan(&prev_draft, 1), *proj_buf, proj_row,
+                 prepare_under_step ? &prepared_pass : nullptr));
       drafts.push_back(next_draft);
       proj_buf = &MustFindBuffer(step_.outputs, kProjectedOutput);
       proj_row = 0;
     }
   }
+  if (prepared) {
+    ++prepared_rounds_;
+  }
+  // The drafting time has the preparation of the pass, which overlaps the
+  // last run.
   const absl::Duration drafting_time = absl::Now() - drafting_start;
 
   std::optional<DraftConstraintStates> constraint_states;
@@ -1159,6 +1300,7 @@ absl::StatusOr<std::vector<std::vector<int>>> StatefulMtpDrafter::Draft(
     constraint_states.emplace(constraint, std::move(start));
   }
 
+  RecordRoundEvent("Verify");
   const absl::Time verify_start = absl::Now();
   ABSL_ASSIGN_OR_RETURN(
       RollingStateVerifier::Result pass,

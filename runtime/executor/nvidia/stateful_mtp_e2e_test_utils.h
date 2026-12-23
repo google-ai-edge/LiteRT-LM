@@ -28,10 +28,14 @@
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
+#include "absl/base/log_severity.h"  // from @com_google_absl
 #include "absl/log/absl_check.h"  // from @com_google_absl
+#include "absl/log/scoped_mock_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "runtime/components/constrained_decoding/constrained_decoder.h"
@@ -49,6 +53,7 @@
 #include "runtime/executor/nvidia/speculative_drafter_kind.h"
 #include "runtime/executor/nvidia/stateful_mtp/fake_model_test_utils.h"
 #include "runtime/executor/nvidia/stateful_mtp/stateful_mtp_drafter.h"
+#include "runtime/executor/nvidia/tensor_buffer_copier.h"
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/proto/sampler_params.pb.h"
 #include "runtime/util/convert_tensor_buffer.h"
@@ -59,6 +64,10 @@ inline constexpr char kEnvDraftTokens[] = "LITERT_NVIDIA_MTP_DRAFT_TOKENS";
 inline constexpr char kEnvRingGuard[] = "LITERT_NVIDIA_MTP_RING_GUARD";
 inline constexpr char kEnvPolicyStats[] = "LITERT_NVIDIA_MTP_POLICY_STATS";
 inline constexpr char kEnvStateDigest[] = "LITERT_NVIDIA_MTP_STATE_DIGEST";
+// Variables of the verifier and of the copier, which read them once per
+// process.
+inline constexpr char kEnvVerifyPrepare[] = "LITERT_NVIDIA_MTP_VERIFY_PREPARE";
+inline constexpr char kEnvMtpStats[] = "LITERT_NVIDIA_MTP_STATS";
 
 // The verify signatures of the fake base model with the others that an
 // executor needs, for a drafter of any number of drafts.
@@ -119,21 +128,78 @@ inline LlmExecutorSettings FakeExecutorSettings(
   return *settings;
 }
 
+// A copier that says that it defers runs, over another copier: it records
+// the scopes, and defers nothing. A drafter that is given it takes the
+// deferred-run interface of its copier as it does on a device, with every run
+// finished when the call that started it returns.
+class ScopeRecordingCopier : public TensorBufferCopier {
+ public:
+  explicit ScopeRecordingCopier(TensorBufferCopier& inner) : inner_(inner) {}
+
+  absl::Status Copy(absl::Span<const TensorBufferRegionCopy> copies) override {
+    if (open_) ++copies_in_scope_;
+    return inner_.Copy(copies);
+  }
+  bool stays_on_device() const override { return inner_.stays_on_device(); }
+  bool SupportsDeferredRuns() const override { return true; }
+  absl::Status BeginDeferred() override {
+    ++begin_calls_;
+    if (open_) ++nested_scopes_;
+    open_ = true;
+    return absl::OkStatus();
+  }
+  absl::Status EndDeferred() override {
+    ++end_calls_;
+    if (!open_) ++unmatched_ends_;
+    open_ = false;
+    return absl::OkStatus();
+  }
+
+  int64_t begin_calls() const { return begin_calls_; }
+  int64_t end_calls() const { return end_calls_; }
+  int64_t nested_scopes() const { return nested_scopes_; }
+  int64_t unmatched_ends() const { return unmatched_ends_; }
+  int64_t copies_in_scope() const { return copies_in_scope_; }
+
+ private:
+  TensorBufferCopier& inner_;
+  bool open_ = false;
+  // What the copier saw.
+  int64_t begin_calls_ = 0;
+  int64_t end_calls_ = 0;
+  int64_t nested_scopes_ = 0;
+  int64_t unmatched_ends_ = 0;
+  int64_t copies_in_scope_ = 0;
+};
+
 // The stateful MTP drafter kind, with `options` in place of the environment.
-// `*drafter` is the drafter that it creates, which the executor owns.
+// `*drafter` is the drafter that it creates, which the executor owns. With
+// `scope_copier`, the drafter and its verifier get a `ScopeRecordingCopier`
+// over the executor's copier, which is put into `*scope_copier` and must
+// outlive the executor.
 inline SpeculativeDrafterKind KindWithOptions(
     const StatefulMtpDrafterOptions& options,
-    StatefulMtpDrafter** drafter = nullptr) {
+    StatefulMtpDrafter** drafter = nullptr,
+    std::unique_ptr<ScopeRecordingCopier>* scope_copier = nullptr) {
   SpeculativeDrafterKind kind = StatefulMtpDrafterKind();
   kind.prepare_base_settings = [options](ModelResources& resources,
                                          LlmExecutorSettings& base_settings) {
     return PrepareStatefulMtpBaseSettings(resources, base_settings,
                                           options.requested_draft_tokens);
   };
-  kind.create = [options, drafter](const SpeculativeDrafterHost& host)
+  kind.create = [options, drafter,
+                 scope_copier](const SpeculativeDrafterHost& host)
       -> absl::StatusOr<std::unique_ptr<SpeculativeDrafter>> {
+    SpeculativeDrafterHost drafter_host = host;
+    if (scope_copier != nullptr) {
+      if (host.copier == nullptr) {
+        return absl::InternalError("Expected a copier.");
+      }
+      *scope_copier = std::make_unique<ScopeRecordingCopier>(*host.copier);
+      drafter_host.copier = scope_copier->get();
+    }
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<StatefulMtpDrafter> created,
-                          StatefulMtpDrafter::Create(host, options));
+                          StatefulMtpDrafter::Create(drafter_host, options));
     if (drafter != nullptr) *drafter = created.get();
     return created;
   };
@@ -228,7 +294,81 @@ struct MatrixRun {
   StatefulMtpDrafter::PolicyStats policy;
   uint64_t hidden_digest = 0;
   int64_t digest_rows = 0;
+  bool verify_prepare_requested = false;
+  bool verify_prepare_available = false;
+  int64_t prepared_rounds = 0;
+  int64_t prepared_passes = 0;
+  // Of the `ScopeRecordingCopier`, if the run had one.
+  int64_t copier_begin_calls = 0;
+  int64_t copier_end_calls = 0;
+  int64_t copier_nested_scopes = 0;
+  int64_t copier_unmatched_ends = 0;
+  // The lines that were logged with the run, by their beginning: the timing
+  // lines of the verifier (with `RollingStateVerifier::Options::timing_stats`
+  // or `LITERT_NVIDIA_MTP_STATS=1`) as the executor went, and the line of the
+  // prepared verify pass as the drafter was created.
+  std::vector<std::string> verifier_timing_lines;
+  std::vector<std::string> verify_prepare_lines;
 };
+
+// A number as `absl::StrCat` writes a count or a time in milliseconds.
+inline constexpr char kNumberRegex[] = "[0-9.e+-]+";
+
+// The fields of the prepared verify pass in the statistics line of the
+// drafter: any or none, none, or those of a pass that is taken (`on`) or only
+// asked for (`off`).
+enum class VerifyPrepareFields { kAnyOrNone, kNone, kOn, kOff };
+
+// The statistics line of the drafter, with the digest of the hidden rows or
+// without. The fields of the prepared verify pass are there where the
+// verifier can prepare a pass, which a variable that it reads once per process
+// decides, unless the options of the verifier say so.
+inline std::string DrafterLineRegex(
+    bool with_digest,
+    VerifyPrepareFields verify_prepare = VerifyPrepareFields::kAnyOrNone) {
+  std::string regex = absl::StrCat(
+      "StatefulMtpDrafter policy: rounds=", kNumberRegex,
+      " rounds_by_drafts=[0-9/]+ verify=[a-z_0-9]+:", kNumberRegex, ":",
+      kNumberRegex, " drafter_runs=", kNumberRegex,
+      " drafter_ms=", kNumberRegex, " round_ms=", kNumberRegex,
+      " emitted=", kNumberRegex,
+      with_digest ? " hidden_digest=[0-9a-f]{16} digest_rows=[0-9]+" : "");
+  const auto fields = [](const char* state) {
+    return absl::StrCat(" verify_prepare=", state,
+                        " prepared_rounds=[0-9]+ prepared_passes=[0-9]+"
+                        " prepare_ms=",
+                        kNumberRegex);
+  };
+  switch (verify_prepare) {
+    case VerifyPrepareFields::kAnyOrNone:
+      absl::StrAppend(&regex, "(", fields("(on|off)"), ")?");
+      break;
+    case VerifyPrepareFields::kNone:
+      break;
+    case VerifyPrepareFields::kOn:
+      absl::StrAppend(&regex, fields("on"));
+      break;
+    case VerifyPrepareFields::kOff:
+      absl::StrAppend(&regex, fields("off"));
+      break;
+  }
+  return regex;
+}
+
+// The value of the counter `name` (with its `=`) in each of the lines, added
+// up. -1 if a line lacks it.
+inline int64_t SumOfCounter(const std::vector<std::string>& lines,
+                            const std::string& name) {
+  int64_t sum = 0;
+  for (const std::string& line : lines) {
+    const size_t at = line.find(name);
+    if (at == std::string::npos) {
+      return -1;
+    }
+    sum += std::strtoll(line.c_str() + at + name.size(), nullptr, 10);
+  }
+  return sum;
+}
 
 // The tokens that plain decoding generates for the prompts of
 // `RunPromptMatrix()`.
@@ -243,15 +383,17 @@ inline std::vector<std::vector<int>> ExpectedMatrixTokens() {
   return tokens;
 }
 
-// Runs prompts of 1 to 9 tokens, 40 tokens each, and one prompt to the end of
-// the context, with a drafter of `options` and the state digests. The
-// executor is gone when this returns.
-inline absl::StatusOr<MatrixRun> RunPromptMatrix(
-    ModelResources& resources, StatefulMtpDrafterOptions options) {
+// The body of `RunPromptMatrix()`, which captures the log around it.
+inline absl::Status RunPromptMatrixInto(ModelResources& resources,
+                                        StatefulMtpDrafterOptions options,
+                                        bool with_scope_copier,
+                                        MatrixRun& run) {
   options.policy_options.state_digest = true;
   StatefulMtpDrafter* drafter = nullptr;
-  const std::vector<SpeculativeDrafterKind> kinds = {
-      KindWithOptions(options, &drafter)};
+  // Declared ahead of the executor: outlives it.
+  std::unique_ptr<ScopeRecordingCopier> scope_copier;
+  const std::vector<SpeculativeDrafterKind> kinds = {KindWithOptions(
+      options, &drafter, with_scope_copier ? &scope_copier : nullptr)};
   std::unique_ptr<LlmExecutor> executor;
   {
     const ScopedEnv e_digest(kEnvStateDigest, "1");
@@ -266,7 +408,6 @@ inline absl::StatusOr<MatrixRun> RunPromptMatrix(
     return absl::InternalError("Expected executor and drafter.");
   }
 
-  MatrixRun run;
   for (int len = 1; len <= 9; ++len) {
     ABSL_ASSIGN_OR_RETURN(std::vector<int> tokens,
                           GenerateTokens(*executor, PromptOfLength(len), 40));
@@ -301,6 +442,50 @@ inline absl::StatusOr<MatrixRun> RunPromptMatrix(
   run.policy = drafter->policy_stats();
   run.hidden_digest = drafter->hidden_digest();
   run.digest_rows = drafter->digest_rows();
+  run.verify_prepare_requested = drafter->verify_prepare_requested();
+  run.verify_prepare_available = drafter->verify_prepare_available();
+  run.prepared_rounds = drafter->prepared_rounds();
+  run.prepared_passes = drafter->prepared_passes();
+  // The executor goes, and with it the drafter and its verifier, ahead of the
+  // copier that they were given.
+  executor.reset();
+  if (scope_copier != nullptr) {
+    run.copier_begin_calls = scope_copier->begin_calls();
+    run.copier_end_calls = scope_copier->end_calls();
+    run.copier_nested_scopes = scope_copier->nested_scopes();
+    run.copier_unmatched_ends = scope_copier->unmatched_ends();
+  }
+  return absl::OkStatus();
+}
+
+// Runs prompts of 1 to 9 tokens, 40 tokens each, and one prompt to the end of
+// the context, with a drafter of `options` and the state digests; with
+// `with_scope_copier`, the drafter has a `ScopeRecordingCopier`. The executor
+// is gone when this returns.
+inline absl::StatusOr<MatrixRun> RunPromptMatrix(
+    ModelResources& resources, const StatefulMtpDrafterOptions& options,
+    bool with_scope_copier = false) {
+  MatrixRun run;
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(
+      log, Log(absl::LogSeverity::kInfo, ::testing::_,
+               ::testing::StartsWith("RollingStateVerifier timing: passes=")))
+      .WillRepeatedly([&run](absl::LogSeverity, const std::string&,
+                             const std::string& message) {
+        run.verifier_timing_lines.push_back(message);
+      });
+  EXPECT_CALL(log,
+              Log(absl::LogSeverity::kInfo, ::testing::_,
+                  ::testing::StartsWith("StatefulMtpDrafter: verify prepare:")))
+      .WillRepeatedly([&run](absl::LogSeverity, const std::string&,
+                             const std::string& message) {
+        run.verify_prepare_lines.push_back(message);
+      });
+  log.StartCapturingLogs();
+  const absl::Status status =
+      RunPromptMatrixInto(resources, options, with_scope_copier, run);
+  log.StopCapturingLogs();
+  ABSL_RETURN_IF_ERROR(status);
   return run;
 }
 
