@@ -83,7 +83,66 @@ absl::Status ValidateScoringTargets(
   return absl::OkStatus();
 }
 
+// Returns whether `task_state` is the end state of a task that was cancelled,
+// either directly or because a task it depends on was cancelled.
+bool IsTaskCancelled(TaskState task_state) {
+  return task_state == TaskState::kCancelled ||
+         task_state == TaskState::kDependentTaskCancelled;
+}
+
+// Returns the status of a blocking call whose task was cancelled.
+absl::Status TaskCancelledError() {
+  return absl::CancelledError("Task cancelled");
+}
+
 }  // namespace
+
+absl::Status SessionAdvanced::CheckNotCancelled() const {
+  if (process_cancelled_.load(std::memory_order_acquire)) {
+    // Callers match on this text (e.g. "cancelled"); keep it stable.
+    return absl::FailedPreconditionError(
+        "Session was cancelled by CancelProcess(); delete it.");
+  }
+  return absl::OkStatus();
+}
+
+void SessionAdvanced::CancelProcess() {
+  ABSL_VLOG(1) << "SessionAdvanced::CancelProcess";
+  auto execution_manager_lock = execution_manager_.lock();
+  if (execution_manager_lock == nullptr) {
+    ABSL_LOG(ERROR) << "Execution manager is not available.";
+    return;
+  }
+  // A task counts as in flight until its last callback returns, so a cancel
+  // between two tasks of a call (e.g. after the prefill of
+  // GenerateContentStream and before its decode starts) still interrupts it.
+  if (!execution_manager_lock->HasActiveTasks(session_id_)) {
+    ABSL_LOG(WARNING) << "Ignoring CancelProcess() on session " << session_id_
+                      << ": nothing is running.";
+    return;
+  }
+  CancelInFlightWork();
+}
+
+void SessionAdvanced::CancelIfSessionCancelled(
+    std::atomic<bool>& task_cancelled) const {
+  if (process_cancelled_.load(std::memory_order_acquire)) {
+    task_cancelled.store(true, std::memory_order_release);
+  }
+}
+
+void SessionAdvanced::CancelInFlightWork() {
+  process_cancelled_.store(true, std::memory_order_release);
+  auto execution_manager_lock = execution_manager_.lock();
+  if (execution_manager_lock == nullptr) {
+    ABSL_LOG(ERROR) << "Execution manager is not available.";
+    return;
+  }
+  auto status = execution_manager_lock->CancelAllTasksInSession(session_id_);
+  if (!status.ok()) {
+    ABSL_LOG(ERROR) << "Failed to cancel all tasks in session: " << status;
+  }
+}
 
 // static
 absl::StatusOr<std::unique_ptr<SessionAdvanced>> SessionAdvanced::Create(
@@ -141,12 +200,16 @@ absl::Status SessionAdvanced::RunPrefill(
   auto status = std::make_shared<absl::Status>(absl::OkStatus());
   ABSL_RETURN_IF_ERROR(
       RunPrefillAsync(contents, [status](absl::StatusOr<Responses> responses) {
-        *status = responses.status();
+        if (responses.ok() && IsTaskCancelled(responses->GetTaskState())) {
+          *status = TaskCancelledError();
+        } else {
+          *status = responses.status();
+        }
       }).status());
   // Waits on the session, whose timeout restarts on progress, rather than on
   // the task, whose timeout is a total deadline.
   if (absl::Status wait_status = WaitUntilDone(); !wait_status.ok()) {
-    CancelProcess();
+    CancelInFlightWork();
     return wait_status;
   }
   return *status;
@@ -156,6 +219,7 @@ absl::StatusOr<std::unique_ptr<TaskController>>
 SessionAdvanced::RunPrefillAsync(
     const std::vector<InputData>& contents,
     absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback) {
+  ABSL_RETURN_IF_ERROR(CheckNotCancelled());
   if (contents.empty()) {
     return absl::InvalidArgumentError("Input is empty.");
   }
@@ -200,6 +264,7 @@ SessionAdvanced::RunPrefillAsync(
       cancelled, ForgetPrefillIfInputDoesNotFit(task_id, std::move(callback))));
   session_state_ = SessionState::kPrefilled;
   last_task_ids_ = {task_id};
+  CancelIfSessionCancelled(*cancelled);
 
   return std::make_unique<AdvancedTaskController>(
       task_id, cancelled, execution_manager_, wait_timed_out_);
@@ -209,6 +274,7 @@ absl::StatusOr<std::unique_ptr<TaskController>>
 SessionAdvanced::PrefillPreprocessedContents(
     std::vector<InputData> preprocessed_contents,
     absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback) {
+  ABSL_RETURN_IF_ERROR(CheckNotCancelled());
   absl::MutexLock lock(mutex_);
   auto cancelled = std::make_shared<std::atomic<bool>>(false);
   auto execution_manager_lock = execution_manager_.lock();
@@ -222,6 +288,7 @@ SessionAdvanced::PrefillPreprocessedContents(
       cancelled, ForgetPrefillIfInputDoesNotFit(task_id, std::move(callback))));
   session_state_ = SessionState::kPrefilled;
   last_task_ids_ = {task_id};
+  CancelIfSessionCancelled(*cancelled);
 
   return std::make_unique<AdvancedTaskController>(
       task_id, cancelled, execution_manager_, wait_timed_out_);
@@ -308,8 +375,13 @@ absl::StatusOr<Responses> SessionAdvanced::RunDecode(
   ABSL_RETURN_IF_ERROR(
       RunDecodeAsync(std::move(decode_sync_callback), decode_config).status());
   if (absl::Status wait_status = WaitUntilDone(); !wait_status.ok()) {
-    CancelProcess();
+    CancelInFlightWork();
     return wait_status;
+  }
+  // A cancelled decode returns CANCELLED rather than the partial output.
+  if (state->collected_responses.ok() &&
+      IsTaskCancelled(state->collected_responses->GetTaskState())) {
+    return TaskCancelledError();
   }
   return std::move(state->collected_responses);
 }
@@ -322,6 +394,7 @@ absl::StatusOr<std::unique_ptr<TaskController>> SessionAdvanced::RunDecodeAsync(
 absl::StatusOr<std::unique_ptr<TaskController>> SessionAdvanced::RunDecodeAsync(
     absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback,
     const DecodeConfig& decode_config) {
+  ABSL_RETURN_IF_ERROR(CheckNotCancelled());
   absl::MutexLock lock(mutex_);
   if (session_state_ != SessionState::kPrefilled) {
     return absl::InternalError("Session is not prefilled yet.");
@@ -378,6 +451,7 @@ absl::StatusOr<std::unique_ptr<TaskController>> SessionAdvanced::RunDecodeAsync(
       decode_config.GetThinkingEmptyBodyEndTokenIds()));
 
   last_task_ids_ = {task_id};
+  CancelIfSessionCancelled(*cancelled);
 
   return std::make_unique<AdvancedTaskController>(
       task_id, cancelled, execution_manager_, wait_timed_out_);
@@ -402,8 +476,12 @@ absl::StatusOr<Responses> SessionAdvanced::RunTextScoring(
                                            store_token_lengths)
                            .status());
   if (absl::Status wait_status = WaitUntilDone(); !wait_status.ok()) {
-    CancelProcess();
+    CancelInFlightWork();
     return wait_status;
+  }
+  if (collected_responses->ok() &&
+      IsTaskCancelled((*collected_responses)->GetTaskState())) {
+    return TaskCancelledError();
   }
   return std::move(*collected_responses);
 }
@@ -413,6 +491,7 @@ SessionAdvanced::RunTextScoringAsync(
     const std::vector<absl::string_view>& target_text,
     absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback,
     bool store_token_lengths) {
+  ABSL_RETURN_IF_ERROR(CheckNotCancelled());
   absl::MutexLock lock(mutex_);
   ABSL_RETURN_IF_ERROR(ValidateScoringTargets(
       target_text, *tokenizer_,
@@ -427,6 +506,7 @@ SessionAdvanced::RunTextScoringAsync(
   ABSL_RETURN_IF_ERROR(execution_manager_lock->AddTextScoringTask(
       session_id_, task_id, last_task_ids_, target_text, store_token_lengths,
       cancelled, std::move(callback)));
+  CancelIfSessionCancelled(*cancelled);
 
   return std::make_unique<AdvancedTaskController>(
       task_id, cancelled, execution_manager_, wait_timed_out_);
@@ -457,11 +537,25 @@ absl::Status SessionAdvanced::GenerateContentStream(
           return;
         }
         if (prefill_responses->GetTaskState() == TaskState::kDone) {
-          auto decode_task_controller =
-              RunDecodeAsync(std::move(stream_callback), decode_config);
+          // Keep the callback reachable, so that the stream still ends if the
+          // decode task cannot be started.
+          auto shared_stream_callback = std::make_shared<
+              absl::AnyInvocable<void(absl::StatusOr<Responses>)>>(
+              std::move(stream_callback));
+          auto decode_task_controller = RunDecodeAsync(
+              [shared_stream_callback](absl::StatusOr<Responses> responses) {
+                (*shared_stream_callback)(std::move(responses));
+              },
+              decode_config);
           if (!decode_task_controller.ok()) {
             ABSL_LOG(ERROR) << "Failed to start decode task: "
                             << decode_task_controller.status();
+            // CancelProcess() called after the prefill finished ends the
+            // in-flight stream with CANCELLED, like a cancelled decode.
+            (*shared_stream_callback)(
+                process_cancelled_.load(std::memory_order_acquire)
+                    ? TaskCancelledError()
+                    : decode_task_controller.status());
           }
         } else if (IsTaskEndState(prefill_responses->GetTaskState())) {
           stream_callback(absl::CancelledError(
@@ -500,6 +594,7 @@ absl::StatusOr<BenchmarkInfo*> SessionAdvanced::GetMutableBenchmarkInfo() {
 }
 
 absl::StatusOr<std::unique_ptr<SessionInterface>> SessionAdvanced::Clone() {
+  ABSL_RETURN_IF_ERROR(CheckNotCancelled());
   auto status = std::make_shared<absl::Status>(absl::OkStatus());
   std::unique_ptr<SessionInterface> session;
   {
@@ -507,11 +602,16 @@ absl::StatusOr<std::unique_ptr<SessionInterface>> SessionAdvanced::Clone() {
     ABSL_ASSIGN_OR_RETURN(
         session,
         CloneAsyncLocked([status](absl::StatusOr<Responses> responses) {
-          *status = responses.status();
+          if (responses.ok() && IsTaskCancelled(responses->GetTaskState())) {
+            *status = TaskCancelledError();
+          } else {
+            *status = responses.status();
+          }
         }));
   }
   if (absl::Status wait_status = session->WaitUntilDone(); !wait_status.ok()) {
-    session->CancelProcess();
+    // `CloneAsyncLocked()` always creates a `SessionAdvanced`.
+    static_cast<SessionAdvanced*>(session.get())->CancelInFlightWork();
     return wait_status;
   }
   ABSL_RETURN_IF_ERROR(*status);
@@ -520,6 +620,7 @@ absl::StatusOr<std::unique_ptr<SessionInterface>> SessionAdvanced::Clone() {
 
 absl::StatusOr<std::unique_ptr<SessionInterface>> SessionAdvanced::CloneAsync(
     absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback) {
+  ABSL_RETURN_IF_ERROR(CheckNotCancelled());
   absl::MutexLock lock(mutex_);
   return CloneAsyncLocked(std::move(callback));
 }
@@ -539,9 +640,11 @@ SessionAdvanced::CloneAsyncLocked(
       execution_manager_lock->RegisterNewSession(
           session_info_->session_config, session_info_->benchmark_info));
 
+  auto cancelled = std::make_shared<std::atomic<bool>>(false);
   ABSL_RETURN_IF_ERROR(execution_manager_lock->AddCloneSessionTask(
-      session_id_, task_id, last_task_ids_, session_id,
-      std::make_shared<std::atomic<bool>>(false), std::move(callback)));
+      session_id_, task_id, last_task_ids_, session_id, cancelled,
+      std::move(callback)));
+  CancelIfSessionCancelled(*cancelled);
 
   last_task_ids_ = {task_id};
 
@@ -592,6 +695,7 @@ SessionAdvanced::~SessionAdvanced() {
 }
 
 absl::Status SessionAdvanced::SaveCheckpoint(absl::string_view label) {
+  ABSL_RETURN_IF_ERROR(CheckNotCancelled());
   absl::MutexLock lock(mutex_);
   auto execution_manager_lock = execution_manager_.lock();
   if (execution_manager_lock == nullptr) {
@@ -604,6 +708,7 @@ absl::Status SessionAdvanced::SaveCheckpoint(absl::string_view label) {
 }
 
 absl::Status SessionAdvanced::RewindToCheckpoint(absl::string_view label) {
+  ABSL_RETURN_IF_ERROR(CheckNotCancelled());
   absl::MutexLock lock(mutex_);
 
   // Look up the checkpoint step.
@@ -633,6 +738,7 @@ absl::Status SessionAdvanced::RewindToCheckpoint(absl::string_view label) {
 }
 
 absl::Status SessionAdvanced::SaveContext(absl::string_view label) {
+  ABSL_RETURN_IF_ERROR(CheckNotCancelled());
   absl::MutexLock lock(mutex_);
   auto execution_manager_lock = execution_manager_.lock();
   if (execution_manager_lock == nullptr) {
@@ -654,6 +760,7 @@ absl::Status SessionAdvanced::SaveContext(absl::string_view label) {
 }
 
 absl::Status SessionAdvanced::RestoreContext(absl::string_view label) {
+  ABSL_RETURN_IF_ERROR(CheckNotCancelled());
   absl::MutexLock lock(mutex_);
 
   // Look up the checkpoint step.
@@ -693,6 +800,7 @@ absl::Status SessionAdvanced::RestoreContext(absl::string_view label) {
 }
 
 absl::Status SessionAdvanced::RewindToStep(int step) {
+  ABSL_RETURN_IF_ERROR(CheckNotCancelled());
   absl::MutexLock lock(mutex_);
   auto execution_manager_lock = execution_manager_.lock();
   if (execution_manager_lock == nullptr) {

@@ -14,6 +14,8 @@
 
 #include "runtime/conversation/conversation.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>  // NOLINT: Required for path manipulation.
 #include <fstream>
 #include <ios>
@@ -36,6 +38,7 @@
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/synchronization/notification.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
@@ -4548,6 +4551,285 @@ TEST_P(ConversationTest, CancelProcessDuringSendMessageAsync) {
   EXPECT_THAT(status, testing::status::StatusIs(absl::StatusCode::kCancelled));
 }
 
+// Expects every call that runs or changes `conversation` to be rejected with
+// FAILED_PRECONDITION because the conversation was cancelled.
+void ExpectCancelledConversationRejectsCalls(Conversation& conversation) {
+  Message user_message = {{"role", "user"}, {"content", "How are you?"}};
+  EXPECT_THAT(conversation.SendMessage(user_message),
+              testing::status::StatusIs(absl::StatusCode::kFailedPrecondition));
+  bool callback_called = false;
+  EXPECT_THAT(
+      conversation.SendMessageAsync(
+          user_message,
+          [&](absl::StatusOr<Message> message) { callback_called = true; }),
+      testing::status::StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_FALSE(callback_called);
+  EXPECT_THAT(conversation.RunTextScoring({"I am good."}),
+              testing::status::StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(conversation.RunTextScoringAsync(
+                  {"I am good."},
+                  [&](absl::StatusOr<Responses>) { callback_called = true; }),
+              testing::status::StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_FALSE(callback_called);
+  EXPECT_THAT(conversation.Clone(),
+              testing::status::StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST_P(ConversationTest, CancelProcessWhileIdleIsIgnored) {
+  auto mock_session = CreateMockSession();
+  MockSession* mock_session_ptr = mock_session.get();
+  ASSERT_OK_AND_ASSIGN(MockConversation mock_conversation,
+                       CreateMockConversation(std::move(mock_session)));
+  Conversation& conversation = *mock_conversation.conversation;
+
+  // No message is in progress, so the cancel does nothing.
+  EXPECT_CALL(*mock_session_ptr, CancelProcess()).Times(0);
+  conversation.CancelProcess();
+
+  // The conversation stays usable.
+  absl::AnyInvocable<void(absl::StatusOr<Responses>)> stored_callback;
+  EXPECT_CALL(*mock_session_ptr, RunPrefillAsync(testing::_, testing::_))
+      .WillOnce([&](const std::vector<InputData>& contents,
+                    absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                        user_callback) {
+        stored_callback = std::move(user_callback);
+        return nullptr;
+      });
+  EXPECT_OK(conversation.SendMessageAsync(
+      {{"role", "user"}, {"content", "How are you?"}},
+      [](absl::StatusOr<Message> message) {}));
+  EXPECT_TRUE(stored_callback != nullptr);
+  EXPECT_THAT(conversation.GetHistory(), testing::SizeIs(1));
+}
+
+TEST_P(ConversationTest, CancelProcessDuringRefillAfterEndOfTurnInterruptsIt) {
+  ASSERT_OK_AND_ASSIGN(auto harness,
+                       CreateRefillHarness(/*wait_for_refill=*/false));
+  int end_of_turn_count = 0;
+  ASSERT_OK(harness->conversation->SendMessageAsync(
+      {{"role", "user"}, {"content", "Hi"}},
+      [&](absl::StatusOr<Message> message) {
+        ASSERT_OK(message);
+        if (IsEndOfTurnMessage(*message)) {
+          ++end_of_turn_count;
+        }
+      }));
+  // The end-of-turn message is delivered while the KV-cache refill still runs,
+  // so the conversation is still running.
+  ASSERT_EQ(end_of_turn_count, 1);
+  ASSERT_TRUE(harness->refill_callback != nullptr);
+
+  harness->conversation->CancelProcess();
+  harness->refill_callback(Responses(TaskState::kCancelled));
+
+  ExpectCancelledConversationRejectsCalls(*harness->conversation);
+}
+
+TEST_P(ConversationTest, CancelProcessAfterRefillIsIgnored) {
+  ASSERT_OK_AND_ASSIGN(auto harness,
+                       CreateRefillHarness(/*wait_for_refill=*/false));
+  ASSERT_OK(harness->conversation->SendMessageAsync(
+      {{"role", "user"}, {"content", "Hi"}},
+      [](absl::StatusOr<Message> message) { ASSERT_OK(message); }));
+  ASSERT_TRUE(harness->refill_callback != nullptr);
+  harness->refill_callback(Responses(TaskState::kDone));
+
+  // The turn and its refill are done, so the cancel does nothing.
+  harness->conversation->CancelProcess();
+  EXPECT_THAT(harness->conversation->GetHistory(), testing::SizeIs(2));
+  // Calls are not rejected for being cancelled: scoring reaches the mock
+  // session (whose Clone() has no expectation and fails with UNKNOWN).
+  EXPECT_THAT(harness->conversation->RunTextScoring({"Hello"}),
+              testing::status::StatusIs(absl::StatusCode::kUnknown));
+}
+
+TEST_P(ConversationTest,
+       SendMessageInterruptedByCancelProcessFailsWithCancelled) {
+  auto mock_session = CreateMockSession();
+  MockSession* mock_session_ptr = mock_session.get();
+  ASSERT_OK_AND_ASSIGN(MockConversation mock_conversation,
+                       CreateMockConversation(std::move(mock_session)));
+  Conversation& conversation = *mock_conversation.conversation;
+
+  absl::AnyInvocable<void(absl::StatusOr<Responses>)> stored_callback;
+  EXPECT_CALL(*mock_session_ptr, RunPrefillAsync(testing::_, testing::_))
+      .WillOnce([&](const std::vector<InputData>& contents,
+                    absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                        user_callback) {
+        stored_callback = std::move(user_callback);
+        return nullptr;
+      });
+  // Cancel while SendMessage waits for the turn: the session ends the
+  // in-flight prefill in a cancelled state.
+  EXPECT_CALL(*mock_session_ptr, CancelProcess()).WillOnce([&]() {
+    if (stored_callback) {
+      stored_callback(Responses(TaskState::kCancelled));
+    }
+  });
+  EXPECT_CALL(*mock_session_ptr, WaitUntilDone())
+      .WillOnce([&]() {
+        conversation.CancelProcess();
+        return absl::OkStatus();
+      })
+      .WillRepeatedly(Return(absl::OkStatus()));
+
+  EXPECT_THAT(
+      conversation.SendMessage({{"role", "user"}, {"content", "How are you?"}}),
+      testing::status::StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_THAT(conversation.GetHistory(), testing::IsEmpty());
+
+  ExpectCancelledConversationRejectsCalls(conversation);
+}
+
+TEST_P(ConversationTest,
+       CallsAfterCancelProcessDuringSendMessageAsyncFailWithPrecondition) {
+  auto mock_session = CreateMockSession();
+  MockSession* mock_session_ptr = mock_session.get();
+  ASSERT_OK_AND_ASSIGN(MockConversation mock_conversation,
+                       CreateMockConversation(std::move(mock_session)));
+  Conversation& conversation = *mock_conversation.conversation;
+
+  absl::AnyInvocable<void(absl::StatusOr<Responses>)> stored_callback;
+  EXPECT_CALL(*mock_session_ptr, RunPrefillAsync(testing::_, testing::_))
+      .WillOnce([&](const std::vector<InputData>& contents,
+                    absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                        user_callback) {
+        stored_callback = std::move(user_callback);
+        return nullptr;
+      });
+  EXPECT_CALL(*mock_session_ptr, CancelProcess()).WillOnce([&]() {
+    if (stored_callback) {
+      stored_callback(Responses(TaskState::kCancelled));
+    }
+  });
+
+  absl::Status status;
+  absl::Notification done;
+  ASSERT_OK(conversation.SendMessageAsync(
+      {{"role", "user"}, {"content", "How are you?"}},
+      [&](absl::StatusOr<Message> message) {
+        if (!message.ok()) {
+          status = message.status();
+          done.Notify();
+        }
+      }));
+  conversation.CancelProcess();
+  ASSERT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  // The in-flight message ends with CANCELLED; later calls are rejected.
+  EXPECT_THAT(status, testing::status::StatusIs(absl::StatusCode::kCancelled));
+
+  ExpectCancelledConversationRejectsCalls(conversation);
+}
+
+TEST_P(ConversationTest,
+       CancelProcessAfterPrefillEndsInFlightMessageWithCancelled) {
+  auto mock_session = CreateMockSession();
+  MockSession* mock_session_ptr = mock_session.get();
+  ASSERT_OK_AND_ASSIGN(MockConversation mock_conversation,
+                       CreateMockConversation(std::move(mock_session)));
+  Conversation& conversation = *mock_conversation.conversation;
+
+  absl::AnyInvocable<void(absl::StatusOr<Responses>)> stored_callback;
+  EXPECT_CALL(*mock_session_ptr, RunPrefillAsync(testing::_, testing::_))
+      .WillOnce([&](const std::vector<InputData>& contents,
+                    absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                        user_callback) {
+        stored_callback = std::move(user_callback);
+        return nullptr;
+      });
+  // The prefill finished after the cancellation, so the conversation ends the
+  // turn instead of starting the decode.
+  EXPECT_CALL(*mock_session_ptr, RunDecodeAsync(testing::_, testing::_))
+      .Times(0);
+  EXPECT_CALL(*mock_session_ptr, CancelProcess());
+
+  absl::Status status;
+  absl::Notification done;
+  ASSERT_OK(conversation.SendMessageAsync(
+      {{"role", "user"}, {"content", "How are you?"}},
+      [&](absl::StatusOr<Message> message) {
+        if (!message.ok()) {
+          status = message.status();
+          done.Notify();
+        }
+      }));
+  conversation.CancelProcess();
+  ASSERT_TRUE(stored_callback != nullptr);
+  stored_callback(Responses(TaskState::kDone));
+
+  ASSERT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_THAT(status, testing::status::StatusIs(absl::StatusCode::kCancelled));
+}
+
+TEST_P(ConversationTest, CancelProcessWhileSchedulingCancelsTheScheduledTask) {
+  auto mock_session = CreateMockSession();
+  MockSession* mock_session_ptr = mock_session.get();
+  ASSERT_OK_AND_ASSIGN(MockConversation mock_conversation,
+                       CreateMockConversation(std::move(mock_session)));
+  Conversation& conversation = *mock_conversation.conversation;
+
+  // The cancel lands while the prefill is being scheduled, before the session
+  // has a task to cancel, so the conversation cancels the scheduled task.
+  absl::AnyInvocable<void(absl::StatusOr<Responses>)> stored_callback;
+  EXPECT_CALL(*mock_session_ptr, RunPrefillAsync(testing::_, testing::_))
+      .WillOnce([&](const std::vector<InputData>& contents,
+                    absl::AnyInvocable<void(absl::StatusOr<Responses>)>
+                        user_callback) {
+        stored_callback = std::move(user_callback);
+        conversation.CancelProcess();
+        auto task_controller = std::make_unique<MockTaskController>();
+        EXPECT_CALL(*task_controller, Cancel())
+            .WillOnce(Return(absl::OkStatus()));
+        return task_controller;
+      });
+
+  absl::Status status;
+  absl::Notification done;
+  ASSERT_OK(conversation.SendMessageAsync(
+      {{"role", "user"}, {"content", "How are you?"}},
+      [&](absl::StatusOr<Message> message) {
+        if (!message.ok()) {
+          status = message.status();
+          done.Notify();
+        }
+      }));
+  // The cancelled task ends as such.
+  ASSERT_TRUE(stored_callback != nullptr);
+  stored_callback(Responses(TaskState::kCancelled));
+  ASSERT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_THAT(status, testing::status::StatusIs(absl::StatusCode::kCancelled));
+  ExpectCancelledConversationRejectsCalls(conversation);
+}
+
+TEST_P(ConversationTest,
+       CancelProcessWhileSchedulingRejectedByTheSessionIsCancelled) {
+  auto mock_session = CreateMockSession();
+  MockSession* mock_session_ptr = mock_session.get();
+  ASSERT_OK_AND_ASSIGN(MockConversation mock_conversation,
+                       CreateMockConversation(std::move(mock_session)));
+  Conversation& conversation = *mock_conversation.conversation;
+
+  // The cancel interrupts the turn while the session schedules the prefill,
+  // and the session rejects the prefill because it was cancelled.
+  EXPECT_CALL(*mock_session_ptr, RunPrefillAsync(testing::_, testing::_))
+      .WillOnce(
+          [&](const std::vector<InputData>& contents,
+              absl::AnyInvocable<void(absl::StatusOr<Responses>)> user_callback)
+              -> absl::StatusOr<
+                  std::unique_ptr<Engine::Session::TaskController>> {
+            conversation.CancelProcess();
+            return absl::FailedPreconditionError("Session was cancelled");
+          });
+
+  EXPECT_THAT(conversation.SendMessageAsync(
+                  {{"role", "user"}, {"content", "How are you?"}},
+                  [](absl::StatusOr<Message> message) {}),
+              testing::status::StatusIs(absl::StatusCode::kCancelled));
+  // The cancelled turn is not part of the history.
+  EXPECT_THAT(conversation.GetHistory(), testing::IsEmpty());
+  ExpectCancelledConversationRejectsCalls(conversation);
+}
+
 TEST_P(ConversationTest, CancelGroupWithRunTextScoringAsync) {
   // Set up mock Session.
   auto mock_session = CreateMockSession();
@@ -4727,6 +5009,113 @@ TEST_P(ConversationCancellationTest, CancelProcessWithBenchmarkInfo) {
 INSTANTIATE_TEST_SUITE_P(ConversationCancellationTest,
                          ConversationCancellationTest, testing::Bool(),
                          testing::PrintToStringParamName());
+
+class ConversationCloneCancellationTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_OK_AND_ASSIGN(auto model_assets,
+                         ModelAssets::Create(GetTestdataPath(kTestLlmPath)));
+    ASSERT_OK_AND_ASSIGN(auto engine_settings, EngineSettings::CreateDefault(
+                                                   model_assets, Backend::CPU));
+    engine_settings.GetMutableMainExecutorSettings().SetCacheDir(":nocache");
+    ASSERT_OK_AND_ASSIGN(engine_,
+                         EngineFactory::CreateDefault(engine_settings));
+    ASSERT_OK_AND_ASSIGN(auto config,
+                         ConversationConfig::CreateDefault(*engine_));
+    config_.emplace(std::move(config));
+  }
+
+  // Sends a message to `conversation` and cancels it twice from the callback
+  // of its first chunk. Returns the status that ends the message, after
+  // checking that exactly one callback ended it.
+  absl::Status SendAndCancelFromCallback(Conversation& conversation) {
+    absl::Mutex mutex;
+    absl::Status status;
+    int final_callbacks = 0;
+    bool cancelled = false;
+    absl::Notification done;
+    absl::Status send_status = conversation.SendMessageAsync(
+        user_message_,
+        [&](absl::StatusOr<Message> message) {
+          absl::MutexLock lock(mutex);
+          if (!message.ok() || IsEndOfTurnMessage(*message)) {
+            status = message.status();
+            if (final_callbacks++ == 0) {
+              done.Notify();
+            }
+            return;
+          }
+          if (!cancelled) {
+            cancelled = true;
+            conversation.CancelProcess();
+            conversation.CancelProcess();
+          }
+        },
+        {.max_output_tokens = 128});
+    if (!send_status.ok()) {
+      return send_status;
+    }
+    EXPECT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+    EXPECT_OK(conversation.WaitUntilDone());
+    absl::MutexLock lock(mutex);
+    EXPECT_EQ(final_callbacks, 1);
+    EXPECT_TRUE(cancelled);
+    return status;
+  }
+
+  // Expects `conversation` to answer a short message.
+  void ExpectWorks(Conversation& conversation) {
+    EXPECT_OK(
+        conversation.SendMessage(user_message_, {.max_output_tokens = 4}));
+  }
+
+  // Expects the cancelled `conversation` to reject calls that run it and to
+  // keep answering calls that read its state.
+  void ExpectCancelled(Conversation& conversation) {
+    const size_t history_size = conversation.GetHistory().size();
+    // A late cancel changes nothing.
+    conversation.CancelProcess();
+    ExpectCancelledConversationRejectsCalls(conversation);
+    EXPECT_OK(conversation.GetTokenCount());
+    EXPECT_EQ(conversation.GetHistory().size(), history_size);
+    EXPECT_THAT(conversation.GetBenchmarkInfo(),
+                testing::Not(testing::status::StatusIs(
+                    absl::StatusCode::kFailedPrecondition)));
+  }
+
+  const Message user_message_ = {{"role", "user"}, {"content", "Hello world!"}};
+  std::unique_ptr<Engine> engine_;
+  std::optional<ConversationConfig> config_;
+};
+
+TEST_F(ConversationCloneCancellationTest, CancelOnCloneLeavesSourceUsable) {
+  ASSERT_OK_AND_ASSIGN(auto source, Conversation::Create(*engine_, *config_));
+  ExpectWorks(*source);
+  ASSERT_OK_AND_ASSIGN(auto clone, source->Clone());
+
+  EXPECT_THAT(SendAndCancelFromCallback(*clone),
+              testing::status::StatusIs(absl::StatusCode::kCancelled));
+  ExpectCancelled(*clone);
+
+  // The source and a new clone of it still work.
+  ExpectWorks(*source);
+  ASSERT_OK_AND_ASSIGN(auto new_clone, source->Clone());
+  ExpectWorks(*new_clone);
+}
+
+TEST_F(ConversationCloneCancellationTest,
+       CancelOnSourceLeavesEarlierCloneUsable) {
+  ASSERT_OK_AND_ASSIGN(auto source, Conversation::Create(*engine_, *config_));
+  ExpectWorks(*source);
+  ASSERT_OK_AND_ASSIGN(auto clone, source->Clone());
+
+  EXPECT_THAT(SendAndCancelFromCallback(*source),
+              testing::status::StatusIs(absl::StatusCode::kCancelled));
+  ExpectCancelled(*source);
+
+  // The earlier clone still works.
+  ExpectWorks(*clone);
+}
 
 class MockConstraint : public Constraint {
  public:
@@ -7663,6 +8052,45 @@ TEST_P(ConversationTest,
 
   EXPECT_THAT(Conversation::Create(*mock_engine, conversation_config),
               StatusIs(absl::StatusCode::kDeadlineExceeded));
+}
+
+TEST_P(ConversationTest, RejectsFilePathsWhenDisallowed) {
+  auto mock_session = CreateMockSession();
+  auto mock_engine = CreateMockEngine(std::move(mock_session));
+  EXPECT_CALL(*mock_engine, GetVisionExecutorProperties())
+      .WillRepeatedly(
+          Return(VisionExecutorProperties{.num_tokens_per_image = 256}));
+
+  ASSERT_OK_AND_ASSIGN(auto conversation_config,
+                       ConversationConfig::Builder()
+                           .SetSessionConfig(session_config_)
+                           .SetAllowFilePaths(false)
+                           .SetOverwritePromptTemplate(PromptTemplate(
+                               ReadFile(GetTestdataPath(kGemma3TemplatePath))))
+                           .Build(*mock_engine));
+  ASSERT_OK_AND_ASSIGN(auto conversation,
+                       Conversation::Create(*mock_engine, conversation_config));
+
+  Message path_image_message = {
+      {"role", "user"},
+      {"content",
+       {{{"type", "text"}, {"text", "What is this?"}},
+        {{"type", "image"}, {"path", GetTestdataPath(kTestImageFilePath)}}}}};
+  EXPECT_THAT(conversation->CountTokens({path_image_message}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  const std::string image_bytes = ReadFile(GetTestdataPath(kTestImageFilePath));
+  Message blob_image_message = {
+      {"role", "user"},
+      {"content",
+       {{{"type", "text"}, {"text", "What is this?"}},
+        {{"type", "image"},
+         {"blob", nlohmann::ordered_json::binary(std::vector<uint8_t>(
+                      image_bytes.begin(), image_bytes.end()))}}}}};
+  EXPECT_OK(conversation->CountTokens({blob_image_message}));
+
+  EXPECT_THAT(conversation->SendMessage(path_image_message),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace
