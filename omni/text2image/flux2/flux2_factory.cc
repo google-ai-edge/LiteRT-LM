@@ -24,20 +24,27 @@
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/litert_runner.h"
+#include "omni/base/model_cache.h"
 #include "omni/base/model_resources.h"
 #include "omni/base/model_utils.h"
+#include "omni/base/nvidia_npu.h"
 #include "omni/base/stage.h"
+#include "omni/omni_session.h"
 #include "omni/text2image/flux2/flux2_denoiser_stage.h"
 #include "omni/text2image/flux2/flux2_model_config.h"
 #include "omni/text2image/flux2/flux2_vae_decoder_stage.h"
@@ -52,6 +59,7 @@
 #include "runtime/proto/image_gen_model_type.pb.h"
 #include "runtime/proto/text2image_metadata.pb.h"
 #include "runtime/proto/text2image_session_config.pb.h"
+#include "runtime/util/nvidia_cache_env.h"
 #include "support/tokenizer/tokenizer.h"
 
 namespace litert::omni::text2image {
@@ -120,14 +128,92 @@ absl::Status RegisterCompiledModel(
     ::litert::Environment& env, lm::ModelResources& lm_resources,
     const ModelOptions& options,
     lm::proto::Text2ImageMetadata::TfLiteModelType model_type,
-    absl::string_view resource_name, ModelResources& resources) {
+    absl::string_view resource_name, ModelResources& resources,
+    Flux2GraphCompilerFn* absl_nullable graph_compiler) {
   LITERT_ASSIGN_OR_RETURN(absl::string_view buffer,
                           lm_resources.GetTFLiteModelBuffer(model_type));
-  LITERT_ASSIGN_OR_RETURN(
-      auto compiled,
-      CreateCompiledModelFromBuffer(env, options, buffer, resource_name));
-  return resources.AddCompiledModel(
-      resource_name, std::make_shared<CompiledModel>(std::move(compiled)));
+  const bool is_nvidia =
+      IsNvidiaNpu(options.backend, options.litert_dispatch_lib_dir);
+  auto wrap_nvidia_compile_error = [&](const absl::Status& status) {
+    if (!is_nvidia) {
+      return status;
+    }
+    ABSL_LOG(INFO) << absl::StrFormat(
+        "OMNI_NPU_GRAPH {\"name\":\"%s\",\"fully_accelerated\":false}",
+        resource_name);
+    return absl::Status(
+        status.code(),
+        absl::StrCat("NVIDIA NPU graph '", resource_name,
+                     "' failed to compile: ", status.message(),
+                     options.npu_require_full_acceleration
+                         ? "; pass --npu_allow_cpu_fallback to permit CPU "
+                           "fallback."
+                         : ""));
+  };
+  bool fully_accelerated = false;
+  std::optional<CompiledModel> compiled_model;
+  auto compile_graph = [&]() -> absl::Status {
+    if (graph_compiler != nullptr) {
+      absl::StatusOr<bool> compiled_or =
+          (*graph_compiler)(env, options, buffer, resource_name, resources);
+      if (!compiled_or.ok()) {
+        return wrap_nvidia_compile_error(compiled_or.status());
+      }
+      fully_accelerated = *compiled_or;
+      return absl::OkStatus();
+    }
+    absl::StatusOr<CompiledModel> compiled_or =
+        CreateCompiledModelFromBuffer(env, options, buffer, resource_name);
+    if (!compiled_or.ok()) {
+      return wrap_nvidia_compile_error(compiled_or.status());
+    }
+    compiled_model.emplace(std::move(*compiled_or));
+    return absl::OkStatus();
+  };
+  if (is_nvidia) {
+    // Serialize NVIDIA graph compilation with other LiteRT-LM / Omni NVIDIA
+    // env helpers via `lm::NvidiaEnvMutex()`. Construct
+    // `partition_policy_guard` AFTER `env_lock` so the guard restores the env
+    // var before unlocking.
+    absl::MutexLock env_lock(lm::NvidiaEnvMutex());
+    ScopedEnvVar partition_policy_guard = ScopedEnvVar::CreateWhileHoldingLock(
+        kNvidiaPartitionPolicyEnvVar, kNvidiaPartitionPolicyDiffusion);
+    ABSL_RETURN_IF_ERROR(compile_graph());
+  } else {
+    ABSL_RETURN_IF_ERROR(compile_graph());
+  }
+  if (is_nvidia && compiled_model.has_value()) {
+    auto accel = compiled_model->IsNonCpuFullyAccelerated();
+    if (!accel.HasValue()) {
+      if (options.npu_require_full_acceleration) {
+        return wrap_nvidia_compile_error(absl::InternalError(absl::StrCat(
+            "Failed to query acceleration status: ", accel.Error().Message())));
+      }
+      ABSL_LOG(WARNING) << "Failed to query NVIDIA NPU acceleration status "
+                           "for graph '"
+                        << resource_name << "': " << accel.Error().Message();
+      fully_accelerated = false;
+    } else {
+      fully_accelerated = *accel;
+    }
+  }
+  if (is_nvidia) {
+    ABSL_LOG(INFO) << absl::StrFormat(
+        "OMNI_NPU_GRAPH {\"name\":\"%s\",\"fully_accelerated\":%s}",
+        resource_name, fully_accelerated ? "true" : "false");
+    if (options.npu_require_full_acceleration && !fully_accelerated) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "NVIDIA NPU graph '", resource_name,
+          "' is not fully accelerated; pass --npu_allow_cpu_fallback to permit "
+          "CPU fallback."));
+    }
+  }
+  if (compiled_model.has_value()) {
+    ABSL_RETURN_IF_ERROR(resources.AddCompiledModel(
+        resource_name,
+        std::make_shared<CompiledModel>(std::move(*compiled_model))));
+  }
+  return absl::OkStatus();
 }
 
 absl::Status CreateKleinComponents(
@@ -236,10 +322,25 @@ absl::Status CreateKleinComponents(
   dit_runners.final_stage =
       std::make_unique<LiteRtRunnerImpl>(final_model.get());
 
+  constexpr absl::string_view kSharedJointABufferKey =
+      "flux2_dit_single_0_joint_a";
+  auto shared_joint_a = resources.GetSharedBuffer(kSharedJointABufferKey);
+  if (!shared_joint_a.ok() && !absl::IsNotFound(shared_joint_a.status())) {
+    return shared_joint_a.status();
+  }
   ABSL_ASSIGN_OR_RETURN(
       auto denoiser,
-      KleinDenoiserStage::Create(text_encoder.get(), config,
-                                 std::move(dit_runners), dit_indices));
+      KleinDenoiserStage::Create(
+          text_encoder.get(), config, std::move(dit_runners), dit_indices,
+          resources.environment().get(),
+          shared_joint_a.ok() ? &*shared_joint_a : nullptr));
+  if (absl::IsNotFound(shared_joint_a.status())) {
+    if (std::optional<TensorBuffer> anchor = denoiser->DuplicateJointAAnchor();
+        anchor.has_value()) {
+      ABSL_RETURN_IF_ERROR(
+          resources.SetSharedBuffer(kSharedJointABufferKey, std::move(*anchor)));
+    }
+  }
 
   ABSL_ASSIGN_OR_RETURN(std::shared_ptr<CompiledModel> vae_model,
                         resources.GetCompiledModel("flux2_vae"));
@@ -359,21 +460,14 @@ absl::StatusOr<Flux2ResolvedGpuPrecisions> ResolveFlux2GpuPrecisions(
   };
 }
 
-}  // namespace
-
-absl::StatusOr<Flux2ResolvedGpuPrecisions> ResolveFlux2GpuPrecisionsForTesting(
-    const Flux2ModelConfig& config,
-    const lm::proto::Text2ImageMetadata* absl_nullable embedded_metadata) {
-  return ResolveFlux2GpuPrecisions(config, embedded_metadata);
-}
-
-absl::Status InitFlux2Resources(Flux2ModelConfig& config,
-                                absl::string_view model_folder,
-                                absl::string_view cache_dir,
-                                lm::Backend backend, int num_threads,
-                                ::litert::Environment& env,
-                                ModelResources& resources,
-                                bool use_embedded_precision_defaults) {
+absl::Status InitFlux2ResourcesImpl(
+    Flux2ModelConfig& config, absl::string_view model_folder,
+    absl::string_view cache_dir, lm::Backend backend, int num_threads,
+    ::litert::Environment& env, ModelResources& resources,
+    bool use_embedded_precision_defaults,
+    absl::string_view litert_dispatch_lib_dir, bool npu_allow_cpu_fallback,
+    Flux2GraphCompilerFn* absl_nullable graph_compiler,
+    const MessageLite* absl_nullable session_config) {
   if (!resources.HasLmModelResources()) {
     return absl::NotFoundError(
         absl::StrCat("No .litertlm model container found in: ", model_folder));
@@ -395,6 +489,7 @@ absl::Status InitFlux2Resources(Flux2ModelConfig& config,
       PopulateFlux2ArchConfigFromProto(model_type.flux2_klein(), config);
     }
   }
+  ABSL_RETURN_IF_ERROR(ValidateFlux2SessionImageSize(config, session_config));
   if (!config.is_klein &&
       lm_resources
           ->GetTFLiteModelBuffer(lm::proto::Text2ImageMetadata::
@@ -406,21 +501,45 @@ absl::Status InitFlux2Resources(Flux2ModelConfig& config,
   const lm::Backend textenc_backend = config.textenc_backend.value_or(backend);
   const lm::Backend dit_backend = config.dit_backend.value_or(backend);
   const lm::Backend vae_backend = config.vae_backend.value_or(backend);
+  const bool uses_nvidia_npu =
+      IsNvidiaNpu(textenc_backend, litert_dispatch_lib_dir) ||
+      IsNvidiaNpu(dit_backend, litert_dispatch_lib_dir) ||
+      IsNvidiaNpu(vae_backend, litert_dispatch_lib_dir);
+  if (uses_nvidia_npu) {
+    const std::string resolved_litertlm = ResolveLitertLmPath(model_folder);
+    const absl::string_view cache_model_path =
+        resolved_litertlm.empty() ? model_folder
+                                  : absl::string_view(resolved_litertlm);
+    ABSL_ASSIGN_OR_RETURN(
+        const ModelCacheConfig resolved_cache,
+        ResolveModelCache("flux2", cache_model_path, cache_dir));
+    if (resolved_cache.dir.empty()) {
+      return absl::InvalidArgumentError(
+          "FLUX.2 on NVIDIA NPU requires a writable cache directory so "
+          "TensorRT-RTX engines are cached on disk instead of being recompiled "
+          "and embedded in memory on every run; pass a writable --cache_dir "
+          "(not --cache_dir=:nocache).");
+    }
+  }
+
   ABSL_ASSIGN_OR_RETURN(
       const Flux2ResolvedGpuPrecisions precisions,
       ResolveFlux2GpuPrecisions(
           config,
           use_embedded_precision_defaults ? embedded_metadata : nullptr));
 
-  ModelOptions textenc_options =
-      MakeModelOptions(model_folder, cache_dir, textenc_backend, num_threads,
-                       /*force_fp32_on_gpu=*/false, precisions.textenc);
-  ModelOptions dit_options =
-      MakeModelOptions(model_folder, cache_dir, dit_backend, num_threads,
-                       /*force_fp32_on_gpu=*/false, precisions.dit);
-  ModelOptions vae_options =
-      MakeModelOptions(model_folder, cache_dir, vae_backend, num_threads,
-                       /*force_fp32_on_gpu=*/false, precisions.vae);
+  ModelOptions textenc_options = MakeModelOptions(
+      model_folder, cache_dir, textenc_backend, num_threads,
+      /*force_fp32_on_gpu=*/false, precisions.textenc, litert_dispatch_lib_dir);
+  textenc_options.npu_require_full_acceleration = !npu_allow_cpu_fallback;
+  ModelOptions dit_options = MakeModelOptions(
+      model_folder, cache_dir, dit_backend, num_threads,
+      /*force_fp32_on_gpu=*/false, precisions.dit, litert_dispatch_lib_dir);
+  dit_options.npu_require_full_acceleration = !npu_allow_cpu_fallback;
+  ModelOptions vae_options = MakeModelOptions(
+      model_folder, cache_dir, vae_backend, num_threads,
+      /*force_fp32_on_gpu=*/false, precisions.vae, litert_dispatch_lib_dir);
+  vae_options.npu_require_full_acceleration = !npu_allow_cpu_fallback;
 
   if (config.is_klein) {
     ABSL_RETURN_IF_ERROR(
@@ -429,46 +548,115 @@ absl::Status InitFlux2Resources(Flux2ModelConfig& config,
     for (size_t i = 0; i < kTextEncTypes.size(); ++i) {
       ABSL_RETURN_IF_ERROR(RegisterCompiledModel(
           env, *lm_resources, textenc_options, kTextEncTypes[i],
-          absl::StrCat("flux2_textenc_", i), resources));
+          absl::StrCat("flux2_textenc_", i), resources, graph_compiler));
     }
 
     ABSL_RETURN_IF_ERROR(RegisterCompiledModel(
         env, *lm_resources, dit_options,
         lm::proto::Text2ImageMetadata::TF_LITE_DIFFUSION_TRANSFORMER_INITIAL,
-        "flux2_dit_initial", resources));
+        "flux2_dit_initial", resources, graph_compiler));
 
     for (size_t i = 0; i < kDoubleBlockTypes.size(); ++i) {
       ABSL_RETURN_IF_ERROR(RegisterCompiledModel(
           env, *lm_resources, dit_options, kDoubleBlockTypes[i],
-          absl::StrCat("flux2_dit_double_", i), resources));
+          absl::StrCat("flux2_dit_double_", i), resources, graph_compiler));
     }
 
     for (size_t i = 0; i < kSingleBlockTypes.size(); ++i) {
       ABSL_RETURN_IF_ERROR(RegisterCompiledModel(
           env, *lm_resources, dit_options, kSingleBlockTypes[i],
-          absl::StrCat("flux2_dit_single_", i), resources));
+          absl::StrCat("flux2_dit_single_", i), resources, graph_compiler));
     }
 
     ABSL_RETURN_IF_ERROR(RegisterCompiledModel(
         env, *lm_resources, dit_options,
         lm::proto::Text2ImageMetadata::TF_LITE_DIFFUSION_TRANSFORMER_FINAL,
-        "flux2_dit_final", resources));
+        "flux2_dit_final", resources, graph_compiler));
   } else {
     ABSL_RETURN_IF_ERROR(RegisterCompiledModel(
         env, *lm_resources, textenc_options,
         lm::proto::Text2ImageMetadata::TF_LITE_TEXT_ENCODER, "flux2_textenc",
-        resources));
+        resources, graph_compiler));
     ABSL_RETURN_IF_ERROR(RegisterCompiledModel(
         env, *lm_resources, dit_options,
         lm::proto::Text2ImageMetadata::TF_LITE_IMAGE_DENOISER, "flux2_dit",
-        resources));
+        resources, graph_compiler));
   }
 
   ABSL_RETURN_IF_ERROR(RegisterCompiledModel(
       env, *lm_resources, vae_options,
       lm::proto::Text2ImageMetadata::TF_LITE_IMAGE_DECODER, "flux2_vae",
-      resources));
+      resources, graph_compiler));
   return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::StatusOr<Flux2ResolvedGpuPrecisions> ResolveFlux2GpuPrecisionsForTesting(
+    const Flux2ModelConfig& config,
+    const lm::proto::Text2ImageMetadata* absl_nullable embedded_metadata) {
+  return ResolveFlux2GpuPrecisions(config, embedded_metadata);
+}
+
+absl::Status ValidateFlux2SessionImageSize(
+    const Flux2ModelConfig& config,
+    const MessageLite* absl_nullable session_config) {
+  if (session_config == nullptr) {
+    return absl::OkStatus();
+  }
+  lm::proto::Text2ImageSessionConfig parsed;
+  if (session_config->GetTypeName() != parsed.GetTypeName()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Expected Text2ImageSessionConfig for FLUX.2 session_config, got '",
+        session_config->GetTypeName(), "'."));
+  }
+  parsed.CheckTypeAndMergeFrom(*session_config);
+  const int width = parsed.width();
+  const int height = parsed.height();
+  if (width == 0 && height == 0) {
+    return absl::OkStatus();
+  }
+  if (width <= 0 || height <= 0 || width != height) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "FLUX.2 requires square image dimensions matching bundle static "
+        "img_size %dx%d, got %dx%d.",
+        config.img_size, config.img_size, width, height));
+  }
+  if (width != config.img_size) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Requested --img_size %dx%d does not match FLUX.2 bundle static "
+        "img_size %dx%d (pass --img_size=0 or --img_size=%d).",
+        width, height, config.img_size, config.img_size, config.img_size));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status InitFlux2Resources(
+    Flux2ModelConfig& config, absl::string_view model_folder,
+    absl::string_view cache_dir, lm::Backend backend, int num_threads,
+    ::litert::Environment& env, ModelResources& resources,
+    bool use_embedded_precision_defaults,
+    absl::string_view litert_dispatch_lib_dir, bool npu_allow_cpu_fallback,
+    const MessageLite* absl_nullable session_config) {
+  return InitFlux2ResourcesImpl(config, model_folder, cache_dir, backend,
+                                num_threads, env, resources,
+                                use_embedded_precision_defaults,
+                                litert_dispatch_lib_dir, npu_allow_cpu_fallback,
+                                /*graph_compiler=*/nullptr, session_config);
+}
+
+absl::Status InitFlux2ResourcesForTesting(
+    Flux2ModelConfig& config, absl::string_view model_folder,
+    absl::string_view cache_dir, lm::Backend backend, int num_threads,
+    ::litert::Environment& env, ModelResources& resources,
+    bool use_embedded_precision_defaults,
+    absl::string_view litert_dispatch_lib_dir, bool npu_allow_cpu_fallback,
+    Flux2GraphCompilerFn graph_compiler,
+    const MessageLite* absl_nullable session_config) {
+  return InitFlux2ResourcesImpl(
+      config, model_folder, cache_dir, backend, num_threads, env, resources,
+      use_embedded_precision_defaults, litert_dispatch_lib_dir,
+      npu_allow_cpu_fallback, &graph_compiler, session_config);
 }
 
 absl::Status CreateFlux2Components(
