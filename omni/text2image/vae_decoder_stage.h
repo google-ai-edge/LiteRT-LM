@@ -44,6 +44,8 @@ class VaeDecoderStage : public ImageDecoder {
     int image_height = 0;
     size_t expected_latent_elements = 0;
     std::string stage_name = "VaeDecoderStage";
+    std::string stage_dump_resource_name;
+    std::vector<std::string> stage_dump_output_names;
   };
 
   // Transforms denoised packed latents into a planar NCHW float buffer of

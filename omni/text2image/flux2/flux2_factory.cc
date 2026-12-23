@@ -216,6 +216,20 @@ absl::Status RegisterCompiledModel(
   return absl::OkStatus();
 }
 
+std::vector<std::string> GetSignatureOutputNameList(
+    const CompiledModel& model) {
+  std::vector<std::string> out;
+  auto names = model.GetSignatureOutputNames();
+  if (!names.HasValue()) {
+    return out;
+  }
+  out.reserve(names->size());
+  for (const auto& name : *names) {
+    out.emplace_back(name.data(), name.size());
+  }
+  return out;
+}
+
 absl::Status CreateKleinComponents(
     const Flux2ModelConfig& config, lm::ModelResources& lm_resources,
     std::unique_ptr<PromptSource> absl_nonnull prompt_source,
@@ -247,6 +261,8 @@ absl::Status CreateKleinComponents(
     ABSL_ASSIGN_OR_RETURN(
         textenc_config.shard_input_indices[i].sin,
         ResolveSignatureArgInputIndex(*shard_model, 3, "sin"));
+    textenc_config.shard_output_names[i] =
+        GetSignatureOutputNameList(*shard_model);
     textenc_runners[i] = std::make_unique<LiteRtRunnerImpl>(shard_model.get());
   }
   ABSL_ASSIGN_OR_RETURN(
@@ -257,6 +273,7 @@ absl::Status CreateKleinComponents(
 
   KleinDenoiserStage::Runners dit_runners;
   KleinDenoiserStage::InputIndices dit_indices;
+  KleinDenoiserStage::OutputNames dit_output_names;
 
   ABSL_ASSIGN_OR_RETURN(std::shared_ptr<CompiledModel> initial_model,
                         resources.GetCompiledModel("flux2_dit_initial"));
@@ -268,6 +285,7 @@ absl::Status CreateKleinComponents(
       ResolveSignatureArgInputIndex(*initial_model, 1, "enc"));
   ABSL_ASSIGN_OR_RETURN(dit_indices.initial.t,
                         ResolveSignatureArgInputIndex(*initial_model, 2, "t"));
+  dit_output_names.initial = GetSignatureOutputNameList(*initial_model);
   dit_runners.initial =
       std::make_unique<LiteRtRunnerImpl>(initial_model.get());
 
@@ -290,6 +308,7 @@ absl::Status CreateKleinComponents(
     ABSL_ASSIGN_OR_RETURN(
         dit_indices.double_blocks[i].mod_txt,
         ResolveSignatureArgInputIndex(*dbl_model, 5, "mod_txt"));
+    dit_output_names.double_blocks[i] = GetSignatureOutputNameList(*dbl_model);
     dit_runners.double_blocks[i] =
         std::make_unique<LiteRtRunnerImpl>(dbl_model.get());
   }
@@ -308,6 +327,7 @@ absl::Status CreateKleinComponents(
     ABSL_ASSIGN_OR_RETURN(
         dit_indices.single_blocks[i].mod_single,
         ResolveSignatureArgInputIndex(*sgl_model, 3, "mod_single"));
+    dit_output_names.single_blocks[i] = GetSignatureOutputNameList(*sgl_model);
     dit_runners.single_blocks[i] =
         std::make_unique<LiteRtRunnerImpl>(sgl_model.get());
   }
@@ -319,6 +339,7 @@ absl::Status CreateKleinComponents(
       ResolveSignatureArgInputIndex(*final_model, 0, "joint"));
   ABSL_ASSIGN_OR_RETURN(dit_indices.final_stage.temb,
                         ResolveSignatureArgInputIndex(*final_model, 1, "temb"));
+  dit_output_names.final_stage = GetSignatureOutputNameList(*final_model);
   dit_runners.final_stage =
       std::make_unique<LiteRtRunnerImpl>(final_model.get());
 
@@ -332,7 +353,7 @@ absl::Status CreateKleinComponents(
       auto denoiser,
       KleinDenoiserStage::Create(
           text_encoder.get(), config, std::move(dit_runners), dit_indices,
-          resources.environment().get(),
+          resources.environment().get(), std::move(dit_output_names),
           shared_joint_a.ok() ? &*shared_joint_a : nullptr));
   if (absl::IsNotFound(shared_joint_a.status())) {
     if (std::optional<TensorBuffer> anchor = denoiser->DuplicateJointAAnchor();
@@ -348,7 +369,8 @@ absl::Status CreateKleinComponents(
       auto vae_decoder,
       Flux2VaeDecoderStage::Create(
           denoiser.get(), config,
-          std::make_unique<LiteRtRunnerImpl>(vae_model.get())));
+          std::make_unique<LiteRtRunnerImpl>(vae_model.get()),
+          GetSignatureOutputNameList(*vae_model)));
 
   *output_stage = vae_decoder.get();
   stages.push_back(std::move(prompt_source));
@@ -369,6 +391,9 @@ absl::Status CreateBonsaiComponents(
                         resources.GetCompiledModel("flux2_textenc"));
   TextEncoderStage::Config textenc_config;
   textenc_config.seq_len = config.seq_len;
+  textenc_config.stage_dump_resource_name = "flux2_textenc";
+  textenc_config.stage_dump_output_names =
+      GetSignatureOutputNameList(*textenc_model);
   ABSL_ASSIGN_OR_RETURN(
       textenc_config.input_indices.input_ids,
       ResolveSignatureArgInputIndex(*textenc_model, 0, "input_ids"));
@@ -400,7 +425,8 @@ absl::Status CreateBonsaiComponents(
       auto denoiser,
       Flux2DenoiserStage::Create(
           text_encoder.get(), config,
-          std::make_unique<LiteRtRunnerImpl>(dit_model.get()), dit_indices));
+          std::make_unique<LiteRtRunnerImpl>(dit_model.get()), dit_indices,
+          GetSignatureOutputNameList(*dit_model)));
 
   ABSL_ASSIGN_OR_RETURN(std::shared_ptr<CompiledModel> vae_model,
                         resources.GetCompiledModel("flux2_vae"));
@@ -408,7 +434,8 @@ absl::Status CreateBonsaiComponents(
       auto vae_decoder,
       Flux2VaeDecoderStage::Create(
           denoiser.get(), config,
-          std::make_unique<LiteRtRunnerImpl>(vae_model.get())));
+          std::make_unique<LiteRtRunnerImpl>(vae_model.get()),
+          GetSignatureOutputNameList(*vae_model)));
 
   *output_stage = vae_decoder.get();
   // The first stage must be `PromptSource`.

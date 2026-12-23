@@ -347,5 +347,60 @@ TEST(NpyReaderTest, TransposeNchwLatentToPackedExhaustiveAndIndexPattern) {
   }
 }
 
+TEST(NpyReaderTest, TransposePackedToNchwAndNpyV1WriterRoundTrip) {
+  constexpr int kC = 128;
+  constexpr int kG = 16;
+  constexpr size_t kElems = static_cast<size_t>(kC) * kG * kG;
+  std::vector<float> orig(kElems);
+  for (int p = 0; p < kC; ++p) {
+    for (int i = 0; i < kG; ++i) {
+      for (int j = 0; j < kG; ++j) {
+        orig[(static_cast<size_t>(p) * kG + i) * kG + j] =
+            static_cast<float>(p * 4096 + i * 64 + j);
+      }
+    }
+  }
+  ASSERT_OK_AND_ASSIGN(const std::vector<float> packed,
+                       TransposeNchwLatentToPacked(orig, kC, kG, kG));
+  ASSERT_OK_AND_ASSIGN(const std::vector<float> roundtrip,
+                       TransposePackedLatentToNchw(packed, kC, kG, kG));
+  EXPECT_EQ(roundtrip, orig);
+
+  const std::filesystem::path dir =
+      std::filesystem::path(::testing::TempDir()) / "npy_writer_test";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  const std::filesystem::path out_path = dir / "final_latent.npy";
+  ASSERT_OK(
+      WriteNpyV1Float32File(out_path.string(), {1, kC, kG, kG}, roundtrip));
+
+  // Verify NPY v1.0 magic/version header and bit-exact read-back.
+  {
+    std::ifstream raw_in(out_path, std::ios::binary);
+    ASSERT_TRUE(raw_in.is_open());
+    char preamble[8] = {};
+    raw_in.read(preamble, 8);
+    ASSERT_EQ(std::string(preamble, 6), "\x93NUMPY");
+    EXPECT_EQ(preamble[6], 1);
+    EXPECT_EQ(preamble[7], 0);
+  }
+  ASSERT_OK_AND_ASSIGN(const NpyFloat32Array loaded,
+                       ReadNpyFloat32File(out_path.string()));
+  EXPECT_EQ(loaded.shape, (std::vector<int64_t>{1, kC, kG, kG}));
+  EXPECT_EQ(loaded.data, orig);
+  std::filesystem::remove_all(dir);
+
+  // Overflowing dimensions in TransposePackedLatentToNchw and oversized 64-bit
+  // dimensions in SerializeNpyV1Float32 are rejected before allocation/cast.
+  EXPECT_THAT(TransposePackedLatentToNchw({}, /*channels=*/100000,
+                                          /*grid_h=*/100000, /*grid_w=*/100000),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  constexpr int64_t kDim2Pow32 = int64_t{1} << 32;
+  EXPECT_THAT(SerializeNpyV1Float32({0, kDim2Pow32}, {}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(SerializeNpyV1Float32({kDim2Pow32}, {}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 }  // namespace
 }  // namespace litert::omni

@@ -373,6 +373,7 @@ cc_test(
         "@litert//litert/cc/options:litert_gpu_options",
         "//omni/base:io_types",
         "//omni/base:model_utils",
+        "//omni/utils:npy_reader",
         "//runtime/components:model_resources",
         "//runtime/proto:any2any_session_config_cc_proto",
         "//runtime/proto:speech2text_session_config_cc_proto",

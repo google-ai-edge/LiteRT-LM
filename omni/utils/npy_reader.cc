@@ -641,4 +641,127 @@ absl::StatusOr<std::vector<float>> TransposeNchwLatentToPacked(
   return packed;
 }
 
+absl::StatusOr<std::vector<float>> TransposePackedLatentToNchw(
+    absl::Span<const float> packed, int channels, int grid_h, int grid_w) {
+  if (channels <= 0 || grid_h <= 0 || grid_w <= 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "TransposePackedLatentToNchw dimensions must be positive, got (%d, %d, "
+        "%d).",
+        channels, grid_h, grid_w));
+  }
+  const size_t c_sz = static_cast<size_t>(channels);
+  const size_t h_sz = static_cast<size_t>(grid_h);
+  const size_t w_sz = static_cast<size_t>(grid_w);
+  if (h_sz > kMaxNpyElements / w_sz ||
+      c_sz > kMaxNpyElements / (h_sz * w_sz)) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "TransposePackedLatentToNchw dimensions (%d, %d, %d) exceed maximum "
+        "supported element count (%zu).",
+        channels, grid_h, grid_w, kMaxNpyElements));
+  }
+  const size_t hw = h_sz * w_sz;
+  const size_t expected = c_sz * hw;
+  if (packed.size() != expected) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "TransposePackedLatentToNchw expected %zu elements for (%d, %d, %d), "
+        "got %zu.",
+        expected, channels, grid_h, grid_w, packed.size()));
+  }
+
+  std::vector<float> nchw(expected);
+  for (size_t h = 0; h < h_sz; ++h) {
+    for (size_t w = 0; w < w_sz; ++w) {
+      const size_t token_base = (h * w_sz + w) * c_sz;
+      const size_t spatial_idx = h * w_sz + w;
+      for (size_t c = 0; c < c_sz; ++c) {
+        nchw[c * hw + spatial_idx] = packed[token_base + c];
+      }
+    }
+  }
+  return nchw;
+}
+
+absl::StatusOr<std::string> SerializeNpyV1Float32(
+    absl::Span<const int64_t> shape, absl::Span<const float> data) {
+  ABSL_ASSIGN_OR_RETURN(
+      const size_t expected_elements,
+      CheckedShapeElementCount(shape, "SerializeNpyV1Float32"));
+  if (data.size() != expected_elements) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "SerializeNpyV1Float32: expected %zu elements for shape (%s), got %zu.",
+        expected_elements, absl::StrJoin(shape, ", "), data.size()));
+  }
+
+  std::string shape_str = "(";
+  for (size_t i = 0; i < shape.size(); ++i) {
+    if (i > 0) {
+      shape_str.append(", ");
+    }
+    absl::StrAppend(&shape_str, shape[i]);
+  }
+  if (shape.size() == 1) {
+    shape_str.push_back(',');
+  }
+  shape_str.push_back(')');
+
+  std::string dict = absl::StrCat(
+      "{'descr': '<f4', 'fortran_order': False, 'shape': ", shape_str, ", }");
+  // Pad header so preamble (10 bytes) + dict + '\n' is 64-byte aligned.
+  constexpr size_t kPreambleLen = 10;
+  const size_t unpadded = kPreambleLen + dict.size() + 1;
+  const size_t pad = (64 - (unpadded % 64)) % 64;
+  dict.append(pad, ' ');
+  dict.push_back('\n');
+  if (dict.size() > std::numeric_limits<uint16_t>::max()) {
+    return absl::InvalidArgumentError(
+        "SerializeNpyV1Float32: header exceeds NPY v1.0 65535-byte limit.");
+  }
+
+  const size_t payload_bytes = data.size() * sizeof(float);
+  std::string out;
+  out.reserve(kPreambleLen + dict.size() + payload_bytes);
+  out.append(kNpyMagic.data(), kNpyMagic.size());
+  out.push_back(static_cast<char>(1));
+  out.push_back(static_cast<char>(0));
+  const uint16_t header_len = static_cast<uint16_t>(dict.size());
+  out.push_back(static_cast<char>(header_len & 0xFF));
+  out.push_back(static_cast<char>((header_len >> 8) & 0xFF));
+  out.append(dict);
+
+  const size_t offset = out.size();
+  out.resize(offset + payload_bytes);
+  uint8_t* dst = reinterpret_cast<uint8_t*>(out.data() + offset);
+  for (size_t i = 0; i < data.size(); ++i) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &data[i], sizeof(bits));
+    dst[i * 4 + 0] = static_cast<uint8_t>(bits & 0xFF);
+    dst[i * 4 + 1] = static_cast<uint8_t>((bits >> 8) & 0xFF);
+    dst[i * 4 + 2] = static_cast<uint8_t>((bits >> 16) & 0xFF);
+    dst[i * 4 + 3] = static_cast<uint8_t>((bits >> 24) & 0xFF);
+  }
+  return out;
+}
+
+absl::Status WriteNpyV1Float32File(absl::string_view path,
+                                   absl::Span<const int64_t> shape,
+                                   absl::Span<const float> data) {
+  if (path.empty()) {
+    return absl::InvalidArgumentError("NPY output path must not be empty.");
+  }
+  ABSL_ASSIGN_OR_RETURN(const std::string bytes,
+                        SerializeNpyV1Float32(shape, data));
+  std::ofstream file(std::string(path), std::ios::binary | std::ios::trunc);
+  if (!file.is_open()) {
+    return absl::InternalError(
+        absl::StrCat("Failed to open NPY file for writing: ", path));
+  }
+  file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  file.flush();
+  if (!file.good()) {
+    return absl::InternalError(
+        absl::StrCat("Failed while writing NPY file: ", path));
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace litert::omni

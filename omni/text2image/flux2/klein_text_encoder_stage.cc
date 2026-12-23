@@ -47,6 +47,7 @@
 #include "omni/base/stage.h"
 #include "omni/text2image/flux2/flux2_math.h"
 #include "omni/text2image/prompt_source.h"
+#include "omni/text2image/stage_dump.h"
 #include "omni/text2image/text_encoder_stage.h"
 #include "omni/utils/tensor_utils.h"
 #include "support/tokenizer/tokenizer.h"
@@ -391,6 +392,17 @@ absl::Status KleinTextEncoderStage::ScheduleInternal() {
                                  hidden_dim_));
 
   const auto encode_end = std::chrono::steady_clock::now();
+  std::shared_ptr<StageDumpContext> stage_dump;
+  if (!prompt_req.metadata.stage_dump_dir.empty()) {
+    stage_dump = std::make_shared<StageDumpContext>(
+        prompt_req.metadata.stage_dump_dir,
+        prompt_req.metadata.stage_dump_image_index);
+    for (size_t s = 0; s < 3; ++s) {
+      ABSL_RETURN_IF_ERROR(stage_dump->DumpGraphOutputs(
+          absl::StrCat("flux2_textenc_", s), config_.shard_output_names[s],
+          absl::MakeSpan(shard_output_buffers_[s])));
+    }
+  }
   ImageGenTiming timing;
   timing.text_encode_ms =
       std::chrono::duration<double, std::milli>(encode_end - encode_start)
@@ -402,6 +414,7 @@ absl::Status KleinTextEncoderStage::ScheduleInternal() {
   output.metadata = prompt_req.metadata;
   output.prompt_embeds = std::move(prompt_embeds);
   output.timing = std::move(timing);
+  output.stage_dump = std::move(stage_dump);
   PushOutput(std::move(output));
   return absl::OkStatus();
 }

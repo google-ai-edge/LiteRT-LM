@@ -21,9 +21,30 @@ package(default_visibility = ["//visibility:public"])
 licenses(["notice"])
 
 cc_library(
+    name = "stage_dump",
+    srcs = ["stage_dump.cc"],
+    hdrs = ["stage_dump.h"],
+    deps = [
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_element_type",
+        "@litert//litert/cc:litert_macros",
+        "@litert//litert/cc:litert_ranked_tensor_type",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "//omni/utils:npy_reader",
+    ],
+)
+
+cc_library(
     name = "io_types",
     hdrs = ["io_types.h"],
     deps = [
+        ":stage_dump",
         "//omni/base:io_types",
     ],
 )
@@ -93,6 +114,7 @@ cc_library(
     deps = [
         ":image_decoder",
         ":io_types",
+        ":stage_dump",
         ":text2image_math",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/cleanup",
@@ -160,6 +182,7 @@ cc_library(
     hdrs = ["text_encoder_stage.h"],
     deps = [
         ":prompt_source",
+        ":stage_dump",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/log:absl_check",
@@ -217,6 +240,7 @@ cc_library(
     hdrs = ["text2image_session.h"],
     deps = [
         ":prompt_source",
+        ":stage_dump",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/functional:any_invocable",

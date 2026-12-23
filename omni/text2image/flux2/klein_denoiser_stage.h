@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
@@ -67,6 +68,14 @@ struct KleinDenoiserInputIndices {
   Final final_stage;
 };
 
+// Optional signature output tensor names per subgraph for `--stage_dump_dir`.
+struct KleinDenoiserOutputNames {
+  std::vector<std::string> initial;
+  std::array<std::vector<std::string>, 2> double_blocks = {};
+  std::array<std::vector<std::string>, 4> single_blocks = {};
+  std::vector<std::string> final_stage;
+};
+
 // Stage 2 for sharded FLUX.2-klein models:
 // Orchestrates the 8 DiT subgraphs (`dit_initial`, `dit_double_block_0..1`,
 // `dit_single_block_0..3`, `dit_final`) across the FlowMatch Euler integration
@@ -75,6 +84,7 @@ class KleinDenoiserStage
     : public SingleThreadedStageWithDeque<DenoisedLatents> {
  public:
   using InputIndices = KleinDenoiserInputIndices;
+  using OutputNames = KleinDenoiserOutputNames;
 
   struct Runners {
     std::unique_ptr<LiteRtRunner> initial;
@@ -88,6 +98,7 @@ class KleinDenoiserStage
       const Flux2ModelConfig& config, Runners runners,
       InputIndices input_indices = {},
       const Environment* absl_nullable env = nullptr,
+      OutputNames output_names = {},
       const TensorBuffer* absl_nullable shared_joint_a = nullptr);
 
   // Test-only factory that allows overriding the device-resident buffer type
@@ -97,6 +108,7 @@ class KleinDenoiserStage
       const Flux2ModelConfig& config, Runners runners,
       InputIndices input_indices, const Environment* absl_nullable env,
       LiteRtTensorBufferType device_resident_buffer_type,
+      OutputNames output_names = {},
       const TensorBuffer* absl_nullable shared_joint_a = nullptr);
 
   // Returns a duplicate handle to the backing `joint_a` allocation when
@@ -145,7 +157,8 @@ class KleinDenoiserStage
                      Flux2ModelConfig config, Runners runners,
                      InputIndices input_indices, Buffers buffers,
                      int dit_hidden_dim, bool initial_outputs_temb,
-                     DeviceResidentLinks device_links);
+                     DeviceResidentLinks device_links,
+                     OutputNames output_names);
 
   Stage<TextEncoderOutput>& text_encoder_;
   const Flux2ModelConfig config_;
@@ -158,6 +171,7 @@ class KleinDenoiserStage
   const int dit_hidden_dim_;
   const bool initial_outputs_temb_;
   const DeviceResidentLinks device_links_;
+  const OutputNames output_names_;
 };
 
 }  // namespace litert::omni::text2image

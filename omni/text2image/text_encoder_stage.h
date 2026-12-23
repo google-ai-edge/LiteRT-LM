@@ -30,6 +30,7 @@
 #include "omni/base/litert_runner.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/prompt_source.h"
+#include "omni/text2image/stage_dump.h"
 #include "support/tokenizer/tokenizer.h"
 
 namespace litert::omni::text2image {
@@ -46,6 +47,7 @@ struct TextEncoderOutput {
   std::vector<float> negative_prompt_embeds;
   int negative_active_len = 0;
   std::optional<ImageGenTiming> timing;
+  std::shared_ptr<StageDumpContext> stage_dump;
 };
 
 // Configuration for `TextEncoderStage`.
@@ -86,6 +88,10 @@ struct TextEncoderConfig {
   // Negative / unconditional prompt encoded when `encode_negative_prompt` is
   // true.
   std::string negative_prompt;
+  // Optional resource name and signature output tensor names for
+  // `--stage_dump_dir`.
+  std::string stage_dump_resource_name = "flux2_textenc";
+  std::vector<std::string> stage_dump_output_names;
 };
 
 // Text frontend and prompt encoder stage for text-to-image pipelines.

@@ -40,6 +40,7 @@
 #include "omni/base/litert_runner.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/io_types.h"
+#include "omni/text2image/stage_dump.h"
 #include "omni/text2image/text2image_math.h"
 #include "omni/utils/tensor_utils.h"
 
@@ -192,6 +193,22 @@ absl::Status VaeDecoderStage::ScheduleInternal() {
   }
   const auto vae_end = std::chrono::steady_clock::now();
 
+  std::shared_ptr<StageDumpContext> stage_dump = denoised->stage_dump;
+  if (stage_dump == nullptr && !denoised->metadata.stage_dump_dir.empty()) {
+    stage_dump = std::make_shared<StageDumpContext>(
+        denoised->metadata.stage_dump_dir,
+        denoised->metadata.stage_dump_image_index);
+  }
+  if (stage_dump != nullptr) {
+    const absl::string_view resource =
+        config_.stage_dump_resource_name.empty()
+            ? absl::string_view("flux2_vae")
+            : absl::string_view(config_.stage_dump_resource_name);
+    ABSL_RETURN_IF_ERROR(stage_dump->DumpGraphOutputs(
+        resource, config_.stage_dump_output_names,
+        absl::MakeSpan(output_buffers_)));
+  }
+
   ImageOutput image;
   image.width = width;
   image.height = height;
@@ -223,6 +240,33 @@ absl::Status VaeDecoderStage::ScheduleInternal() {
     timing.total_ms = sum_ms;
   }
   image.timing = std::move(timing);
+  if (denoised->metadata.capture_final_latent) {
+    if (height % 16 != 0 || width % 16 != 0) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "%s cannot capture final latent: image dimensions (%dx%d) must be "
+          "divisible by 16.",
+          StageNameOrDefault(config_), width, height));
+    }
+    const int grid_h = height / 16;
+    const int grid_w = width / 16;
+    const size_t tokens =
+        static_cast<size_t>(grid_h) * static_cast<size_t>(grid_w);
+    if (tokens == 0 || denoised->packed_latents.empty() ||
+        denoised->packed_latents.size() % tokens != 0) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "%s cannot capture final latent: packed_latents size (%zu) is not a "
+          "positive multiple of spatial grid tokens (%zu).",
+          StageNameOrDefault(config_), denoised->packed_latents.size(),
+          tokens));
+    }
+    image.final_latent = FinalLatentTensor{
+        .channels =
+            static_cast<int>(denoised->packed_latents.size() / tokens),
+        .grid_h = grid_h,
+        .grid_w = grid_w,
+        .packed_data = std::move(denoised->packed_latents),
+    };
+  }
 
   PushOutput(std::move(image));
   return absl::OkStatus();

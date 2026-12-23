@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <ratio>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -39,6 +40,7 @@
 #include "omni/text2image/flux2/flux2_math.h"
 #include "omni/text2image/flux2/flux2_model_config.h"
 #include "omni/text2image/io_types.h"
+#include "omni/text2image/stage_dump.h"
 #include "omni/text2image/text2image_math.h"
 #include "omni/text2image/text_encoder_stage.h"
 #include "omni/utils/tensor_utils.h"
@@ -49,7 +51,7 @@ absl::StatusOr<std::unique_ptr<Flux2DenoiserStage>> Flux2DenoiserStage::Create(
     Stage<TextEncoderOutput>* absl_nonnull text_encoder,
     const Flux2ModelConfig& config,
     std::unique_ptr<LiteRtRunner> absl_nonnull runner,
-    InputIndices input_indices) {
+    InputIndices input_indices, std::vector<std::string> output_names) {
   ABSL_RETURN_IF_ERROR(ValidateFlux2ModelConfig(config));
   if (runner == nullptr) {
     return absl::InvalidArgumentError(
@@ -115,20 +117,23 @@ absl::StatusOr<std::unique_ptr<Flux2DenoiserStage>> Flux2DenoiserStage::Create(
 
   return absl::WrapUnique(new Flux2DenoiserStage(
       text_encoder, config, std::move(runner), input_indices,
-      std::move(input_buffers), std::move(output_buffers)));
+      std::move(input_buffers), std::move(output_buffers),
+      std::move(output_names)));
 }
 
 Flux2DenoiserStage::Flux2DenoiserStage(
     Stage<TextEncoderOutput>* absl_nonnull text_encoder,
     Flux2ModelConfig config, std::unique_ptr<LiteRtRunner> absl_nonnull runner,
     InputIndices input_indices, std::vector<TensorBuffer> input_buffers,
-    std::vector<TensorBuffer> output_buffers)
+    std::vector<TensorBuffer> output_buffers,
+    std::vector<std::string> output_names)
     : text_encoder_(*text_encoder),
       config_(std::move(config)),
       runner_(std::move(runner)),
       input_indices_(input_indices),
       input_buffers_(std::move(input_buffers)),
-      output_buffers_(std::move(output_buffers)) {}
+      output_buffers_(std::move(output_buffers)),
+      output_names_(std::move(output_names)) {}
 
 bool Flux2DenoiserStage::NeedScheduleInternal() const {
   return text_encoder_.HasOutput();
@@ -174,6 +179,14 @@ absl::Status Flux2DenoiserStage::ScheduleInternal() {
       std::vector<float> lat,
       ResolveInitialPackedLatents(cond->metadata, grid_h, grid_w, packed_ch,
                                   seed));
+  std::shared_ptr<StageDumpContext> stage_dump = cond->stage_dump;
+  if (stage_dump == nullptr && !cond->metadata.stage_dump_dir.empty()) {
+    stage_dump = std::make_shared<StageDumpContext>(
+        cond->metadata.stage_dump_dir, cond->metadata.stage_dump_image_index);
+  }
+  if (stage_dump != nullptr) {
+    ABSL_RETURN_IF_ERROR(stage_dump->DumpInitLatent(lat, tokens, packed_ch));
+  }
   std::vector<float> velocity(latent_elements, 0.0f);
 
   ImageGenTiming timing = cond->timing.value_or(ImageGenTiming{});
@@ -211,6 +224,10 @@ absl::Status Flux2DenoiserStage::ScheduleInternal() {
       lat[i] += dt * velocity[i];
     }
     const auto step_end = std::chrono::steady_clock::now();
+    if (stage_dump != nullptr) {
+      ABSL_RETURN_IF_ERROR(stage_dump->DumpGraphOutputs(
+          "flux2_dit", output_names_, absl::MakeSpan(output_buffers_)));
+    }
     timing.denoise_step_ms.push_back(
         std::chrono::duration<double, std::milli>(step_end - step_start)
             .count());
@@ -226,6 +243,7 @@ absl::Status Flux2DenoiserStage::ScheduleInternal() {
   output.metadata.has_explicit_seed = true;
   output.packed_latents = std::move(lat);
   output.timing = std::move(timing);
+  output.stage_dump = std::move(stage_dump);
 
   PushOutput(std::move(output));
   return absl::OkStatus();

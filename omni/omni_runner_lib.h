@@ -75,6 +75,8 @@ struct OmniRunnerOptions {
   int steps = 4;
   uint64_t seed = 42;
   std::string init_latent_path;
+  std::string final_latent_path;
+  std::string stage_dump_dir;
   int num_images = 1;
   std::string prompts_file;
 };

@@ -259,6 +259,7 @@ absl::Status WritePngFile(absl::string_view filename,
 // Accumulates streamed session outputs across `ProcessNext()` and `Flush()`.
 struct OutputCollector {
   std::string output_path;
+  std::string final_latent_path;
   bool separate_text_chunks_with_space = false;
   double init_ms = 0.0;
   int num_images = 1;
@@ -293,9 +294,28 @@ absl::Status HandleOutput(const OmniSession::Output& out,
                                        audio_out->pcm_samples.begin(),
                                        audio_out->pcm_samples.end());
   } else if (const auto* image_out = std::get_if<ImageOutput>(&out)) {
+    const size_t current_idx = collector.image_count;
     const std::string png_path = FormatIndexedOutputPath(
-        collector.output_path, collector.num_images, collector.image_count);
+        collector.output_path, collector.num_images, current_idx);
     ABSL_RETURN_IF_ERROR(WritePngFile(png_path, *image_out));
+    if (!collector.final_latent_path.empty()) {
+      if (!image_out->final_latent.has_value()) {
+        return absl::InternalError(
+            "Text-to-Image session did not emit final_latent despite "
+            "--final_latent_path being set.");
+      }
+      const FinalLatentTensor& fin = *image_out->final_latent;
+      ABSL_ASSIGN_OR_RETURN(
+          const std::vector<float> nchw,
+          TransposePackedLatentToNchw(fin.packed_data, fin.channels, fin.grid_h,
+                                      fin.grid_w));
+      const std::string latent_path = FormatIndexedOutputPath(
+          collector.final_latent_path, collector.num_images, current_idx,
+          /*default_path=*/"", /*default_ext=*/".npy");
+      const std::vector<int64_t> shape = {1, fin.channels, fin.grid_h,
+                                          fin.grid_w};
+      ABSL_RETURN_IF_ERROR(WriteNpyV1Float32File(latent_path, shape, nchw));
+    }
     ++collector.image_count;
     collector.wrote_image = true;
     out_stream << absl::StrFormat("Saved %dx%d image to %s\n", image_out->width,
@@ -741,6 +761,18 @@ absl::StatusOr<std::unique_ptr<MessageLite>> BuildSessionConfig(
         "--init_latent_path is only supported for Text-to-Image models (not '",
         model_name, "')."));
   }
+  if (!options.final_latent_path.empty() &&
+      metadata_proto_type_id != "litert.lm.proto.Text2ImageMetadata") {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "--final_latent_path is only supported for Text-to-Image models (not '",
+        model_name, "')."));
+  }
+  if (!options.stage_dump_dir.empty() &&
+      metadata_proto_type_id != "litert.lm.proto.Text2ImageMetadata") {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "--stage_dump_dir is only supported for Text-to-Image models (not '",
+        model_name, "')."));
+  }
   if ((options.num_images != 1 || !options.prompts_file.empty()) &&
       metadata_proto_type_id != "litert.lm.proto.Text2ImageMetadata") {
     return absl::InvalidArgumentError(absl::StrCat(
@@ -803,7 +835,9 @@ absl::Status PushInputs(const OmniRunnerOptions& options, bool is_streaming,
     }
   }
   if (is_text2image && (options.num_images > 1 || init_latents.has_value() ||
-                        !options.prompts_file.empty())) {
+                        !options.prompts_file.empty() ||
+                        !options.final_latent_path.empty() ||
+                        !options.stage_dump_dir.empty())) {
     // Cache at most `min(K, num_images)` extracted slices so repeated images
     // share immutable `shared_ptr` storage without deep copies.
     std::vector<std::optional<InitLatentTensor>> cached_slices;
@@ -821,6 +855,9 @@ absl::Status PushInputs(const OmniRunnerOptions& options, bool is_streaming,
       meta.num_inference_steps = options.steps;
       meta.seed = options.seed + static_cast<uint64_t>(i);
       meta.has_explicit_seed = true;
+      meta.capture_final_latent = !options.final_latent_path.empty();
+      meta.stage_dump_dir = options.stage_dump_dir;
+      meta.stage_dump_image_index = i;
       if (init_latents.has_value()) {
         if (slice_count > 0) {
           const size_t slice_idx = static_cast<size_t>(i) % slice_count;
@@ -1059,6 +1096,7 @@ absl::Status RunOmniRunner(const OmniRunnerOptions& options,
 
   OutputCollector collector{
       .output_path = options.output_path,
+      .final_latent_path = is_text2image ? options.final_latent_path : "",
       .separate_text_chunks_with_space =
           (reg.metadata_proto_type_id == "litert.lm.proto.Speech2TextMetadata"),
       .init_ms = init_ms,

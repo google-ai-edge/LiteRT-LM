@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -37,7 +38,8 @@ absl::StatusOr<std::unique_ptr<Flux2VaeDecoderStage>>
 Flux2VaeDecoderStage::Create(
     Stage<DenoisedLatents>* absl_nonnull denoiser,
     const Flux2ModelConfig& config,
-    std::unique_ptr<LiteRtRunner> absl_nonnull runner) {
+    std::unique_ptr<LiteRtRunner> absl_nonnull runner,
+    std::vector<std::string> stage_dump_output_names) {
   ABSL_RETURN_IF_ERROR(ValidateFlux2ModelConfig(config));
 
   const int grid_dim = config.img_size / 16;
@@ -48,6 +50,8 @@ Flux2VaeDecoderStage::Create(
       .image_height = config.img_size,
       .expected_latent_elements = expected_in_elements,
       .stage_name = "Flux2VaeDecoderStage",
+      .stage_dump_resource_name = "flux2_vae",
+      .stage_dump_output_names = std::move(stage_dump_output_names),
   };
   UnpackLatentsFn unpack_latents =
       [grid_dim, bn_scale = config.latent_bn_scale,

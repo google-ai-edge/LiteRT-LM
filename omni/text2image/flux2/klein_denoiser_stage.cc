@@ -52,6 +52,7 @@
 #include "omni/text2image/flux2/flux2_math.h"
 #include "omni/text2image/flux2/flux2_model_config.h"
 #include "omni/text2image/io_types.h"
+#include "omni/text2image/stage_dump.h"
 #include "omni/text2image/text2image_math.h"
 #include "omni/text2image/text_encoder_stage.h"
 #include "omni/utils/tensor_utils.h"
@@ -208,11 +209,12 @@ absl::StatusOr<std::unique_ptr<KleinDenoiserStage>> KleinDenoiserStage::Create(
     Stage<TextEncoderOutput>* absl_nonnull text_encoder,
     const Flux2ModelConfig& config, Runners runners,
     InputIndices input_indices, const Environment* absl_nullable env,
+    OutputNames output_names,
     const TensorBuffer* absl_nullable shared_joint_a) {
   return CreateForTesting(text_encoder, config, std::move(runners),
                           input_indices, env,
                           ::litert::nvidia::kNvidiaCudaTensorBufferType,
-                          shared_joint_a);
+                          std::move(output_names), shared_joint_a);
 }
 
 absl::StatusOr<std::unique_ptr<KleinDenoiserStage>>
@@ -221,6 +223,7 @@ KleinDenoiserStage::CreateForTesting(
     const Flux2ModelConfig& config, Runners runners,
     InputIndices input_indices, const Environment* absl_nullable env,
     LiteRtTensorBufferType device_resident_buffer_type,
+    OutputNames output_names,
     const TensorBuffer* absl_nullable shared_joint_a) {
   ABSL_RETURN_IF_ERROR(ValidateFlux2ModelConfig(config));
   if (runners.initial == nullptr || runners.final_stage == nullptr) {
@@ -633,14 +636,15 @@ KleinDenoiserStage::CreateForTesting(
 
   return absl::WrapUnique(new KleinDenoiserStage(
       text_encoder, config, std::move(runners), input_indices,
-      std::move(buffers), dit_hidden_dim, initial_outputs_temb, device_links));
+      std::move(buffers), dit_hidden_dim, initial_outputs_temb, device_links,
+      std::move(output_names)));
 }
 
 KleinDenoiserStage::KleinDenoiserStage(
     Stage<TextEncoderOutput>* absl_nonnull text_encoder,
     Flux2ModelConfig config, Runners runners, InputIndices input_indices,
     Buffers buffers, int dit_hidden_dim, bool initial_outputs_temb,
-    DeviceResidentLinks device_links)
+    DeviceResidentLinks device_links, OutputNames output_names)
     : text_encoder_(*text_encoder),
       config_(std::move(config)),
       input_indices_(input_indices),
@@ -648,7 +652,8 @@ KleinDenoiserStage::KleinDenoiserStage(
       runners_(std::move(runners)),
       dit_hidden_dim_(dit_hidden_dim),
       initial_outputs_temb_(initial_outputs_temb),
-      device_links_(device_links) {}
+      device_links_(device_links),
+      output_names_(std::move(output_names)) {}
 
 std::optional<TensorBuffer> KleinDenoiserStage::DuplicateJointAAnchor() const {
   if (!buffers_.joint_a_anchor.has_value()) {
@@ -713,6 +718,14 @@ absl::Status KleinDenoiserStage::ScheduleInternal() {
       std::vector<float> lat,
       ResolveInitialPackedLatents(cond->metadata, grid_h, grid_w, packed_ch,
                                   seed));
+  std::shared_ptr<StageDumpContext> stage_dump = cond->stage_dump;
+  if (stage_dump == nullptr && !cond->metadata.stage_dump_dir.empty()) {
+    stage_dump = std::make_shared<StageDumpContext>(
+        cond->metadata.stage_dump_dir, cond->metadata.stage_dump_image_index);
+  }
+  if (stage_dump != nullptr) {
+    ABSL_RETURN_IF_ERROR(stage_dump->DumpInitLatent(lat, tokens, packed_ch));
+  }
   std::vector<float> velocity(latent_elements, 0.0f);
 
   const bool need_host_initial_image =
@@ -787,6 +800,11 @@ absl::Status KleinDenoiserStage::ScheduleInternal() {
             absl::MakeConstSpan(&sigma_cur, 1)));
     ABSL_RETURN_IF_ERROR(
         runners_.initial->Run("", buffers_.initial_in, buffers_.initial_out));
+    if (stage_dump != nullptr) {
+      ABSL_RETURN_IF_ERROR(stage_dump->DumpGraphOutputs(
+          "flux2_dit_initial", output_names_.initial,
+          absl::MakeSpan(buffers_.initial_out)));
+    }
 
     if (need_host_initial_image) {
       LITERT_RETURN_IF_ERROR(
@@ -841,6 +859,12 @@ absl::Status KleinDenoiserStage::ScheduleInternal() {
 
       ABSL_RETURN_IF_ERROR(runners_.double_blocks[i]->Run(
           "", buffers_.double_in[i], buffers_.double_out[i]));
+      if (stage_dump != nullptr) {
+        ABSL_RETURN_IF_ERROR(stage_dump->DumpGraphOutputs(
+            absl::StrCat("flux2_dit_double_", i),
+            output_names_.double_blocks[i],
+            absl::MakeSpan(buffers_.double_out[i])));
+      }
 
       const bool need_read_image =
           (i == 0) ? need_host_double0_image : need_host_double1_concat;
@@ -882,6 +906,12 @@ absl::Status KleinDenoiserStage::ScheduleInternal() {
 
       ABSL_RETURN_IF_ERROR(runners_.single_blocks[i]->Run(
           "", buffers_.single_in[i], buffers_.single_out[i]));
+      if (stage_dump != nullptr) {
+        ABSL_RETURN_IF_ERROR(stage_dump->DumpGraphOutputs(
+            absl::StrCat("flux2_dit_single_", i),
+            output_names_.single_blocks[i],
+            absl::MakeSpan(buffers_.single_out[i])));
+      }
 
       const bool next_linked = (i < 3)
                                    ? device_links_.single_joint_from_prev[i + 1]
@@ -920,6 +950,11 @@ absl::Status KleinDenoiserStage::ScheduleInternal() {
       lat[i] += dt * velocity[i];
     }
     const auto step_end = std::chrono::steady_clock::now();
+    if (stage_dump != nullptr) {
+      ABSL_RETURN_IF_ERROR(stage_dump->DumpGraphOutputs(
+          "flux2_dit_final", output_names_.final_stage,
+          absl::MakeSpan(buffers_.final_out)));
+    }
     timing.denoise_step_ms.push_back(
         std::chrono::duration<double, std::milli>(step_end - step_start)
             .count());
@@ -935,6 +970,7 @@ absl::Status KleinDenoiserStage::ScheduleInternal() {
   output.metadata.has_explicit_seed = true;
   output.packed_latents = std::move(lat);
   output.timing = std::move(timing);
+  output.stage_dump = std::move(stage_dump);
 
   PushOutput(std::move(output));
   return absl::OkStatus();

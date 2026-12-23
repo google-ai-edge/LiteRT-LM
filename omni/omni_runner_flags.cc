@@ -113,6 +113,16 @@ ABSL_FLAG(std::string, init_latent_path, "",
           "Optional path to a float32 C-order little-endian .npy file of shape "
           "(K, 128, H/16, W/16) with K >= 1 supplying initial denoiser latents "
           "for Text-to-Image models instead of RNG.");
+ABSL_FLAG(std::string, final_latent_path, "",
+          "Optional debug output path for saving final denoised latents (after "
+          "the last step, before BN denormalization and unpatchify) as NPY 1.0 "
+          "'<f4' C-order (1, 128, H/16, W/16); uses <stem>_<iii>.npy when "
+          "--num_images > 1.");
+ABSL_FLAG(std::string, stage_dump_dir, "",
+          "Optional debug directory for Text-to-Image models. When non-empty, "
+          "writes initial packed latents and every graph invocation's output "
+          "tensors as NPY 1.0 '<f4' files under <dir>/img<iii>/. Timings of a "
+          "dump run are not valid.");
 ABSL_FLAG(int, num_images, 1,
           "Number of images to generate in a single session for Text-to-Image "
           "models.");
@@ -160,6 +170,8 @@ OmniRunnerOptions BuildOmniRunnerOptionsFromFlags() {
   options.steps = absl::GetFlag(FLAGS_steps);
   options.seed = absl::GetFlag(FLAGS_seed);
   options.init_latent_path = absl::GetFlag(FLAGS_init_latent_path);
+  options.final_latent_path = absl::GetFlag(FLAGS_final_latent_path);
+  options.stage_dump_dir = absl::GetFlag(FLAGS_stage_dump_dir);
   options.num_images = absl::GetFlag(FLAGS_num_images);
   options.prompts_file = absl::GetFlag(FLAGS_prompts_file);
   return options;

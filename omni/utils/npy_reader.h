@@ -16,6 +16,7 @@
 #define THIRD_PARTY_ODML_LITERT_LM_OMNI_UTILS_NPY_READER_H_
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "absl/status/status.h"  // from @com_google_absl
@@ -62,6 +63,25 @@ absl::StatusOr<absl::Span<const float>> GetInitLatentNpySlice(
 //       nchw_slice[(c * grid_h + h) * grid_w + w].
 absl::StatusOr<std::vector<float>> TransposeNchwLatentToPacked(
     absl::Span<const float> nchw_slice, int channels, int grid_h, int grid_w);
+
+// Inverse of `TransposeNchwLatentToPacked`: transposes packed token-major
+// latents `[grid_h * grid_w, channels]` into C-contiguous NCHW `[channels,
+// grid_h, grid_w]`:
+//   nchw[(c * grid_h + h) * grid_w + w] =
+//       packed[(h * grid_w + w) * channels + c].
+absl::StatusOr<std::vector<float>> TransposePackedLatentToNchw(
+    absl::Span<const float> packed, int channels, int grid_h, int grid_w);
+
+// Serializes `data` with shape `shape` as an NPY v1.0 little-endian float32
+// (`'<f4'`, C-order) binary buffer.
+absl::StatusOr<std::string> SerializeNpyV1Float32(
+    absl::Span<const int64_t> shape, absl::Span<const float> data);
+
+// Writes `data` with shape `shape` to `path` as an NPY v1.0 `'<f4'` C-order
+// file.
+absl::Status WriteNpyV1Float32File(absl::string_view path,
+                                   absl::Span<const int64_t> shape,
+                                   absl::Span<const float> data);
 
 }  // namespace litert::omni
 

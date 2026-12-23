@@ -18,6 +18,7 @@
 #include <array>
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
@@ -52,6 +53,8 @@ struct KleinTextEncoderConfig {
   float rope_theta = 1000000.0f;
   // Input buffer indices for each of the 3 text encoder shards.
   std::array<ShardInputIndices, 3> shard_input_indices = {};
+  // Optional signature output tensor names per shard for `--stage_dump_dir`.
+  std::array<std::vector<std::string>, 3> shard_output_names = {};
 };
 
 // Stage 1 for sharded FLUX.2-klein models:

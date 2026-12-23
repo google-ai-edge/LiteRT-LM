@@ -98,6 +98,14 @@ struct ImageGenInputMetadata {
   // set, denoisers validate its shape and transpose it to packed layout instead
   // of sampling Gaussian noise from `seed`.
   std::optional<InitLatentTensor> init_latent;
+  // When true, the Text-to-Image pipeline attaches the final denoised packed
+  // latents (after the last step, before VAE BN denormalization and unpatchify)
+  // onto `ImageOutput`. False by default so no extra copy or read occurs.
+  bool capture_final_latent = false;
+  // Optional root directory for per-graph NPY stage dumps (`--stage_dump_dir`).
+  // Empty by default so no extra reads, copies, or disk writes occur.
+  std::string stage_dump_dir;
+  int stage_dump_image_index = 0;
 };
 
 // Unified input variant for InputSource. Note that `EndOfInput` is the first
@@ -147,6 +155,15 @@ struct ImageGenTiming {
   bool has_pipeline_start = false;
 };
 
+// Captured denoised packed latents `[grid_h * grid_w, channels]` after the
+// last denoising step and before VAE BN denormalization and unpatchify.
+struct FinalLatentTensor {
+  int channels = 0;
+  int grid_h = 0;
+  int grid_w = 0;
+  std::vector<float> packed_data;
+};
+
 // Generic image generation output payload in interleaved RGB888 format
 // (height x width x channels).
 struct ImageOutput {
@@ -155,6 +172,7 @@ struct ImageOutput {
   int height = 0;
   int channels = 3;
   std::optional<ImageGenTiming> timing;
+  std::optional<FinalLatentTensor> final_latent;
 };
 
 // Unified output variant for OmniSession and output stages.
