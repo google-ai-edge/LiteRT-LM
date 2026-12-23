@@ -42,6 +42,9 @@ ABSL_FLAG(std::string, cache_dir, "/tmp/omni_cache",
 ABSL_FLAG(std::string, litert_dispatch_lib_dir, "",
           "Directory containing LiteRT NPU dispatch libraries. If empty, "
           "defaults to the model file's parent directory.");
+ABSL_FLAG(bool, npu_allow_cpu_fallback, false,
+          "When true on NVIDIA NPU, permits CPU fallback instead of requiring "
+          "every graph to be fully accelerated.");
 
 // Input & output flags.
 ABSL_FLAG(std::string, audio_path, "",
@@ -119,6 +122,7 @@ OmniRunnerOptions BuildOmniRunnerOptionsFromFlags() {
   options.cache_dir = absl::GetFlag(FLAGS_cache_dir);
   options.litert_dispatch_lib_dir =
       absl::GetFlag(FLAGS_litert_dispatch_lib_dir);
+  options.npu_allow_cpu_fallback = absl::GetFlag(FLAGS_npu_allow_cpu_fallback);
 
   options.audio_path = absl::GetFlag(FLAGS_audio_path);
   options.image_path = absl::GetFlag(FLAGS_image_path);

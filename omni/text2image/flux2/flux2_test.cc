@@ -16,22 +16,33 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>  // NOLINT
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>  // NOLINT
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
+#include "absl/cleanup/cleanup.h"  // from @com_google_absl
+#include "absl/log/log_entry.h"  // from @com_google_absl
+#include "absl/log/log_sink.h"  // from @com_google_absl
+#include "absl/log/log_sink_registry.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_element_type.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
@@ -45,7 +56,10 @@
 #include "omni/base/litert_runner.h"
 #include "omni/base/mock_litert_runner.h"
 #include "omni/base/model_resources.h"
+#include "omni/base/model_utils.h"
+#include "omni/base/nvidia_npu.h"
 #include "omni/base/stage.h"
+#include "omni/testing/test_bundle_utils.h"
 #include "omni/text2image/flux2/flux2_denoiser_stage.h"
 #include "omni/text2image/flux2/flux2_factory.h"
 #include "omni/text2image/flux2/flux2_math.h"
@@ -58,6 +72,9 @@
 #include "omni/text2image/text_encoder_stage.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/proto/text2image_session_config.pb.h"
+#include "runtime/util/file_util.h"
+#include "runtime/util/nvidia_cache_env.h"
+#include "schema/core/litertlm_header_schema_generated.h"
 #include "support/tokenizer/tokenizer.h"
 #include "support/util/test_utils.h"  // IWYU pragma: keep for ASSERT_OK
 
@@ -66,6 +83,8 @@ namespace {
 
 using ::absl_testing::StatusIs;
 using ::testing::_;
+using ::testing::AllOf;
+using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::FloatNear;
 using ::testing::HasSubstr;
@@ -1553,6 +1572,871 @@ TEST(Flux2ModelConfigTest, PopulateFlux2ConfigFromProtoParsesGpuPrecision) {
   params->set_dit_gpu_precision("invalid_precision");
   EXPECT_THAT(PopulateFlux2ConfigFromProto(bonsai, config),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+class CapturingLogSink : public absl::LogSink {
+ public:
+  void Send(const absl::LogEntry& entry) override {
+    absl::MutexLock lock(mu_);
+    messages_.emplace_back(entry.text_message());
+  }
+
+  std::vector<std::string> Messages() const {
+    absl::MutexLock lock(mu_);
+    return messages_;
+  }
+
+ private:
+  mutable absl::Mutex mu_;
+  std::vector<std::string> messages_ ABSL_GUARDED_BY(mu_);
+};
+
+void RestoreEnvVar(absl::string_view name,
+                   const std::optional<std::string>& value) {
+  if (value.has_value()) {
+    lm::SetNvidiaEnvValue(name, *value);
+  } else {
+    lm::UnsetNvidiaEnvValue(name);
+  }
+}
+
+absl::Status WriteMinimalKleinTestBundle(const std::filesystem::path& path) {
+  const std::string tiny_tflite = BuildMinimalTfliteModelBuffer(
+      {TestTensorSpec{.name = "x", .dims = {1, 2}}},
+      {TestTensorSpec{
+          .name = "y", .dims = {1, 2}, .float_values = {0.f, 0.f}}});
+  std::vector<TestBundleSection> sections = {
+      MakeGenericBinarySection("qwen_embed_fp16.bin", std::string(16, '\0')),
+      MakeTfLiteModelSection("tf_lite_text_encoder_0", tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_text_encoder_1", tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_text_encoder_2", tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_diffusion_transformer_initial",
+                             tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_diffusion_transformer_double_block_0",
+                             tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_diffusion_transformer_double_block_1",
+                             tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_diffusion_transformer_single_block_0",
+                             tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_diffusion_transformer_single_block_1",
+                             tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_diffusion_transformer_single_block_2",
+                             tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_diffusion_transformer_single_block_3",
+                             tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_diffusion_transformer_final",
+                             tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_image_decoder", tiny_tflite),
+  };
+  return WriteLitertLmTestBundle(path, sections);
+}
+
+TEST(Flux2NvidiaNpuTest, InitKleinResourcesDrivesAll12GraphsStrictAndFallback) {
+  const std::filesystem::path root =
+      std::filesystem::path(::testing::TempDir()) / "flux2_nvidia_npu_test";
+  std::filesystem::remove_all(root);
+  const std::filesystem::path dispatch_dir = root / "dispatch";
+  const std::filesystem::path cache_dir = root / "cache";
+  const std::filesystem::path read_only_dir = root / "read_only";
+  const std::filesystem::path bundle_path = root / "klein_test.litertlm";
+  const std::filesystem::path ro_bundle_path =
+      read_only_dir / "klein_test.litertlm";
+  std::filesystem::create_directories(dispatch_dir);
+  std::filesystem::create_directories(cache_dir);
+  std::filesystem::create_directories(read_only_dir);
+  {
+    std::ofstream fake_lib(dispatch_dir / "libLiteRtDispatch_Nvidia.so");
+    ASSERT_TRUE(fake_lib.good());
+  }
+  ASSERT_OK(WriteMinimalKleinTestBundle(bundle_path));
+  ASSERT_OK(WriteMinimalKleinTestBundle(ro_bundle_path));
+
+  const std::optional<std::string> orig_policy =
+      lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar);
+  absl::Cleanup cleanup = [&] {
+    RestoreEnvVar(kNvidiaPartitionPolicyEnvVar, orig_policy);
+    std::error_code ec;
+    if (std::filesystem::exists(read_only_dir, ec)) {
+      std::filesystem::permissions(read_only_dir,
+                                   std::filesystem::perms::owner_write,
+                                   std::filesystem::perm_options::add, ec);
+    }
+    std::filesystem::remove_all(root, ec);
+  };
+  lm::UnsetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar);
+
+  ASSERT_OK_AND_ASSIGN(auto lm_res,
+                       CreateLmModelResources(bundle_path.string()));
+  auto env = Environment::Create({});
+  ASSERT_TRUE(env.HasValue());
+  auto shared_env = std::make_shared<Environment>(std::move(*env));
+
+  // 1. Every uncached state (:nocache, empty cache_dir + read-only model dir,
+  // bare filename + empty cache_dir) is rejected on NVIDIA NPU with
+  // InvalidArgumentError naming --cache_dir; explicit unwritable cache_dir
+  // propagates PermissionDeniedError.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = true;
+    EXPECT_THAT(
+        InitFlux2Resources(
+            cfg, bundle_path.string(), ":nocache", lm::Backend::NPU,
+            /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 AllOf(HasSubstr("--cache_dir"), HasSubstr(":nocache"))));
+
+    // Bare filename with empty cache_dir (uncached).
+    EXPECT_THAT(
+        InitFlux2Resources(
+            cfg, "nonexistent_bare_klein.litertlm", /*cache_dir=*/"",
+            lm::Backend::NPU, /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("--cache_dir")));
+
+    // Explicit unwritable cache_dir keeps PermissionDeniedError.
+    EXPECT_THAT(
+        InitFlux2Resources(
+            cfg, bundle_path.string(), "/non/existent/cache/dir",
+            lm::Backend::NPU, /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false),
+        StatusIs(absl::StatusCode::kPermissionDenied));
+
+    // Read-only model dir with empty cache_dir.
+    std::filesystem::permissions(read_only_dir,
+                                 std::filesystem::perms::owner_write |
+                                     std::filesystem::perms::group_write |
+                                     std::filesystem::perms::others_write,
+                                 std::filesystem::perm_options::remove);
+    if (!lm::IsDirectoryWritable(read_only_dir.string())) {  // Not as root.
+      EXPECT_THAT(
+          InitFlux2Resources(
+              cfg, ro_bundle_path.string(), /*cache_dir=*/"", lm::Backend::NPU,
+              /*num_threads=*/2, *shared_env, *resources,
+              /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+              /*npu_allow_cpu_fallback=*/false),
+          StatusIs(absl::StatusCode::kInvalidArgument,
+                   HasSubstr("--cache_dir")));
+    }
+    std::filesystem::permissions(read_only_dir,
+                                 std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::add);
+  }
+
+  // 2. Strict NVIDIA path via fake compiler: all 12 Klein graphs see
+  // LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion,
+  // npu_require_full_acceleration=true, and log OMNI_NPU_GRAPH lines.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = true;
+    CapturingLogSink sink;
+    absl::AddLogSink(&sink);
+    absl::Cleanup remove_sink = [&] { absl::RemoveLogSink(&sink); };
+
+    std::vector<std::string> compiled_names;
+    ASSERT_OK(InitFlux2ResourcesForTesting(
+        cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/2, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/false,
+        [&](::litert::Environment&, const ModelOptions& opts, absl::string_view,
+            absl::string_view resource_name,
+            ModelResources&) -> absl::StatusOr<bool> {
+          compiled_names.emplace_back(resource_name);
+          lm::NvidiaEnvMutex().AssertHeld();
+          EXPECT_EQ(lm::GetNvidiaEnvValueLocked(kNvidiaPartitionPolicyEnvVar),
+                    "diffusion");
+          EXPECT_EQ(opts.litert_dispatch_lib_dir, dispatch_dir.string());
+          EXPECT_TRUE(opts.npu_require_full_acceleration);
+          return true;
+        }));
+    // Partition policy env var is restored after compilation.
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar),
+              std::nullopt);
+    EXPECT_THAT(
+        compiled_names,
+        ElementsAre("flux2_textenc_0", "flux2_textenc_1", "flux2_textenc_2",
+                    "flux2_dit_initial", "flux2_dit_double_0",
+                    "flux2_dit_double_1", "flux2_dit_single_0",
+                    "flux2_dit_single_1", "flux2_dit_single_2",
+                    "flux2_dit_single_3", "flux2_dit_final", "flux2_vae"));
+    int npu_graph_lines = 0;
+    for (const std::string& msg : sink.Messages()) {
+      if (absl::StrContains(msg, "OMNI_NPU_GRAPH ")) {
+        ++npu_graph_lines;
+        EXPECT_THAT(msg, HasSubstr("\"fully_accelerated\":true"));
+      }
+    }
+    EXPECT_EQ(npu_graph_lines, 12);
+  }
+
+  // 3. Strict mode fails with FailedPreconditionError naming the graph that was
+  // not fully accelerated.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = true;
+    EXPECT_THAT(
+        InitFlux2ResourcesForTesting(
+            cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+            /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false,
+            [](::litert::Environment&, const ModelOptions&, absl::string_view,
+               absl::string_view resource_name,
+               ModelResources&) -> absl::StatusOr<bool> {
+              return resource_name != "flux2_dit_single_2";
+            }),
+        StatusIs(absl::StatusCode::kFailedPrecondition,
+                 HasSubstr("flux2_dit_single_2")));
+  }
+
+  // 3b. A compile error preserves the status code and original message while
+  // naming the failing graph, adding the --npu_allow_cpu_fallback hint in
+  // strict mode, logging OMNI_NPU_GRAPH, and restoring the policy env var.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = true;
+    CapturingLogSink sink;
+    absl::AddLogSink(&sink);
+    absl::Cleanup remove_sink = [&] { absl::RemoveLogSink(&sink); };
+    EXPECT_THAT(
+        InitFlux2ResourcesForTesting(
+            cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+            /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false,
+            [](::litert::Environment&, const ModelOptions&, absl::string_view,
+               absl::string_view resource_name,
+               ModelResources&) -> absl::StatusOr<bool> {
+              if (resource_name == "flux2_textenc_1") {
+                return absl::InternalError("boom");
+              }
+              return true;
+            }),
+        StatusIs(absl::StatusCode::kInternal,
+                 AllOf(HasSubstr("flux2_textenc_1"), HasSubstr("boom"),
+                       HasSubstr("--npu_allow_cpu_fallback"))));
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar),
+              std::nullopt);
+    EXPECT_THAT(sink.Messages(),
+                Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_textenc_1\","
+                         "\"fully_accelerated\":false}"));
+  }
+
+  // 3c. Real-path strict compilation (no compiler hook): when LiteRT rejects
+  // unaccelerated ops on NPU, the error names flux2_textenc_0, keeps LiteRT's
+  // message and --npu_allow_cpu_fallback hint, logs OMNI_NPU_GRAPH, and does
+  // not insert the rejected model into `resources`.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = true;
+    CapturingLogSink sink;
+    absl::AddLogSink(&sink);
+    absl::Cleanup remove_sink = [&] { absl::RemoveLogSink(&sink); };
+
+    absl::Status status = InitFlux2Resources(
+        cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/1, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/false);
+    ASSERT_FALSE(status.ok());
+    EXPECT_FALSE(resources->HasCompiledModel("flux2_textenc_0"));
+    EXPECT_THAT(status.message(), HasSubstr("flux2_textenc_0"));
+    EXPECT_THAT(status.message(), HasSubstr("--npu_allow_cpu_fallback"));
+    EXPECT_THAT(status.message(), HasSubstr("Failed to compile"));
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar),
+              std::nullopt);
+    EXPECT_THAT(sink.Messages(),
+                Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_textenc_0\","
+                         "\"fully_accelerated\":false}"));
+  }
+
+  // 4. With npu_allow_cpu_fallback=true, real compilation of all 12 graphs
+  // succeeds on CPU fallback and logs 12 OMNI_NPU_GRAPH lines.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = true;
+    CapturingLogSink sink;
+    absl::AddLogSink(&sink);
+    absl::Cleanup remove_sink = [&] { absl::RemoveLogSink(&sink); };
+
+    ASSERT_OK(InitFlux2Resources(
+        cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/1, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/true));
+    EXPECT_TRUE(resources->HasCompiledModel("flux2_textenc_0"));
+    EXPECT_TRUE(resources->HasCompiledModel("flux2_dit_single_3"));
+    EXPECT_TRUE(resources->HasCompiledModel("flux2_vae"));
+    int npu_graph_lines = 0;
+    for (const std::string& msg : sink.Messages()) {
+      if (absl::StrContains(msg, "OMNI_NPU_GRAPH ")) {
+        ++npu_graph_lines;
+        EXPECT_THAT(msg, HasSubstr("\"fully_accelerated\":false"));
+      }
+    }
+    EXPECT_EQ(npu_graph_lines, 12);
+  }
+}
+
+absl::Status WriteMinimalBonsaiTestBundle(const std::filesystem::path& path) {
+  const std::string tiny_tflite = BuildMinimalTfliteModelBuffer(
+      {TestTensorSpec{.name = "x", .dims = {1, 2}}},
+      {TestTensorSpec{
+          .name = "y", .dims = {1, 2}, .float_values = {0.f, 0.f}}});
+  lm::proto::Text2ImageMetadata meta;
+  meta.mutable_image_gen_model_type()
+      ->mutable_bonsai_flux2()
+      ->mutable_flux2_params()
+      ->set_img_size(512);
+  std::vector<TestBundleSection> sections = {
+      TestBundleSection{
+          .data_type = lm::schema::AnySectionDataType_Text2ImageMetadataProto,
+          .bytes = meta.SerializeAsString(),
+      },
+      MakeTfLiteModelSection("tf_lite_text_encoder", tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_image_denoiser", tiny_tflite),
+      MakeTfLiteModelSection("tf_lite_image_decoder", tiny_tflite),
+  };
+  return WriteLitertLmTestBundle(path, sections);
+}
+
+TEST(Flux2NvidiaNpuTest, InitBonsaiResourcesDrivesAll3GraphsStrictAndFallback) {
+  const std::filesystem::path root =
+      std::filesystem::path(::testing::TempDir()) /
+      "flux2_bonsai_nvidia_npu_test";
+  std::filesystem::remove_all(root);
+  const std::filesystem::path dispatch_dir = root / "dispatch";
+  const std::filesystem::path cache_dir = root / "cache";
+  const std::filesystem::path read_only_dir = root / "read_only";
+  const std::filesystem::path bundle_path = root / "bonsai_test.litertlm";
+  const std::filesystem::path ro_bundle_path =
+      read_only_dir / "bonsai_test.litertlm";
+  std::filesystem::create_directories(dispatch_dir);
+  std::filesystem::create_directories(cache_dir);
+  std::filesystem::create_directories(read_only_dir);
+  {
+    std::ofstream fake_lib(dispatch_dir / "libLiteRtDispatch_Nvidia.so");
+    ASSERT_TRUE(fake_lib.good());
+  }
+  ASSERT_OK(WriteMinimalBonsaiTestBundle(bundle_path));
+  ASSERT_OK(WriteMinimalBonsaiTestBundle(ro_bundle_path));
+
+  const std::optional<std::string> orig_policy =
+      lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar);
+  absl::Cleanup cleanup = [&] {
+    RestoreEnvVar(kNvidiaPartitionPolicyEnvVar, orig_policy);
+    std::error_code ec;
+    if (std::filesystem::exists(read_only_dir, ec)) {
+      std::filesystem::permissions(read_only_dir,
+                                   std::filesystem::perms::owner_write,
+                                   std::filesystem::perm_options::add, ec);
+    }
+    std::filesystem::remove_all(root, ec);
+  };
+  lm::UnsetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar);
+
+  ASSERT_OK_AND_ASSIGN(auto lm_res,
+                       CreateLmModelResources(bundle_path.string()));
+  auto env = Environment::Create({});
+  ASSERT_TRUE(env.HasValue());
+  auto shared_env = std::make_shared<Environment>(std::move(*env));
+
+  // 1. Every uncached state (:nocache, empty cache_dir + read-only model dir,
+  // bare filename + empty cache_dir) is rejected on NVIDIA NPU with
+  // InvalidArgumentError naming --cache_dir; explicit unwritable cache_dir
+  // propagates PermissionDeniedError.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    EXPECT_THAT(
+        InitFlux2Resources(
+            cfg, bundle_path.string(), ":nocache", lm::Backend::NPU,
+            /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 AllOf(HasSubstr("--cache_dir"), HasSubstr(":nocache"))));
+
+    // Bare filename with empty cache_dir (uncached).
+    EXPECT_THAT(
+        InitFlux2Resources(
+            cfg, "nonexistent_bare_bonsai.litertlm", /*cache_dir=*/"",
+            lm::Backend::NPU, /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("--cache_dir")));
+
+    // Explicit unwritable cache_dir keeps PermissionDeniedError.
+    EXPECT_THAT(
+        InitFlux2Resources(
+            cfg, bundle_path.string(), "/non/existent/cache/dir",
+            lm::Backend::NPU, /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false),
+        StatusIs(absl::StatusCode::kPermissionDenied));
+
+    // Read-only model dir with empty cache_dir.
+    std::filesystem::permissions(read_only_dir,
+                                 std::filesystem::perms::owner_write |
+                                     std::filesystem::perms::group_write |
+                                     std::filesystem::perms::others_write,
+                                 std::filesystem::perm_options::remove);
+    if (!lm::IsDirectoryWritable(read_only_dir.string())) {  // Not as root.
+      EXPECT_THAT(
+          InitFlux2Resources(
+              cfg, ro_bundle_path.string(), /*cache_dir=*/"", lm::Backend::NPU,
+              /*num_threads=*/2, *shared_env, *resources,
+              /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+              /*npu_allow_cpu_fallback=*/false),
+          StatusIs(absl::StatusCode::kInvalidArgument,
+                   HasSubstr("--cache_dir")));
+    }
+    std::filesystem::permissions(read_only_dir,
+                                 std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::add);
+  }
+
+  // 2. Strict NVIDIA path via fake compiler: all 3 Bonsai graphs see
+  // LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion,
+  // npu_require_full_acceleration=true, and log one OMNI_NPU_GRAPH line each.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    CapturingLogSink sink;
+    absl::AddLogSink(&sink);
+    absl::Cleanup remove_sink = [&] { absl::RemoveLogSink(&sink); };
+
+    std::vector<std::string> compiled_names;
+    ASSERT_OK(InitFlux2ResourcesForTesting(
+        cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/2, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/false,
+        [&](::litert::Environment&, const ModelOptions& opts, absl::string_view,
+            absl::string_view resource_name,
+            ModelResources&) -> absl::StatusOr<bool> {
+          compiled_names.emplace_back(resource_name);
+          lm::NvidiaEnvMutex().AssertHeld();
+          EXPECT_EQ(lm::GetNvidiaEnvValueLocked(kNvidiaPartitionPolicyEnvVar),
+                    "diffusion");
+          EXPECT_EQ(opts.litert_dispatch_lib_dir, dispatch_dir.string());
+          EXPECT_TRUE(opts.npu_require_full_acceleration);
+          return true;
+        }));
+    // Partition policy env var is restored after compilation.
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar),
+              std::nullopt);
+    EXPECT_FALSE(cfg.is_klein);
+    EXPECT_THAT(compiled_names,
+                ElementsAre("flux2_textenc", "flux2_dit", "flux2_vae"));
+    int npu_graph_lines = 0;
+    const std::vector<std::string> messages = sink.Messages();
+    for (const std::string& msg : messages) {
+      if (absl::StrContains(msg, "OMNI_NPU_GRAPH ")) {
+        ++npu_graph_lines;
+        EXPECT_THAT(msg, HasSubstr("\"fully_accelerated\":true"));
+      }
+    }
+    EXPECT_EQ(npu_graph_lines, 3);
+    EXPECT_THAT(messages,
+                Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_textenc\","
+                         "\"fully_accelerated\":true}"));
+    EXPECT_THAT(messages, Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_dit\","
+                                   "\"fully_accelerated\":true}"));
+    EXPECT_THAT(messages, Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_vae\","
+                                   "\"fully_accelerated\":true}"));
+  }
+
+  // 2b. Per-graph policy scoping: when initially unset, an interleaved CPU
+  // graph sees the env var restored to unset immediately after the preceding
+  // NVIDIA NPU graph finishes compiling, and the env var is restored again
+  // after the final NVIDIA NPU graph. Caller-set overrides are preserved.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    cfg.textenc_backend = lm::Backend::NPU;
+    cfg.dit_backend = lm::Backend::CPU;
+    cfg.vae_backend = lm::Backend::NPU;
+
+    std::vector<std::pair<std::string, std::string>> observed_policies;
+    ASSERT_OK(InitFlux2ResourcesForTesting(
+        cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/2, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/false,
+        [&](::litert::Environment&, const ModelOptions& opts, absl::string_view,
+            absl::string_view resource_name,
+            ModelResources&) -> absl::StatusOr<bool> {
+          std::optional<std::string> policy;
+          if (IsNvidiaNpu(opts.backend, opts.litert_dispatch_lib_dir)) {
+            lm::NvidiaEnvMutex().AssertHeld();
+            policy = lm::GetNvidiaEnvValueLocked(kNvidiaPartitionPolicyEnvVar);
+          } else {
+            policy = lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar);
+          }
+          observed_policies.emplace_back(std::string(resource_name),
+                                         policy.value_or("<unset>"));
+          return true;
+        }));
+    EXPECT_THAT(observed_policies,
+                ElementsAre(std::pair<std::string, std::string>(
+                                "flux2_textenc", "diffusion"),
+                            std::pair<std::string, std::string>(
+                                "flux2_dit", "<unset>"),
+                            std::pair<std::string, std::string>(
+                                "flux2_vae", "diffusion")));
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar),
+              std::nullopt);
+  }
+
+  // 2c. Explicit caller-set policy env var is preserved during and after
+  // compilation.
+  {
+    lm::SetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar, "default");
+    absl::Cleanup clear_policy = [&] {
+      lm::UnsetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar);
+    };
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    ASSERT_OK(InitFlux2ResourcesForTesting(
+        cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/2, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/false,
+        [&](::litert::Environment&, const ModelOptions&, absl::string_view,
+            absl::string_view, ModelResources&) -> absl::StatusOr<bool> {
+          lm::NvidiaEnvMutex().AssertHeld();
+          EXPECT_EQ(lm::GetNvidiaEnvValueLocked(kNvidiaPartitionPolicyEnvVar),
+                    "default");
+          return true;
+        }));
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar), "default");
+  }
+
+  // 3. Strict mode fails with FailedPreconditionError naming the graph that was
+  // not fully accelerated, and restores the policy env var.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    EXPECT_THAT(
+        InitFlux2ResourcesForTesting(
+            cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+            /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false,
+            [](::litert::Environment&, const ModelOptions&, absl::string_view,
+               absl::string_view resource_name,
+               ModelResources&) -> absl::StatusOr<bool> {
+              return resource_name != "flux2_dit";
+            }),
+        StatusIs(absl::StatusCode::kFailedPrecondition,
+                 HasSubstr("flux2_dit")));
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar),
+              std::nullopt);
+  }
+
+  // 3b. A compile error preserves the status code and original message while
+  // naming the failing graph, adding the --npu_allow_cpu_fallback hint in
+  // strict mode, logging OMNI_NPU_GRAPH, and restoring the policy env var.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    CapturingLogSink sink;
+    absl::AddLogSink(&sink);
+    absl::Cleanup remove_sink = [&] { absl::RemoveLogSink(&sink); };
+    EXPECT_THAT(
+        InitFlux2ResourcesForTesting(
+            cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+            /*num_threads=*/2, *shared_env, *resources,
+            /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+            /*npu_allow_cpu_fallback=*/false,
+            [](::litert::Environment&, const ModelOptions&, absl::string_view,
+               absl::string_view resource_name,
+               ModelResources&) -> absl::StatusOr<bool> {
+              if (resource_name == "flux2_dit") {
+                return absl::InternalError("boom");
+              }
+              return true;
+            }),
+        StatusIs(absl::StatusCode::kInternal,
+                 AllOf(HasSubstr("flux2_dit"), HasSubstr("boom"),
+                       HasSubstr("--npu_allow_cpu_fallback"))));
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar),
+              std::nullopt);
+    EXPECT_THAT(sink.Messages(),
+                Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_dit\","
+                         "\"fully_accelerated\":false}"));
+  }
+
+  // 3c. Real-path strict compilation (no compiler hook): when LiteRT rejects
+  // unaccelerated ops on NPU, the error names flux2_textenc, keeps LiteRT's
+  // message and --npu_allow_cpu_fallback hint, restores the policy env var,
+  // logs OMNI_NPU_GRAPH, and does not insert the rejected model into
+  // `resources`.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    CapturingLogSink sink;
+    absl::AddLogSink(&sink);
+    absl::Cleanup remove_sink = [&] { absl::RemoveLogSink(&sink); };
+
+    absl::Status status = InitFlux2Resources(
+        cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/1, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/false);
+    ASSERT_FALSE(status.ok());
+    EXPECT_FALSE(resources->HasCompiledModel("flux2_textenc"));
+    EXPECT_THAT(status.message(), HasSubstr("flux2_textenc"));
+    EXPECT_THAT(status.message(), HasSubstr("--npu_allow_cpu_fallback"));
+    EXPECT_THAT(status.message(), HasSubstr("Failed to compile"));
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar),
+              std::nullopt);
+    EXPECT_THAT(sink.Messages(),
+                Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_textenc\","
+                         "\"fully_accelerated\":false}"));
+  }
+
+  // 4. With npu_allow_cpu_fallback=true, real compilation of all 3 graphs
+  // succeeds on CPU fallback, logs 3 OMNI_NPU_GRAPH lines, and restores the
+  // policy env var.
+  {
+    auto resources = std::make_shared<ModelResources>(shared_env);
+    resources->SetLmModelResources(lm_res);
+    Flux2ModelConfig cfg;
+    cfg.is_klein = false;
+    CapturingLogSink sink;
+    absl::AddLogSink(&sink);
+    absl::Cleanup remove_sink = [&] { absl::RemoveLogSink(&sink); };
+
+    ASSERT_OK(InitFlux2Resources(
+        cfg, bundle_path.string(), cache_dir.string(), lm::Backend::NPU,
+        /*num_threads=*/1, *shared_env, *resources,
+        /*use_embedded_precision_defaults=*/false, dispatch_dir.string(),
+        /*npu_allow_cpu_fallback=*/true));
+    EXPECT_EQ(lm::GetNvidiaEnvValue(kNvidiaPartitionPolicyEnvVar),
+              std::nullopt);
+    EXPECT_TRUE(resources->HasCompiledModel("flux2_textenc"));
+    EXPECT_TRUE(resources->HasCompiledModel("flux2_dit"));
+    EXPECT_TRUE(resources->HasCompiledModel("flux2_vae"));
+    int npu_graph_lines = 0;
+    const std::vector<std::string> messages = sink.Messages();
+    for (const std::string& msg : messages) {
+      if (absl::StrContains(msg, "OMNI_NPU_GRAPH ")) {
+        ++npu_graph_lines;
+        EXPECT_THAT(msg, HasSubstr("\"fully_accelerated\":false"));
+      }
+    }
+    EXPECT_EQ(npu_graph_lines, 3);
+    EXPECT_THAT(messages,
+                Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_textenc\","
+                         "\"fully_accelerated\":false}"));
+    EXPECT_THAT(messages, Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_dit\","
+                                   "\"fully_accelerated\":false}"));
+    EXPECT_THAT(messages, Contains("OMNI_NPU_GRAPH {\"name\":\"flux2_vae\","
+                                   "\"fully_accelerated\":false}"));
+  }
+}
+
+TEST(Flux2FactoryTest, EarlySizeMismatchRejectsBeforeAnyGraphCompilation) {
+  const std::filesystem::path dir =
+      std::filesystem::path(::testing::TempDir()) / "flux2_early_size_test";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  absl::Cleanup rm_dir = [&] { std::filesystem::remove_all(dir); };
+
+  const std::string tiny_tflite = BuildMinimalTfliteModelBuffer(
+      {TestTensorSpec{.name = "x", .dims = {1, 2}}},
+      {TestTensorSpec{
+          .name = "y", .dims = {1, 2}, .float_values = {0.f, 0.f}}});
+
+  // 1. Klein bundle with static img_size = 256.
+  const std::filesystem::path klein_bundle = dir / "klein_256.litertlm";
+  {
+    lm::proto::Text2ImageMetadata meta;
+    meta.mutable_image_gen_model_type()
+        ->mutable_flux2_klein()
+        ->mutable_flux2_params()
+        ->set_img_size(256);
+    TestBundleSection meta_sec{
+        .data_type = lm::schema::AnySectionDataType_Text2ImageMetadataProto,
+        .bytes = meta.SerializeAsString(),
+    };
+    std::vector<TestBundleSection> sections = {
+        meta_sec,
+        MakeGenericBinarySection("qwen_embed_fp16.bin", std::string(16, '\0')),
+        MakeTfLiteModelSection("tf_lite_text_encoder_0", tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_text_encoder_1", tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_text_encoder_2", tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_diffusion_transformer_initial",
+                               tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_diffusion_transformer_double_block_0",
+                               tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_diffusion_transformer_double_block_1",
+                               tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_diffusion_transformer_single_block_0",
+                               tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_diffusion_transformer_single_block_1",
+                               tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_diffusion_transformer_single_block_2",
+                               tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_diffusion_transformer_single_block_3",
+                               tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_diffusion_transformer_final",
+                               tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_image_decoder", tiny_tflite),
+    };
+    ASSERT_OK(WriteLitertLmTestBundle(klein_bundle, sections));
+  }
+
+  // 2. Bonsai bundle with static img_size = 256.
+  const std::filesystem::path bonsai_bundle = dir / "bonsai_256.litertlm";
+  {
+    lm::proto::Text2ImageMetadata meta;
+    meta.mutable_image_gen_model_type()
+        ->mutable_bonsai_flux2()
+        ->mutable_flux2_params()
+        ->set_img_size(256);
+    TestBundleSection meta_sec{
+        .data_type = lm::schema::AnySectionDataType_Text2ImageMetadataProto,
+        .bytes = meta.SerializeAsString(),
+    };
+    std::vector<TestBundleSection> sections = {
+        meta_sec,
+        MakeTfLiteModelSection("tf_lite_text_encoder", tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_image_denoiser", tiny_tflite),
+        MakeTfLiteModelSection("tf_lite_image_decoder", tiny_tflite),
+    };
+    ASSERT_OK(WriteLitertLmTestBundle(bonsai_bundle, sections));
+  }
+
+  auto env = Environment::Create({});
+  ASSERT_TRUE(env.HasValue());
+  auto shared_env = std::make_shared<Environment>(std::move(*env));
+
+  for (const bool is_klein : {true, false}) {
+    const std::filesystem::path& bundle =
+        is_klein ? klein_bundle : bonsai_bundle;
+    const int expected_graphs = is_klein ? 12 : 3;
+    ASSERT_OK_AND_ASSIGN(auto lm_res, CreateLmModelResources(bundle.string()));
+
+    // Mismatched square --img_size=512 fails with InvalidArgument naming both
+    // 512 and 256, with ZERO compile calls.
+    {
+      auto resources = std::make_shared<ModelResources>(shared_env);
+      resources->SetLmModelResources(lm_res);
+      Flux2ModelConfig cfg;
+      cfg.is_klein = is_klein;
+      lm::proto::Text2ImageSessionConfig session_cfg;
+      session_cfg.set_width(512);
+      session_cfg.set_height(512);
+      int compile_calls = 0;
+      EXPECT_THAT(
+          InitFlux2ResourcesForTesting(
+              cfg, bundle.string(), ":nocache", lm::Backend::CPU, 1,
+              *shared_env, *resources, false, "", false,
+              [&](::litert::Environment&, const ModelOptions&,
+                  absl::string_view, absl::string_view,
+                  ModelResources&) -> absl::StatusOr<bool> {
+                ++compile_calls;
+                return true;
+              },
+              &session_cfg),
+          StatusIs(absl::StatusCode::kInvalidArgument,
+                   testing::AllOf(HasSubstr("512"), HasSubstr("256"))));
+      EXPECT_EQ(compile_calls, 0);
+    }
+
+    // Non-square session dims fail with InvalidArgument naming both sizes and
+    // ZERO compile calls.
+    {
+      auto resources = std::make_shared<ModelResources>(shared_env);
+      resources->SetLmModelResources(lm_res);
+      Flux2ModelConfig cfg;
+      cfg.is_klein = is_klein;
+      lm::proto::Text2ImageSessionConfig session_cfg;
+      session_cfg.set_width(512);
+      session_cfg.set_height(256);
+      int compile_calls = 0;
+      EXPECT_THAT(
+          InitFlux2ResourcesForTesting(
+              cfg, bundle.string(), ":nocache", lm::Backend::CPU, 1,
+              *shared_env, *resources, false, "", false,
+              [&](::litert::Environment&, const ModelOptions&,
+                  absl::string_view, absl::string_view,
+                  ModelResources&) -> absl::StatusOr<bool> {
+                ++compile_calls;
+                return true;
+              },
+              &session_cfg),
+          StatusIs(absl::StatusCode::kInvalidArgument,
+                   testing::AllOf(HasSubstr("512x256"), HasSubstr("256x256"))));
+      EXPECT_EQ(compile_calls, 0);
+    }
+
+    // Unset (0) and matching (256) sizes proceed to compile all graphs.
+    for (const int req_size : {0, 256}) {
+      auto resources = std::make_shared<ModelResources>(shared_env);
+      resources->SetLmModelResources(lm_res);
+      Flux2ModelConfig cfg;
+      cfg.is_klein = is_klein;
+      lm::proto::Text2ImageSessionConfig session_cfg;
+      if (req_size > 0) {
+        session_cfg.set_width(req_size);
+        session_cfg.set_height(req_size);
+      }
+      int compile_calls = 0;
+      ASSERT_OK(InitFlux2ResourcesForTesting(
+          cfg, bundle.string(), ":nocache", lm::Backend::CPU, 1, *shared_env,
+          *resources, false, "", false,
+          [&](::litert::Environment&, const ModelOptions&, absl::string_view,
+              absl::string_view, ModelResources&) -> absl::StatusOr<bool> {
+            ++compile_calls;
+            return true;
+          },
+          &session_cfg));
+      EXPECT_EQ(compile_calls, expected_graphs);
+    }
+  }
+}
+
+TEST(Flux2FactoryTest, ValidateFlux2SessionImageSizeRejectsMismatchedProto) {
+  Flux2ModelConfig cfg;
+  cfg.img_size = 512;
+  lm::proto::Text2ImageMetadata wrong_proto;
+  EXPECT_THAT(ValidateFlux2SessionImageSize(cfg, &wrong_proto),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Text2ImageSessionConfig")));
 }
 
 }  // namespace

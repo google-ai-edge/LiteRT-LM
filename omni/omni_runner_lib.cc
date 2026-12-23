@@ -226,6 +226,7 @@ absl::StatusOr<OmniEngine::Settings> BuildEngineSettings(
   ABSL_ASSIGN_OR_RETURN(settings.gpu_precision,
                         ParseGpuPrecision(options.gpu_precision));
   settings.litert_dispatch_lib_dir = options.litert_dispatch_lib_dir;
+  settings.npu_allow_cpu_fallback = options.npu_allow_cpu_fallback;
   settings.backend = backend;
 
   std::string model_path = options.model_path;

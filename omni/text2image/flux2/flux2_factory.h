@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/functional/any_invocable.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
@@ -27,6 +28,7 @@
 #include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/model_resources.h"
+#include "omni/base/model_utils.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/flux2/flux2_model_config.h"
 #include "omni/text2image/prompt_source.h"
@@ -52,19 +54,44 @@ absl::StatusOr<Flux2ResolvedGpuPrecisions> ResolveFlux2GpuPrecisionsForTesting(
     const lm::proto::Text2ImageMetadata* absl_nullable embedded_metadata =
         nullptr);
 
+// Validates that any non-zero `width`/`height` requested in `session_config`
+// (`litert.lm.proto.Text2ImageSessionConfig`) matches the bundle's static
+// `config.img_size`. Returns `InvalidArgument` naming both sizes on mismatch.
+absl::Status ValidateFlux2SessionImageSize(
+    const Flux2ModelConfig& config,
+    const MessageLite* absl_nullable session_config);
+
 // Compiles and populates all FLUX.2 LiteRT models (`textenc`, `dit`, `vae_dec`)
 // into shared `ModelResources`. When `use_embedded_precision_defaults` is true
 // (default for direct callers), raw embedded container precision metadata
 // supplies per-stage defaults; session factories backed by OmniRegistry's
 // merged metadata pass false so cleared or overridden embedded precision fields
 // are neither resurrected nor re-parsed.
-absl::Status InitFlux2Resources(Flux2ModelConfig& config,
-                                absl::string_view model_folder,
-                                absl::string_view cache_dir,
-                                lm::Backend backend, int num_threads,
-                                ::litert::Environment& env,
-                                ModelResources& resources,
-                                bool use_embedded_precision_defaults = true);
+absl::Status InitFlux2Resources(
+    Flux2ModelConfig& config, absl::string_view model_folder,
+    absl::string_view cache_dir, lm::Backend backend, int num_threads,
+    ::litert::Environment& env, ModelResources& resources,
+    bool use_embedded_precision_defaults = true,
+    absl::string_view litert_dispatch_lib_dir = "",
+    bool npu_allow_cpu_fallback = false,
+    const MessageLite* absl_nullable session_config = nullptr);
+
+// Hook used by tests to observe `ModelOptions`, environment variables, and
+// acceleration checks for every graph registered by `InitFlux2Resources`.
+// Returns whether the compiled graph is fully accelerated on non-CPU hardware.
+using Flux2GraphCompilerFn = absl::AnyInvocable<absl::StatusOr<bool>(
+    ::litert::Environment& env, const ModelOptions& options,
+    absl::string_view model_buffer, absl::string_view resource_name,
+    ModelResources& resources)>;
+
+absl::Status InitFlux2ResourcesForTesting(
+    Flux2ModelConfig& config, absl::string_view model_folder,
+    absl::string_view cache_dir, lm::Backend backend, int num_threads,
+    ::litert::Environment& env, ModelResources& resources,
+    bool use_embedded_precision_defaults,
+    absl::string_view litert_dispatch_lib_dir, bool npu_allow_cpu_fallback,
+    Flux2GraphCompilerFn graph_compiler,
+    const MessageLite* absl_nullable session_config = nullptr);
 
 // Instantiates all stage components for a FLUX.2 image generation inference
 // session.

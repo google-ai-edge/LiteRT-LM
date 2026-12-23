@@ -36,6 +36,7 @@ struct OmniRunnerOptions {
   int num_threads = 4;
   std::string cache_dir = "/tmp/omni_cache";
   std::string litert_dispatch_lib_dir;
+  bool npu_allow_cpu_fallback = false;
 
   // Input & output options.
   std::string audio_path;

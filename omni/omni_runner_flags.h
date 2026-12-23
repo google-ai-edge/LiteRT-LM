@@ -41,6 +41,7 @@ ABSL_DECLARE_FLAG(std::string, gpu_precision);
 ABSL_DECLARE_FLAG(int, num_threads);
 ABSL_DECLARE_FLAG(std::string, cache_dir);
 ABSL_DECLARE_FLAG(std::string, litert_dispatch_lib_dir);
+ABSL_DECLARE_FLAG(bool, npu_allow_cpu_fallback);
 
 // Input & output flags.
 ABSL_DECLARE_FLAG(std::string, audio_path);
