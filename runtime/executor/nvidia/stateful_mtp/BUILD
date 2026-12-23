@@ -143,6 +143,7 @@ cc_library(
         "//runtime/executor/nvidia:positional_drafter",
         "//runtime/executor/nvidia:speculative_drafter",
         "//runtime/executor/nvidia:speculative_drafter_kind",
+        "//runtime/executor/nvidia:state_digest",
         "//runtime/executor/nvidia:tensor_buffer_copier",
         "//runtime/proto:llm_metadata_cc_proto",
         "//runtime/proto:sampler_params_cc_proto",
