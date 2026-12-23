@@ -179,9 +179,10 @@ float Fp16ToFp32(uint16_t h) {
   return out;
 }
 
-absl::StatusOr<std::vector<float>> LookupFp16TokenEmbeddings(
-    absl::Span<const int32_t> token_ids, absl::string_view fp16_table_bytes,
-    int hidden_dim) {
+absl::Status LookupFp16TokenEmbeddingsInto(absl::Span<const int32_t> token_ids,
+                                           absl::string_view fp16_table_bytes,
+                                           int hidden_dim,
+                                           absl::Span<float> out) {
   if (hidden_dim <= 0) {
     return absl::InvalidArgumentError("hidden_dim must be positive.");
   }
@@ -191,20 +192,36 @@ absl::StatusOr<std::vector<float>> LookupFp16TokenEmbeddings(
         "fp16_table_bytes size (", fp16_table_bytes.size(),
         ") must be a positive multiple of row_bytes (", row_bytes, ")."));
   }
+  const size_t expected_elements =
+      token_ids.size() * static_cast<size_t>(hidden_dim);
+  if (out.size() != expected_elements) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "out size (", out.size(), ") must equal token_ids.size() * hidden_dim ",
+        "(", expected_elements, ")."));
+  }
   const size_t vocab_size = fp16_table_bytes.size() / row_bytes;
-  std::vector<float> out(token_ids.size() * static_cast<size_t>(hidden_dim));
-  const auto* raw_bytes =
-      reinterpret_cast<const uint8_t*>(fp16_table_bytes.data());
-
-  for (size_t t = 0; t < token_ids.size(); ++t) {
-    const int32_t id = token_ids[t];
+  for (const int32_t id : token_ids) {
     if (id < 0 || static_cast<size_t>(id) >= vocab_size) {
       return absl::InvalidArgumentError(
           absl::StrCat("token_id (", id, ") out of bounds for vocab_size (",
                        vocab_size, ")."));
     }
-    const uint8_t* row_ptr = raw_bytes + static_cast<size_t>(id) * row_bytes;
+  }
+
+  const auto* raw_bytes =
+      reinterpret_cast<const uint8_t*>(fp16_table_bytes.data());
+  const size_t row_float_bytes =
+      static_cast<size_t>(hidden_dim) * sizeof(float);
+  for (size_t t = 0; t < token_ids.size(); ++t) {
     float* dst_ptr = out.data() + t * static_cast<size_t>(hidden_dim);
+    // Right-padded prompts repeat `pad_token_id` across most rows; reuse the
+    // previous converted row via `memcpy` for exact bit-identical speedup.
+    if (t > 0 && token_ids[t] == token_ids[t - 1]) {
+      std::memcpy(dst_ptr, dst_ptr - hidden_dim, row_float_bytes);
+      continue;
+    }
+    const uint8_t* row_ptr =
+        raw_bytes + static_cast<size_t>(token_ids[t]) * row_bytes;
     for (int d = 0; d < hidden_dim; ++d) {
       const uint16_t h =
           static_cast<uint16_t>(row_ptr[2 * d]) |
@@ -212,11 +229,28 @@ absl::StatusOr<std::vector<float>> LookupFp16TokenEmbeddings(
       dst_ptr[d] = Fp16ToFp32(h);
     }
   }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<std::vector<float>> LookupFp16TokenEmbeddings(
+    absl::Span<const int32_t> token_ids, absl::string_view fp16_table_bytes,
+    int hidden_dim) {
+  if (hidden_dim <= 0) {
+    return absl::InvalidArgumentError("hidden_dim must be positive.");
+  }
+  std::vector<float> out(token_ids.size() * static_cast<size_t>(hidden_dim));
+  const absl::Status status = LookupFp16TokenEmbeddingsInto(
+      token_ids, fp16_table_bytes, hidden_dim, absl::MakeSpan(out));
+  if (!status.ok()) {
+    return status;
+  }
   return out;
 }
 
-absl::StatusOr<std::vector<float>> BuildCausalPaddingAttentionMask(
-    int seq_len, int active_len, int num_heads, float neg_inf) {
+absl::Status FillCausalPaddingAttentionMaskInto(int seq_len, int active_len,
+                                                int num_heads,
+                                                absl::Span<float> out,
+                                                float neg_inf) {
   if (seq_len <= 0) {
     return absl::InvalidArgumentError("seq_len must be positive.");
   }
@@ -229,17 +263,43 @@ absl::StatusOr<std::vector<float>> BuildCausalPaddingAttentionMask(
     return absl::InvalidArgumentError("num_heads must be positive.");
   }
   const size_t plane = static_cast<size_t>(seq_len) * seq_len;
-  std::vector<float> mask(static_cast<size_t>(num_heads) * plane, 0.0f);
+  const size_t expected = static_cast<size_t>(num_heads) * plane;
+  if (out.size() != expected) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "attention mask out size (", out.size(), ") must equal num_heads * ",
+        "seq_len^2 (", expected, ")."));
+  }
+  float* plane0 = out.data();
+  const float double_neg_inf = neg_inf + neg_inf;
   for (int q = 0; q < seq_len; ++q) {
-    for (int k = 0; k < seq_len; ++k) {
-      const float val =
-          (k > q ? neg_inf : 0.0f) + (k >= active_len ? neg_inf : 0.0f);
-      mask[static_cast<size_t>(q) * seq_len + k] = val;
-    }
+    float* row = plane0 + static_cast<size_t>(q) * seq_len;
+    const int split_lo = std::min(q + 1, active_len);
+    const int split_hi = std::max(q + 1, active_len);
+    std::fill_n(row, split_lo, 0.0f);
+    std::fill_n(row + split_lo, split_hi - split_lo, neg_inf);
+    std::fill_n(row + split_hi, seq_len - split_hi, double_neg_inf);
   }
   for (int h = 1; h < num_heads; ++h) {
-    std::memcpy(mask.data() + static_cast<size_t>(h) * plane, mask.data(),
+    std::memcpy(plane0 + static_cast<size_t>(h) * plane, plane0,
                 plane * sizeof(float));
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<std::vector<float>> BuildCausalPaddingAttentionMask(
+    int seq_len, int active_len, int num_heads, float neg_inf) {
+  if (seq_len <= 0) {
+    return absl::InvalidArgumentError("seq_len must be positive.");
+  }
+  if (num_heads <= 0) {
+    return absl::InvalidArgumentError("num_heads must be positive.");
+  }
+  const size_t plane = static_cast<size_t>(seq_len) * seq_len;
+  std::vector<float> mask(static_cast<size_t>(num_heads) * plane);
+  const absl::Status status = FillCausalPaddingAttentionMaskInto(
+      seq_len, active_len, num_heads, absl::MakeSpan(mask), neg_inf);
+  if (!status.ok()) {
+    return status;
   }
   return mask;
 }
