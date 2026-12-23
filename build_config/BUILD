@@ -427,6 +427,33 @@ selects.config_setting_group(
     visibility = ["//visibility:public"],
 )
 
+# Links the LiteRT Tensor API executor backends (`tensor_api_cpu`,
+# `tensor_api_gpu`) and their models into the LiteRT-LM binaries.
+bool_flag(
+    name = "enable_tensor_api_backend",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "tensor_api_enabled_by_flag",
+    flag_values = {":enable_tensor_api_backend": "true"},
+)
+
+config_setting(
+    name = "tensor_api_enabled_by_define",
+    define_values = {"LITERT_LM_TENSOR_API_ENABLED": "1"},
+)
+
+selects.config_setting_group(
+    name = "enable_tensor_api",
+    match_any = [
+        ":tensor_api_enabled_by_flag",
+        ":tensor_api_enabled_by_define",
+    ],
+    visibility = ["//visibility:public"],
+)
+
 # Enables the Apple CoreAI NPU options (LITERT_LM_APPLE_COREAI_ENABLED) in macOS
 # and iOS builds.
 bool_flag(
