@@ -5138,6 +5138,11 @@ TEST(EngineCStatusTest, ConversationConfigSettersReturnStatus) {
              return litert_lm_conversation_config_set_thinking_config(c,
                                                                       thinking);
            }},
+          {"set_allow_file_paths",
+           [](C* c) {
+             return litert_lm_conversation_config_set_allow_file_paths(c,
+                                                                       false);
+           }},
       });
 
   using T = LiteRtLmThinkingConfig;

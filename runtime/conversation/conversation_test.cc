@@ -14,6 +14,7 @@
 
 #include "runtime/conversation/conversation.h"
 
+#include <cstdint>
 #include <filesystem>  // NOLINT: Required for path manipulation.
 #include <fstream>
 #include <ios>
@@ -7663,6 +7664,45 @@ TEST_P(ConversationTest,
 
   EXPECT_THAT(Conversation::Create(*mock_engine, conversation_config),
               StatusIs(absl::StatusCode::kDeadlineExceeded));
+}
+
+TEST_P(ConversationTest, RejectsFilePathsWhenDisallowed) {
+  auto mock_session = CreateMockSession();
+  auto mock_engine = CreateMockEngine(std::move(mock_session));
+  EXPECT_CALL(*mock_engine, GetVisionExecutorProperties())
+      .WillRepeatedly(
+          Return(VisionExecutorProperties{.num_tokens_per_image = 256}));
+
+  ASSERT_OK_AND_ASSIGN(auto conversation_config,
+                       ConversationConfig::Builder()
+                           .SetSessionConfig(session_config_)
+                           .SetAllowFilePaths(false)
+                           .SetOverwritePromptTemplate(PromptTemplate(
+                               ReadFile(GetTestdataPath(kGemma3TemplatePath))))
+                           .Build(*mock_engine));
+  ASSERT_OK_AND_ASSIGN(auto conversation,
+                       Conversation::Create(*mock_engine, conversation_config));
+
+  Message path_image_message = {
+      {"role", "user"},
+      {"content",
+       {{{"type", "text"}, {"text", "What is this?"}},
+        {{"type", "image"}, {"path", GetTestdataPath(kTestImageFilePath)}}}}};
+  EXPECT_THAT(conversation->CountTokens({path_image_message}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  const std::string image_bytes = ReadFile(GetTestdataPath(kTestImageFilePath));
+  Message blob_image_message = {
+      {"role", "user"},
+      {"content",
+       {{{"type", "text"}, {"text", "What is this?"}},
+        {{"type", "image"},
+         {"blob", nlohmann::ordered_json::binary(std::vector<uint8_t>(
+                      image_bytes.begin(), image_bytes.end()))}}}}};
+  EXPECT_OK(conversation->CountTokens({blob_image_message}));
+
+  EXPECT_THAT(conversation->SendMessage(path_image_message),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace
