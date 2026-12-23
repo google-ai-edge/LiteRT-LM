@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/functional/function_ref.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
@@ -268,6 +269,7 @@ class SpeculativeDrafterExecutor : public LlmExecutor {
   uint64_t token_digest() const { return token_digest_.value(); }
 
  private:
+
   // The outputs of a model run of the stock executor, without its state:
   // duplicates of the buffers, by name.
   struct RunOutputs {

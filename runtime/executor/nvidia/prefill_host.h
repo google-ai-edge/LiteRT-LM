@@ -29,6 +29,7 @@
 #include "runtime/components/model_resources.h"
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/llm_litert_compiled_model_executor.h"
+#include "runtime/executor/nvidia/fast_prefill_mask.h"
 #include "runtime/executor/nvidia/prefill_digest.h"
 
 // The work that the host does for a prefill of the stock executor on NVIDIA's
@@ -50,8 +51,13 @@ struct PrefillHostOptions {
   // fast_embeddings.h).
   bool fast_embeddings = false;
 
+  // LITERT_NVIDIA_FAST_PREFILL_MASK: fill the attention mask of a prefill
+  // call with what changed since the last call, instead of as a whole (see
+  // fast_prefill_mask.h).
+  bool fast_prefill_mask = false;
+
   // Whether anything is asked for.
-  bool Any() const { return digest || fast_embeddings; }
+  bool Any() const { return digest || fast_embeddings || fast_prefill_mask; }
 
   static PrefillHostOptions FromEnvironment();
 };
@@ -67,8 +73,10 @@ class PrefillHost {
 
   // Applies `options` to `executor`, right after its creation: before its
   // first prefill, and before anything else keeps a pointer to its parts.
-  // `executor` and `resources` must outlive the returned object, whose
-  // destructor uses neither.
+  // `executor` and `resources` must outlive the returned object: its
+  // destructor gives `executor` the mask role of its prefill signatures back
+  // if it has taken it (see fast_prefill_mask.h). The lookups of the fast
+  // embeddings stay with `executor`.
   static absl::StatusOr<std::unique_ptr<PrefillHost>> Create(
       const PrefillHostOptions& options,
       LlmLiteRtCompiledModelExecutorBase& executor, ModelResources& resources);
@@ -79,9 +87,21 @@ class PrefillHost {
   absl::Status RunTurn(const ExecutorInputs& inputs,
                        absl::FunctionRef<absl::Status()> prefill);
 
-  // Sees the inputs of a model run of the stock executor before it starts.
-  // Only the runs of prefill signatures within a turn are of interest.
+  // Sees the inputs of a model run of the stock executor before it starts,
+  // and fills those that the host fills in its place. Only the runs of
+  // prefill signatures are of interest.
   void OnGraphRunStart(absl::string_view signature, BufferMap& input_buffers);
+
+  // Runs `call`, a call of the stock executor that brings the masks of its
+  // prefill signatures with it instead of filling them for a prefill turn.
+  // The call finds the stock executor as without this object. The executor
+  // that holds the stock executor runs every such call through this.
+  absl::Status RunWithStockMasks(absl::FunctionRef<absl::Status()> call);
+
+  // What fills the masks of the prefill signatures, or null.
+  const FastPrefillMask* fast_prefill_mask_for_testing() const {
+    return fast_mask_.get();
+  }
 
  private:
   // The names of the inputs of the prefill signatures that the host
@@ -93,14 +113,20 @@ class PrefillHost {
     std::string positions;
   };
 
-  PrefillHost(const PrefillHostOptions& options, InputNames input_names)
-      : options_(options), input_names_(std::move(input_names)) {}
+  PrefillHost(const PrefillHostOptions& options, InputNames input_names,
+              std::unique_ptr<FastPrefillMask> fast_mask)
+      : options_(options),
+        input_names_(std::move(input_names)),
+        fast_mask_(std::move(fast_mask)) {}
 
   // Extends the digest of the turn with the inputs of one of its calls.
   absl::Status ExtendDigest(BufferMap& input_buffers);
 
   const PrefillHostOptions options_;
   const InputNames input_names_;
+  // Fills the masks of the prefill signatures, if that is asked for and the
+  // model has masks that it fills.
+  const std::unique_ptr<FastPrefillMask> fast_mask_;
 
   // Whether a turn is in progress, and the first error of its calls.
   bool in_turn_ = false;

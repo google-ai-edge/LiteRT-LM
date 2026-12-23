@@ -37,6 +37,7 @@
 #include "runtime/executor/llm_litert_compiled_model_executor.h"
 #include "runtime/executor/nvidia/executor_internals.h"
 #include "runtime/executor/nvidia/fast_embeddings.h"
+#include "runtime/executor/nvidia/fast_prefill_mask.h"
 #include "runtime/executor/nvidia/prefill_digest.h"
 
 namespace litert::lm::nvidia {
@@ -80,6 +81,7 @@ PrefillHostOptions PrefillHostOptions::FromEnvironment() {
   return PrefillHostOptions{
       .digest = IsOn("LITERT_NVIDIA_PREFILL_DIGEST"),
       .fast_embeddings = IsOn("LITERT_NVIDIA_FAST_EMBEDDINGS"),
+      .fast_prefill_mask = IsOn("LITERT_NVIDIA_FAST_PREFILL_MASK"),
   };
 }
 
@@ -92,14 +94,19 @@ absl::StatusOr<std::unique_ptr<PrefillHost>> PrefillHost::Create(
   }
   const ModelSignatures& signatures =
       ExecutorInternals::prefill_signatures(executor);
-  return absl::WrapUnique(new PrefillHost(
-      options,
-      InputNames{
-          .embeddings = signatures.input_embeddings,
-          .per_layer_embeddings = signatures.input_per_layer_embeddings,
-          .mask = signatures.input_attn_mask,
-          .positions = signatures.input_positions,
-      }));
+  InputNames input_names{
+      .embeddings = signatures.input_embeddings,
+      .per_layer_embeddings = signatures.input_per_layer_embeddings,
+      .mask = signatures.input_attn_mask,
+      .positions = signatures.input_positions,
+  };
+  std::unique_ptr<FastPrefillMask> fast_mask;
+  if (options.fast_prefill_mask) {
+    // A model whose masks the stock executor keeps filling is logged there.
+    fast_mask = FastPrefillMask::Create(executor);
+  }
+  return absl::WrapUnique(
+      new PrefillHost(options, std::move(input_names), std::move(fast_mask)));
 }
 
 absl::Status PrefillHost::RunTurn(const ExecutorInputs& inputs,
@@ -123,9 +130,29 @@ absl::Status PrefillHost::RunTurn(const ExecutorInputs& inputs,
   return status;
 }
 
+absl::Status PrefillHost::RunWithStockMasks(
+    absl::FunctionRef<absl::Status()> call) {
+  return fast_mask_ == nullptr ? call() : fast_mask_->RunWithStockMasks(call);
+}
+
 void PrefillHost::OnGraphRunStart(absl::string_view signature,
                                   BufferMap& input_buffers) {
-  if (!in_turn_ || !absl::StartsWith(signature, kPrefillSignaturePrefix)) {
+  if (!absl::StartsWith(signature, kPrefillSignaturePrefix)) {
+    return;
+  }
+  if (fast_mask_ != nullptr) {
+    // Before the digest, which is of what the model gets.
+    if (absl::Status status =
+            fast_mask_->OnPrefillRun(signature, input_buffers);
+        !status.ok()) {
+      if (!in_turn_) {
+        ABSL_LOG(ERROR) << "NVIDIA fast prefill mask: " << status;
+      } else if (turn_status_.ok()) {
+        turn_status_ = std::move(status);
+      }
+    }
+  }
+  if (!in_turn_) {
     return;
   }
   if (digest_.has_value()) {

@@ -1262,6 +1262,26 @@ TEST_F(FastEmbeddingsTest, TheDigestOfARunIsThatOfARunWithoutIt) {
     ASSERT_THAT(stock.digest_lines, SizeIs(1));
     EXPECT_EQ(fast.digest_lines, stock.digest_lines);
     EXPECT_EQ(fast.tokens, stock.tokens);
+
+    // And with the masks of the prefill calls filled by the host as well.
+    ToolRun both;
+    {
+      const ScopedEnvironmentVariable variable(kFastVariable, "1");
+      const ScopedEnvironmentVariable mask_variable(
+          "LITERT_NVIDIA_FAST_PREFILL_MASK", "1");
+      LoggedLines mask_lines("NVIDIA fast prefill mask");
+      RunAsTheTool(*resources, with_drafter, prompt, both);
+      EXPECT_THAT(mask_lines.lines(),
+                  ElementsAre(HasSubstr("is filled by the stock executor "
+                                        "until"),
+                              HasSubstr("the incremental fill of the mask "
+                                        "input \"mask\" (BOOL, causal) is "
+                                        "active")));
+    }
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_THAT(both.fast_lines, SizeIs(2));
+    EXPECT_EQ(both.digest_lines, stock.digest_lines);
+    EXPECT_EQ(both.tokens, stock.tokens);
   }
 }
 
