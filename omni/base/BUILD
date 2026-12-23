@@ -173,6 +173,47 @@ cc_test(
 )
 
 cc_library(
+    name = "nvidia_cuda_copy",
+    srcs = ["nvidia_cuda_copy.cc"],
+    hdrs = ["nvidia_cuda_copy.h"],
+    linkopts = select({
+        "@platforms//os:linux": ["-ldl"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/c:litert_tensor_buffer_types",
+        "@litert//litert/cc:litert_layout",
+        "@litert//litert/cc:litert_macros",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/vendors/nvidia:cache_layout",
+    ],
+)
+
+cc_test(
+    name = "nvidia_cuda_copy_test",
+    srcs = ["nvidia_cuda_copy_test.cc"],
+    deps = [
+        ":nvidia_cuda_copy",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/c:litert_tensor_buffer_types",
+        "@litert//litert/cc:litert_element_type",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_layout",
+        "@litert//litert/cc:litert_ranked_tensor_type",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/cc:litert_tensor_buffer_types",
+        "@litert//litert/vendors/nvidia:cache_layout",
+        "//support/util:test_utils",
+    ],
+)
+
+cc_library(
     name = "model_utils",
     srcs = ["model_utils.cc"],
     hdrs = ["model_utils.h"],

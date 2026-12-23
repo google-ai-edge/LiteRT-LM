@@ -231,6 +231,7 @@ absl::Status CreateKleinComponents(
           resources.SetSharedBuffer(kSharedJointABufferKey, std::move(*anchor)));
     }
   }
+  text_encoder->TryLinkPromptEmbedsTarget(denoiser->GetPromptEmbedsHandover());
 
   ABSL_ASSIGN_OR_RETURN(std::shared_ptr<CompiledModel> vae_model,
                         resources.GetCompiledModel("flux2_vae"));
@@ -296,6 +297,7 @@ absl::Status CreateBonsaiComponents(
           text_encoder.get(), config,
           std::make_unique<LiteRtRunnerImpl>(dit_model.get()), dit_indices,
           GetSignatureOutputNameList(*dit_model)));
+  text_encoder->TryLinkPromptEmbedsTarget(denoiser->GetPromptEmbedsHandover());
 
   ABSL_ASSIGN_OR_RETURN(std::shared_ptr<CompiledModel> vae_model,
                         resources.GetCompiledModel("flux2_vae"));

@@ -27,6 +27,7 @@
 #include "litert/c/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "omni/base/litert_runner.h"
+#include "omni/base/nvidia_cuda_copy.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/io_types.h"
 #include "omni/text2image/text_encoder_stage.h"
@@ -143,6 +144,14 @@ class Flux3DenoiserStage
       Stage<TextEncoderOutput>* absl_nonnull text_encoder, Config config,
       Runners runners, LiteRtTensorBufferType device_resident_buffer_type);
 
+  // Returns the device-resident prompt-embeddings handover slot targeting
+  // `buffers_.initial_in[config_.input_indices.initial.enc]`, or nullptr when
+  // device residency is disabled or the input buffer is not a matching device
+  // buffer.
+  std::shared_ptr<DeviceBufferHandover> GetPromptEmbedsHandover() const {
+    return prompt_embeds_handover_;
+  }
+
   ~Flux3DenoiserStage() override = default;
 
  protected:
@@ -187,10 +196,11 @@ class Flux3DenoiserStage
     bool final_temb_from_initial = false;
   };
 
-  Flux3DenoiserStage(Stage<TextEncoderOutput>* absl_nonnull text_encoder,
-                     Config config, Runners runners, Buffers buffers,
-                     ElementCounts elem_counts,
-                     DeviceResidentLinks device_links);
+  Flux3DenoiserStage(
+      Stage<TextEncoderOutput>* absl_nonnull text_encoder, Config config,
+      Runners runners, Buffers buffers, ElementCounts elem_counts,
+      DeviceResidentLinks device_links,
+      std::shared_ptr<DeviceBufferHandover> prompt_embeds_handover);
 
   Stage<TextEncoderOutput>& text_encoder_;
   const Config config_;
@@ -198,6 +208,7 @@ class Flux3DenoiserStage
   Buffers buffers_;
   const ElementCounts elem_counts_;
   const DeviceResidentLinks device_links_;
+  std::shared_ptr<DeviceBufferHandover> prompt_embeds_handover_;
 };
 
 }  // namespace litert::omni::text2image

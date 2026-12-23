@@ -29,6 +29,7 @@
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "omni/base/litert_runner.h"
+#include "omni/base/nvidia_cuda_copy.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/flux2/flux2_model_config.h"
 #include "omni/text2image/io_types.h"
@@ -117,6 +118,13 @@ class KleinDenoiserStage
   // across sessions.
   std::optional<TensorBuffer> DuplicateJointAAnchor() const;
 
+  // Returns the device-resident prompt-embeddings handover slot targeting
+  // `buffers_.initial_in[input_indices_.initial.enc]`, or nullptr when device
+  // residency is disabled or the input buffer is not a matching device buffer.
+  std::shared_ptr<DeviceBufferHandover> GetPromptEmbedsHandover() const {
+    return prompt_embeds_handover_;
+  }
+
   ~KleinDenoiserStage() override = default;
 
  protected:
@@ -153,12 +161,13 @@ class KleinDenoiserStage
     bool final_joint_from_single3 = false;
   };
 
-  KleinDenoiserStage(Stage<TextEncoderOutput>* absl_nonnull text_encoder,
-                     Flux2ModelConfig config, Runners runners,
-                     InputIndices input_indices, Buffers buffers,
-                     int dit_hidden_dim, bool initial_outputs_temb,
-                     DeviceResidentLinks device_links,
-                     OutputNames output_names);
+  KleinDenoiserStage(
+      Stage<TextEncoderOutput>* absl_nonnull text_encoder,
+      Flux2ModelConfig config, Runners runners, InputIndices input_indices,
+      Buffers buffers, int dit_hidden_dim, bool initial_outputs_temb,
+      DeviceResidentLinks device_links,
+      std::shared_ptr<DeviceBufferHandover> prompt_embeds_handover,
+      OutputNames output_names);
 
   Stage<TextEncoderOutput>& text_encoder_;
   const Flux2ModelConfig config_;
@@ -171,6 +180,7 @@ class KleinDenoiserStage
   const int dit_hidden_dim_;
   const bool initial_outputs_temb_;
   const DeviceResidentLinks device_links_;
+  std::shared_ptr<DeviceBufferHandover> prompt_embeds_handover_;
   const OutputNames output_names_;
 };
 

@@ -32,10 +32,14 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#include "litert/vendors/nvidia/cache_layout.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/litert_runner.h"
+#include "omni/base/nvidia_cuda_copy.h"
+#include "omni/base/nvidia_npu.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/flux2/flux2_math.h"
 #include "omni/text2image/flux2/flux2_model_config.h"
@@ -52,6 +56,19 @@ absl::StatusOr<std::unique_ptr<Flux2DenoiserStage>> Flux2DenoiserStage::Create(
     const Flux2ModelConfig& config,
     std::unique_ptr<LiteRtRunner> absl_nonnull runner,
     InputIndices input_indices, std::vector<std::string> output_names) {
+  return CreateForTesting(
+      text_encoder, config, std::move(runner), input_indices,
+      ::litert::nvidia::kNvidiaCudaTensorBufferType, std::move(output_names));
+}
+
+absl::StatusOr<std::unique_ptr<Flux2DenoiserStage>>
+Flux2DenoiserStage::CreateForTesting(
+    Stage<TextEncoderOutput>* absl_nonnull text_encoder,
+    const Flux2ModelConfig& config,
+    std::unique_ptr<LiteRtRunner> absl_nonnull runner,
+    InputIndices input_indices,
+    LiteRtTensorBufferType device_resident_buffer_type,
+    std::vector<std::string> output_names) {
   ABSL_RETURN_IF_ERROR(ValidateFlux2ModelConfig(config));
   if (runner == nullptr) {
     return absl::InvalidArgumentError(
@@ -115,10 +132,22 @@ absl::StatusOr<std::unique_ptr<Flux2DenoiserStage>> Flux2DenoiserStage::Create(
   ABSL_RETURN_IF_ERROR(ValidateFloatBuffer(output_buffers[0], latent_elements,
                                            "Flux2DenoiserStage output"));
 
+  std::shared_ptr<DeviceBufferHandover> prompt_embeds_handover;
+  if (IsNvidiaOmniDeviceResidentEnabled() &&
+      TryGetDeviceBufferAddress(input_buffers[input_indices.enc],
+                                prompt_elements * sizeof(float),
+                                device_resident_buffer_type) != 0) {
+    if (auto handover =
+            DeviceBufferHandover::Create(input_buffers[input_indices.enc]);
+        handover.ok()) {
+      prompt_embeds_handover = std::move(*handover);
+    }
+  }
+
   return absl::WrapUnique(new Flux2DenoiserStage(
       text_encoder, config, std::move(runner), input_indices,
       std::move(input_buffers), std::move(output_buffers),
-      std::move(output_names)));
+      std::move(prompt_embeds_handover), std::move(output_names)));
 }
 
 Flux2DenoiserStage::Flux2DenoiserStage(
@@ -126,6 +155,7 @@ Flux2DenoiserStage::Flux2DenoiserStage(
     Flux2ModelConfig config, std::unique_ptr<LiteRtRunner> absl_nonnull runner,
     InputIndices input_indices, std::vector<TensorBuffer> input_buffers,
     std::vector<TensorBuffer> output_buffers,
+    std::shared_ptr<DeviceBufferHandover> prompt_embeds_handover,
     std::vector<std::string> output_names)
     : text_encoder_(*text_encoder),
       config_(std::move(config)),
@@ -133,6 +163,7 @@ Flux2DenoiserStage::Flux2DenoiserStage(
       input_indices_(input_indices),
       input_buffers_(std::move(input_buffers)),
       output_buffers_(std::move(output_buffers)),
+      prompt_embeds_handover_(std::move(prompt_embeds_handover)),
       output_names_(std::move(output_names)) {}
 
 bool Flux2DenoiserStage::NeedScheduleInternal() const {
@@ -149,6 +180,43 @@ absl::Status Flux2DenoiserStage::ScheduleInternal() {
   if (!cond.ok()) {
     return cond.status();
   }
+
+  DeviceBufferHandover::Lease prompt_device_lease =
+      std::move(cond->prompt_embeds_device_lease);
+  DeviceBufferHandover::FlightToken prompt_flight_token =
+      std::move(cond->prompt_embeds_flight_token);
+  absl::Cleanup release_prompt_handles = [&prompt_device_lease,
+                                          &prompt_flight_token] {
+    prompt_device_lease.reset();
+    prompt_flight_token.reset();
+  };
+  const bool prompt_embeds_on_device =
+      prompt_embeds_handover_ != nullptr &&
+      cond->prompt_embeds_device_target == prompt_embeds_handover_.get() &&
+      prompt_device_lease != nullptr;
+
+  const size_t prompt_elements =
+      static_cast<size_t>(config_.seq_len) * config_.prompt_dim;
+  if (!prompt_embeds_on_device &&
+      cond->prompt_embeds.size() != prompt_elements) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Flux2DenoiserStage prompt_embeds size (%zu) does not match expected "
+        "(%zu).",
+        cond->prompt_embeds.size(), prompt_elements));
+  }
+
+  bool enc_host_write_pending = false;
+  // Declared AFTER `release_prompt_handles` so LIFO teardown marks the handover
+  // dirty while it is still marked in-flight. Avoid calling `TensorBuffer::Clear`
+  // here because its `Lock`/`Unlock` fallback can re-dirty deferred CUDA host
+  // cache state; instead force the next prompt onto the host path until a
+  // successful step-0 `Run()` consumes the host write and clears the flag.
+  absl::Cleanup clear_dirty_enc = [&] {
+    if (!enc_host_write_pending || prompt_embeds_handover_ == nullptr) {
+      return;
+    }
+    prompt_embeds_handover_->MarkHostWriteDirty(true);
+  };
 
   const int width = config_.img_size;
   const int height = config_.img_size;
@@ -196,9 +264,9 @@ absl::Status Flux2DenoiserStage::ScheduleInternal() {
   timing.denoise_step_ms.clear();
   timing.denoise_step_ms.reserve(steps);
 
-  // Write inputs that remain constant across Euler steps.
-  LITERT_RETURN_IF_ERROR(input_buffers_[input_indices_.enc].Write<float>(
-      absl::MakeConstSpan(cond->prompt_embeds)));
+  // Write inputs that remain constant across Euler steps; defer the host `enc`
+  // write to step 0 right before `Run()` so setup failures cannot leave a
+  // deferred `host_dirty_` write unconsumed.
   LITERT_RETURN_IF_ERROR(input_buffers_[input_indices_.img_ids].Write<float>(
       absl::MakeConstSpan(img_ids)));
   LITERT_RETURN_IF_ERROR(input_buffers_[input_indices_.txt_ids].Write<float>(
@@ -214,8 +282,19 @@ absl::Status Flux2DenoiserStage::ScheduleInternal() {
         absl::MakeConstSpan(lat)));
     LITERT_RETURN_IF_ERROR(input_buffers_[input_indices_.t].Write<float>(
         absl::MakeConstSpan(&sigma_cur, 1)));
+    if (step == 0 && !prompt_embeds_on_device) {
+      enc_host_write_pending = true;
+      LITERT_RETURN_IF_ERROR(input_buffers_[input_indices_.enc].Write<float>(
+          absl::MakeConstSpan(cond->prompt_embeds)));
+    }
 
     ABSL_RETURN_IF_ERROR(runner_->Run("", input_buffers_, output_buffers_));
+    if (step == 0 && !prompt_embeds_on_device) {
+      enc_host_write_pending = false;
+      if (prompt_embeds_handover_ != nullptr) {
+        prompt_embeds_handover_->MarkHostWriteDirty(false);
+      }
+    }
 
     LITERT_RETURN_IF_ERROR(
         output_buffers_[0].Read<float>(absl::MakeSpan(velocity)));
@@ -232,6 +311,8 @@ absl::Status Flux2DenoiserStage::ScheduleInternal() {
         std::chrono::duration<double, std::milli>(step_end - step_start)
             .count());
   }
+  prompt_device_lease.reset();
+  prompt_flight_token.reset();
 
   DenoisedLatents output;
   output.metadata = cond->metadata;

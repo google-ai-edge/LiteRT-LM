@@ -40,6 +40,7 @@
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/mock_litert_runner.h"
+#include "omni/base/nvidia_cuda_copy.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/flux3/flux3_math.h"
 #include "omni/text2image/io_types.h"
@@ -609,6 +610,202 @@ TEST(Flux3DenoiserStageTest, RejectsOversizedConfigBoundsAndPromptSteps) {
     EXPECT_THAT(stage->Schedule(),
                 absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
                                        testing::HasSubstr("1001")));
+  }
+}
+
+TEST(Flux3DenoiserStageTest,
+     DefersHostEncWriteClearsOnRunFailureAndHoldsFlightToken) {
+  auto env_or = Environment::Create({});
+  ASSERT_TRUE(env_or.HasValue());
+  const Environment& env = *env_or;
+
+  constexpr int kImgSize = 32;
+  constexpr int kGrid = 2;
+  constexpr int kImgTokens = kGrid * kGrid;
+  constexpr int kPackedCh = 128;
+  constexpr int kDitDim = 8;
+  constexpr int kTextWindow = 16;
+  constexpr int kPromptDim = 16;
+  constexpr size_t kEncElems = kTextWindow * kPromptDim;
+
+  Flux3DenoiserStage::Config cfg;
+  cfg.img_size = kImgSize;
+  cfg.packed_ch = kPackedCh;
+  cfg.dit_hidden_dim = kDitDim;
+  cfg.prompt_dim = kPromptDim;
+  cfg.text_window = kTextWindow;
+  cfg.pad_multiple = 8;
+  cfg.steps = 1;
+  cfg.flow_shift = 6.93f;
+  cfg.dit_rope_axes_dim = {4, 4, 4, 4};
+  cfg.dit_rope_theta = 10000.0f;
+  cfg.image_rope_scale = 0.5f;
+
+  FakeTextEncoderSource te_source;
+  bool fail_initial_run = false;
+  std::vector<float> seen_enc(kEncElems, -1.0f);
+  Flux3DenoiserStage::Runners runners;
+  {
+    auto r = std::make_unique<MockLiteRtRunner>();
+    EXPECT_CALL(*r, CreateInputBuffers(absl::string_view("")))
+        .WillOnce([&](absl::string_view)
+                      -> absl::StatusOr<std::vector<TensorBuffer>> {
+          std::vector<TensorBuffer> bufs;
+          bufs.push_back(MakeHostFloatBuffer(env, {1, kImgTokens, kPackedCh}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, kTextWindow, kPromptDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1}));
+          return bufs;
+        });
+    EXPECT_CALL(*r, CreateOutputBuffers(absl::string_view("")))
+        .WillOnce([&](absl::string_view)
+                      -> absl::StatusOr<std::vector<TensorBuffer>> {
+          std::vector<TensorBuffer> bufs;
+          bufs.push_back(MakeHostFloatBuffer(env, {1, kImgTokens, kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, kTextWindow, kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, 1, 3 * kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, 1, 3 * kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, 1, 3 * kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, 1, 3 * kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, 1, kDitDim}));
+          return bufs;
+        });
+    EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+        .WillRepeatedly([&](absl::string_view,
+                            absl::Span<const TensorBuffer> ins,
+                            absl::Span<const TensorBuffer> outs)
+                            -> absl::Status {
+          EXPECT_TRUE(const_cast<TensorBuffer&>(ins[1])
+                          .Read<float>(absl::MakeSpan(seen_enc))
+                          .HasValue());
+          if (fail_initial_run) {
+            fail_initial_run = false;
+            return absl::UnavailableError("injected initial failure");
+          }
+          for (const TensorBuffer& out : outs) {
+            auto sz = out.PackedSize();
+            EXPECT_TRUE(sz.HasValue());
+            std::vector<float> zeros(*sz / sizeof(float), 0.0f);
+            EXPECT_TRUE(const_cast<TensorBuffer&>(out)
+                            .Write<float>(absl::MakeConstSpan(zeros))
+                            .HasValue());
+          }
+          return absl::OkStatus();
+        });
+    runners.initial = std::move(r);
+  }
+  {
+    auto r = std::make_unique<MockLiteRtRunner>();
+    EXPECT_CALL(*r, CreateInputBuffers(absl::string_view("")))
+        .WillOnce([&](absl::string_view)
+                      -> absl::StatusOr<std::vector<TensorBuffer>> {
+          std::vector<TensorBuffer> bufs;
+          bufs.push_back(MakeHostFloatBuffer(env, {1, kImgTokens, kDitDim}));
+          bufs.push_back(MakeHostFloatBuffer(env, {1, 1, kDitDim}));
+          return bufs;
+        });
+    EXPECT_CALL(*r, CreateOutputBuffers(absl::string_view("")))
+        .WillOnce([&](absl::string_view)
+                      -> absl::StatusOr<std::vector<TensorBuffer>> {
+          std::vector<TensorBuffer> bufs;
+          bufs.push_back(MakeHostFloatBuffer(env, {1, kImgTokens, kPackedCh}));
+          return bufs;
+        });
+    EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+        .WillRepeatedly(testing::Return(absl::OkStatus()));
+    runners.final_stage = std::move(r);
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      auto stage, Flux3DenoiserStage::CreateForTesting(
+                      &te_source, cfg, std::move(runners),
+                      kLiteRtTensorBufferTypeHostMemory));
+  auto handover = stage->GetPromptEmbedsHandover();
+  ASSERT_NE(handover, nullptr);
+
+  // Seed `enc` with a sentinel (42.0f) via handover buffer.
+  std::vector<float> sentinel(kEncElems, 42.0f);
+  ASSERT_TRUE(const_cast<TensorBuffer&>(handover->buffer())
+                  .Write<float>(absl::MakeConstSpan(sentinel))
+                  .HasValue());
+
+  // 1. Pre-loop setup failure (bad init_latent) must NOT overwrite `enc` and
+  // must release its FlightToken.
+  {
+    TextEncoderOutput te_out;
+    te_out.active_len = 4;
+    te_out.prompt_embeds.assign(kEncElems, 77.0f);
+    te_out.prompt_embeds_flight_token = handover->TrackHostPrompt();
+    te_out.metadata.init_latent = InitLatentTensor{
+        .source_shape = {1, kPackedCh, 1, 1},
+        .channels = kPackedCh,
+        .grid_h = 1,
+        .grid_w = 1,
+        .nchw_data =
+            std::make_shared<const std::vector<float>>(kPackedCh, 1.0f),
+    };
+    EXPECT_TRUE(handover->IsInUse());
+    te_source.Push(std::move(te_out));
+    EXPECT_THAT(stage->Schedule(),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_FALSE(handover->IsInUse());
+    std::vector<float> buf_after(kEncElems, -1.0f);
+    ASSERT_TRUE(const_cast<TensorBuffer&>(handover->buffer())
+                    .Read<float>(absl::MakeSpan(buf_after))
+                    .HasValue());
+    EXPECT_FLOAT_EQ(buf_after[0], 42.0f);
+  }
+
+  // 2. Step-0 Run() failure after host Write() must mark deferred host-write
+  // state dirty and release the FlightToken so the next prompt is forced onto
+  // the host path rather than acquiring a device lease.
+  {
+    TextEncoderOutput te_out;
+    te_out.active_len = 4;
+    te_out.prompt_embeds.assign(kEncElems, 99.0f);
+    te_out.prompt_embeds_flight_token = handover->TrackHostPrompt();
+    fail_initial_run = true;
+    te_source.Push(std::move(te_out));
+    EXPECT_THAT(stage->Schedule(),
+                absl_testing::StatusIs(absl::StatusCode::kUnavailable));
+    EXPECT_FALSE(handover->IsInUse());
+    EXPECT_TRUE(handover->IsHostWriteDirty());
+    EXPECT_EQ(handover->TryAcquireLease(), nullptr);
+  }
+
+  // 3. Recovery host-fallback prompt runs step-0 cleanly and clears
+  // `IsHostWriteDirty()`.
+  {
+    TextEncoderOutput te_out;
+    te_out.active_len = 4;
+    te_out.prompt_embeds.assign(kEncElems, 77.0f);
+    te_out.prompt_embeds_flight_token = handover->TrackHostPrompt();
+    te_source.Push(std::move(te_out));
+    ASSERT_OK(stage->Schedule());
+    ASSERT_OK(stage->GetOutput());
+    EXPECT_FLOAT_EQ(seen_enc[0], 77.0f);
+    EXPECT_FALSE(handover->IsInUse());
+    EXPECT_FALSE(handover->IsHostWriteDirty());
+  }
+
+  // 4. Subsequent device-handover prompt acquires a lease and sees its own
+  // device embeddings.
+  {
+    DeviceBufferHandover::Lease lease = handover->TryAcquireLease();
+    ASSERT_NE(lease, nullptr);
+    std::vector<float> dev_vals(kEncElems, 12.5f);
+    ASSERT_TRUE(const_cast<TensorBuffer&>(handover->buffer())
+                    .Write<float>(absl::MakeConstSpan(dev_vals))
+                    .HasValue());
+    TextEncoderOutput te_out;
+    te_out.active_len = 4;
+    te_out.prompt_embeds_device_target = handover.get();
+    te_out.prompt_embeds_device_lease = std::move(lease);
+    te_source.Push(std::move(te_out));
+    ASSERT_OK(stage->Schedule());
+    ASSERT_OK(stage->GetOutput());
+    EXPECT_FLOAT_EQ(seen_enc[0], 12.5f);
+    EXPECT_FALSE(handover->IsInUse());
   }
 }
 

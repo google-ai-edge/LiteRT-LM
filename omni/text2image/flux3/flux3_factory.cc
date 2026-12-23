@@ -393,6 +393,7 @@ absl::Status CreateFlux3Components(
       auto denoiser,
       Flux3DenoiserStage::Create(text_encoder.get(), std::move(dit_cfg),
                                  std::move(dit_runners)));
+  text_encoder->TryLinkPromptEmbedsTarget(denoiser->GetPromptEmbedsHandover());
 
   // 3. Reuse shared `VaeDecoderStage` + `UnpatchifyLatents`.
   ABSL_ASSIGN_OR_RETURN(std::shared_ptr<CompiledModel> vae_model,

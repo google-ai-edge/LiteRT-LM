@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <ratio>
 #include <string>
@@ -38,12 +39,14 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_tensor_buffer_types.h"  // from @litert
+#include "litert/cc/litert_element_type.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/vendors/nvidia/cache_layout.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/litert_runner.h"
+#include "omni/base/nvidia_cuda_copy.h"
 #include "omni/base/nvidia_npu.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/flux2/flux2_math.h"
@@ -162,7 +165,8 @@ Flux3TextEncoderStage::CreateForTesting(
     std::unique_ptr<support::Tokenizer> absl_nonnull tokenizer,
     std::vector<std::unique_ptr<LiteRtRunner>> shard_runners,
     absl::string_view embed_table_fp16, Config config,
-    LiteRtTensorBufferType device_resident_buffer_type) {
+    LiteRtTensorBufferType device_resident_buffer_type,
+    const NvidiaDeviceCopyOps* absl_nullable device_copy_ops) {
   ABSL_RETURN_IF_ERROR(ValidateFramingConfig(config.framing));
   if (shard_runners.empty()) {
     return absl::InvalidArgumentError(
@@ -329,11 +333,16 @@ Flux3TextEncoderStage::CreateForTesting(
     }
   }
 
+  const NvidiaDeviceCopyOps* resolved_copy_ops =
+      device_copy_ops != nullptr ? device_copy_ops
+                                 : &GetDefaultNvidiaDeviceCopyOps();
+
   return absl::WrapUnique(new Flux3TextEncoderStage(
       prompt_source, std::move(tokenizer), std::move(shard_runners),
       std::move(shard_input_buffers), std::move(shard_output_buffers),
       embed_table_fp16, std::move(config), hidden_dim, inferred_num_heads,
-      inferred_head_dim, std::move(device_links)));
+      inferred_head_dim, std::move(device_links), device_resident_buffer_type,
+      resolved_copy_ops));
 }
 
 Flux3TextEncoderStage::Flux3TextEncoderStage(
@@ -343,7 +352,9 @@ Flux3TextEncoderStage::Flux3TextEncoderStage(
     std::vector<std::vector<TensorBuffer>> shard_input_buffers,
     std::vector<std::vector<TensorBuffer>> shard_output_buffers,
     absl::string_view embed_table_fp16, Config config, int hidden_dim,
-    int num_heads, int head_dim, DeviceResidentLinks device_links)
+    int num_heads, int head_dim, DeviceResidentLinks device_links,
+    LiteRtTensorBufferType device_resident_buffer_type,
+    const NvidiaDeviceCopyOps* absl_nonnull device_copy_ops)
     : prompt_source_(*prompt_source),
       tokenizer_(std::move(tokenizer)),
       shard_runners_(std::move(shard_runners)),
@@ -354,7 +365,49 @@ Flux3TextEncoderStage::Flux3TextEncoderStage(
       hidden_dim_(hidden_dim),
       num_heads_(num_heads),
       head_dim_(head_dim),
-      device_links_(std::move(device_links)) {}
+      device_links_(std::move(device_links)),
+      device_resident_buffer_type_(device_resident_buffer_type),
+      device_copy_ops_(device_copy_ops) {}
+
+bool Flux3TextEncoderStage::TryLinkPromptEmbedsTarget(
+    std::shared_ptr<DeviceBufferHandover> handover,
+    const NvidiaDeviceCopyOps* absl_nullable device_copy_ops) {
+  if (!IsNvidiaOmniDeviceResidentEnabled() || handover == nullptr) {
+    return false;
+  }
+  const NvidiaDeviceCopyOps* ops =
+      device_copy_ops != nullptr ? device_copy_ops : device_copy_ops_;
+  if (ops == nullptr || !ops->Available()) {
+    return false;
+  }
+  const size_t seq_len = static_cast<size_t>(config_.framing.seq_len);
+  const size_t tap_bytes =
+      seq_len * static_cast<size_t>(hidden_dim_) * sizeof(float);
+  const size_t dst_bytes =
+      seq_len * static_cast<size_t>(config_.prompt_dim) * sizeof(float);
+  auto dst_type = handover->buffer().TensorType();
+  auto dst_packed = handover->buffer().PackedSize();
+  if (!dst_type.HasValue() || dst_type->ElementType() != ElementType::Float32 ||
+      !dst_packed.HasValue() || *dst_packed != dst_bytes ||
+      TryGetDeviceBufferAddress(handover->buffer(), dst_bytes,
+                                device_resident_buffer_type_) == 0) {
+    return false;
+  }
+  for (size_t s = 0; s < shard_output_buffers_.size(); ++s) {
+    auto tap_type = shard_output_buffers_[s][0].TensorType();
+    auto tap_packed = shard_output_buffers_[s][0].PackedSize();
+    if (!tap_type.HasValue() ||
+        tap_type->ElementType() != ElementType::Float32 ||
+        !tap_packed.HasValue() || *tap_packed != tap_bytes ||
+        TryGetDeviceBufferAddress(shard_output_buffers_[s][0], tap_bytes,
+                                  device_resident_buffer_type_) == 0) {
+      return false;
+    }
+  }
+  prompt_embeds_handover_ = std::move(handover);
+  device_copy_ops_ = ops;
+  return true;
+}
 
 bool Flux3TextEncoderStage::NeedScheduleInternal() const {
   return prompt_source_.HasOutput();
@@ -371,68 +424,203 @@ absl::Status Flux3TextEncoderStage::ScheduleInternal() {
     return prompt.status();
   }
   const auto encode_start = std::chrono::steady_clock::now();
+  const auto duration_ms = [](std::chrono::steady_clock::time_point start,
+                              std::chrono::steady_clock::time_point end) {
+    return std::max(
+        0.0, std::chrono::duration<double, std::milli>(end - start).count());
+  };
   const Text2ImagePrompt& prompt_req = *prompt;
+  const size_t num_shards = shard_runners_.size();
+
+  TextEncodeTimingBreakdown breakdown;
+  breakdown.stage = "flux3_text_encoder";
+  if (num_shards > 1) {
+    breakdown.handover_ms.reserve(num_shards - 1);
+  }
+  breakdown.shard_run_ms.reserve(num_shards);
+  breakdown.mask_shared = device_links_.mask_shared_with_shard0;
+  breakdown.hidden_linked = device_links_.hidden_linked_from_prev;
 
   ABSL_ASSIGN_OR_RETURN(std::vector<int> user_tokens,
                         tokenizer_->TextToTokenIds(absl::StrCat(
                             config_.framing.prompt_prefix, prompt_req.text)));
   ABSL_ASSIGN_OR_RETURN(FramedPromptIds framed,
                         FramePromptIds(user_tokens, config_.framing));
+  const auto tokenize_end = std::chrono::steady_clock::now();
+  breakdown.tokenize_ms = duration_ms(encode_start, tokenize_end);
 
   const int seq_len = config_.framing.seq_len;
-  ABSL_ASSIGN_OR_RETURN(
-      std::vector<float> hidden,
-      LookupFp16TokenEmbeddings(framed.input_ids, embed_table_fp16_,
-                                hidden_dim_));
-  ABSL_ASSIGN_OR_RETURN(
-      std::vector<float> attention_mask,
-      BuildCausalPaddingAttentionMask(seq_len, framed.real_len, num_heads_));
-  ABSL_ASSIGN_OR_RETURN(
-      auto rope,
-      BuildQwen3VlRotaryPosEmbed(seq_len, framed.real_len, head_dim_,
-                                 config_.rope_theta, config_.pad_position_id));
-
-  const size_t num_shards = shard_runners_.size();
   const size_t tap_elements = static_cast<size_t>(seq_len) * hidden_dim_;
-  std::vector<std::vector<float>> taps(
-      num_shards, std::vector<float>(tap_elements, 0.0f));
-  std::vector<absl::Span<const float>> tap_spans;
-  tap_spans.reserve(num_shards);
+
+  // Write shard 0 token embeddings directly into its locked TensorBuffer.
+  {
+    const auto& idx0 = config_.shard_input_indices[0];
+    LITERT_ASSIGN_OR_RETURN(
+        auto hidden_lock,
+        TensorBufferScopedLock::Create<float>(
+            shard_input_buffers_[0][idx0.hidden],
+            TensorBuffer::LockMode::kWrite));
+    ABSL_RETURN_IF_ERROR(LookupFp16TokenEmbeddingsInto(
+        framed.input_ids, embed_table_fp16_, hidden_dim_,
+        absl::MakeSpan(hidden_lock.second, tap_elements)));
+  }
+  const auto embed_end = std::chrono::steady_clock::now();
+  breakdown.embed_ms = duration_ms(tokenize_end, embed_end);
+
+  // Only rewrite the attention mask and pad-position RoPE when `real_len`
+  // changes. Prefer uploading a single `[seq_len, seq_len]` plane and
+  // broadcasting across `num_heads_` on device, falling back cleanly to host
+  // locking when unavailable or on error.
+  if (last_real_len_ != framed.real_len) {
+    breakdown.mask_updated = true;
+    last_real_len_ = -1;
+    ABSL_ASSIGN_OR_RETURN(
+        auto rope,
+        BuildQwen3VlRotaryPosEmbed(seq_len, framed.real_len, head_dim_,
+                                   config_.rope_theta,
+                                   config_.pad_position_id));
+    const size_t plane_elements = static_cast<size_t>(seq_len) * seq_len;
+    const size_t mask_elements =
+        static_cast<size_t>(num_heads_) * plane_elements;
+    bool mask_updated_on_device = false;
+    if (!mask_device_broadcast_disabled_ &&
+        IsNvidiaOmniDeviceResidentEnabled() && device_copy_ops_ != nullptr &&
+        device_copy_ops_->Available()) {
+      mask_plane0_.resize(plane_elements);
+      ABSL_RETURN_IF_ERROR(FillCausalPaddingAttentionMaskInto(
+          seq_len, framed.real_len, /*num_heads=*/1,
+          absl::MakeSpan(mask_plane0_)));
+      const size_t plane_bytes = plane_elements * sizeof(float);
+      mask_updated_on_device = true;
+      for (size_t s = 0; s < num_shards; ++s) {
+        if (device_links_.mask_shared_with_shard0[s]) {
+          continue;
+        }
+        const auto& idx = config_.shard_input_indices[s];
+        if (!BroadcastHostPlaneToDeviceTensor(
+                shard_input_buffers_[s][idx.attention_mask],
+                mask_plane0_.data(), plane_bytes,
+                static_cast<size_t>(num_heads_), *device_copy_ops_,
+                device_resident_buffer_type_)) {
+          mask_updated_on_device = false;
+          mask_device_broadcast_disabled_ = true;
+          break;
+        }
+      }
+    }
+    for (size_t s = 0; s < num_shards; ++s) {
+      const auto& idx = config_.shard_input_indices[s];
+      if (!mask_updated_on_device &&
+          !device_links_.mask_shared_with_shard0[s]) {
+        LITERT_ASSIGN_OR_RETURN(
+            auto mask_lock,
+            TensorBufferScopedLock::Create<float>(
+                shard_input_buffers_[s][idx.attention_mask],
+                TensorBuffer::LockMode::kWrite));
+        ABSL_RETURN_IF_ERROR(FillCausalPaddingAttentionMaskInto(
+            seq_len, framed.real_len, num_heads_,
+            absl::MakeSpan(mask_lock.second, mask_elements)));
+      }
+      if (!device_links_.cos_shared_with_shard0[s]) {
+        LITERT_RETURN_IF_ERROR(shard_input_buffers_[s][idx.cos].Write<float>(
+            absl::MakeConstSpan(rope.first)));
+      }
+      if (!device_links_.sin_shared_with_shard0[s]) {
+        LITERT_RETURN_IF_ERROR(shard_input_buffers_[s][idx.sin].Write<float>(
+            absl::MakeConstSpan(rope.second)));
+      }
+    }
+    last_real_len_ = framed.real_len;
+    const auto mask_end = std::chrono::steady_clock::now();
+    breakdown.mask_ms = duration_ms(embed_end, mask_end);
+  }
 
   for (size_t s = 0; s < num_shards; ++s) {
     const auto& idx = config_.shard_input_indices[s];
-    if (!device_links_.hidden_linked_from_prev[s]) {
-      const absl::Span<const float> shard_in =
-          (s == 0) ? absl::MakeConstSpan(hidden)
-                   : absl::MakeConstSpan(taps[s - 1]);
-      LITERT_RETURN_IF_ERROR(
-          shard_input_buffers_[s][idx.hidden].Write<float>(shard_in));
-    }
-    if (!device_links_.mask_shared_with_shard0[s]) {
-      LITERT_RETURN_IF_ERROR(
-          shard_input_buffers_[s][idx.attention_mask].Write<float>(
-              absl::MakeConstSpan(attention_mask)));
-    }
-    if (!device_links_.cos_shared_with_shard0[s]) {
-      LITERT_RETURN_IF_ERROR(shard_input_buffers_[s][idx.cos].Write<float>(
-          absl::MakeConstSpan(rope.first)));
-    }
-    if (!device_links_.sin_shared_with_shard0[s]) {
-      LITERT_RETURN_IF_ERROR(shard_input_buffers_[s][idx.sin].Write<float>(
-          absl::MakeConstSpan(rope.second)));
+    if (s > 0) {
+      if (!device_links_.hidden_linked_from_prev[s]) {
+        const auto handover_start = std::chrono::steady_clock::now();
+        LITERT_ASSIGN_OR_RETURN(auto prev_lock,
+                                TensorBufferScopedLock::Create<float>(
+                                    shard_output_buffers_[s - 1][0],
+                                    TensorBuffer::LockMode::kRead));
+        LITERT_RETURN_IF_ERROR(shard_input_buffers_[s][idx.hidden].Write<float>(
+            absl::MakeConstSpan(prev_lock.second, tap_elements)));
+        const auto handover_end = std::chrono::steady_clock::now();
+        breakdown.handover_ms.push_back(
+            duration_ms(handover_start, handover_end));
+      } else {
+        breakdown.handover_ms.push_back(0.0);
+      }
     }
 
+    const auto run_start = std::chrono::steady_clock::now();
     ABSL_RETURN_IF_ERROR(shard_runners_[s]->Run("", shard_input_buffers_[s],
                                                 shard_output_buffers_[s]));
-    LITERT_RETURN_IF_ERROR(
-        shard_output_buffers_[s][0].Read<float>(absl::MakeSpan(taps[s])));
-    tap_spans.push_back(taps[s]);
+    const auto run_end = std::chrono::steady_clock::now();
+    breakdown.shard_run_ms.push_back(duration_ms(run_start, run_end));
   }
 
-  ABSL_ASSIGN_OR_RETURN(std::vector<float> prompt_embeds,
-                        InterleaveEncoderTaps(tap_spans, seq_len, hidden_dim_));
+  // Prefer on-device 2D interleave directly into the downstream denoiser's
+  // prompt-embeddings buffer (avoiding D2H prefetch, host staging, and H2D
+  // re-upload). Keep host fallback when `real_len <= 0` so downstream caption
+  // counting works, or when unlinked, contended, or if device copy fails.
+  const auto fetch_start = std::chrono::steady_clock::now();
+  const size_t row_bytes = static_cast<size_t>(hidden_dim_) * sizeof(float);
+  std::vector<float> prompt_embeds;
+  const DeviceBufferHandover* prompt_embeds_device_target = nullptr;
+  DeviceBufferHandover::Lease prompt_embeds_device_lease;
+  DeviceBufferHandover::FlightToken prompt_embeds_flight_token;
+  if (framed.real_len > 0 && prompt_embeds_handover_ != nullptr &&
+      device_copy_ops_ != nullptr) {
+    if (DeviceBufferHandover::Lease lease =
+            prompt_embeds_handover_->TryAcquireLease();
+        lease != nullptr) {
+      std::vector<const TensorBuffer*> taps;
+      taps.reserve(num_shards);
+      for (size_t s = 0; s < num_shards; ++s) {
+        taps.push_back(&shard_output_buffers_[s][0]);
+      }
+      if (InterleaveDeviceTapsToDeviceTensor(
+              taps, prompt_embeds_handover_->buffer(),
+              static_cast<size_t>(seq_len), row_bytes, *device_copy_ops_,
+              device_resident_buffer_type_)) {
+        prompt_embeds_device_target = prompt_embeds_handover_.get();
+        prompt_embeds_device_lease = std::move(lease);
+      } else {
+        // Acquire host-flight token before dropping the failed lease so the
+        // in-flight count never transiently drops to 0.
+        prompt_embeds_flight_token = prompt_embeds_handover_->TrackHostPrompt();
+      }
+    }
+  }
+  if (prompt_embeds_device_lease == nullptr) {
+    if (prompt_embeds_flight_token == nullptr &&
+        prompt_embeds_handover_ != nullptr) {
+      prompt_embeds_flight_token = prompt_embeds_handover_->TrackHostPrompt();
+    }
+    prompt_embeds.resize(static_cast<size_t>(seq_len) * config_.prompt_dim);
+    for (size_t s = 0; s < num_shards; ++s) {
+      LITERT_ASSIGN_OR_RETURN(
+          auto tap_lock,
+          TensorBufferScopedLock::Create<float>(shard_output_buffers_[s][0],
+                                                TensorBuffer::LockMode::kRead));
+      const float* src = tap_lock.second;
+      for (int t = 0; t < seq_len; ++t) {
+        std::memcpy(prompt_embeds.data() +
+                        static_cast<size_t>(t) * config_.prompt_dim +
+                        s * static_cast<size_t>(hidden_dim_),
+                    src + static_cast<size_t>(t) * hidden_dim_, row_bytes);
+      }
+    }
+  }
 
   const auto encode_end = std::chrono::steady_clock::now();
+  breakdown.fetch_ms = duration_ms(fetch_start, encode_end);
+  const double total_ms = duration_ms(encode_start, encode_end);
+  breakdown.total_ms = total_ms;
+  ABSL_LOG(INFO) << FormatTextEncodeTimingLine(breakdown);
+
   std::shared_ptr<StageDumpContext> stage_dump;
   if (!prompt_req.metadata.stage_dump_dir.empty()) {
     stage_dump = std::make_shared<StageDumpContext>(
@@ -445,15 +633,17 @@ absl::Status Flux3TextEncoderStage::ScheduleInternal() {
     }
   }
   ImageGenTiming timing;
-  timing.text_encode_ms =
-      std::chrono::duration<double, std::milli>(encode_end - encode_start)
-          .count();
+  timing.text_encode_ms = total_ms;
+  timing.text_encode_breakdown = std::move(breakdown);
   timing.pipeline_start = encode_start;
   timing.has_pipeline_start = true;
 
   TextEncoderOutput output;
   output.metadata = prompt_req.metadata;
   output.prompt_embeds = std::move(prompt_embeds);
+  output.prompt_embeds_device_target = prompt_embeds_device_target;
+  output.prompt_embeds_device_lease = std::move(prompt_embeds_device_lease);
+  output.prompt_embeds_flight_token = std::move(prompt_embeds_flight_token);
   output.active_len = framed.real_len;
   output.timing = std::move(timing);
   output.stage_dump = std::move(stage_dump);

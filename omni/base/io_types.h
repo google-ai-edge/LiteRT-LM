@@ -140,12 +140,36 @@ struct AudioOutput {
   int sample_rate_hz = 24000;
 };
 
+// Sub-stage latency breakdown (milliseconds) for a single text-encoder
+// invocation across single-shard (`TextEncoderStage`) and sharded
+// (`KleinTextEncoderStage`, `Flux3TextEncoderStage`) pipelines.
+struct TextEncodeTimingBreakdown {
+  std::string stage;
+  double tokenize_ms = 0.0;
+  double embed_ms = 0.0;
+  double mask_ms = 0.0;
+  // Inter-shard hidden-state transfer duration from shard `s - 1` to shard `s`
+  // (`num_shards - 1` entries; empty for single-shard encoders).
+  std::vector<double> handover_ms;
+  // Per-engine `Run()` duration (`num_shards` entries; 2 entries when a
+  // single-shard encoder also runs a negative prompt pass).
+  std::vector<double> shard_run_ms;
+  double fetch_ms = 0.0;
+  double total_ms = 0.0;
+  bool mask_updated = false;
+  // Per-shard device-resident buffer sharing flags (`num_shards` entries;
+  // empty for single-shard encoders).
+  std::vector<bool> mask_shared;
+  std::vector<bool> hidden_linked;
+};
+
 // Per-image stage timing metrics for Text-to-Image pipelines (milliseconds).
 struct ImageGenTiming {
   int img_size = 0;
   int steps = 0;
   uint64_t seed = 0;
   double text_encode_ms = 0.0;
+  std::optional<TextEncodeTimingBreakdown> text_encode_breakdown;
   std::vector<double> denoise_step_ms;
   double vae_decode_ms = 0.0;
   double total_ms = 0.0;

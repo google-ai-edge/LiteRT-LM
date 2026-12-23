@@ -47,6 +47,7 @@
 #include "litert/vendors/nvidia/cache_layout.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/litert_runner.h"
+#include "omni/base/nvidia_cuda_copy.h"
 #include "omni/base/nvidia_npu.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/flux2/flux2_math.h"
@@ -634,17 +635,31 @@ KleinDenoiserStage::CreateForTesting(
     }
   }
 
+  std::shared_ptr<DeviceBufferHandover> prompt_embeds_handover;
+  if (IsNvidiaOmniDeviceResidentEnabled() &&
+      TryGetDeviceBufferAddress(buffers.initial_in[input_indices.initial.enc],
+                                prompt_elements * sizeof(float),
+                                device_resident_buffer_type) != 0) {
+    if (auto handover = DeviceBufferHandover::Create(
+            buffers.initial_in[input_indices.initial.enc]);
+        handover.ok()) {
+      prompt_embeds_handover = std::move(*handover);
+    }
+  }
+
   return absl::WrapUnique(new KleinDenoiserStage(
       text_encoder, config, std::move(runners), input_indices,
       std::move(buffers), dit_hidden_dim, initial_outputs_temb, device_links,
-      std::move(output_names)));
+      std::move(prompt_embeds_handover), std::move(output_names)));
 }
 
 KleinDenoiserStage::KleinDenoiserStage(
     Stage<TextEncoderOutput>* absl_nonnull text_encoder,
     Flux2ModelConfig config, Runners runners, InputIndices input_indices,
     Buffers buffers, int dit_hidden_dim, bool initial_outputs_temb,
-    DeviceResidentLinks device_links, OutputNames output_names)
+    DeviceResidentLinks device_links,
+    std::shared_ptr<DeviceBufferHandover> prompt_embeds_handover,
+    OutputNames output_names)
     : text_encoder_(*text_encoder),
       config_(std::move(config)),
       input_indices_(input_indices),
@@ -653,6 +668,7 @@ KleinDenoiserStage::KleinDenoiserStage(
       dit_hidden_dim_(dit_hidden_dim),
       initial_outputs_temb_(initial_outputs_temb),
       device_links_(device_links),
+      prompt_embeds_handover_(std::move(prompt_embeds_handover)),
       output_names_(std::move(output_names)) {}
 
 std::optional<TensorBuffer> KleinDenoiserStage::DuplicateJointAAnchor() const {
@@ -680,6 +696,43 @@ absl::Status KleinDenoiserStage::ScheduleInternal() {
   if (!cond.ok()) {
     return cond.status();
   }
+
+  DeviceBufferHandover::Lease prompt_device_lease =
+      std::move(cond->prompt_embeds_device_lease);
+  DeviceBufferHandover::FlightToken prompt_flight_token =
+      std::move(cond->prompt_embeds_flight_token);
+  absl::Cleanup release_prompt_handles = [&prompt_device_lease,
+                                          &prompt_flight_token] {
+    prompt_device_lease.reset();
+    prompt_flight_token.reset();
+  };
+  const bool prompt_embeds_on_device =
+      prompt_embeds_handover_ != nullptr &&
+      cond->prompt_embeds_device_target == prompt_embeds_handover_.get() &&
+      prompt_device_lease != nullptr;
+
+  const size_t prompt_elements =
+      static_cast<size_t>(config_.seq_len) * config_.prompt_dim;
+  if (!prompt_embeds_on_device &&
+      cond->prompt_embeds.size() != prompt_elements) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "KleinDenoiserStage prompt_embeds size (%zu) does not match expected "
+        "(%zu).",
+        cond->prompt_embeds.size(), prompt_elements));
+  }
+
+  bool enc_host_write_pending = false;
+  // Declared AFTER `release_prompt_handles` so LIFO teardown marks the handover
+  // dirty while it is still marked in-flight. Avoid calling `TensorBuffer::Clear`
+  // here because its `Lock`/`Unlock` fallback can re-dirty deferred CUDA host
+  // cache state; instead force the next prompt onto the host path until a
+  // successful step-0 `Run()` consumes the host write and clears the flag.
+  absl::Cleanup clear_dirty_enc = [&] {
+    if (!enc_host_write_pending || prompt_embeds_handover_ == nullptr) {
+      return;
+    }
+    prompt_embeds_handover_->MarkHostWriteDirty(true);
+  };
 
   const int width = config_.img_size;
   const int height = config_.img_size;
@@ -781,25 +834,35 @@ absl::Status KleinDenoiserStage::ScheduleInternal() {
   timing.denoise_step_ms.clear();
   timing.denoise_step_ms.reserve(steps);
 
-  LITERT_RETURN_IF_ERROR(
-      buffers_.initial_in[input_indices_.initial.enc].Write<float>(
-          absl::MakeConstSpan(cond->prompt_embeds)));
-
   for (int step = 0; step < steps; ++step) {
     const auto step_start = std::chrono::steady_clock::now();
     const float sigma_cur = sigmas[step];
     const float sigma_next = sigmas[step + 1];
     const float dt = sigma_next - sigma_cur;
 
-    // 1. Initial embedding and modulation stage.
+    // 1. Initial embedding and modulation stage. Defer the host `enc` write to
+    // step 0 right before `Run()` so setup failures cannot leave deferred
+    // `host_dirty_` state unconsumed.
     LITERT_RETURN_IF_ERROR(
         buffers_.initial_in[input_indices_.initial.hidden].Write<float>(
             absl::MakeConstSpan(lat)));
     LITERT_RETURN_IF_ERROR(
         buffers_.initial_in[input_indices_.initial.t].Write<float>(
             absl::MakeConstSpan(&sigma_cur, 1)));
+    if (step == 0 && !prompt_embeds_on_device) {
+      enc_host_write_pending = true;
+      LITERT_RETURN_IF_ERROR(
+          buffers_.initial_in[input_indices_.initial.enc].Write<float>(
+              absl::MakeConstSpan(cond->prompt_embeds)));
+    }
     ABSL_RETURN_IF_ERROR(
         runners_.initial->Run("", buffers_.initial_in, buffers_.initial_out));
+    if (step == 0 && !prompt_embeds_on_device) {
+      enc_host_write_pending = false;
+      if (prompt_embeds_handover_ != nullptr) {
+        prompt_embeds_handover_->MarkHostWriteDirty(false);
+      }
+    }
     if (stage_dump != nullptr) {
       ABSL_RETURN_IF_ERROR(stage_dump->DumpGraphOutputs(
           "flux2_dit_initial", output_names_.initial,
@@ -959,6 +1022,8 @@ absl::Status KleinDenoiserStage::ScheduleInternal() {
         std::chrono::duration<double, std::milli>(step_end - step_start)
             .count());
   }
+  prompt_device_lease.reset();
+  prompt_flight_token.reset();
 
   DenoisedLatents output;
   output.metadata = cond->metadata;

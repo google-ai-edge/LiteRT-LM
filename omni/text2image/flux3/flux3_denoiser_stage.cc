@@ -43,6 +43,7 @@
 #include "litert/vendors/nvidia/cache_layout.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/litert_runner.h"
+#include "omni/base/nvidia_cuda_copy.h"
 #include "omni/base/nvidia_npu.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/flux2/flux2_math.h"
@@ -674,21 +675,35 @@ Flux3DenoiserStage::CreateForTesting(
     }
   }
 
+  std::shared_ptr<DeviceBufferHandover> prompt_embeds_handover;
+  if (IsNvidiaOmniDeviceResidentEnabled() &&
+      TryGetDeviceBufferAddress(buffers.initial_in[init_idx.enc],
+                                enc_elems * sizeof(float),
+                                device_resident_buffer_type) != 0) {
+    if (auto handover =
+            DeviceBufferHandover::Create(buffers.initial_in[init_idx.enc]);
+        handover.ok()) {
+      prompt_embeds_handover = std::move(*handover);
+    }
+  }
+
   return absl::WrapUnique(new Flux3DenoiserStage(
       text_encoder, std::move(config), std::move(runners), std::move(buffers),
-      elem_counts, std::move(links)));
+      elem_counts, std::move(links), std::move(prompt_embeds_handover)));
 }
 
 Flux3DenoiserStage::Flux3DenoiserStage(
     Stage<TextEncoderOutput>* absl_nonnull text_encoder, Config config,
     Runners runners, Buffers buffers, ElementCounts elem_counts,
-    DeviceResidentLinks device_links)
+    DeviceResidentLinks device_links,
+    std::shared_ptr<DeviceBufferHandover> prompt_embeds_handover)
     : text_encoder_(*text_encoder),
       config_(std::move(config)),
       runners_(std::move(runners)),
       buffers_(std::move(buffers)),
       elem_counts_(elem_counts),
-      device_links_(std::move(device_links)) {}
+      device_links_(std::move(device_links)),
+      prompt_embeds_handover_(std::move(prompt_embeds_handover)) {}
 
 bool Flux3DenoiserStage::NeedScheduleInternal() const {
   return text_encoder_.HasOutput();
@@ -705,12 +720,39 @@ absl::Status Flux3DenoiserStage::ScheduleInternal() {
     return cond.status();
   }
 
+  DeviceBufferHandover::Lease prompt_device_lease =
+      std::move(cond->prompt_embeds_device_lease);
+  DeviceBufferHandover::FlightToken prompt_flight_token =
+      std::move(cond->prompt_embeds_flight_token);
+  absl::Cleanup release_prompt_handles = [&prompt_device_lease,
+                                          &prompt_flight_token] {
+    prompt_device_lease.reset();
+    prompt_flight_token.reset();
+  };
+  const bool prompt_embeds_on_device =
+      prompt_embeds_handover_ != nullptr &&
+      cond->prompt_embeds_device_target == prompt_embeds_handover_.get() &&
+      prompt_device_lease != nullptr;
+
+  bool enc_host_write_pending = false;
+  // Declared AFTER `release_prompt_handles` so LIFO teardown marks the handover
+  // dirty while it is still marked in-flight. Avoid calling `TensorBuffer::Clear`
+  // here because its `Lock`/`Unlock` fallback can re-dirty deferred CUDA host
+  // cache state; instead force the next prompt onto the host path until a
+  // successful step-0 `Run()` consumes the host write and clears the flag.
+  absl::Cleanup clear_dirty_enc = [&] {
+    if (!enc_host_write_pending || prompt_embeds_handover_ == nullptr) {
+      return;
+    }
+    prompt_embeds_handover_->MarkHostWriteDirty(true);
+  };
+
   const int grid = config_.img_size / 16;
   const int img_tokens = grid * grid;
   const int txt_tokens = config_.text_window;
   const int dit_dim = config_.dit_hidden_dim;
   const size_t enc_elems = static_cast<size_t>(txt_tokens) * config_.prompt_dim;
-  if (cond->prompt_embeds.size() != enc_elems) {
+  if (!prompt_embeds_on_device && cond->prompt_embeds.size() != enc_elems) {
     return absl::InvalidArgumentError(absl::StrFormat(
         "Flux3DenoiserStage prompt_embeds size (%d) does not match expected "
         "(%d).",
@@ -731,12 +773,21 @@ absl::Status Flux3DenoiserStage::ScheduleInternal() {
   ABSL_ASSIGN_OR_RETURN(const std::vector<float> sigmas,
                         ComputeFlux3FlowMatchSigmas(steps, config_.flow_shift));
 
+  const auto& init_idx = config_.input_indices.initial;
   int real_len = cond->active_len;
   if (real_len <= 0) {
-    ABSL_ASSIGN_OR_RETURN(
-        real_len,
-        CountActiveCaptionTokens(cond->prompt_embeds, txt_tokens,
-                                 config_.prompt_dim));
+    if (prompt_embeds_on_device) {
+      std::vector<float> host_embeds(enc_elems, 0.0f);
+      LITERT_RETURN_IF_ERROR(buffers_.initial_in[init_idx.enc].Read<float>(
+          absl::MakeSpan(host_embeds)));
+      ABSL_ASSIGN_OR_RETURN(real_len,
+                            CountActiveCaptionTokens(host_embeds, txt_tokens,
+                                                     config_.prompt_dim));
+    } else {
+      ABSL_ASSIGN_OR_RETURN(
+          real_len, CountActiveCaptionTokens(cond->prompt_embeds, txt_tokens,
+                                             config_.prompt_dim));
+    }
   }
   ABSL_ASSIGN_OR_RETURN(const int natural_window,
                         ComputeFlux3NaturalWindow(
@@ -767,11 +818,6 @@ absl::Status Flux3DenoiserStage::ScheduleInternal() {
               absl::MakeConstSpan(joint_mask)));
     }
   }
-
-  // Write `prompt_embeds` once per prompt.
-  const auto& init_idx = config_.input_indices.initial;
-  LITERT_RETURN_IF_ERROR(buffers_.initial_in[init_idx.enc].Write<float>(
-      absl::MakeConstSpan(cond->prompt_embeds)));
 
   ABSL_ASSIGN_OR_RETURN(
       std::vector<float> lat,
@@ -838,7 +884,9 @@ absl::Status Flux3DenoiserStage::ScheduleInternal() {
     const float sigma_cur = sigmas[static_cast<size_t>(step)];
     const float sigma_next = sigmas[static_cast<size_t>(step) + 1];
 
-    // 1. `dit_initial`.
+    // 1. `dit_initial`. Defer the host `enc` write to step 0 right before
+    // `Run()` so setup failures cannot leave deferred `host_dirty_` state
+    // unconsumed.
     LITERT_RETURN_IF_ERROR(buffers_.initial_in[init_idx.hidden].Write<float>(
         absl::MakeConstSpan(lat)));
     LITERT_RETURN_IF_ERROR(buffers_.initial_in[init_idx.sigma_cur].Write<float>(
@@ -846,8 +894,19 @@ absl::Status Flux3DenoiserStage::ScheduleInternal() {
     LITERT_RETURN_IF_ERROR(
         buffers_.initial_in[init_idx.sigma_next].Write<float>(
             absl::MakeConstSpan(&sigma_next, 1)));
+    if (step == 0 && !prompt_embeds_on_device) {
+      enc_host_write_pending = true;
+      LITERT_RETURN_IF_ERROR(buffers_.initial_in[init_idx.enc].Write<float>(
+          absl::MakeConstSpan(cond->prompt_embeds)));
+    }
     ABSL_RETURN_IF_ERROR(
         runners_.initial->Run("", buffers_.initial_in, buffers_.initial_out));
+    if (step == 0 && !prompt_embeds_on_device) {
+      enc_host_write_pending = false;
+      if (prompt_embeds_handover_ != nullptr) {
+        prompt_embeds_handover_->MarkHostWriteDirty(false);
+      }
+    }
     if (stage_dump != nullptr) {
       ABSL_RETURN_IF_ERROR(stage_dump->DumpGraphOutputs(
           config_.resource_names.initial, config_.output_names.initial,
@@ -1022,6 +1081,8 @@ absl::Status Flux3DenoiserStage::ScheduleInternal() {
         std::chrono::duration<double, std::milli>(step_end - step_start)
             .count());
   }
+  prompt_device_lease.reset();
+  prompt_flight_token.reset();
 
   DenoisedLatents output = BuildDenoisedLatents(
       cond->metadata, config_.img_size, config_.img_size, steps, seed,

@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>  // NOLINT
 #include <fstream>
 #include <initializer_list>
@@ -66,6 +67,7 @@
 #include "omni/base/mock_litert_runner.h"
 #include "omni/base/model_resources.h"
 #include "omni/base/model_utils.h"
+#include "omni/base/nvidia_cuda_copy.h"
 #include "omni/base/nvidia_npu.h"
 #include "omni/base/stage.h"
 #include "omni/testing/test_bundle_utils.h"
@@ -90,6 +92,7 @@
 #include "schema/core/litertlm_header_schema_generated.h"
 #include "support/tokenizer/tokenizer.h"
 #include "support/util/test_utils.h"  // IWYU pragma: keep for ASSERT_OK
+#include "tflite/schema/schema_generated.h"  // from @litert
 
 namespace litert::omni::text2image {
 namespace {
@@ -5093,5 +5096,1309 @@ TEST_F(Flux2StagesTest,
     EXPECT_EQ(dev_arr.data, host_arr.data) << fname;
   }
 }
+
+TEST_F(Flux2StagesTest,
+       KleinTextEncoderReusesBuffersBitIdenticallyAcrossPromptLengths) {
+  class SequenceTokenizer : public support::Tokenizer {
+   public:
+    explicit SequenceTokenizer(std::vector<support::TokenIds> seq)
+        : seq_(std::move(seq)) {}
+    support::TokenizerType GetTokenizerType() const override {
+      return support::TokenizerType::kHuggingFace;
+    }
+    absl::StatusOr<support::TokenIds> TextToTokenIds(
+        absl::string_view) const override {
+      const size_t i = std::min(idx_++, seq_.size() - 1);
+      return seq_[i];
+    }
+    absl::StatusOr<int> TokenToId(absl::string_view) override {
+      return absl::NotFoundError("unused");
+    }
+    absl::StatusOr<std::string> TokenIdsToText(absl::Span<const int>,
+                                               bool) override {
+      return "";
+    }
+    std::vector<std::string> GetTokens() const override { return {}; }
+    int GetVocabSize() const override { return 32; }
+
+   private:
+    std::vector<support::TokenIds> seq_;
+    mutable size_t idx_ = 0;
+  };
+
+  constexpr int kSeqLen = 12;
+  constexpr int kHiddenDim = 4;
+  constexpr int kNumHeads = 2;
+  constexpr int kHeadDim = 8;
+  constexpr int kVocab = 32;
+  // Build deterministic FP16 embedding table with distinct rows per token ID.
+  std::string embed_table(static_cast<size_t>(kVocab) * kHiddenDim * 2, '\0');
+  for (int v = 0; v < kVocab; ++v) {
+    for (int d = 0; d < kHiddenDim; ++d) {
+      const float val = static_cast<float>(v) * 0.5f + 0.125f * d;
+      uint32_t bits = 0;
+      std::memcpy(&bits, &val, sizeof(bits));
+      const uint32_t sign = (bits >> 16) & 0x8000u;
+      const int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127 + 15;
+      const uint32_t mant = bits & 0x7FFFFFu;
+      const uint16_t h =
+          (exp <= 0) ? static_cast<uint16_t>(sign)
+                     : static_cast<uint16_t>(
+                           sign | (static_cast<uint32_t>(exp) << 10) |
+                           (mant >> 13));
+      const size_t off = (static_cast<size_t>(v) * kHiddenDim + d) * 2;
+      embed_table[off] = static_cast<char>(h & 0xFFu);
+      embed_table[off + 1] = static_cast<char>((h >> 8) & 0xFFu);
+    }
+  }
+
+  // Test longer -> same length (cached mask hit) -> shorter-after-longer ->
+  // longer-after-shorter, on both non-linked and device-linked buffers.
+  const std::vector<support::TokenIds> prompt_token_seq = {
+      {5, 6, 7, 8, 9},       // active_len = 1 + 5 + 1 = 7
+      {10, 11, 12, 13, 14},  // active_len = 7 (same length -> mask cache hit)
+      {15},                  // active_len = 3 (shorter after longer!)
+      {3, 4, 5, 6, 7, 8},    // active_len = 8 (longer after shorter!)
+  };
+
+  for (const LiteRtTensorBufferType link_type :
+       {::litert::nvidia::kNvidiaCudaTensorBufferType,
+        kLiteRtTensorBufferTypeHostMemory}) {
+    PushPromptSource prompt_source;
+    std::array<std::unique_ptr<LiteRtRunner>, 3> runners;
+    std::vector<std::array<std::vector<float>, 3>> seen_masks(
+        prompt_token_seq.size());
+    std::vector<std::vector<float>> seen_shard0_hidden(prompt_token_seq.size());
+    std::array<size_t, 3> call_idx = {0, 0, 0};
+
+    for (size_t s = 0; s < 3; ++s) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(*r,
+                    {{ElementType::Float32, {1, kSeqLen, kHiddenDim}, 4},
+                     {ElementType::Float32,
+                      {1, kNumHeads, kSeqLen, kSeqLen},
+                      4},
+                     {ElementType::Float32, {1, kSeqLen, kHeadDim}, 4},
+                     {ElementType::Float32, {1, kSeqLen, kHeadDim}, 4}},
+                    {{ElementType::Float32, {1, kSeqLen, kHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .Times(static_cast<int>(prompt_token_seq.size()))
+          .WillRepeatedly([&, s](absl::string_view,
+                                 absl::Span<const TensorBuffer> ins,
+                                 absl::Span<const TensorBuffer> outs) {
+            const size_t p = call_idx[s]++;
+            std::vector<float> h(kSeqLen * kHiddenDim);
+            std::vector<float> m(kNumHeads * kSeqLen * kSeqLen);
+            EXPECT_TRUE(const_cast<TensorBuffer&>(ins[0])
+                            .Read<float>(absl::MakeSpan(h))
+                            .HasValue());
+            EXPECT_TRUE(const_cast<TensorBuffer&>(ins[1])
+                            .Read<float>(absl::MakeSpan(m))
+                            .HasValue());
+            if (s == 0) {
+              seen_shard0_hidden[p] = h;
+            }
+            seen_masks[p][s] = m;
+            // Deterministic function of hidden and mask so stale masks or
+            // stale hidden rows immediately change outputs.
+            for (size_t i = 0; i < h.size(); ++i) {
+              h[i] = h[i] * 1.25f + static_cast<float>(s + 1) +
+                     (m[i % m.size()] == 0.0f ? 0.5f : -0.25f);
+            }
+            EXPECT_TRUE(const_cast<TensorBuffer&>(outs[0])
+                            .Write<float>(absl::MakeConstSpan(h))
+                            .HasValue());
+            return absl::OkStatus();
+          });
+      runners[s] = std::move(r);
+    }
+
+    KleinTextEncoderStage::Config te_cfg;
+    te_cfg.framing.seq_len = kSeqLen;
+    te_cfg.framing.prefix_token_ids = {1};
+    te_cfg.framing.suffix_token_ids = {2};
+    te_cfg.framing.pad_token_id = 0;
+    te_cfg.prompt_dim = 3 * kHiddenDim;
+    ASSERT_OK_AND_ASSIGN(
+        auto stage,
+        KleinTextEncoderStage::CreateForTesting(
+            &prompt_source,
+            std::make_unique<SequenceTokenizer>(prompt_token_seq),
+            std::move(runners), embed_table, te_cfg, link_type));
+
+    for (size_t p = 0; p < prompt_token_seq.size(); ++p) {
+      ASSERT_OK(prompt_source.PushPrompt("prompt"));
+      ASSERT_OK(stage->Schedule());
+      ASSERT_OK_AND_ASSIGN(TextEncoderOutput out, stage->GetOutput());
+
+      // Build independent reference for prompt `p`.
+      std::vector<int32_t> expected_ids(kSeqLen, 0);
+      expected_ids[0] = 1;
+      for (size_t i = 0; i < prompt_token_seq[p].size(); ++i) {
+        expected_ids[1 + i] = prompt_token_seq[p][i];
+      }
+      expected_ids[1 + prompt_token_seq[p].size()] = 2;
+      const int active_len = static_cast<int>(prompt_token_seq[p].size()) + 2;
+
+      ASSERT_OK_AND_ASSIGN(
+          const std::vector<float> expected_hidden,
+          LookupFp16TokenEmbeddings(expected_ids, embed_table, kHiddenDim));
+      ASSERT_OK_AND_ASSIGN(
+          const std::vector<float> expected_mask,
+          BuildCausalPaddingAttentionMask(kSeqLen, active_len, kNumHeads));
+      EXPECT_EQ(seen_shard0_hidden[p], expected_hidden) << "p=" << p;
+      for (size_t s = 0; s < 3; ++s) {
+        EXPECT_EQ(seen_masks[p][s], expected_mask)
+            << "p=" << p << " s=" << s;
+      }
+
+      std::array<std::vector<float>, 3> ref_taps;
+      std::vector<float> cur = expected_hidden;
+      for (size_t s = 0; s < 3; ++s) {
+        for (size_t i = 0; i < cur.size(); ++i) {
+          cur[i] = cur[i] * 1.25f + static_cast<float>(s + 1) +
+                   (expected_mask[i % expected_mask.size()] == 0.0f ? 0.5f
+                                                                    : -0.25f);
+        }
+        ref_taps[s] = cur;
+      }
+      ASSERT_OK_AND_ASSIGN(
+          const std::vector<float> expected_embeds,
+          InterleaveThreeEncoderTaps(ref_taps[0], ref_taps[1], ref_taps[2],
+                                     kSeqLen, kHiddenDim));
+      ASSERT_EQ(out.prompt_embeds.size(), expected_embeds.size());
+      const auto* got_bytes =
+          reinterpret_cast<const uint8_t*>(out.prompt_embeds.data());
+      const auto* exp_bytes =
+          reinterpret_cast<const uint8_t*>(expected_embeds.data());
+      EXPECT_TRUE(std::equal(
+          got_bytes, got_bytes + expected_embeds.size() * sizeof(float),
+          exp_bytes))
+          << "p=" << p;
+    }
+  }
+}
+
+TEST_F(Flux2StagesTest, KleinTextEncoderRecordsTimingBreakdownAndLinks) {
+  class SequenceTokenizer : public support::Tokenizer {
+   public:
+    explicit SequenceTokenizer(std::vector<std::vector<int>> seq)
+        : seq_(std::move(seq)) {}
+    absl::StatusOr<support::TokenIds> TextToTokenIds(
+        absl::string_view) const override {
+      const size_t i = std::min(idx_++, seq_.size() - 1);
+      return seq_[i];
+    }
+    absl::StatusOr<int> TokenToId(absl::string_view) override {
+      return absl::UnimplementedError("unused");
+    }
+    absl::StatusOr<std::string> TokenIdsToText(absl::Span<const int>,
+                                               bool) override {
+      return absl::UnimplementedError("unused");
+    }
+    support::TokenizerType GetTokenizerType() const override {
+      return support::TokenizerType::kHuggingFace;
+    }
+    std::vector<std::string> GetTokens() const override { return {}; }
+    int GetVocabSize() const override { return 16; }
+
+   private:
+    std::vector<std::vector<int>> seq_;
+    mutable size_t idx_ = 0;
+  };
+
+  constexpr int kSeqLen = 8;
+  constexpr int kHiddenDim = 4;
+  constexpr int kNumHeads = 2;
+  constexpr int kHeadDim = 4;
+  const std::string embed_table(static_cast<size_t>(16) * kHiddenDim * 2, '\0');
+  // Prompt 0: active_len=4 (mask updated); prompt 1: active_len=4 (cached);
+  // prompt 2: active_len=5 (mask updated again).
+  const std::vector<std::vector<int>> prompt_token_seq = {
+      {3, 4},
+      {5, 6},
+      {3, 4, 7},
+  };
+  const std::array<int, 3> kShardSleepsMs = {10, 18, 26};
+  const std::array<bool, 3> kExpectedMaskUpdated = {true, false, true};
+
+  for (const bool linked : {true, false}) {
+    const LiteRtTensorBufferType link_type =
+        linked ? kLiteRtTensorBufferTypeHostMemory
+               : kLiteRtTensorBufferTypeOpenClBuffer;
+    PushPromptSource prompt_source;
+    std::array<std::unique_ptr<LiteRtRunner>, 3> runners;
+    for (size_t s = 0; s < 3; ++s) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, kSeqLen, kHiddenDim}, 4},
+           {ElementType::Float32, {1, kNumHeads, kSeqLen, kSeqLen}, 4},
+           {ElementType::Float32, {1, kSeqLen, kHeadDim}, 4},
+           {ElementType::Float32, {1, kSeqLen, kHeadDim}, 4}},
+          {{ElementType::Float32, {1, kSeqLen, kHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .WillRepeatedly(
+              [s, kShardSleepsMs](absl::string_view,
+                                  absl::Span<const TensorBuffer> ins,
+                                  absl::Span<const TensorBuffer> outs) {
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(kShardSleepsMs[s]));
+                std::vector<float> h(kSeqLen * kHiddenDim, 0.0f);
+                EXPECT_TRUE(const_cast<TensorBuffer&>(ins[0])
+                                .Read<float>(absl::MakeSpan(h))
+                                .HasValue());
+                EXPECT_TRUE(const_cast<TensorBuffer&>(outs[0])
+                                .Write<float>(absl::MakeConstSpan(h))
+                                .HasValue());
+                return absl::OkStatus();
+              });
+      runners[s] = std::move(r);
+    }
+
+    KleinTextEncoderStage::Config te_cfg;
+    te_cfg.framing.seq_len = kSeqLen;
+    te_cfg.framing.prefix_token_ids = {1};
+    te_cfg.framing.suffix_token_ids = {2};
+    te_cfg.framing.pad_token_id = 0;
+    te_cfg.prompt_dim = 3 * kHiddenDim;
+    ASSERT_OK_AND_ASSIGN(
+        auto stage, KleinTextEncoderStage::CreateForTesting(
+                        &prompt_source,
+                        std::make_unique<SequenceTokenizer>(prompt_token_seq),
+                        std::move(runners), embed_table, te_cfg, link_type));
+
+    for (size_t p = 0; p < prompt_token_seq.size(); ++p) {
+      CapturingLogSink sink;
+      absl::AddLogSink(&sink);
+      absl::Cleanup remove_sink = [&] { absl::RemoveLogSink(&sink); };
+      ASSERT_OK(prompt_source.PushPrompt("prompt"));
+      ASSERT_OK(stage->Schedule());
+      ASSERT_OK_AND_ASSIGN(TextEncoderOutput out, stage->GetOutput());
+
+      ASSERT_TRUE(out.timing.has_value());
+      ASSERT_TRUE(out.timing->text_encode_breakdown.has_value());
+      const TextEncodeTimingBreakdown& b = *out.timing->text_encode_breakdown;
+      EXPECT_EQ(b.stage, "klein_text_encoder");
+      EXPECT_DOUBLE_EQ(b.total_ms, out.timing->text_encode_ms);
+      EXPECT_EQ(b.mask_updated, kExpectedMaskUpdated[p]) << "p=" << p;
+      if (!kExpectedMaskUpdated[p]) {
+        EXPECT_EQ(b.mask_ms, 0.0);
+      } else {
+        EXPECT_GE(b.mask_ms, 0.0);
+      }
+      EXPECT_THAT(b.mask_shared, ElementsAre(false, linked, linked));
+      EXPECT_THAT(b.hidden_linked, ElementsAre(false, linked, linked));
+      ASSERT_EQ(b.handover_ms.size(), 2u);
+      ASSERT_EQ(b.shard_run_ms.size(), 3u);
+      double sum_parts = b.tokenize_ms + b.embed_ms + b.mask_ms + b.fetch_ms;
+      for (double h : b.handover_ms) {
+        if (linked) {
+          EXPECT_EQ(h, 0.0);
+        } else {
+          EXPECT_GE(h, 0.0);
+        }
+        sum_parts += h;
+      }
+      for (size_t s = 0; s < 3; ++s) {
+        EXPECT_GE(b.shard_run_ms[s], kShardSleepsMs[s] * 0.8) << "s=" << s;
+        sum_parts += b.shard_run_ms[s];
+      }
+      EXPECT_GE(b.total_ms, sum_parts - 1.0);
+      const std::string line = FormatTextEncodeTimingLine(b);
+      EXPECT_TRUE(absl::StartsWith(line, "OMNI_T2I_TEXT_ENCODE_TIMING {"))
+          << line;
+      EXPECT_THAT(sink.Messages(), ::testing::Contains(line));
+    }
+  }
+}
+
+TEST_F(Flux2StagesTest,
+       KleinTextEncoderToDenoiserDeviceResidentHandoverParityAndFallback) {
+  class FakeDeviceCopyOps final : public NvidiaDeviceCopyOps {
+   public:
+    bool Available() const override { return true; }
+    bool CopyHostToDevice(uint64_t dst, const void* src,
+                          size_t bytes) const override {
+      std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(dst)), src,
+                  bytes);
+      return true;
+    }
+    bool CopyDeviceToDevice(uint64_t dst, uint64_t src,
+                            size_t bytes) const override {
+      std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(dst)),
+                  reinterpret_cast<const void*>(static_cast<uintptr_t>(src)),
+                  bytes);
+      return true;
+    }
+    bool Copy2DDeviceToDevice(uint64_t dst_device, size_t dst_pitch,
+                              size_t dst_x_bytes, uint64_t src_device,
+                              size_t src_pitch, size_t width_bytes,
+                              size_t height) const override {
+      ++copy2d_calls_;
+      if (fail_copy2d_) return false;
+      auto* dst =
+          reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(dst_device));
+      const auto* src =
+          reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(src_device));
+      for (size_t r = 0; r < height; ++r) {
+        std::memcpy(dst + r * dst_pitch + dst_x_bytes, src + r * src_pitch,
+                    width_bytes);
+      }
+      return true;
+    }
+    bool Synchronize(uint64_t) const override {
+      ++sync_calls_;
+      return true;
+    }
+    bool fail_copy2d_ = false;
+    mutable int copy2d_calls_ = 0;
+    mutable int sync_calls_ = 0;
+  };
+
+  constexpr int kImgSize = 16;
+  constexpr int kTokens = 1;
+  constexpr int kPackedCh = 128;
+  constexpr int kSeqLen = 4;
+  constexpr int kHiddenDim = 4;
+  constexpr int kPromptDim = 3 * kHiddenDim;
+  constexpr int kDitHiddenDim = 8;
+  constexpr int kRopeDim = 8;
+  constexpr int kNumHeads = 2;
+  constexpr int kHeadDim = 4;
+
+  // Build deterministic FP16 embed table of 8 rows x kHiddenDim.
+  std::string embed_table(8 * kHiddenDim * sizeof(uint16_t), '\0');
+  for (int row = 0; row < 8; ++row) {
+    for (int col = 0; col < kHiddenDim; ++col) {
+      const uint16_t fp16 =
+          static_cast<uint16_t>(0x3800u + row * 0x0100u + col * 0x0010u);
+      const size_t off = (static_cast<size_t>(row) * kHiddenDim + col) * 2;
+      embed_table[off] = static_cast<char>(fp16 & 0xFF);
+      embed_table[off + 1] = static_cast<char>((fp16 >> 8) & 0xFF);
+    }
+  }
+
+  auto run_pipeline = [&](bool link_device, bool fail_copy2d,
+                          bool contend_lease) -> std::vector<float> {
+    PushPromptSource prompt_source;
+    std::array<std::unique_ptr<LiteRtRunner>, 3> te_runners;
+    for (size_t s = 0; s < 3; ++s) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, kSeqLen, kHiddenDim}, 4},
+           {ElementType::Float32, {1, kNumHeads, kSeqLen, kSeqLen}, 4},
+           {ElementType::Float32, {1, kSeqLen, kHeadDim}, 4},
+           {ElementType::Float32, {1, kSeqLen, kHeadDim}, 4}},
+          {{ElementType::Float32, {1, kSeqLen, kHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .WillRepeatedly([s](absl::string_view,
+                              absl::Span<const TensorBuffer> ins,
+                              absl::Span<const TensorBuffer> outs) {
+            std::vector<float> h(kSeqLen * kHiddenDim, 0.0f);
+            EXPECT_TRUE(const_cast<TensorBuffer&>(ins[0])
+                            .Read<float>(absl::MakeSpan(h))
+                            .HasValue());
+            for (float& v : h) v += static_cast<float>(s + 1) * 10.0f;
+            EXPECT_TRUE(const_cast<TensorBuffer&>(outs[0])
+                            .Write<float>(absl::MakeConstSpan(h))
+                            .HasValue());
+            return absl::OkStatus();
+          });
+      te_runners[s] = std::move(r);
+    }
+
+    KleinTextEncoderStage::Config te_cfg;
+    te_cfg.framing.seq_len = kSeqLen;
+    te_cfg.framing.prefix_token_ids = {1};
+    te_cfg.framing.suffix_token_ids = {2};
+    te_cfg.framing.pad_token_id = 0;
+    te_cfg.prompt_dim = kPromptDim;
+    FakeDeviceCopyOps copy_ops;
+    copy_ops.fail_copy2d_ = fail_copy2d;
+
+    auto te_stage_or = KleinTextEncoderStage::CreateForTesting(
+        &prompt_source, std::make_unique<FakeTokenizer>(support::TokenIds{3}),
+        std::move(te_runners), embed_table, te_cfg,
+        kLiteRtTensorBufferTypeHostMemory, &copy_ops);
+    if (!te_stage_or.ok()) {
+      ADD_FAILURE() << te_stage_or.status();
+      return {};
+    }
+    auto te_stage = std::move(*te_stage_or);
+
+    std::vector<float> captured_enc(kSeqLen * kPromptDim, -999.0f);
+    KleinDenoiserStage::Runners dit_runners;
+    {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(*r,
+                    {{ElementType::Float32, {1, kTokens, kPackedCh}, 4},
+                     {ElementType::Float32, {1, kSeqLen, kPromptDim}, 4},
+                     {ElementType::Float32, {1}, 4}},
+                    {{ElementType::Float32, {1, kTokens, kDitHiddenDim}, 4},
+                     {ElementType::Float32, {1, kSeqLen, kDitHiddenDim}, 4},
+                     {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+                     {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+                     {ElementType::Float32, {1, 3 * kDitHiddenDim}, 4},
+                     {ElementType::Float32, {1, kDitHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .WillRepeatedly([&captured_enc](absl::string_view,
+                                          absl::Span<const TensorBuffer> ins,
+                                          absl::Span<const TensorBuffer> outs) {
+            EXPECT_TRUE(const_cast<TensorBuffer&>(ins[1])
+                            .Read<float>(absl::MakeSpan(captured_enc))
+                            .HasValue());
+            for (const TensorBuffer& out : outs) {
+              auto sz = out.PackedSize();
+              EXPECT_TRUE(sz.HasValue());
+              std::vector<float> zeros(*sz / sizeof(float), 0.0f);
+              EXPECT_TRUE(const_cast<TensorBuffer&>(out)
+                              .Write<float>(absl::MakeConstSpan(zeros))
+                              .HasValue());
+            }
+            return absl::OkStatus();
+          });
+      dit_runners.initial = std::move(r);
+    }
+    for (size_t i = 0; i < 2; ++i) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, kTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kSeqLen, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kSeqLen + kTokens, 1, kRopeDim}, 4},
+           {ElementType::Float32, {1, kSeqLen + kTokens, 1, kRopeDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4}},
+          {{ElementType::Float32, {1, kTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kSeqLen, kDitHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .WillRepeatedly(testing::Return(absl::OkStatus()));
+      dit_runners.double_blocks[i] = std::move(r);
+    }
+    for (size_t i = 0; i < 4; ++i) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, kSeqLen + kTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kSeqLen + kTokens, 1, kRopeDim}, 4},
+           {ElementType::Float32, {1, kSeqLen + kTokens, 1, kRopeDim}, 4},
+           {ElementType::Float32, {1, 3 * kDitHiddenDim}, 4}},
+          {{ElementType::Float32, {1, kSeqLen + kTokens, kDitHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .WillRepeatedly(testing::Return(absl::OkStatus()));
+      dit_runners.single_blocks[i] = std::move(r);
+    }
+    {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, kSeqLen + kTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kDitHiddenDim}, 4}},
+          {{ElementType::Float32, {1, kTokens, kPackedCh}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .WillRepeatedly(testing::Return(absl::OkStatus()));
+      dit_runners.final_stage = std::move(r);
+    }
+
+    Flux2ModelConfig dit_cfg;
+    dit_cfg.img_size = kImgSize;
+    dit_cfg.seq_len = kSeqLen;
+    dit_cfg.prompt_dim = kPromptDim;
+    dit_cfg.packed_ch = kPackedCh;
+    dit_cfg.steps = 1;
+    dit_cfg.is_klein = true;
+    auto dit_stage_or = KleinDenoiserStage::CreateForTesting(
+        te_stage.get(), dit_cfg, std::move(dit_runners),
+        KleinDenoiserStage::InputIndices{}, env_.get(),
+        kLiteRtTensorBufferTypeHostMemory);
+    if (!dit_stage_or.ok()) {
+      ADD_FAILURE() << dit_stage_or.status();
+      return {};
+    }
+    auto dit_stage = std::move(*dit_stage_or);
+    auto handover = dit_stage->GetPromptEmbedsHandover();
+    EXPECT_NE(handover, nullptr);
+    if (link_device) {
+      EXPECT_TRUE(te_stage->TryLinkPromptEmbedsTarget(handover, &copy_ops));
+    }
+
+    DeviceBufferHandover::Lease contended_lease;
+    if (contend_lease) {
+      contended_lease = handover->TryAcquireLease();
+      EXPECT_NE(contended_lease, nullptr);
+    }
+
+    EXPECT_OK(prompt_source.PushPrompt("hello"));
+    EXPECT_OK(te_stage->Schedule());
+    if (link_device && !fail_copy2d && !contend_lease) {
+      EXPECT_TRUE(handover->IsInUse());
+      EXPECT_EQ(copy_ops.copy2d_calls_, 3);
+      // 1 sync for on-device mask broadcast + 1 sync for 2D prompt interleave.
+      EXPECT_EQ(copy_ops.sync_calls_, 2);
+    }
+    contended_lease.reset();
+    EXPECT_OK(dit_stage->Schedule());
+    // Lease must be released as soon as the denoiser finishes its Euler loop.
+    EXPECT_FALSE(handover->IsInUse());
+    auto denoised = dit_stage->GetOutput();
+    EXPECT_OK(denoised);
+    return captured_enc;
+  };
+
+  const std::vector<float> host_enc =
+      run_pipeline(/*link_device=*/false, /*fail_copy2d=*/false,
+                   /*contend_lease=*/false);
+  const std::vector<float> device_enc =
+      run_pipeline(/*link_device=*/true, /*fail_copy2d=*/false,
+                   /*contend_lease=*/false);
+  const std::vector<float> fallback_fail_enc =
+      run_pipeline(/*link_device=*/true, /*fail_copy2d=*/true,
+                   /*contend_lease=*/false);
+  const std::vector<float> fallback_busy_enc =
+      run_pipeline(/*link_device=*/true, /*fail_copy2d=*/false,
+                   /*contend_lease=*/true);
+
+  EXPECT_EQ(device_enc, host_enc);
+  EXPECT_EQ(fallback_fail_enc, host_enc);
+  EXPECT_EQ(fallback_busy_enc, host_enc);
+}
+
+TEST_F(Flux2StagesTest,
+       KleinTextEncoderDeviceBroadcastsMultiHeadMaskAndFallsBack) {
+  class SequenceTokenizer : public support::Tokenizer {
+   public:
+    explicit SequenceTokenizer(std::vector<std::vector<int>> seq)
+        : seq_(std::move(seq)) {}
+    absl::StatusOr<support::TokenIds> TextToTokenIds(
+        absl::string_view) const override {
+      const size_t i = std::min(idx_++, seq_.size() - 1);
+      return seq_[i];
+    }
+    absl::StatusOr<int> TokenToId(absl::string_view) override {
+      return absl::UnimplementedError("unused");
+    }
+    absl::StatusOr<std::string> TokenIdsToText(absl::Span<const int>,
+                                               bool) override {
+      return absl::UnimplementedError("unused");
+    }
+    support::TokenizerType GetTokenizerType() const override {
+      return support::TokenizerType::kHuggingFace;
+    }
+    std::vector<std::string> GetTokens() const override { return {}; }
+    int GetVocabSize() const override { return 8; }
+
+   private:
+    std::vector<std::vector<int>> seq_;
+    mutable size_t idx_ = 0;
+  };
+
+  class TrackingMaskCopyOps final : public NvidiaDeviceCopyOps {
+   public:
+    bool Available() const override { return true; }
+    bool CopyHostToDevice(uint64_t dst, const void* src,
+                          size_t bytes) const override {
+      ++htod_calls_;
+      last_htod_bytes_ = bytes;
+      std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(dst)), src,
+                  bytes);
+      return true;
+    }
+    bool CopyDeviceToDevice(uint64_t dst, uint64_t src,
+                            size_t bytes) const override {
+      ++dtod_calls_;
+      if (fail_dtod_) return false;
+      std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(dst)),
+                  reinterpret_cast<const void*>(static_cast<uintptr_t>(src)),
+                  bytes);
+      return true;
+    }
+    bool Copy2DDeviceToDevice(uint64_t, size_t, size_t, uint64_t, size_t,
+                              size_t, size_t) const override {
+      return false;
+    }
+    bool Synchronize(uint64_t) const override {
+      ++sync_calls_;
+      return true;
+    }
+    bool fail_dtod_ = false;
+    mutable int htod_calls_ = 0;
+    mutable int dtod_calls_ = 0;
+    mutable int sync_calls_ = 0;
+    mutable size_t last_htod_bytes_ = 0;
+  };
+
+  constexpr int kSeqLen = 6;
+  constexpr int kHiddenDim = 4;
+  constexpr int kHeadDim = 4;
+  const std::string embed_table(8 * kHiddenDim * sizeof(uint16_t), '\0');
+
+  // Verify exact bit-identity of piecewise `FillCausalPaddingAttentionMaskInto`
+  // against the scalar reference across edge active lengths (0, mid, seq_len).
+  for (int active_len : {0, 1, 3, kSeqLen - 1, kSeqLen}) {
+    const float kCustomNeg = -123.5f;
+    ASSERT_OK_AND_ASSIGN(auto mask, BuildCausalPaddingAttentionMask(
+                                        kSeqLen, active_len, 3, kCustomNeg));
+    for (int h = 0; h < 3; ++h) {
+      for (int q = 0; q < kSeqLen; ++q) {
+        for (int k = 0; k < kSeqLen; ++k) {
+          const float expected = (k > q ? kCustomNeg : 0.0f) +
+                                 (k >= active_len ? kCustomNeg : 0.0f);
+          EXPECT_FLOAT_EQ(mask[(h * kSeqLen + q) * kSeqLen + k], expected);
+        }
+      }
+    }
+  }
+
+  for (const auto& [num_heads, expected_dtod_per_update] :
+       std::vector<std::pair<int, int>>{{5, 3}, {32, 5}}) {
+    PushPromptSource prompt_source;
+    std::vector<float> seen_mask(
+        static_cast<size_t>(num_heads) * kSeqLen * kSeqLen, 0.0f);
+    std::array<std::unique_ptr<LiteRtRunner>, 3> runners;
+    for (size_t s = 0; s < 3; ++s) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, kSeqLen, kHiddenDim}, 4},
+           {ElementType::Float32, {1, num_heads, kSeqLen, kSeqLen}, 4},
+           {ElementType::Float32, {1, kSeqLen, kHeadDim}, 4},
+           {ElementType::Float32, {1, kSeqLen, kHeadDim}, 4}},
+          {{ElementType::Float32, {1, kSeqLen, kHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .WillRepeatedly([s, &seen_mask](absl::string_view,
+                                          absl::Span<const TensorBuffer> ins,
+                                          absl::Span<const TensorBuffer>) {
+            if (s == 0) {
+              EXPECT_TRUE(const_cast<TensorBuffer&>(ins[1])
+                              .Read<float>(absl::MakeSpan(seen_mask))
+                              .HasValue());
+            }
+            return absl::OkStatus();
+          });
+      runners[s] = std::move(r);
+    }
+
+    KleinTextEncoderStage::Config te_cfg;
+    te_cfg.framing.seq_len = kSeqLen;
+    te_cfg.framing.prefix_token_ids = {1};
+    te_cfg.framing.suffix_token_ids = {2};
+    te_cfg.framing.pad_token_id = 0;
+    te_cfg.prompt_dim = 3 * kHiddenDim;
+
+    TrackingMaskCopyOps copy_ops;
+    ASSERT_OK_AND_ASSIGN(
+        auto stage,
+        KleinTextEncoderStage::CreateForTesting(
+            &prompt_source,
+            std::make_unique<SequenceTokenizer>(
+                std::vector<std::vector<int>>{{3}, {4}, {3, 4}, {3, 4, 5}}),
+            std::move(runners), embed_table, te_cfg,
+            kLiteRtTensorBufferTypeHostMemory, &copy_ops));
+
+    // Prompt 0 (active_len=3): 1 single-plane H2D + doubling D2D + 1 sync.
+    ASSERT_OK(prompt_source.PushPrompt("p0"));
+    ASSERT_OK(stage->Schedule());
+    ASSERT_OK(stage->GetOutput());
+    EXPECT_EQ(copy_ops.htod_calls_, 1);
+    EXPECT_EQ(copy_ops.last_htod_bytes_,
+              static_cast<size_t>(kSeqLen) * kSeqLen * sizeof(float));
+    EXPECT_EQ(copy_ops.dtod_calls_, expected_dtod_per_update);
+    EXPECT_EQ(copy_ops.sync_calls_, 1);
+    ASSERT_OK_AND_ASSIGN(
+        auto expected_len3,
+        BuildCausalPaddingAttentionMask(kSeqLen, /*active_len=*/3, num_heads));
+    EXPECT_EQ(seen_mask, expected_len3);
+
+    // Prompt 1 (same active_len=3): cache hit -> zero copies.
+    ASSERT_OK(prompt_source.PushPrompt("p1"));
+    ASSERT_OK(stage->Schedule());
+    ASSERT_OK(stage->GetOutput());
+    EXPECT_EQ(copy_ops.htod_calls_, 1);
+    EXPECT_EQ(copy_ops.dtod_calls_, expected_dtod_per_update);
+
+    // Prompt 2 (active_len=4): second device broadcast.
+    ASSERT_OK(prompt_source.PushPrompt("p2"));
+    ASSERT_OK(stage->Schedule());
+    ASSERT_OK(stage->GetOutput());
+    EXPECT_EQ(copy_ops.htod_calls_, 2);
+    EXPECT_EQ(copy_ops.dtod_calls_, 2 * expected_dtod_per_update);
+    EXPECT_EQ(copy_ops.sync_calls_, 2);
+    ASSERT_OK_AND_ASSIGN(
+        auto expected_len4,
+        BuildCausalPaddingAttentionMask(kSeqLen, /*active_len=*/4, num_heads));
+    EXPECT_EQ(seen_mask, expected_len4);
+
+    // Prompt 3 (active_len=5) with injected D2D failure: falls back cleanly to
+    // host lock and writes exact bit-identical mask.
+    copy_ops.fail_dtod_ = true;
+    ASSERT_OK(prompt_source.PushPrompt("p3"));
+    ASSERT_OK(stage->Schedule());
+    ASSERT_OK(stage->GetOutput());
+    ASSERT_OK_AND_ASSIGN(
+        auto expected_len5,
+        BuildCausalPaddingAttentionMask(kSeqLen, /*active_len=*/5, num_heads));
+    EXPECT_EQ(seen_mask, expected_len5);
+  }
+}
+
+TEST_F(Flux2StagesTest,
+       Flux2DenoiserHandoverParityQueuedHostBlockingAndFailureCleanup) {
+  class FakeDeviceCopyOps final : public NvidiaDeviceCopyOps {
+   public:
+    bool Available() const override { return true; }
+    bool CopyHostToDevice(uint64_t dst, const void* src,
+                          size_t bytes) const override {
+      std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(dst)), src,
+                  bytes);
+      return true;
+    }
+    bool CopyDeviceToDevice(uint64_t dst, uint64_t src,
+                            size_t bytes) const override {
+      ++dtod_calls_;
+      if (fail_dtod_) return false;
+      std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(dst)),
+                  reinterpret_cast<const void*>(static_cast<uintptr_t>(src)),
+                  bytes);
+      return true;
+    }
+    bool Copy2DDeviceToDevice(uint64_t, size_t, size_t, uint64_t, size_t,
+                              size_t, size_t) const override {
+      return false;
+    }
+    bool Synchronize(uint64_t) const override {
+      ++sync_calls_;
+      return true;
+    }
+    bool fail_dtod_ = false;
+    mutable int dtod_calls_ = 0;
+    mutable int sync_calls_ = 0;
+  };
+
+  constexpr int kImgSize = 16;
+  constexpr int kTokens = 1;
+  constexpr int kPackedCh = 128;
+  constexpr int kSeqLen = 12;
+  constexpr int kPromptDim = 4;
+  constexpr size_t kPromptElems = kSeqLen * kPromptDim;
+
+  auto run_bonsai_parity = [&](bool link_device,
+                               bool fail_dtod) -> std::vector<float> {
+    PushPromptSource prompt_source;
+    auto te_runner = std::make_unique<MockLiteRtRunner>();
+    ExpectBuffers(*te_runner,
+                  {{ElementType::Int32, {1, kSeqLen}, 4},
+                   {ElementType::Int32, {1, kSeqLen}, 4}},
+                  {{ElementType::Float32, {1, kSeqLen, kPromptDim}, 4}});
+    EXPECT_CALL(*te_runner, Run(absl::string_view(""), _, _))
+        .WillRepeatedly([](absl::string_view, absl::Span<const TensorBuffer>,
+                           absl::Span<const TensorBuffer> outs) {
+          std::vector<float> vals(kPromptElems);
+          for (size_t i = 0; i < kPromptElems; ++i) {
+            vals[i] = 1.5f + static_cast<float>(i) * 0.25f;
+          }
+          EXPECT_TRUE(const_cast<TensorBuffer&>(outs[0])
+                          .Write<float>(absl::MakeConstSpan(vals))
+                          .HasValue());
+          return absl::OkStatus();
+        });
+    FakeDeviceCopyOps copy_ops;
+    copy_ops.fail_dtod_ = fail_dtod;
+    TextEncoderStage::Config te_cfg;
+    te_cfg.seq_len = kSeqLen;
+    te_cfg.prefix_token_ids = {1};
+    te_cfg.suffix_token_ids = {2};
+    auto te_or = TextEncoderStage::Create(
+        &prompt_source, std::make_unique<FakeTokenizer>(support::TokenIds{3}),
+        std::move(te_runner), te_cfg);
+    if (!te_or.ok()) {
+      ADD_FAILURE() << te_or.status();
+      return {};
+    }
+    auto te_stage = std::move(*te_or);
+
+    std::vector<float> seen_enc(kPromptElems, -1.0f);
+    auto dit_runner = std::make_unique<MockLiteRtRunner>();
+    ExpectBuffers(*dit_runner,
+                  {{ElementType::Float32, {1, kTokens, kPackedCh}, 4},
+                   {ElementType::Float32, {1, kSeqLen, kPromptDim}, 4},
+                   {ElementType::Float32, {1}, 4},
+                   {ElementType::Float32, {kTokens, 4}, 4},
+                   {ElementType::Float32, {kSeqLen, 4}, 4}},
+                  {{ElementType::Float32, {1, kTokens, kPackedCh}, 4}});
+    EXPECT_CALL(*dit_runner, Run(absl::string_view(""), _, _))
+        .WillRepeatedly([&seen_enc](absl::string_view,
+                                    absl::Span<const TensorBuffer> ins,
+                                    absl::Span<const TensorBuffer> outs) {
+          EXPECT_TRUE(const_cast<TensorBuffer&>(ins[1])
+                          .Read<float>(absl::MakeSpan(seen_enc))
+                          .HasValue());
+          std::vector<float> zeros(kTokens * kPackedCh, 0.0f);
+          EXPECT_TRUE(const_cast<TensorBuffer&>(outs[0])
+                          .Write<float>(absl::MakeConstSpan(zeros))
+                          .HasValue());
+          return absl::OkStatus();
+        });
+
+    Flux2ModelConfig cfg;
+    cfg.img_size = kImgSize;
+    cfg.seq_len = kSeqLen;
+    cfg.prompt_dim = kPromptDim;
+    cfg.packed_ch = kPackedCh;
+    cfg.steps = 1;
+    cfg.is_klein = false;
+    auto dit_or = Flux2DenoiserStage::CreateForTesting(
+        te_stage.get(), cfg, std::move(dit_runner),
+        Flux2DenoiserStage::InputIndices{}, kLiteRtTensorBufferTypeHostMemory);
+    if (!dit_or.ok()) {
+      ADD_FAILURE() << dit_or.status();
+      return {};
+    }
+    auto dit_stage = std::move(*dit_or);
+    auto handover = dit_stage->GetPromptEmbedsHandover();
+    EXPECT_NE(handover, nullptr);
+    if (link_device) {
+      EXPECT_TRUE(te_stage->TryLinkPromptEmbedsTarget(
+          handover, &copy_ops, kLiteRtTensorBufferTypeHostMemory));
+    }
+
+    EXPECT_OK(prompt_source.PushPrompt("bonsai"));
+    EXPECT_OK(te_stage->Schedule());
+    if (link_device && !fail_dtod) {
+      EXPECT_TRUE(handover->IsInUse());
+      EXPECT_EQ(copy_ops.dtod_calls_, 1);
+      EXPECT_EQ(copy_ops.sync_calls_, 1);
+    }
+    EXPECT_OK(dit_stage->Schedule());
+    EXPECT_FALSE(handover->IsInUse());
+    EXPECT_OK(dit_stage->GetOutput());
+    return seen_enc;
+  };
+
+  const std::vector<float> host_enc =
+      run_bonsai_parity(/*link_device=*/false, /*fail_dtod=*/false);
+  const std::vector<float> dev_enc =
+      run_bonsai_parity(/*link_device=*/true, /*fail_dtod=*/false);
+  const std::vector<float> fallback_enc =
+      run_bonsai_parity(/*link_device=*/true, /*fail_dtod=*/true);
+  EXPECT_EQ(dev_enc, host_enc);
+  EXPECT_EQ(fallback_enc, host_enc);
+
+  // Verify (a) queued host-fallback prompt blocks premature device lease for
+  // prompt 3 after prompt 1 completes, (b) pre-loop setup failure (bad
+  // init_latent) does not write `enc`, and (c) step-0 Run() failure clears
+  // `enc` before a subsequent device-handover prompt runs.
+  class CustomMetaPromptSource : public PromptSource {
+   public:
+    void Push(absl::string_view text, ImageGenInputMetadata meta = {}) {
+      PushOutput(Text2ImagePrompt{
+          .metadata = std::move(meta),
+          .text = std::string(text),
+      });
+    }
+    void Finish() override {}
+
+   protected:
+    bool NeedScheduleInternal() const override { return false; }
+    absl::Status ScheduleInternal() override { return absl::OkStatus(); }
+  };
+  CustomMetaPromptSource prompt_source;
+  auto te_runner = std::make_unique<MockLiteRtRunner>();
+  ExpectBuffers(*te_runner,
+                {{ElementType::Int32, {1, kSeqLen}, 4},
+                 {ElementType::Int32, {1, kSeqLen}, 4}},
+                {{ElementType::Float32, {1, kSeqLen, kPromptDim}, 4}});
+  int te_call = 0;
+  EXPECT_CALL(*te_runner, Run(absl::string_view(""), _, _))
+      .WillRepeatedly([&te_call](absl::string_view,
+                                 absl::Span<const TensorBuffer>,
+                                 absl::Span<const TensorBuffer> outs) {
+        ++te_call;
+        std::vector<float> vals(kPromptElems, static_cast<float>(te_call * 10));
+        EXPECT_TRUE(const_cast<TensorBuffer&>(outs[0])
+                        .Write<float>(absl::MakeConstSpan(vals))
+                        .HasValue());
+        return absl::OkStatus();
+      });
+  FakeDeviceCopyOps copy_ops;
+  TextEncoderStage::Config te_cfg;
+  te_cfg.seq_len = kSeqLen;
+  te_cfg.prefix_token_ids = {1};
+  te_cfg.suffix_token_ids = {2};
+  ASSERT_OK_AND_ASSIGN(
+      auto te_stage,
+      TextEncoderStage::Create(
+          &prompt_source, std::make_unique<FakeTokenizer>(support::TokenIds{3}),
+          std::move(te_runner), te_cfg));
+
+  auto dit_runner = std::make_unique<MockLiteRtRunner>();
+  ExpectBuffers(*dit_runner,
+                {{ElementType::Float32, {1, kTokens, kPackedCh}, 4},
+                 {ElementType::Float32, {1, kSeqLen, kPromptDim}, 4},
+                 {ElementType::Float32, {1}, 4},
+                 {ElementType::Float32, {kTokens, 4}, 4},
+                 {ElementType::Float32, {kSeqLen, 4}, 4}},
+                {{ElementType::Float32, {1, kTokens, kPackedCh}, 4}});
+  bool fail_next_dit_run = false;
+  std::vector<float> last_dit_enc(kPromptElems, -1.0f);
+  EXPECT_CALL(*dit_runner, Run(absl::string_view(""), _, _))
+      .WillRepeatedly([&](absl::string_view,
+                          absl::Span<const TensorBuffer> ins,
+                          absl::Span<const TensorBuffer> outs) -> absl::Status {
+        EXPECT_TRUE(const_cast<TensorBuffer&>(ins[1])
+                        .Read<float>(absl::MakeSpan(last_dit_enc))
+                        .HasValue());
+        if (fail_next_dit_run) {
+          fail_next_dit_run = false;
+          return absl::UnavailableError("injected step-0 failure");
+        }
+        std::vector<float> zeros(kTokens * kPackedCh, 0.0f);
+        EXPECT_TRUE(const_cast<TensorBuffer&>(outs[0])
+                        .Write<float>(absl::MakeConstSpan(zeros))
+                        .HasValue());
+        return absl::OkStatus();
+      });
+
+  Flux2ModelConfig cfg;
+  cfg.img_size = kImgSize;
+  cfg.seq_len = kSeqLen;
+  cfg.prompt_dim = kPromptDim;
+  cfg.packed_ch = kPackedCh;
+  cfg.steps = 1;
+  cfg.is_klein = false;
+  ASSERT_OK_AND_ASSIGN(
+      auto dit_stage,
+      Flux2DenoiserStage::CreateForTesting(
+          te_stage.get(), cfg, std::move(dit_runner),
+          Flux2DenoiserStage::InputIndices{},
+          kLiteRtTensorBufferTypeHostMemory));
+  auto handover = dit_stage->GetPromptEmbedsHandover();
+  ASSERT_NE(handover, nullptr);
+  ASSERT_TRUE(te_stage->TryLinkPromptEmbedsTarget(
+      handover, &copy_ops, kLiteRtTensorBufferTypeHostMemory));
+
+  // Prompt 1 (value=10): device handover; Prompt 2 (value=20): queued host
+  // fallback while Prompt 1 holds the lease.
+  prompt_source.Push("p1");
+  ASSERT_OK(te_stage->Schedule());
+  EXPECT_EQ(copy_ops.dtod_calls_, 1);
+  prompt_source.Push("p2");
+  ASSERT_OK(te_stage->Schedule());
+  EXPECT_EQ(copy_ops.dtod_calls_, 1);
+
+  // Prompt 1 finishes in denoiser, but Prompt 2 is still queued -> handover
+  // MUST remain in use so Prompt 3 (value=30) cannot steal the device buffer.
+  ASSERT_OK(dit_stage->Schedule());
+  ASSERT_OK(dit_stage->GetOutput());
+  EXPECT_FLOAT_EQ(last_dit_enc[0], 10.0f);
+  EXPECT_TRUE(handover->IsInUse());
+
+  // Prompt 3 runs in text encoder while Prompt 2 is still queued: must fall
+  // back to host (dtod_calls_ remains 1).
+  prompt_source.Push("p3");
+  ASSERT_OK(te_stage->Schedule());
+  EXPECT_EQ(copy_ops.dtod_calls_, 1);
+
+  // Drain Prompt 2 (value=20) and Prompt 3 (value=30) with step-0 Run()
+  // failing on Prompt 3 -> handover marks deferred host-write state dirty so
+  // the next prompt cannot bypass host upload via a device lease.
+  ASSERT_OK(dit_stage->Schedule());
+  ASSERT_OK(dit_stage->GetOutput());
+  EXPECT_FLOAT_EQ(last_dit_enc[0], 20.0f);
+  fail_next_dit_run = true;
+  EXPECT_THAT(dit_stage->Schedule(), StatusIs(absl::StatusCode::kUnavailable));
+  EXPECT_FALSE(handover->IsInUse());
+  EXPECT_TRUE(handover->IsHostWriteDirty());
+  EXPECT_EQ(handover->TryAcquireLease(), nullptr);
+
+  // Prompt 4 (value=40): forced onto the host path while `IsHostWriteDirty()`
+  // is true (`dtod_calls_` stays 1); its successful step-0 `Run()` consumes
+  // the host write and clears `IsHostWriteDirty()`.
+  prompt_source.Push("p4");
+  ASSERT_OK(te_stage->Schedule());
+  EXPECT_EQ(copy_ops.dtod_calls_, 1);
+  ASSERT_OK(dit_stage->Schedule());
+  ASSERT_OK(dit_stage->GetOutput());
+  EXPECT_FLOAT_EQ(last_dit_enc[0], 40.0f);
+  EXPECT_FALSE(handover->IsHostWriteDirty());
+
+  // Prompt 5 (value=50): device handover resumes cleanly once dirty state is
+  // cleared (`dtod_calls_` increments to 2).
+  prompt_source.Push("p5");
+  ASSERT_OK(te_stage->Schedule());
+  EXPECT_EQ(copy_ops.dtod_calls_, 2);
+  ASSERT_OK(dit_stage->Schedule());
+  ASSERT_OK(dit_stage->GetOutput());
+  EXPECT_FLOAT_EQ(last_dit_enc[0], 50.0f);
+
+  // Prompt 6 (value=60): host fallback that fails pre-loop setup (bad
+  // init_latent) must NOT overwrite `enc` (still holds 50.0f) or dirty it.
+  copy_ops.fail_dtod_ = true;
+  ImageGenInputMetadata bad_meta;
+  bad_meta.init_latent = InitLatentTensor{
+      .source_shape = {1, kPackedCh, 2, 2},
+      .channels = kPackedCh,
+      .grid_h = 2,
+      .grid_w = 2,
+      .nchw_data =
+          std::make_shared<const std::vector<float>>(kPackedCh * 4, 1.0f),
+  };
+  prompt_source.Push("p6", bad_meta);
+  ASSERT_OK(te_stage->Schedule());
+  EXPECT_THAT(dit_stage->Schedule(),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  std::vector<float> after_setup_err(kPromptElems, -1.0f);
+  ASSERT_TRUE(const_cast<TensorBuffer&>(handover->buffer())
+                  .Read<float>(absl::MakeSpan(after_setup_err))
+                  .HasValue());
+  EXPECT_FLOAT_EQ(after_setup_err[0], 50.0f);
+  EXPECT_FALSE(handover->IsInUse());
+  EXPECT_FALSE(handover->IsHostWriteDirty());
+}
+
+TEST(Flux2FactoryWiringTest, CreateBonsaiComponentsWiresPromptHandoverCleanly) {
+  constexpr int kImgSize = 16;
+  constexpr int kGrid = kImgSize / 16;
+  constexpr int kTokens = kGrid * kGrid;
+  constexpr int kSeqLen = 16;
+  constexpr int kPromptDim = 8;
+  constexpr int kPackedCh = 128;
+
+  const std::filesystem::path root =
+      std::filesystem::path(::testing::TempDir()) / "flux2_bonsai_wiring_test";
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root);
+  absl::Cleanup rm_root = [&] {
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+  };
+  const std::filesystem::path bundle = root / "bonsai.litertlm";
+  constexpr absl::string_view kMinimalHfTokenizerJson = R"({
+    "version": "1.0",
+    "truncation": null,
+    "padding": null,
+    "added_tokens": [],
+    "normalizer": null,
+    "pre_tokenizer": {"type": "WhitespaceSplit"},
+    "post_processor": null,
+    "decoder": null,
+    "model": {
+      "type": "WordLevel",
+      "vocab": {"<|endoftext|>": 0, "user": 1, "fox": 2},
+      "unk_token": "<|endoftext|>"
+    }
+  })";
+  ASSERT_OK_AND_ASSIGN(
+      TestBundleSection tok_sec,
+      MakeZlibTokenizerSection(lm::schema::AnySectionDataType_HF_Tokenizer_Zlib,
+                               kMinimalHfTokenizerJson));
+  const std::string te_tflite = BuildMinimalTfliteModelBuffer(
+      {TestTensorSpec{.name = "args_0",
+                      .dims = {1, kSeqLen},
+                      .type = tflite::TensorType_INT32},
+       TestTensorSpec{.name = "args_1",
+                      .dims = {1, kSeqLen},
+                      .type = tflite::TensorType_INT32}},
+      {TestTensorSpec{.name = "output_0",
+                      .dims = {1, kSeqLen, kPromptDim}}});
+  const std::string dit_tflite = BuildMinimalTfliteModelBuffer(
+      {TestTensorSpec{.name = "args_0", .dims = {1, kTokens, kPackedCh}},
+       TestTensorSpec{.name = "args_1", .dims = {1, kSeqLen, kPromptDim}},
+       TestTensorSpec{.name = "args_2", .dims = {1}},
+       TestTensorSpec{.name = "args_3", .dims = {kTokens, 4}},
+       TestTensorSpec{.name = "args_4", .dims = {kSeqLen, 4}}},
+      {TestTensorSpec{.name = "output_0", .dims = {1, kTokens, kPackedCh}}});
+  const std::string vae_tflite = BuildMinimalTfliteModelBuffer(
+      {TestTensorSpec{.name = "args_0", .dims = {1, 32, 2 * kGrid, 2 * kGrid}}},
+      {TestTensorSpec{.name = "output_0", .dims = {1, 3, kImgSize, kImgSize}}});
+  lm::proto::Text2ImageMetadata meta;
+  auto* bonsai_params = meta.mutable_image_gen_model_type()
+                            ->mutable_bonsai_flux2()
+                            ->mutable_flux2_params();
+  bonsai_params->set_img_size(kImgSize);
+  bonsai_params->set_seq_len(kSeqLen);
+  bonsai_params->set_prompt_dim(kPromptDim);
+  bonsai_params->set_packed_ch(kPackedCh);
+  bonsai_params->set_default_steps(1);
+  ASSERT_OK(WriteLitertLmTestBundle(
+      bundle,
+      {TestBundleSection{
+           .data_type = lm::schema::AnySectionDataType_Text2ImageMetadataProto,
+           .bytes = meta.SerializeAsString()},
+       std::move(tok_sec),
+       MakeTfLiteModelSection("tf_lite_text_encoder", te_tflite),
+       MakeTfLiteModelSection("tf_lite_image_denoiser", dit_tflite),
+       MakeTfLiteModelSection("tf_lite_image_decoder", vae_tflite)}));
+
+  auto env_or = Environment::Create({});
+  ASSERT_TRUE(env_or.HasValue());
+  auto shared_env = std::make_shared<Environment>(std::move(*env_or));
+  ASSERT_OK_AND_ASSIGN(auto lm_res, CreateLmModelResources(bundle.string()));
+  auto resources = std::make_shared<ModelResources>(shared_env);
+  resources->SetLmModelResources(lm_res);
+
+  Flux2ModelConfig cfg;
+  cfg.img_size = kImgSize;
+  cfg.seq_len = kSeqLen;
+  cfg.prompt_dim = kPromptDim;
+  cfg.packed_ch = kPackedCh;
+  cfg.steps = 1;
+  cfg.is_klein = false;
+  ASSERT_OK(InitFlux2Resources(cfg, bundle.string(), ":nocache",
+                               lm::Backend::CPU, /*num_threads=*/1, *shared_env,
+                               *resources));
+  std::vector<std::unique_ptr<internal::StageBase>> stages;
+  Stage<Output>* output_stage = nullptr;
+  ASSERT_OK(CreateFlux2Components(cfg, bundle.string(),
+                                  std::make_unique<PushPromptSource>(),
+                                  resources, stages, &output_stage));
+  ASSERT_EQ(stages.size(), 4u);
+  ASSERT_NE(output_stage, nullptr);
+}
+
+TEST_F(Flux2StagesTest, DenoisersRejectUndersizedPromptEmbedsOnHostPath) {
+  class StubTextEncoderStage
+      : public SingleThreadedStageWithDeque<TextEncoderOutput> {
+   public:
+    void Push(TextEncoderOutput out) { PushOutput(std::move(out)); }
+
+   protected:
+    bool NeedScheduleInternal() const override { return false; }
+    absl::Status ScheduleInternal() override {
+      SetState(State::kIdle);
+      return absl::OkStatus();
+    }
+  };
+
+  constexpr int kImgSize = 16;
+  constexpr int kTokens = 1;
+  constexpr int kSeqLen = 4;
+  constexpr int kPromptDim = 8;
+  constexpr int kPackedCh = 128;
+  constexpr int kDitHiddenDim = 8;
+  constexpr int kDitHeadDim = 8;
+  constexpr int kJointTokens = kSeqLen + kTokens;
+
+  // 1. Flux2DenoiserStage rejects empty and undersized host prompt_embeds.
+  {
+    StubTextEncoderStage te_stage;
+    auto dit_runner = std::make_unique<MockLiteRtRunner>();
+    ExpectBuffers(*dit_runner,
+                  {{ElementType::Float32, {1, kTokens, kPackedCh}, 4},
+                   {ElementType::Float32, {1, kSeqLen, kPromptDim}, 4},
+                   {ElementType::Float32, {1}, 4},
+                   {ElementType::Float32, {kTokens, 4}, 4},
+                   {ElementType::Float32, {kSeqLen, 4}, 4}},
+                  {{ElementType::Float32, {1, kTokens, kPackedCh}, 4}});
+    EXPECT_CALL(*dit_runner, Run(_, _, _)).Times(0);
+
+    Flux2ModelConfig cfg;
+    cfg.img_size = kImgSize;
+    cfg.seq_len = kSeqLen;
+    cfg.prompt_dim = kPromptDim;
+    cfg.packed_ch = kPackedCh;
+    cfg.steps = 1;
+    cfg.is_klein = false;
+    ASSERT_OK_AND_ASSIGN(
+        auto dit_stage,
+        Flux2DenoiserStage::Create(&te_stage, cfg, std::move(dit_runner)));
+
+    te_stage.Push(TextEncoderOutput{});
+    EXPECT_THAT(dit_stage->Schedule(),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("prompt_embeds size")));
+
+    TextEncoderOutput undersized;
+    undersized.prompt_embeds.assign(kSeqLen * kPromptDim - 1, 1.0f);
+    te_stage.Push(std::move(undersized));
+    EXPECT_THAT(dit_stage->Schedule(),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("prompt_embeds size")));
+  }
+
+  // 2. KleinDenoiserStage rejects empty and undersized host prompt_embeds.
+  {
+    StubTextEncoderStage te_stage;
+    KleinDenoiserStage::Runners runners;
+    {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, kTokens, kPackedCh}, 4},
+           {ElementType::Float32, {1, kSeqLen, kPromptDim}, 4},
+           {ElementType::Float32, {1}, 4}},
+          {{ElementType::Float32, {1, kTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kSeqLen, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 3 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kDitHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(_, _, _)).Times(0);
+      runners.initial = std::move(r);
+    }
+    for (int i = 0; i < 2; ++i) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, kTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kSeqLen, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4}},
+          {{ElementType::Float32, {1, kTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kSeqLen, kDitHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(_, _, _)).Times(0);
+      runners.double_blocks[i] = std::move(r);
+    }
+    for (int i = 0; i < 4; ++i) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, kJointTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, 3 * kDitHiddenDim}, 4}},
+          {{ElementType::Float32, {1, kJointTokens, kDitHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(_, _, _)).Times(0);
+      runners.single_blocks[i] = std::move(r);
+    }
+    {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, kJointTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kDitHiddenDim}, 4}},
+          {{ElementType::Float32, {1, kTokens, kPackedCh}, 4}});
+      EXPECT_CALL(*r, Run(_, _, _)).Times(0);
+      runners.final_stage = std::move(r);
+    }
+
+    Flux2ModelConfig cfg;
+    cfg.img_size = kImgSize;
+    cfg.seq_len = kSeqLen;
+    cfg.prompt_dim = kPromptDim;
+    cfg.packed_ch = kPackedCh;
+    cfg.steps = 1;
+    cfg.is_klein = true;
+    ASSERT_OK_AND_ASSIGN(
+        auto dit_stage,
+        KleinDenoiserStage::Create(&te_stage, cfg, std::move(runners)));
+
+    te_stage.Push(TextEncoderOutput{});
+    EXPECT_THAT(dit_stage->Schedule(),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("prompt_embeds size")));
+
+    TextEncoderOutput undersized;
+    undersized.prompt_embeds.assign(kSeqLen * kPromptDim - 1, 1.0f);
+    te_stage.Push(std::move(undersized));
+    EXPECT_THAT(dit_stage->Schedule(),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("prompt_embeds size")));
+  }
+}
+
 }  // namespace
 }  // namespace litert::omni::text2image

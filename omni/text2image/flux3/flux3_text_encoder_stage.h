@@ -27,6 +27,7 @@
 #include "litert/c/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "omni/base/litert_runner.h"
+#include "omni/base/nvidia_cuda_copy.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/prompt_source.h"
 #include "omni/text2image/text_encoder_stage.h"
@@ -86,13 +87,24 @@ class Flux3TextEncoderStage
       absl::string_view embed_table_fp16, Config config);
 
   // Test-only factory that allows overriding the device-resident buffer type
-  // match predicate (defaults to `kNvidiaCudaTensorBufferType` in `Create`).
+  // match predicate (defaults to `kNvidiaCudaTensorBufferType` in `Create`)
+  // and optional device copy ops.
   static absl::StatusOr<std::unique_ptr<Flux3TextEncoderStage>>
-  CreateForTesting(Stage<Text2ImagePrompt>* absl_nonnull prompt_source,
-                   std::unique_ptr<support::Tokenizer> absl_nonnull tokenizer,
-                   std::vector<std::unique_ptr<LiteRtRunner>> shard_runners,
-                   absl::string_view embed_table_fp16, Config config,
-                   LiteRtTensorBufferType device_resident_buffer_type);
+  CreateForTesting(
+      Stage<Text2ImagePrompt>* absl_nonnull prompt_source,
+      std::unique_ptr<support::Tokenizer> absl_nonnull tokenizer,
+      std::vector<std::unique_ptr<LiteRtRunner>> shard_runners,
+      absl::string_view embed_table_fp16, Config config,
+      LiteRtTensorBufferType device_resident_buffer_type,
+      const NvidiaDeviceCopyOps* absl_nullable device_copy_ops = nullptr);
+
+  // Links a downstream denoiser's device-resident prompt-embeddings buffer so
+  // the N shard taps interleave directly on device via 2D device-to-device
+  // copies without host staging or PCIe round-trips. Returns true if active;
+  // falls back cleanly to host interleave when unavailable or contended.
+  bool TryLinkPromptEmbedsTarget(
+      std::shared_ptr<DeviceBufferHandover> handover,
+      const NvidiaDeviceCopyOps* absl_nullable device_copy_ops = nullptr);
 
   ~Flux3TextEncoderStage() override = default;
 
@@ -116,7 +128,9 @@ class Flux3TextEncoderStage
       std::vector<std::vector<TensorBuffer>> shard_input_buffers,
       std::vector<std::vector<TensorBuffer>> shard_output_buffers,
       absl::string_view embed_table_fp16, Config config, int hidden_dim,
-      int num_heads, int head_dim, DeviceResidentLinks device_links);
+      int num_heads, int head_dim, DeviceResidentLinks device_links,
+      LiteRtTensorBufferType device_resident_buffer_type,
+      const NvidiaDeviceCopyOps* absl_nonnull device_copy_ops);
 
   Stage<Text2ImagePrompt>& prompt_source_;
   const std::unique_ptr<support::Tokenizer> absl_nonnull tokenizer_;
@@ -129,6 +143,18 @@ class Flux3TextEncoderStage
   const int num_heads_;
   const int head_dim_;
   const DeviceResidentLinks device_links_;
+  const LiteRtTensorBufferType device_resident_buffer_type_;
+  const NvidiaDeviceCopyOps* device_copy_ops_;
+  std::shared_ptr<DeviceBufferHandover> prompt_embeds_handover_;
+  // Reusable single-head `[seq_len, seq_len]` staging plane for on-device mask
+  // broadcast (allocated lazily when device mask broadcast is active).
+  std::vector<float> mask_plane0_;
+  // Latched true if an attention_mask update fell back to host locking, so
+  // subsequent updates never mix direct device writes with dirty host caches.
+  bool mask_device_broadcast_disabled_ = false;
+  // Cached `real_len` currently written to `attention_mask`, `cos`, and `sin`
+  // input buffers (`-1` means uninitialized / invalidated).
+  int last_real_len_ = -1;
 };
 
 }  // namespace litert::omni::text2image
