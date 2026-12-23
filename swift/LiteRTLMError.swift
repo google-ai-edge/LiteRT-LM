@@ -57,10 +57,16 @@ public enum LiteRTLMStatusCode: Int, CaseIterable, Sendable {
 /// - An invalid argument or configuration value detected by the Swift API, e.g. empty session
 ///   inputs: `.invalidArgument`.
 /// - Exceeding the recurring tool call limit: `.resourceExhausted`.
-/// - A stream cancelled by `Session.cancel()` or `Session.close()`: `.cancelled`.
 ///
 /// Errors that don't come from a LiteRT-LM status, e.g. failing to parse JSON or a failing tool,
 /// have no code (`nil`).
+///
+/// ## Cancellation
+///
+/// An operation cancelled by the app with `cancel()` or `close()` throws an error with code
+/// `.cancelled`: `.session(.cancelled)` for a `Session` stream or blocking operation, and
+/// `.conversation(.cancelled)` for a `Conversation` turn. A stream that its consumer stops, e.g. by
+/// breaking out of its `for try await` loop or cancelling its task, just ends, without an error.
 public enum LiteRTLMError: Error, LocalizedError, Equatable {
   case engine(EngineError)
   case embeddingEngine(EmbeddingEngineError)
@@ -503,6 +509,8 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
     case benchmarkNotEnabled
     case benchmarkInfoUnavailable
     case responseFormatNotEnabled
+    /// The turn was cancelled with `Conversation.cancel()` or `Conversation.close()`.
+    case cancelled
 
     public static func failedToStartStream(status: Int) -> ConversationError {
       .failedToStartStream(status: status, message: "")
@@ -538,6 +546,8 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
       case .responseFormatNotEnabled:
         return
           "responseFormat cannot be used unless enableResponseFormat=true was passed to ConversationConfig."
+      case .cancelled:
+        return "The conversation operation was cancelled."
       }
     }
 
@@ -552,6 +562,8 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
         return .resourceExhausted
       case .failedToStartStream(let status, _):
         return LiteRTLMStatusCode(rawValue: status) ?? .unknown
+      case .cancelled:
+        return .cancelled
       case .failedToSerializeMessage, .invalidJson, .toolExecutionError, .benchmarkInfoUnavailable:
         return nil
       }
@@ -568,7 +580,8 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
         (.failedToSerializeMessage, .failedToSerializeMessage),
         (.benchmarkNotEnabled, .benchmarkNotEnabled),
         (.benchmarkInfoUnavailable, .benchmarkInfoUnavailable),
-        (.responseFormatNotEnabled, .responseFormatNotEnabled):
+        (.responseFormatNotEnabled, .responseFormatNotEnabled),
+        (.cancelled, .cancelled):
         return true
       case (.invalidResponse(let a), .invalidResponse(let b)),
         (.invalidJson(let a), .invalidJson(let b)):
@@ -602,7 +615,8 @@ public enum LiteRTLMError: Error, LocalizedError, Equatable {
     case failedToStartStream(status: Int, message: String)
     /// A stream that has started failed.
     case streamFailed(String)
-    /// A stream was cancelled with `Session.cancel()` or `Session.close()`.
+    /// An operation, i.e. a stream or a blocking operation, was cancelled with `Session.cancel()`
+    /// or `Session.close()`.
     case cancelled
     /// `Session.getBenchmarkInfo()` was called without enabling
     /// `ExperimentalFlags.enableBenchmark` before initializing the engine.

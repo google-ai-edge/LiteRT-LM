@@ -35,12 +35,6 @@ private let logger = Logger(
 )
 
 let recurringToolCallLimit = 25
-/// The error of a turn cancelled between two native rounds, e.g. at a tool handoff. It has the form
-/// of the error of a native round cancelled while it runs, so its `statusCode` is `.cancelled`.
-private let cancelledStreamError = LiteRTLMError.conversation(
-  .invalidResponse(
-    LiteRTLMError.failureDetails(
-      "litert_lm_conversation_send_message_stream", .cancelled, "CANCELLED: Task cancelled")))
 
 /// Serializes native calls and keeps the pointer alive through the last stream callback.
 final class ConversationHandle: @unchecked Sendable {
@@ -425,7 +419,7 @@ public final class Conversation: Sendable {
     let responseError: (String) -> LiteRTLMError = { .conversation(.invalidResponse($0)) }
     let responsePtr = try nativeHandle.withHandle { handle in
       try LiteRTLMError.create(
-        "litert_lm_conversation_send_message", responseError
+        "litert_lm_conversation_send_message", conversationSendError
       ) { out in
         litert_lm_conversation_send_message(
           handle, messageString, extraContextString, optionalArgs, out)
@@ -679,7 +673,8 @@ public final class Conversation: Sendable {
   ///   only the last round's; when `hasPendingMessage` is `true`, it is the only element and its
   ///   `finishReason` is `"appended"`). A turn that fails throws a `LiteRTLMError` (for example,
   ///   `.conversation(.notAlive)` if closed, or `.conversation(.turnInProgress)` if another
-  ///   `sendMessage` or `sendMessageStream` turn is already in flight) and has no such element.
+  ///   `sendMessage` or `sendMessageStream` turn is already in flight) and has no such element; a
+  ///   turn cancelled with `cancel()` or `close()` throws `LiteRTLMError.conversation(.cancelled)`.
   public func sendMessageStream(
     _ message: Message,
     extraContext: [String: Any]? = nil,
@@ -807,12 +802,14 @@ public final class Conversation: Sendable {
 
   /// Requests cancellation of a registered native inference stream.
   ///
-  /// Does nothing when idle, during a lone blocking send, or while only a Swift tool is
-  /// running between native rounds. In that interval the tool may continue into another
-  /// round. Call `close()` to prevent further admissions.
+  /// Does nothing when idle, during a lone blocking send, or while only a Swift tool is running
+  /// between native rounds. In that interval the tool may continue into another round. Call
+  /// `close()` to prevent further admissions.
   ///
-  /// After a successful native cancellation, only `close()` is allowed. The conversation
-  /// reports `isAlive == false` and new operations throw `LiteRTLMError.conversation(.notAlive)`.
+  /// The cancelled stream throws `LiteRTLMError.conversation(.cancelled)`, whose `statusCode` is
+  /// `.cancelled`. After a successful native cancellation, only `close()` is allowed. The
+  /// conversation reports `isAlive == false` and new operations throw
+  /// `LiteRTLMError.conversation(.notAlive)`.
   public func cancel() throws {
     try nativeHandle.cancel()
   }
@@ -1183,10 +1180,9 @@ private func streamCallback(
   }
 
   if let errorMessage = errorMessage {
-    let details = LiteRTLMError.failureDetails(
-      "litert_lm_conversation_send_message_stream", LiteRTLMError.statusCode(ofChunk: chunk),
-      String(cString: errorMessage))
-    endStream(context, userData, throwing: LiteRTLMError.conversation(.invalidResponse(details)))
+    let error = conversationStreamError(
+      LiteRTLMError.statusCode(ofChunk: chunk), String(cString: errorMessage))
+    endStream(context, userData, throwing: error)
     return
   }
 
@@ -1224,7 +1220,7 @@ private func streamCallback(
     if !context.pendingToolCalls.isEmpty {
       if context.toolCallCount >= recurringToolCallLimit {
         let error = context.nativeHandle.wasCancelled
-          ? cancelledStreamError
+          ? LiteRTLMError.conversation(.cancelled)
           : LiteRTLMError.conversation(
             .recurringToolCallLimitExceeded(limit: recurringToolCallLimit))
         endStream(context, userData, throwing: error)
@@ -1258,7 +1254,7 @@ private func streamCallback(
           if error as? LiteRTLMError == .conversation(.notAlive),
             context.nativeHandle.wasCancelled
           {
-            endStream(context, userData, throwing: cancelledStreamError)
+            endStream(context, userData, throwing: LiteRTLMError.conversation(.cancelled))
           } else {
             endStream(context, userData, throwing: error)
           }
@@ -1287,4 +1283,24 @@ private func streamCallback(
       endStream(context, userData)
     }
   }
+}
+
+/// Returns the error of a blocking `send_message` call that failed with the details `details`:
+/// `.conversation(.cancelled)` for a cancelled turn, i.e. if their status code is `.cancelled`.
+func conversationSendError(_ details: String) -> LiteRTLMError {
+  if LiteRTLMError.statusCode(ofDetails: details) == .cancelled {
+    return .conversation(.cancelled)
+  }
+  return .conversation(.invalidResponse(details))
+}
+
+/// Returns the error of a conversation stream whose chunk carries the status code `code` and the
+/// native error message `message`: `.conversation(.cancelled)` for a cancelled turn.
+func conversationStreamError(_ code: LiteRTLMStatusCode, _ message: String) -> LiteRTLMError {
+  if code == .cancelled {
+    return .conversation(.cancelled)
+  }
+  return .conversation(
+    .invalidResponse(
+      LiteRTLMError.failureDetails("litert_lm_conversation_send_message_stream", code, message)))
 }

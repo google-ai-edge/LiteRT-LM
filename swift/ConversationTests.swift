@@ -278,19 +278,41 @@ class ConversationTests: XCTestCase {
     }
 
     XCTAssertNotNil(didReceiveError, "Stream should throw an error when cancelled.")
-    if let error = didReceiveError as? LiteRTLMError,
-      case .conversation(let conversationError) = error,
-      case .invalidResponse(let details) = conversationError
-    {
-      XCTAssertTrue(
-        details.contains("CANCELLED"),
-        "Error details should contain 'CANCELLED', but was: \(details)")
-      XCTAssertEqual(error.statusCode, .cancelled)
-    } else {
-      XCTFail(
-        "Expected LiteRTLMError.conversation(.invalidResponse(...)) containing 'CANCELLED', but got: \(String(describing: didReceiveError))"
-      )
+    let error = didReceiveError as? LiteRTLMError
+    XCTAssertEqual(error, .conversation(.cancelled))
+    XCTAssertEqual(error?.statusCode, .cancelled)
+  }
+
+  func testStreamErrorDetectsCancellationByStatusCode() {
+    XCTAssertEqual(conversationStreamError(.cancelled, "Task cancelled"), .conversation(.cancelled))
+    let error = conversationStreamError(.internal, "CANCELLED: not a cancellation")
+    guard case .conversation(.invalidResponse(let details)) = error else {
+      return XCTFail("Unexpected error: \(error)")
     }
+    XCTAssertEqual(error.statusCode, .internal)
+    XCTAssertTrue(details.hasSuffix("CANCELLED: not a cancellation"), details)
+
+    let cancelled = LiteRTLMError.conversation(.cancelled)
+    XCTAssertEqual(cancelled.statusCode, .cancelled)
+    XCTAssertFalse(cancelled.errorDescription?.isEmpty ?? true)
+    XCTAssertNotEqual(cancelled, .conversation(.invalidResponse("CANCELLED: Task cancelled")))
+  }
+
+  func testSendErrorDetectsCancellationByStatusCode() {
+    let cancelled = LiteRTLMError.failureDetails(
+      "litert_lm_conversation_send_message", .cancelled, "Task cancelled")
+    XCTAssertEqual(conversationSendError(cancelled), .conversation(.cancelled))
+    for code in [LiteRTLMStatusCode.internal, .invalidArgument, .failedPrecondition] {
+      let details = LiteRTLMError.failureDetails(
+        "litert_lm_conversation_send_message", code, "CANCELLED: not a cancellation")
+      let error = conversationSendError(details)
+      XCTAssertEqual(error, .conversation(.invalidResponse(details)))
+      XCTAssertEqual(error.statusCode, code)
+    }
+    // Details without a native status aren't a cancellation either.
+    XCTAssertEqual(
+      conversationSendError("CANCELLED: Task cancelled"),
+      .conversation(.invalidResponse("CANCELLED: Task cancelled")))
   }
 
   func testFailedStreamHasNoEndOfTurn() async throws {
@@ -1245,9 +1267,7 @@ class ConversationTests: XCTestCase {
 
   private func expectCancelledDecode(_ read: () async throws -> Void) async throws {
     do { try await read(); throw TestFailure("Expected cancellation of the active decode") }
-    catch LiteRTLMError.conversation(.invalidResponse(let message)) {
-      try require(message.contains("CANCELLED"), message)
-    }
+    catch LiteRTLMError.conversation(.cancelled) {}
   }
 
   func testUserSendAfterSuccessfulStreamCancel() async {
@@ -1310,10 +1330,9 @@ class ConversationTests: XCTestCase {
     do { for try await _ in stream {} } catch let error as LiteRTLMError { end = error }
     try require(try receipt.runs == 0, "A pending tool ran after cancellation")
     try require(!gate.followup.reached(), "Callback from a subsequent native registration")
-    guard case .conversation(.invalidResponse(let details))? = end else {
-      throw TestFailure("Expected cancellation at handoff, got \(String(describing: end))")
-    }
-    try require(details.contains("CANCELLED"), details)
+    try require(
+      end == .conversation(.cancelled),
+      "Expected cancellation at handoff, got \(String(describing: end))")
     try require(
       end?.statusCode == .cancelled,
       "Expected status code CANCELLED at handoff, got \(String(describing: end?.statusCode))")
