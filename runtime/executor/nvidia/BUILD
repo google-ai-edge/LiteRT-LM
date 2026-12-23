@@ -26,6 +26,76 @@ package(
 licenses(["notice"])
 
 cc_library(
+    name = "embedder_program",
+    srcs = ["embedder_program.cc"],
+    hdrs = ["embedder_program.h"],
+    deps = [
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/c:litert_common",
+        "@litert//litert/c:litert_model",
+        "@litert//litert/c:litert_model_types",
+        "@litert//litert/c:litert_op_code",
+        "@litert//litert/c:litert_op_options",
+        "@litert//litert/cc:litert_model",
+        "@litert//tflite/types:half",
+    ],
+)
+
+cc_test(
+    name = "embedder_program_test",
+    srcs = ["embedder_program_test.cc"],
+    tags = [
+        "noandroid",
+        "noios",
+        "nomacos",
+        "nowindows",
+    ],
+    deps = [
+        ":embedder_program",
+        ":embedder_test_util",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/c:litert_common",
+        "@litert//litert/c:litert_model",
+        "@litert//litert/c:litert_model_types",
+        "@litert//litert/cc:litert_buffer_ref",
+        "@litert//litert/cc:litert_common",
+        "@litert//litert/cc:litert_compiled_model",
+        "@litert//litert/cc:litert_element_type",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_model",
+        "@litert//litert/cc:litert_options",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/test:matchers",
+        "//runtime/components/embedding_lookup:embedding_lookup_text",
+        "//runtime/util:test_utils",
+        "@litert//tflite/schema:schema_fbs",
+        "@litert//tflite/types:half",
+    ],
+)
+
+cc_library(
+    name = "embedder_test_util",
+    testonly = True,
+    hdrs = ["embedder_test_util.h"],
+    deps = [
+        "@flatbuffers//:runtime_cc",
+        "@litert//tflite/schema:schema_fbs",
+    ],
+)
+
+cc_library(
     name = "executor_internals",
     hdrs = ["executor_internals.h"],
     deps = [
