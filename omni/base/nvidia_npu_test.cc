@@ -381,5 +381,39 @@ TEST(NvidiaNpuTest, SetNvidiaCacheEnvIfUnsetCreatesDirsAndRespectsOverrides) {
             (expected_rel_root / "cuda").string());
 }
 
+TEST(NvidiaNpuTest, DeviceResidentSwitchDefaultsOnAndHonoursZero) {
+  const auto orig = GetEnv(kNvidiaOmniDeviceResidentEnvVar);
+  absl::Cleanup restore = [&] {
+    RestoreEnv(kNvidiaOmniDeviceResidentEnvVar, orig);
+  };
+
+  UnsetEnv(kNvidiaOmniDeviceResidentEnvVar);
+  EXPECT_TRUE(IsNvidiaOmniDeviceResidentEnabled());
+
+  SetEnv(kNvidiaOmniDeviceResidentEnvVar, "");
+  EXPECT_TRUE(IsNvidiaOmniDeviceResidentEnabled());
+
+  SetEnv(kNvidiaOmniDeviceResidentEnvVar, "   ");
+  EXPECT_TRUE(IsNvidiaOmniDeviceResidentEnabled());
+
+  SetEnv(kNvidiaOmniDeviceResidentEnvVar, "1");
+  EXPECT_TRUE(IsNvidiaOmniDeviceResidentEnabled());
+
+  SetEnv(kNvidiaOmniDeviceResidentEnvVar, "0");
+  EXPECT_FALSE(IsNvidiaOmniDeviceResidentEnabled());
+
+  SetEnv(kNvidiaOmniDeviceResidentEnvVar, " 0 ");
+  EXPECT_FALSE(IsNvidiaOmniDeviceResidentEnabled());
+
+  SetEnv(kNvidiaOmniDeviceResidentEnvVar, "false");
+  EXPECT_FALSE(IsNvidiaOmniDeviceResidentEnabled());
+
+  SetEnv(kNvidiaOmniDeviceResidentEnvVar, "FALSE");
+  EXPECT_FALSE(IsNvidiaOmniDeviceResidentEnabled());
+
+  SetEnv(kNvidiaOmniDeviceResidentEnvVar, "  FaLsE \t");
+  EXPECT_FALSE(IsNvidiaOmniDeviceResidentEnabled());
+}
+
 }  // namespace
 }  // namespace litert::omni

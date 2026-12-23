@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <filesystem>  // NOLINT
 #include <fstream>
+#include <initializer_list>
 #include <ios>
 #include <limits>
 #include <memory>
@@ -45,9 +46,12 @@
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/litert_common.h"  // from @litert
+#include "litert/c/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/litert_element_type.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_layout.h"  // from @litert
@@ -56,6 +60,7 @@
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/options/litert_gpu_options.h"  // from @litert
+#include "litert/vendors/nvidia/cache_layout.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/litert_runner.h"
 #include "omni/base/mock_litert_runner.h"
@@ -76,6 +81,7 @@
 #include "omni/text2image/text2image_session.h"
 #include "omni/text2image/text_encoder_stage.h"
 #include "omni/utils/npy_reader.h"
+#include "omni/utils/tensor_utils.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/proto/text2image_session_config.pb.h"
 #include "runtime/util/file_util.h"
@@ -3404,5 +3410,599 @@ TEST(Flux2FactoryTest, ValidateFlux2SessionImageSizeRejectsMismatchedProto) {
                        HasSubstr("Text2ImageSessionConfig")));
 }
 
+TEST_F(Flux2StagesTest,
+       KleinDeviceResidentSharesHandlesAndMatchesHostPathBitForBit) {
+  const std::optional<std::string> orig_val =
+      lm::GetNvidiaEnvValue(kNvidiaOmniDeviceResidentEnvVar);
+  absl::Cleanup restore_env = [&] {
+    RestoreEnvVar(kNvidiaOmniDeviceResidentEnvVar, orig_val);
+  };
+
+  struct RunResult {
+    std::vector<float> prompt_embeds;
+    std::vector<float> packed_latents;
+    std::vector<std::string> call_sequence;
+    std::array<LiteRtTensorBuffer, 3> te_hidden_in = {};
+    std::array<LiteRtTensorBuffer, 3> te_mask_in = {};
+    std::array<LiteRtTensorBuffer, 3> te_cos_in = {};
+    std::array<LiteRtTensorBuffer, 3> te_sin_in = {};
+    std::array<LiteRtTensorBuffer, 3> te_hidden_out = {};
+    std::array<LiteRtTensorBuffer, 6> init_out = {};
+    std::array<LiteRtTensorBuffer, 2> dbl_img_in = {};
+    std::array<LiteRtTensorBuffer, 2> dbl_txt_in = {};
+    std::array<LiteRtTensorBuffer, 2> dbl_cos_in = {};
+    std::array<LiteRtTensorBuffer, 2> dbl_sin_in = {};
+    std::array<LiteRtTensorBuffer, 2> dbl_mod_img_in = {};
+    std::array<LiteRtTensorBuffer, 2> dbl_mod_txt_in = {};
+    std::array<LiteRtTensorBuffer, 2> dbl_img_out = {};
+    std::array<LiteRtTensorBuffer, 2> dbl_txt_out = {};
+    std::array<LiteRtTensorBuffer, 4> sgl_joint_in = {};
+    std::array<LiteRtTensorBuffer, 4> sgl_cos_in = {};
+    std::array<LiteRtTensorBuffer, 4> sgl_sin_in = {};
+    std::array<LiteRtTensorBuffer, 4> sgl_mod_in = {};
+    std::array<LiteRtTensorBuffer, 4> sgl_joint_out = {};
+    LiteRtTensorBuffer final_joint_in = nullptr;
+    LiteRtTensorBuffer final_temb_in = nullptr;
+    void* joint_a_ptr = nullptr;
+    void* dbl1_txt_out_ptr = nullptr;
+    void* dbl1_img_out_ptr = nullptr;
+    bool has_joint_a_anchor = false;
+  };
+
+  auto run_pipeline =
+      [&](const char* env_value, LiteRtTensorBufferType target_buf_type,
+          const Environment* denoiser_env,
+          const TensorBuffer* shared_joint_a = nullptr,
+          bool unaligned_joint_a = false,
+          bool mismatched_dbl1_shape = false) -> absl::StatusOr<RunResult> {
+    if (env_value == nullptr) {
+      lm::UnsetNvidiaEnvValue(kNvidiaOmniDeviceResidentEnvVar);
+    } else {
+      lm::SetNvidiaEnvValue(kNvidiaOmniDeviceResidentEnvVar, env_value);
+    }
+
+    Flux2ModelConfig config;
+    config.is_klein = true;
+    config.seq_len = 8;
+    config.prompt_dim = 12;  // 3 * kHiddenDim
+    config.img_size = 32;    // grid=2, tokens=4
+    config.packed_ch = 128;
+    config.steps = 2;
+    config.default_seed = 42;
+    constexpr int kHiddenDim = 4;
+    constexpr int kNumHeads = 2;
+    constexpr int kQwenHeadDim = 4;
+    constexpr int kTokens = 4;
+    constexpr int kDitHiddenDim = 8;  // txt_bytes = 8 * 8 * 4 = 256 (aligned!)
+    constexpr int kDitHeadDim = 8;
+    const int kJointTokens = config.seq_len + kTokens;
+    const size_t kJointElems =
+        static_cast<size_t>(kJointTokens) * kDitHiddenDim;
+
+    // 256-byte aligned backing storage for `single_in[0][joint]` so
+    // `TryAliasDouble1OutputsIntoJoint` passes alignment checks cleanly.
+    std::vector<uint8_t> aligned_storage(kJointElems * sizeof(float) + 512, 0);
+    uintptr_t raw_addr = reinterpret_cast<uintptr_t>(aligned_storage.data());
+    uintptr_t aligned_addr = (raw_addr + 255) & ~uintptr_t{255};
+    if (unaligned_joint_a) {
+      aligned_addr += 64;
+    }
+    void* joint_a_backing = reinterpret_cast<void*>(aligned_addr);
+
+    std::vector<uint16_t> embed_u16(1024 * kHiddenDim, 0x3C00);  // 1.0f
+    for (size_t i = 0; i < embed_u16.size(); ++i) {
+      embed_u16[i] = static_cast<uint16_t>((i % 2 == 0) ? 0x3C00 : 0x3800);
+    }
+    absl::string_view embed_table_bytes(
+        reinterpret_cast<const char*>(embed_u16.data()),
+        embed_u16.size() * sizeof(uint16_t));
+    PushPromptSource prompt_source(ImageGenInputMetadata{
+        .width = 32,
+        .height = 32,
+        .num_inference_steps = 2,
+        .seed = 42,
+        .has_explicit_seed = true});
+
+    auto read_all = [](const TensorBuffer& buf) {
+      auto& mut = const_cast<TensorBuffer&>(buf);
+      auto sz = mut.PackedSize();
+      EXPECT_TRUE(sz.HasValue());
+      std::vector<float> vals(*sz / sizeof(float), 0.0f);
+      EXPECT_TRUE(mut.Read<float>(absl::MakeSpan(vals)).HasValue());
+      return vals;
+    };
+    auto write_all = [](const TensorBuffer& buf, absl::Span<const float> vals) {
+      auto& mut = const_cast<TensorBuffer&>(buf);
+      EXPECT_TRUE(mut.Write<float>(vals).HasValue());
+    };
+    auto get_host_ptr = [](const TensorBuffer& buf) -> void* {
+      auto& mut = const_cast<TensorBuffer&>(buf);
+      auto locked = mut.Lock(TensorBuffer::LockMode::kRead);
+      EXPECT_TRUE(locked.HasValue());
+      void* p = *locked;
+      EXPECT_TRUE(mut.Unlock().HasValue());
+      return p;
+    };
+
+    RunResult res;
+    std::array<std::unique_ptr<LiteRtRunner>, 3> textenc_runners;
+    for (int s = 0; s < 3; ++s) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, config.seq_len, kHiddenDim}, 4},
+           {ElementType::Float32,
+            {1, kNumHeads, config.seq_len, config.seq_len},
+            4},
+           {ElementType::Float32, {1, config.seq_len, kQwenHeadDim}, 4},
+           {ElementType::Float32, {1, config.seq_len, kQwenHeadDim}, 4}},
+          {{ElementType::Float32, {1, config.seq_len, kHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .WillOnce([&, s](absl::string_view,
+                           absl::Span<const TensorBuffer> ins,
+                           absl::Span<const TensorBuffer> outs) {
+            res.call_sequence.push_back(absl::StrCat("textenc_", s));
+            res.te_hidden_in[s] = ins[0].Get();
+            res.te_mask_in[s] = ins[1].Get();
+            res.te_cos_in[s] = ins[2].Get();
+            res.te_sin_in[s] = ins[3].Get();
+            res.te_hidden_out[s] = outs[0].Get();
+            auto h = read_all(ins[0]);
+            auto mask = read_all(ins[1]);
+            auto cos = read_all(ins[2]);
+            auto sin = read_all(ins[3]);
+            std::vector<float> out_v(h.size());
+            for (size_t i = 0; i < h.size(); ++i) {
+              out_v[i] = h[i] * 1.1f + 0.01f * (s + 1) +
+                         0.001f * cos[i % cos.size()] +
+                         0.001f * sin[i % sin.size()] +
+                         (mask[i % mask.size()] == 0.0f ? 0.05f : -0.02f);
+            }
+            write_all(outs[0], out_v);
+            return absl::OkStatus();
+          });
+      textenc_runners[s] = std::move(r);
+    }
+
+    KleinTextEncoderStage::Config te_cfg;
+    te_cfg.framing.seq_len = config.seq_len;
+    te_cfg.framing.prefix_token_ids = {1};
+    te_cfg.framing.suffix_token_ids = {2};
+    te_cfg.framing.pad_token_id = 0;
+    te_cfg.prompt_dim = config.prompt_dim;
+    ABSL_ASSIGN_OR_RETURN(
+        auto textenc_stage,
+        KleinTextEncoderStage::CreateForTesting(
+            &prompt_source,
+            std::make_unique<FakeTokenizer>(support::TokenIds{7, 9}),
+            std::move(textenc_runners), embed_table_bytes, te_cfg,
+            target_buf_type));
+
+    KleinDenoiserStage::Runners dit_runners;
+    {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, kTokens, config.packed_ch}, 4},
+           {ElementType::Float32, {1, config.seq_len, config.prompt_dim}, 4},
+           {ElementType::Float32, {1}, 4}},
+          {{ElementType::Float32, {1, kTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, config.seq_len, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 3 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kDitHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .Times(2)
+          .WillRepeatedly([&](absl::string_view,
+                              absl::Span<const TensorBuffer> ins,
+                              absl::Span<const TensorBuffer> outs) {
+            res.call_sequence.push_back("dit_initial");
+            for (size_t k = 0; k < 6; ++k) res.init_out[k] = outs[k].Get();
+            auto hidden = read_all(ins[0]);
+            auto enc = read_all(ins[1]);
+            auto t = read_all(ins[2]);
+            std::vector<float> img_o(kTokens * kDitHiddenDim);
+            for (size_t i = 0; i < img_o.size(); ++i) {
+              img_o[i] = hidden[i % hidden.size()] * 0.5f + t[0] * 0.1f;
+            }
+            std::vector<float> txt_o(config.seq_len * kDitHiddenDim);
+            for (size_t i = 0; i < txt_o.size(); ++i) {
+              txt_o[i] = enc[i % enc.size()] * 0.25f + t[0] * 0.2f;
+            }
+            std::vector<float> mod_img(6 * kDitHiddenDim, 0.3f + t[0]);
+            std::vector<float> mod_txt(6 * kDitHiddenDim, -0.2f + t[0]);
+            std::vector<float> mod_sgl(3 * kDitHiddenDim, 0.4f + t[0]);
+            std::vector<float> temb(kDitHiddenDim, 0.5f + t[0]);
+            write_all(outs[0], img_o);
+            write_all(outs[1], txt_o);
+            write_all(outs[2], mod_img);
+            write_all(outs[3], mod_txt);
+            write_all(outs[4], mod_sgl);
+            write_all(outs[5], temb);
+            return absl::OkStatus();
+          });
+      dit_runners.initial = std::move(r);
+    }
+
+    for (int d = 0; d < 2; ++d) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      // When `mismatched_dbl1_shape` is true, give double_block_1 an
+      // equivalent-element-count 2D image input shape `[1, kTokens*kDitHiddenDim]`
+      // so `TryLinkDeviceBuffers` rejects the shape mismatch and falls back to
+      // host transfer cleanly.
+      const std::vector<int32_t> img_in_dims =
+          (d == 1 && mismatched_dbl1_shape)
+              ? std::vector<int32_t>{1, kTokens * kDitHiddenDim}
+              : std::vector<int32_t>{1, kTokens, kDitHiddenDim};
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, img_in_dims, 4},
+           {ElementType::Float32, {1, config.seq_len, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, 6 * kDitHiddenDim}, 4}},
+          {{ElementType::Float32, {1, kTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, config.seq_len, kDitHiddenDim}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .Times(2)
+          .WillRepeatedly([&, d](absl::string_view,
+                                 absl::Span<const TensorBuffer> ins,
+                                 absl::Span<const TensorBuffer> outs) {
+            res.call_sequence.push_back(absl::StrCat("dit_double_", d));
+            res.dbl_img_in[d] = ins[0].Get();
+            res.dbl_txt_in[d] = ins[1].Get();
+            res.dbl_cos_in[d] = ins[2].Get();
+            res.dbl_sin_in[d] = ins[3].Get();
+            res.dbl_mod_img_in[d] = ins[4].Get();
+            res.dbl_mod_txt_in[d] = ins[5].Get();
+            res.dbl_img_out[d] = outs[0].Get();
+            res.dbl_txt_out[d] = outs[1].Get();
+            if (d == 1) {
+              res.dbl1_img_out_ptr = get_host_ptr(outs[0]);
+              res.dbl1_txt_out_ptr = get_host_ptr(outs[1]);
+            }
+            auto img = read_all(ins[0]);
+            auto txt = read_all(ins[1]);
+            auto cos = read_all(ins[2]);
+            auto sin = read_all(ins[3]);
+            auto mi = read_all(ins[4]);
+            auto mt = read_all(ins[5]);
+            for (size_t i = 0; i < img.size(); ++i) {
+              img[i] = img[i] + 0.1f * mi[i % mi.size()] +
+                       0.01f * cos[i % cos.size()] + 0.05f * (d + 1);
+            }
+            for (size_t i = 0; i < txt.size(); ++i) {
+              txt[i] = txt[i] + 0.1f * mt[i % mt.size()] +
+                       0.01f * sin[i % sin.size()] - 0.03f * (d + 1);
+            }
+            write_all(outs[0], img);
+            write_all(outs[1], txt);
+            return absl::OkStatus();
+          });
+      dit_runners.double_blocks[d] = std::move(r);
+    }
+
+    for (int s = 0; s < 4; ++s) {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      if (s == 0) {
+        // Provide a 256-byte aligned host buffer for `single_in[0][joint]`.
+        EXPECT_CALL(*r, CreateInputBuffers(absl::string_view("")))
+            .WillOnce([&](absl::string_view)
+                          -> absl::StatusOr<std::vector<TensorBuffer>> {
+              std::vector<TensorBuffer> bufs;
+              auto j_buf = TensorBuffer::CreateFromHostMemory(
+                  *env_,
+                  RankedTensorType(
+                      ElementType::Float32,
+                      Layout(Dimensions({1, kJointTokens, kDitHiddenDim}))),
+                  joint_a_backing, kJointElems * sizeof(float));
+              EXPECT_TRUE(j_buf.HasValue());
+              bufs.push_back(std::move(*j_buf));
+              auto make_managed = [&](std::initializer_list<int32_t> dims) {
+                size_t elems = 1;
+                for (int32_t d : dims) elems *= d;
+                auto b = TensorBuffer::CreateManaged(
+                    *env_, TensorBufferType::kHostMemory,
+                    RankedTensorType(ElementType::Float32, Layout(dims)),
+                    elems * sizeof(float));
+                EXPECT_TRUE(b.HasValue());
+                return std::move(*b);
+              };
+              bufs.push_back(make_managed({1, kJointTokens, 1, kDitHeadDim}));
+              bufs.push_back(make_managed({1, kJointTokens, 1, kDitHeadDim}));
+              bufs.push_back(make_managed({1, 3 * kDitHiddenDim}));
+              return bufs;
+            });
+        EXPECT_CALL(*r, CreateOutputBuffers(absl::string_view("")))
+            .WillOnce([&](absl::string_view)
+                          -> absl::StatusOr<std::vector<TensorBuffer>> {
+              std::vector<TensorBuffer> bufs;
+              auto b = TensorBuffer::CreateManaged(
+                  *env_, TensorBufferType::kHostMemory,
+                  RankedTensorType(
+                      ElementType::Float32,
+                      Layout(Dimensions({1, kJointTokens, kDitHiddenDim}))),
+                  kJointElems * sizeof(float));
+              EXPECT_TRUE(b.HasValue());
+              bufs.push_back(std::move(*b));
+              return bufs;
+            });
+      } else {
+        ExpectBuffers(
+            *r,
+            {{ElementType::Float32, {1, kJointTokens, kDitHiddenDim}, 4},
+             {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+             {ElementType::Float32, {1, kJointTokens, 1, kDitHeadDim}, 4},
+             {ElementType::Float32, {1, 3 * kDitHiddenDim}, 4}},
+            {{ElementType::Float32, {1, kJointTokens, kDitHiddenDim}, 4}});
+      }
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .Times(2)
+          .WillRepeatedly([&, s](absl::string_view,
+                                 absl::Span<const TensorBuffer> ins,
+                                 absl::Span<const TensorBuffer> outs) {
+            res.call_sequence.push_back(absl::StrCat("dit_single_", s));
+            res.sgl_joint_in[s] = ins[0].Get();
+            res.sgl_cos_in[s] = ins[1].Get();
+            res.sgl_sin_in[s] = ins[2].Get();
+            res.sgl_mod_in[s] = ins[3].Get();
+            res.sgl_joint_out[s] = outs[0].Get();
+            if (s == 0) {
+              res.joint_a_ptr = get_host_ptr(ins[0]);
+            }
+            // Input and output buffers must never alias inside one block.
+            EXPECT_NE(ins[0].Get(), outs[0].Get());
+            auto j = read_all(ins[0]);
+            auto cos = read_all(ins[1]);
+            auto sin = read_all(ins[2]);
+            auto m = read_all(ins[3]);
+            std::vector<float> jo(j.size());
+            for (size_t i = 0; i < j.size(); ++i) {
+              jo[i] = j[i] * 0.95f + 0.05f * m[i % m.size()] +
+                      0.005f * (cos[i % cos.size()] - sin[i % sin.size()]) +
+                      0.02f * (s + 1);
+            }
+            write_all(outs[0], jo);
+            return absl::OkStatus();
+          });
+      dit_runners.single_blocks[s] = std::move(r);
+    }
+
+    {
+      auto r = std::make_unique<MockLiteRtRunner>();
+      ExpectBuffers(
+          *r,
+          {{ElementType::Float32, {1, kJointTokens, kDitHiddenDim}, 4},
+           {ElementType::Float32, {1, kDitHiddenDim}, 4}},
+          {{ElementType::Float32, {1, kTokens, config.packed_ch}, 4}});
+      EXPECT_CALL(*r, Run(absl::string_view(""), _, _))
+          .Times(2)
+          .WillRepeatedly([&](absl::string_view,
+                              absl::Span<const TensorBuffer> ins,
+                              absl::Span<const TensorBuffer> outs) {
+            res.call_sequence.push_back("dit_final");
+            res.final_joint_in = ins[0].Get();
+            res.final_temb_in = ins[1].Get();
+            auto j = read_all(ins[0]);
+            auto temb = read_all(ins[1]);
+            std::vector<float> vel(kTokens * config.packed_ch);
+            for (size_t i = 0; i < vel.size(); ++i) {
+              vel[i] = j[i % j.size()] * 0.2f + temb[i % temb.size()] * 0.1f;
+            }
+            write_all(outs[0], vel);
+            return absl::OkStatus();
+          });
+      dit_runners.final_stage = std::move(r);
+    }
+
+    ABSL_ASSIGN_OR_RETURN(
+        auto denoiser_stage,
+        KleinDenoiserStage::CreateForTesting(
+            textenc_stage.get(), config, std::move(dit_runners), {},
+            denoiser_env, target_buf_type, shared_joint_a));
+    res.has_joint_a_anchor =
+        denoiser_stage->DuplicateJointAAnchor().has_value();
+
+    ABSL_RETURN_IF_ERROR(
+        prompt_source.PushPrompt("device residency bit exactness"));
+    ABSL_RETURN_IF_ERROR(textenc_stage->Schedule());
+    ABSL_RETURN_IF_ERROR(denoiser_stage->Schedule());
+    ABSL_ASSIGN_OR_RETURN(auto out, denoiser_stage->GetOutput());
+    res.packed_latents = std::move(out.packed_latents);
+    return res;
+  };
+
+  // (a1) Non-CUDA host buffers with production CUDA target type + switch ON:
+  // zero links formed (base behavior).
+  ASSERT_OK_AND_ASSIGN(
+      const RunResult base_non_cuda,
+      run_pipeline("1", ::litert::nvidia::kNvidiaCudaTensorBufferType,
+                   env_.get()));
+  EXPECT_NE(base_non_cuda.te_mask_in[0], base_non_cuda.te_mask_in[1]);
+  EXPECT_NE(base_non_cuda.te_hidden_out[0], base_non_cuda.te_hidden_in[1]);
+  EXPECT_NE(base_non_cuda.init_out[0], base_non_cuda.dbl_img_in[0]);
+  EXPECT_NE(base_non_cuda.sgl_joint_out[0], base_non_cuda.sgl_joint_in[1]);
+
+  auto expect_bit_equal = [](absl::Span<const float> a,
+                             absl::Span<const float> b) {
+    ASSERT_EQ(a.size(), b.size());
+    const auto* ab = reinterpret_cast<const uint8_t*>(a.data());
+    const auto* bb = reinterpret_cast<const uint8_t*>(b.data());
+    EXPECT_TRUE(std::equal(ab, ab + a.size() * sizeof(float), bb));
+  };
+
+  // (a2) Switch OFF (=0) even when buffer type matches: identical call sequence
+  // and bit-identical latents, zero links formed.
+  ASSERT_OK_AND_ASSIGN(
+      const RunResult switch_off,
+      run_pipeline("0", kLiteRtTensorBufferTypeHostMemory, env_.get()));
+  EXPECT_EQ(switch_off.call_sequence, base_non_cuda.call_sequence);
+  expect_bit_equal(switch_off.packed_latents, base_non_cuda.packed_latents);
+  EXPECT_NE(switch_off.te_mask_in[0], switch_off.te_mask_in[1]);
+  EXPECT_NE(switch_off.init_out[0], switch_off.dbl_img_in[0]);
+  EXPECT_NE(switch_off.sgl_joint_out[0], switch_off.sgl_joint_in[1]);
+
+  // (b1) Switch ON (default unset) with matching buffers + env: bit-identical
+  // final latents AND all expected handles shared + zero-copy [text; image]
+  // aliasing onto joint_a + static ping-pong!
+  ASSERT_OK_AND_ASSIGN(
+      const RunResult resident_on,
+      run_pipeline(nullptr, kLiteRtTensorBufferTypeHostMemory, env_.get()));
+  EXPECT_EQ(resident_on.call_sequence, base_non_cuda.call_sequence);
+  expect_bit_equal(resident_on.packed_latents, base_non_cuda.packed_latents);
+  // Text encoder shared handles.
+  EXPECT_EQ(resident_on.te_cos_in[1], resident_on.te_cos_in[0]);
+  EXPECT_EQ(resident_on.te_cos_in[2], resident_on.te_cos_in[0]);
+  EXPECT_EQ(resident_on.te_sin_in[1], resident_on.te_sin_in[0]);
+  EXPECT_EQ(resident_on.te_sin_in[2], resident_on.te_sin_in[0]);
+  EXPECT_EQ(resident_on.te_mask_in[1], resident_on.te_mask_in[0]);
+  EXPECT_EQ(resident_on.te_mask_in[2], resident_on.te_mask_in[0]);
+  EXPECT_EQ(resident_on.te_hidden_in[1], resident_on.te_hidden_out[0]);
+  EXPECT_EQ(resident_on.te_hidden_in[2], resident_on.te_hidden_out[1]);
+  // Denoiser RoPE + initial fan-out + double chain.
+  EXPECT_EQ(resident_on.dbl_cos_in[1], resident_on.dbl_cos_in[0]);
+  EXPECT_EQ(resident_on.dbl_sin_in[1], resident_on.dbl_sin_in[0]);
+  for (int s = 0; s < 4; ++s) {
+    EXPECT_EQ(resident_on.sgl_cos_in[s], resident_on.dbl_cos_in[0]);
+    EXPECT_EQ(resident_on.sgl_sin_in[s], resident_on.dbl_sin_in[0]);
+    EXPECT_EQ(resident_on.sgl_mod_in[s], resident_on.init_out[4]);
+  }
+  EXPECT_EQ(resident_on.dbl_img_in[0], resident_on.init_out[0]);
+  EXPECT_EQ(resident_on.dbl_txt_in[0], resident_on.init_out[1]);
+  EXPECT_EQ(resident_on.dbl_mod_img_in[0], resident_on.init_out[2]);
+  EXPECT_EQ(resident_on.dbl_mod_img_in[1], resident_on.init_out[2]);
+  EXPECT_EQ(resident_on.dbl_mod_txt_in[0], resident_on.init_out[3]);
+  EXPECT_EQ(resident_on.dbl_mod_txt_in[1], resident_on.init_out[3]);
+  EXPECT_EQ(resident_on.final_temb_in, resident_on.init_out[5]);
+  EXPECT_EQ(resident_on.dbl_img_in[1], resident_on.dbl_img_out[0]);
+  EXPECT_EQ(resident_on.dbl_txt_in[1], resident_on.dbl_txt_out[0]);
+  // Zero-copy [text; image] concat aliasing onto joint_a.
+  ASSERT_TRUE(resident_on.has_joint_a_anchor);
+  EXPECT_EQ(resident_on.dbl1_txt_out_ptr, resident_on.joint_a_ptr);
+  EXPECT_EQ(resident_on.dbl1_img_out_ptr,
+            static_cast<uint8_t*>(resident_on.joint_a_ptr) + 256);
+  // Static ping-pong: joint_a (s0.in, s1.out, s2.in, s3.out, final.in) vs
+  // joint_b (s0.out, s1.in, s2.out, s3.in).
+  const LiteRtTensorBuffer joint_a = resident_on.sgl_joint_in[0];
+  const LiteRtTensorBuffer joint_b = resident_on.sgl_joint_out[0];
+  EXPECT_NE(joint_a, joint_b);
+  EXPECT_EQ(resident_on.sgl_joint_in[1], joint_b);
+  EXPECT_EQ(resident_on.sgl_joint_out[1], joint_a);
+  EXPECT_EQ(resident_on.sgl_joint_in[2], joint_a);
+  EXPECT_EQ(resident_on.sgl_joint_out[2], joint_b);
+  EXPECT_EQ(resident_on.sgl_joint_in[3], joint_b);
+  EXPECT_EQ(resident_on.sgl_joint_out[3], joint_a);
+  EXPECT_EQ(resident_on.final_joint_in, joint_a);
+
+  // (b2) Graceful fallback for [text; image] concat when env == nullptr:
+  // other handles stay shared and final latents remain bit-identical.
+  ASSERT_OK_AND_ASSIGN(
+      const RunResult resident_no_env,
+      run_pipeline("1", kLiteRtTensorBufferTypeHostMemory,
+                   /*denoiser_env=*/nullptr));
+  EXPECT_FALSE(resident_no_env.has_joint_a_anchor);
+  EXPECT_NE(resident_no_env.dbl1_txt_out_ptr, resident_no_env.joint_a_ptr);
+  EXPECT_EQ(resident_no_env.sgl_joint_in[1], resident_no_env.sgl_joint_out[0]);
+  EXPECT_EQ(resident_no_env.final_joint_in, resident_no_env.sgl_joint_out[3]);
+  expect_bit_equal(resident_no_env.packed_latents,
+                   base_non_cuda.packed_latents);
+
+  // (b3) Unaligned joint_a and shape-mismatched double_block_1 fall back
+  // cleanly without linking incompatible handles, preserving bit-exact output.
+  ASSERT_OK_AND_ASSIGN(
+      const RunResult unaligned_and_mismatched,
+      run_pipeline("1", kLiteRtTensorBufferTypeHostMemory, env_.get(),
+                   /*shared_joint_a=*/nullptr, /*unaligned_joint_a=*/true,
+                   /*mismatched_dbl1_shape=*/true));
+  EXPECT_FALSE(unaligned_and_mismatched.has_joint_a_anchor);
+  EXPECT_NE(unaligned_and_mismatched.dbl_img_in[1],
+            unaligned_and_mismatched.dbl_img_out[0]);
+  EXPECT_NE(unaligned_and_mismatched.dbl1_txt_out_ptr,
+            unaligned_and_mismatched.joint_a_ptr);
+  EXPECT_EQ(unaligned_and_mismatched.packed_latents,
+            base_non_cuda.packed_latents);
+
+  // (b4) Reusing a shared_joint_a buffer across a second session pins the exact
+  // same backing handle across sessions.
+  std::vector<uint8_t> shared_storage(12 * 8 * sizeof(float) + 512, 0);
+  uintptr_t shared_addr =
+      (reinterpret_cast<uintptr_t>(shared_storage.data()) + 255) &
+      ~uintptr_t{255};
+  auto shared_joint_buf = TensorBuffer::CreateFromHostMemory(
+      *env_,
+      RankedTensorType(ElementType::Float32, Layout(Dimensions({1, 12, 8}))),
+      reinterpret_cast<void*>(shared_addr), 12 * 8 * sizeof(float));
+  ASSERT_TRUE(shared_joint_buf.HasValue());
+  ASSERT_OK_AND_ASSIGN(
+      const RunResult reused_joint,
+      run_pipeline("1", kLiteRtTensorBufferTypeHostMemory, env_.get(),
+                   &*shared_joint_buf));
+  EXPECT_EQ(reused_joint.sgl_joint_in[0], shared_joint_buf->Get());
+  EXPECT_EQ(reused_joint.joint_a_ptr, reinterpret_cast<void*>(shared_addr));
+  EXPECT_EQ(reused_joint.dbl1_txt_out_ptr,
+            reinterpret_cast<void*>(shared_addr));
+  EXPECT_EQ(reused_joint.packed_latents, base_non_cuda.packed_latents);
+
+  // (b5) Incompatible caller-supplied shared_joint_a fails TryLinkDeviceBuffers
+  // and must skip zero-copy aliasing instead of aliasing onto an unanchored
+  // stage buffer, while preserving bit-exact output.
+  auto wrong_shape_joint = TensorBuffer::CreateFromHostMemory(
+      *env_,
+      RankedTensorType(ElementType::Float32, Layout(Dimensions({1, 6, 8}))),
+      reinterpret_cast<void*>(shared_addr), 6 * 8 * sizeof(float));
+  ASSERT_TRUE(wrong_shape_joint.HasValue());
+  ASSERT_OK_AND_ASSIGN(
+      const RunResult incompatible_joint,
+      run_pipeline("1", kLiteRtTensorBufferTypeHostMemory, env_.get(),
+                   &*wrong_shape_joint));
+  EXPECT_FALSE(incompatible_joint.has_joint_a_anchor);
+  EXPECT_NE(incompatible_joint.sgl_joint_in[0], wrong_shape_joint->Get());
+  EXPECT_NE(incompatible_joint.dbl1_txt_out_ptr,
+            incompatible_joint.joint_a_ptr);
+  EXPECT_EQ(incompatible_joint.packed_latents, base_non_cuda.packed_latents);
+}
+
+TEST_F(Flux2StagesTest, TryLinkDeviceBuffersRejectsShapeSizeAndStrideMismatch) {
+  auto make_buf = [&](std::initializer_list<int32_t> dims, size_t bytes,
+                      const litert::Strides& strides = {}) {
+    Layout layout =
+        strides.empty() ? Layout(Dimensions(dims))
+                        : Layout(Dimensions(dims), strides);
+    auto b = TensorBuffer::CreateManaged(
+        *env_, TensorBufferType::kHostMemory,
+        RankedTensorType(ElementType::Float32, std::move(layout)), bytes);
+    EXPECT_TRUE(b.HasValue());
+    return std::move(*b);
+  };
+
+  TensorBuffer src = make_buf({1, 2, 4}, 8 * sizeof(float));
+  TensorBuffer same = make_buf({1, 2, 4}, 8 * sizeof(float));
+  EXPECT_TRUE(
+      TryLinkDeviceBuffers(src, same, kLiteRtTensorBufferTypeHostMemory));
+  EXPECT_EQ(same.Get(), src.Get());
+
+  // Same element count (8) but different rank/shape must not link.
+  TensorBuffer diff_shape = make_buf({1, 8}, 8 * sizeof(float));
+  const LiteRtTensorBuffer orig_diff_shape = diff_shape.Get();
+  EXPECT_FALSE(
+      TryLinkDeviceBuffers(src, diff_shape, kLiteRtTensorBufferTypeHostMemory));
+  EXPECT_EQ(diff_shape.Get(), orig_diff_shape);
+
+  // Larger backing byte size must not link.
+  TensorBuffer padded = make_buf({1, 2, 4}, 16 * sizeof(float));
+  const LiteRtTensorBuffer orig_padded = padded.Get();
+  EXPECT_FALSE(
+      TryLinkDeviceBuffers(src, padded, kLiteRtTensorBufferTypeHostMemory));
+  EXPECT_EQ(padded.Get(), orig_padded);
+
+  // Non-dense strides fail IsDenseRowMajorLayout and TryLinkDeviceBuffers.
+  EXPECT_TRUE(IsDenseRowMajorLayout(Layout(Dimensions({1, 2, 4}))));
+  EXPECT_TRUE(IsDenseRowMajorLayout(
+      Layout(Dimensions({1, 2, 4}), litert::Strides({8, 4, 1}))));
+  EXPECT_FALSE(IsDenseRowMajorLayout(
+      Layout(Dimensions({1, 2, 4}), litert::Strides({16, 8, 1}))));
+}
 }  // namespace
 }  // namespace litert::omni::text2image

@@ -36,6 +36,7 @@
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/litert_runner.h"
 #include "omni/base/model_cache.h"
@@ -321,10 +322,25 @@ absl::Status CreateKleinComponents(
   dit_runners.final_stage =
       std::make_unique<LiteRtRunnerImpl>(final_model.get());
 
+  constexpr absl::string_view kSharedJointABufferKey =
+      "flux2_dit_single_0_joint_a";
+  auto shared_joint_a = resources.GetSharedBuffer(kSharedJointABufferKey);
+  if (!shared_joint_a.ok() && !absl::IsNotFound(shared_joint_a.status())) {
+    return shared_joint_a.status();
+  }
   ABSL_ASSIGN_OR_RETURN(
       auto denoiser,
-      KleinDenoiserStage::Create(text_encoder.get(), config,
-                                 std::move(dit_runners), dit_indices));
+      KleinDenoiserStage::Create(
+          text_encoder.get(), config, std::move(dit_runners), dit_indices,
+          resources.environment().get(),
+          shared_joint_a.ok() ? &*shared_joint_a : nullptr));
+  if (absl::IsNotFound(shared_joint_a.status())) {
+    if (std::optional<TensorBuffer> anchor = denoiser->DuplicateJointAAnchor();
+        anchor.has_value()) {
+      ABSL_RETURN_IF_ERROR(
+          resources.SetSharedBuffer(kSharedJointABufferKey, std::move(*anchor)));
+    }
+  }
 
   ABSL_ASSIGN_OR_RETURN(std::shared_ptr<CompiledModel> vae_model,
                         resources.GetCompiledModel("flux2_vae"));

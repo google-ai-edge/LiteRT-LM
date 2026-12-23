@@ -36,10 +36,16 @@ inline constexpr absl::string_view kNvidiaPartitionPolicyEnvVar =
     "LITERT_NVIDIA_TENSORRT_PARTITION_POLICY";
 inline constexpr absl::string_view kNvidiaPartitionPolicyDiffusion =
     "diffusion";
+inline constexpr absl::string_view kNvidiaOmniDeviceResidentEnvVar =
+    "LITERT_NVIDIA_OMNI_DEVICE_RESIDENT";
 
 // Returns true when `backend` is NPU and `dispatch_lib_dir` contains NVIDIA's
 // TensorRT-RTX dispatch library (`libLiteRtDispatch_Nvidia.{so,dll}`).
 bool IsNvidiaNpu(lm::Backend backend, absl::string_view dispatch_lib_dir);
+
+// Returns true unless `LITERT_NVIDIA_OMNI_DEVICE_RESIDENT` is explicitly set
+// to `"0"` or `"false"` (case-insensitive). Default ON.
+bool IsNvidiaOmniDeviceResidentEnabled();
 
 // RAII helper that sets environment variable `name` to `value` only if `name`
 // is currently unset or empty, and restores the prior state on destruction.

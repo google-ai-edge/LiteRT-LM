@@ -29,6 +29,8 @@
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/ascii.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
@@ -74,6 +76,20 @@ bool HasCallerOverrideLocked(absl::string_view env_name)
 bool IsNvidiaNpu(lm::Backend backend, absl::string_view dispatch_lib_dir) {
   return backend == lm::Backend::NPU && !dispatch_lib_dir.empty() &&
          lm::HasNvidiaDispatchLibrary(dispatch_lib_dir);
+}
+
+bool IsNvidiaOmniDeviceResidentEnabled() {
+  const std::optional<std::string> value =
+      lm::GetNvidiaEnvValue(kNvidiaOmniDeviceResidentEnvVar);
+  if (!value.has_value()) {
+    return true;
+  }
+  const absl::string_view sv = absl::StripAsciiWhitespace(*value);
+  if (sv.empty()) {
+    return true;
+  }
+  return !absl::EqualsIgnoreCase(sv, "0") &&
+         !absl::EqualsIgnoreCase(sv, "false");
 }
 
 ScopedEnvVar::ScopedEnvVar(absl::string_view name, absl::string_view value)
