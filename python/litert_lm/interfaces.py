@@ -551,6 +551,7 @@ class AbstractEngine(abc.ABC):
       chat_template: str | None = None,
       enable_speculative_decoding: bool | None = None,
       speculative_decoding_config: SpeculativeDecodingConfig | None = None,
+      allow_file_paths: bool | None = None,
   ) -> AbstractConversation:
     """Creates a new conversation for this engine.
 
@@ -584,6 +585,9 @@ class AbstractEngine(abc.ABC):
         speculative_decoding_config: The speculative decoding configuration for
           this conversation, which overrides the engine's. Fields left None (or
           a None config, the default) inherit the engine's configuration.
+        allow_file_paths: Whether loading media from filesystem paths ("path")
+          in messages is allowed. If None, uses the underlying C++ conversation
+          default (True). Set to False when processing untrusted messages.
     """
 
   @abc.abstractmethod
