@@ -110,6 +110,18 @@ class ExecutorInternals : public LlmLiteRtCompiledModelExecutorBase {
     return executor.*&ExecutorInternals::prefill_signatures_;
   }
 
+  // The same, to change a role: without the mask role the executor fills no
+  // mask of a prefill signature (see fast_prefill_mask.h).
+  static ModelSignatures& mutable_prefill_signatures(Executor& executor) {
+    return executor.*&ExecutorInternals::prefill_signatures_;
+  }
+
+  // Whether the model computes in FP16, which decides the values that the
+  // executor writes into a float mask.
+  static bool use_fp16_precision(const Executor& executor) {
+    return executor.*&ExecutorInternals::use_fp16_precision_;
+  }
+
   // The factory of the run options of the executor's model runs. The executor
   // changes it in place (`SetRunOptions()`), so the pointer stays valid for
   // the executor's lifetime.

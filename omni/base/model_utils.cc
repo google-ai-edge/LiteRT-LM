@@ -59,6 +59,7 @@
 #include "litert/cc/litert_model.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#include "litert/cc/options/litert_compiler_options.h"  // from @litert
 #include "litert/cc/options/litert_cpu_options.h"  // from @litert
 #include "litert/cc/options/litert_gpu_options.h"  // from @litert
 #include "litert/cc/options/litert_runtime_options.h"  // from @litert
@@ -67,6 +68,7 @@
 #include "omni/base/litert_lm_runner.h"
 #include "omni/base/model_cache.h"
 #include "omni/base/model_resources.h"
+#include "omni/base/nvidia_npu.h"
 #include "omni/omni_engine.h"
 #include "runtime/components/model_resources.h"
 #include "runtime/components/model_resources_litert_lm.h"
@@ -480,6 +482,32 @@ absl::StatusOr<Options> CreateCompilationOptions(const ModelOptions& options,
                                                  absl::string_view model_name,
                                                  absl::string_view model_path) {
   LITERT_ASSIGN_OR_RETURN(auto comp_options, Options::Create());
+
+  if (IsNvidiaNpu(options.backend, options.litert_dispatch_lib_dir)) {
+    if (options.npu_require_full_acceleration) {
+      LITERT_RETURN_IF_ERROR(
+          comp_options.SetHardwareAccelerators(HwAccelerators::kNpu));
+      LITERT_ASSIGN_OR_RETURN(auto& compiler_options,
+                              comp_options.GetCompilerOptions());
+      LITERT_RETURN_IF_ERROR(
+          compiler_options.SetRejectPartialCompilation(true));
+    } else {
+      LITERT_RETURN_IF_ERROR(comp_options.SetHardwareAccelerators(
+          HwAccelerators::kNpu | HwAccelerators::kCpu));
+      ABSL_ASSIGN_OR_RETURN(
+          const ModelCacheConfig cache,
+          ResolveModelCache(model_name, model_path, options.cache_dir));
+      LITERT_ASSIGN_OR_RETURN(auto& cpu_options,
+                              comp_options.GetOptions<CpuOptions>());
+      ABSL_RETURN_IF_ERROR(lm::SetCpuOptions(cpu_options, options.num_threads));
+      ABSL_RETURN_IF_ERROR(
+          ConfigureCpuModelCache(model_name, cache, cpu_options));
+    }
+    LITERT_RETURN_IF_ERROR(
+        litert::custom_ops::RegisterBidirectionalLstmCustomOp(comp_options));
+    return comp_options;
+  }
+
   ABSL_ASSIGN_OR_RETURN(
       const ModelCacheConfig cache,
       ResolveModelCache(model_name, model_path, options.cache_dir));
@@ -1010,10 +1038,12 @@ absl::StatusOr<size_t> ResolveSignatureArgInputIndex(
 ModelOptions MakeModelOptions(
     absl::string_view model_dir, absl::string_view cache_dir,
     lm::Backend backend, int num_threads, bool force_fp32_on_gpu,
-    std::optional<GpuOptions::Precision> gpu_precision) {
+    std::optional<GpuOptions::Precision> gpu_precision,
+    absl::string_view litert_dispatch_lib_dir) {
   ModelOptions options;
   options.model_dir = std::string(model_dir);
   options.cache_dir = std::string(cache_dir);
+  options.litert_dispatch_lib_dir = std::string(litert_dispatch_lib_dir);
   options.backend = backend;
   options.num_threads = num_threads;
   options.force_fp32_on_gpu = force_fp32_on_gpu;

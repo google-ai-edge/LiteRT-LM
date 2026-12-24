@@ -138,6 +138,9 @@ class ConversationConfig {
   // without fully resetting to the beginning of the conversation).
   bool enable_rewinding() const { return enable_rewinding_; }
 
+  // Returns whether loading media from filesystem paths ("path") is allowed.
+  bool allow_file_paths() const { return allow_file_paths_; }
+
  public:
   // Builder class for ConversationConfig.
   //
@@ -293,6 +296,13 @@ class ConversationConfig {
       return *this;
     }
 
+    // Sets whether loading media from filesystem paths ("path") in messages is
+    // allowed. Should be set to false when processing untrusted messages.
+    Builder& SetAllowFilePaths(bool allow_file_paths) {
+      allow_file_paths_ = allow_file_paths;
+      return *this;
+    }
+
     absl::StatusOr<ConversationConfig> Build(const Engine& engine) {
       return ConversationConfig::CreateInternal(
           engine, session_config_, preface_, overwrite_prompt_template_,
@@ -302,7 +312,7 @@ class ConversationConfig {
           wait_for_channel_content_refill_, return_error_on_parse_failure_,
           return_error_on_max_tokens_reached_, thinking_config_,
           stream_tool_calls_, stream_tool_calls_channel_name_,
-          enable_rewinding_);
+          enable_rewinding_, allow_file_paths_);
     }
 
     // Returns a unique pointer to a ConversationConfig.
@@ -329,6 +339,7 @@ class ConversationConfig {
     bool stream_tool_calls_ = false;
     std::string stream_tool_calls_channel_name_ = "tool_call";
     std::optional<bool> enable_rewinding_ = std::nullopt;
+    bool allow_file_paths_ = true;
   };
 
   // Returns the constrained decoding config.
@@ -381,7 +392,8 @@ class ConversationConfig {
       std::optional<ThinkingConfig> thinking_config = std::nullopt,
       bool stream_tool_calls = false,
       const std::string& stream_tool_calls_channel_name = "tool_call",
-      std::optional<bool> enable_rewinding = std::nullopt);
+      std::optional<bool> enable_rewinding = std::nullopt,
+      bool allow_file_paths = true);
 
   explicit ConversationConfig(
       SessionConfig session_config, Preface preface,
@@ -398,7 +410,7 @@ class ConversationConfig {
       std::optional<ThinkingConfig> thinking_config = std::nullopt,
       bool stream_tool_calls = false,
       const std::string& stream_tool_calls_channel_name = "tool_call",
-      bool enable_rewinding = true)
+      bool enable_rewinding = true, bool allow_file_paths = true)
       : session_config_(std::move(session_config)),
         preface_(std::move(preface)),
         prompt_template_(std::move(prompt_template)),
@@ -415,7 +427,8 @@ class ConversationConfig {
         thinking_config_(thinking_config),
         stream_tool_calls_(stream_tool_calls),
         stream_tool_calls_channel_name_(stream_tool_calls_channel_name),
-        enable_rewinding_(enable_rewinding) {}
+        enable_rewinding_(enable_rewinding),
+        allow_file_paths_(allow_file_paths) {}
 
   SessionConfig session_config_;
   Preface preface_;
@@ -433,6 +446,7 @@ class ConversationConfig {
   bool stream_tool_calls_;
   std::string stream_tool_calls_channel_name_;
   bool enable_rewinding_;
+  bool allow_file_paths_;
 };
 
 // Optional arguments for sending a message to the LLM.
@@ -595,6 +609,8 @@ class Conversation {
   // - RESOURCE_EXHAUSTED if the input of the message does not fit in the space
   //   left in the context window; the message is then removed from the history
   //   and the conversation can still be used for a message that fits.
+  // - CANCELLED if `CancelProcess()` interrupts the message, and
+  //   FAILED_PRECONDITION if an earlier message was interrupted.
   // If waiting for completion fails (for example, on stall timeout), active
   // tasks in the session are cancelled (see `CancelProcess()`).
   absl::StatusOr<Message> SendMessage(
@@ -620,7 +636,8 @@ class Conversation {
   //    definition of `OptionalArgs` for more details.
   // Returns :
   // - absl::OkStatus if the message is sent and processing successfully,
-  //   otherwise the error status.
+  //   otherwise the error status. FAILED_PRECONDITION if an earlier message was
+  //   interrupted by `CancelProcess()`.
   absl::Status SendMessageAsync(
       const Message& message,
       absl::AnyInvocable<void(absl::StatusOr<Message>)> user_callback,
@@ -740,17 +757,33 @@ class Conversation {
 
   // Cancels the ongoing inference process, for asynchronous inference.
   //
-  // NOTE: Reusing the Conversation object after calling CancelProcess() is
-  // neither recommended nor supported. Calling CancelProcess() leaves the
-  // underlying session poisoned, and any subsequent calls to SendMessageAsync
-  // on the same Conversation will fail.
+  // It only requests the cancellation and does not wait for it, and it may be
+  // called from the `SendMessageAsync` callback while handling a message that
+  // is not the end-of-turn message. It can be called again; a later call
+  // doesn't change the result.
+  //
+  // If no turn is in progress, it does nothing and the Conversation stays
+  // usable. This includes a cancel that lands just before a call starts: that
+  // call then runs to the end.
+  //
+  // A message that it interrupts ends with CANCELLED: `SendMessage` returns it
+  // and `SendMessageAsync` delivers it to the callback.
+  //
+  // A Conversation whose turn was interrupted can't be reused: every later
+  // `SendMessage`, `SendMessageAsync`, `RunTextScoring`, `RunTextScoringAsync`
+  // and `Clone` returns FAILED_PRECONDITION. Only delete it; functions that
+  // only read its state (e.g. `GetHistory()`, `GetTokenCount()`) or wait for it
+  // keep working. To try again, clone the Conversation before sending the
+  // message that may be cancelled, or create a new one. The same applies after
+  // `SendMessage` fails because waiting for the session timed out.
   void CancelProcess();
 
   // Clones the conversation. The cloned conversation will be independent of the
   // original conversation, including the history, state, etc.
   //
   // Note that the cloned conversation will not clone the group_id of the
-  // ongoing tasks.
+  // ongoing tasks. Returns FAILED_PRECONDITION if a message was interrupted by
+  // `CancelProcess()`.
   absl::StatusOr<std::unique_ptr<Conversation>> Clone();
 
   // Cancels all ongoing asynchronous tasks with the given task_group_id.
@@ -796,6 +829,7 @@ class Conversation {
         session_(std::move(session)) {
     model_data_processor_->SetReturnErrorOnParseFailure(
         config_.return_error_on_parse_failure());
+    model_data_processor_->SetAllowFilePaths(config_.allow_file_paths());
   }
 
   absl::StatusOr<std::string> GetSingleTurnText(
@@ -894,6 +928,26 @@ class Conversation {
   // heavy blobs from the input before applying the template.
   absl::StatusOr<std::string> ApplyTemplate(PromptTemplateInput& input);
 
+  // Returns FAILED_PRECONDITION if `CancelProcess()` interrupted a turn, since
+  // such a Conversation can only be deleted.
+  absl::Status CheckNotCancelled() const;
+
+  // Cancels the in-flight work of the session, even if nothing is running,
+  // and marks the Conversation as cancelled. Used when waiting for the session
+  // fails (e.g. on stall timeout).
+  void CancelInFlightWork();
+
+  // Cancels the task of `task_controller`, which was just scheduled, if
+  // `CancelProcess()` was called meanwhile; that cancel may have found no
+  // session task to cancel yet.
+  void CancelIfConversationCancelled(
+      Engine::Session::TaskController* task_controller);
+
+  // Returns the status to end an in-flight message with when a session call
+  // made for it fails: CANCELLED if the session call failed because
+  // `CancelProcess()` was called during the message, otherwise `status`.
+  absl::Status InFlightStatus(absl::Status status) const;
+
   // Keep a reference to the creator engine to enable access to the shared
   // resources that might be required for features like cloning.
   Engine& engine_;
@@ -935,6 +989,17 @@ class Conversation {
   // Set when WaitUntilDone() times out so ~Conversation() cancels without
   // waiting a second Engine::kDefaultTimeout.
   std::atomic<bool> wait_timed_out_{false};
+
+  // Set when `CancelProcess()` interrupts a turn (or waiting for the session
+  // fails). Once set, the Conversation only accepts calls that read its state,
+  // wait for it, or delete it.
+  std::atomic<bool> cancelled_{false};
+
+  // The number of turns in progress: from `SendMessageAsync` until the turn
+  // ends, including the KV-cache refill after channel filtering. Shared with
+  // the callbacks of the turns.
+  std::shared_ptr<std::atomic<int>> active_turns_ =
+      std::make_shared<std::atomic<int>>(0);
 
   // Declare the session last so it is destroyed before any members referenced
   // by session tasks or callbacks.

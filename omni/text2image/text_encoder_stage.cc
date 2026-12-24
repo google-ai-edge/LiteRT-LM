@@ -15,9 +15,12 @@
 #include "omni/text2image/text_encoder_stage.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <ratio>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -33,14 +36,19 @@
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/c/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/litert_element_type.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#include "litert/vendors/nvidia/cache_layout.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/litert_runner.h"
+#include "omni/base/nvidia_cuda_copy.h"
+#include "omni/base/nvidia_npu.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/prompt_source.h"
+#include "omni/text2image/stage_dump.h"
 #include "omni/utils/tensor_utils.h"
 #include "support/tokenizer/tokenizer.h"
 
@@ -55,8 +63,83 @@ struct FramedTokens {
 
 struct EncodedPrompt {
   std::vector<float> embeds;
+  const DeviceBufferHandover* device_target = nullptr;
+  DeviceBufferHandover::Lease device_lease;
+  DeviceBufferHandover::FlightToken flight_token;
   int active_len = 0;
+  double tokenize_ms = 0.0;
+  double embed_ms = 0.0;
+  double run_ms = 0.0;
+  double fetch_ms = 0.0;
 };
+
+double DurationMs(std::chrono::steady_clock::time_point start,
+                  std::chrono::steady_clock::time_point end) {
+  return std::max(
+      0.0, std::chrono::duration<double, std::milli>(end - start).count());
+}
+
+std::string QuoteJsonString(absl::string_view value) {
+  std::string out;
+  out.reserve(value.size() + 2);
+  out.push_back('"');
+  for (unsigned char c : value) {
+    switch (c) {
+      case '"':
+        out.append("\\\"");
+        break;
+      case '\\':
+        out.append("\\\\");
+        break;
+      case '\b':
+        out.append("\\b");
+        break;
+      case '\f':
+        out.append("\\f");
+        break;
+      case '\n':
+        out.append("\\n");
+        break;
+      case '\r':
+        out.append("\\r");
+        break;
+      case '\t':
+        out.append("\\t");
+        break;
+      default:
+        if (c < 0x20) {
+          absl::StrAppendFormat(&out, "\\u%04x", static_cast<unsigned int>(c));
+        } else {
+          out.push_back(static_cast<char>(c));
+        }
+        break;
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+std::string FormatDoubleArray(absl::Span<const double> values) {
+  std::string out;
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    absl::StrAppendFormat(&out, "%.3f", std::max(0.0, values[i]));
+  }
+  return out;
+}
+
+std::string FormatBoolArray(const std::vector<bool>& values) {
+  std::string out;
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    out.append(values[i] ? "true" : "false");
+  }
+  return out;
+}
 
 // Verifies that `config.seq_len` leaves room for at least one user token after
 // accounting for prefix and suffix framing tokens.
@@ -189,33 +272,86 @@ absl::StatusOr<EncodedPrompt> EncodePrompt(
     absl::string_view text, const TextEncoderStage::Config& config,
     support::Tokenizer& tokenizer, LiteRtRunner& runner,
     absl::Span<TensorBuffer> input_buffers,
-    absl::Span<TensorBuffer> output_buffers) {
+    absl::Span<TensorBuffer> output_buffers,
+    DeviceBufferHandover* absl_nullable handover = nullptr,
+    const NvidiaDeviceCopyOps* absl_nullable device_copy_ops = nullptr,
+    LiteRtTensorBufferType device_resident_buffer_type =
+        ::litert::nvidia::kNvidiaCudaTensorBufferType) {
+  const auto t0 = std::chrono::steady_clock::now();
   ABSL_ASSIGN_OR_RETURN(
       std::vector<int> user_tokens,
       tokenizer.TextToTokenIds(absl::StrCat(config.prompt_prefix, text)));
   ABSL_ASSIGN_OR_RETURN(FramedTokens framed,
                         FrameAndPadPromptTokens(user_tokens, config));
+  const auto t1 = std::chrono::steady_clock::now();
   ABSL_RETURN_IF_ERROR(
       WriteIntTensorBuffer(input_buffers[config.input_indices.input_ids],
                            absl::MakeConstSpan(framed.input_ids)));
   ABSL_RETURN_IF_ERROR(
       WriteIntTensorBuffer(input_buffers[config.input_indices.attention_mask],
                            absl::MakeConstSpan(framed.attention_mask)));
+  const auto t2 = std::chrono::steady_clock::now();
   ABSL_RETURN_IF_ERROR(runner.Run("", input_buffers, output_buffers));
+  const auto t3 = std::chrono::steady_clock::now();
 
   TensorBuffer& final_output = output_buffers[0];
   LITERT_ASSIGN_OR_RETURN(const size_t out_bytes, final_output.PackedSize());
   ABSL_DCHECK_GE(out_bytes, sizeof(float));
   ABSL_DCHECK_EQ(out_bytes % sizeof(float), 0u);
   EncodedPrompt encoded;
-  encoded.embeds.assign(out_bytes / sizeof(float), 0.0f);
-  LITERT_RETURN_IF_ERROR(
-      final_output.Read<float>(absl::MakeSpan(encoded.embeds)));
+  bool copied_on_device = false;
+  if (handover != nullptr && device_copy_ops != nullptr) {
+    if (DeviceBufferHandover::Lease lease = handover->TryAcquireLease();
+        lease != nullptr) {
+      if (CopyDeviceTensorToDeviceTensor(final_output, handover->buffer(),
+                                         out_bytes, *device_copy_ops,
+                                         device_resident_buffer_type)) {
+        encoded.device_target = handover;
+        encoded.device_lease = std::move(lease);
+        copied_on_device = true;
+      } else {
+        // Acquire the host-flight token before dropping the failed lease so the
+        // in-flight count never transiently drops to 0.
+        encoded.flight_token = handover->TrackHostPrompt();
+      }
+    }
+  }
+  if (!copied_on_device) {
+    if (encoded.flight_token == nullptr && handover != nullptr) {
+      encoded.flight_token = handover->TrackHostPrompt();
+    }
+    encoded.embeds.assign(out_bytes / sizeof(float), 0.0f);
+    LITERT_RETURN_IF_ERROR(
+        final_output.Read<float>(absl::MakeSpan(encoded.embeds)));
+  }
+  const auto t4 = std::chrono::steady_clock::now();
   encoded.active_len = framed.active_len;
+  encoded.tokenize_ms = DurationMs(t0, t1);
+  encoded.embed_ms = DurationMs(t1, t2);
+  encoded.run_ms = DurationMs(t2, t3);
+  encoded.fetch_ms = DurationMs(t3, t4);
   return encoded;
 }
 
 }  // namespace
+
+std::string FormatTextEncodeTimingLine(
+    const TextEncodeTimingBreakdown& breakdown) {
+  return absl::StrFormat(
+      "OMNI_T2I_TEXT_ENCODE_TIMING "
+      "{\"stage\":%s,\"tokenize_ms\":%.3f,\"embed_ms\":%.3f,"
+      "\"mask_ms\":%.3f,\"handover_ms\":[%s],\"shard_run_ms\":[%s],"
+      "\"fetch_ms\":%.3f,\"total_ms\":%.3f,\"mask_updated\":%s,"
+      "\"mask_shared\":[%s],\"hidden_linked\":[%s]}",
+      QuoteJsonString(breakdown.stage), std::max(0.0, breakdown.tokenize_ms),
+      std::max(0.0, breakdown.embed_ms), std::max(0.0, breakdown.mask_ms),
+      FormatDoubleArray(breakdown.handover_ms),
+      FormatDoubleArray(breakdown.shard_run_ms),
+      std::max(0.0, breakdown.fetch_ms), std::max(0.0, breakdown.total_ms),
+      breakdown.mask_updated ? "true" : "false",
+      FormatBoolArray(breakdown.mask_shared),
+      FormatBoolArray(breakdown.hidden_linked));
+}
 
 absl::StatusOr<std::unique_ptr<TextEncoderStage>> TextEncoderStage::Create(
     Stage<Text2ImagePrompt>* absl_nonnull prompt_source,
@@ -275,6 +411,45 @@ TextEncoderStage::TextEncoderStage(
       output_buffers_(std::move(output_buffers)),
       config_(std::move(config)) {}
 
+bool TextEncoderStage::TryLinkPromptEmbedsTarget(
+    std::shared_ptr<DeviceBufferHandover> handover,
+    const NvidiaDeviceCopyOps* absl_nullable device_copy_ops,
+    LiteRtTensorBufferType device_resident_buffer_type) {
+  if (config_.encode_negative_prompt || !IsNvidiaOmniDeviceResidentEnabled() ||
+      handover == nullptr) {
+    return false;
+  }
+  const NvidiaDeviceCopyOps* ops = device_copy_ops != nullptr
+                                       ? device_copy_ops
+                                       : &GetDefaultNvidiaDeviceCopyOps();
+  if (!ops->Available()) {
+    return false;
+  }
+  auto out_type = output_buffers_[0].TensorType();
+  auto dst_type = handover->buffer().TensorType();
+  if (!out_type.HasValue() || !dst_type.HasValue() ||
+      out_type->ElementType() != ElementType::Float32 ||
+      dst_type->ElementType() != ElementType::Float32) {
+    return false;
+  }
+  auto out_bytes = output_buffers_[0].PackedSize();
+  auto dst_bytes = handover->buffer().PackedSize();
+  if (!out_bytes.HasValue() || !dst_bytes.HasValue() ||
+      *out_bytes != *dst_bytes || *out_bytes == 0) {
+    return false;
+  }
+  if (TryGetDeviceBufferAddress(output_buffers_[0], *out_bytes,
+                                device_resident_buffer_type) == 0 ||
+      TryGetDeviceBufferAddress(handover->buffer(), *dst_bytes,
+                                device_resident_buffer_type) == 0) {
+    return false;
+  }
+  prompt_embeds_handover_ = std::move(handover);
+  device_copy_ops_ = ops;
+  device_resident_buffer_type_ = device_resident_buffer_type;
+  return true;
+}
+
 bool TextEncoderStage::NeedScheduleInternal() const {
   return prompt_source_.HasOutput();
 }
@@ -289,25 +464,89 @@ absl::Status TextEncoderStage::ScheduleInternal() {
   if (!prompt.ok()) {
     return prompt.status();
   }
+  const auto encode_start = std::chrono::steady_clock::now();
   const Text2ImagePrompt& prompt_req = *prompt;
+
+  std::shared_ptr<StageDumpContext> stage_dump;
+  if (!prompt_req.metadata.stage_dump_dir.empty()) {
+    stage_dump = std::make_shared<StageDumpContext>(
+        prompt_req.metadata.stage_dump_dir,
+        prompt_req.metadata.stage_dump_image_index);
+  }
+  const absl::string_view dump_resource =
+      config_.stage_dump_resource_name.empty()
+          ? absl::string_view("flux2_textenc")
+          : absl::string_view(config_.stage_dump_resource_name);
+
+  TextEncodeTimingBreakdown breakdown;
+  breakdown.stage = "text_encoder";
 
   TextEncoderOutput output;
   output.metadata = prompt_req.metadata;
-  ABSL_ASSIGN_OR_RETURN(EncodedPrompt encoded_prompt,
-                        EncodePrompt(prompt_req.text, config_, *tokenizer_,
-                                     *runner_, absl::MakeSpan(input_buffers_),
-                                     absl::MakeSpan(output_buffers_)));
+  ABSL_ASSIGN_OR_RETURN(
+      EncodedPrompt encoded_prompt,
+      EncodePrompt(
+          prompt_req.text, config_, *tokenizer_, *runner_,
+          absl::MakeSpan(input_buffers_), absl::MakeSpan(output_buffers_),
+          config_.encode_negative_prompt ? nullptr
+                                         : prompt_embeds_handover_.get(),
+          device_copy_ops_, device_resident_buffer_type_));
+  breakdown.tokenize_ms += encoded_prompt.tokenize_ms;
+  breakdown.embed_ms += encoded_prompt.embed_ms;
+  breakdown.shard_run_ms.push_back(encoded_prompt.run_ms);
+  breakdown.fetch_ms += encoded_prompt.fetch_ms;
   output.prompt_embeds = std::move(encoded_prompt.embeds);
+  output.prompt_embeds_device_target = encoded_prompt.device_target;
+  output.prompt_embeds_device_lease = std::move(encoded_prompt.device_lease);
+  output.prompt_embeds_flight_token = std::move(encoded_prompt.flight_token);
+  if (prompt_embeds_handover_ != nullptr &&
+      output.prompt_embeds_device_lease == nullptr &&
+      output.prompt_embeds_flight_token == nullptr) {
+    output.prompt_embeds_flight_token =
+        prompt_embeds_handover_->TrackHostPrompt();
+  }
   output.active_len = encoded_prompt.active_len;
+  if (stage_dump != nullptr && config_.encode_negative_prompt) {
+    ABSL_RETURN_IF_ERROR(stage_dump->DumpGraphOutputs(
+        dump_resource, config_.stage_dump_output_names,
+        absl::MakeSpan(output_buffers_)));
+  }
   if (config_.encode_negative_prompt) {
     ABSL_ASSIGN_OR_RETURN(
         EncodedPrompt encoded_negative,
         EncodePrompt(config_.negative_prompt, config_, *tokenizer_, *runner_,
                      absl::MakeSpan(input_buffers_),
                      absl::MakeSpan(output_buffers_)));
+    breakdown.tokenize_ms += encoded_negative.tokenize_ms;
+    breakdown.embed_ms += encoded_negative.embed_ms;
+    breakdown.shard_run_ms.push_back(encoded_negative.run_ms);
+    breakdown.fetch_ms += encoded_negative.fetch_ms;
     output.negative_prompt_embeds = std::move(encoded_negative.embeds);
     output.negative_active_len = encoded_negative.active_len;
+    if (stage_dump != nullptr) {
+      ABSL_RETURN_IF_ERROR(stage_dump->DumpGraphOutputs(
+          dump_resource, config_.stage_dump_output_names,
+          absl::MakeSpan(output_buffers_)));
+    }
   }
+
+  const auto encode_end = std::chrono::steady_clock::now();
+  if (stage_dump != nullptr && !config_.encode_negative_prompt) {
+    ABSL_RETURN_IF_ERROR(stage_dump->DumpGraphOutputs(
+        dump_resource, config_.stage_dump_output_names,
+        absl::MakeSpan(output_buffers_)));
+  }
+  const double total_ms = DurationMs(encode_start, encode_end);
+  breakdown.total_ms = total_ms;
+  ABSL_LOG(INFO) << FormatTextEncodeTimingLine(breakdown);
+
+  ImageGenTiming timing;
+  timing.text_encode_ms = total_ms;
+  timing.text_encode_breakdown = std::move(breakdown);
+  timing.pipeline_start = encode_start;
+  timing.has_pipeline_start = true;
+  output.timing = std::move(timing);
+  output.stage_dump = std::move(stage_dump);
 
   PushOutput(std::move(output));
   return absl::OkStatus();
