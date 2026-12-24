@@ -17,6 +17,7 @@
 #include <fcntl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>  // NOLINT: Required for test directories.
@@ -25,6 +26,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>  // NOLINT: Runs a blocking call while cancelling it.
 #include <utility>
 #include <variant>
 #include <vector>
@@ -37,6 +39,7 @@
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/synchronization/notification.h"  // from @com_google_absl
+#include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "c/c_abi_enum_test_helper.h"
@@ -2838,6 +2841,83 @@ TEST(EngineCTest, GenerateContentStream) {
   EXPECT_EQ(callback_data.executor_stats_json, std::nullopt);
 }
 
+// Counts the chunks of a stream that must not start.
+void CountChunks(void* callback_data, const LiteRtLmStreamChunk* chunk) {
+  ++*static_cast<int*>(callback_data);
+}
+
+// Expects every call that runs or changes the cancelled `session` to return
+// kLiteRtLmStatusFailedPrecondition without starting any work.
+void ExpectCancelledSessionRejectsCalls(LiteRtLmSession* session) {
+  const char* prompt = "Hello world!";
+  InputDataPtr input_data(
+      CreateInputData(kLiteRtLmInputDataTypeText, prompt, strlen(prompt)),
+      &litert_lm_input_data_delete);
+  ASSERT_NE(input_data, nullptr);
+  const LiteRtLmInputData* inputs[] = {input_data.get()};
+  int chunks = 0;
+
+  EXPECT_EQ(litert_lm_session_run_prefill(session, inputs, 1),
+            kLiteRtLmStatusFailedPrecondition);
+  LiteRtLmResponses* responses = nullptr;
+  EXPECT_EQ(litert_lm_session_run_decode(session, &responses),
+            kLiteRtLmStatusFailedPrecondition);
+  EXPECT_EQ(responses, nullptr);
+  EXPECT_EQ(litert_lm_session_generate_content(session, inputs, 1, &responses),
+            kLiteRtLmStatusFailedPrecondition);
+  EXPECT_EQ(responses, nullptr);
+  const char* target_text[] = {"world"};
+  EXPECT_EQ(litert_lm_session_run_text_scoring(session, target_text, 1,
+                                               /*store_token_lengths=*/false,
+                                               &responses),
+            kLiteRtLmStatusFailedPrecondition);
+  EXPECT_EQ(responses, nullptr);
+  EXPECT_EQ(litert_lm_session_run_decode_async(session, &CountChunks, &chunks),
+            kLiteRtLmStatusFailedPrecondition);
+  EXPECT_EQ(litert_lm_session_generate_content_stream(session, inputs, 1,
+                                                      &CountChunks, &chunks),
+            kLiteRtLmStatusFailedPrecondition);
+  LiteRtLmSession* clone = nullptr;
+  EXPECT_EQ(litert_lm_session_clone(session, &clone),
+            kLiteRtLmStatusFailedPrecondition);
+  EXPECT_EQ(clone, nullptr);
+  EXPECT_EQ(litert_lm_session_save_checkpoint(session, "label"),
+            kLiteRtLmStatusFailedPrecondition);
+  EXPECT_EQ(litert_lm_session_rewind_to_step(session, 0),
+            kLiteRtLmStatusFailedPrecondition);
+  EXPECT_EQ(chunks, 0);
+}
+
+// Expects every call that runs or changes the cancelled `conversation` to
+// return kLiteRtLmStatusFailedPrecondition without starting any work.
+void ExpectCancelledConversationRejectsCalls(
+    LiteRtLmConversation* conversation) {
+  const char* message_json =
+      R"({"role": "user", "content": [{"type": "text", "text": "Hello"}]})";
+  LiteRtLmJsonResponse* response = nullptr;
+  EXPECT_EQ(litert_lm_conversation_send_message(
+                conversation, message_json, /*extra_context=*/nullptr,
+                /*optional_args=*/nullptr, &response),
+            kLiteRtLmStatusFailedPrecondition);
+  EXPECT_EQ(response, nullptr);
+  int chunks = 0;
+  EXPECT_EQ(litert_lm_conversation_send_message_stream(
+                conversation, message_json, /*extra_context=*/nullptr,
+                /*optional_args=*/nullptr, &CountChunks, &chunks),
+            kLiteRtLmStatusFailedPrecondition);
+  EXPECT_EQ(chunks, 0);
+  LiteRtLmConversation* clone = nullptr;
+  EXPECT_EQ(litert_lm_conversation_clone(conversation, &clone),
+            kLiteRtLmStatusFailedPrecondition);
+  EXPECT_EQ(clone, nullptr);
+  // Waiting for and reading the cancelled conversation still work.
+  EXPECT_EQ(litert_lm_conversation_wait_until_done(conversation),
+            kLiteRtLmStatusOk);
+  size_t token_count = 0;
+  EXPECT_EQ(litert_lm_conversation_get_token_count(conversation, &token_count),
+            kLiteRtLmStatusOk);
+}
+
 TEST(EngineCTest, SessionGenerateContentStreamAndCancel) {
   const std::string task_path = GetTestdataPath(
       "litert_lm/runtime/testdata/test_lm_new_metadata.task");
@@ -2875,6 +2955,7 @@ TEST(EngineCTest, SessionGenerateContentStreamAndCancel) {
 
   EXPECT_THAT(callback_data.status,
               StatusIs(absl::StatusCode::kCancelled, HasSubstr("CANCELLED")));
+  ExpectCancelledSessionRejectsCalls(session.get());
 }
 
 TEST(EngineCTest, ConversationSendMessageStream) {
@@ -3064,6 +3145,89 @@ TEST(EngineCTest, ConversationSendMessageStreamAndCancel) {
   callback_data.done.WaitForNotification();
   EXPECT_THAT(callback_data.status,
               StatusIs(absl::StatusCode::kCancelled, HasSubstr("CANCELLED")));
+  ExpectCancelledConversationRejectsCalls(conversation.get());
+}
+
+TEST(EngineCTest, SessionCancelWhileIdleIsIgnored) {
+  const std::string task_path = GetTestdataPath(
+      "litert_lm/runtime/testdata/test_lm_new_metadata.task");
+  EngineSettingsPtr settings(
+      CreateEngineSettings(task_path.c_str(), "cpu",
+                           /* vision_backend_str */ nullptr,
+                           /* audio_backend_str */ nullptr),
+      &litert_lm_engine_settings_delete);
+  ASSERT_NE(settings, nullptr);
+  EnginePtr engine(CreateEngine(settings.get()), &litert_lm_engine_delete);
+  ASSERT_NE(engine, nullptr);
+  SessionPtr session(CreateSession(engine.get(), /* session_config */ nullptr),
+                     &litert_lm_session_delete);
+  ASSERT_NE(session, nullptr);
+
+  EXPECT_EQ(litert_lm_session_cancel_process(session.get()), kLiteRtLmStatusOk);
+
+  // Nothing was running, so the session stays usable.
+  const char* prompt = "Hello world!";
+  InputDataPtr input_data(
+      CreateInputData(kLiteRtLmInputDataTypeText, prompt, strlen(prompt)),
+      &litert_lm_input_data_delete);
+  ASSERT_NE(input_data, nullptr);
+  const LiteRtLmInputData* inputs[] = {input_data.get()};
+  EXPECT_EQ(litert_lm_session_run_prefill(session.get(), inputs, 1),
+            kLiteRtLmStatusOk);
+  LiteRtLmSession* clone = nullptr;
+  EXPECT_EQ(litert_lm_session_clone(session.get(), &clone), kLiteRtLmStatusOk);
+  SessionPtr clone_ptr(clone, &litert_lm_session_delete);
+  EXPECT_NE(clone, nullptr);
+}
+
+TEST(EngineCTest, SessionGenerateContentInterruptedByCancelIsCancelled) {
+  const std::string task_path = GetTestdataPath(
+      "litert_lm/runtime/testdata/test_lm_new_metadata.task");
+  EngineSettingsPtr settings(
+      CreateEngineSettings(task_path.c_str(), "cpu",
+                           /* vision_backend_str */ nullptr,
+                           /* audio_backend_str */ nullptr),
+      &litert_lm_engine_settings_delete);
+  ASSERT_NE(settings, nullptr);
+  litert_lm_engine_settings_set_max_num_tokens(settings.get(), 512);
+  EnginePtr engine(CreateEngine(settings.get()), &litert_lm_engine_delete);
+  ASSERT_NE(engine, nullptr);
+  SessionPtr session(CreateSession(engine.get(), /* session_config */ nullptr),
+                     &litert_lm_session_delete);
+  ASSERT_NE(session, nullptr);
+
+  const char* prompt =
+      "Hello world! Write a long essay about the history of Rome.";
+  InputDataPtr input_data(
+      CreateInputData(kLiteRtLmInputDataTypeText, prompt, strlen(prompt)),
+      &litert_lm_input_data_delete);
+  ASSERT_NE(input_data, nullptr);
+  const LiteRtLmInputData* inputs[] = {input_data.get()};
+  LiteRtLmResponses* responses = nullptr;
+  LiteRtLmStatusCode status = kLiteRtLmStatusOk;
+  absl::Notification started;
+  std::thread generate_thread([&]() {
+    started.Notify();
+    status = litert_lm_session_generate_content(session.get(), inputs, 1,
+                                                &responses);
+  });
+  started.WaitForNotification();
+  absl::SleepFor(absl::Milliseconds(50));
+  EXPECT_EQ(litert_lm_session_cancel_process(session.get()), kLiteRtLmStatusOk);
+  generate_thread.join();
+  ResponsesPtr responses_ptr(responses, &litert_lm_responses_delete);
+
+  // The generation can end before the cancellation (e.g. on reaching the
+  // maximum number of tokens), or start after it on a busy machine (then the
+  // cancellation is ignored); a cancelled one returns no partial output and
+  // leaves the session cancelled.
+  if (status == kLiteRtLmStatusOk ||
+      status == kLiteRtLmStatusResourceExhausted) {
+    return;
+  }
+  EXPECT_EQ(status, kLiteRtLmStatusCancelled);
+  EXPECT_EQ(responses, nullptr);
+  ExpectCancelledSessionRejectsCalls(session.get());
 }
 
 struct EngineAndConversation {
@@ -3095,6 +3259,370 @@ EngineAndConversation CreateTestEngineAndConversation(
                                &litert_lm_conversation_delete);
 
   return {std::move(engine), std::move(conversation)};
+}
+
+TEST(EngineCTest, ConversationCancelWhileIdleIsIgnored) {
+  EngineAndConversation engine_and_conversation =
+      CreateTestEngineAndConversation();
+  ASSERT_NE(engine_and_conversation.conversation, nullptr);
+
+  EXPECT_EQ(litert_lm_conversation_cancel_process(
+                engine_and_conversation.conversation.get()),
+            kLiteRtLmStatusOk);
+
+  // No message was in progress, so the conversation stays usable.
+  LiteRtLmJsonResponse* response = nullptr;
+  EXPECT_EQ(
+      litert_lm_conversation_send_message(
+          engine_and_conversation.conversation.get(),
+          R"({"role": "user", "content": "Hello"})",
+          /*extra_context=*/nullptr, /*optional_args=*/nullptr, &response),
+      kLiteRtLmStatusOk);
+  JsonResponsePtr response_ptr(response, &litert_lm_json_response_delete);
+  EXPECT_NE(response, nullptr);
+}
+
+TEST(EngineCTest, ConversationSendMessageInterruptedByCancelIsCancelled) {
+  EngineAndConversation engine_and_conversation =
+      CreateTestEngineAndConversation();
+  LiteRtLmConversation* conversation =
+      engine_and_conversation.conversation.get();
+  ASSERT_NE(conversation, nullptr);
+
+  const char* message_json =
+      R"({"role": "user", "content": "Write a long essay about Rome."})";
+  LiteRtLmJsonResponse* response = nullptr;
+  LiteRtLmStatusCode status = kLiteRtLmStatusOk;
+  absl::Notification started;
+  std::thread send_thread([&]() {
+    started.Notify();
+    status = litert_lm_conversation_send_message(
+        conversation, message_json, /*extra_context=*/nullptr,
+        /*optional_args=*/nullptr, &response);
+  });
+  started.WaitForNotification();
+  absl::SleepFor(absl::Milliseconds(50));
+  EXPECT_EQ(litert_lm_conversation_cancel_process(conversation),
+            kLiteRtLmStatusOk);
+  send_thread.join();
+  JsonResponsePtr response_ptr(response, &litert_lm_json_response_delete);
+
+  // The message can end before the cancellation, or start after it on a busy
+  // machine (then the cancellation is ignored); a cancelled one leaves the
+  // conversation cancelled.
+  if (status == kLiteRtLmStatusOk) {
+    return;
+  }
+  EXPECT_EQ(status, kLiteRtLmStatusCancelled);
+  EXPECT_EQ(response, nullptr);
+  ExpectCancelledConversationRejectsCalls(conversation);
+}
+
+// Stream state for the cancellation tests below.
+struct CancelStreamData {
+  // If set, the callback cancels it twice on the first chunk that isn't final.
+  LiteRtLmSession* session_to_cancel = nullptr;
+  LiteRtLmConversation* conversation_to_cancel = nullptr;
+  std::atomic<bool> cancelled = false;
+  std::atomic<int> final_chunks = 0;
+  std::atomic<LiteRtLmStatusCode> final_status = kLiteRtLmStatusOk;
+  absl::Notification done;
+};
+
+void CancelStreamCallback(void* callback_data,
+                          const LiteRtLmStreamChunk* chunk) {
+  auto* data = static_cast<CancelStreamData*>(callback_data);
+  if (GetOk<bool>(litert_lm_stream_chunk_is_final, chunk)) {
+    data->final_status.store(GetOk<LiteRtLmStatusCode>(
+                                 litert_lm_stream_chunk_get_status_code, chunk),
+                             std::memory_order_release);
+    if (data->final_chunks.fetch_add(1, std::memory_order_acq_rel) == 0) {
+      data->done.Notify();
+    }
+    return;
+  }
+  if (data->cancelled.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+  if (data->session_to_cancel != nullptr) {
+    EXPECT_EQ(litert_lm_session_cancel_process(data->session_to_cancel),
+              kLiteRtLmStatusOk);
+    EXPECT_EQ(litert_lm_session_cancel_process(data->session_to_cancel),
+              kLiteRtLmStatusOk);
+  }
+  if (data->conversation_to_cancel != nullptr) {
+    EXPECT_EQ(
+        litert_lm_conversation_cancel_process(data->conversation_to_cancel),
+        kLiteRtLmStatusOk);
+    EXPECT_EQ(
+        litert_lm_conversation_cancel_process(data->conversation_to_cancel),
+        kLiteRtLmStatusOk);
+  }
+}
+
+// Expects the stream of `data` to end with exactly one final chunk, with
+// `status`.
+void ExpectSingleFinalChunk(CancelStreamData& data, LiteRtLmStatusCode status) {
+  ASSERT_TRUE(data.done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  // Leave time for a wrong second final chunk.
+  absl::SleepFor(absl::Milliseconds(200));
+  EXPECT_EQ(data.final_chunks.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(data.final_status.load(std::memory_order_acquire), status);
+}
+
+// Starts a long generation on `session` that cancels itself, twice, from the
+// callback of its first chunk, and expects it to end with one final CANCELLED
+// chunk.
+void GenerateAndCancelFromCallback(LiteRtLmSession* session) {
+  const char* prompt =
+      "Hello world! Write a long essay about the history of Rome.";
+  InputDataPtr input_data(
+      CreateInputData(kLiteRtLmInputDataTypeText, prompt, strlen(prompt)),
+      &litert_lm_input_data_delete);
+  ASSERT_NE(input_data, nullptr);
+  const LiteRtLmInputData* inputs[] = {input_data.get()};
+  CancelStreamData data;
+  data.session_to_cancel = session;
+  ASSERT_EQ(litert_lm_session_generate_content_stream(
+                session, inputs, 1, &CancelStreamCallback, &data),
+            kLiteRtLmStatusOk);
+  ExpectSingleFinalChunk(data, kLiteRtLmStatusCancelled);
+  EXPECT_TRUE(data.cancelled.load(std::memory_order_acquire));
+  // A late cancel after the stream ended changes nothing.
+  EXPECT_EQ(litert_lm_session_cancel_process(session), kLiteRtLmStatusOk);
+  EXPECT_EQ(data.final_chunks.load(std::memory_order_acquire), 1);
+}
+
+// Sends a message to `conversation` that cancels itself, twice, from the
+// callback of its first chunk, and expects it to end with one final CANCELLED
+// chunk.
+void SendAndCancelFromCallback(LiteRtLmConversation* conversation) {
+  CancelStreamData data;
+  data.conversation_to_cancel = conversation;
+  ASSERT_EQ(
+      litert_lm_conversation_send_message_stream(
+          conversation, R"({"role": "user", "content": "Write a long essay."})",
+          /*extra_context=*/nullptr, /*optional_args=*/nullptr,
+          &CancelStreamCallback, &data),
+      kLiteRtLmStatusOk);
+  ExpectSingleFinalChunk(data, kLiteRtLmStatusCancelled);
+  EXPECT_TRUE(data.cancelled.load(std::memory_order_acquire));
+  // A late cancel after the stream ended changes nothing.
+  EXPECT_EQ(litert_lm_conversation_cancel_process(conversation),
+            kLiteRtLmStatusOk);
+  EXPECT_EQ(litert_lm_conversation_wait_until_done(conversation),
+            kLiteRtLmStatusOk);
+  EXPECT_EQ(data.final_chunks.load(std::memory_order_acquire), 1);
+}
+
+// Creates a session with a long generation budget on `engine`.
+SessionPtr CreateTestSessionForCancel(LiteRtLmEngine* engine) {
+  return SessionPtr(CreateSession(engine, /* session_config */ nullptr),
+                    &litert_lm_session_delete);
+}
+
+// Uses test_lm.litertlm, whose sessions can be cloned and then generate.
+EnginePtr CreateTestEngineForCancel(bool enable_benchmark = false) {
+  const std::string task_path = GetTestdataPath(
+      "litert_lm/runtime/testdata/test_lm.litertlm");
+  EngineSettingsPtr settings(
+      CreateEngineSettings(task_path.c_str(), "cpu",
+                           /* vision_backend_str */ nullptr,
+                           /* audio_backend_str */ nullptr),
+      &litert_lm_engine_settings_delete);
+  if (settings == nullptr) {
+    return EnginePtr(nullptr, &litert_lm_engine_delete);
+  }
+  litert_lm_engine_settings_set_max_num_tokens(settings.get(), 512);
+  if (enable_benchmark) {
+    litert_lm_engine_settings_enable_benchmark(settings.get());
+  }
+  return EnginePtr(CreateEngine(settings.get()), &litert_lm_engine_delete);
+}
+
+// Expects a prefill of `session` to succeed.
+void ExpectSessionWorks(LiteRtLmSession* session) {
+  const char* prompt = "Hello world!";
+  InputDataPtr input_data(
+      CreateInputData(kLiteRtLmInputDataTypeText, prompt, strlen(prompt)),
+      &litert_lm_input_data_delete);
+  ASSERT_NE(input_data, nullptr);
+  const LiteRtLmInputData* inputs[] = {input_data.get()};
+  EXPECT_EQ(litert_lm_session_run_prefill(session, inputs, 1),
+            kLiteRtLmStatusOk);
+}
+
+// Expects a short message to `conversation` to succeed.
+void ExpectConversationWorks(LiteRtLmConversation* conversation) {
+  OptionalArgsPtr optional_args(CreateConversationOptionalArgs(),
+                                &litert_lm_conversation_optional_args_delete);
+  ASSERT_NE(optional_args, nullptr);
+  ASSERT_EQ(litert_lm_conversation_optional_args_set_max_output_tokens(
+                optional_args.get(), 4),
+            kLiteRtLmStatusOk);
+  LiteRtLmJsonResponse* response = nullptr;
+  EXPECT_EQ(litert_lm_conversation_send_message(
+                conversation, R"({"role": "user", "content": "Hello"})",
+                /*extra_context=*/nullptr, optional_args.get(), &response),
+            kLiteRtLmStatusOk);
+  JsonResponsePtr response_ptr(response, &litert_lm_json_response_delete);
+  EXPECT_NE(response, nullptr);
+}
+
+TEST(EngineCTest, SessionCancelFromStreamCallbackEndsStreamAndKillsSession) {
+  EnginePtr engine = CreateTestEngineForCancel(/*enable_benchmark=*/true);
+  ASSERT_NE(engine, nullptr);
+  SessionPtr session = CreateTestSessionForCancel(engine.get());
+  ASSERT_NE(session, nullptr);
+
+  GenerateAndCancelFromCallback(session.get());
+
+  ExpectCancelledSessionRejectsCalls(session.get());
+  // Reading the state of the cancelled session still works.
+  LiteRtLmBenchmarkInfo* benchmark_info = nullptr;
+  EXPECT_EQ(
+      litert_lm_session_get_benchmark_info(session.get(), &benchmark_info),
+      kLiteRtLmStatusOk);
+  litert_lm_benchmark_info_delete(benchmark_info);
+}
+
+TEST(EngineCTest, SessionCancelOnCloneLeavesSourceUsable) {
+  EnginePtr engine = CreateTestEngineForCancel();
+  ASSERT_NE(engine, nullptr);
+  SessionPtr source = CreateTestSessionForCancel(engine.get());
+  ASSERT_NE(source, nullptr);
+  ExpectSessionWorks(source.get());
+  LiteRtLmSession* clone = nullptr;
+  ASSERT_EQ(litert_lm_session_clone(source.get(), &clone), kLiteRtLmStatusOk);
+  SessionPtr clone_ptr(clone, &litert_lm_session_delete);
+
+  GenerateAndCancelFromCallback(clone);
+  ExpectCancelledSessionRejectsCalls(clone);
+
+  // The source and a new clone of it still work.
+  ExpectSessionWorks(source.get());
+  LiteRtLmSession* new_clone = nullptr;
+  ASSERT_EQ(litert_lm_session_clone(source.get(), &new_clone),
+            kLiteRtLmStatusOk);
+  SessionPtr new_clone_ptr(new_clone, &litert_lm_session_delete);
+  ExpectSessionWorks(new_clone);
+}
+
+TEST(EngineCTest, SessionCancelOnSourceLeavesEarlierCloneUsable) {
+  EnginePtr engine = CreateTestEngineForCancel();
+  ASSERT_NE(engine, nullptr);
+  SessionPtr source = CreateTestSessionForCancel(engine.get());
+  ASSERT_NE(source, nullptr);
+  ExpectSessionWorks(source.get());
+  LiteRtLmSession* clone = nullptr;
+  ASSERT_EQ(litert_lm_session_clone(source.get(), &clone), kLiteRtLmStatusOk);
+  SessionPtr clone_ptr(clone, &litert_lm_session_delete);
+
+  GenerateAndCancelFromCallback(source.get());
+  ExpectCancelledSessionRejectsCalls(source.get());
+
+  // The earlier clone still works.
+  ExpectSessionWorks(clone);
+}
+
+TEST(EngineCTest, SessionStreamsGetOneFinalChunkWhenCancelled) {
+  EnginePtr engine = CreateTestEngineForCancel();
+  ASSERT_NE(engine, nullptr);
+  SessionPtr session = CreateTestSessionForCancel(engine.get());
+  ASSERT_NE(session, nullptr);
+  const char* prompt =
+      "Hello world! Write a long essay about the history of Rome.";
+  InputDataPtr input_data(
+      CreateInputData(kLiteRtLmInputDataTypeText, prompt, strlen(prompt)),
+      &litert_lm_input_data_delete);
+  ASSERT_NE(input_data, nullptr);
+  const LiteRtLmInputData* inputs[] = {input_data.get()};
+  ASSERT_EQ(litert_lm_session_run_prefill(session.get(), inputs, 1),
+            kLiteRtLmStatusOk);
+
+  // A running decode, a generation queued after it, and a decode queued after
+  // that generation's prefill, which ends as a dependent-task-cancelled task.
+  CancelStreamData decode;
+  ASSERT_EQ(litert_lm_session_run_decode_async(session.get(),
+                                               &CancelStreamCallback, &decode),
+            kLiteRtLmStatusOk);
+  CancelStreamData generate;
+  ASSERT_EQ(litert_lm_session_generate_content_stream(
+                session.get(), inputs, 1, &CancelStreamCallback, &generate),
+            kLiteRtLmStatusOk);
+  CancelStreamData dependent_decode;
+  ASSERT_EQ(litert_lm_session_run_decode_async(
+                session.get(), &CancelStreamCallback, &dependent_decode),
+            kLiteRtLmStatusOk);
+  EXPECT_EQ(litert_lm_session_cancel_process(session.get()), kLiteRtLmStatusOk);
+
+  ExpectSingleFinalChunk(decode, kLiteRtLmStatusCancelled);
+  ExpectSingleFinalChunk(generate, kLiteRtLmStatusCancelled);
+  ExpectSingleFinalChunk(dependent_decode, kLiteRtLmStatusCancelled);
+  ExpectCancelledSessionRejectsCalls(session.get());
+}
+
+TEST(EngineCTest,
+     ConversationCancelFromStreamCallbackEndsStreamAndKillsConversation) {
+  EnginePtr engine = CreateTestEngineForCancel(/*enable_benchmark=*/true);
+  ASSERT_NE(engine, nullptr);
+  ConversationPtr conversation(CreateConversation(engine.get(),
+                                                  /*config=*/nullptr),
+                               &litert_lm_conversation_delete);
+  ASSERT_NE(conversation, nullptr);
+
+  SendAndCancelFromCallback(conversation.get());
+
+  ExpectCancelledConversationRejectsCalls(conversation.get());
+  // Reading the state of the cancelled conversation still works.
+  LiteRtLmBenchmarkInfo* benchmark_info = nullptr;
+  EXPECT_EQ(litert_lm_conversation_get_benchmark_info(conversation.get(),
+                                                      &benchmark_info),
+            kLiteRtLmStatusOk);
+  litert_lm_benchmark_info_delete(benchmark_info);
+}
+
+TEST(EngineCTest, ConversationCancelOnCloneLeavesSourceUsable) {
+  EnginePtr engine = CreateTestEngineForCancel();
+  ASSERT_NE(engine, nullptr);
+  ConversationPtr source_ptr(CreateConversation(engine.get(),
+                                                /*config=*/nullptr),
+                             &litert_lm_conversation_delete);
+  LiteRtLmConversation* source = source_ptr.get();
+  ASSERT_NE(source, nullptr);
+  LiteRtLmConversation* clone = nullptr;
+  ASSERT_EQ(litert_lm_conversation_clone(source, &clone), kLiteRtLmStatusOk);
+  ConversationPtr clone_ptr(clone, &litert_lm_conversation_delete);
+
+  SendAndCancelFromCallback(clone);
+  ExpectCancelledConversationRejectsCalls(clone);
+
+  // The source and a new clone of it still work.
+  ExpectConversationWorks(source);
+  LiteRtLmConversation* new_clone = nullptr;
+  ASSERT_EQ(litert_lm_conversation_clone(source, &new_clone),
+            kLiteRtLmStatusOk);
+  ConversationPtr new_clone_ptr(new_clone, &litert_lm_conversation_delete);
+  ExpectConversationWorks(new_clone);
+}
+
+TEST(EngineCTest, ConversationCancelOnSourceLeavesEarlierCloneUsable) {
+  EnginePtr engine = CreateTestEngineForCancel();
+  ASSERT_NE(engine, nullptr);
+  ConversationPtr source_ptr(CreateConversation(engine.get(),
+                                                /*config=*/nullptr),
+                             &litert_lm_conversation_delete);
+  LiteRtLmConversation* source = source_ptr.get();
+  ASSERT_NE(source, nullptr);
+  LiteRtLmConversation* clone = nullptr;
+  ASSERT_EQ(litert_lm_conversation_clone(source, &clone), kLiteRtLmStatusOk);
+  ConversationPtr clone_ptr(clone, &litert_lm_conversation_delete);
+
+  SendAndCancelFromCallback(source);
+  ExpectCancelledConversationRejectsCalls(source);
+
+  // The earlier clone still works.
+  ExpectConversationWorks(clone);
 }
 
 TEST(EngineCTest, ConversationSendMessageStreamAndWaitUntilDone) {
@@ -5137,6 +5665,11 @@ TEST(EngineCStatusTest, ConversationConfigSettersReturnStatus) {
            [thinking](C* c) {
              return litert_lm_conversation_config_set_thinking_config(c,
                                                                       thinking);
+           }},
+          {"set_allow_file_paths",
+           [](C* c) {
+             return litert_lm_conversation_config_set_allow_file_paths(c,
+                                                                       false);
            }},
       });
 
