@@ -82,6 +82,9 @@ struct OmniEngineSettings {
   // when it holds a `libLiteRtDispatch_*.so` file, and otherwise defaults to
   // the parent directory of the resolved `model_path`.
   std::string litert_dispatch_lib_dir;
+  // When true on NVIDIA NPU, permits CPU fallback instead of requiring every
+  // graph to be fully accelerated on NPU.
+  bool npu_allow_cpu_fallback = false;
 };
 
 }  // namespace internal

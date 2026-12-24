@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/functional/function_ref.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
@@ -41,8 +42,10 @@
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_litert_compiled_model_executor.h"
 #include "runtime/executor/nvidia/positional_drafter.h"
+#include "runtime/executor/nvidia/prefill_host.h"
 #include "runtime/executor/nvidia/speculative_drafter.h"
 #include "runtime/executor/nvidia/speculative_drafter_kind.h"
+#include "runtime/executor/nvidia/state_digest.h"
 #include "runtime/executor/nvidia/tensor_buffer_copier.h"
 #include "runtime/executor/run_options.h"
 #include "runtime/executor/speculative_decoding_controller.h"
@@ -86,6 +89,10 @@ class SpeculativeDrafterExecutor : public LlmExecutor {
   // own it, or null if the caller keeps it alive. `resources` must outlive the
   // executor.
   //
+  // `prefill_host` is the one created for `inner`, if the run asks for
+  // `PrefillHostOptions`: the prefills of `inner` are then run as its turns,
+  // and it sees the inputs of the model runs of `inner` first.
+  //
   // Fails with FailedPrecondition if `inner` is not a stock compiled model
   // executor.
   static absl::StatusOr<std::unique_ptr<SpeculativeDrafterExecutor>> Create(
@@ -93,7 +100,8 @@ class SpeculativeDrafterExecutor : public LlmExecutor {
       std::unique_ptr<LlmExecutor> inner,
       std::unique_ptr<TensorBufferCopier> copier,
       const SpeculativeDrafterKind& kind, ModelResources& resources,
-      const LlmExecutorSettings& caller_settings);
+      const LlmExecutorSettings& caller_settings,
+      std::unique_ptr<PrefillHost> prefill_host = nullptr);
 
   ~SpeculativeDrafterExecutor() override;
 
@@ -229,7 +237,39 @@ class SpeculativeDrafterExecutor : public LlmExecutor {
   absl::Duration verify_time_for_testing() const { return verify_time_; }
   absl::Duration round_time_for_testing() const { return round_time_; }
 
+  // What the decode calls did and how long they took, by kind of step. Logged
+  // on destruction if `LITERT_NVIDIA_MTP_POLICY_STATS=1` or
+  // `LITERT_NVIDIA_MTP_STATE_DIGEST=1` was set when the executor was created.
+  struct StepStats {
+    // The `Decode()` calls that decode a step, with or without success, and
+    // the tokens that they returned.
+    int64_t decode_calls = 0;
+    absl::Duration decode_time;
+    int64_t emitted_tokens = 0;
+    // The plain decode steps that prime the drafter before a round, with the
+    // drafter's `Prime()`.
+    int64_t priming_steps = 0;
+    absl::Duration priming_time;
+    // The plain decode steps taken in place of a round without drafts, with
+    // the drafter's `Prime()`.
+    int64_t guard_plain_steps = 0;
+    absl::Duration guard_plain_time;
+    // The plain decode steps of the calls that do not speculate.
+    int64_t plain_steps = 0;
+    absl::Duration plain_time;
+    // The rounds of the drafter.
+    int64_t rounds = 0;
+    absl::Duration round_time;
+  };
+  StepStats step_stats() const;
+  // Whether `LITERT_NVIDIA_MTP_STATE_DIGEST=1` was set when the executor was
+  // created, and the FNV-1a 64 digest of the token ids that `Decode()`
+  // returned since, in their order; the digest of nothing without it.
+  bool state_digest_enabled() const { return state_digest_; }
+  uint64_t token_digest() const { return token_digest_.value(); }
+
  private:
+
   // The outputs of a model run of the stock executor, without its state:
   // duplicates of the buffers, by name.
   struct RunOutputs {
@@ -251,7 +291,8 @@ class SpeculativeDrafterExecutor : public LlmExecutor {
                              std::unique_ptr<LlmExecutor> inner_owner,
                              LlmLiteRtCompiledModelExecutorBase* inner,
                              std::unique_ptr<TensorBufferCopier> copier,
-                             const LlmExecutorSettings& caller_settings);
+                             const LlmExecutorSettings& caller_settings,
+                             bool log_policy_stats, bool state_digest);
 
   // Remembers the caller's settings that `BaseExecutorSettings()` replaces.
   void KeepCallerSettings(const LlmExecutorSettings& caller_settings);
@@ -292,6 +333,10 @@ class SpeculativeDrafterExecutor : public LlmExecutor {
   absl::StatusOr<std::vector<std::vector<int>>> SpeculativeStep(
       const ExecutorDecodeParams& decode_params, bool primed, float lenience);
 
+  // Decodes one step for `Decode()`, which times it.
+  absl::StatusOr<std::vector<std::vector<int>>> DecodeStep(
+      const ExecutorDecodeParams& decode_params);
+
   // The LiteRT environment of the stock executor, if this executor owns it.
   // Declared first: destroyed last.
   std::unique_ptr<OwnedEnvironment> owned_env_;
@@ -299,6 +344,10 @@ class SpeculativeDrafterExecutor : public LlmExecutor {
   // The stock executor of the base model.
   std::unique_ptr<LlmExecutor> inner_owner_;
   LlmLiteRtCompiledModelExecutorBase* inner_;
+
+  // What the run's `PrefillHostOptions` ask of the stock executor's prefill,
+  // or null. Declared after the stock executor, which it refers to.
+  std::unique_ptr<PrefillHost> prefill_host_;
 
   // Copies between the buffers of the base model and of the drafter.
   std::unique_ptr<TensorBufferCopier> copier_;
@@ -345,6 +394,25 @@ class SpeculativeDrafterExecutor : public LlmExecutor {
   absl::Duration drafting_time_;
   absl::Duration verify_time_;
   absl::Duration round_time_;
+
+  // Opt-ins read from the environment once, at creation.
+  const bool log_policy_stats_;
+  const bool state_digest_;
+
+  // Totals for the log line of the opt-ins; the others of `StepStats` are
+  // above.
+  int64_t num_decode_calls_ = 0;
+  int64_t num_decoded_tokens_ = 0;
+  int64_t num_priming_steps_ = 0;
+  int64_t num_controller_plain_steps_ = 0;
+  absl::Duration decode_time_;
+  absl::Duration priming_time_;
+  absl::Duration guard_plain_time_;
+  absl::Duration controller_plain_time_;
+
+  // Lifetime FNV-1a 64 digest over emitted token ids
+  // (`LITERT_NVIDIA_MTP_STATE_DIGEST=1`).
+  Fnv1a64 token_digest_;
 };
 
 }  // namespace litert::lm::nvidia

@@ -19,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -90,6 +91,59 @@ absl::Status CheckStateBufferCompatibility(
     absl::string_view signature_key,
     absl::Span<const StateBufferCompatibilityCheck> checks);
 
+// Where the successful `Verify()` calls of a `RollingStateVerifier` spent
+// their time, with `RollingStateVerifier::Options::timing_stats`. The times of
+// a call add up to the call: `prep_time`, `pass_time`, the rollback,
+// `commit_time`. Those of a pass add up to the pass: `pass_time` is
+// `fill_time`, `bind_time`, `run_time` and `sample_time`, and `bind_time` is
+// `vstep_bind_time`, `input_copy_time` and `ple_refill_time`.
+struct RollingStateVerifierTimingStats {
+  int64_t passes = 0;
+  // Passes that rolled the rolling states back.
+  int64_t rollbacks = 0;
+  // Passes that kept every row.
+  int64_t full = 0;
+  // `kept[i]`: passes that kept `i + 1` rows (the pending token and `i`
+  // drafts). `width()` entries.
+  std::vector<int64_t> kept;
+  // From the start of `Verify()` to the pass.
+  absl::Duration prep_time = absl::ZeroDuration();
+  // The pass of the base model's verifier: filling its inputs, the run,
+  // sampling, acceptance.
+  absl::Duration pass_time = absl::ZeroDuration();
+  // Of `pass_time`: binding the buffers of this verifier before the run.
+  absl::Duration bind_time = absl::ZeroDuration();
+  // Of `pass_time`: the run of the verify signature.
+  absl::Duration run_time = absl::ZeroDuration();
+  // The rollback copies: `rollback_time()`.
+  absl::Duration rollback_time = absl::ZeroDuration();
+  // Committing the run to the state, after the rollback.
+  absl::Duration commit_time = absl::ZeroDuration();
+  // The bytes that the rollbacks copied.
+  int64_t rollback_bytes = 0;
+  // Of `pass_time`: from the start of the pass to the binding of this
+  // verifier's buffers, in which the base model's verifier fills the inputs
+  // of the pass.
+  absl::Duration fill_time = absl::ZeroDuration();
+  // Of `bind_time`: binding the outputs of the per-row rolling states.
+  absl::Duration vstep_bind_time = absl::ZeroDuration();
+  // Of `bind_time`: copying the rolling states to scratch inputs
+  // (`Options::copy_rolling_inputs`).
+  absl::Duration input_copy_time = absl::ZeroDuration();
+  // Of `bind_time`: refilling windowed per-layer embeddings.
+  absl::Duration ple_refill_time = absl::ZeroDuration();
+  // Of `pass_time`: from the end of the run to the end of the pass, in
+  // which the base model's verifier samples the rows and accepts drafts.
+  absl::Duration sample_time = absl::ZeroDuration();
+  // Passes that `Verify()` completed from what `Prepare()` prepared. Their
+  // `prep_time`, `fill_time` and `bind_time` were spent in `Prepare()`, and
+  // their `pass_time` leaves out `late_time`.
+  int64_t prepared = 0;
+  // Filling in, at `Verify()`, the rows of the draft tokens that `Prepare()`
+  // did not know.
+  absl::Duration late_time = absl::ZeroDuration();
+};
+
 // Wraps one `LlmLiteRtVerifier` for a verify signature that emits per-row
 // rolling verify states (`kv_cache_vstep<t>_<suffix>`) and/or maintains
 // micro-block position rings without step outputs.
@@ -110,6 +164,15 @@ class RollingStateVerifier {
     // When true, binds scratch copies of rolling states as verify inputs to
     // avoid in-place read-after-write aliasing on backends that require it.
     bool copy_rolling_inputs = false;
+    // Times the parts of every pass (`TimingStats`) and logs them in one line
+    // when the verifier is destroyed. Unset: as LITERT_NVIDIA_MTP_STATS=1 asks
+    // for, which is read once per process. Without it, the verifier reads no
+    // clock beyond the one around a rollback and logs no such line.
+    std::optional<bool> timing_stats;
+    // Lets `Prepare()` prepare a pass ahead of its `Verify()` call. Unset: as
+    // LITERT_NVIDIA_MTP_VERIFY_PREPARE=1 asks for, which is read once per
+    // process. Without it, `Prepare()` does nothing.
+    std::optional<bool> prepare;
   };
 
   // Counts of each state class discovered in the verify signature.
@@ -128,6 +191,10 @@ class RollingStateVerifier {
     std::unique_ptr<Constraint::State> constraint_state;
   };
 
+  // Where the successful `Verify()` calls spent their time, with
+  // `Options::timing_stats`.
+  using TimingStats = RollingStateVerifierTimingStats;
+
   static absl::StatusOr<std::unique_ptr<RollingStateVerifier>> Create(
       const SpeculativeDrafterHost& host,
       std::optional<int> requested_draft_tokens);
@@ -143,6 +210,21 @@ class RollingStateVerifier {
   }
   int64_t rollbacks() const { return rollbacks_; }
   absl::Duration rollback_time() const { return rollback_time_; }
+  // The step-state outputs that the passes bound so far: all of them in every
+  // pass.
+  int64_t step_output_binds() const;
+
+  // The statistics so far; nullopt without `Options::timing_stats`.
+  std::optional<TimingStats> timing_stats() const;
+
+  // The line that a verifier with `Options::timing_stats` logs when it is
+  // destroyed:
+  //   RollingStateVerifier timing: passes=<n> rollbacks=<n> full=<n>
+  //   kept=[<n>,...] prep_ms=<x> pass_ms=<x> bind_ms=<x> run_ms=<x>
+  //   rollback_ms=<x> commit_ms=<x> fill_ms=<x> vstep_bind_ms=<x>
+  //   input_copy_ms=<x> ple_refill_ms=<x> sample_ms=<x> prepared=<n>
+  //   late_ms=<x> rollback_bytes=<n>
+  static std::string FormatTimingStats(const TimingStats& stats);
 
   // Returns the maximum number of draft tokens a round starting at `position`
   // may verify (`0 .. width() - 1`). Equals `width() - 1` when no unstepped
@@ -166,6 +248,34 @@ class RollingStateVerifier {
       RandomState* absl_nullable random_state, float lenience,
       absl::Span<const int> preceding_tokens);
 
+  // Whether `Prepare()` does anything: with `Options::prepare`, for a verify
+  // signature that takes embeddings (one that takes token ids is never
+  // prepared), and without `Options::copy_rolling_inputs`: the scratch copies
+  // of the rolling states would be taken at `Prepare()`, before the state has
+  // the contents that the `Verify()` call finds.
+  bool CanPrepare() const;
+
+  // Prepares the pass that the next `Verify()` call runs, without running the
+  // model: everything that does not depend on the draft tokens after
+  // `known_drafts`, so that this work can overlap with whatever still computes
+  // those. `num_drafts` is the number of draft tokens that the `Verify()` call
+  // will carry:
+  //   known_drafts.size() <= num_drafts <= max_draft_tokens(position).
+  //
+  // A `Verify()` call with this position, pending token, state and preceding
+  // tokens, with `num_drafts` drafts that start with `known_drafts`, without
+  // constraint states and with lenience 0, completes the prepared pass, with
+  // the result and the state of a call that nothing was prepared for. Any
+  // other `Verify()` call drops what was prepared and runs as if `Prepare()`
+  // had not been called, as does one that finds other state buffers than
+  // `Prepare()` did. A second `Prepare()` replaces the first.
+  //
+  // Returns OK and does nothing without `CanPrepare()`.
+  absl::Status Prepare(int position, int pending_token,
+                       absl::Span<const int> known_drafts, int num_drafts,
+                       StateInterface& state,
+                       absl::Span<const int> preceding_tokens);
+
   // Returns a non-state output buffer of the last verify pass (e.g.
   // `mtp_hidden`). Rows `[0, 1 + num_accepted)` remain valid until the next
   // pass.
@@ -173,9 +283,18 @@ class RollingStateVerifier {
 
  private:
   struct PassContext;
+  struct PreparedPass;
+
+  // Completes `prepared` for `drafts`, which it was prepared for: fills in the
+  // rows of the drafts that `Prepare()` did not know, runs the pass, samples
+  // its rows with `rng` and accepts drafts, as the base model's verifier does
+  // for a pass without constraint and lenience.
+  absl::StatusOr<VerifyPassResult> CompletePreparedPass(
+      PreparedPass& prepared, absl::Span<const int> drafts,
+      std::default_random_engine* absl_nullable rng);
 
   RollingStateVerifier(CompiledModel& base_model, TensorBufferCopier& copier,
-                       bool enable_ring_guard,
+                       bool enable_ring_guard, bool timing_stats, bool prepare,
                        StatePlanSummary state_plan_summary,
                        std::vector<int> ring_sizes,
                        std::unique_ptr<PassContext> pass_context,
@@ -191,8 +310,15 @@ class RollingStateVerifier {
   std::set<std::string, std::less<>> owned_state_keys_;
   std::unique_ptr<PassContext> pass_context_;
   std::unique_ptr<LlmLiteRtVerifier> verifier_;
+  // `Options::prepare`.
+  bool prepare_ = false;
+  // What `Prepare()` prepared for the next `Verify()` call, if anything.
+  std::unique_ptr<PreparedPass> prepared_;
   int64_t rollbacks_ = 0;
   absl::Duration rollback_time_ = absl::ZeroDuration();
+  // Engaged with `Options::timing_stats`. Its `rollbacks` and `rollback_time`
+  // are kept above and filled in by `timing_stats()`.
+  std::optional<TimingStats> timing_;
 };
 
 }  // namespace litert::lm::nvidia

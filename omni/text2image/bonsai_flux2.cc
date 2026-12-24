@@ -151,10 +151,12 @@ GetBonsaiFlux2SessionFactory(
   }
 
   const int num_threads = settings.num_threads > 0 ? settings.num_threads : 4;
-  LITERT_RETURN_IF_ERROR(InitFlux2Resources(
+  ABSL_RETURN_IF_ERROR(InitFlux2Resources(
       config, settings.model_path, settings.cache_dir,
       ToLmBackend(settings.backend), num_threads, *shared_env, *resources,
-      /*use_embedded_precision_defaults=*/false));
+      /*use_embedded_precision_defaults=*/false,
+      settings.litert_dispatch_lib_dir, settings.npu_allow_cpu_fallback,
+      session_config));
 
   LeasedText2ImageSessionOptions lease_options{
       .model_display_name = "Bonsai-FLUX.2",

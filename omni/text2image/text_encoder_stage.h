@@ -18,17 +18,22 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "litert/c/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#include "litert/vendors/nvidia/cache_layout.h"  // from @litert
 #include "omni/base/io_types.h"
 #include "omni/base/litert_runner.h"
+#include "omni/base/nvidia_cuda_copy.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/prompt_source.h"
+#include "omni/text2image/stage_dump.h"
 #include "support/tokenizer/tokenizer.h"
 
 namespace litert::omni::text2image {
@@ -44,6 +49,19 @@ struct TextEncoderOutput {
   // populated when `TextEncoderConfig::encode_negative_prompt` is true.
   std::vector<float> negative_prompt_embeds;
   int negative_active_len = 0;
+  std::optional<ImageGenTiming> timing;
+  std::shared_ptr<StageDumpContext> stage_dump;
+  // Optional device-resident prompt embeddings handover. When
+  // `prompt_embeds_device_lease` is non-null and `prompt_embeds_device_target`
+  // matches the downstream denoiser's handover slot, embeddings were copied
+  // directly into the denoiser's device buffer and host `prompt_embeds` may be
+  // empty. When falling back to host embeddings on a linked pipeline,
+  // `prompt_embeds_flight_token` keeps the handover marked in-flight until the
+  // denoiser finishes reading this prompt so subsequent prompts cannot
+  // overwrite the shared device buffer prematurely.
+  const DeviceBufferHandover* prompt_embeds_device_target = nullptr;
+  DeviceBufferHandover::Lease prompt_embeds_device_lease;
+  DeviceBufferHandover::FlightToken prompt_embeds_flight_token;
 };
 
 // Configuration for `TextEncoderStage`.
@@ -84,7 +102,16 @@ struct TextEncoderConfig {
   // Negative / unconditional prompt encoded when `encode_negative_prompt` is
   // true.
   std::string negative_prompt;
+  // Optional resource name and signature output tensor names for
+  // `--stage_dump_dir`.
+  std::string stage_dump_resource_name = "flux2_textenc";
+  std::vector<std::string> stage_dump_output_names;
 };
+
+// Formats one single-line `OMNI_T2I_TEXT_ENCODE_TIMING {...}` JSON record
+// summarizing a text-encoder stage invocation's sub-stage latency breakdown.
+std::string FormatTextEncodeTimingLine(
+    const TextEncodeTimingBreakdown& breakdown);
 
 // Text frontend and prompt encoder stage for text-to-image pipelines.
 // Tokenizes the input prompt, applies configured prefix/suffix token framing
@@ -104,6 +131,17 @@ class TextEncoderStage
 
   ~TextEncoderStage() override = default;
 
+  // Links a downstream denoiser's device-resident prompt-embeddings buffer so
+  // single-prompt invocations copy output embeddings directly on device without
+  // host staging. Returns true if device handover is active; falls back cleanly
+  // to host copies when unavailable, disabled, or during overlapping async
+  // requests.
+  bool TryLinkPromptEmbedsTarget(
+      std::shared_ptr<DeviceBufferHandover> handover,
+      const NvidiaDeviceCopyOps* absl_nullable device_copy_ops = nullptr,
+      LiteRtTensorBufferType device_resident_buffer_type =
+          ::litert::nvidia::kNvidiaCudaTensorBufferType);
+
  protected:
   bool NeedScheduleInternal() const override;
 
@@ -122,6 +160,10 @@ class TextEncoderStage
   std::vector<TensorBuffer> input_buffers_;
   std::vector<TensorBuffer> output_buffers_;
   const Config config_;
+  std::shared_ptr<DeviceBufferHandover> prompt_embeds_handover_;
+  const NvidiaDeviceCopyOps* device_copy_ops_ = nullptr;
+  LiteRtTensorBufferType device_resident_buffer_type_ =
+      ::litert::nvidia::kNvidiaCudaTensorBufferType;
 };
 
 }  // namespace litert::omni::text2image

@@ -17,11 +17,12 @@ from __future__ import annotations
 
 import collections.abc
 import ctypes
+import functools
 import json
 import logging
-import queue
 from typing import Any
 
+from . import _lifecycle
 from . import interfaces
 from ._ffi import call_checked
 from ._ffi import check_status
@@ -42,6 +43,57 @@ from .utils import thinking_config_to_params
 # The maximum number of tool-call rounds in one call to send_message or
 # send_message_stream, as in the Kotlin, Swift and JS bindings.
 _RECURRING_TOOL_CALL_LIMIT = 25
+
+
+def _read_stream_chunk(
+    lib: Any, chunk_ptr: Any
+) -> tuple[Exception | tuple[str, str | None, str | None], bool]:
+  """Reads a chunk of `litert_lm_conversation_send_message_stream`.
+
+  Args:
+    lib: The loaded C library.
+    chunk_ptr: The chunk, only valid during the stream callback.
+
+  Returns:
+    The error of the chunk, or its text, finish reason and executor stats JSON;
+    and whether it is the final chunk. Errors are always final.
+  """
+  is_final = False
+  try:
+    error = read_stream_chunk_error(lib, chunk_ptr, get_fn=get_checked)
+    if error is not None:
+      return error, True
+    is_final = bool(
+        get_checked(
+            lib, "litert_lm_stream_chunk_is_final", ctypes.c_bool, chunk_ptr
+        )
+    )
+    chunk = get_checked(
+        lib, "litert_lm_stream_chunk_get_text", ctypes.c_char_p, chunk_ptr
+    )
+    # Only the final chunk tells how the turn ended.
+    finish_reason = None
+    executor_stats_json = None
+    if is_final:
+      finish_reason = get_checked(
+          lib,
+          "litert_lm_stream_chunk_get_finish_reason",
+          ctypes.c_char_p,
+          chunk_ptr,
+      )
+      executor_stats_json = get_checked(
+          lib,
+          "litert_lm_stream_chunk_get_executor_stats_json",
+          ctypes.c_char_p,
+          chunk_ptr,
+      )
+    return (
+        chunk.decode("utf-8") if chunk else "",
+        finish_reason.decode("utf-8") if finish_reason else None,
+        executor_stats_json.decode("utf-8") if executor_stats_json else None,
+    ), is_final
+  except Exception as e:  # pylint: disable=broad-exception-caught
+    return e, is_final
 
 
 def _end_of_turn_message(
@@ -76,8 +128,12 @@ def _closed_error() -> LiteRtLmError:
   )
 
 
-class Conversation(interfaces.AbstractConversation):
+class Conversation(interfaces.AbstractConversation, _lifecycle.NativeObject):
   """Conversation wrapper for the LiteRT-LM C API."""
+
+  _kind = "Conversation"
+  _cancel_fn_name = "litert_lm_conversation_cancel_process"
+  _delete_fn_name = "litert_lm_conversation_delete"
 
   def __init__(
       self,
@@ -110,31 +166,26 @@ class Conversation(interfaces.AbstractConversation):
         max_output_tokens=max_output_tokens,
         chat_template=chat_template,
     )
-    self._lib = lib
-    self._ptr = conv_ptr
-    self._engine = engine  # Keep engine alive
+    self._init_native_object(lib, conv_ptr, engine)
     self._tools_map = tools_map or {}
     self.constrained_decoding_config = constrained_decoding_config
     # Per-image visual token budget applied to every message so images are
     # downscaled to fit the vision encoder signatures loaded by the engine. The
     # runtime rejects budgets above the engine's max_vision_tokens_per_image.
     self._visual_token_budget = visual_token_budget
-    # Keep the active ctypes callback alive to prevent SIGSEGV if the C++ thread
-    # calls it after the local variable is garbage collected during
-    # cancellation.
-    self._current_callback = None
+    # Set by cancel_process() and cleared when a turn starts. Automatic tool
+    # calling runs in Python between native rounds, when the native
+    # conversation is idle and ignores a cancel, so the turn checks this
+    # between rounds.
+    self._cancel_requested = False
 
   def close(self):
-    """Deletes the native conversation. Calling it again has no effect."""
-    if hasattr(self, "_ptr") and self._ptr and self._lib:
-      try:
-        self._lib.litert_lm_conversation_delete(self._ptr)
-      except Exception:  # pylint: disable=broad-exception-caught
-        pass
-      self._ptr = None
+    """Deletes the native conversation. Calling it again has no effect.
 
-  def __del__(self):
-    self.close()
+    If a `send_message_stream` stream is running, it cancels it, and the native
+    conversation is deleted when the stream ends.
+    """
+    self._close()
 
   def __enter__(self) -> Conversation:
     return self
@@ -177,6 +228,21 @@ class Conversation(interfaces.AbstractConversation):
         visual_token_budget=self._visual_token_budget,
     )
 
+  def _check_cancel_requested(self) -> None:
+    """Raises `CANCELLED` if cancel_process() was called during this turn.
+
+    Checked only in rounds that return tool calls, before and after each tool:
+    a cancel that arrives while the tools, `tool_event_handler` or other Python
+    code run between rounds has no native call to interrupt, so the native
+    conversation ignores it and stays usable. A round without tool calls
+    reports exactly what the native call reported.
+    """
+    if self._cancel_requested:
+      raise LiteRtLmError(
+          "The turn was cancelled by cancel_process().",
+          status_code=StatusCode.CANCELLED,
+      )
+
   def _check_tool_call_rounds(self, tool_call_rounds: int) -> None:
     """Raises if the model asks for more tool-call rounds than allowed.
 
@@ -202,6 +268,8 @@ class Conversation(interfaces.AbstractConversation):
 
     tool_content = []
     for tool_call in response_dict.get("tool_calls"):  # pyrefly: ignore[not-iterable]
+      # A cancel from an earlier tool or `approve_tool_call` skips the rest.
+      self._check_cancel_requested()
       if "function" not in tool_call:
         raise ValueError("Missing 'function' in tool_call")
       function = tool_call.get("function")
@@ -211,6 +279,7 @@ class Conversation(interfaces.AbstractConversation):
       if self.tool_event_handler:
         if not self.tool_event_handler.approve_tool_call(tool_call):
           continue
+        self._check_cancel_requested()
 
       tool = self._tools_map.get(name)
       if not tool:
@@ -221,6 +290,7 @@ class Conversation(interfaces.AbstractConversation):
         except Exception as e:  # pylint: disable=broad-exception-caught
           logging.exception("interfaces.Tool execution failed: %s", name)
           result = f"Error: {str(e)}"
+        self._check_cancel_requested()
 
       if self.tool_event_handler:
         result = self.tool_event_handler.process_tool_response(result)  # pyrefly: ignore[bad-argument-type]
@@ -406,7 +476,7 @@ class Conversation(interfaces.AbstractConversation):
         c_type = LiteRtLmConstraintType.NONE
         if response_format.type == interfaces.ResponseFormat.Type.REGEX:
           c_type = LiteRtLmConstraintType.REGEX
-        elif response_format.type == interfaces.ResponseFormat.Type.JSON_OBJECT:
+        elif response_format.type == interfaces.ResponseFormat.Type.JSON_SCHEMA:
           c_type = LiteRtLmConstraintType.JSON_SCHEMA
         call_checked(
             self._lib,
@@ -468,10 +538,15 @@ class Conversation(interfaces.AbstractConversation):
         )
     if not self._ptr:
       raise _closed_error()
+    self._cancel_requested = False
     current_message = normalize_message(message)
     tool_call_rounds = 0
 
     while True:
+      # Checked every round: the conversation can be closed or cancelled from
+      # another thread or by a tool.
+      if not self._ptr:
+        raise _closed_error()
       msg_json = json.dumps(current_message)
       ctx_json = json.dumps(getattr(self, "extra_context", {}))
 
@@ -514,12 +589,13 @@ class Conversation(interfaces.AbstractConversation):
       finally:
         self._delete_optional_args(optional_args_ptr)
 
-      if self.automatic_tool_calling:
-        if "tool_calls" in response_dict:
-          self._check_tool_call_rounds(tool_call_rounds)
+      tool_responses = None
+      if self.automatic_tool_calling and "tool_calls" in response_dict:
+        self._check_cancel_requested()
+        self._check_tool_call_rounds(tool_call_rounds)
         tool_responses = self._handle_tool_calls(response_dict)
-      else:
-        tool_responses = None
+        # E.g. `approve_tool_call` cancelled and rejected the last tool.
+        self._check_cancel_requested()
       if not tool_responses:
         # The response of the last round also tells how the turn ended.
         return Message.from_json(response_dict)
@@ -543,7 +619,7 @@ class Conversation(interfaces.AbstractConversation):
       thinking_config: interfaces.ThinkingConfig | None = None,
       response_format: interfaces.ResponseFormat | None = None,
       tool_choice: str | collections.abc.Mapping[str, Any] | None = None,
-  ) -> collections.abc.Iterator[Message]:
+  ) -> collections.abc.Generator[Message, None, None]:
     """See base class."""
     if response_format:
       if (
@@ -558,69 +634,17 @@ class Conversation(interfaces.AbstractConversation):
         )
     if not self._ptr:
       raise _closed_error()
+    self._cancel_requested = False
     current_message = normalize_message(message)
     tool_call_rounds = 0
 
     while True:
+      # Checked every round: the conversation can be closed or cancelled from
+      # another thread or by a tool.
+      if not self._ptr:
+        raise _closed_error()
       msg_json = json.dumps(current_message)
       ctx_json = json.dumps(getattr(self, "extra_context", {}))
-
-      # A queue per round, so that the callback of an abandoned stream can't
-      # leak chunks into a newer turn.
-      q = queue.Queue()
-
-      def callback(unused_data, chunk_ptr):
-        # Runs on a C++ thread: report failures through the queue instead of
-        # raising.
-        try:
-          error = read_stream_chunk_error(
-              self._lib, chunk_ptr, get_fn=get_checked
-          )
-          if error is not None:
-            q.put(error)
-          else:
-            chunk = get_checked(
-                self._lib,
-                "litert_lm_stream_chunk_get_text",
-                ctypes.c_char_p,
-                chunk_ptr,
-            )
-            is_final = get_checked(
-                self._lib,
-                "litert_lm_stream_chunk_is_final",
-                ctypes.c_bool,
-                chunk_ptr,
-            )
-            # Only the final chunk tells how the turn ended. Copy it now: the
-            # chunk is only valid during the callback.
-            finish_reason = None
-            executor_stats_json = None
-            if is_final:
-              finish_reason = get_checked(
-                  self._lib,
-                  "litert_lm_stream_chunk_get_finish_reason",
-                  ctypes.c_char_p,
-                  chunk_ptr,
-              )
-              executor_stats_json = get_checked(
-                  self._lib,
-                  "litert_lm_stream_chunk_get_executor_stats_json",
-                  ctypes.c_char_p,
-                  chunk_ptr,
-              )
-            q.put((
-                chunk.decode("utf-8") if chunk else "",
-                is_final,
-                finish_reason.decode("utf-8") if finish_reason else None,
-                executor_stats_json.decode("utf-8")
-                if executor_stats_json
-                else None,
-            ))
-        except Exception as e:  # pylint: disable=broad-exception-caught
-          q.put(e)
-
-      c_callback = STREAM_CALLBACK_TYPE(callback)
-      self._current_callback = c_callback
 
       active_response_format = self._resolve_response_format(
           current_message, response_format
@@ -636,89 +660,94 @@ class Conversation(interfaces.AbstractConversation):
           response_format=active_response_format,
           tool_choice=tool_choice,
       )
+
       try:
-        res = self._lib.litert_lm_conversation_send_message_stream(
-            self._ptr,
-            msg_json,
-            ctx_json,
-            optional_args_ptr,
-            c_callback,
-            None,
-        )
-        check_status(
-            self._lib, "litert_lm_conversation_send_message_stream", res
+        # A stream per round, so that the chunks of an abandoned stream can't
+        # leak into a newer turn.
+        stream = self._start_stream(
+            functools.partial(_read_stream_chunk, self._lib),
+            STREAM_CALLBACK_TYPE,
+            functools.partial(
+                self._start_native_stream, msg_json, ctx_json, optional_args_ptr
+            ),
         )
       finally:
         self._delete_optional_args(optional_args_ptr)
 
       full_response_for_tools = None
       end_of_turn = None
+      got_final_chunk = False
       has_received_chunk = False
-      while True:
-        item = q.get()
-        if isinstance(item, Exception):
-          if (
-              isinstance(item, LiteRtLmError)
-              and item.status_code == StatusCode.CANCELLED
-          ):
-            break
-          if is_context_limit_error(item):
-            if not has_received_chunk:
-              raise item
-            break
-          raise item
-        chunk_str, is_final, finish_reason, executor_stats_json = item
-        if chunk_str:
-          has_received_chunk = True
-          try:
-            msg_dict = json.loads(chunk_str)
-            if self.automatic_tool_calling:
-              # If it's a tool call, we don't yield it yet.
-              is_tool_call = "tool_calls" in msg_dict
-              if not is_tool_call:
-                contents = msg_dict.get("content", [])
-                if not isinstance(contents, list):
-                  contents = [contents]
-                is_tool_call = any(
-                    isinstance(c, dict) and c.get("type") == "tool_call"
-                    for c in contents
-                )
-
-              if is_tool_call:
-                if full_response_for_tools is None:
-                  full_response_for_tools = dict(msg_dict)
-                  if isinstance(
-                      full_response_for_tools.get("tool_calls"), list
-                  ):
-                    full_response_for_tools["tool_calls"] = list(
-                        full_response_for_tools["tool_calls"]
-                    )
-                elif isinstance(msg_dict.get("tool_calls"), list):
-                  full_response_for_tools.setdefault("tool_calls", []).extend(
-                      msg_dict["tool_calls"]
+      try:
+        while True:
+          item, got_final_chunk = stream.queue.get()
+          if isinstance(item, Exception):
+            # A full context window after some output ends the stream like its
+            # end. Other errors, including CANCELLED after `cancel_process()`,
+            # are raised.
+            if is_context_limit_error(item):
+              if not has_received_chunk:
+                raise item
+              break
+            raise item
+          chunk_str, finish_reason, executor_stats_json = item
+          if chunk_str:
+            has_received_chunk = True
+            try:
+              msg_dict = json.loads(chunk_str)
+              if self.automatic_tool_calling:
+                # If it's a tool call, we don't yield it yet.
+                is_tool_call = "tool_calls" in msg_dict
+                if not is_tool_call:
+                  contents = msg_dict.get("content", [])
+                  if not isinstance(contents, list):
+                    contents = [contents]
+                  is_tool_call = any(
+                      isinstance(c, dict) and c.get("type") == "tool_call"
+                      for c in contents
                   )
+
+                if is_tool_call:
+                  if full_response_for_tools is None:
+                    full_response_for_tools = dict(msg_dict)
+                    if isinstance(
+                        full_response_for_tools.get("tool_calls"), list
+                    ):
+                      full_response_for_tools["tool_calls"] = list(
+                          full_response_for_tools["tool_calls"]
+                      )
+                  elif isinstance(msg_dict.get("tool_calls"), list):
+                    full_response_for_tools.setdefault(
+                        "tool_calls", []
+                    ).extend(msg_dict["tool_calls"])
+                else:
+                  yield Message.from_json(msg_dict)
               else:
                 yield Message.from_json(msg_dict)
-            else:
-              yield Message.from_json(msg_dict)
-          except json.JSONDecodeError:
-            yield Message.from_json({
-                "role": "assistant",
-                "content": [{"type": "text", "text": chunk_str}],
-            })
-        if is_final:
-          if finish_reason:
-            end_of_turn = _end_of_turn_message(
-                finish_reason, executor_stats_json
-            )
-          break
+            except json.JSONDecodeError:
+              yield Message.from_json({
+                  "role": "assistant",
+                  "content": [{"type": "text", "text": chunk_str}],
+              })
+          if got_final_chunk:
+            if finish_reason:
+              end_of_turn = _end_of_turn_message(
+                  finish_reason, executor_stats_json
+              )
+            break
+      finally:
+        if not got_final_chunk:
+          # The iteration stopped early (e.g. the caller closed the iterator) or
+          # failed: stop the native work, silently.
+          self._stop_stream_early(stream)
 
-      if full_response_for_tools:
-        if "tool_calls" in full_response_for_tools:
-          self._check_tool_call_rounds(tool_call_rounds)
+      tool_responses = None
+      if full_response_for_tools and "tool_calls" in full_response_for_tools:
+        self._check_cancel_requested()
+        self._check_tool_call_rounds(tool_call_rounds)
         tool_responses = self._handle_tool_calls(full_response_for_tools)
-      else:
-        tool_responses = None
+        # E.g. `approve_tool_call` cancelled and rejected the last tool.
+        self._check_cancel_requested()
       if not tool_responses:
         # Only the last round ends the turn; the others' ends are swallowed.
         if end_of_turn is not None:
@@ -729,6 +758,25 @@ class Conversation(interfaces.AbstractConversation):
       # The tool choice only applies to the caller's message, not to the tool
       # responses sent back automatically.
       tool_choice = None
+
+  def _start_native_stream(
+      self,
+      msg_json: str,
+      ctx_json: str,
+      optional_args_ptr: int | None,
+      ptr: Any,
+      c_callback: Any,
+  ) -> None:
+    """Starts the native stream of one round of `send_message_stream`."""
+    res = self._lib.litert_lm_conversation_send_message_stream(
+        ptr,
+        msg_json,
+        ctx_json,
+        optional_args_ptr,
+        c_callback,
+        None,
+    )
+    check_status(self._lib, "litert_lm_conversation_send_message_stream", res)
 
   def render_message_to_string(
       self,
@@ -758,11 +806,9 @@ class Conversation(interfaces.AbstractConversation):
     finally:
       self._lib.litert_lm_benchmark_info_delete(info_ptr)
 
-  def cancel_process(self) -> None:
-    if self._ptr:
-      call_checked(
-          self._lib, "litert_lm_conversation_cancel_process", self._ptr
-      )
+  def cancel(self) -> None:
+    self._cancel_requested = True
+    self._cancel_process()
 
   @property
   def token_count(self) -> int:

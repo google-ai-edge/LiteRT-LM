@@ -14,7 +14,10 @@
 
 """Run subcommand for LiteRT-LM CLI."""
 
+from collections.abc import Callable
+import functools
 import json
+import logging
 import os
 import sys
 import traceback
@@ -81,71 +84,287 @@ class LoggingToolEventHandler(litert_lm.ToolEventHandler):
     return tool_response
 
 
+class ConversationLostError(RuntimeError):
+  """A cancelled conversation couldn't be replaced, so the chat can't go on."""
+
+
+def _best_effort(step: Callable[[], object]) -> None:
+  """Runs a cleanup step, ignoring its errors and Ctrl-C."""
+  try:
+    step()
+  except KeyboardInterrupt:
+    pass
+  except Exception:  # pylint: disable=broad-exception-caught
+    logging.exception("Cleanup after cancelling failed.")
+
+
+def _close_conversation(
+    conversation: litert_lm.AbstractConversation | litert_lm.AbstractSession,
+) -> None:
+  conversation.__exit__(None, None, None)
+
+
 def _execute_prompt(
     state: SessionState,
     conversation: litert_lm.AbstractConversation,
     prompt: str,
     attachments: tuple[str, ...] = (),
-):
-  """Executes a single prompt and prints the result."""
+    *,
+    create_conversation: (
+        Callable[[], litert_lm.AbstractConversation] | None
+    ) = None,
+) -> litert_lm.AbstractConversation:
+  """Executes a single prompt and prints the result.
+
+  Ctrl-C cancels the turn. A cancelled conversation can't be reused, so to keep
+  chatting after Ctrl-C, the conversation is cloned before the turn, and the
+  clone, with the history before the cancelled turn, replaces it. Cloning
+  copies the KV cache once per turn, which is cheap next to generating the
+  turn, and keeps the history. If the conversation can't be cloned (e.g. ADB
+  conversations), a new one is created instead, without the history.
+
+  Args:
+    state: The state of the interactive session.
+    conversation: The conversation to send the prompt to.
+    prompt: The text of the prompt.
+    attachments: Paths of files to send with the prompt.
+    create_conversation: Creates a conversation with the same configuration,
+      to continue after Ctrl-C when `conversation` can't be cloned. If None,
+      there is no next prompt, so `conversation` isn't cloned or replaced.
+
+  Returns:
+    The conversation to send the next prompt to: `conversation`, or its
+    replacement if the turn was cancelled.
+  """
   state.active_channel = None
-
-  if attachments:
-    content = []
-    for path in attachments:
-      abs_path = os.path.abspath(path)
-      content.append(
-          {"type": model.get_attachment_type(abs_path), "path": abs_path}
-      )
-
-    if prompt:
-      content.append({"type": "text", "text": prompt})
-
-    stream = conversation.send_message_stream({
-        "role": "user",
-        "content": content,
-    })
-  else:
-    stream = conversation.send_message_stream(prompt)
+  backup = None
+  if create_conversation is not None:
+    try:
+      backup = conversation.clone()
+    except (NotImplementedError, litert_lm.LiteRtLmError):
+      backup = None
 
   try:
-    for chunk in stream:
-      text = str(chunk)
-      if text:
-        state.close_channel()
-        click.echo(click.style(text, fg="yellow"), nl=False)
+    if attachments:
+      content = []
+      for path in attachments:
+        abs_path = os.path.abspath(path)
+        content.append(
+            {"type": model.get_attachment_type(abs_path), "path": abs_path}
+        )
 
-      for channel_name, channel_content in chunk.channels.items():
-        if state.active_channel != channel_name:
-          state.close_channel()
-          click.echo(click.style(f"[{channel_name}] ", fg="blue"), nl=False)
-          state.active_channel = channel_name
-        click.echo(click.style(channel_content, fg="blue"), nl=False)
-    if state.active_channel is not None:
-      state.close_channel()
+      if prompt:
+        content.append({"type": "text", "text": prompt})
+
+      stream = conversation.send_message_stream({
+          "role": "user",
+          "content": content,
+      })
     else:
-      click.echo()
-  except KeyboardInterrupt:
-    conversation.cancel_process()
-    for _ in stream:
+      stream = conversation.send_message_stream(prompt)
+
+    try:
+      for chunk in stream:
+        text = str(chunk)
+        if text:
+          state.close_channel()
+          click.echo(click.style(text, fg="yellow"), nl=False)
+
+        for channel_name, channel_content in chunk.channels.items():
+          if state.active_channel != channel_name:
+            state.close_channel()
+            click.echo(click.style(f"[{channel_name}] ", fg="blue"), nl=False)
+            state.active_channel = channel_name
+          click.echo(click.style(channel_content, fg="blue"), nl=False)
+      if state.active_channel is not None:
+        state.close_channel()
+      else:
+        click.echo()
+      return conversation
+    except KeyboardInterrupt:
+      # The KeyboardInterrupt may have closed the stream's generator, so the
+      # rest of the stream isn't read. Closing the cancelled conversation
+      # waits for its native stream to end.
       pass
-    state.close_channel()
-    click.echo(click.style("\n[Generation cancelled]", dim=True))
+
+    # The cleanup is best-effort: a second Ctrl-C or an error in it must not
+    # leave the chat with the cancelled conversation.
+    _best_effort(conversation.cancel_process)
+    _best_effort(state.close_channel)
+    _best_effort(
+        lambda: click.echo(click.style("\n[Generation cancelled]", dim=True))
+    )
+    if create_conversation is None:
+      return conversation
+    _best_effort(lambda: _close_conversation(conversation))
+    if backup is not None:
+      next_conversation, backup = backup, None
+      return next_conversation
+    try:
+      next_conversation = create_conversation()
+    # Ctrl-C too: the cancelled conversation is already closed, so the chat
+    # can't go on without a replacement.
+    except KeyboardInterrupt as e:
+      raise ConversationLostError(
+          "Interrupted while creating a new conversation after cancelling"
+      ) from e
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      raise ConversationLostError(
+          f"Could not create a new conversation after cancelling: {e}"
+      ) from e
+    _best_effort(
+        lambda: click.echo(
+            click.style("[Conversation history was reset]", dim=True)
+        )
+    )
+    return next_conversation
+  finally:
+    if backup is not None:
+      _close_conversation(backup)
 
 
-def _execute_raw_prompt(session: litert_lm.AbstractSession, prompt: str):
-  """Executes a single raw prompt and prints the result."""
-  session.run_prefill([prompt])
-  stream = session.run_decode_stream()
+def _execute_raw_prompt(
+    session: litert_lm.AbstractSession,
+    prompt: str,
+    *,
+    create_session: Callable[[], litert_lm.AbstractSession] | None = None,
+) -> litert_lm.AbstractSession:
+  """Executes a single raw prompt and prints the result.
+
+  Ctrl-C cancels the session. Like `Conversation`, a cancelled `Session` can't
+  be reused, so in interactive mode the session is cloned before each prompt
+  and replaced on Ctrl-C (or recreated if cloning fails).
+
+  Args:
+    session: The session to send the prompt to.
+    prompt: The text of the prompt.
+    create_session: Creates a session with the same configuration, to continue
+      after Ctrl-C when `session` can't be cloned. If None, there is no next
+      prompt, so `session` isn't cloned or replaced.
+
+  Returns:
+    The session to send the next prompt to: `session`, or its replacement if
+    the turn was cancelled.
+  """
+  backup = None
+  if create_session is not None:
+    try:
+      backup = session.clone()
+    except (NotImplementedError, litert_lm.LiteRtLmError):
+      backup = None
+
   try:
-    for chunk in stream:
-      if chunk.texts:
-        click.echo(click.style(chunk.texts[0], fg="yellow"), nl=False)
-    click.echo()
-  except KeyboardInterrupt:
-    for _ in stream:
+    try:
+      session.run_prefill([prompt])
+      stream = session.run_decode_stream()
+      for chunk in stream:
+        if chunk.texts:
+          click.echo(click.style(chunk.texts[0], fg="yellow"), nl=False)
+      click.echo()
+      return session
+    except KeyboardInterrupt:
       pass
-    click.echo(click.style("\n[Generation cancelled]", dim=True))
+
+    _best_effort(session.cancel_process)
+    _best_effort(
+        lambda: click.echo(click.style("\n[Generation cancelled]", dim=True))
+    )
+    if create_session is None:
+      return session
+    _best_effort(lambda: _close_conversation(session))
+    if backup is not None:
+      next_session, backup = backup, None
+      return next_session
+    try:
+      next_session = create_session()
+    except KeyboardInterrupt as e:
+      raise ConversationLostError(
+          "Interrupted while creating a new session after cancelling"
+      ) from e
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      raise ConversationLostError(
+          f"Could not create a new session after cancelling: {e}"
+      ) from e
+    _best_effort(
+        lambda: click.echo(
+            click.style("[Session history was reset]", dim=True)
+        )
+    )
+    return next_session
+  finally:
+    if backup is not None:
+      _close_conversation(backup)
+
+
+def _chat_loop(
+    state: SessionState,
+    runner: litert_lm.AbstractConversation | litert_lm.AbstractSession,
+    prompt_session: prompt_toolkit.PromptSession,
+    *,
+    attachments: tuple[str, ...] = (),
+    create_conversation: (
+        Callable[[], litert_lm.AbstractConversation] | None
+    ) = None,
+    create_session: Callable[[], litert_lm.AbstractSession] | None = None,
+) -> None:
+  """Reads prompts and runs them until EOF.
+
+  Args:
+    state: The state of the interactive session.
+    runner: The session or conversation to run the prompts with. The caller
+      closes it.
+    prompt_session: Reads the prompts.
+    attachments: Paths of files to send with the first prompt.
+    create_conversation: Creates a conversation with the same configuration as
+      `runner`, to replace it after Ctrl-C if it can't be cloned.
+    create_session: Creates a session with the same configuration as `runner`,
+      to replace it after Ctrl-C if it can't be cloned.
+  """
+  is_first_prompt = True
+  current = runner
+  try:
+    while True:
+      try:
+        user_prompt = prompt_session.prompt(
+            prompt_toolkit.ANSI(click.style("> ", fg="green", bold=True)),
+            multiline=True,
+            prompt_continuation=lambda width, line_number, is_soft_wrap: "",
+        )
+        if not user_prompt:
+          continue
+
+        if isinstance(current, litert_lm.AbstractSession):
+          # Continues with a replacement after Ctrl-C cancels a turn.
+          current = _execute_raw_prompt(
+              current, user_prompt, create_session=create_session
+          )
+        elif isinstance(current, litert_lm.AbstractConversation):
+          # Continues with a replacement after Ctrl-C cancels a turn.
+          current = _execute_prompt(
+              state,
+              current,
+              user_prompt,
+              attachments=attachments if is_first_prompt else (),
+              create_conversation=create_conversation,
+          )
+          is_first_prompt = False
+
+      except EOFError:
+        break
+      except ConversationLostError as e:
+        # The cancelled conversation or session is dead and couldn't be
+        # replaced.
+        click.echo(click.style(f"{e}. Exiting.", fg="red"))
+        break
+      except KeyboardInterrupt:
+        click.echo()
+        continue
+      except Exception:  # pylint: disable=broad-exception-caught
+        click.echo(click.style("Error during inference", fg="red"))
+        traceback.print_exc()
+  finally:
+    if current is not runner:
+      _close_conversation(current)
 
 
 def _create_keybindings() -> key_binding.KeyBindings:
@@ -343,10 +562,17 @@ def run_interactive(
         )
 
     with engine_cm as engine:
+      create_conversation: (
+          Callable[[], litert_lm.AbstractConversation] | None
+      ) = None
+      create_session: Callable[[], litert_lm.AbstractSession] | None = None
       if no_template:
-        runner_cm = engine.create_session(
-            apply_prompt_template=False, sampler_config=sampler_config
+        create_session = functools.partial(
+            engine.create_session,
+            apply_prompt_template=False,
+            sampler_config=sampler_config,
         )
+        runner_cm = create_session()
       else:
         tools = None
         messages = None
@@ -371,7 +597,10 @@ def run_interactive(
               thinking_token_budget=thinking_budget,
           )
 
-        runner_cm = engine.create_conversation(
+        # Also creates the replacement of a conversation cancelled by Ctrl-C
+        # that can't be cloned.
+        create_conversation = functools.partial(
+            engine.create_conversation,
             tools=tools,
             messages=messages,
             tool_event_handler=handler,
@@ -381,6 +610,7 @@ def run_interactive(
             sampler_config=sampler_config,
             chat_template=chat_template,
         )
+        runner_cm = create_conversation()
 
       with runner_cm as runner:
         if prompt:
@@ -408,41 +638,14 @@ def run_interactive(
             key_bindings=_create_keybindings(),
         )
 
-        is_first_prompt = True
-        while True:
-          try:
-            user_prompt = prompt_session.prompt(
-                prompt_toolkit.ANSI(click.style("> ", fg="green", bold=True)),
-                multiline=True,
-                prompt_continuation=lambda width, line_number, is_soft_wrap: (
-                    ""
-                ),
-            )
-            if not user_prompt:
-              continue
-
-            if isinstance(runner, litert_lm.AbstractSession):
-              _execute_raw_prompt(
-                  runner,
-                  user_prompt,
-              )
-            elif isinstance(runner, litert_lm.AbstractConversation):
-              if is_first_prompt:
-                _execute_prompt(
-                    state, runner, user_prompt, attachments=attachments
-                )
-                is_first_prompt = False
-              else:
-                _execute_prompt(state, runner, user_prompt)
-
-          except EOFError:
-            break
-          except KeyboardInterrupt:
-            click.echo()
-            continue
-          except Exception:  # pylint: disable=broad-exception-caught
-            click.echo(click.style("Error during inference", fg="red"))
-            traceback.print_exc()
+        _chat_loop(
+            state,
+            runner,
+            prompt_session,
+            attachments=attachments,
+            create_conversation=create_conversation,
+            create_session=create_session,
+        )
 
   except Exception:  # pylint: disable=broad-exception-caught
     click.echo(click.style("An error occurred", fg="red"))
