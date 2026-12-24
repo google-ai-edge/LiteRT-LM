@@ -319,5 +319,96 @@ TEST(VaeDecoderStageTest, RejectsUnpackLatentSizeMismatch) {
                                           HasSubstr("expected 4")));
 }
 
+TEST(VaeDecoderStageTest, CreateIntoUnpacksDirectlyIntoLockedInputBuffer) {
+  auto env = Environment::Create({});
+  ASSERT_TRUE(env.HasValue());
+
+  FakeDenoiserStage denoiser;
+  const VaeDecoderStage::Config config{
+      .image_width = 2,
+      .image_height = 1,
+      .expected_latent_elements = 4,
+      .stage_name = "TestVaeIntoStage",
+  };
+
+  // Null callback is rejected at CreateInto time.
+  VaeDecoderStage::UnpackLatentsIntoFn null_unpack_into;
+  EXPECT_THAT(VaeDecoderStage::CreateInto(&denoiser, config,
+                                          std::make_unique<MockLiteRtRunner>(),
+                                          std::move(null_unpack_into)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("unpack_latents")));
+
+  auto runner = std::make_unique<MockLiteRtRunner>();
+  EXPECT_CALL(*runner, CreateInputBuffers(absl::string_view("")))
+      .WillOnce([&](absl::string_view) {
+        std::vector<TensorBuffer> bufs;
+        bufs.push_back(MakeHostFloatBuffer(*env, {1, 2, 1, 2}));
+        return bufs;
+      });
+  EXPECT_CALL(*runner, CreateOutputBuffers(absl::string_view("")))
+      .WillOnce([&](absl::string_view) {
+        std::vector<TensorBuffer> bufs;
+        bufs.push_back(MakeHostFloatBuffer(*env, {1, 3, 1, 2}));
+        return bufs;
+      });
+
+  std::vector<std::vector<float>> captured_inputs;
+  EXPECT_CALL(*runner, Run(absl::string_view(""), _, _))
+      .Times(2)
+      .WillRepeatedly([&](absl::string_view,
+                          absl::Span<const TensorBuffer> inputs,
+                          absl::Span<const TensorBuffer> outputs) {
+        std::vector<float> got(4, 0.0f);
+        EXPECT_TRUE(const_cast<TensorBuffer&>(inputs[0])
+                        .Read<float>(absl::MakeSpan(got))
+                        .HasValue());
+        captured_inputs.push_back(std::move(got));
+        const std::vector<float> nchw = {-1.0f, 1.0f, 0.0f, -1.0f, 1.0f, 0.0f};
+        EXPECT_TRUE(const_cast<TensorBuffer&>(outputs[0])
+                        .Write<float>(absl::MakeConstSpan(nchw))
+                        .HasValue());
+        return absl::OkStatus();
+      });
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VaeDecoderStage> stage,
+      VaeDecoderStage::CreateInto(
+          &denoiser, config, std::move(runner),
+          [](const DenoisedLatents& denoised,
+             absl::Span<float> out) -> absl::Status {
+            if (denoised.packed_latents.size() != out.size()) {
+              return absl::InvalidArgumentError("bad packed_latents size");
+            }
+            for (size_t i = 0; i < out.size(); ++i) {
+              out[i] = denoised.packed_latents[i] * 3.0f + 1.0f;
+            }
+            return absl::OkStatus();
+          }));
+
+  // Callback error propagates without running the runner and cleanly unlocks
+  // input_buffers_[0] so subsequent images still succeed.
+  denoiser.Push(DenoisedLatents{.packed_latents = {1.0f, 2.0f}});
+  EXPECT_THAT(stage->Schedule(), StatusIs(absl::StatusCode::kInvalidArgument,
+                                          HasSubstr("bad packed_latents")));
+  EXPECT_TRUE(captured_inputs.empty());
+
+  // Two consecutive valid decodes verify direct writes and clean lock release.
+  denoiser.Push(DenoisedLatents{.packed_latents = {0.5f, 1.0f, -1.0f, 2.0f}});
+  ASSERT_OK(stage->Schedule());
+  ASSERT_OK_AND_ASSIGN(Output out1, stage->GetOutput());
+  ASSERT_TRUE(std::holds_alternative<ImageOutput>(out1));
+  EXPECT_THAT(std::get<ImageOutput>(out1).rgb_data,
+              ElementsAre(0, 128, 255, 255, 0, 128));
+
+  denoiser.Push(DenoisedLatents{.packed_latents = {-2.0f, 0.0f, 3.0f, 4.0f}});
+  ASSERT_OK(stage->Schedule());
+  ASSERT_OK(stage->GetOutput());
+
+  ASSERT_EQ(captured_inputs.size(), 2);
+  EXPECT_THAT(captured_inputs[0], ElementsAre(2.5f, 4.0f, -2.0f, 7.0f));
+  EXPECT_THAT(captured_inputs[1], ElementsAre(-5.0f, 1.0f, 10.0f, 13.0f));
+}
+
 }  // namespace
 }  // namespace litert::omni::text2image

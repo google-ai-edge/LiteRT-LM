@@ -37,6 +37,17 @@ namespace litert::omni::text2image {
 // - Vector of `count` sampled floats.
 std::vector<float> SampleGaussianLatents(size_t count, uint64_t seed);
 
+// Resolves initial packed denoiser latents of shape `[grid_h * grid_w,
+// packed_ch]`. When `metadata.init_latent` is set, validates its shape against
+// `(K >= 1, packed_ch, grid_h, grid_w)` (returning `InvalidArgument` naming
+// expected vs actual on mismatch or non-finite values) and transposes it from
+// planar NCHW `[packed_ch, grid_h, grid_w]` to packed token-major layout.
+// Otherwise falls back to `SampleGaussianLatents(grid_h * grid_w * packed_ch,
+// seed)`.
+absl::StatusOr<std::vector<float>> ResolveInitialPackedLatents(
+    const ImageGenInputMetadata& metadata, int grid_h, int grid_w,
+    int packed_ch, uint64_t seed);
+
 // Converts planar NCHW float image output of shape `[1, 3, height, width]` in
 // `[-1, 1]` to interleaved RGB888 bytes of shape `[height, width, 3]` via
 // `round(clamp(y * 0.5 + 0.5, 0.0, 1.0) * 255.0)`. Non-finite `NaN` values map

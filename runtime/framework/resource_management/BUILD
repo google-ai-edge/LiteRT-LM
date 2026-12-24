@@ -192,6 +192,7 @@ cc_test(
         ":serial_execution_manager",
         ":threaded_execution_manager",
         "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",

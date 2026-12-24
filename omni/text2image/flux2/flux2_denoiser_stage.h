@@ -17,13 +17,16 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "litert/c/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "omni/base/litert_runner.h"
+#include "omni/base/nvidia_cuda_copy.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/flux2/flux2_model_config.h"
 #include "omni/text2image/io_types.h"
@@ -52,7 +55,25 @@ class Flux2DenoiserStage
       Stage<TextEncoderOutput>* absl_nonnull text_encoder,
       const Flux2ModelConfig& config,
       std::unique_ptr<LiteRtRunner> absl_nonnull runner,
-      InputIndices input_indices = DefaultInputIndices());
+      InputIndices input_indices = DefaultInputIndices(),
+      std::vector<std::string> output_names = {});
+
+  // Test-only factory that overrides the device-resident buffer type match
+  // predicate (defaults to `kNvidiaCudaTensorBufferType` in `Create`).
+  static absl::StatusOr<std::unique_ptr<Flux2DenoiserStage>> CreateForTesting(
+      Stage<TextEncoderOutput>* absl_nonnull text_encoder,
+      const Flux2ModelConfig& config,
+      std::unique_ptr<LiteRtRunner> absl_nonnull runner,
+      InputIndices input_indices,
+      LiteRtTensorBufferType device_resident_buffer_type,
+      std::vector<std::string> output_names = {});
+
+  // Returns the device-resident prompt-embeddings handover slot targeting
+  // `input_buffers_[input_indices_.enc]`, or nullptr when device residency is
+  // disabled or the input buffer is not a matching device buffer.
+  std::shared_ptr<DeviceBufferHandover> GetPromptEmbedsHandover() const {
+    return prompt_embeds_handover_;
+  }
 
   ~Flux2DenoiserStage() override = default;
 
@@ -64,12 +85,14 @@ class Flux2DenoiserStage
  private:
   static constexpr InputIndices DefaultInputIndices() { return InputIndices{}; }
 
-  Flux2DenoiserStage(Stage<TextEncoderOutput>* absl_nonnull text_encoder,
-                     Flux2ModelConfig config,
-                     std::unique_ptr<LiteRtRunner> absl_nonnull runner,
-                     InputIndices input_indices,
-                     std::vector<TensorBuffer> input_buffers,
-                     std::vector<TensorBuffer> output_buffers);
+  Flux2DenoiserStage(
+      Stage<TextEncoderOutput>* absl_nonnull text_encoder,
+      Flux2ModelConfig config,
+      std::unique_ptr<LiteRtRunner> absl_nonnull runner,
+      InputIndices input_indices, std::vector<TensorBuffer> input_buffers,
+      std::vector<TensorBuffer> output_buffers,
+      std::shared_ptr<DeviceBufferHandover> prompt_embeds_handover,
+      std::vector<std::string> output_names);
 
   Stage<TextEncoderOutput>& text_encoder_;
   const Flux2ModelConfig config_;
@@ -77,6 +100,8 @@ class Flux2DenoiserStage
   const InputIndices input_indices_;
   std::vector<TensorBuffer> input_buffers_;
   std::vector<TensorBuffer> output_buffers_;
+  std::shared_ptr<DeviceBufferHandover> prompt_embeds_handover_;
+  const std::vector<std::string> output_names_;
 };
 
 }  // namespace litert::omni::text2image
