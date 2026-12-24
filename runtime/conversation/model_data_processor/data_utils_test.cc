@@ -59,11 +59,10 @@ TEST(DataUtilsTest, LoadItemData_TextItem) {
 TEST(DataUtilsTest, LoadItemData_ImageItemWithPath) {
   auto path = std::filesystem::path(::testing::TempDir()) / "test_image.jpg";
   WriteFile(path.string(), "image_contents");
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<MemoryMappedFile> memory_mapped_file,
-                       LoadItemData({
-                           {"type", "image"},
-                           {"path", path.string()},
-                       }));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<MemoryMappedFile> memory_mapped_file,
+      LoadItemData({{"type", "image"}, {"path", path.string()}},
+                   FilePathAccess::kAllowed));
   EXPECT_EQ(std::string(static_cast<const char*>(memory_mapped_file->data()),
                         memory_mapped_file->length()),
             "image_contents");
@@ -96,11 +95,10 @@ TEST(DataUtilsTest, LoadItemData_ImageItemWithBinaryBlob) {
 TEST(DataUtilsTest, LoadItemData_AudioItemWithPath) {
   auto path = std::filesystem::path(::testing::TempDir()) / "test_audio.wav";
   WriteFile(path.string(), "audio_contents");
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<MemoryMappedFile> memory_mapped_file,
-                       LoadItemData({
-                           {"type", "audio"},
-                           {"path", path.string()},
-                       }));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<MemoryMappedFile> memory_mapped_file,
+      LoadItemData({{"type", "audio"}, {"path", path.string()}},
+                   FilePathAccess::kAllowed));
   EXPECT_EQ(std::string(static_cast<const char*>(memory_mapped_file->data()),
                         memory_mapped_file->length()),
             "audio_contents");
@@ -189,6 +187,35 @@ TEST(DataUtilsTest, LoadItemData_RejectsNonStringOrMissingFields) {
   }
 }
 
+TEST(DataUtilsTest, LoadItemData_RejectsPathByDefault) {
+  auto path = std::filesystem::path(::testing::TempDir()) / "secret.txt";
+  WriteFile(path.string(), "TOP_SECRET_DATA");
+  for (const ordered_json& item : {
+           ordered_json{{"type", "image"}, {"path", path.string()}},
+           ordered_json{{"type", "audio"}, {"path", path.string()}},
+           ordered_json{{"type", "image"},
+                        {"path", path.string()},
+                        {"blob", "aW1hZ2VfY29udGVudHM="}},
+           ordered_json{{"type", "image"}, {"path", 3}},
+       }) {
+    auto status = LoadItemData(item).status();
+    EXPECT_THAT(status,
+                testing::status::StatusIs(absl::StatusCode::kInvalidArgument))
+        << item.dump();
+    EXPECT_THAT(status.message(),
+                testing::HasSubstr("filesystem 'path' is disabled"));
+  }
+}
+
+TEST(DataUtilsTest, LoadMediaBytes_RejectsPathByDefault) {
+  auto path = std::filesystem::path(::testing::TempDir()) / "frame.png";
+  WriteFile(path.string(), "TOP_SECRET_FRAME");
+  auto status = LoadMediaBytes({{"path", path.string()}}).status();
+  EXPECT_THAT(status,
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(status.message(),
+              testing::HasSubstr("filesystem 'path' is disabled"));
+}
 TEST(DataUtilsTest, LoadItemData_ToolResponseItem) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<MemoryMappedFile> memory_mapped_file,
                        LoadItemData({{"type", "tool_response"},

@@ -15,6 +15,7 @@
 #include "runtime/executor/nvidia/speculative_backend.h"
 
 #include <cstddef>
+#include <cstdlib>
 #include <filesystem>  // NOLINT: Required for path manipulation.
 #include <memory>
 #include <numeric>
@@ -47,6 +48,7 @@
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_litert_compiled_model_executor_factory.h"
+#include "runtime/executor/nvidia/parallel_mtp/testing/fake_model_test_utils.h"
 #include "runtime/executor/nvidia/scripted_drafter.h"
 #include "runtime/executor/nvidia/speculative_drafter_executor.h"
 #include "runtime/executor/nvidia/speculative_drafter_kind.h"
@@ -353,14 +355,17 @@ TEST_F(SpeculativeBackendTest, LeavesTheExecutorOfSomeoneElseRegistered) {
 
 // The command line's entry point, which opens the model file itself.
 
-TEST_F(SpeculativeBackendTest, IncludesTheStatefulMtpDrafterKind) {
+TEST_F(SpeculativeBackendTest, IncludesTheBuiltinMtpDrafterKinds) {
   const std::vector<SpeculativeDrafterKind> kinds =
       BuiltinSpeculativeDrafterKinds();
-  ASSERT_THAT(kinds, SizeIs(1));
+  ASSERT_THAT(kinds, SizeIs(2));
   EXPECT_EQ(kinds[0].name, "stateful_mtp");
-  EXPECT_NE(kinds[0].matches, nullptr);
-  EXPECT_NE(kinds[0].prepare_base_settings, nullptr);
-  EXPECT_NE(kinds[0].create, nullptr);
+  EXPECT_EQ(kinds[1].name, "parallel_mtp");
+  for (const SpeculativeDrafterKind& kind : kinds) {
+    EXPECT_NE(kind.matches, nullptr);
+    EXPECT_NE(kind.prepare_base_settings, nullptr);
+    EXPECT_NE(kind.create, nullptr);
+  }
 
   MaybeRegisterSpeculativeBackend("npu", TestdataPath("test_lm.litertlm"),
                                   ::testing::TempDir(),
@@ -434,6 +439,58 @@ TEST_F(SpeculativeBackendTest,
       NvidiaRequest(), sequential_resources.get(),
       BuiltinSpeculativeDrafterKinds()));
   EXPECT_FALSE(Registry().IsRegistered(Backend::NPU));
+}
+
+TEST_F(SpeculativeBackendTest,
+       RegistersForParallelMtpDraftersWithBuiltinKinds) {
+  const SpeculativeBackendRequest cpu_request{
+      .backend = Backend::CPU,
+      .mode = SpeculativeDecodingMode::kOn,
+      .test_on_cpu = true,
+  };
+  const std::vector<SpeculativeDrafterKind> builtin =
+      BuiltinSpeculativeDrafterKinds();
+  struct Case {
+    FakeParallelFamily family;
+    std::optional<std::string> drafter_file;
+    // The name of the kind that runs the model; empty for the stock executor.
+    std::string kind;
+  };
+  const std::vector<Case> cases = {
+      {kFakeParallelFamilyL, "fake_parallel_drafter_markov.tflite",
+       "parallel_mtp"},
+      {kFakeParallelFamilyL, "fake_parallel_drafter_markov_partial.tflite",
+       "parallel_mtp"},
+      {kFakeParallelFamilyG, "fake_parallel_drafter_plain.tflite",
+       "parallel_mtp"},
+      // A sequential drafter under the parallel drafter's signature key, a
+      // sequential drafter, and no drafter: the stock executor's.
+      {kFakeParallelFamilyL, "fake_sequential_named_mtp_drafter.tflite", ""},
+      {kFakeParallelFamilyL,
+       FakeModelPath("fake_drafter_sequential_stub.tflite"), ""},
+      {kFakeParallelFamilyL, std::nullopt, ""},
+      // A stateful drafter stays with its own kind.
+      {kFakeParallelFamilyL, FakeModelPath("fake_drafter_exact.tflite"),
+       "stateful_mtp"},
+  };
+  for (const Case& test_case : cases) {
+    SCOPED_TRACE(test_case.drafter_file.value_or("no drafter"));
+    ASSERT_OK_AND_ASSIGN(
+        auto resources,
+        FakeParallelModelResources::Create(FakeParallelModelBundleForFamily(
+            test_case.family, test_case.drafter_file)));
+    for (const SpeculativeBackendRequest& request :
+         {NvidiaRequest(), cpu_request}) {
+      const SpeculativeDrafterKind* kind =
+          ShouldUseSpeculativeBackend(request, *resources, builtin);
+      EXPECT_EQ(kind != nullptr ? kind->name : "", test_case.kind);
+      EXPECT_EQ(UpdateSpeculativeBackendRegistration(
+                    request, resources.get(), BuiltinSpeculativeDrafterKinds()),
+                !test_case.kind.empty());
+      EXPECT_EQ(Registry().IsRegistered(request.backend),
+                !test_case.kind.empty());
+    }
+  }
 }
 
 TEST_F(SpeculativeBackendTest, LeavesAModelWithoutDrafterToTheStockExecutor) {
@@ -1018,6 +1075,375 @@ TEST_F(StatefulMtpBackendTest, EndToEndGuardPlainStepReplacesZeroDraftRounds) {
                 stats->mtp_num_draft_tokens());
     }
   }
+}
+
+// End-to-end CPU runs of the built-in parallel MTP drafter through the
+// registry and `SpeculativeDrafterExecutor`, on the fake models of
+// parallel_mtp/testdata. With the registry and the generation helpers of the
+// stateful MTP runs above.
+
+// Sets an environment variable for the lifetime of the object.
+class ScopedEnv {
+ public:
+  ScopedEnv(const char* name, const char* value) : name_(name) {
+#if defined(_WIN32)
+    ABSL_CHECK_EQ(_putenv_s(name, value), 0);
+#else
+    ABSL_CHECK_EQ(setenv(name, value, /*overwrite=*/1), 0);
+#endif
+  }
+  ~ScopedEnv() {
+#if defined(_WIN32)
+    _putenv_s(name_, "");
+#else
+    unsetenv(name_);
+#endif
+  }
+
+  ScopedEnv(const ScopedEnv&) = delete;
+  ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+ private:
+  const char* name_;
+};
+
+constexpr char kEnvParallelMtpRingGuard[] =
+    "LITERT_NVIDIA_PARALLEL_MTP_RING_GUARD";
+
+class ParallelMtpBackendTest : public StatefulMtpBackendTest {
+ protected:
+  // A model file: a family's base model and a drafter for it.
+  struct FakeModel {
+    FakeParallelFamily family = kFakeParallelFamilyL;
+    std::string base_file = "fake_parallel_base.tflite";
+    std::string drafter_file = "fake_parallel_drafter_markov.tflite";
+  };
+
+  static constexpr char kGlobalBase[] = "fake_parallel_base_global.tflite";
+  static constexpr char kClampedRingBase[] =
+      "fake_parallel_base_clamped_ring.tflite";
+  static constexpr char kPartialDrafter[] =
+      "fake_parallel_drafter_markov_partial.tflite";
+  static constexpr char kPlainDrafter[] = "fake_parallel_drafter_plain.tflite";
+
+  // The tokens of a run: as many as fit the family's context after `prompt`,
+  // which takes the rounds around the local ring several times.
+  static int NumTokens(const FakeModel& model, const std::vector<int>& prompt) {
+    return model.family.global_context - static_cast<int>(prompt.size()) - 2;
+  }
+
+  static std::unique_ptr<FakeParallelModelResources> Resources(
+      const FakeModel& model) {
+    FakeParallelModelBundle bundle =
+        FakeParallelModelBundleForFamily(model.family, model.drafter_file);
+    bundle.base_model_file = model.base_file;
+    auto resources = FakeParallelModelResources::Create(bundle);
+    ABSL_CHECK_OK(resources);
+    return std::move(*resources);
+  }
+
+  static LlmExecutorSettings ParallelSettings(
+      const FakeModel& model, SpeculativeDecodingMode mode,
+      std::vector<std::string> selected_signatures = {}) {
+    auto model_assets =
+        ModelAssets::Create(FakeParallelModelPath(model.base_file));
+    ABSL_CHECK_OK(model_assets);
+    auto settings =
+        LlmExecutorSettings::CreateDefault(*model_assets, Backend::CPU);
+    ABSL_CHECK_OK(settings);
+    settings->SetCacheDir(":nocache");
+    settings->SetMaxNumTokens(model.family.global_context);
+    CpuConfig cpu_config;
+    cpu_config.number_of_threads = 1;
+    settings->SetBackendConfig(cpu_config);
+    settings->SetSpeculativeDecodingConfig(
+        SpeculativeDecodingConfig{.mode = mode});
+    if (!selected_signatures.empty()) {
+      settings->SetSelectedSignatures(std::move(selected_signatures));
+    }
+    return *settings;
+  }
+
+  // The tokens that plain greedy decoding generates after `prompt`.
+  static std::vector<int> Expected(const FakeModel& model,
+                                   const std::vector<int>& prompt,
+                                   int num_tokens) {
+    const std::vector<int> full =
+        FakeParallelContinuation(model.family, prompt, num_tokens);
+    return std::vector<int>(full.begin() + prompt.size(), full.end());
+  }
+
+  // The tokens that the stock executor generates without speculation.
+  absl::StatusOr<std::vector<int>> GenerateWithStockExecutor(
+      const FakeModel& model, ModelResources& resources,
+      const std::vector<int>& prompt, int num_tokens) {
+    LITERT_ASSIGN_OR_RETURN(auto env, Environment::Create({}));
+    auto executor = CreateLlmLiteRtCompiledModelExecutor(
+        ParallelSettings(model, SpeculativeDecodingMode::kOff), env, resources);
+    if (!executor.ok()) return executor.status();
+    return PrefillAndGenerate(**executor, prompt, num_tokens,
+                              GreedySamplerParams());
+  }
+};
+
+TEST_F(ParallelMtpBackendTest, EndToEndExactDraftersMatchPlainDecoding) {
+  struct Case {
+    FakeModel model;
+    std::vector<std::string> selected_signatures;
+  };
+  const std::vector<Case> cases = {
+      // With a refinement head, a local ring and unused drafter slots.
+      {.model = {}},
+      // Without a head or a ring, and with a padded verify pass.
+      {.model = {.family = kFakeParallelFamilyG,
+                 .base_file = kGlobalBase,
+                 .drafter_file = kPlainDrafter}},
+      // The kind adds the verify signature to those that are compiled.
+      {.model = {}, .selected_signatures = {"prefill_8", "decode"}},
+  };
+  const std::vector<int> prompt = {2, 5, 1, 7, 3};
+  for (const Case& test_case : cases) {
+    const FakeModel& model = test_case.model;
+    SCOPED_TRACE(model.base_file + " + " + model.drafter_file);
+    const int num_tokens = NumTokens(model, prompt);
+    const std::unique_ptr<FakeParallelModelResources> resources =
+        Resources(model);
+
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<LlmExecutor> executor,
+        RegisterAndCreate(*resources,
+                          ParallelSettings(model, SpeculativeDecodingMode::kOn,
+                                           test_case.selected_signatures)));
+    auto* spec_executor =
+        dynamic_cast<SpeculativeDrafterExecutor*>(executor.get());
+    ASSERT_NE(spec_executor, nullptr);
+    if (!test_case.selected_signatures.empty()) {
+      ASSERT_OK_AND_ASSIGN(const LlmExecutorSettings applied,
+                           executor->GetExecutorSettings());
+      EXPECT_THAT(applied.GetSelectedSignatures(),
+                  UnorderedElementsAre("prefill_8", "decode", "verify"));
+    }
+    ASSERT_OK_AND_ASSIGN(std::vector<int> speculative_tokens,
+                         PrefillAndGenerate(*executor, prompt, num_tokens,
+                                            GreedySamplerParams()));
+
+    // The fake model's own tokens, and those of the stock executor.
+    EXPECT_EQ(speculative_tokens, Expected(model, prompt, num_tokens));
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<int> plain_tokens,
+        GenerateWithStockExecutor(model, *resources, prompt, num_tokens));
+    EXPECT_EQ(speculative_tokens, plain_tokens);
+
+    // Every draft of the exact drafter is accepted, also in the rounds whose
+    // verify pass runs over the end of the local ring: no round is left to a
+    // plain step.
+    const std::optional<ExecutorStats> stats = executor->GetExecutorStats();
+    ASSERT_TRUE(stats.has_value());
+    EXPECT_GT(stats->mtp_rounds(), 5);
+    EXPECT_GT(stats->mtp_num_draft_tokens(), 0);
+    EXPECT_EQ(stats->mtp_num_accepted_tokens(), stats->mtp_num_draft_tokens());
+    EXPECT_EQ(spec_executor->guard_plain_steps_for_testing(), 0);
+    EXPECT_EQ(spec_executor->zero_draft_rounds_for_testing(), 0);
+  }
+}
+
+TEST_F(ParallelMtpBackendTest, EndToEndPartialDrafterMatchesPlainDecoding) {
+  const FakeModel model = {.drafter_file = kPartialDrafter};
+  const std::unique_ptr<FakeParallelModelResources> resources =
+      Resources(model);
+  // Prompts of several lengths, for rejections in every slot.
+  for (const std::vector<int>& prompt : std::vector<std::vector<int>>{
+           {1, 4, 2, 6, 3, 5}, {7, 7, 1}, {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 11}}) {
+    SCOPED_TRACE(prompt.size());
+    const int num_tokens = NumTokens(model, prompt);
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<LlmExecutor> executor,
+        RegisterAndCreate(
+            *resources, ParallelSettings(model, SpeculativeDecodingMode::kOn)));
+
+    ASSERT_OK_AND_ASSIGN(std::vector<int> speculative_tokens,
+                         PrefillAndGenerate(*executor, prompt, num_tokens,
+                                            GreedySamplerParams()));
+
+    EXPECT_EQ(speculative_tokens, Expected(model, prompt, num_tokens));
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<int> plain_tokens,
+        GenerateWithStockExecutor(model, *resources, prompt, num_tokens));
+    EXPECT_EQ(speculative_tokens, plain_tokens);
+    const std::optional<ExecutorStats> stats = executor->GetExecutorStats();
+    ASSERT_TRUE(stats.has_value());
+    EXPECT_GT(stats->mtp_rounds(), 5);
+    EXPECT_GT(stats->mtp_num_accepted_tokens(), 0);
+    EXPECT_LT(stats->mtp_num_accepted_tokens(), stats->mtp_num_draft_tokens());
+  }
+}
+
+TEST_F(ParallelMtpBackendTest, EndToEndOneTokenNucleusMatchesPlainDecoding) {
+  const FakeModel model = {.drafter_file = kPartialDrafter};
+  const std::unique_ptr<FakeParallelModelResources> resources =
+      Resources(model);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<LlmExecutor> executor,
+      RegisterAndCreate(*resources,
+                        ParallelSettings(model, SpeculativeDecodingMode::kOn)));
+  proto::SamplerParameters top_p;
+  top_p.set_type(proto::SamplerParameters::TOP_P);
+  top_p.set_k(model.family.vocab_size);
+  top_p.set_p(0.01f);
+  top_p.set_temperature(1.0f);
+  const std::vector<int> prompt = {3, 1, 4, 1, 5};
+  const int num_tokens = NumTokens(model, prompt);
+
+  // Without a random state, a drawing sampler is refused.
+  EXPECT_THAT(PrefillAndGenerate(*executor, prompt, num_tokens, top_p),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  RandomState random_state = RandomState::FromSeed(17);
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<int> tokens,
+      PrefillAndGenerate(*executor, prompt, num_tokens, top_p, &random_state));
+
+  EXPECT_EQ(tokens, Expected(model, prompt, num_tokens));
+  const std::optional<ExecutorStats> stats = executor->GetExecutorStats();
+  ASSERT_TRUE(stats.has_value());
+  EXPECT_GT(stats->mtp_rounds(), 0);
+}
+
+TEST_F(ParallelMtpBackendTest, EndToEndSurvivesClonedContextRestore) {
+  const FakeModel model = {.drafter_file = kPartialDrafter};
+  const std::unique_ptr<FakeParallelModelResources> resources =
+      Resources(model);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<LlmExecutor> executor,
+      RegisterAndCreate(*resources,
+                        ParallelSettings(model, SpeculativeDecodingMode::kOn)));
+  RuntimeConfig runtime_config;
+  runtime_config.sampler_params = GreedySamplerParams();
+  ASSERT_OK_AND_ASSIGN(
+      auto context, executor->CreateNewContext(std::nullopt, runtime_config));
+  ASSERT_OK(executor->RestoreContext(std::move(context)));
+  std::vector<int> prefix = {3, 1, 4, 1, 5};
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto tokens_buffer,
+      CopyToTensorBuffer<int>(prefix, {1, static_cast<int>(prefix.size())}));
+  ExecutorInputs inputs;
+  inputs.SetTextData(ExecutorTextData(std::move(tokens_buffer)));
+  ASSERT_OK(executor->Prefill(inputs));
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_OK_AND_ASSIGN(auto step_tokens, executor->Decode());
+    ASSERT_THAT(step_tokens, SizeIs(1));
+    prefix.insert(prefix.end(), step_tokens[0].begin(), step_tokens[0].end());
+  }
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmContext> cloned_context,
+                       executor->CloneContext());
+
+  // Rounds past the clone, then the clone again: another state object, whose
+  // caches hold what the rounds since wrote only up to the clone.
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_OK(executor->Decode());
+  }
+  ASSERT_OK(executor->RestoreContext(std::move(cloned_context)));
+
+  constexpr int kNumTokens = 30;
+  std::vector<int> after_restore;
+  while (after_restore.size() < kNumTokens) {
+    ASSERT_OK_AND_ASSIGN(auto step_tokens, executor->Decode());
+    ASSERT_THAT(step_tokens, SizeIs(1));
+    ASSERT_FALSE(step_tokens[0].empty());
+    after_restore.insert(after_restore.end(), step_tokens[0].begin(),
+                         step_tokens[0].end());
+  }
+  after_restore.resize(kNumTokens);
+
+  EXPECT_EQ(after_restore, Expected(model, prefix, kNumTokens));
+  const std::optional<ExecutorStats> stats = executor->GetExecutorStats();
+  ASSERT_TRUE(stats.has_value());
+  EXPECT_GT(stats->mtp_rounds(), 0);
+}
+
+TEST_F(ParallelMtpBackendTest, AVerifyPassThatCannotWrapNeedsTheRingGuard) {
+  // A base model whose verify signature writes the rows of a pass that runs
+  // over the end of the local ring to other slots than its decode steps.
+  const FakeModel model = {.base_file = kClampedRingBase};
+  const std::unique_ptr<FakeParallelModelResources> resources =
+      Resources(model);
+  const std::vector<int> prompt = {2, 5, 1, 7, 3};
+  const int num_tokens = NumTokens(model, prompt);
+  const std::vector<int> expected = Expected(model, prompt, num_tokens);
+  // Plain decoding does not verify: the stock executor is exact.
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<int> plain_tokens,
+      GenerateWithStockExecutor(model, *resources, prompt, num_tokens));
+  ASSERT_EQ(plain_tokens, expected);
+
+  // Without the guard, which is off by default, such passes corrupt the ring.
+  {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<LlmExecutor> executor,
+        RegisterAndCreate(
+            *resources, ParallelSettings(model, SpeculativeDecodingMode::kOn)));
+    ASSERT_OK_AND_ASSIGN(std::vector<int> speculative_tokens,
+                         PrefillAndGenerate(*executor, prompt, num_tokens,
+                                            GreedySamplerParams()));
+    EXPECT_NE(speculative_tokens, expected);
+  }
+
+  // With the guard, the rounds of such passes are plain steps.
+  {
+    const ScopedEnv ring_guard(kEnvParallelMtpRingGuard, "1");
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<LlmExecutor> executor,
+        RegisterAndCreate(
+            *resources, ParallelSettings(model, SpeculativeDecodingMode::kOn)));
+    auto* spec_executor =
+        dynamic_cast<SpeculativeDrafterExecutor*>(executor.get());
+    ASSERT_NE(spec_executor, nullptr);
+    ASSERT_OK_AND_ASSIGN(std::vector<int> speculative_tokens,
+                         PrefillAndGenerate(*executor, prompt, num_tokens,
+                                            GreedySamplerParams()));
+
+    EXPECT_EQ(speculative_tokens, expected);
+    EXPECT_GT(spec_executor->guard_plain_steps_for_testing(), 0);
+    const std::optional<ExecutorStats> stats = executor->GetExecutorStats();
+    ASSERT_TRUE(stats.has_value());
+    EXPECT_GT(stats->mtp_rounds(), 5);
+    EXPECT_EQ(stats->mtp_num_accepted_tokens(), stats->mtp_num_draft_tokens());
+  }
+}
+
+TEST_F(ParallelMtpBackendTest, TheRingGuardIsExactOnABaseThatWraps) {
+  const FakeModel model;
+  const std::unique_ptr<FakeParallelModelResources> resources =
+      Resources(model);
+  const std::vector<int> prompt = {2, 5, 1, 7, 3};
+  const int num_tokens = NumTokens(model, prompt);
+  const ScopedEnv ring_guard(kEnvParallelMtpRingGuard, "1");
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<LlmExecutor> executor,
+      RegisterAndCreate(*resources,
+                        ParallelSettings(model, SpeculativeDecodingMode::kOn)));
+  auto* spec_executor =
+      dynamic_cast<SpeculativeDrafterExecutor*>(executor.get());
+  ASSERT_NE(spec_executor, nullptr);
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<int> speculative_tokens,
+      PrefillAndGenerate(*executor, prompt, num_tokens, GreedySamplerParams()));
+
+  EXPECT_EQ(speculative_tokens, Expected(model, prompt, num_tokens));
+  EXPECT_GT(spec_executor->guard_plain_steps_for_testing(), 0);
+}
+
+TEST_F(ParallelMtpBackendTest, AnInvalidEnvironmentFailsTheCreation) {
+  const FakeModel model;
+  const std::unique_ptr<FakeParallelModelResources> resources =
+      Resources(model);
+  const ScopedEnv ring_guard(kEnvParallelMtpRingGuard, "maybe");
+
+  EXPECT_THAT(
+      RegisterAndCreate(*resources,
+                        ParallelSettings(model, SpeculativeDecodingMode::kOn)),
+      StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace
