@@ -18,14 +18,17 @@
 #include <array>
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "litert/c/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "omni/base/litert_runner.h"
+#include "omni/base/nvidia_cuda_copy.h"
 #include "omni/base/stage.h"
 #include "omni/text2image/prompt_source.h"
 #include "omni/text2image/text_encoder_stage.h"
@@ -51,6 +54,8 @@ struct KleinTextEncoderConfig {
   float rope_theta = 1000000.0f;
   // Input buffer indices for each of the 3 text encoder shards.
   std::array<ShardInputIndices, 3> shard_input_indices = {};
+  // Optional signature output tensor names per shard for `--stage_dump_dir`.
+  std::array<std::vector<std::string>, 3> shard_output_names = {};
 };
 
 // Stage 1 for sharded FLUX.2-klein models:
@@ -77,6 +82,26 @@ class KleinTextEncoderStage
       std::array<std::unique_ptr<LiteRtRunner>, 3> shard_runners,
       absl::string_view embed_table_fp16, const Config& config = {});
 
+  // Test-only factory that allows overriding the device-resident buffer type
+  // match predicate (defaults to `kNvidiaCudaTensorBufferType` in `Create`)
+  // and optional device copy ops.
+  static absl::StatusOr<std::unique_ptr<KleinTextEncoderStage>>
+  CreateForTesting(
+      Stage<Text2ImagePrompt>* absl_nonnull prompt_source,
+      std::unique_ptr<support::Tokenizer> absl_nonnull tokenizer,
+      std::array<std::unique_ptr<LiteRtRunner>, 3> shard_runners,
+      absl::string_view embed_table_fp16, const Config& config,
+      LiteRtTensorBufferType device_resident_buffer_type,
+      const NvidiaDeviceCopyOps* absl_nullable device_copy_ops = nullptr);
+
+  // Links a downstream denoiser's device-resident prompt-embeddings buffer so
+  // the 3 shard taps interleave directly on device via 2D device-to-device
+  // copies without host staging or PCIe round-trips. Returns true if active;
+  // falls back cleanly to host interleave when unavailable or contended.
+  bool TryLinkPromptEmbedsTarget(
+      std::shared_ptr<DeviceBufferHandover> handover,
+      const NvidiaDeviceCopyOps* absl_nullable device_copy_ops = nullptr);
+
   ~KleinTextEncoderStage() override = default;
 
  protected:
@@ -85,6 +110,11 @@ class KleinTextEncoderStage
   absl::Status ScheduleInternal() override;
 
  private:
+  struct DeviceResidentLinks {
+    std::array<bool, 3> mask_shared_with_shard0 = {false, false, false};
+    std::array<bool, 3> hidden_linked_from_prev = {false, false, false};
+  };
+
   KleinTextEncoderStage(
       Stage<Text2ImagePrompt>* absl_nonnull prompt_source,
       std::unique_ptr<support::Tokenizer> absl_nonnull tokenizer,
@@ -92,7 +122,9 @@ class KleinTextEncoderStage
       std::array<std::vector<TensorBuffer>, 3> shard_input_buffers,
       std::array<std::vector<TensorBuffer>, 3> shard_output_buffers,
       absl::string_view embed_table_fp16, Config config, int hidden_dim,
-      int num_heads);
+      int num_heads, DeviceResidentLinks device_links,
+      LiteRtTensorBufferType device_resident_buffer_type,
+      const NvidiaDeviceCopyOps* absl_nonnull device_copy_ops);
 
   Stage<Text2ImagePrompt>& prompt_source_;
   const std::unique_ptr<support::Tokenizer> absl_nonnull tokenizer_;
@@ -103,6 +135,19 @@ class KleinTextEncoderStage
   const Config config_;
   const int hidden_dim_;
   const int num_heads_;
+  const DeviceResidentLinks device_links_;
+  const LiteRtTensorBufferType device_resident_buffer_type_;
+  const NvidiaDeviceCopyOps* device_copy_ops_;
+  std::shared_ptr<DeviceBufferHandover> prompt_embeds_handover_;
+  // Reusable single-head `[seq_len, seq_len]` staging plane for on-device mask
+  // broadcast (allocated lazily when device mask broadcast is active).
+  std::vector<float> mask_plane0_;
+  // Latched true if an attention_mask update fell back to host locking, so
+  // subsequent updates never mix direct device writes with dirty host caches.
+  bool mask_device_broadcast_disabled_ = false;
+  // Cached `active_len` currently written to `attention_mask` input buffers
+  // (`-1` means uninitialized / invalidated).
+  int last_mask_active_len_ = -1;
 };
 
 }  // namespace litert::omni::text2image
