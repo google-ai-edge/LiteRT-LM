@@ -21,6 +21,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>  // NOLINT: Runs a blocking call while cancelling it.
 #include <utility>
 #include <variant>
 #include <vector>
@@ -76,6 +77,8 @@ using TokenizerType = ::litert::support::TokenizerType;
 
 namespace {
 
+using ::testing::ElementsAre;
+using ::testing::Not;
 using ::testing::status::StatusIs;
 
 constexpr absl::string_view kTestdataDir =
@@ -2114,17 +2117,12 @@ TEST_P(SessionAdvancedCancellationTest,
   EXPECT_EQ(task_state, TaskState::kCancelled);
 
   // Generate again after cancellation.
-  // The second generation should succeed.
-  status = absl::OkStatus();
-  responses.clear();
-  EXPECT_OK(session->RunPrefill(inputs));
-  ASSERT_OK_AND_ASSIGN(
-      task_controller,
-      session->RunDecodeAsync(CreateStreamingTestCallback(
-          status, task_state, responses, /*delay_on_next=*/true)));
-  EXPECT_OK(task_controller->WaitUntilDone(absl::Seconds(10)));
-  EXPECT_OK(status);
-  EXPECT_EQ(task_state, TaskState::kDependentTaskCancelled);
+  // The cancelled session can't be reused.
+  EXPECT_THAT(session->RunPrefill(inputs),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session->RunDecodeAsync(CreateStreamingTestCallback(
+                  status, task_state, responses, /*delay_on_next=*/true)),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
 TEST_P(SessionAdvancedCancellationTest,
@@ -2187,17 +2185,12 @@ TEST_P(SessionAdvancedCancellationTest,
   EXPECT_EQ(task_state, TaskState::kCancelled);
 
   // Generate again after cancellation.
-  // The second generation should succeed.
-  status = absl::OkStatus();
-  responses.clear();
-  EXPECT_OK(session->RunPrefill(inputs));
-  ASSERT_OK_AND_ASSIGN(
-      task_controller,
-      session->RunDecodeAsync(CreateStreamingTestCallback(
-          status, task_state, responses, /*delay_on_next=*/true)));
-  EXPECT_OK(task_controller->WaitUntilDone(absl::Seconds(10)));
-  EXPECT_OK(status);
-  EXPECT_EQ(task_state, TaskState::kDependentTaskCancelled);
+  // The cancelled session can't be reused.
+  EXPECT_THAT(session->RunPrefill(inputs),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session->RunDecodeAsync(CreateStreamingTestCallback(
+                  status, task_state, responses, /*delay_on_next=*/true)),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
 INSTANTIATE_TEST_SUITE_P(SessionAdvancedCancellationTest,
@@ -2236,8 +2229,7 @@ TEST_F(SessionAdvancedTest, RunPrefillAsyncOnCancelledSession) {
   absl::Status status;
   TaskState task_state;
   std::vector<std::string> responses;
-  // The session is cancelled, so the call should return with a kCancelled
-  // error.
+  // Nothing is running, so the cancel does nothing and the call succeeds.
   EXPECT_OK(session->RunPrefillAsync(
       inputs, CreateStreamingTestCallback(status, task_state, responses)));
   // Wait for the callback to be done.
@@ -3074,6 +3066,11 @@ class TimeoutExecutionManager : public ExecutionManager {
   absl::Status WaitUntilSessionDone(SessionId session_id,
                                     absl::Duration stall_timeout) override {
     waited_sessions_.push_back(session_id);
+    if (on_wait_ != nullptr) {
+      absl::AnyInvocable<void()> on_wait = std::move(on_wait_);
+      on_wait_ = nullptr;
+      on_wait();
+    }
     return wait_status_;
   }
   absl::Status WaitUntilAllDone(absl::Duration timeout) override {
@@ -3102,7 +3099,7 @@ class TimeoutExecutionManager : public ExecutionManager {
     return absl::OkStatus();
   }
   bool HasActiveTasks(SessionId session_id) const override {
-    return has_active_tasks_;
+    return has_active_tasks_ || active_sessions_.contains(session_id);
   }
   absl::StatusOr<std::shared_ptr<const SessionInfo>> GetSessionInfo(
       SessionId session_id) override {
@@ -3123,6 +3120,7 @@ class TimeoutExecutionManager : public ExecutionManager {
       std::shared_ptr<std::atomic<bool>> cancelled,
       absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback) override {
     stored_callback_ = std::move(callback);
+    OnAddTask(std::move(cancelled));
     return absl::OkStatus();
   }
   absl::Status AddDecodeTask(
@@ -3139,6 +3137,7 @@ class TimeoutExecutionManager : public ExecutionManager {
       std::vector<int> draft_token_ids,
       std::vector<int> thinking_empty_body_end_token_ids) override {
     stored_callback_ = std::move(callback);
+    OnAddTask(std::move(cancelled));
     return absl::OkStatus();
   }
   absl::Status AddCloneSessionTask(
@@ -3147,6 +3146,7 @@ class TimeoutExecutionManager : public ExecutionManager {
       std::shared_ptr<std::atomic<bool>> cancelled,
       absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback) override {
     stored_callback_ = std::move(callback);
+    OnAddTask(std::move(cancelled));
     return absl::OkStatus();
   }
   absl::Status AddTextScoringTask(
@@ -3156,6 +3156,7 @@ class TimeoutExecutionManager : public ExecutionManager {
       bool store_token_lengths, std::shared_ptr<std::atomic<bool>> cancelled,
       absl::AnyInvocable<void(absl::StatusOr<Responses>)> callback) override {
     stored_callback_ = std::move(callback);
+    OnAddTask(std::move(cancelled));
     return absl::OkStatus();
   }
   absl::StatusOr<int> GetCurrentStep(const SessionInfo& session_info) override {
@@ -3194,8 +3195,27 @@ class TimeoutExecutionManager : public ExecutionManager {
     return absl::UnimplementedError("Not implemented");
   }
 
+  // Records the cancel flag of the task just added, and runs `on_add_task_`
+  // once, e.g. to cancel the session while the task is being scheduled.
+  void OnAddTask(std::shared_ptr<std::atomic<bool>> cancelled) {
+    last_task_cancelled_ = std::move(cancelled);
+    if (on_add_task_ != nullptr) {
+      absl::AnyInvocable<void()> on_add_task = std::move(on_add_task_);
+      on_add_task_ = nullptr;
+      on_add_task();
+    }
+  }
+
   absl::Status wait_status_ = absl::DeadlineExceededError("Session stalled");
+  absl::AnyInvocable<void()> on_add_task_;
+  std::shared_ptr<std::atomic<bool>> last_task_cancelled_;
+  // If set, runs once in the next `WaitUntilSessionDone`, e.g. to cancel the
+  // session while a blocking call waits for its task.
+  absl::AnyInvocable<void()> on_wait_;
   bool has_active_tasks_ = false;
+  // Sessions that have in-flight tasks, besides all of them if
+  // `has_active_tasks_` is set.
+  absl::flat_hash_set<SessionId> active_sessions_;
   absl::AnyInvocable<void(absl::StatusOr<Responses>)> stored_callback_;
   std::vector<SessionId> waited_sessions_;
   std::vector<SessionId> cancelled_sessions_;
@@ -3407,6 +3427,476 @@ TEST_F(SessionAdvancedTest,
     EXPECT_TRUE(em->waited_sessions_.empty());
     EXPECT_EQ(em->events_, std::vector<std::string>({"cancel", "release"}));
   }
+}
+
+// Returns an `on_wait_` hook that cancels `session` while a blocking call waits
+// for its task, and then ends the task through `em`, like the execution
+// manager does for a cancelled task: first with `partial_responses` (if any),
+// then with `end_responses`.
+absl::AnyInvocable<void()> CancelDuringWait(
+    TimeoutExecutionManager& em, SessionInterface& session,
+    Responses end_responses = Responses(TaskState::kCancelled),
+    std::optional<Responses> partial_responses = std::nullopt) {
+  return [&em, &session, end_responses = std::move(end_responses),
+          partial_responses = std::move(partial_responses)]() mutable {
+    // The task of the blocking call is in flight.
+    em.has_active_tasks_ = true;
+    session.CancelProcess();
+    ASSERT_TRUE(em.stored_callback_ != nullptr);
+    if (partial_responses.has_value()) {
+      em.stored_callback_(*std::move(partial_responses));
+    }
+    em.stored_callback_(std::move(end_responses));
+  };
+}
+
+// Expects every call that runs or changes `session` to fail with
+// FAILED_PRECONDITION because the session was cancelled, and the calls that
+// read or wait for it to keep working.
+void ExpectCancelledSessionRejectsCalls(SessionInterface& session) {
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello"));
+  int callbacks = 0;
+  auto callback = [&callbacks](absl::StatusOr<Responses>) { ++callbacks; };
+
+  EXPECT_THAT(session.RunPrefill(inputs),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session.RunPrefillAsync(inputs, callback),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session.PrefillPreprocessedContents({}, callback),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session.RunDecode(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session.RunDecodeAsync(callback),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session.GenerateContent(inputs),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session.GenerateContentStream(inputs, callback),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session.RunTextScoring({"world"}, /*store_token_lengths=*/false),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session.RunTextScoringAsync({"world"}, callback,
+                                          /*store_token_lengths=*/false),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session.Clone(), StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session.CloneAsync(callback),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session.SaveCheckpoint("label"),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session.RewindToCheckpoint("label"),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session.SaveContext("label"),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session.RestoreContext("label"),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session.RewindToStep(0),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_EQ(callbacks, 0);
+
+  EXPECT_OK(session.GetCurrentStep());
+  EXPECT_THAT(session.GetBenchmarkInfo(),
+              Not(StatusIs(absl::StatusCode::kFailedPrecondition)));
+  EXPECT_OK(session.WaitUntilDone());
+}
+
+TEST_F(SessionAdvancedTest, CancelProcessWhileIdleIsIgnored) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  em->wait_status_ = absl::OkStatus();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(),
+                              SessionConfig::CreateDefault(), std::nullopt));
+
+  // Nothing is running, so the cancel does nothing.
+  session->CancelProcess();
+  EXPECT_THAT(em->cancelled_sessions_, testing::IsEmpty());
+
+  // The session stays usable.
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello"));
+  EXPECT_OK(session->RunPrefill(inputs));
+  EXPECT_OK(session->SaveCheckpoint("label"));
+  EXPECT_OK(session->Clone());
+}
+
+TEST_F(SessionAdvancedTest,
+       CallsAfterCancelProcessWhileRunningFailWithPrecondition) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  em->wait_status_ = absl::OkStatus();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(),
+                              SessionConfig::CreateDefault(), std::nullopt));
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello"));
+  ASSERT_OK(session->RunPrefillAsync(inputs, [](absl::StatusOr<Responses>) {}));
+
+  // The prefill is still running.
+  em->has_active_tasks_ = true;
+  session->CancelProcess();
+  EXPECT_EQ(em->cancelled_sessions_, std::vector<SessionId>({1}));
+
+  ExpectCancelledSessionRejectsCalls(*session);
+  // Deleting the cancelled session still releases it.
+  session.reset();
+  EXPECT_EQ(em->released_sessions_, std::vector<SessionId>({1}));
+}
+
+TEST_F(SessionAdvancedTest, RunPrefillInterruptedByCancelProcessIsCancelled) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  em->wait_status_ = absl::OkStatus();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(),
+                              SessionConfig::CreateDefault(), std::nullopt));
+  em->on_wait_ = CancelDuringWait(*em, *session);
+
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello"));
+  EXPECT_THAT(session->RunPrefill(inputs),
+              StatusIs(absl::StatusCode::kCancelled));
+
+  ExpectCancelledSessionRejectsCalls(*session);
+}
+
+TEST_F(SessionAdvancedTest,
+       RunDecodeInterruptedByCancelProcessIsCancelledWithoutPartialOutput) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  em->wait_status_ = absl::OkStatus();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(),
+                              SessionConfig::CreateDefault(), std::nullopt));
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello"));
+  ASSERT_OK(session->RunPrefill(inputs));
+
+  // The decode produced "hi" before it was cancelled.
+  em->on_wait_ = CancelDuringWait(
+      *em, *session, Responses(TaskState::kCancelled),
+      Responses(TaskState::kProcessing, /*response_texts=*/{"hi"},
+                /*scores=*/{0.5f}));
+  EXPECT_THAT(session->RunDecode(), StatusIs(absl::StatusCode::kCancelled));
+
+  ExpectCancelledSessionRejectsCalls(*session);
+}
+
+TEST_F(SessionAdvancedTest,
+       RunDecodeAfterCancelledDependencyIsCancelledWithoutPartialOutput) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  em->wait_status_ = absl::OkStatus();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(),
+                              SessionConfig::CreateDefault(), std::nullopt));
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello"));
+  ASSERT_OK(session->RunPrefill(inputs));
+
+  // The task the decode depends on was cancelled.
+  em->on_wait_ = CancelDuringWait(
+      *em, *session, Responses(TaskState::kDependentTaskCancelled));
+  EXPECT_THAT(session->RunDecode(), StatusIs(absl::StatusCode::kCancelled));
+}
+
+TEST_F(SessionAdvancedTest,
+       GenerateContentInterruptedByCancelProcessIsCancelled) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  em->wait_status_ = absl::OkStatus();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(),
+                              SessionConfig::CreateDefault(), std::nullopt));
+  em->on_wait_ = CancelDuringWait(*em, *session);
+
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello"));
+  EXPECT_THAT(session->GenerateContent(inputs),
+              StatusIs(absl::StatusCode::kCancelled));
+
+  ExpectCancelledSessionRejectsCalls(*session);
+}
+
+TEST_F(SessionAdvancedTest,
+       RunTextScoringInterruptedByCancelProcessIsCancelled) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  em->wait_status_ = absl::OkStatus();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(),
+                              SessionConfig::CreateDefault(), std::nullopt));
+  em->on_wait_ = CancelDuringWait(*em, *session);
+
+  EXPECT_THAT(session->RunTextScoring({"world"}, /*store_token_lengths=*/false),
+              StatusIs(absl::StatusCode::kCancelled));
+
+  ExpectCancelledSessionRejectsCalls(*session);
+}
+
+TEST_F(SessionAdvancedTest,
+       GenerateContentStreamCancelledAfterPrefillEndsWithCancelled) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  em->wait_status_ = absl::OkStatus();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(),
+                              SessionConfig::CreateDefault(), std::nullopt));
+  std::vector<absl::Status> stream_statuses;
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello"));
+  ASSERT_OK(session->GenerateContentStream(
+      inputs, [&stream_statuses](absl::StatusOr<Responses> responses) {
+        stream_statuses.push_back(responses.status());
+      }));
+
+  // The prefill finishes after CancelProcess(), so its decode can't start.
+  em->has_active_tasks_ = true;
+  session->CancelProcess();
+  ASSERT_TRUE(em->stored_callback_ != nullptr);
+  em->stored_callback_(Responses(TaskState::kDone));
+
+  EXPECT_THAT(stream_statuses,
+              ElementsAre(StatusIs(absl::StatusCode::kCancelled)));
+  ExpectCancelledSessionRejectsCalls(*session);
+}
+
+TEST_F(SessionAdvancedTest, CancelProcessOnCloneLeavesSourceUsable) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  em->wait_status_ = absl::OkStatus();
+  ASSERT_OK_AND_ASSIGN(
+      auto source,
+      SessionAdvanced::Create(em, tokenizer_.get(),
+                              SessionConfig::CreateDefault(), std::nullopt));
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello"));
+  ASSERT_OK(source->RunPrefill(inputs));
+  ASSERT_OK_AND_ASSIGN(auto clone, source->Clone());
+
+  // Cancel a running call on the clone (session 2).
+  em->active_sessions_ = {2};
+  clone->CancelProcess();
+  EXPECT_EQ(em->cancelled_sessions_, std::vector<SessionId>({2}));
+  ExpectCancelledSessionRejectsCalls(*clone);
+
+  // The source and a new clone of it still work.
+  em->active_sessions_.clear();
+  EXPECT_OK(source->RunPrefill(inputs));
+  ASSERT_OK_AND_ASSIGN(auto new_clone, source->Clone());
+  EXPECT_OK(new_clone->RunPrefill(inputs));
+}
+
+TEST_F(SessionAdvancedTest, CancelProcessOnSourceLeavesEarlierCloneUsable) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  em->wait_status_ = absl::OkStatus();
+  ASSERT_OK_AND_ASSIGN(
+      auto source,
+      SessionAdvanced::Create(em, tokenizer_.get(),
+                              SessionConfig::CreateDefault(), std::nullopt));
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello"));
+  ASSERT_OK(source->RunPrefill(inputs));
+  ASSERT_OK_AND_ASSIGN(auto clone, source->Clone());
+
+  // Cancel a running call on the source (session 1).
+  em->active_sessions_ = {1};
+  source->CancelProcess();
+  EXPECT_EQ(em->cancelled_sessions_, std::vector<SessionId>({1}));
+  ExpectCancelledSessionRejectsCalls(*source);
+
+  // The earlier clone still works.
+  em->active_sessions_.clear();
+  EXPECT_OK(clone->RunPrefill(inputs));
+  EXPECT_OK(clone->Clone());
+}
+
+TEST_F(SessionAdvancedTest, CancelProcessTwiceDoesNotChangeTheResult) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  em->wait_status_ = absl::OkStatus();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(),
+                              SessionConfig::CreateDefault(), std::nullopt));
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello"));
+  ASSERT_OK(session->RunPrefill(inputs));
+
+  em->on_wait_ = [&em, &session]() {
+    em->has_active_tasks_ = true;
+    session->CancelProcess();
+    session->CancelProcess();
+    em->stored_callback_(Responses(TaskState::kCancelled));
+    em->has_active_tasks_ = false;
+  };
+  EXPECT_THAT(session->RunDecode(), StatusIs(absl::StatusCode::kCancelled));
+
+  // A late cancel after the call ended is ignored and changes nothing.
+  session->CancelProcess();
+  ExpectCancelledSessionRejectsCalls(*session);
+}
+
+TEST_F(SessionAdvancedTest, CancelProcessFromStreamCallbackEndsTheStream) {
+  auto fake_executor = CreateFakeLlmExecutor(
+      // "Hello World!"
+      /*prefill_tokens=*/{{2, 90, 547, 58, 735, 210, 466, 2294}},
+      // "How's it going?"
+      /*decode_tokens=*/{{224}, {24}, {8}, {66}, {246}, {18}, {2295}, {2294}});
+  fake_executor->SetDecodeDelay(absl::Milliseconds(200));
+  SessionConfig session_config = SessionConfig::CreateDefault();
+  session_config.GetMutableSamplerParams() = sampler_params_;
+  session_config.GetMutableStopTokenIds() = {{2294}};
+  session_config.SetStartTokenId(2);
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<ExecutionManager> execution_manager,
+      ThreadedExecutionManager::Create(tokenizer_.get(), model_resources_.get(),
+                                       std::move(fake_executor),
+                                       /*vision_executor_settings=*/nullptr,
+                                       /*audio_executor_settings=*/nullptr,
+                                       /*litert_env=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(execution_manager, tokenizer_.get(),
+                              session_config, /*benchmark_info=*/std::nullopt));
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello World!"));
+  ASSERT_OK(session->RunPrefill(inputs));
+
+  std::atomic<int> final_callbacks = 0;
+  std::atomic<TaskState> end_state = TaskState::kUnknown;
+  std::atomic<bool> cancelled = false;
+  ASSERT_OK_AND_ASSIGN(
+      auto task_controller,
+      session->RunDecodeAsync([&](absl::StatusOr<Responses> responses) {
+        ASSERT_OK(responses);
+        if (IsTaskEndState(responses->GetTaskState())) {
+          end_state.store(responses->GetTaskState(), std::memory_order_relaxed);
+          final_callbacks.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        // Cancel (twice) on the first chunk, from the callback thread.
+        if (!responses->GetTexts().empty() &&
+            !cancelled.exchange(true, std::memory_order_relaxed)) {
+          session->CancelProcess();
+          session->CancelProcess();
+        }
+      }));
+  ASSERT_OK(task_controller->WaitUntilDone(absl::Seconds(10)));
+  ASSERT_OK(session->WaitUntilDone());
+
+  // WaitUntilDone() above orders the callbacks before these loads.
+  EXPECT_TRUE(cancelled.load(std::memory_order_relaxed));
+  EXPECT_EQ(final_callbacks.load(std::memory_order_relaxed), 1);
+  EXPECT_EQ(end_state.load(std::memory_order_relaxed), TaskState::kCancelled);
+  // A late cancel after the stream ended changes nothing.
+  session->CancelProcess();
+  EXPECT_THAT(session->RunPrefill(inputs),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_OK(session->GetCurrentStep());
+  EXPECT_EQ(final_callbacks.load(std::memory_order_relaxed), 1);
+}
+
+TEST_F(SessionAdvancedTest,
+       CancelProcessWhileSchedulingCancelsTheScheduledTask) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  em->wait_status_ = absl::OkStatus();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(),
+                              SessionConfig::CreateDefault(), std::nullopt));
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello"));
+  ASSERT_OK(session->RunPrefill(inputs));
+  ASSERT_OK(session->RunDecodeAsync([](absl::StatusOr<Responses>) {}));
+
+  // A cancel that interrupts the running decode lands after the next call
+  // passed its cancelled check, while its task is being scheduled; the cancel
+  // couldn't see that task, so the call cancels it itself.
+  em->on_add_task_ = [&em, &session]() {
+    em->has_active_tasks_ = true;
+    session->CancelProcess();
+  };
+  ASSERT_OK(session->RunPrefillAsync(inputs, [](absl::StatusOr<Responses>) {}));
+  ASSERT_NE(em->last_task_cancelled_, nullptr);
+  EXPECT_TRUE(em->last_task_cancelled_->load(std::memory_order_relaxed));
+  ExpectCancelledSessionRejectsCalls(*session);
+}
+
+TEST_F(SessionAdvancedTest, ScheduledTaskIsNotCancelledWithoutCancelProcess) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  em->wait_status_ = absl::OkStatus();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(),
+                              SessionConfig::CreateDefault(), std::nullopt));
+  // An idle cancel before the call is ignored, so its task runs normally.
+  session->CancelProcess();
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello"));
+  ASSERT_OK(session->RunPrefillAsync(inputs, [](absl::StatusOr<Responses>) {}));
+  ASSERT_NE(em->last_task_cancelled_, nullptr);
+  EXPECT_FALSE(em->last_task_cancelled_->load(std::memory_order_relaxed));
+}
+
+TEST_F(SessionAdvancedTest, CloneWhoseTaskIsCancelledReturnsCancelled) {
+  auto em = std::make_shared<TimeoutExecutionManager>();
+  em->wait_status_ = absl::OkStatus();
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(em, tokenizer_.get(),
+                              SessionConfig::CreateDefault(), std::nullopt));
+  // The clone task ends as dependent-task-cancelled, e.g. because a task it
+  // depends on was cancelled.
+  em->on_wait_ = [&em]() {
+    em->stored_callback_(Responses(TaskState::kDependentTaskCancelled));
+  };
+  EXPECT_THAT(session->Clone(), StatusIs(absl::StatusCode::kCancelled));
+}
+
+TEST_F(SessionAdvancedTest, RunDecodeCancelledOnAnotherThreadIsCancelled) {
+  auto fake_executor = CreateFakeLlmExecutor(
+      // "Hello World!"
+      /*prefill_tokens=*/{{2, 90, 547, 58, 735, 210, 466, 2294}},
+      // "How's it going?"
+      /*decode_tokens=*/{{224}, {24}, {8}, {66}, {246}, {18}, {2295}, {2294}});
+  fake_executor->SetDecodeDelay(absl::Milliseconds(200));
+  SessionConfig session_config = SessionConfig::CreateDefault();
+  session_config.GetMutableSamplerParams() = sampler_params_;
+  session_config.GetMutableStopTokenIds() = {{2294}};
+  session_config.SetStartTokenId(2);
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<ExecutionManager> execution_manager,
+      ThreadedExecutionManager::Create(tokenizer_.get(), model_resources_.get(),
+                                       std::move(fake_executor),
+                                       /*vision_executor_settings=*/nullptr,
+                                       /*audio_executor_settings=*/nullptr,
+                                       /*litert_env=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(
+      auto session,
+      SessionAdvanced::Create(execution_manager, tokenizer_.get(),
+                              session_config, /*benchmark_info=*/std::nullopt));
+  std::vector<InputData> inputs;
+  inputs.emplace_back(InputText("Hello World!"));
+  ASSERT_OK(session->RunPrefill(inputs));
+
+  absl::StatusOr<Responses> responses;
+  std::thread decode_thread(
+      [&session, &responses]() { responses = session->RunDecode(); });
+  // Decoding the 8 tokens takes 1.6s; cancel while it runs.
+  absl::SleepFor(absl::Milliseconds(100));
+  session->CancelProcess();
+  decode_thread.join();
+
+  // Tolerate a decode that finished before the cancellation on a slow machine;
+  // the cancel may then have been ignored, so later calls aren't checked.
+  if (responses.ok()) {
+    return;
+  }
+  EXPECT_THAT(responses, StatusIs(absl::StatusCode::kCancelled));
+  std::vector<InputData> more_inputs;
+  more_inputs.emplace_back(InputText("Hello World!"));
+  EXPECT_THAT(session->RunPrefill(more_inputs),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(session->Clone(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
 }  // namespace
