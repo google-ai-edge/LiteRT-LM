@@ -55,7 +55,10 @@ require_dir() {
   [ -d "$1" ] || fail "missing directory: $1"
 }
 
+# Canonicalize to an absolute path: the tar commands below run from inside
+# $STAGE, so a relative $asset ("dist/native-....tar.gz") cannot be found.
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/litert-native.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 
