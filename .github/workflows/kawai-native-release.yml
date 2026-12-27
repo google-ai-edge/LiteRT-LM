@@ -97,13 +97,17 @@ jobs:
           key: bazel-macos26-arm64-${{ hashFiles('WORKSPACE', '.bazelrc') }}
           restore-keys: bazel-macos26-arm64-
 
-      - name: Cache bazel (Linux)
+      # Separate cache namespace for jammy: the old `bazel-linux-x86_64-`
+      # entry holds action outputs linked on ubuntu-24.04 (GLIBC_2.38), and
+      # Bazel would replay those outputs on 22.04 with zero compile actions
+      # (the exact 57s / 1-internal-action trap from 2026-12-27).
+      - name: Cache bazel (Linux 22.04)
         if: matrix.platform == 'linux-x86_64'
         uses: actions/cache@v4
         with:
           path: ~/.cache/bazel
-          key: bazel-linux-x86_64-${{ hashFiles('WORKSPACE', '.bazelrc') }}
-          restore-keys: bazel-linux-x86_64-
+          key: bazel-linux22-x86_64-${{ hashFiles('WORKSPACE', '.bazelrc') }}
+          restore-keys: bazel-linux22-x86_64-
 
       - name: Cache bazel (Android)
         if: matrix.platform == 'android-arm64'
@@ -151,6 +155,21 @@ jobs:
           set -euo pipefail
           bazel build //c:litert-lm //omni/c:litert-omni --config=linux_x86_64 --jobs=6
           bash tools/kawai-package-native.sh linux-x86_64 dist
+          # Gate the ABI: kawai's Linux CI runs on ubuntu-22.04 (glibc 2.35,
+          # libstdc++ GLIBCXX_3.4.30), so any higher version requirement in
+          # the built .so makes the asset unusable there. Fail here, before
+          # publishing a broken release.
+          mkdir -p abi-check && tar -xzf dist/native-linux-x86_64.tar.gz -C abi-check
+          bad="$(objdump -T abi-check/liblitert-lm.so abi-check/liblitert-omni.so \
+            | grep -oE 'GLIBC_2\.([0-9]+)|GLIBCXX_3\.4\.([0-9]+)' | sort -u | awk '
+              /^GLIBC_2\./ { v=$0; sub("GLIBC_2\.", "", v); if (v+0 > 35) print $0 }
+              /^GLIBCXX_3\.4\./ { v=$0; sub("GLIBCXX_3\.4\.", "", v); if (v+0 > 30) print $0 }
+            ' || true)"
+          if [ -n "$bad" ]; then
+            echo "::error::Linux asset requires glibc/libstdc++ newer than ubuntu-22.04: $bad"
+            exit 1
+          fi
+          echo "ABI OK: no GLIBC > 2.35 / GLIBCXX > 3.4.30 required"
 
       # ── Windows x86_64 ───────────────────────────────────────────────────
       - name: Install bazelisk (Windows)
