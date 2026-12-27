@@ -56,8 +56,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # macos-15 (arm64, Xcode 16) instead of macos-26: the hosted
+          # macos-26 arm64 pool repeatedly fails runner acquisition during the
+          # Dec 2026 crunch ("The job was not acquired by Runner of type hosted
+          # even after multiple attempts"). Xcode 16's libc++ still has the
+          # cxx contiguous_range support that broke on macos-14/Xcode 15.4.
           - platform: macos-arm64
-            runner: macos-26
+            runner: macos-15
             timeout: 120
           - platform: linux-x86_64
             runner: ubuntu-24.04
