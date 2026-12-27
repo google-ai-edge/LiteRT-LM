@@ -64,8 +64,12 @@ jobs:
           - platform: macos-arm64
             runner: macos-15
             timeout: 120
+          # ubuntu-22.04 (glibc 2.35) so the published .so loads on kawai's
+          # ubuntu-22.04 CI jobs (evals/portable-smoke/linux-build); a
+          # ubuntu-24.04 build requires GLIBC_2.38 + GLIBCXX_3.4.31 and fails
+          # at dlopen time on jammy. clang-18 comes from apt.llvm.org/jammy.
           - platform: linux-x86_64
-            runner: ubuntu-24.04
+            runner: ubuntu-22.04
             timeout: 150
           - platform: windows-x86_64
             runner: windows-latest
@@ -133,6 +137,8 @@ jobs:
         if: matrix.platform == 'linux-x86_64'
         run: |
           set -euo pipefail
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" | sudo tee /etc/apt/sources.list.d/llvm18.list
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang-18
           sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-18 1000
