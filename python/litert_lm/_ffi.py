@@ -719,6 +719,11 @@ def _setup_lib_signatures(lib):
       ctypes.c_void_p,
       ctypes.c_bool,
   ]
+  lib.litert_lm_conversation_config_set_allow_file_paths.restype = ctypes.c_int
+  lib.litert_lm_conversation_config_set_allow_file_paths.argtypes = [
+      ctypes.c_void_p,
+      ctypes.c_bool,
+  ]
   lib.litert_lm_conversation_config_set_thinking_config.restype = ctypes.c_int
   lib.litert_lm_conversation_config_set_thinking_config.argtypes = [
       ctypes.c_void_p,

@@ -1707,7 +1707,8 @@ smaller one there, select it.
     max_output_tokens: (int | None) = None,
     chat_template: (str | None) = None,
     enable_speculative_decoding: (bool | None) = None,
-    speculative_decoding_config: (SpeculativeDecodingConfig | None) = None
+    speculative_decoding_config: (SpeculativeDecodingConfig | None) = None,
+    allow_file_paths: (bool | None) = None
 ) -> AbstractConversation
 </code></pre>
 
@@ -1883,6 +1884,19 @@ if `speculative_decoding_config` sets a mode.
 The speculative decoding configuration for
 this conversation, which overrides the engine's. Fields left None (or
 a None config, the default) inherit the engine's configuration.
+
+</td>
+</tr><tr>
+<td>
+
+`allow_file_paths`
+
+</td>
+<td>
+
+Whether loading media from filesystem paths ("path")
+in messages is allowed. If None, uses the underlying C++ conversation
+default (True). Set to False when processing untrusted messages.
 
 </td>
 </tr>
@@ -5307,7 +5321,8 @@ Deletes the native engine. Calling it again has no effect.
     chat_template: (str | None) = None,
     enable_speculative_decoding: (bool | None) = None,
     visual_token_budget: (int | None) = None,
-    speculative_decoding_config: (interfaces.SpeculativeDecodingConfig | None) = None
+    speculative_decoding_config: (interfaces.SpeculativeDecodingConfig | None) = None,
+    allow_file_paths: (bool | None) = None
 ) -> Conversation
 </code></pre>
 
@@ -5483,6 +5498,19 @@ if `speculative_decoding_config` sets a mode.
 The speculative decoding configuration for
 this conversation, which overrides the engine's. Fields left None (or
 a None config, the default) inherit the engine's configuration.
+
+</td>
+</tr><tr>
+<td>
+
+`allow_file_paths`
+
+</td>
+<td>
+
+Whether loading media from filesystem paths ("path")
+in messages is allowed. If None, uses the underlying C++ conversation
+default (True). Set to False when processing untrusted messages.
 
 </td>
 </tr>

@@ -14,11 +14,13 @@
 
 #include "omni/text2image/text2image_math.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -29,6 +31,7 @@
 #include "absl/types/span.h"  // from @com_google_absl
 #include "omni/base/io_types.h"
 #include "omni/text2image/io_types.h"
+#include "omni/utils/npy_reader.h"
 #include "support/util/test_utils.h"  // IWYU pragma: keep for ASSERT_OK_AND_ASSIGN
 
 namespace litert::omni::text2image {
@@ -92,6 +95,66 @@ TEST(Text2ImageMathTest, ConvertNchwToRgb888ClampsAndHandlesNonFinite) {
       ConvertNchwToRgb888(/*nchw=*/{}, /*height=*/kMaxInt,
                           /*width=*/kMaxInt),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("overflow")));
+}
+
+TEST(Text2ImageMathTest, ConvertNchwToRgb888MatchesLroundReferenceExactly) {
+  auto lround_ref = [](float v) -> uint8_t {
+    const float clamped = std::clamp(v * 0.5f + 0.5f, 0.0f, 1.0f);
+    return static_cast<uint8_t>(
+        std::lround(std::isfinite(clamped) ? clamped * 255.0f : 0.0f));
+  };
+
+  std::vector<float> samples = {
+      std::numeric_limits<float>::quiet_NaN(),
+      -std::numeric_limits<float>::quiet_NaN(),
+      std::numeric_limits<float>::infinity(),
+      -std::numeric_limits<float>::infinity(),
+      std::numeric_limits<float>::max(),
+      std::numeric_limits<float>::lowest(),
+      std::numeric_limits<float>::denorm_min(),
+      -std::numeric_limits<float>::denorm_min(),
+      -0.0f,
+      0.0f,
+      -1.0f,
+      1.0f,
+      -2.0f,
+      2.0f,
+  };
+  // Include every midpoint `(k + 0.5) / 255` and its +/-2 ULP neighbors
+  // (specifically covering `v = -1 + 1/255` where `clamped * 255 == 0.5 - 1ulp`
+  // would round up under naive `+ 0.5f`).
+  for (int k = 0; k < 255; ++k) {
+    const double unit = (static_cast<double>(k) + 0.5) / 255.0;
+    const float v_mid = static_cast<float>((unit - 0.5) * 2.0);
+    samples.push_back(v_mid);
+    float lo = v_mid;
+    float hi = v_mid;
+    for (int step = 0; step < 2; ++step) {
+      lo = std::nextafter(lo, -2.0f);
+      hi = std::nextafter(hi, 2.0f);
+      samples.push_back(lo);
+      samples.push_back(hi);
+    }
+  }
+  // Dense sweep across `[-1.25, 1.25]`.
+  for (int i = 0; i <= 2500; ++i) {
+    samples.push_back(-1.25f + 2.5f * static_cast<float>(i) / 2500.0f);
+  }
+  // Pad to a multiple of 3 for NCHW `[1, 3, 1, width]`.
+  while (samples.size() % 3 != 0) {
+    samples.push_back(0.0f);
+  }
+  const int width = static_cast<int>(samples.size() / 3);
+  ASSERT_OK_AND_ASSIGN(std::vector<uint8_t> actual,
+                       ConvertNchwToRgb888(samples, /*height=*/1, width));
+  ASSERT_EQ(actual.size(), samples.size());
+  for (int i = 0; i < width; ++i) {
+    EXPECT_EQ(actual[i * 3 + 0], lround_ref(samples[i])) << "R idx=" << i;
+    EXPECT_EQ(actual[i * 3 + 1], lround_ref(samples[width + i]))
+        << "G idx=" << i;
+    EXPECT_EQ(actual[i * 3 + 2], lround_ref(samples[2 * width + i]))
+        << "B idx=" << i;
+  }
 }
 
 TEST(Text2ImageMathTest, BuildMultiAxisRotaryPosEmbedValuesAndValidation) {
@@ -369,6 +432,128 @@ TEST(Text2ImageMathTest, PackUnpackAndCaptionCountRejectInvalidInputs) {
               StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_THAT(CountActiveCaptionTokens({1.0f, 2.0f}, /*seq_len=*/3,
                                        /*hidden_dim=*/2),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(Text2ImageMathTest, ResolveInitialPackedLatentsIndexPatternCyclesModuloK) {
+  // RNG-free index pattern: x[k,p,i,j] = k*524288 + p*4096 + i*64 + j
+  // Tested with K=3 at G=16 (256x256) and G=32 (512x512) for images 0..4
+  // (image 4 -> k = 4 mod 3 = 1), checking every element.
+  constexpr int kK = 3;
+  constexpr int kC = 128;
+  for (const int grid : {16, 32}) {
+    NpyFloat32Array npy;
+    npy.shape = {kK, kC, grid, grid};
+    npy.data.resize(static_cast<size_t>(kK) * kC * grid * grid);
+    for (int k = 0; k < kK; ++k) {
+      for (int p = 0; p < kC; ++p) {
+        for (int i = 0; i < grid; ++i) {
+          for (int j = 0; j < grid; ++j) {
+            const size_t idx =
+                (((static_cast<size_t>(k) * kC + p) * grid + i) * grid) + j;
+            npy.data[idx] =
+                static_cast<float>(k * 524288 + p * 4096 + i * 64 + j);
+          }
+        }
+      }
+    }
+
+    for (size_t img = 0; img < 5; ++img) {
+      const int expected_k = static_cast<int>(img % kK);
+      if (img == 4) {
+        ASSERT_EQ(expected_k, 1);
+      }
+      ASSERT_OK_AND_ASSIGN(const absl::Span<const float> slice_span,
+                           GetInitLatentNpySlice(npy, img));
+      ImageGenInputMetadata meta;
+      meta.seed = 42 + img;
+      meta.has_explicit_seed = true;
+      meta.init_latent = InitLatentTensor{
+          .source_shape = npy.shape,
+          .channels = kC,
+          .grid_h = grid,
+          .grid_w = grid,
+          .nchw_data = std::make_shared<const std::vector<float>>(
+              slice_span.begin(), slice_span.end()),
+      };
+      ASSERT_OK_AND_ASSIGN(
+          const std::vector<float> packed,
+          ResolveInitialPackedLatents(meta, grid, grid, kC, meta.seed));
+      ASSERT_EQ(packed.size(), static_cast<size_t>(grid) * grid * kC);
+      for (int h = 0; h < grid; ++h) {
+        for (int w = 0; w < grid; ++w) {
+          for (int p = 0; p < kC; ++p) {
+            const size_t packed_idx =
+                static_cast<size_t>(h * grid + w) * kC + p;
+            const float expected =
+                static_cast<float>(expected_k * 524288 + p * 4096 + h * 64 + w);
+            ASSERT_EQ(packed[packed_idx], expected)
+                << "grid=" << grid << " img=" << img << " h=" << h
+                << " w=" << w << " p=" << p;
+          }
+        }
+      }
+    }
+
+    // Without init_latent, ResolveInitialPackedLatents is byte-identical to
+    // SampleGaussianLatents.
+    ImageGenInputMetadata unset_meta;
+    ASSERT_OK_AND_ASSIGN(
+        const std::vector<float> rng_latents,
+        ResolveInitialPackedLatents(unset_meta, grid, grid, kC, /*seed=*/42));
+    const std::vector<float> base_latents =
+        SampleGaussianLatents(static_cast<size_t>(grid) * grid * kC, 42);
+    ASSERT_EQ(rng_latents.size(), base_latents.size());
+    const auto* rng_bytes = reinterpret_cast<const uint8_t*>(rng_latents.data());
+    const auto* base_bytes =
+        reinterpret_cast<const uint8_t*>(base_latents.data());
+    EXPECT_TRUE(std::equal(
+        rng_bytes, rng_bytes + rng_latents.size() * sizeof(float), base_bytes));
+  }
+
+  // Shape mismatch returns InvalidArgument naming expected vs actual.
+  ImageGenInputMetadata bad_meta;
+  bad_meta.init_latent = InitLatentTensor{
+      .source_shape = {2, 128, 32, 32},
+      .channels = 128,
+      .grid_h = 32,
+      .grid_w = 32,
+      .nchw_data = std::make_shared<const std::vector<float>>(128 * 32 * 32,
+                                                              0.0f),
+  };
+  EXPECT_THAT(ResolveInitialPackedLatents(bad_meta, /*grid_h=*/16,
+                                          /*grid_w=*/16, /*packed_ch=*/128, 42),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       testing::AllOf(HasSubstr("(K>=1, 128, 16, 16)"),
+                                      HasSubstr("(2, 128, 32, 32)"))));
+
+  // Non-finite value is rejected.
+  ImageGenInputMetadata nan_meta;
+  nan_meta.init_latent = InitLatentTensor{
+      .source_shape = {1, 128, 1, 1},
+      .channels = 128,
+      .grid_h = 1,
+      .grid_w = 1,
+      .nchw_data = std::make_shared<const std::vector<float>>(
+          128, std::numeric_limits<float>::quiet_NaN()),
+  };
+  EXPECT_THAT(ResolveInitialPackedLatents(nan_meta, 1, 1, 128, 42),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("non-finite")));
+
+  // Overflowing dimensions on the init_latent path are rejected by
+  // CheckedProductAtMost before allocation.
+  ImageGenInputMetadata huge_meta;
+  huge_meta.init_latent = InitLatentTensor{
+      .source_shape = {1, 100000, 100000, 100000},
+      .channels = 100000,
+      .grid_h = 100000,
+      .grid_w = 100000,
+      .nchw_data = std::make_shared<const std::vector<float>>(),
+  };
+  EXPECT_THAT(ResolveInitialPackedLatents(huge_meta, /*grid_h=*/100000,
+                                          /*grid_w=*/100000,
+                                          /*packed_ch=*/100000, 42),
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 

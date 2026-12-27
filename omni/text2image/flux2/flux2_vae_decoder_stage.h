@@ -16,6 +16,7 @@
 #define THIRD_PARTY_ODML_LITERT_LM_OMNI_TEXT2IMAGE_FLUX2_FLUX2_VAE_DECODER_STAGE_H_
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
@@ -36,7 +37,8 @@ class Flux2VaeDecoderStage : public VaeDecoderStage {
   static absl::StatusOr<std::unique_ptr<Flux2VaeDecoderStage>> Create(
       Stage<DenoisedLatents>* absl_nonnull denoiser,
       const Flux2ModelConfig& config,
-      std::unique_ptr<LiteRtRunner> absl_nonnull runner);
+      std::unique_ptr<LiteRtRunner> absl_nonnull runner,
+      std::vector<std::string> stage_dump_output_names = {});
 
   ~Flux2VaeDecoderStage() override = default;
 
@@ -44,7 +46,7 @@ class Flux2VaeDecoderStage : public VaeDecoderStage {
   Flux2VaeDecoderStage(Stage<DenoisedLatents>* absl_nonnull denoiser,
                        Config vae_config,
                        std::unique_ptr<LiteRtRunner> absl_nonnull runner,
-                       UnpackLatentsFn unpack_latents,
+                       UnpackLatentsIntoFn unpack_latents_into,
                        std::vector<TensorBuffer> input_buffers,
                        std::vector<TensorBuffer> output_buffers);
 };

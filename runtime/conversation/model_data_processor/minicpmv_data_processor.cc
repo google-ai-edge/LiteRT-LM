@@ -89,7 +89,7 @@ absl::StatusOr<InputImage> BuildSliceImage(const MiniCpmVSlice& slice) {
 // Returns the bytes of all image content items found in `messages` in order,
 // reading from "path", base64 "blob", or taking inline "bytes".
 absl::StatusOr<std::vector<std::string>> ExtractAllImageBytes(
-    const ordered_json& messages) {
+    const ordered_json& messages, FilePathAccess file_path_access) {
   std::vector<std::string> images;
   for (const auto& message : messages) {
     if (!message.contains("content") || !message["content"].is_array()) {
@@ -108,7 +108,7 @@ absl::StatusOr<std::vector<std::string>> ExtractAllImageBytes(
         continue;
       }
       ABSL_ASSIGN_OR_RETURN(std::unique_ptr<MemoryMappedFile> mmap_file,
-                            LoadItemData(item));
+                            LoadItemData(item, file_path_access));
       if (mmap_file == nullptr) {
         return absl::InvalidArgumentError(
             "Failed to load image data from item.");
@@ -151,7 +151,7 @@ MiniCpmVDataProcessor::ToInputDataVectorImpl(
   // and each InputImage becomes 64 vision (-1) tokens that the embedding
   // splice fills from the fused encoder.
   ABSL_ASSIGN_OR_RETURN(const std::vector<std::string> image_bytes_list,
-                        ExtractAllImageBytes(messages));
+                        ExtractAllImageBytes(messages, GetFilePathAccess()));
 
   std::vector<size_t> marker_positions;
   size_t search_pos = 0;

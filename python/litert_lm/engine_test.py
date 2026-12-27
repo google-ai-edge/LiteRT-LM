@@ -2032,6 +2032,22 @@ class EngineTest(LiteRtLmTestBase):
     ):
       self.assertIsNotNone(conversation)
 
+  def test_create_conversation_with_allow_file_paths_false(self):
+    lib = litert_lm._ffi._get_lib()
+    with mock.patch.object(
+        lib,
+        "litert_lm_conversation_config_set_allow_file_paths",
+        autospec=True,
+        side_effect=lib.litert_lm_conversation_config_set_allow_file_paths,
+    ) as mock_setter:
+      with (
+          self._create_engine() as engine,
+          engine.create_conversation(allow_file_paths=False) as conversation,
+      ):
+        self.assertIsNotNone(conversation)
+        mock_setter.assert_called_once()
+        self.assertIs(mock_setter.call_args.args[1], False)
+
   def _mock_speculative_decoding_set_mode(self):
     lib = litert_lm._ffi._get_lib()
     return mock.patch.object(

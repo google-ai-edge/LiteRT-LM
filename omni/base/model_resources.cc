@@ -25,6 +25,8 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
+#include "litert/cc/litert_macros.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "omni/base/litert_lm_runner.h"
 #include "runtime/components/model_resources.h"
 
@@ -35,10 +37,11 @@ ModelResources::ModelResources(std::shared_ptr<Environment> absl_nullable env)
 
 ModelResources& ModelResources::operator=(ModelResources&& other) noexcept {
   if (this != &other) {
-    // Destroy dependent runners and models before releasing the previous
-    // container resources and Environment.
+    // Destroy dependent runners and models before releasing shared buffers,
+    // container resources, and Environment.
     lm_runners_ = std::move(other.lm_runners_);
     models_ = std::move(other.models_);
+    shared_buffers_ = std::move(other.shared_buffers_);
     lm_resources_ = std::move(other.lm_resources_);
     env_ = std::move(other.env_);
   }
@@ -114,6 +117,31 @@ void ModelResources::SetEnvironment(
 
 std::shared_ptr<Environment> ModelResources::environment() const {
   return env_;
+}
+
+absl::Status ModelResources::SetSharedBuffer(absl::string_view key,
+                                             TensorBuffer buffer) {
+  if (key.empty()) {
+    return absl::InvalidArgumentError(
+        "Shared TensorBuffer key must not be empty.");
+  }
+  shared_buffers_.insert_or_assign(std::string(key), std::move(buffer));
+  return absl::OkStatus();
+}
+
+absl::StatusOr<TensorBuffer> ModelResources::GetSharedBuffer(
+    absl::string_view key) const {
+  auto it = shared_buffers_.find(key);
+  if (it == shared_buffers_.end()) {
+    return absl::NotFoundError(
+        absl::StrCat("Shared TensorBuffer not found for key: ", key));
+  }
+  LITERT_ASSIGN_OR_RETURN(TensorBuffer dup, it->second.Duplicate());
+  return std::move(dup);
+}
+
+bool ModelResources::HasSharedBuffer(absl::string_view key) const {
+  return shared_buffers_.contains(key);
 }
 
 }  // namespace litert::omni
