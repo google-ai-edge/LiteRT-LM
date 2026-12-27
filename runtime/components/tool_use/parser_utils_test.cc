@@ -1063,6 +1063,73 @@ true
       })json")));
 }
 
+TEST(ParserUtilsTest, ParseRegexPythonBooleansAndPreservesStringBooleans) {
+  const RE2 kToolCallRegex(R"((?s)<function=([^>]+)>(.*?)</function>)");
+  // Match Qwen4's regex, which leaves horizontal whitespace around values.
+  const RE2 kArgumentRegex(R"((?s)<parameter=([^>]+)>\n?(.*?)\n?</parameter>)");
+  nlohmann::ordered_json tools = nlohmann::ordered_json::parse(R"json([
+    {
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "include_rain": {"type": "boolean"},
+            "include_snow": {"type": "boolean"},
+            "padded_flag": {"type": "boolean"},
+            "label": {"type": "string"},
+            "raw_false": {"type": "string"}
+          }
+        }
+      }
+    }
+  ])json");
+
+  EXPECT_THAT(ParseTextAndToolCalls(
+                  R"(<tool_call>
+<function=get_weather>
+<parameter=include_rain>True</parameter>
+<parameter=include_snow>False</parameter>
+<parameter=padded_flag> True </parameter>
+<parameter=label>True</parameter>
+<parameter=raw_false>False</parameter>
+<parameter=untyped_true>True</parameter>
+<parameter=untyped_false>False</parameter>
+<parameter=upper_true>TRUE</parameter>
+<parameter=word>TrueStory</parameter>
+</function>
+</tool_call>)",
+                  /*code_fence_start=*/"<tool_call>",
+                  /*code_fence_end=*/"</tool_call>",
+                  /*syntax_type=*/SyntaxType::kRegex,
+                  {.regex_options =
+                       RegexParserOptions{.tool_call_regex = &kToolCallRegex,
+                                          .argument_regex = &kArgumentRegex,
+                                          .tools = tools}}),
+              IsOkAndHolds(nlohmann::ordered_json::parse(R"json({
+        "tool_calls": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": {
+                "include_rain": true,
+                "include_snow": false,
+                "padded_flag": true,
+                "label": "True",
+                "raw_false": "False",
+                "untyped_true": true,
+                "untyped_false": false,
+                "upper_true": "TRUE",
+                "word": "TrueStory"
+              }
+            }
+          }
+        ]
+      })json")));
+}
+
 TEST(ParserUtilsTest, ParseRegexInvalidToolCallReturnsError) {
   const RE2 kToolCallRegex(R"((?s)<function=([^>]+)>(.*?)</function>)");
   // Missing regex_options.

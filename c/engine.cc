@@ -95,7 +95,9 @@ absl::AnyInvocable<void(absl::StatusOr<litert::lm::Responses>)> CreateCallback(
                       /*finish_reason=*/nullptr,
                       /*executor_stats_json=*/nullptr,
                       kLiteRtLmStatusResourceExhausted);
-    } else if (responses->GetTaskState() == litert::lm::TaskState::kCancelled) {
+    } else if (responses->GetTaskState() == litert::lm::TaskState::kCancelled ||
+               responses->GetTaskState() ==
+                   litert::lm::TaskState::kDependentTaskCancelled) {
       EmitStreamChunk(callback, callback_data, /*text=*/nullptr,
                       /*is_final=*/true, "CANCELLED.",
                       /*finish_reason=*/nullptr,

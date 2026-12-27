@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "runtime/util/model_asset_bundle_resources.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -101,6 +102,12 @@ absl::StatusOr<absl::string_view> ModelAssetBundleResources::GetFile(
     absl::string_view filename) const {
   auto it = files_.find(filename);
   if (it != files_.end()) {
+    const uint64_t file_length = mapped_model_asset_bundle_file_->length();
+    if (it->second.offset > file_length ||
+        it->second.size > file_length - it->second.offset) {
+      return absl::OutOfRangeError(absl::StrCat(
+          "File ", filename, " extends past end of model asset bundle."));
+    }
     return absl::string_view(
         reinterpret_cast<const char*>(mapped_model_asset_bundle_file_->data()) +
             it->second.offset,

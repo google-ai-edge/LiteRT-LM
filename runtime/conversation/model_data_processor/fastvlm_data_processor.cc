@@ -15,8 +15,8 @@
 #include "runtime/conversation/model_data_processor/fastvlm_data_processor.h"
 
 #include <memory>
-#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/memory/memory.h"  // from @com_google_absl
@@ -67,8 +67,12 @@ FastVlmDataProcessor::ToInputDataVectorImpl(
       {1, config_.image_tensor_height, config_.image_tensor_width, 3}));
   return ProcessMultimodalPrompt(
       rendered_template_prompt, messages, image_preprocessor_.get(),
-      /*audio_preprocessor=*/nullptr, multi_config, image_preprocess_parameter,
-      /*visual_token_budget=*/std::nullopt, args.dry_run);
+      /*audio_preprocessor=*/nullptr, multi_config,
+      MultimodalPromptProcessingOptions{
+          .image_params = std::move(image_preprocess_parameter),
+          .dry_run = args.dry_run,
+          .file_path_access = GetFilePathAccess(),
+      });
 }
 
 }  // namespace litert::lm

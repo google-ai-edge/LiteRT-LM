@@ -29,6 +29,13 @@
 
 namespace litert::lm {
 
+// Controls whether `LoadItemData()` and `LoadMediaBytes()` may read local
+// files specified via `"path"`.
+enum class FilePathAccess {
+  kDisabled,
+  kAllowed,
+};
+
 // Loads the item data from the given JSON object to a MemoryMappedFile.
 // The expected item content is:
 // 1. Text item
@@ -58,25 +65,34 @@ namespace litert::lm {
 //  }
 //
 // Note: though we support loading image and audio data from blob, this format
-// is less efficient and less favorable.
+// is less efficient and less favorable. Loading from a filesystem `"path"` is
+// disabled by default (`FilePathAccess::kDisabled`) to prevent arbitrary file
+// reads from untrusted messages; only trusted callers should pass
+// `FilePathAccess::kAllowed`.
 //
 // `"type": "video"` items are not loaded here: they hold a list of frames that
 // model data processors with video support expand themselves (see
 // `LoadMediaBytes()` for loading one frame).
 absl::StatusOr<std::unique_ptr<MemoryMappedFile>> LoadItemData(
-    const nlohmann::ordered_json& item);
+    const nlohmann::ordered_json& item,
+    FilePathAccess file_path_access = FilePathAccess::kDisabled);
 
-// Loads the media bytes of `item` from its `"path"` (memory mapped) or
-// `"blob"` (base64 string or binary JSON value) field.
+// Loads the media bytes of `item` from its `"path"` (memory mapped, when
+// `file_path_access` is `FilePathAccess::kAllowed`) or `"blob"` (base64 string
+// or binary JSON value).
 //
 // args:
 //   item: JSON object with a `"path"` or `"blob"` field, e.g. an image or
 //     audio content item, or one frame of a `"type": "video"` item.
+//   file_path_access: Whether loading from `"path"` is permitted. Disabled by
+//     default so untrusted JSON messages cannot read arbitrary local files.
 // returns:
-//   The loaded bytes, or an InvalidArgumentError if neither field is present
-//   or the blob is not valid base64.
+//   The loaded bytes, or an InvalidArgumentError if neither field is present,
+//   `"path"` is provided when `file_path_access` is
+//   `FilePathAccess::kDisabled`, or the blob is not valid base64.
 absl::StatusOr<std::unique_ptr<MemoryMappedFile>> LoadMediaBytes(
-    const nlohmann::ordered_json& item);
+    const nlohmann::ordered_json& item,
+    FilePathAccess file_path_access = FilePathAccess::kDisabled);
 
 // Normalizes a message's "content" value into a list of multimodal parts.
 // - If "content" is a string, wraps it into [{"type": "text", "text": string}].

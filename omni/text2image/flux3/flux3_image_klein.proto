@@ -1,0 +1,62 @@
+// Copyright 2026 The ODML Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package litert.lm.proto;
+
+option java_multiple_files = true;
+
+message Flux3ImageKlein {
+  optional int32 img_size = 1;
+  optional int32 packed_ch = 2;
+  optional int32 dit_dim = 3;
+  optional int32 prompt_dim = 4;
+  repeated int32 tap_layers = 5;
+
+  optional int32 text_window = 6;
+  optional int32 pad_multiple = 7;
+  optional int32 pad_position_id = 8;
+
+  optional int32 pad_token_id = 9;
+  optional string prompt_prefix = 10;
+  repeated int32 prefix_token_ids = 11;
+  repeated int32 suffix_token_ids = 12;
+
+  optional int32 default_steps = 13;
+  optional float flow_shift = 14;
+
+  repeated int32 rope_axes_dims = 15;
+  optional float rope_theta = 16;
+  optional float image_rope_scale = 17;
+
+  optional float text_rope_theta = 18;
+
+  repeated float latent_bn_scale = 19;
+  repeated float latent_bn_shift = 20;
+
+  optional int32 num_text_encoder_shards = 21;
+  optional int32 num_txt_mode_shards = 22;
+  optional int32 num_img_mode_shards = 23;
+  optional int32 num_single_block_shards = 24;
+  repeated string text_encoder_section_names = 25;
+  repeated string txt_mode_section_names = 26;
+  repeated string img_mode_section_names = 27;
+  repeated string single_block_section_names = 28;
+  optional string dit_initial_section_name = 29;
+  optional string dit_final_section_name = 30;
+  optional string vae_decoder_section_name = 31;
+
+  optional string text_embed_table_key = 32;
+}
