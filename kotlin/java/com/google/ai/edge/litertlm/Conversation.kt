@@ -18,7 +18,6 @@ package com.google.ai.edge.litertlm
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
-import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -82,6 +81,14 @@ class Conversation(
   val isAlive: Boolean
     get() = _isAlive.get()
 
+  /**
+   * Set by [cancelProcess] and cleared when a message starts. The automatic tool calls of a message
+   * run in Kotlin between two native rounds, while the native conversation is idle and ignores a
+   * cancellation, so the message checks it before starting the next round and then ends with a
+   * [LiteRtLmCancellationException].
+   */
+  @Volatile private var cancelRequested = false
+
   private fun resolveResponseFormat(
     currentMessageJson: JsonObject,
     responseFormat: ResponseFormat?,
@@ -118,6 +125,7 @@ class Conversation(
    *   say how the turn ended.
    * @throws IllegalStateException if the conversation is not alive, if the native layer returns an
    *   invalid response, or if the tool call limit is exceeded.
+   * @throws LiteRtLmCancellationException if the message is cancelled with [cancelProcess].
    * @throws LiteRtLmJniException if an error occurs during the native call.
    */
   @JvmOverloads
@@ -138,12 +146,15 @@ class Conversation(
       )
     }
     checkIsAlive()
+    cancelRequested = false
 
     var currentMessageJson = message.toJson()
     val extraContextJsonString = extraContext.toJsonObject().toString()
     val visualTokenBudget = @OptIn(ExperimentalApi::class) ExperimentalFlags.visualTokenBudget
 
     for (i in 0..<RECURRING_TOOL_CALL_LIMIT) {
+      // Cancelled while the tools of the previous round ran; see cancelRequested.
+      if (i > 0) throwIfCancelRequested()
       val activeResponseFormat = resolveResponseFormat(currentMessageJson, responseFormat)
       // The tool choice applies to the first message only, to avoid endless recursive tool calls
       // (e.g. with ToolChoice.Required). For finer control, disable automatic tool calling.
@@ -183,7 +194,14 @@ class Conversation(
         )
       }
     }
+    // A cancellation while the tools of the last round ran wins over the tool call limit.
+    throwIfCancelRequested()
     throw toolCallLimitExceededException()
+  }
+
+  /** Throws a [LiteRtLmCancellationException] if [cancelProcess] was called during the message. */
+  private fun throwIfCancelRequested() {
+    if (cancelRequested) throw LiteRtLmCancellationException(CANCELLED_MESSAGE)
   }
 
   /**
@@ -210,6 +228,7 @@ class Conversation(
    *   say how the turn ended.
    * @throws IllegalStateException if the conversation is not alive, if the native layer returns an
    *   invalid response, or if the tool call limit is exceeded.
+   * @throws LiteRtLmCancellationException if the message is cancelled with [cancelProcess].
    * @throws LiteRtLmJniException if an error occurs during the native call.
    */
   @JvmOverloads
@@ -261,6 +280,7 @@ class Conversation(
    *   say how the turn ended.
    * @throws IllegalStateException if the conversation is not alive, if the native layer returns an
    *   invalid response, or if the tool call limit is exceeded.
+   * @throws LiteRtLmCancellationException if the message is cancelled with [cancelProcess].
    * @throws LiteRtLmJniException if an error occurs during the native call.
    */
   @JvmOverloads
@@ -330,6 +350,7 @@ class Conversation(
       )
     }
     checkIsAlive()
+    cancelRequested = false
 
     val extraContextJsonString = extraContext.toJsonObject().toString()
     val visualTokenBudget = @OptIn(ExperimentalApi::class) ExperimentalFlags.visualTokenBudget
@@ -867,6 +888,9 @@ class Conversation(
     val toolResponsesJSONArray = JsonArray()
 
     for (toolCallElement in toolCallsJSONArray) {
+      // Cancelled by an earlier tool of the batch, or while it ran: skips the remaining tools.
+      // Both sendMessage and the stream (which reports it to onError) end with it.
+      throwIfCancelRequested()
       val toolCallJSONObject = toolCallElement.asJsonObject
       if (!toolCallJSONObject.has("function")) {
         continue
@@ -902,11 +926,12 @@ class Conversation(
     // thinking settings (e.g. enable_thinking) as the original message.
     private val extraContextJsonString: String = "{}",
     private val thinkingConfig: ThinkingConfig? = null,
+    /** The tool calling rounds already run in this message. Internal for testing. */
+    private var toolCallCount: Int = 0,
   ) : LiteRtLmJni.JniMessageCallback {
 
     /** The tool calls accumulated across all streamed chunks of the current model turn. */
     private var pendingToolCalls = JsonArray()
-    private var toolCallCount = 0
 
     override fun onMessage(messageJsonString: String) {
       val messageJsonObject = JsonParser.parseString(messageJsonString).asJsonObject
@@ -935,6 +960,9 @@ class Conversation(
 
     override fun onDone(endOfTurnJson: String?) {
       if (!pendingToolCalls.isEmpty) {
+        // Cancelled between the native round that just ended and the tool calls, checked before
+        // the tool call limit; see cancelRequested.
+        if (reportIfCancelRequested()) return
         if (toolCallCount >= RECURRING_TOOL_CALL_LIMIT) {
           // The same error as in the synchronous sendMessage, as the stream's last response.
           callback.onError(toolCallLimitExceededException())
@@ -951,6 +979,8 @@ class Conversation(
                 "No tool response for the pending tool calls.",
                 StatusCode.INTERNAL,
               )
+          // Cancelled while the tools ran; see cancelRequested.
+          if (reportIfCancelRequested()) return
           val activeResponseFormat = resolveResponseFormat(localToolResponse, responseFormat)
           // If there is pending tool response message, send the message.
           LiteRtLmJni.nativeSendMessageAsync(
@@ -992,9 +1022,21 @@ class Conversation(
       }
     }
 
+    /**
+     * Ends the message with a [LiteRtLmCancellationException] if [cancelProcess] was called during
+     * it.
+     *
+     * @return Whether the message was cancelled.
+     */
+    private fun reportIfCancelRequested(): Boolean {
+      if (!cancelRequested) return false
+      callback.onError(LiteRtLmCancellationException(CANCELLED_MESSAGE))
+      return true
+    }
+
     override fun onError(statusCode: Int, message: String) {
-      if (statusCode == 1) { // StatusCode::kCancelled
-        callback.onError(CancellationException(message))
+      if (statusCode == StatusCode.CANCELLED.value) {
+        callback.onError(LiteRtLmCancellationException(message))
       } else {
         callback.onError(
           LiteRtLmJniException("Status Code: $statusCode. Message: $message", statusCode)
@@ -1004,15 +1046,27 @@ class Conversation(
   }
 
   /**
-   * Cancels any ongoing inference process.
+   * Cancels the message being answered, if any.
    *
-   * If there is no ongoing inference process, it is a no-op.
+   * The interrupted message throws a [LiteRtLmCancellationException], a
+   * [java.util.concurrent.CancellationException] whose status code is [StatusCode.CANCELLED]:
+   * [sendMessage] throws it, and a stream calls [MessageCallback.onError] with it or its [Flow]
+   * throws it. After that, the native conversation must not be reused: its later messages throw a
+   * [LiteRtLmJniException] with [StatusCode.FAILED_PRECONDITION]. [close] still works. Clone the
+   * conversation with [clone] before sending a message that may be cancelled to keep its history.
    *
-   * @throws IllegalStateException if the session is not alive.
+   * A cancellation while nothing is running does nothing, and the conversation stays usable. A
+   * cancellation that lands right before a message starts doesn't interrupt it: that message runs
+   * to its end. A cancellation between two automatic tool calling rounds, e.g. while the tools run,
+   * ends the message with a [LiteRtLmCancellationException] without sending the tool responses;
+   * do not reuse the conversation afterwards, as the model's tool call is already in its history.
+   *
+   * @throws IllegalStateException if the conversation is closed.
    */
   // b/450903294 is a pending feature request to roll the internal state back.
   fun cancelProcess() {
     checkIsAlive()
+    cancelRequested = true
     LiteRtLmJni.nativeConversationCancelProcess(handle)
   }
 
@@ -1128,6 +1182,9 @@ class Conversation(
      */
     private const val RECURRING_TOOL_CALL_LIMIT = 25
 
+    /** The message of a message cancelled between rounds, the same as the native one. */
+    private const val CANCELLED_MESSAGE = "Task cancelled"
+
     /**
      * Returns the error of a turn whose model called tools in more than [RECURRING_TOOL_CALL_LIMIT]
      * rounds. It is RESOURCE_EXHAUSTED: the turn ran out of its tool call budget. It is still an
@@ -1223,7 +1280,9 @@ interface MessageCallback {
   /**
    * Called when an error occurs during the response streaming process.
    *
-   * @param throwable The error that occurred.
+   * @param throwable The error that occurred. This will be a [LiteRtLmCancellationException] if the
+   *   message was cancelled with [Conversation.cancelProcess], and a [LiteRtLmJniException] for
+   *   errors of the native layer.
    */
   fun onError(throwable: Throwable)
 }

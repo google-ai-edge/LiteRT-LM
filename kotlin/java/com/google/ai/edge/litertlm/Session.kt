@@ -15,7 +15,6 @@
  */
 package com.google.ai.edge.litertlm
 
-import java.util.concurrent.CancellationException
 import java.util.concurrent.CountDownLatch
 import kotlin.concurrent.thread
 import kotlinx.coroutines.channels.Channel
@@ -77,8 +76,8 @@ class Session internal constructor(private val handle: Long, private val engine:
    * Closes the session and releases the native session's resources. Calling it again has no effect.
    *
    * It waits for a running blocking operation to finish. If a stream is running, it cancels the
-   * stream, whose callback then receives a [java.util.concurrent.CancellationException], and
-   * releases the native resources when the stream ends.
+   * stream, whose callback then receives a [LiteRtLmCancellationException], and releases the native
+   * resources when the stream ends.
    */
   override fun close() {
     var deleteNow = false
@@ -118,6 +117,7 @@ class Session internal constructor(private val handle: Long, private val engine:
    *
    * @param inputData An array of [InputData] to be processed by the model.
    * @throws IllegalStateException if the session is not alive or a stream is running.
+   * @throws LiteRtLmCancellationException if the prefill is cancelled with [cancelProcess].
    */
   fun runPrefill(inputData: List<InputData>) {
     withOperation { LiteRtLmJni.nativeRunPrefill(handle, inputData.toTypedArray()) }
@@ -131,6 +131,7 @@ class Session internal constructor(private val handle: Long, private val engine:
    *
    * @return The generated content as a [String].
    * @throws IllegalStateException if the session is not alive or a stream is running.
+   * @throws LiteRtLmCancellationException if the decode step is cancelled with [cancelProcess].
    */
   fun runDecode(): String = withOperation { LiteRtLmJni.nativeRunDecode(handle) }
 
@@ -156,9 +157,8 @@ class Session internal constructor(private val handle: Long, private val engine:
    *
    * The decode step starts when the flow is collected. The flow completes after the last chunk. It
    * throws an [IllegalStateException] if the session is not alive or a stream is running, a
-   * [java.util.concurrent.CancellationException] if the decode step is cancelled with
-   * [cancelProcess] or [close], and a [LiteRtLmJniException] if the stream can't be started or
-   * fails.
+   * [LiteRtLmCancellationException] if the decode step is cancelled with [cancelProcess] or
+   * [close], and a [LiteRtLmJniException] if the stream can't be started or fails.
    *
    * If the collector is cancelled before the flow completes, e.g. with `take(1)`, the decode step
    * is cancelled like with [cancelProcess], so the session can't be used anymore.
@@ -205,6 +205,7 @@ class Session internal constructor(private val handle: Long, private val engine:
    *   instead.
    * @return The generated content as a [String].
    * @throws IllegalStateException if the session is not alive or a stream is running.
+   * @throws LiteRtLmCancellationException if the generation is cancelled with [cancelProcess].
    * @throws LiteRtLmJniException if [inputData] is empty or the generation fails.
    */
   fun generateContent(inputData: List<InputData>): String = withOperation {
@@ -235,9 +236,9 @@ class Session internal constructor(private val handle: Long, private val engine:
    *
    * This handles both the prefilling and decoding steps, which start when the flow is collected.
    * The flow completes after the last chunk. It throws an [IllegalStateException] if the session is
-   * not alive or a stream is running, a [java.util.concurrent.CancellationException] if the
-   * generation is cancelled with [cancelProcess] or [close], and a [LiteRtLmJniException] if
-   * [inputData] is empty or the stream can't be started or fails.
+   * not alive or a stream is running, a [LiteRtLmCancellationException] if the generation is
+   * cancelled with [cancelProcess] or [close], and a [LiteRtLmJniException] if [inputData] is empty
+   * or the stream can't be started or fails.
    *
    * If the collector is cancelled before the flow completes, e.g. with `take(1)`, the generation is
    * cancelled like with [cancelProcess], so the session can't be used anymore.
@@ -285,8 +286,7 @@ class Session internal constructor(private val handle: Long, private val engine:
    * @return The scores of the target texts, in the order of [targets].
    * @throws IllegalArgumentException if [targets] is empty.
    * @throws IllegalStateException if the session is not alive or a stream is running.
-   * @throws java.util.concurrent.CancellationException if the scoring is cancelled with
-   *   [cancelProcess].
+   * @throws LiteRtLmCancellationException if the scoring is cancelled with [cancelProcess].
    * @throws LiteRtLmJniException if [targets] is invalid or the scoring fails.
    */
   fun runTextScoring(targets: List<String>): List<TextScore> {
@@ -318,17 +318,20 @@ class Session internal constructor(private val handle: Long, private val engine:
    * thread runs a blocking operation or while a stream is running, including from the stream's
    * callback.
    *
-   * A cancelled stream calls [ResponseCallback.onError] with a
-   * [java.util.concurrent.CancellationException]. A cancelled blocking operation returns early
-   * without an error: [runDecode] and [generateContent] return the text generated before the
-   * cancellation. [runTextScoring] is the exception: it throws a
-   * [java.util.concurrent.CancellationException], as it has no partial result. Blocking operations don't stop when their coroutine is cancelled: to cancel one
-   * with its coroutine, call this function when the coroutine is cancelled.
+   * The interrupted operation throws a [LiteRtLmCancellationException], a
+   * [java.util.concurrent.CancellationException] whose status code is [StatusCode.CANCELLED]: a
+   * blocking operation ([runPrefill], [runDecode], [generateContent], [runTextScoring]) throws it
+   * instead of returning partial output, and a stream calls [ResponseCallback.onError] with it or
+   * its [Flow] throws it. A cancellation that lands right before an operation starts doesn't
+   * interrupt it: that operation runs to its end. Blocking operations don't stop when their
+   * coroutine is cancelled: to cancel one with its coroutine, call this function when the
+   * coroutine is cancelled.
    *
-   * The session can't be used afterwards ([isAlive] is `false`), because the native session must
-   * not be reused after a cancellation: its operations throw [IllegalStateException]. Clone the
-   * session with [clone] before running an operation that may be cancelled to keep its state, and
-   * close the cancelled session. Calling it again has no effect.
+   * The session can't be used afterwards ([isAlive] is `false`), even if nothing was running,
+   * because the native session must not be reused after a cancellation: its operations throw
+   * [LiteRtLmIllegalStateException] with [StatusCode.FAILED_PRECONDITION]. [close] still works.
+   * Clone the session with [clone] before running an operation that may be cancelled to keep its
+   * state, and close the cancelled session. Calling it again has no effect.
    *
    * @throws IllegalStateException if the session is closed.
    */
@@ -500,8 +503,8 @@ class Session internal constructor(private val handle: Long, private val engine:
 
     override fun onError(statusCode: Int, message: String) {
       val throwable =
-        if (statusCode == 1) { // StatusCode::kCancelled
-          CancellationException(message)
+        if (statusCode == StatusCode.CANCELLED.value) {
+          LiteRtLmCancellationException(message)
         } else {
           LiteRtLmJniException("Status Code: $statusCode. Message: $message", statusCode)
         }
@@ -619,9 +622,8 @@ interface ResponseCallback {
   /**
    * Called when an error occurs.
    *
-   * @param throwable The error that occurred. This will be a
-   *   [java.util.concurrent.CancellationException] if the stream was cancelled normally, and a
-   *   [LiteRtLmJniException] for other errors.
+   * @param throwable The error that occurred. This will be a [LiteRtLmCancellationException] if the
+   *   stream was cancelled normally, and a [LiteRtLmJniException] for other errors.
    */
   fun onError(throwable: Throwable) {}
 }

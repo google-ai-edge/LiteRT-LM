@@ -121,10 +121,45 @@ using litert::lm::jni::ScopedGlobalRef;
 using litert::lm::jni::ScopedLocalRef;
 using litert::lm::jni::ToJavaFloatArray;
 
+// Throws a Kotlin `LiteRtLmCancellationException`, a `CancellationException`
+// with the status code `CANCELLED`, with `message`.
+void ThrowLiteRtLmCancellationException(JNIEnv* env,
+                                        const std::string& message) {
+  // On failure, each JNI call below leaves a pending exception, e.g. an
+  // OutOfMemoryError, which is thrown instead.
+  ScopedLocalRef<jclass> exception_class(
+      env, env->FindClass(
+               "com/google/ai/edge/litertlm/LiteRtLmCancellationException"));
+  if (exception_class.get() == nullptr) {
+    return;
+  }
+  jmethodID constructor = env->GetMethodID(exception_class.get(), "<init>",
+                                           "(Ljava/lang/String;)V");
+  if (constructor == nullptr) {
+    return;
+  }
+  ScopedLocalRef<jstring> j_message(env, NewStringStandardUTF(env, message));
+  if (j_message.get() == nullptr) {
+    return;
+  }
+  ScopedLocalRef<jthrowable> exception(
+      env, static_cast<jthrowable>(env->NewObject(
+               exception_class.get(), constructor, j_message.get())));
+  if (exception.get() != nullptr) {
+    env->Throw(exception.get());
+  }
+}
+
 // Throws a Kotlin `LiteRtLmJniException` with `message` and the status code
-// `code`, which the exception exposes as its `statusCode`.
+// `code`, which the exception exposes as its `statusCode`. A call interrupted
+// by CancelProcess() (`kCancelled`) throws a `LiteRtLmCancellationException`
+// instead, so that callers can keep detecting it as a `CancellationException`.
 void ThrowLiteRtLmJniException(JNIEnv* env, absl::StatusCode code,
                                const std::string& message) {
+  if (code == absl::StatusCode::kCancelled) {
+    ThrowLiteRtLmCancellationException(env, message);
+    return;
+  }
   // On failure, each JNI call below leaves a pending exception, e.g. an
   // OutOfMemoryError, which is thrown instead.
   ScopedLocalRef<jclass> exception_class(
@@ -282,7 +317,12 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateSessionStreamCallback(
         env->DeleteLocalRef(message);
         callback_ref.reset();
       } else if (responses->GetTaskState() ==
-                 litert::lm::TaskState::kCancelled) {
+                     litert::lm::TaskState::kCancelled ||
+                 responses->GetTaskState() ==
+                     litert::lm::TaskState::kDependentTaskCancelled) {
+        // kDependentTaskCancelled too: a decode stream that starts with an
+        // internal prefill task (prompt template applied in the session) ends
+        // that way when the prefill is cancelled, and must also end here.
         jstring message = NewStringStandardUTF(env, "Process cancelled.");
         env->CallVoidMethod(callback_global, on_error_mid,
                             static_cast<jint>(absl::StatusCode::kCancelled),
@@ -1694,14 +1734,7 @@ LITERTLM_JNIEXPORT jobject JNICALL JNI_METHOD(nativeRunTextScoring)(
   }
   // A cancelled scoring task ends with an OK status and no scores.
   if (responses->GetTaskState() == litert::lm::TaskState::kCancelled) {
-    ScopedLocalRef<jclass> cancellation_exception_class(
-        env, env->FindClass("java/util/concurrent/CancellationException"));
-    // On failure, FindClass leaves a pending exception, which is thrown
-    // instead.
-    if (cancellation_exception_class.get() != nullptr) {
-      env->ThrowNew(cancellation_exception_class.get(),
-                    "Text scoring was cancelled.");
-    }
+    ThrowLiteRtLmCancellationException(env, "Text scoring was cancelled.");
     return nullptr;
   }
 

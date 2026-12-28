@@ -691,3 +691,28 @@ try {
 Argument checks done before calling the native layer throw a plain
 `IllegalArgumentException` without a status code, as they report a misuse of the
 API before any LiteRT-LM operation runs.
+
+### Cancellation
+
+`cancelProcess()` interrupts the call or stream that is running on a
+`Conversation` or `Session`. The interrupted call throws a
+`LiteRtLmCancellationException`, a `java.util.concurrent.CancellationException`
+whose `statusCode` is `StatusCode.CANCELLED`: `sendMessage()` and the blocking
+`Session` calls throw it instead of returning partial output, a stream's
+`onError()` receives it, and a `Flow` throws it. Code that checks
+`is CancellationException` keeps working.
+
+The interrupted object can't be reused, but `close()` still works:
+
+-   A `Conversation`'s later messages throw a `LiteRtLmJniException` with
+    `StatusCode.FAILED_PRECONDITION`. A cancel while nothing is running does
+    nothing, and the conversation stays usable. A cancel between two automatic
+    tool calling rounds, e.g. while a tool runs, ends the message with
+    `LiteRtLmCancellationException`; do not reuse the conversation afterwards, as
+    the model's tool call is already in its history.
+-   A `Session` can't be used after any `cancelProcess()`: its later calls throw
+    a `LiteRtLmIllegalStateException` with `StatusCode.FAILED_PRECONDITION`.
+
+A cancel that lands right before a call starts doesn't interrupt it. Clone the
+conversation or session with `clone()` before a call that you may cancel, if
+you need its state afterwards.
