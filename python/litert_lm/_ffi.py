@@ -234,6 +234,10 @@ class LiteRtLmError(RuntimeError):
       calls than allowed in one call.
   *   `INTERNAL`: the runtime returned an invalid result, e.g. a null handle.
 
+  `cancel_process()` makes the call or stream that it interrupts raise this
+  error with `CANCELLED`, and later calls on that object raise it with
+  `FAILED_PRECONDITION`.
+
   Invalid Python arguments still raise `ValueError` or `TypeError`.
 
   Attributes:

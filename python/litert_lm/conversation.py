@@ -123,6 +123,11 @@ class Conversation(interfaces.AbstractConversation):
     # calls it after the local variable is garbage collected during
     # cancellation.
     self._current_callback = None
+    # Set by cancel_process() and cleared when a turn starts. Automatic tool
+    # calling runs in Python between native rounds, when the native
+    # conversation is idle and ignores a cancel, so the turn checks this
+    # between rounds.
+    self._cancel_requested = False
 
   def close(self):
     """Deletes the native conversation. Calling it again has no effect."""
@@ -177,6 +182,21 @@ class Conversation(interfaces.AbstractConversation):
         visual_token_budget=self._visual_token_budget,
     )
 
+  def _check_cancel_requested(self) -> None:
+    """Raises `CANCELLED` if cancel_process() was called during this turn.
+
+    Checked only in rounds that return tool calls, before and after each tool:
+    a cancel that arrives while the tools, `tool_event_handler` or other Python
+    code run between rounds has no native call to interrupt, so the native
+    conversation ignores it and stays usable. A round without tool calls
+    reports exactly what the native call reported.
+    """
+    if self._cancel_requested:
+      raise LiteRtLmError(
+          "The turn was cancelled by cancel_process().",
+          status_code=StatusCode.CANCELLED,
+      )
+
   def _check_tool_call_rounds(self, tool_call_rounds: int) -> None:
     """Raises if the model asks for more tool-call rounds than allowed.
 
@@ -202,6 +222,8 @@ class Conversation(interfaces.AbstractConversation):
 
     tool_content = []
     for tool_call in response_dict.get("tool_calls"):  # pyrefly: ignore[not-iterable]
+      # A cancel from an earlier tool or `approve_tool_call` skips the rest.
+      self._check_cancel_requested()
       if "function" not in tool_call:
         raise ValueError("Missing 'function' in tool_call")
       function = tool_call.get("function")
@@ -211,6 +233,7 @@ class Conversation(interfaces.AbstractConversation):
       if self.tool_event_handler:
         if not self.tool_event_handler.approve_tool_call(tool_call):
           continue
+        self._check_cancel_requested()
 
       tool = self._tools_map.get(name)
       if not tool:
@@ -221,6 +244,7 @@ class Conversation(interfaces.AbstractConversation):
         except Exception as e:  # pylint: disable=broad-exception-caught
           logging.exception("interfaces.Tool execution failed: %s", name)
           result = f"Error: {str(e)}"
+        self._check_cancel_requested()
 
       if self.tool_event_handler:
         result = self.tool_event_handler.process_tool_response(result)  # pyrefly: ignore[bad-argument-type]
@@ -468,6 +492,7 @@ class Conversation(interfaces.AbstractConversation):
         )
     if not self._ptr:
       raise _closed_error()
+    self._cancel_requested = False
     current_message = normalize_message(message)
     tool_call_rounds = 0
 
@@ -514,12 +539,13 @@ class Conversation(interfaces.AbstractConversation):
       finally:
         self._delete_optional_args(optional_args_ptr)
 
-      if self.automatic_tool_calling:
-        if "tool_calls" in response_dict:
-          self._check_tool_call_rounds(tool_call_rounds)
+      tool_responses = None
+      if self.automatic_tool_calling and "tool_calls" in response_dict:
+        self._check_cancel_requested()
+        self._check_tool_call_rounds(tool_call_rounds)
         tool_responses = self._handle_tool_calls(response_dict)
-      else:
-        tool_responses = None
+        # E.g. `approve_tool_call` cancelled and rejected the last tool.
+        self._check_cancel_requested()
       if not tool_responses:
         # The response of the last round also tells how the turn ended.
         return Message.from_json(response_dict)
@@ -558,6 +584,7 @@ class Conversation(interfaces.AbstractConversation):
         )
     if not self._ptr:
       raise _closed_error()
+    self._cancel_requested = False
     current_message = normalize_message(message)
     tool_call_rounds = 0
 
@@ -657,11 +684,9 @@ class Conversation(interfaces.AbstractConversation):
       while True:
         item = q.get()
         if isinstance(item, Exception):
-          if (
-              isinstance(item, LiteRtLmError)
-              and item.status_code == StatusCode.CANCELLED
-          ):
-            break
+          # A full context window after some output ends the stream like its
+          # end. Other errors, including CANCELLED after `cancel_process()`,
+          # are raised.
           if is_context_limit_error(item):
             if not has_received_chunk:
               raise item
@@ -713,12 +738,13 @@ class Conversation(interfaces.AbstractConversation):
             )
           break
 
-      if full_response_for_tools:
-        if "tool_calls" in full_response_for_tools:
-          self._check_tool_call_rounds(tool_call_rounds)
+      tool_responses = None
+      if full_response_for_tools and "tool_calls" in full_response_for_tools:
+        self._check_cancel_requested()
+        self._check_tool_call_rounds(tool_call_rounds)
         tool_responses = self._handle_tool_calls(full_response_for_tools)
-      else:
-        tool_responses = None
+        # E.g. `approve_tool_call` cancelled and rejected the last tool.
+        self._check_cancel_requested()
       if not tool_responses:
         # Only the last round ends the turn; the others' ends are swallowed.
         if end_of_turn is not None:
@@ -759,6 +785,7 @@ class Conversation(interfaces.AbstractConversation):
       self._lib.litert_lm_benchmark_info_delete(info_ptr)
 
   def cancel_process(self) -> None:
+    self._cancel_requested = True
     if self._ptr:
       call_checked(
           self._lib, "litert_lm_conversation_cancel_process", self._ptr

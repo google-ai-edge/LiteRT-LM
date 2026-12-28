@@ -832,6 +832,16 @@ The number of tokens in the KV Cache (prefill + decode).
 
 Cancels the current inference process.
 
+The interrupted call or stream (`send_message`, or iterating
+`send_message_stream`) raises a `LiteRtLmError` with `CANCELLED`, and
+later calls on this conversation raise one with `FAILED_PRECONDITION`;
+`close()` still works. Clone the conversation before a call you may cancel
+to keep its state. A cancel while nothing runs does nothing.
+
+With automatic tool calling, a cancel while the tools run (between native
+rounds) also makes the turn raise `CANCELLED`, but leaves the conversation
+usable, as nothing native was interrupted.
+
 <h4 id="litert_lm.AbstractConversation.clone"><code>clone</code></h4>
 
 [View source](https://github.com/google-ai-edge/LiteRT-LM/blob/main/python/litert_lm/interfaces.py)
@@ -1373,6 +1383,26 @@ tell how a turn ended (e.g. ADB conversations) don't yield it either.
 </td>
 </tr>
 
+</table>
+
+<table>
+<tr><th colspan="2">Raises</th></tr>
+
+<tr>
+<td>
+
+`LiteRtLmError`
+
+</td>
+<td>
+
+While iterating, if the turn fails, with its status code:
+`CANCELLED` if `cancel_process()` interrupts it. A turn that fills the
+context window ends without an error. Stopping the iteration early
+(e.g. `break`) doesn't raise.
+
+</td>
+</tr>
 </table>
 
 <h4 id="litert_lm.AbstractConversation.__enter__"><code>__enter__</code></h4>
@@ -2266,6 +2296,12 @@ Abstract base class for managing LiteRT-LM sessions.
 
 Cancels the ongoing inference process.
 
+The interrupted call or stream (e.g. `run_decode`, or iterating
+`run_decode_stream`) raises a `LiteRtLmError` with `CANCELLED`, and later
+calls on this session raise one with `FAILED_PRECONDITION`; `close()`
+still works. Clone the session before a call you may cancel to keep its
+state. A cancel while nothing runs does nothing.
+
 <h4 id="litert_lm.AbstractSession.clone"><code>clone</code></h4>
 
 [View source](https://github.com/google-ai-edge/LiteRT-LM/blob/main/python/litert_lm/interfaces.py)
@@ -2393,6 +2429,26 @@ An iterator yielding chunks of the generated response (Responses).
 </td>
 </tr>
 
+</table>
+
+<table>
+<tr><th colspan="2">Raises</th></tr>
+
+<tr>
+<td>
+
+`LiteRtLmError`
+
+</td>
+<td>
+
+While iterating, if decoding fails, with its status code:
+`CANCELLED` if `cancel_process()` interrupts it. Decoding that fills
+the context window ends without an error. Stopping the iteration
+early (e.g. `break`) doesn't raise.
+
+</td>
+</tr>
 </table>
 
 <h4 id="litert_lm.AbstractSession.run_prefill"><code>run_prefill</code></h4>
@@ -4128,6 +4184,16 @@ See base class.
 </code></pre>
 
 Cancels the current inference process.
+
+The interrupted call or stream (`send_message`, or iterating
+`send_message_stream`) raises a `LiteRtLmError` with `CANCELLED`, and
+later calls on this conversation raise one with `FAILED_PRECONDITION`;
+`close()` still works. Clone the conversation before a call you may cancel
+to keep its state. A cancel while nothing runs does nothing.
+
+With automatic tool calling, a cancel while the tools run (between native
+rounds) also makes the turn raise `CANCELLED`, but leaves the conversation
+usable, as nothing native was interrupted.
 
 <h4 id="litert_lm.Conversation.clone"><code>clone</code></h4>
 
@@ -6041,6 +6107,10 @@ reports. Failures detected by the Python binding itself use:
     calls than allowed in one call.
 *   `INTERNAL`: the runtime returned an invalid result, e.g. a null handle.
 
+`cancel_process()` makes the call or stream that it interrupts raise this
+error with `CANCELLED`, and later calls on that object raise it with
+`FAILED_PRECONDITION`.
+
 Invalid Python arguments still raise `ValueError` or `TypeError`.
 
 <table>
@@ -7529,6 +7599,12 @@ Inherits From: [`AbstractSession`](#litert_lm.AbstractSession)
 
 Cancels the ongoing inference process.
 
+The interrupted call or stream (e.g. `run_decode`, or iterating
+`run_decode_stream`) raises a `LiteRtLmError` with `CANCELLED`, and later
+calls on this session raise one with `FAILED_PRECONDITION`; `close()`
+still works. Clone the session before a call you may cancel to keep its
+state. A cancel while nothing runs does nothing.
+
 <h4 id="litert_lm.Session.clone"><code>clone</code></h4>
 
 [View source](https://github.com/google-ai-edge/LiteRT-LM/blob/main/python/litert_lm/session.py)
@@ -7667,6 +7743,26 @@ An iterator yielding chunks of the generated response (Responses).
 </td>
 </tr>
 
+</table>
+
+<table>
+<tr><th colspan="2">Raises</th></tr>
+
+<tr>
+<td>
+
+`LiteRtLmError`
+
+</td>
+<td>
+
+While iterating, if decoding fails, with its status code:
+`CANCELLED` if `cancel_process()` interrupts it. Decoding that fills
+the context window ends without an error. Stopping the iteration
+early (e.g. `break`) doesn't raise.
+
+</td>
+</tr>
 </table>
 
 <h4 id="litert_lm.Session.run_prefill"><code>run_prefill</code></h4>
@@ -8107,6 +8203,29 @@ thinking_token_budget
 [View source on GitHub](https://github.com/google-ai-edge/LiteRT-LM/blob/main/python/litert_lm/interfaces.py)
 
 A tool that can be executed.
+
+<table>
+<tr><th colspan="2"><h3>Note</h3></th></tr>
+
+<tr>
+<td>
+
+`Experimental`<a id="litert_lm.Tool.Experimental"></a>
+
+</td>
+<td>
+
+All tool-calling APIs in LiteRT-LM (including `Tool`,
+`ToolEventHandler`, `ToolCall`, `tool_from_function`, and the `tools` /
+`automatic_tool_calling` arguments to <a href="#litert_lm.Engine.create_conversation"><code>Engine.create_conversation</code></a>) are
+experimental and provided for convenience. They may change in the future.
+Advanced users may disable this feature (for example, by setting
+`automatic_tool_calling=False`, omitting `tools`, or using `Session`
+directly) and handle tool calling in application code.
+
+</td>
+</tr>
+</table>
 
 ### Methods
 

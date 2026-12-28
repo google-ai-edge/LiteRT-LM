@@ -155,10 +155,9 @@ class Session(interfaces.AbstractSession):
     while True:
       item = q.get()
       if isinstance(item, Exception):
-        if (
-            isinstance(item, LiteRtLmError)
-            and item.status_code == StatusCode.CANCELLED
-        ) or is_context_limit_error(item):
+        # A full context window ends the stream like its end. Other errors,
+        # including CANCELLED after `cancel_process()`, are raised.
+        if is_context_limit_error(item):
           break
         raise item
       chunk, is_final = item

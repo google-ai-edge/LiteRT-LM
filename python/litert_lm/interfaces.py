@@ -861,6 +861,12 @@ class AbstractConversation(abc.ABC):
         automatic tool calling, only the last tool-call round yields one. A
         cancelled or failed turn has no such element. Conversations that can't
         tell how a turn ended (e.g. ADB conversations) don't yield it either.
+
+    Raises:
+        LiteRtLmError: While iterating, if the turn fails, with its status code:
+          `CANCELLED` if `cancel_process()` interrupts it. A turn that fills the
+          context window ends without an error. Stopping the iteration early
+          (e.g. `break`) doesn't raise.
     """
 
   def send_message_async(
@@ -951,7 +957,18 @@ class AbstractConversation(abc.ABC):
     """Returns the benchmark info of the conversation."""
 
   def cancel_process(self) -> None:
-    """Cancels the current inference process."""
+    """Cancels the current inference process.
+
+    The interrupted call or stream (`send_message`, or iterating
+    `send_message_stream`) raises a `LiteRtLmError` with `CANCELLED`, and
+    later calls on this conversation raise one with `FAILED_PRECONDITION`;
+    `close()` still works. Clone the conversation before a call you may cancel
+    to keep its state. A cancel while nothing runs does nothing.
+
+    With automatic tool calling, a cancel while the tools run (between native
+    rounds) also makes the turn raise `CANCELLED`, but leaves the conversation
+    usable, as nothing native was interrupted.
+    """
 
   def get_debug_artifacts(self) -> DebugArtifacts | None:
     """Retrieves intermediate tensor dumps and execution trace logs.
@@ -1234,6 +1251,12 @@ class AbstractSession(abc.ABC):
 
     Returns:
         An iterator yielding chunks of the generated response (Responses).
+
+    Raises:
+        LiteRtLmError: While iterating, if decoding fails, with its status code:
+          `CANCELLED` if `cancel_process()` interrupts it. Decoding that fills
+          the context window ends without an error. Stopping the iteration
+          early (e.g. `break`) doesn't raise.
     """
 
   def run_decode_async(self) -> collections.abc.Iterator[Responses]:
@@ -1275,7 +1298,14 @@ class AbstractSession(abc.ABC):
 
   @abc.abstractmethod
   def cancel_process(self) -> None:
-    """Cancels the ongoing inference process."""
+    """Cancels the ongoing inference process.
+
+    The interrupted call or stream (e.g. `run_decode`, or iterating
+    `run_decode_stream`) raises a `LiteRtLmError` with `CANCELLED`, and later
+    calls on this session raise one with `FAILED_PRECONDITION`; `close()`
+    still works. Clone the session before a call you may cancel to keep its
+    state. A cancel while nothing runs does nothing.
+    """
 
   def get_debug_artifacts(self) -> DebugArtifacts | None:
     """Retrieves intermediate tensor dumps and execution trace logs.
