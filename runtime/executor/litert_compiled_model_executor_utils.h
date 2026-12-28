@@ -344,10 +344,17 @@ absl::StatusOr<::litert::TensorBuffer> CreateFP16OutputBuffer(
 
 // Builds the model resources from the model_path for compiled model only.
 // Supports .task and .litertlm formats.
+//
+// `read_only_model_file` is for a caller whose models LiteRT only writes to
+// through MakeModelBufferWritable and whose weights are copied out of the file
+// (a GPU engine), or that only reads the file. On Windows the .litertlm file
+// is then mapped read-only: Windows charges a copy-on-write view its whole
+// size against the commit limit when it is mapped. Other platforms ignore it.
 absl::StatusOr<std::unique_ptr<ModelResources>>
 BuildLiteRtCompiledModelResources(const ModelAssets& model_assets,
                                   bool enable_file_backed_model_loading = false,
-                                  bool enable_file_backed_for_aot_npu = false);
+                                  bool enable_file_backed_for_aot_npu = false,
+                                  bool read_only_model_file = false);
 
 // Computes token embeddings using the given lookup managers.
 absl::Status GenericComputeTokenEmbeddings(

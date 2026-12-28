@@ -178,8 +178,12 @@ GenericDataProcessor::ToInputDataVectorImpl(
   return ProcessMultimodalPrompt(
       rendered_template_prompt, messages, image_preprocessor_.get(),
       audio_preprocessor_.get(), config_.multimodal->processing_config,
-      config_.multimodal->image_preprocess_parameter, args.visual_token_budget,
-      args.dry_run);
+      MultimodalPromptProcessingOptions{
+          .image_params = config_.multimodal->image_preprocess_parameter,
+          .visual_token_budget = args.visual_token_budget,
+          .dry_run = args.dry_run,
+          .file_path_access = GetFilePathAccess(),
+      });
 }
 
 absl::StatusOr<Message> GenericDataProcessor::ToMessageImpl(

@@ -443,6 +443,10 @@ absl::StatusOr<std::unique_ptr<Engine>> EngineAdvancedImpl::Create(
       engine_settings.GetMainExecutorSettings().GetAdvancedSettings();
   const bool is_npu =
       engine_settings.GetMainExecutorSettings().GetBackend() == Backend::NPU;
+  // The weights of a GPU model are copied to the GPU, and LiteRT writes to the
+  // model only through MakeModelBufferWritable.
+  const bool is_gpu =
+      engine_settings.GetMainExecutorSettings().GetBackend() == Backend::GPU;
   // Magic-number replacement mutates the model flatbuffer in place.
   const bool enable_file_backed_model_loading =
       is_npu && advanced_settings &&
@@ -465,7 +469,8 @@ absl::StatusOr<std::unique_ptr<Engine>> EngineAdvancedImpl::Create(
     ABSL_ASSIGN_OR_RETURN(model_resources,
                           BuildLiteRtCompiledModelResources(
                               model_assets, enable_file_backed_model_loading,
-                              /*enable_file_backed_for_aot_npu=*/is_npu));
+                              /*enable_file_backed_for_aot_npu=*/is_npu,
+                              /*read_only_model_file=*/is_gpu));
   }
   if (benchmark_info.has_value()) {
     ABSL_RETURN_IF_ERROR(benchmark_info->TimeInitPhaseEnd(

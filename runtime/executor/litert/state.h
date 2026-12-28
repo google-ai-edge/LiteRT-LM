@@ -171,6 +171,20 @@ class LitertState : public StateInterface {
   absl::StatusOr<TensorBuffer> GetCurrentBuffer(
       absl::string_view tensor_name) const;
 
+  // Returns true if any state buffer has a dynamic dimension that must be
+  // synchronized or resized on the compiled model.
+  bool HasDynamicShapes() const {
+    for (const auto& [_, state_buffer] : bank_1_state_buffers_) {
+      if (state_buffer.dynamic_dim.has_value()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Returns the active input bank slot (0 for bank 1, 1 for bank 2).
+  int ActiveInputBankIndex() const { return bank_1_is_input_ ? 0 : 1; }
+
  private:
   struct StateBuffer {
     TensorBuffer buffer;

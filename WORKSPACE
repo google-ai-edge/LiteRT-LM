@@ -564,6 +564,8 @@ http_archive(
     patch_cmds = [
         # @dawn//:webgpu_dawn in LiteRT's dawn.BUILD is headers-only; wire in LiteRT-LM's prebuilt Dawn shared library.
         "sed -i -e 's|\"\\:dawn_native\",|\":dawn_native\", \"@//runtime/components:webgpu_dawn_shared_lib\",|g' third_party/dawn/dawn.BUILD",
+        # TODO: Remove once LiteRT drops internal Swift aspect_hints from tensor/runners/ml_drift/BUILD.
+        "sed -i.bak -e '/tools\\/build_defs\\/swift:no_module/d' tensor/runners/ml_drift/BUILD && rm -f tensor/runners/ml_drift/BUILD.bak",
     ],
     repo_mapping = {
         "@com_github_nlohmann_json": "@nlohmann_json",
@@ -592,6 +594,25 @@ http_archive(
         "https://storage.googleapis.com/mirror.tensorflow.org/github.com/ggml-org/llama.cpp/archive/b1b770d90d94cad9e9ea5b993bdbc383a522fb28.tar.gz",
         "https://github.com/ggml-org/llama.cpp/archive/b1b770d90d94cad9e9ea5b993bdbc383a522fb28.tar.gz",
     ],
+)
+
+# Perfetto (tracing support used by LiteRT Tensor API safetensor loader). Same version that LiteRT uses.
+# Inlined instead of loading @litert//third_party/perfetto:workspace.bzl because its patch path omits Label(...).
+http_archive(
+    name = "perfetto",
+    patch_args = ["-p1"],
+    patches = ["@litert//:PATCH.perfetto"],
+    sha256 = "b25023f3281165a1a7d7cde9f3ed2dfcfce022ffd727e77f6589951e0ba6af9a",
+    strip_prefix = "perfetto-53.0",
+    urls = ["https://github.com/google/perfetto/archive/refs/tags/v53.0.tar.gz"],
+)
+
+http_archive(
+    name = "perfetto_cfg",
+    build_file_content = 'exports_files(["perfetto_cfg.bzl"])',
+    sha256 = "b25023f3281165a1a7d7cde9f3ed2dfcfce022ffd727e77f6589951e0ba6af9a",
+    strip_prefix = "perfetto-53.0/bazel/standalone",
+    urls = ["https://github.com/google/perfetto/archive/refs/tags/v53.0.tar.gz"],
 )
 
 http_archive(

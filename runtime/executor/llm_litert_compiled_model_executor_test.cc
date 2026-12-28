@@ -15,6 +15,7 @@
 #include "runtime/executor/llm_litert_compiled_model_executor.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>

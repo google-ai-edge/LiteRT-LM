@@ -154,12 +154,18 @@ BuildModelResourcesFromTaskFormat(const ModelAssets& model_assets) {
 absl::StatusOr<std::unique_ptr<ModelResources>>
 BuildModelResourcesFromLitertLmFormat(const ModelAssets& model_assets,
                                       bool enable_file_backed_model_loading,
-                                      bool enable_file_backed_for_aot_npu) {
+                                      bool enable_file_backed_for_aot_npu,
+                                      bool read_only_model_file) {
   std::unique_ptr<LitertLmLoader> loader;
-  // The NVIDIA weight store on Windows recovers file offsets from one
-  // zero-offset view of the model, so map the whole file once on NPU.
+  // On Windows the whole file is mapped once, read-only, for two callers:
+  // - NPU: the NVIDIA weight store recovers file offsets from one zero-offset
+  //   view of the model.
+  // - A caller that asks for a read-only model file: the views that
+  //   LitertLmLoader maps section by section are copy-on-write, and Windows
+  //   charges each of them its whole size.
 #if defined(_WIN32)
-  const bool map_whole_file = enable_file_backed_for_aot_npu;
+  const bool map_whole_file =
+      enable_file_backed_for_aot_npu || read_only_model_file;
 #else
   const bool map_whole_file = false;
 #endif
@@ -177,8 +183,15 @@ BuildModelResourcesFromLitertLmFormat(const ModelAssets& model_assets,
   } else if (map_whole_file) {
     ABSL_ASSIGN_OR_RETURN(auto scoped_file,
                           model_assets.GetOrCreateScopedFile());
-    ABSL_ASSIGN_OR_RETURN(std::shared_ptr<MemoryMappedFile> whole_file,
-                          MemoryMappedFile::Create(scoped_file->file()));
+    // The view is read-only. Windows charges a copy-on-write view its whole
+    // size against the commit limit when it is mapped, and this view has the
+    // size of the model file. LiteRT makes the ranges of a model that it
+    // writes to copy-on-write (MakeModelBufferWritable).
+    ABSL_ASSIGN_OR_RETURN(
+        std::shared_ptr<MemoryMappedFile> whole_file,
+        MemoryMappedFile::Create(scoped_file->file(), /*offset=*/0,
+                                 /*length=*/0, /*key=*/"",
+                                 MemoryMappedFile::Access::kRead));
     ABSL_ASSIGN_OR_RETURN(
         loader,
         LitertLmLoader::Create(std::move(whole_file), std::move(scoped_file)));
@@ -1202,7 +1215,8 @@ absl::Status FillParallelDrafterAttentionMask(
 absl::StatusOr<std::unique_ptr<ModelResources>>
 BuildLiteRtCompiledModelResources(const ModelAssets& model_assets,
                                   bool enable_file_backed_model_loading,
-                                  bool enable_file_backed_for_aot_npu) {
+                                  bool enable_file_backed_for_aot_npu,
+                                  bool read_only_model_file) {
   ABSL_ASSIGN_OR_RETURN(auto format, GetFileFormat(model_assets));
   switch (format) {
     case FileFormat::TASK:
@@ -1210,7 +1224,7 @@ BuildLiteRtCompiledModelResources(const ModelAssets& model_assets,
     case FileFormat::LITERT_LM:
       return BuildModelResourcesFromLitertLmFormat(
           model_assets, enable_file_backed_model_loading,
-          enable_file_backed_for_aot_npu);
+          enable_file_backed_for_aot_npu, read_only_model_file);
     default:
       return absl::InvalidArgumentError("Unsupported file format.");
   }
@@ -1891,6 +1905,10 @@ absl::Status InitializeEmbeddingLookups(
     ABSL_ASSIGN_OR_RETURN(auto external_weights,
                           GetExternalWeightResources(
                               resources, proto::LlmMetadata::TF_LITE_EMBEDDER));
+    // The serialized embedder, where the resources have it: it tells the text
+    // embedding lookup which of the external weights is its table.
+    const absl::StatusOr<absl::string_view> text_embedder_buffer =
+        resources.GetTFLiteModelBuffer(proto::LlmMetadata::TF_LITE_EMBEDDER);
     ABSL_ASSIGN_OR_RETURN(
         embedding_lookup,
         EmbeddingLookupManager::Create(
@@ -1901,7 +1919,9 @@ absl::Status InitializeEmbeddingLookups(
             std::move(external_weights.sections),
             resources.GetWeightInMemoryMap(
                 proto::LlmMetadata::TF_LITE_EMBEDDER),
-            std::move(end_of_multi_modal_external_weights)));
+            std::move(end_of_multi_modal_external_weights),
+            text_embedder_buffer.ok() ? *text_embedder_buffer
+                                      : absl::string_view()));
   }
 
   // Create per layer embedding lookups from the resources.
@@ -1914,6 +1934,9 @@ absl::Status InitializeEmbeddingLookups(
         auto external_weights,
         GetExternalWeightResources(
             resources, proto::LlmMetadata::TF_LITE_PER_LAYER_EMBEDDER));
+    const absl::StatusOr<absl::string_view> per_layer_embedder_buffer =
+        resources.GetTFLiteModelBuffer(
+            proto::LlmMetadata::TF_LITE_PER_LAYER_EMBEDDER);
     ABSL_ASSIGN_OR_RETURN(
         per_layer_embedding_lookup,
         EmbeddingLookupManager::Create(
@@ -1923,7 +1946,9 @@ absl::Status InitializeEmbeddingLookups(
             std::move(external_weights.scoped_file),
             std::move(external_weights.sections),
             resources.GetWeightInMemoryMap(
-                proto::LlmMetadata::TF_LITE_PER_LAYER_EMBEDDER)));
+                proto::LlmMetadata::TF_LITE_PER_LAYER_EMBEDDER),
+            per_layer_embedder_buffer.ok() ? *per_layer_embedder_buffer
+                                           : absl::string_view()));
   }
 
   return absl::OkStatus();

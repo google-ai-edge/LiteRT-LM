@@ -57,13 +57,15 @@ EmbeddingLookupManager::Create(
     const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
         weight_in_memory_map,
     absl::flat_hash_map<int, EndOfMultiModalEmbedding::ExternalWeightConfig>
-        end_of_multi_modal_external_weights) {
+        end_of_multi_modal_external_weights,
+    absl::string_view text_embedding_model_buffer) {
   auto embedding_lookup_manager = std::make_unique<EmbeddingLookupManager>();
   ABSL_RETURN_IF_ERROR(embedding_lookup_manager->Initialize(
       env, text_embedding_model, end_of_multi_modal_embedding_models,
       fully_supports_multi_modal, std::move(signature_key),
       std::move(external_weight_file), std::move(external_weight_sections),
-      weight_in_memory_map, std::move(end_of_multi_modal_external_weights)));
+      weight_in_memory_map, std::move(end_of_multi_modal_external_weights),
+      text_embedding_model_buffer));
   return std::move(embedding_lookup_manager);
 }
 
@@ -75,13 +77,16 @@ EmbeddingLookupManager::Create(
     std::optional<ScopedFile> external_weight_file,
     litert::Options::ScopedWeightSectionMap external_weight_sections,
     const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
-        weight_in_memory_map) {
+        weight_in_memory_map,
+    absl::string_view text_embedding_model_buffer) {
   absl::flat_hash_map<int, const litert::Model*>
       end_of_multi_modal_embedding_models;
   return Create(env, text_embedding_model, end_of_multi_modal_embedding_models,
                 fully_supports_multi_modal, std::move(signature_key),
                 std::move(external_weight_file),
-                std::move(external_weight_sections), weight_in_memory_map);
+                std::move(external_weight_sections), weight_in_memory_map,
+                /*end_of_multi_modal_external_weights=*/{},
+                text_embedding_model_buffer);
 }
 
 absl::StatusOr<std::unique_ptr<EmbeddingLookupManager>>
@@ -324,7 +329,8 @@ absl::Status EmbeddingLookupManager::Initialize(
     const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
         weight_in_memory_map,
     absl::flat_hash_map<int, EndOfMultiModalEmbedding::ExternalWeightConfig>
-        end_of_multi_modal_external_weights) {
+        end_of_multi_modal_external_weights,
+    absl::string_view text_embedding_model_buffer) {
   if (!fully_supports_multi_modal &&
       !end_of_multi_modal_embedding_models.empty()) {
     return absl::InvalidArgumentError(
@@ -337,7 +343,7 @@ absl::Status EmbeddingLookupManager::Initialize(
       EmbeddingLookupText::Create(
           env, std::move(text_embedding_model), std::move(signature_key),
           std::move(external_weight_file), std::move(external_weight_sections),
-          weight_in_memory_map));
+          weight_in_memory_map, text_embedding_model_buffer));
   for (const auto& [special_token, embedding_model] :
        end_of_multi_modal_embedding_models) {
     EndOfMultiModalEmbedding::ExternalWeightConfig external_weights;
