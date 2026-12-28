@@ -1507,7 +1507,16 @@ absl::Status ThreadedExecutionManager::AddTextScoringTask(
     callback = [](absl::StatusOr<Responses> responses) {};
   }
 
-  auto task = [this, task_id, target_text,
+  // Copy the targets: the task can still run after this function's caller has
+  // returned (for example after a timed-out wait), so it must not borrow the
+  // caller's strings.
+  std::vector<std::string> target_text_str;
+  target_text_str.reserve(target_text.size());
+  for (const auto& text : target_text) {
+    target_text_str.push_back(std::string(text));
+  }
+
+  auto task = [this, task_id, target_text_str = std::move(target_text_str),
                store_token_lengths]() mutable -> void {
     auto task_info = StartTask(task_id);
     if (!task_info.ok()) {
@@ -1561,8 +1570,10 @@ absl::Status ThreadedExecutionManager::AddTextScoringTask(
     // the sampler or the sampler parameters? For now, hardcode it to 1.0f for
     // testing.
     auto temperature = 1.0f;
+    std::vector<absl::string_view> target_text_views(target_text_str.begin(),
+                                                     target_text_str.end());
     auto responses = Tasks::Score(
-        *llm_executor.value(), *tokenizer_, target_text, temperature,
+        *llm_executor.value(), *tokenizer_, target_text_views, temperature,
         std::move(decoded_ids_buffer.Value()), store_token_lengths);
 
     if (cancelled != nullptr && cancelled->load()) {

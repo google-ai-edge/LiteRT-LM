@@ -146,9 +146,10 @@ absl::StatusOr<std::vector<InputData>> Qwen4VideoInputExpander::ExpandVideo(
     });
   }
 
-  ABSL_ASSIGN_OR_RETURN(
-      std::vector<InputImage> images,
-      PreprocessVideoFrames(*image_preprocessor_, frames, frame_params));
+  ABSL_ASSIGN_OR_RETURN(std::vector<InputImage> images,
+                        PreprocessVideoFrames(*image_preprocessor_, frames,
+                                              frame_params,
+                                              context.file_path_access));
 
   std::vector<InputData> inputs;
   inputs.reserve((images.size() + 1) / 2 * 3);
@@ -257,6 +258,7 @@ Qwen4DataProcessor::ToInputDataVectorImpl(
               .visual_token_budget = args.visual_token_budget,
               .dry_run = args.dry_run,
               .video_expander = &video_expander,
+              .file_path_access = GetFilePathAccess(),
           }));
   if (config_.temporal_patch_size == 2) {
     ABSL_RETURN_IF_ERROR(AddRepeatedTemporalFrame(input_data));

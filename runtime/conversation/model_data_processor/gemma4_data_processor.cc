@@ -189,8 +189,13 @@ Gemma4DataProcessor::ToInputDataVectorImpl(
       });
   return ProcessMultimodalPrompt(
       rendered_template_prompt, messages, image_preprocessor_.get(),
-      audio_preprocessor_.get(), multi_config, image_preprocess_parameter,
-      args.visual_token_budget, args.dry_run);
+      audio_preprocessor_.get(), multi_config,
+      MultimodalPromptProcessingOptions{
+          .image_params = std::move(image_preprocess_parameter),
+          .visual_token_budget = args.visual_token_budget,
+          .dry_run = args.dry_run,
+          .file_path_access = GetFilePathAccess(),
+      });
 }
 
 absl::StatusOr<Message> Gemma4DataProcessor::ToMessageImpl(

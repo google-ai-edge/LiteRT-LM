@@ -15,9 +15,12 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LM_OMNI_TEXT2IMAGE_IO_TYPES_H_
 #define THIRD_PARTY_ODML_LITERT_LM_OMNI_TEXT2IMAGE_IO_TYPES_H_
 
+#include <memory>
+#include <optional>
 #include <vector>
 
 #include "omni/base/io_types.h"
+#include "omni/text2image/stage_dump.h"
 
 namespace litert::omni::text2image {
 
@@ -26,6 +29,8 @@ namespace litert::omni::text2image {
 struct DenoisedLatents {
   ImageGenInputMetadata metadata;
   std::vector<float> packed_latents;
+  std::optional<ImageGenTiming> timing;
+  std::shared_ptr<StageDumpContext> stage_dump;
 };
 
 }  // namespace litert::omni::text2image
