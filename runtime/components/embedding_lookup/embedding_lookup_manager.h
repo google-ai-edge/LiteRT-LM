@@ -25,6 +25,7 @@
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
@@ -57,6 +58,12 @@ class EmbeddingLookupManager {
   // a file, the external_weight_file and external_weight_sections must be
   // provided.
   //
+  // text_embedding_model_buffer is the serialized model (the flatbuffer) that
+  // text_embedding_model was created from, when the caller has it: it is read
+  // during Create() only, and lets a text embedder whose table is among the
+  // model's external weights use its native lookup (see
+  // EmbeddingLookupText::Create).
+  //
   // To construct with an already compiled litert::CompiledModel rather than a
   // litert::Model (such as when using a streaming loader), create an
   // EmbeddingLookupText object with the compiled model and pass it to the
@@ -73,7 +80,8 @@ class EmbeddingLookupManager {
       const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
           weight_in_memory_map = nullptr,
       absl::flat_hash_map<int, EndOfMultiModalEmbedding::ExternalWeightConfig>
-          end_of_multi_modal_external_weights = {});
+          end_of_multi_modal_external_weights = {},
+      absl::string_view text_embedding_model_buffer = {});
 
   static absl::StatusOr<std::unique_ptr<EmbeddingLookupManager>> Create(
       litert::Environment& env,
@@ -83,7 +91,8 @@ class EmbeddingLookupManager {
       std::optional<ScopedFile> external_weight_file = std::nullopt,
       litert::Options::ScopedWeightSectionMap external_weight_sections = {},
       const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
-          weight_in_memory_map = nullptr);
+          weight_in_memory_map = nullptr,
+      absl::string_view text_embedding_model_buffer = {});
 
   static absl::StatusOr<std::unique_ptr<EmbeddingLookupManager>> Create(
       litert::Environment& env,
@@ -169,7 +178,8 @@ class EmbeddingLookupManager {
       const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
           weight_in_memory_map = nullptr,
       absl::flat_hash_map<int, EndOfMultiModalEmbedding::ExternalWeightConfig>
-          end_of_multi_modal_external_weights = {});
+          end_of_multi_modal_external_weights = {},
+      absl::string_view text_embedding_model_buffer = {});
 
   absl::Status Initialize(
       litert::Environment& env,

@@ -1544,13 +1544,6 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::PrepareAttentionMasks(
 
 absl::Status LlmLiteRtCompiledModelExecutorBase::BindTensorsAndRunDecode(
     TensorBuffer* output_logits) {
-  absl::flat_hash_map<absl::string_view, TensorBuffer> decode_input_buffers;
-  for (const auto& [input_name, input_buffer] : decode_input_buffers_) {
-    LITERT_ASSIGN_OR_RETURN(auto input_buffer_dup, input_buffer.Duplicate());
-    decode_input_buffers.insert_or_assign(input_name,
-                                          std::move(input_buffer_dup));
-  }
-
   int output_heads = 1;
   if (llm_context_->runtime_config().output_heads.has_value()) {
     output_heads = llm_context_->runtime_config().output_heads.value();
@@ -1561,6 +1554,183 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::BindTensorsAndRunDecode(
 
   auto* litert_state = dynamic_cast<LitertState*>(active_state);
   RET_CHECK(litert_state != nullptr);
+
+  bool has_active_lora = false;
+
+  const auto logits_it = decode_output_buffers_.find(signatures_.output_logits);
+  const bool uses_default_logits =
+      output_logits == nullptr ||
+      (logits_it != decode_output_buffers_.end() &&
+       output_logits->Get() == logits_it->second.Get());
+  const bool can_use_cached_plan =
+      output_heads == 1 && !has_active_lora && !pre_graph_run_callback_ &&
+      !post_graph_run_callback_ && !run_options_factory_ &&
+      uses_default_logits && !litert_state->HasDynamicShapes();
+
+  if (can_use_cached_plan) {
+    auto handles_match = [](const auto& map, const auto& saved) -> bool {
+      if (map.size() != saved.size()) return false;
+      for (const auto& [name, ptr] : saved) {
+        auto it = map.find(name);
+        if (it == map.end() || it->second.Get() != ptr) return false;
+      }
+      return true;
+    };
+    if (!cached_decode_plan_.has_value() ||
+        cached_decode_plan_->state != litert_state ||
+        !handles_match(decode_input_buffers_,
+                       cached_decode_plan_->input_handles) ||
+        !handles_match(decode_output_buffers_,
+                       cached_decode_plan_->output_handles)) {
+      cached_decode_plan_.reset();
+      // A state whose plan could not be built stays on the generic path below
+      // until the next `InvalidateCachedDecodePlan()`, instead of rebuilding
+      // (and failing) the plan on every decode step.
+      if (decode_plan_unsupported_state_ != litert_state) {
+        auto sig_idx =
+            compiled_model_->GetSignatureIndex(kDecodeSignatureRunner);
+        if (sig_idx.HasValue()) {
+          CachedDecodePlan plan;
+          plan.state = litert_state;
+          plan.signature_index = *sig_idx;
+          plan.input_handles.reserve(decode_input_buffers_.size());
+          for (const auto& [name, buf] : decode_input_buffers_) {
+            plan.input_handles.emplace_back(name, buf.Get());
+          }
+          plan.output_handles.reserve(decode_output_buffers_.size());
+          for (const auto& [name, buf] : decode_output_buffers_) {
+            plan.output_handles.emplace_back(name, buf.Get());
+          }
+          cached_decode_plan_ = std::move(plan);
+        } else {
+          decode_plan_unsupported_state_ = litert_state;
+        }
+      }
+    }
+
+    if (cached_decode_plan_.has_value()) {
+      const int bank = litert_state->ActiveInputBankIndex();
+      if (!cached_decode_plan_->populated[bank]) {
+        ++cached_decode_plan_build_count_;
+        absl::flat_hash_map<absl::string_view, TensorBuffer>
+            decode_input_buffers;
+        for (const auto& [input_name, input_buffer] : decode_input_buffers_) {
+          LITERT_ASSIGN_OR_RETURN(auto input_buffer_dup,
+                                  input_buffer.Duplicate());
+          decode_input_buffers.insert_or_assign(input_name,
+                                                std::move(input_buffer_dup));
+        }
+        absl::flat_hash_map<absl::string_view, TensorBuffer>
+            decode_output_buffers;
+        for (const auto& [output_name, output_buffer] :
+             decode_output_buffers_) {
+          auto output_buffer_dup = output_buffer.Duplicate();
+          RET_CHECK(output_buffer_dup) << "Failed to duplicate output buffer.";
+          decode_output_buffers.insert_or_assign(output_name,
+                                                 std::move(*output_buffer_dup));
+        }
+        LITERT_ASSIGN_OR_RETURN(
+            auto state_buffers,
+            litert_state->GetStateBuffers(*compiled_model_,
+                                          kDecodeSignatureRunner));
+        for (auto& [name, buffer] : state_buffers.input_buffers) {
+          decode_input_buffers.insert_or_assign(name, std::move(buffer));
+        }
+        for (auto& [name, buffer] : state_buffers.output_buffers) {
+          decode_output_buffers.insert_or_assign(name, std::move(buffer));
+        }
+        ABSL_RETURN_IF_ERROR(
+            BindZeroLoRABuffers(kDecodeSignatureRunner, decode_input_buffers));
+
+        auto input_names =
+            compiled_model_->GetSignatureInputNames(kDecodeSignatureRunner);
+        auto output_names =
+            compiled_model_->GetSignatureOutputNames(kDecodeSignatureRunner);
+        if (input_names.HasValue() && output_names.HasValue()) {
+          std::vector<TensorBuffer> ordered_inputs;
+          ordered_inputs.reserve(input_names->size());
+          bool all_found = true;
+          for (absl::string_view name : *input_names) {
+            auto it = decode_input_buffers.find(name);
+            // A buffer that an earlier position took is a name that the
+            // signature repeats: there is only one buffer for it.
+            if (it == decode_input_buffers.end() || !it->second) {
+              all_found = false;
+              break;
+            }
+            ordered_inputs.push_back(std::move(it->second));
+          }
+          std::vector<TensorBuffer> ordered_outputs;
+          if (all_found) {
+            ordered_outputs.reserve(output_names->size());
+            for (absl::string_view name : *output_names) {
+              auto it = decode_output_buffers.find(name);
+              // As above: a signature may repeat an output name.
+              if (it == decode_output_buffers.end() || !it->second) {
+                all_found = false;
+                break;
+              }
+              ordered_outputs.push_back(std::move(it->second));
+            }
+          }
+          if (all_found) {
+            cached_decode_plan_->inputs[bank] = std::move(ordered_inputs);
+            cached_decode_plan_->outputs[bank] = std::move(ordered_outputs);
+            cached_decode_plan_->populated[bank] = true;
+          } else {
+            // A signature tensor that nothing binds, e.g. the KV cache inputs
+            // that `LitertState::AllocationPolicy::kGpuOptimizedInplace` leaves
+            // to the GPU delegate, or a name that the signature repeats. This
+            // depends on the signature and on the state's allocation policy
+            // only, so it holds for both banks. The partly emptied maps above
+            // are local to this block: the generic path below builds its own.
+            cached_decode_plan_.reset();
+            decode_plan_unsupported_state_ = litert_state;
+          }
+        } else {
+          cached_decode_plan_.reset();
+          decode_plan_unsupported_state_ = litert_state;
+        }
+      }
+
+      if (cached_decode_plan_.has_value() &&
+          cached_decode_plan_->populated[bank]) {
+        for (auto& output_buf : cached_decode_plan_->outputs[bank]) {
+          if (output_buf.HasEvent()) {
+            output_buf.ClearEvent();
+          }
+        }
+        bool async = true;
+        // Keep in sync with `GetRunOptions()`: it only fills in options on
+        // Apple platforms (Metal residency set). Elsewhere it returns empty
+        // options, so none are passed, which makes LiteRT use the compile-time
+        // options and saves creating an options object per token. If
+        // `GetRunOptions()` starts setting options on another platform, pass
+        // them here as well.
+#if defined(__APPLE__)
+        litert::Options run_options = GetRunOptions();
+        LITERT_RETURN_IF_ERROR(compiled_model_->RunAsync(
+            cached_decode_plan_->signature_index,
+            cached_decode_plan_->inputs[bank],
+            cached_decode_plan_->outputs[bank], async, &run_options));
+#else
+        LITERT_RETURN_IF_ERROR(compiled_model_->RunAsync(
+            cached_decode_plan_->signature_index,
+            cached_decode_plan_->inputs[bank],
+            cached_decode_plan_->outputs[bank], async));
+#endif
+        litert_state->CommitRun();
+        return absl::OkStatus();
+      }
+    }
+  }
+
+  absl::flat_hash_map<absl::string_view, TensorBuffer> decode_input_buffers;
+  for (const auto& [input_name, input_buffer] : decode_input_buffers_) {
+    LITERT_ASSIGN_OR_RETURN(auto input_buffer_dup, input_buffer.Duplicate());
+    decode_input_buffers.insert_or_assign(input_name,
+                                          std::move(input_buffer_dup));
+  }
 
   absl::flat_hash_map<absl::string_view, TensorBuffer> decode_output_buffers;
   for (const auto& [output_name, output_buffer] : decode_output_buffers_) {
@@ -1756,21 +1926,31 @@ LlmLiteRtCompiledModelExecutorBase::Decode(
     const absl::Time plain_start = absl::Now();
     ABSL_ASSIGN_OR_RETURN(auto decoded_logits,
                           DecodeLogitsImpl(ExecutorInputs(), decode_params));
-    std::optional<TensorBuffer> output_tokens;
+    std::optional<TensorBuffer> transient_output_tokens;
+    TensorBuffer* output_tokens_ptr = nullptr;
     {
       LITERT_ASSIGN_OR_RETURN(auto decoded_logits_type,
                               decoded_logits.TensorType());
       auto dimensions = decoded_logits_type.Layout().Dimensions();
       // Shape of decoded_logits is [batch_size, Token_length, vocab_size].
       RET_CHECK_EQ(dimensions.size(), 3);
-      LITERT_ASSIGN_OR_RETURN(
-          output_tokens,
-          CreateTensorBuffer<int>({dimensions[0], dimensions[1]}));
+      if (dimensions[0] == 1 && dimensions[1] == 1) {
+        if (!decode_output_tokens_.has_value()) {
+          LITERT_ASSIGN_OR_RETURN(decode_output_tokens_,
+                                  CreateTensorBuffer<int>({1, 1}));
+        }
+        output_tokens_ptr = &*decode_output_tokens_;
+      } else {
+        LITERT_ASSIGN_OR_RETURN(
+            transient_output_tokens,
+            CreateTensorBuffer<int>({dimensions[0], dimensions[1]}));
+        output_tokens_ptr = &*transient_output_tokens;
+      }
     }
     ABSL_RETURN_IF_ERROR(
-        SampleLogits(decoded_logits, *output_tokens, random_state));
+        SampleLogits(decoded_logits, *output_tokens_ptr, random_state));
     LITERT_ASSIGN_OR_RETURN(output_tokens_vector,
-                            CopyFromTensorBuffer2D<int>(*output_tokens));
+                            CopyFromTensorBuffer2D<int>(*output_tokens_ptr));
     step_elapsed = absl::Now() - plain_start;
     executor_stats_.AccumulatePlainStep(step_elapsed);
   } else {
@@ -2095,6 +2275,7 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::RestoreState(
     return current->CopyContentsFrom(*restored);
   }
 
+  InvalidateCachedDecodePlan();
   target = std::move(state);
   return absl::OkStatus();
 }
@@ -2379,6 +2560,11 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::UpdateSamplerConfig() {
 }
 
 absl::Status LlmLiteRtCompiledModelExecutorBase::SwapSamplerInputTensors() {
+  // The swapped buffer handles are part of the cached plan. A remembered plan
+  // build failure (`decode_plan_unsupported_state_`) is deliberately kept: it
+  // comes from a signature tensor that nothing binds, which swapping the
+  // handles of bound tensors cannot change.
+  cached_decode_plan_.reset();
   // Move the input_pos and mask to previous ones.
   std::swap(decode_prev_input_pos_,
             decode_input_buffers_[signatures_.input_positions]);
@@ -2480,6 +2666,8 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::UpdateExecutorSettings(
 }
 
 litert::Options LlmLiteRtCompiledModelExecutorBase::GetRunOptions() const {
+  // Keep in sync with the cached decode plan in `BindTensorsAndRunDecode()`,
+  // which only passes these options on platforms where they are filled in.
   litert::Options run_options;
 #if defined(__APPLE__)
   auto gpu_options = run_options.GetOptions<::litert::GpuOptions>();
@@ -2554,6 +2742,7 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::SetCurrentStep(int new_step) {
 }
 
 absl::Status LlmLiteRtCompiledModelExecutorBase::Reset() {
+  InvalidateCachedDecodePlan();
   llm_context_->runtime_state().current_step = 0;
   llm_context_->runtime_state().ran_decode = false;
   llm_context_->runtime_state().mrope_position_delta = 0;
@@ -3286,6 +3475,7 @@ LlmLiteRtCompiledModelExecutorStatic::VerifyDraft(
 /* ===========================================================================*/
 
 absl::Status LlmLiteRtCompiledModelExecutorDynamic::Reset() {
+  InvalidateCachedDecodePlan();
   state_.reset();
   ABSL_RETURN_IF_ERROR(LlmLiteRtCompiledModelExecutorBase::Reset());
   LITERT_ASSIGN_OR_RETURN(

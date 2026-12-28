@@ -14,20 +14,35 @@
 
 #include "runtime/components/embedding_lookup/embedding_lookup_text.h"
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>  // NOLINT: Required for path manipulation.
+#include <functional>
+#include <iterator>
+#include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>  // NOLINT(build/c++11)
 #include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
+#include "litert/c/litert_tensor_buffer_types.h"  // from @litert
+#include "litert/cc/internal/scoped_file.h"  // from @litert
 #include "litert/cc/litert_buffer_ref.h"  // from @litert
 #include "litert/cc/litert_common.h"  // from @litert
 #include "litert/cc/litert_compiled_model.h"  // from @litert
@@ -37,11 +52,14 @@
 #include "litert/cc/litert_layout.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
+#include "litert/cc/litert_options.h"  // from @litert
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "litert/test/matchers.h"  // from @litert
+#include "runtime/components/embedding_lookup/ngram_ple_topology_test_data.h"
 #include "runtime/components/embedding_lookup/windowed_cast_embedder_test_util.h"
+#include "third_party/ruy/ruy/denormal.h"
 #include "tflite/schema/schema_generated.h"  // from @litert
 
 #ifndef EXPECT_OK
@@ -892,6 +910,6579 @@ TEST_F(EmbeddingLookupTextTest, WindowedNegativeTokenPassthrough) {
   ASSERT_OK(
       embedding->LookupPrefill(absl::MakeConstSpan({-2, 20, -3}), single_out));
   EXPECT_THAT(single_out, testing::ElementsAre(-2.0f, 20.0f, -3.0f));
+}
+
+namespace {
+
+constexpr char kFastPathEnvVariable[] = "LITERT_LM_EMBEDDING_FAST_PATH";
+
+// Gives the environment variable `name` the value `value`, or takes it out of
+// the environment for nullptr.
+void SetEnvironmentValue(const char* name, const char* value) {
+#if defined(_WIN32)
+  _putenv_s(name, value == nullptr ? "" : value);
+#else
+  if (value == nullptr) {
+    unsetenv(name);
+  } else {
+    setenv(name, value, /*overwrite=*/1);
+  }
+#endif
+}
+
+// Sets an environment variable for the lifetime of the object, then restores
+// the previous value (or removes the variable if it had none).
+class ScopedEnv {
+ public:
+  ScopedEnv(const char* name, const char* value) : name_(name) {
+    if (const char* prev = std::getenv(name)) {
+      prev_ = prev;
+    }
+    SetEnvironmentValue(name, value);
+  }
+  ~ScopedEnv() {
+    SetEnvironmentValue(name_.c_str(),
+                        prev_.has_value() ? prev_->c_str() : nullptr);
+  }
+
+  ScopedEnv(const ScopedEnv&) = delete;
+  ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+ private:
+  std::string name_;
+  std::optional<std::string> prev_;
+};
+
+uint16_t FloatToHalfBits(float value) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  const uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000u);
+  const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127 + 15;
+  const uint32_t mant = bits & 0x007FFFFFu;
+  if (exp <= 0) return sign;
+  if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+  return static_cast<uint16_t>(sign | (exp << 10) | (mant >> 13));
+}
+
+// Builds a single-token INT4 blockwise-quantized embedder:
+// MAXIMUM(tokens, 0) -> RESHAPE -> EMBEDDING_LOOKUP([vocab, dim]) -> MUL -> RESHAPE.
+std::vector<uint8_t> BuildInt4BlockwiseEmbedderModel(int32_t vocab, int32_t dim,
+                                                     int32_t block_size,
+                                                     float multiplier) {
+  flatbuffers::FlatBufferBuilder b;
+  const std::vector<flatbuffers::Offset<tflite::OperatorCode>> opcodes = {
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_MAXIMUM),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_RESHAPE),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_EMBEDDING_LOOKUP),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_MUL),
+  };
+
+  std::vector<flatbuffers::Offset<tflite::Buffer>> buffers;
+  buffers.push_back(tflite::CreateBuffer(b));  // 0: empty
+
+  auto add_buf = [&](const void* data, size_t nbytes) -> uint32_t {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    buffers.push_back(
+        tflite::CreateBuffer(b, b.CreateVector(bytes, nbytes)));
+    return static_cast<uint32_t>(buffers.size() - 1);
+  };
+
+  const int32_t zero = 0;
+  const uint32_t zero_buf = add_buf(&zero, sizeof(zero));
+  const int32_t shape1[1] = {1};
+  const uint32_t shape1_buf = add_buf(shape1, sizeof(shape1));
+  const int32_t shape_out[3] = {1, 1, dim};
+  const uint32_t shape_out_buf = add_buf(shape_out, sizeof(shape_out));
+  const uint32_t mul_buf = add_buf(&multiplier, sizeof(multiplier));
+
+  const size_t blocks = static_cast<size_t>(dim / block_size);
+  std::vector<uint8_t> table_bytes(static_cast<size_t>(vocab) * (dim / 2));
+  for (size_t i = 0; i < table_bytes.size(); ++i) {
+    table_bytes[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFFu);
+  }
+  const uint32_t table_buf = add_buf(table_bytes.data(), table_bytes.size());
+
+  std::vector<uint16_t> scale_bits(static_cast<size_t>(vocab) * blocks);
+  for (size_t i = 0; i < scale_bits.size(); ++i) {
+    scale_bits[i] =
+        FloatToHalfBits(0.0625f * static_cast<float>(1 + (i % 15)));
+  }
+  const uint32_t scale_buf =
+      add_buf(scale_bits.data(), scale_bits.size() * sizeof(uint16_t));
+
+  // Tensors:
+  // 0: input [1, 1] i32
+  // 1: zero [1, 1] i32
+  // 2: shape1 [1] i32
+  // 3: shape_out [3] i32
+  // 4: scales [vocab, blocks] f16
+  // 5: table [vocab, dim] int4 blockwise(scales=4, block_size)
+  // 6: mul_const [] f32
+  // 7: clamped [1, 1] i32
+  // 8: flat_idx [1] i32
+  // 9: raw_emb [1, dim] f32
+  // 10: scaled_emb [1, dim] f32
+  // 11: out [1, 1, dim] f32
+  auto block_q = tflite::CreateBlockwiseQuantization(b, /*scales=*/4,
+                                                     /*zero_points=*/-1,
+                                                     block_size);
+  auto quant = tflite::CreateQuantizationParameters(
+      b, /*min=*/0, /*max=*/0, /*scale=*/0, /*zero_point=*/0,
+      tflite::QuantizationDetails_BlockwiseQuantization, block_q.Union(),
+      /*quantized_dimension=*/1);
+
+  std::vector<flatbuffers::Offset<tflite::Tensor>> tensors = {
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({1, 1}),
+                           tflite::TensorType_INT32, 0,
+                           b.CreateString("tokens")),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({1, 1}),
+                           tflite::TensorType_INT32, zero_buf,
+                           b.CreateString("zero")),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({1}),
+                           tflite::TensorType_INT32, shape1_buf,
+                           b.CreateString("shape1")),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({3}),
+                           tflite::TensorType_INT32, shape_out_buf,
+                           b.CreateString("shape_out")),
+      tflite::CreateTensor(
+          b, b.CreateVector<int32_t>({vocab, static_cast<int32_t>(blocks)}),
+          tflite::TensorType_FLOAT16, scale_buf, b.CreateString("scales")),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({vocab, dim}),
+                           tflite::TensorType_INT4, table_buf,
+                           b.CreateString("table"), quant),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({}),
+                           tflite::TensorType_FLOAT32, mul_buf,
+                           b.CreateString("mul_const")),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({1, 1}),
+                           tflite::TensorType_INT32, 0,
+                           b.CreateString("clamped")),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({1}),
+                           tflite::TensorType_INT32, 0,
+                           b.CreateString("flat_idx")),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({1, dim}),
+                           tflite::TensorType_FLOAT32, 0,
+                           b.CreateString("raw_emb")),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({1, dim}),
+                           tflite::TensorType_FLOAT32, 0,
+                           b.CreateString("scaled_emb")),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({1, 1, dim}),
+                           tflite::TensorType_FLOAT32, 0,
+                           b.CreateString("embeddings")),
+  };
+
+  std::vector<flatbuffers::Offset<tflite::Operator>> ops = {
+      tflite::CreateOperator(b, 0, b.CreateVector<int32_t>({0, 1}),
+                             b.CreateVector<int32_t>({7})),
+      tflite::CreateOperator(b, 1, b.CreateVector<int32_t>({7, 2}),
+                             b.CreateVector<int32_t>({8})),
+      tflite::CreateOperator(b, 2, b.CreateVector<int32_t>({8, 5}),
+                             b.CreateVector<int32_t>({9})),
+      tflite::CreateOperator(
+          b, 3, b.CreateVector<int32_t>({9, 6}), b.CreateVector<int32_t>({10}),
+          tflite::BuiltinOptions_MulOptions,
+          tflite::CreateMulOptions(b, tflite::ActivationFunctionType_NONE)
+              .Union()),
+      tflite::CreateOperator(b, 1, b.CreateVector<int32_t>({10, 3}),
+                             b.CreateVector<int32_t>({11})),
+  };
+
+  auto subgraph = tflite::CreateSubGraph(
+      b, b.CreateVector(tensors), b.CreateVector<int32_t>({0}),
+      b.CreateVector<int32_t>({11}), b.CreateVector(ops),
+      b.CreateString("main"));
+  auto sig = tflite::CreateSignatureDef(
+      b,
+      b.CreateVector(
+          {tflite::CreateTensorMap(b, b.CreateString("tokens"), 0)}),
+      b.CreateVector(
+          {tflite::CreateTensorMap(b, b.CreateString("embeddings"), 11)}),
+      b.CreateString("serving_default"), 0);
+  auto model = tflite::CreateModel(
+      b, 3, b.CreateVector(opcodes), b.CreateVector({subgraph}),
+      b.CreateString("int4_embedder"), b.CreateVector(buffers), 0, 0,
+      b.CreateVector({sig}));
+  b.Finish(model, "TFL3");
+  return std::vector<uint8_t>(b.GetBufferPointer(),
+                              b.GetBufferPointer() + b.GetSize());
+}
+
+// How the n-gram hashed PLE graph built by `BuildNgramHashedPleModel` decides
+// that a window token is replaced by EOS. Every variant keeps the same
+// Select / Slice structure, so they only differ in the Select conditions.
+enum class NgramEosRule {
+  // cur < 0 -> EOS; prev < 0 -> EOS; p1 == EOS (after the negative rewrite)
+  // -> p2 = EOS.
+  kStandard,
+  // The current token only becomes EOS below -1000 instead of below 0.
+  kCurrentNegativeThreshold,
+  // p1 == EOS is evaluated on the raw p1, before negative p1 becomes EOS.
+  kRawPrevEosCompare,
+  // p2 is also reset to EOS when p1 == `kNgramExtraResetToken`.
+  kExtraResetToken,
+  // p2 is also reset to EOS when p1 == `kNgramExtraResetToken` and the
+  // current token is `kNgramJointResetToken`: no single token value at a
+  // single window position shows the difference.
+  kJointReset,
+};
+
+constexpr int32_t kNgramExtraResetToken = 777;
+constexpr int32_t kNgramJointResetToken = 888;
+
+// How `BuildNgramHashedPleModel` lowers floor divisions and floored
+// remainders.
+enum class NgramLowering {
+  // FLOOR_DIV ops, and the FLOOR_MOD by the primes used as it is.
+  kFloorDiv,
+  // As a model converter emits them: a floor division is
+  //   SELECT(LOGICAL_AND(NOT_EQUAL(SIGN(x), 1), NOT_EQUAL(FLOOR_MOD(x, d), 0)),
+  //          SUB(DIV(x, d), 1), DIV(x, d))
+  // and every FLOOR_MOD by the primes is followed by the non-negative fixup
+  //   SELECT(LOGICAL_AND(LESS(y, 0), NOT_EQUAL(y, 0)), ADD(y, primes), y).
+  kSignFixup,
+};
+
+// A change to the hash computation of `BuildNgramHashedPleModel` for the
+// current token, with the standard EOS rule.
+enum class NgramHashVariant {
+  kStandard,
+  // Limb 0 of the product becomes `limb == kNgramTweakedLimb ? limb + 1 :
+  // limb`: a different hash for the few tokens with that limb.
+  kLimbTweak,
+  // MAXIMUM(limbs, 0) between the limbs and their bits: the identity, as the
+  // limbs are never negative.
+  kPassthroughOp,
+  // The token is cast to int64 and back before it is multiplied: the
+  // identity.
+  kTokenCast,
+};
+
+constexpr int32_t kNgramTweakedLimb = 1234;
+
+// How `BuildNgramHashedPleModel` weighs bit 63 of the hash and the padding
+// bits 64 and 65 (always 0) in its high weight tables.
+enum class NgramTopBits {
+  // 2^bit mod prime for every bit: the hash is an unsigned 64-bit integer.
+  kUnsigned,
+  // -2^63 mod prime for bit 63 and 0 for the padding bits: the hash is a
+  // two's-complement int64, as a model converter emits it.
+  kSigned,
+  // kSigned, but head 1 weighs bit 63 as -2^63 mod prime + 1: neither reading.
+  kCorruptTopBit,
+  // kSigned, but head 2 weighs bit 64 as 5: neither 0 nor 2^64 mod prime.
+  kCorruptPaddingBit,
+};
+
+// A MUL of the looked-up rows by `multiplier` that `BuildNgramHashedPleModel`
+// appends, with the largest float16 scale for row `large_scale_row` of the
+// table.
+struct NgramOutputMul {
+  float multiplier;
+  int32_t large_scale_row;
+};
+
+// An EXPAND_DIMS that `BuildNgramHashedPleModel` puts on the looked-up rows
+// ([heads * 2, head_dim]), before the final RESHAPE.
+enum class NgramOutputExpandDims {
+  kNone,
+  // The axis is an int32 scalar constant, 0.
+  kConstantAxis,
+  // The axis is computed from the current token: the first carry of its hash,
+  // floor(token * (multiplier mod 2048) / 2048).
+  kCarryAxis,
+};
+
+// Builds a synthetic Qwen-4-style 3-gram bit-decomposed hashed PLE flatbuffer
+// with INT4 blockwise FP16 scales, exercising negative-token -> EOS, tok_p1 ==
+// EOS -> tok_p2 = EOS, folded limb m=1 and m=0, and bigram+trigram concatenation.
+std::vector<uint8_t> BuildNgramHashedPleModel(
+    int32_t eos_id, const std::array<uint64_t, 3>& mults,
+    const std::vector<int32_t>& bi_primes,
+    const std::vector<int32_t>& tri_primes, int32_t head_dim,
+    NgramEosRule rule = NgramEosRule::kStandard,
+    NgramLowering lowering = NgramLowering::kFloorDiv,
+    NgramHashVariant variant = NgramHashVariant::kStandard,
+    NgramTopBits top_bits = NgramTopBits::kUnsigned,
+    const NgramOutputMul* output_mul = nullptr,
+    NgramOutputExpandDims expand_dims = NgramOutputExpandDims::kNone) {
+  flatbuffers::FlatBufferBuilder b;
+  // Opcode indices:
+  enum OpIdx {
+    kSlice = 0,
+    kLess = 1,
+    kSelectV2 = 2,
+    kEqual = 3,
+    kReshape = 4,
+    kMul = 5,
+    kFloorMod = 6,
+    kDiv = 7,
+    kAdd = 8,
+    kConcat = 9,
+    kSum = 10,
+    kEmbLookup = 11,
+    kFloorDiv = 12,
+    kLogicalOr = 13,
+    kLogicalAnd = 14,
+    kSign = 15,
+    kNotEqual = 16,
+    kSub = 17,
+    kSelect = 18,
+    kMaximum = 19,
+    kCast = 20,
+    kExpandDims = 21,
+  };
+  const std::vector<flatbuffers::Offset<tflite::OperatorCode>> opcodes = {
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_SLICE),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_LESS),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_SELECT_V2),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_EQUAL),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_RESHAPE),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_MUL),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_FLOOR_MOD),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_DIV),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_ADD),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_CONCATENATION),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_SUM),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_EMBEDDING_LOOKUP),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_FLOOR_DIV),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_LOGICAL_OR),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_LOGICAL_AND),
+      // Builtin codes above 126 do not fit the deprecated int8 code field.
+      tflite::CreateOperatorCode(
+          b, tflite::BuiltinOperator_PLACEHOLDER_FOR_GREATER_OP_CODES,
+          /*custom_code=*/0, /*version=*/1, tflite::BuiltinOperator_SIGN),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_NOT_EQUAL),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_SUB),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_SELECT),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_MAXIMUM),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_CAST),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_EXPAND_DIMS),
+  };
+
+  std::vector<flatbuffers::Offset<tflite::Buffer>> buffers;
+  buffers.push_back(tflite::CreateBuffer(b));
+  auto add_buf = [&](const void* data, size_t nbytes) -> uint32_t {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    buffers.push_back(tflite::CreateBuffer(b, b.CreateVector(bytes, nbytes)));
+    return static_cast<uint32_t>(buffers.size() - 1);
+  };
+
+  std::vector<flatbuffers::Offset<tflite::Tensor>> tensors;
+  auto add_tensor = [&](std::vector<int32_t> shape, tflite::TensorType type,
+                        uint32_t buf = 0,
+                        flatbuffers::Offset<tflite::QuantizationParameters> q =
+                            0) -> int32_t {
+    const int32_t idx = static_cast<int32_t>(tensors.size());
+    tensors.push_back(tflite::CreateTensor(b, b.CreateVector(shape), type, buf,
+                                           b.CreateString("t" + std::to_string(idx)),
+                                           q));
+    return idx;
+  };
+  auto add_i32_const = [&](std::vector<int32_t> shape,
+                           const std::vector<int32_t>& vals) -> int32_t {
+    return add_tensor(
+        std::move(shape), tflite::TensorType_INT32,
+        add_buf(vals.data(), vals.size() * sizeof(int32_t)));
+  };
+
+  std::vector<flatbuffers::Offset<tflite::Operator>> ops;
+  auto emit = [&](OpIdx code, std::vector<int32_t> ins,
+                  std::vector<int32_t> outs,
+                  tflite::BuiltinOptions opt_type = tflite::BuiltinOptions_NONE,
+                  flatbuffers::Offset<void> opt = 0) {
+    ops.push_back(tflite::CreateOperator(b, static_cast<uint32_t>(code),
+                                         b.CreateVector(ins),
+                                         b.CreateVector(outs), opt_type, opt));
+  };
+
+  const int32_t heads = static_cast<int32_t>(bi_primes.size());
+  const int32_t t_in = add_tensor({1, 3}, tflite::TensorType_INT32);
+  const int32_t c_zero = add_i32_const({}, {0});
+  const int32_t c_one = add_i32_const({}, {1});
+  const int32_t c_eos = add_i32_const({}, {eos_id});
+  const int32_t c_2048 = add_i32_const({1, 1, 1}, {2048});
+  const int32_t c_512 = add_i32_const({1, 1, 1}, {512});
+  const int32_t c_2 = add_i32_const({}, {2});
+  const int32_t c_pow2 = add_i32_const(
+      {1, 1, 1, 11}, {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024});
+  const int32_t c_shape_111 = add_i32_const({3}, {1, 1, 1});
+  const int32_t c_shape_1161 = add_i32_const({4}, {1, 1, 6, 1});
+  const int32_t c_shape_1166 = add_i32_const({3}, {1, 1, 66});
+  const int32_t c_shape_11331 = add_i32_const({4}, {1, 1, 33, 1});
+  const int32_t c_sum_axis = add_i32_const({1}, {2});
+
+  // floor(x / d) for a non-negative `x` of shape `x_shape` and positive
+  // divisors `d`, with a result of shape `shape`. `rem` is FLOOR_MOD(x, d) if
+  // the graph already has it, else -1.
+  auto emit_floor_div = [&](int32_t x, int32_t d,
+                            const std::vector<int32_t>& x_shape,
+                            const std::vector<int32_t>& shape,
+                            int32_t rem) -> int32_t {
+    if (lowering == NgramLowering::kFloorDiv) {
+      const int32_t quotient = add_tensor(shape, tflite::TensorType_INT32);
+      emit(kFloorDiv, {x, d}, {quotient});
+      return quotient;
+    }
+    const int32_t truncated = add_tensor(shape, tflite::TensorType_INT32);
+    emit(kDiv, {x, d}, {truncated}, tflite::BuiltinOptions_DivOptions,
+         tflite::CreateDivOptions(b).Union());
+    const int32_t sign = add_tensor(x_shape, tflite::TensorType_INT32);
+    emit(kSign, {x}, {sign});
+    size_t num_elements = 1;
+    for (int32_t dim : shape) num_elements *= static_cast<size_t>(dim);
+    const int32_t c_ones =
+        add_i32_const(shape, std::vector<int32_t>(num_elements, 1));
+    const int32_t not_positive = add_tensor(shape, tflite::TensorType_BOOL);
+    emit(kNotEqual, {sign, c_ones}, {not_positive});
+    if (rem < 0) {
+      rem = add_tensor(shape, tflite::TensorType_INT32);
+      emit(kFloorMod, {x, d}, {rem});
+    }
+    const int32_t has_remainder = add_tensor(shape, tflite::TensorType_BOOL);
+    emit(kNotEqual, {rem, c_zero}, {has_remainder});
+    const int32_t round_down = add_tensor(shape, tflite::TensorType_BOOL);
+    emit(kLogicalAnd, {not_positive, has_remainder}, {round_down});
+    const int32_t truncated_minus_1 =
+        add_tensor(shape, tflite::TensorType_INT32);
+    emit(kSub, {truncated, c_one}, {truncated_minus_1},
+         tflite::BuiltinOptions_SubOptions,
+         tflite::CreateSubOptions(b).Union());
+    const int32_t quotient = add_tensor(shape, tflite::TensorType_INT32);
+    emit(kSelect, {round_down, truncated_minus_1, truncated}, {quotient});
+    return quotient;
+  };
+
+  // Extract tok_cur (col 2), tok_p1 (col 1), tok_p2 (col 0) with EOS resets.
+  const int32_t t_cur_raw = add_tensor({1, 1}, tflite::TensorType_INT32);
+  emit(kSlice, {t_in, add_i32_const({2}, {0, 2}), add_i32_const({2}, {1, 1})},
+       {t_cur_raw});
+  const int32_t t_prev_raw = add_tensor({1, 2}, tflite::TensorType_INT32);
+  emit(kSlice, {t_in, add_i32_const({2}, {0, 0}), add_i32_const({2}, {1, 2})},
+       {t_prev_raw});
+
+  const int32_t t_cur_neg = add_tensor({1, 1}, tflite::TensorType_BOOL);
+  emit(kLess,
+       {t_cur_raw, rule == NgramEosRule::kCurrentNegativeThreshold
+                       ? add_i32_const({}, {-1000})
+                       : c_zero},
+       {t_cur_neg});
+  int32_t t_cur = add_tensor({1, 1}, tflite::TensorType_INT32);
+  emit(kSelectV2, {t_cur_neg, c_eos, t_cur_raw}, {t_cur});
+
+  const int32_t t_prev_neg = add_tensor({1, 2}, tflite::TensorType_BOOL);
+  emit(kLess, {t_prev_raw, c_zero}, {t_prev_neg});
+  const int32_t t_prev = add_tensor({1, 2}, tflite::TensorType_INT32);
+  emit(kSelectV2, {t_prev_neg, c_eos, t_prev_raw}, {t_prev});
+
+  const int32_t t_p1 = add_tensor({1, 1}, tflite::TensorType_INT32);
+  emit(kSlice, {t_prev, add_i32_const({2}, {0, 1}), add_i32_const({2}, {1, 1})},
+       {t_p1});
+  int32_t t_p1_eos = add_tensor({1, 1}, tflite::TensorType_BOOL);
+  if (rule == NgramEosRule::kRawPrevEosCompare) {
+    const int32_t t_p1_raw = add_tensor({1, 1}, tflite::TensorType_INT32);
+    emit(kSlice,
+         {t_prev_raw, add_i32_const({2}, {0, 1}), add_i32_const({2}, {1, 1})},
+         {t_p1_raw});
+    emit(kEqual, {t_p1_raw, c_eos}, {t_p1_eos});
+  } else {
+    emit(kEqual, {t_p1, c_eos}, {t_p1_eos});
+  }
+  if (rule == NgramEosRule::kExtraResetToken ||
+      rule == NgramEosRule::kJointReset) {
+    int32_t t_p1_extra = add_tensor({1, 1}, tflite::TensorType_BOOL);
+    emit(kEqual, {t_p1, add_i32_const({}, {kNgramExtraResetToken})},
+         {t_p1_extra});
+    if (rule == NgramEosRule::kJointReset) {
+      const int32_t t_cur_joint = add_tensor({1, 1}, tflite::TensorType_BOOL);
+      emit(kEqual, {t_cur, add_i32_const({}, {kNgramJointResetToken})},
+           {t_cur_joint});
+      const int32_t t_joint = add_tensor({1, 1}, tflite::TensorType_BOOL);
+      emit(kLogicalAnd, {t_p1_extra, t_cur_joint}, {t_joint});
+      t_p1_extra = t_joint;
+    }
+    const int32_t t_p1_reset = add_tensor({1, 1}, tflite::TensorType_BOOL);
+    emit(kLogicalOr, {t_p1_eos, t_p1_extra}, {t_p1_reset});
+    t_p1_eos = t_p1_reset;
+  }
+  const int32_t t_p2_raw = add_tensor({1, 1}, tflite::TensorType_INT32);
+  emit(kSlice, {t_prev, add_i32_const({2}, {0, 0}), add_i32_const({2}, {1, 1})},
+       {t_p2_raw});
+  const int32_t t_p2 = add_tensor({1, 1}, tflite::TensorType_INT32);
+  emit(kSelectV2, {t_p1_eos, c_eos, t_p2_raw}, {t_p2});
+
+  if (variant == NgramHashVariant::kTokenCast) {
+    const int32_t t_cur_wide = add_tensor({1, 1}, tflite::TensorType_INT64);
+    emit(kCast, {t_cur}, {t_cur_wide}, tflite::BuiltinOptions_CastOptions,
+         tflite::CreateCastOptions(b, tflite::TensorType_INT32,
+                                   tflite::TensorType_INT64)
+             .Union());
+    const int32_t t_cur_narrow = add_tensor({1, 1}, tflite::TensorType_INT32);
+    emit(kCast, {t_cur_wide}, {t_cur_narrow},
+         tflite::BuiltinOptions_CastOptions,
+         tflite::CreateCastOptions(b, tflite::TensorType_INT64,
+                                   tflite::TensorType_INT32)
+             .Union());
+    t_cur = t_cur_narrow;
+  }
+
+  // The first carry of the current token's hash (see `NgramOutputExpandDims`).
+  int32_t t_current_first_carry = -1;
+
+  // Helper: emit 6 base-2048 limbs and 66 bits for `tok_11 * mult`. `variant`
+  // only applies to the current token (`is_current`).
+  auto emit_bits = [&](int32_t tok_11, uint64_t mult,
+                       bool is_current) -> int32_t {
+    const int32_t x = add_tensor({1, 1, 1}, tflite::TensorType_INT32);
+    emit(kReshape, {tok_11, c_shape_111}, {x});
+    std::vector<int32_t> limbs;
+    int32_t carry = -1;
+    for (int j = 0; j < 6; ++j) {
+      const int32_t mod_c = (j < 5) ? c_2048 : c_512;
+      const int32_t m_j =
+          static_cast<int32_t>((mult >> (11 * j)) & (j < 5 ? 0x7FFu : 0x1FFu));
+      int32_t sum_t = -1;
+      if (j == 0) {
+        sum_t = add_tensor({1, 1, 1}, tflite::TensorType_INT32);
+        emit(kMul, {x, add_i32_const({1, 1, 1}, {m_j})}, {sum_t},
+             tflite::BuiltinOptions_MulOptions,
+             tflite::CreateMulOptions(b).Union());
+      } else if (m_j == 0) {
+        sum_t = carry;
+      } else if (m_j == 1) {
+        sum_t = add_tensor({1, 1, 1}, tflite::TensorType_INT32);
+        emit(kAdd, {x, carry}, {sum_t}, tflite::BuiltinOptions_AddOptions,
+             tflite::CreateAddOptions(b).Union());
+      } else {
+        const int32_t prod = add_tensor({1, 1, 1}, tflite::TensorType_INT32);
+        emit(kMul, {x, add_i32_const({1, 1, 1}, {m_j})}, {prod},
+             tflite::BuiltinOptions_MulOptions,
+             tflite::CreateMulOptions(b).Union());
+        sum_t = add_tensor({1, 1, 1}, tflite::TensorType_INT32);
+        emit(kAdd, {prod, carry}, {sum_t}, tflite::BuiltinOptions_AddOptions,
+             tflite::CreateAddOptions(b).Union());
+      }
+      const int32_t rem = add_tensor({1, 1, 1}, tflite::TensorType_INT32);
+      emit(kFloorMod, {sum_t, mod_c}, {rem});
+      if (j == 0 && is_current && variant == NgramHashVariant::kLimbTweak) {
+        const int32_t is_tweaked = add_tensor({1, 1, 1}, tflite::TensorType_BOOL);
+        emit(kEqual, {rem, add_i32_const({}, {kNgramTweakedLimb})},
+             {is_tweaked});
+        const int32_t rem_plus_1 = add_tensor({1, 1, 1}, tflite::TensorType_INT32);
+        emit(kAdd, {rem, c_one}, {rem_plus_1},
+             tflite::BuiltinOptions_AddOptions,
+             tflite::CreateAddOptions(b).Union());
+        const int32_t tweaked = add_tensor({1, 1, 1}, tflite::TensorType_INT32);
+        emit(kSelectV2, {is_tweaked, rem_plus_1, rem}, {tweaked});
+        limbs.push_back(tweaked);
+      } else {
+        limbs.push_back(rem);
+      }
+      if (j < 5) {
+        carry = emit_floor_div(sum_t, c_2048, {1, 1, 1}, {1, 1, 1}, rem);
+        if (j == 0 && is_current) t_current_first_carry = carry;
+      }
+    }
+    int32_t cat = add_tensor({1, 1, 6}, tflite::TensorType_INT32);
+    emit(kConcat, limbs, {cat}, tflite::BuiltinOptions_ConcatenationOptions,
+         tflite::CreateConcatenationOptions(b, /*axis=*/2).Union());
+    if (is_current && variant == NgramHashVariant::kPassthroughOp) {
+      const int32_t clamped = add_tensor({1, 1, 6}, tflite::TensorType_INT32);
+      emit(kMaximum, {cat, c_zero}, {clamped});
+      cat = clamped;
+    }
+    const int32_t r4 = add_tensor({1, 1, 6, 1}, tflite::TensorType_INT32);
+    emit(kReshape, {cat, c_shape_1161}, {r4});
+    const int32_t shifted =
+        emit_floor_div(r4, c_pow2, {1, 1, 6, 1}, {1, 1, 6, 11}, /*rem=*/-1);
+    const int32_t bits4 = add_tensor({1, 1, 6, 11}, tflite::TensorType_INT32);
+    emit(kFloorMod, {shifted, c_2}, {bits4});
+    const int32_t bits66 = add_tensor({1, 1, 66}, tflite::TensorType_INT32);
+    emit(kReshape, {bits4, c_shape_1166}, {bits66});
+    return bits66;
+  };
+
+  const int32_t b0 = emit_bits(t_cur, mults[0], /*is_current=*/true);
+  const int32_t b1 = emit_bits(t_p1, mults[1], /*is_current=*/false);
+  const int32_t b2 = emit_bits(t_p2, mults[2], /*is_current=*/false);
+
+  // FLOOR_MOD(x, primes), with the non-negative fixup of `lowering`.
+  auto emit_prime_mod = [&](int32_t x, int32_t c_primes) -> int32_t {
+    const int32_t rem = add_tensor({1, 1, heads}, tflite::TensorType_INT32);
+    emit(kFloorMod, {x, c_primes}, {rem});
+    if (lowering == NgramLowering::kFloorDiv) return rem;
+    const int32_t nonzero = add_tensor({1, 1, heads}, tflite::TensorType_BOOL);
+    emit(kNotEqual, {rem, c_zero}, {nonzero});
+    const int32_t negative = add_tensor({1, 1, heads}, tflite::TensorType_BOOL);
+    emit(kLess, {rem, c_zero}, {negative});
+    const int32_t wraps = add_tensor({1, 1, heads}, tflite::TensorType_BOOL);
+    emit(kLogicalAnd, {negative, nonzero}, {wraps});
+    const int32_t wrapped = add_tensor({1, 1, heads}, tflite::TensorType_INT32);
+    emit(kAdd, {rem, c_primes}, {wrapped}, tflite::BuiltinOptions_AddOptions,
+         tflite::CreateAddOptions(b).Union());
+    const int32_t fixed = add_tensor({1, 1, heads}, tflite::TensorType_INT32);
+    emit(kSelect, {wraps, wrapped, rem}, {fixed});
+    return fixed;
+  };
+
+  auto emit_mod_group = [&](int32_t bits66, const std::vector<int32_t>& primes,
+                            const std::vector<int32_t>& offsets) -> int32_t {
+    const int32_t lo = add_tensor({1, 1, 33}, tflite::TensorType_INT32);
+    emit(kSlice,
+         {bits66, add_i32_const({3}, {0, 0, 0}), add_i32_const({3}, {1, 1, 33})},
+         {lo});
+    const int32_t lo4 = add_tensor({1, 1, 33, 1}, tflite::TensorType_INT32);
+    emit(kReshape, {lo, c_shape_11331}, {lo4});
+    const int32_t hi = add_tensor({1, 1, 33}, tflite::TensorType_INT32);
+    emit(kSlice,
+         {bits66, add_i32_const({3}, {0, 0, 33}),
+          add_i32_const({3}, {1, 1, 33})},
+         {hi});
+    const int32_t hi4 = add_tensor({1, 1, 33, 1}, tflite::TensorType_INT32);
+    emit(kReshape, {hi, c_shape_11331}, {hi4});
+
+    std::vector<int32_t> lo_w(33 * heads), hi_w(33 * heads);
+    for (int h = 0; h < heads; ++h) {
+      uint64_t p = static_cast<uint64_t>(primes[h]);
+      uint64_t v = 1 % p;
+      for (int bit = 0; bit < 66; ++bit) {
+        if (bit < 33) {
+          lo_w[bit * heads + h] = static_cast<int32_t>(v);
+        } else {
+          hi_w[(bit - 33) * heads + h] = static_cast<int32_t>(v);
+        }
+        v = (v * 2) % p;
+      }
+    }
+    if (top_bits != NgramTopBits::kUnsigned) {
+      // Row 30 of the high table is bit 63, rows 31 and 32 the padding bits.
+      for (int h = 0; h < heads; ++h) {
+        int32_t& top = hi_w[30 * heads + h];
+        top = (primes[h] - top) % primes[h];
+        hi_w[31 * heads + h] = 0;
+        hi_w[32 * heads + h] = 0;
+      }
+      if (top_bits == NgramTopBits::kCorruptTopBit) hi_w[30 * heads + 1] += 1;
+      if (top_bits == NgramTopBits::kCorruptPaddingBit) {
+        hi_w[31 * heads + 2] = 5;
+      }
+    }
+    const int32_t c_lo_w = add_i32_const({1, 1, 33, heads}, lo_w);
+    const int32_t c_hi_w = add_i32_const({1, 1, 33, heads}, hi_w);
+    const int32_t c_primes = add_i32_const({1, 1, heads}, primes);
+    const int32_t c_offsets = add_i32_const({1, 1, heads}, offsets);
+
+    const int32_t lo_mul = add_tensor({1, 1, 33, heads}, tflite::TensorType_INT32);
+    emit(kMul, {lo4, c_lo_w}, {lo_mul}, tflite::BuiltinOptions_MulOptions,
+         tflite::CreateMulOptions(b).Union());
+    const int32_t lo_sum = add_tensor({1, 1, heads}, tflite::TensorType_INT32);
+    emit(kSum, {lo_mul, c_sum_axis}, {lo_sum},
+         tflite::BuiltinOptions_ReducerOptions,
+         tflite::CreateReducerOptions(b, /*keep_dims=*/false).Union());
+    const int32_t lo_mod = emit_prime_mod(lo_sum, c_primes);
+
+    const int32_t hi_mul = add_tensor({1, 1, 33, heads}, tflite::TensorType_INT32);
+    emit(kMul, {hi4, c_hi_w}, {hi_mul}, tflite::BuiltinOptions_MulOptions,
+         tflite::CreateMulOptions(b).Union());
+    const int32_t hi_sum = add_tensor({1, 1, heads}, tflite::TensorType_INT32);
+    emit(kSum, {hi_mul, c_sum_axis}, {hi_sum},
+         tflite::BuiltinOptions_ReducerOptions,
+         tflite::CreateReducerOptions(b, /*keep_dims=*/false).Union());
+    const int32_t hi_mod = emit_prime_mod(hi_sum, c_primes);
+
+    const int32_t combined = add_tensor({1, 1, heads}, tflite::TensorType_INT32);
+    emit(kAdd, {lo_mod, hi_mod}, {combined}, tflite::BuiltinOptions_AddOptions,
+         tflite::CreateAddOptions(b).Union());
+    const int32_t final_mod = emit_prime_mod(combined, c_primes);
+    const int32_t shifted_idx = add_tensor({1, 1, heads}, tflite::TensorType_INT32);
+    emit(kAdd, {final_mod, c_offsets}, {shifted_idx},
+         tflite::BuiltinOptions_AddOptions,
+         tflite::CreateAddOptions(b).Union());
+    return shifted_idx;
+  };
+
+  // Bigram XOR = (b0 + b1) % 2; Trigram XOR = (b0 + b1 + b2) % 2.
+  const int32_t s2 = add_tensor({1, 1, 66}, tflite::TensorType_INT32);
+  emit(kAdd, {b0, b1}, {s2}, tflite::BuiltinOptions_AddOptions,
+       tflite::CreateAddOptions(b).Union());
+  const int32_t x2 = add_tensor({1, 1, 66}, tflite::TensorType_INT32);
+  emit(kFloorMod, {s2, c_2}, {x2});
+  const int32_t s3 = add_tensor({1, 1, 66}, tflite::TensorType_INT32);
+  emit(kAdd, {s2, b2}, {s3}, tflite::BuiltinOptions_AddOptions,
+       tflite::CreateAddOptions(b).Union());
+  const int32_t x3 = add_tensor({1, 1, 66}, tflite::TensorType_INT32);
+  emit(kFloorMod, {s3, c_2}, {x3});
+
+  std::vector<int32_t> bi_offsets(heads), tri_offsets(heads);
+  int32_t total_rows = 0;
+  for (int h = 0; h < heads; ++h) {
+    bi_offsets[h] = total_rows;
+    total_rows += bi_primes[h];
+  }
+  for (int h = 0; h < heads; ++h) {
+    tri_offsets[h] = total_rows;
+    total_rows += tri_primes[h];
+  }
+
+  const int32_t g2 = emit_mod_group(x2, bi_primes, bi_offsets);
+  const int32_t g3 = emit_mod_group(x3, tri_primes, tri_offsets);
+
+  const int32_t all_idx =
+      add_tensor({1, 1, heads * 2}, tflite::TensorType_INT32);
+  emit(kConcat, {g2, g3}, {all_idx},
+       tflite::BuiltinOptions_ConcatenationOptions,
+       tflite::CreateConcatenationOptions(b, /*axis=*/2).Union());
+  const int32_t flat_idx = add_tensor({heads * 2}, tflite::TensorType_INT32);
+  emit(kReshape, {all_idx, add_i32_const({1}, {heads * 2})}, {flat_idx});
+
+  std::vector<uint8_t> table_bytes(static_cast<size_t>(total_rows) *
+                                   (head_dim / 2));
+  for (size_t i = 0; i < table_bytes.size(); ++i) {
+    table_bytes[i] = static_cast<uint8_t>((i * 53 + 7) & 0xFFu);
+  }
+  std::vector<uint16_t> scale_bits(total_rows);
+  for (int32_t r = 0; r < total_rows; ++r) {
+    scale_bits[r] = FloatToHalfBits(0.03125f * static_cast<float>(1 + (r % 11)));
+  }
+  if (output_mul != nullptr) {
+    scale_bits[output_mul->large_scale_row] = 0x7BFFu;  // 65504
+  }
+  const int32_t t_scales = add_tensor(
+      {total_rows, 1}, tflite::TensorType_FLOAT16,
+      add_buf(scale_bits.data(), scale_bits.size() * sizeof(uint16_t)));
+  auto block_q = tflite::CreateBlockwiseQuantization(b, /*scales=*/t_scales,
+                                                     /*zero_points=*/-1,
+                                                     /*block_size=*/head_dim);
+  auto quant = tflite::CreateQuantizationParameters(
+      b, 0, 0, 0, 0, tflite::QuantizationDetails_BlockwiseQuantization,
+      block_q.Union(), /*quantized_dimension=*/1);
+  const int32_t t_table =
+      add_tensor({total_rows, head_dim}, tflite::TensorType_INT4,
+                 add_buf(table_bytes.data(), table_bytes.size()), quant);
+
+  const int32_t raw_out =
+      add_tensor({heads * 2, head_dim}, tflite::TensorType_FLOAT32);
+  emit(kEmbLookup, {flat_idx, t_table}, {raw_out});
+  int32_t last = raw_out;
+  if (output_mul != nullptr) {
+    const int32_t c_multiplier = add_tensor(
+        {}, tflite::TensorType_FLOAT32,
+        add_buf(&output_mul->multiplier, sizeof(output_mul->multiplier)));
+    last = add_tensor({heads * 2, head_dim}, tflite::TensorType_FLOAT32);
+    emit(kMul, {raw_out, c_multiplier}, {last},
+         tflite::BuiltinOptions_MulOptions,
+         tflite::CreateMulOptions(b, tflite::ActivationFunctionType_NONE)
+             .Union());
+  }
+  if (expand_dims != NgramOutputExpandDims::kNone) {
+    const int32_t t_axis = expand_dims == NgramOutputExpandDims::kConstantAxis
+                               ? add_i32_const({}, {0})
+                               : t_current_first_carry;
+    const int32_t expanded =
+        add_tensor({1, heads * 2, head_dim}, tflite::TensorType_FLOAT32);
+    emit(kExpandDims, {last, t_axis}, {expanded},
+         tflite::BuiltinOptions_ExpandDimsOptions,
+         tflite::CreateExpandDimsOptions(b).Union());
+    last = expanded;
+  }
+  const int32_t final_out =
+      add_tensor({1, 1, 1, heads * 2 * head_dim}, tflite::TensorType_FLOAT32);
+  emit(kReshape,
+       {last, add_i32_const({4}, {1, 1, 1, heads * 2 * head_dim})},
+       {final_out});
+
+  auto subgraph = tflite::CreateSubGraph(
+      b, b.CreateVector(tensors), b.CreateVector<int32_t>({t_in}),
+      b.CreateVector<int32_t>({final_out}), b.CreateVector(ops),
+      b.CreateString("main"));
+  auto sig = tflite::CreateSignatureDef(
+      b,
+      b.CreateVector(
+          {tflite::CreateTensorMap(b, b.CreateString("tokens"), t_in)}),
+      b.CreateVector({tflite::CreateTensorMap(b, b.CreateString("ple"),
+                                              final_out)}),
+      b.CreateString("serving_default"), 0);
+  auto model = tflite::CreateModel(
+      b, 3, b.CreateVector(opcodes), b.CreateVector({subgraph}),
+      b.CreateString("ngram_ple"), b.CreateVector(buffers), 0, 0,
+      b.CreateVector({sig}));
+  b.Finish(model, "TFL3");
+  return std::vector<uint8_t>(b.GetBufferPointer(),
+                              b.GetBufferPointer() + b.GetSize());
+}
+
+}  // namespace
+
+TEST_F(EmbeddingLookupTextTest, SingleTokenInt4BlockwiseFastPathMatchesRef) {
+  constexpr int32_t kVocab = 128;
+  constexpr int32_t kDim = 64;
+  constexpr int32_t kBlock = 16;
+  std::vector<uint8_t> model_bytes =
+      BuildInt4BlockwiseEmbedderModel(kVocab, kDim, kBlock, /*multiplier=*/2.5f);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+
+  std::unique_ptr<EmbeddingLookupText> ref_emb;
+  {
+    ScopedEnv off("LITERT_LM_EMBEDDING_FAST_PATH", "0");
+    ASSERT_OK_AND_ASSIGN(ref_emb, EmbeddingLookupText::Create(*env_, &model));
+  }
+  EXPECT_FALSE(ref_emb->HasNativeFastPathForTesting());
+  std::unique_ptr<EmbeddingLookupText> fast_emb;
+  {
+    ScopedEnv on("LITERT_LM_EMBEDDING_FAST_PATH", "1");
+    ASSERT_OK_AND_ASSIGN(fast_emb, EmbeddingLookupText::Create(*env_, &model));
+  }
+  EXPECT_TRUE(fast_emb->HasNativeFastPathForTesting());
+
+  // Exercise parallel prefill (> 64 tokens), negative tokens, and padding.
+  std::vector<int> tokens(80);
+  for (int i = 0; i < 80; ++i) {
+    tokens[i] = (i % 13 == 0) ? -1 : ((i * 7 + 3) % kVocab);
+  }
+  Dimensions dims({1, 84, kDim});
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer ref_buf, GetTensorBuffer(dims));
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer fast_buf, GetTensorBuffer(dims));
+  ASSERT_OK(ref_emb->LookupPrefill(tokens, &ref_buf, 0));
+  ASSERT_OK(fast_emb->LookupPrefill(tokens, &fast_buf, 0));
+
+  auto ref_lock = ::litert::TensorBufferScopedLock::Create(
+      ref_buf, ::litert::TensorBuffer::LockMode::kRead);
+  auto fast_lock = ::litert::TensorBufferScopedLock::Create(
+      fast_buf, ::litert::TensorBuffer::LockMode::kRead);
+  EXPECT_EQ(std::memcmp(ref_lock->second, fast_lock->second,
+                        84 * kDim * sizeof(float)),
+            0);
+
+  // Decode parity.
+  std::vector<float> ref_dec(kDim), fast_dec(kDim);
+  for (int tok : {-1, 0, 1, 55, kVocab - 1}) {
+    ASSERT_OK(ref_emb->LookupDecode(tok, ref_dec));
+    ASSERT_OK(fast_emb->LookupDecode(tok, fast_dec));
+    EXPECT_EQ(ref_dec, fast_dec) << "tok=" << tok;
+  }
+}
+
+TEST_F(EmbeddingLookupTextTest, WindowedNgramHashFastPathMatchesRefBitForBit) {
+  constexpr int32_t kEos = 248046;
+  // Exact Qwen 4 multiplier shapes: limb 4 = 1 on pos 0/1, limb 4 = 0 on pos 2.
+  const std::array<uint64_t, 3> mults = {
+      (1929ULL) | (474ULL << 11) | (940ULL << 22) | (711ULL << 33) |
+          (1ULL << 44),
+      (1845ULL) | (1567ULL << 11) | (8ULL << 22) | (293ULL << 33) |
+          (1ULL << 44),
+      (935ULL) | (1383ULL << 11) | (987ULL << 22) | (937ULL << 33),
+  };
+  const std::vector<int32_t> bi_primes = {101, 103, 107, 109};
+  const std::vector<int32_t> tri_primes = {113, 127, 131, 137};
+  constexpr int32_t kHeadDim = 16;
+  constexpr int32_t kOutFloats = 8 * kHeadDim;
+
+  std::vector<uint8_t> model_bytes =
+      BuildNgramHashedPleModel(kEos, mults, bi_primes, tri_primes, kHeadDim);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+
+  std::unique_ptr<EmbeddingLookupText> ref_emb;
+  {
+    ScopedEnv off("LITERT_LM_EMBEDDING_FAST_PATH", "0");
+    ASSERT_OK_AND_ASSIGN(ref_emb, EmbeddingLookupText::Create(*env_, &model));
+  }
+  EXPECT_FALSE(ref_emb->HasNativeFastPathForTesting());
+  std::unique_ptr<EmbeddingLookupText> fast_emb;
+  {
+    ScopedEnv on("LITERT_LM_EMBEDDING_FAST_PATH", "1");
+    ASSERT_OK_AND_ASSIGN(fast_emb, EmbeddingLookupText::Create(*env_, &model));
+  }
+  EXPECT_TRUE(fast_emb->HasNativeFastPathForTesting());
+
+  // Test decode across EOS reset cases, negative tokens, and large token IDs.
+  const std::vector<std::vector<int>> windows = {
+      {-1, -1, 0},     {-1, 5, 10},       {kEos, 1, 2},
+      {1, kEos, 2},    {1, 2, kEos},      {42, 100, 999},
+      {248045, 200000, 123456},
+  };
+  std::vector<float> ref_dec(kOutFloats), fast_dec(kOutFloats);
+  for (const auto& w : windows) {
+    ASSERT_OK(ref_emb->LookupDecode(w, ref_dec));
+    ASSERT_OK(fast_emb->LookupDecode(w, fast_dec));
+    EXPECT_EQ(std::memcmp(ref_dec.data(), fast_dec.data(),
+                          kOutFloats * sizeof(float)),
+              0);
+  }
+
+  // Test parallel prefill (> 8 tokens) with preceding_tokens and EOS tokens.
+  std::vector<int> tokens(64);
+  for (int i = 0; i < 64; ++i) {
+    if (i == 17) {
+      tokens[i] = kEos;
+    } else if (i == 31) {
+      tokens[i] = -2;
+    } else {
+      tokens[i] = (i * 3989 + 17) % kEos;
+    }
+  }
+  const std::vector<int> preceding = {1000, 2000};
+  Dimensions dims({1, 66, 1, kOutFloats});
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer ref_buf, GetTensorBuffer(dims));
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer fast_buf, GetTensorBuffer(dims));
+  ASSERT_OK(ref_emb->LookupPrefill(tokens, &ref_buf, 0, preceding));
+  ASSERT_OK(fast_emb->LookupPrefill(tokens, &fast_buf, 0, preceding));
+
+  auto ref_lock = ::litert::TensorBufferScopedLock::Create(
+      ref_buf, ::litert::TensorBuffer::LockMode::kRead);
+  auto fast_lock = ::litert::TensorBufferScopedLock::Create(
+      fast_buf, ::litert::TensorBuffer::LockMode::kRead);
+  EXPECT_EQ(std::memcmp(ref_lock->second, fast_lock->second,
+                        66 * kOutFloats * sizeof(float)),
+            0);
+}
+
+TEST_F(EmbeddingLookupTextTest, ExternalWeightFileFastPathMatchesRef) {
+  constexpr int32_t kVocab = 64;
+  constexpr int32_t kDim = 32;
+  constexpr int32_t kBlock = 16;
+  const int32_t blocks = kDim / kBlock;
+  const size_t table_bytes = static_cast<size_t>(kVocab) * kDim / 2;
+
+  std::vector<uint8_t> table_data(table_bytes);
+  for (size_t i = 0; i < table_data.size(); ++i) {
+    table_data[i] = static_cast<uint8_t>((i * 41 + 9) & 0xFFu);
+  }
+  std::vector<uint16_t> scales_f16(kVocab * blocks);
+  for (size_t i = 0; i < scales_f16.size(); ++i) {
+    scales_f16[i] = FloatToHalfBits(0.05f + 0.004f * static_cast<float>(i % 23));
+  }
+
+  // Write the external weights at a non-zero offset inside a temporary file,
+  // matching a LiteRT-LM container layout.
+  constexpr size_t kSectionOffset = 4096;
+  const std::string ext_path =
+      ::testing::TempDir() + "/ext_embedder_weights.bin";
+  {
+    std::vector<uint8_t> file_bytes(kSectionOffset + table_bytes, 0xA5);
+    std::memcpy(file_bytes.data() + kSectionOffset, table_data.data(),
+                table_bytes);
+    FILE* f = std::fopen(ext_path.c_str(), "wb");
+    ASSERT_NE(f, nullptr);
+    ASSERT_EQ(std::fwrite(file_bytes.data(), 1, file_bytes.size(), f),
+              file_bytes.size());
+    std::fclose(f);
+  }
+
+  // Build an INT4 blockwise embedder flatbuffer referencing the external table.
+  flatbuffers::FlatBufferBuilder b;
+  const std::vector<flatbuffers::Offset<tflite::OperatorCode>> opcodes = {
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_MAXIMUM),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_RESHAPE),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_EMBEDDING_LOOKUP),
+  };
+  std::vector<flatbuffers::Offset<tflite::Buffer>> buffers;
+  buffers.push_back(tflite::CreateBuffer(b));
+  auto add_buf = [&](const void* data, size_t nbytes) -> uint32_t {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    buffers.push_back(tflite::CreateBuffer(b, b.CreateVector(bytes, nbytes)));
+    return static_cast<uint32_t>(buffers.size() - 1);
+  };
+  const int32_t zero_val = 0;
+  const int32_t flat_shape[1] = {1};
+  const int32_t out_shape[3] = {1, 1, kDim};
+  const uint32_t zero_buf = add_buf(&zero_val, sizeof(zero_val));
+  const uint32_t flat_buf = add_buf(flat_shape, sizeof(flat_shape));
+  const uint32_t out_buf = add_buf(out_shape, sizeof(out_shape));
+  const uint32_t scales_buf =
+      add_buf(scales_f16.data(), scales_f16.size() * sizeof(uint16_t));
+
+  constexpr uint32_t kExtBufId = 1;
+  auto bq = tflite::CreateBlockwiseQuantization(b, /*scales=*/4,
+                                                /*zero_points=*/-1, kBlock);
+  auto quant = tflite::CreateQuantizationParameters(
+      b, 0, 0, 0, 0, tflite::QuantizationDetails_BlockwiseQuantization,
+      bq.Union());
+  std::vector<flatbuffers::Offset<tflite::Tensor>> tensors = {
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({1, 1}),
+                           tflite::TensorType_INT32, 0,
+                           b.CreateString("tokens")),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({1, 1}),
+                           tflite::TensorType_INT32, zero_buf,
+                           b.CreateString("zero")),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({1}),
+                           tflite::TensorType_INT32, flat_buf,
+                           b.CreateString("flat_shape")),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({3}),
+                           tflite::TensorType_INT32, out_buf,
+                           b.CreateString("out_shape")),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({kVocab, blocks}),
+                           tflite::TensorType_FLOAT16, scales_buf,
+                           b.CreateString("scales")),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({kVocab, kDim}),
+                           tflite::TensorType_INT4, /*buffer=*/0,
+                           b.CreateString("table"), quant,
+                           /*is_variable=*/false, /*sparsity=*/0,
+                           /*shape_signature=*/0, /*has_rank=*/false,
+                           /*variant_tensors=*/0, kExtBufId),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({1, 1}),
+                           tflite::TensorType_INT32, 0,
+                           b.CreateString("clamped")),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({1}),
+                           tflite::TensorType_INT32, 0,
+                           b.CreateString("flat_idx")),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({1, kDim}),
+                           tflite::TensorType_FLOAT32, 0,
+                           b.CreateString("raw_emb")),
+      tflite::CreateTensor(b, b.CreateVector<int32_t>({1, 1, kDim}),
+                           tflite::TensorType_FLOAT32, 0,
+                           b.CreateString("embeddings")),
+  };
+  std::vector<flatbuffers::Offset<tflite::Operator>> ops = {
+      tflite::CreateOperator(b, 0, b.CreateVector<int32_t>({0, 1}),
+                             b.CreateVector<int32_t>({6})),
+      tflite::CreateOperator(b, 1, b.CreateVector<int32_t>({6, 2}),
+                             b.CreateVector<int32_t>({7})),
+      tflite::CreateOperator(b, 2, b.CreateVector<int32_t>({7, 5}),
+                             b.CreateVector<int32_t>({8})),
+      tflite::CreateOperator(b, 1, b.CreateVector<int32_t>({8, 3}),
+                             b.CreateVector<int32_t>({9})),
+  };
+  auto subgraph = tflite::CreateSubGraph(
+      b, b.CreateVector(tensors), b.CreateVector<int32_t>({0}),
+      b.CreateVector<int32_t>({9}), b.CreateVector(ops),
+      b.CreateString("main"));
+  auto sig = tflite::CreateSignatureDef(
+      b,
+      b.CreateVector(
+          {tflite::CreateTensorMap(b, b.CreateString("tokens"), 0)}),
+      b.CreateVector(
+          {tflite::CreateTensorMap(b, b.CreateString("embeddings"), 9)}),
+      b.CreateString("serving_default"), 0);
+  std::vector<flatbuffers::Offset<tflite::ExternalBufferGroup>> ext_groups = {
+      tflite::CreateExternalBufferGroupDirect(b, ""),
+      tflite::CreateExternalBufferGroupDirect(b, "tflite_weights"),
+  };
+  std::vector<flatbuffers::Offset<tflite::ExternalBuffer>> ext_bufs = {
+      tflite::CreateExternalBuffer(b, kExtBufId, /*group=*/1, /*offset=*/0,
+                                   table_bytes, b.CreateString("unpacked")),
+  };
+  auto model_fb = tflite::CreateModel(
+      b, 3, b.CreateVector(opcodes), b.CreateVector({subgraph}),
+      b.CreateString("ext_int4_embedder"), b.CreateVector(buffers), 0, 0,
+      b.CreateVector({sig}), b.CreateVector(ext_groups),
+      b.CreateVector(ext_bufs));
+  b.Finish(model_fb, "TFL3");
+  std::vector<uint8_t> model_bytes(b.GetBufferPointer(),
+                                   b.GetBufferPointer() + b.GetSize());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+
+  auto make_sections = [&]() {
+    litert::Options::ScopedWeightSectionMap sections;
+    sections["tflite_weights"] = {kSectionOffset, table_bytes};
+    return sections;
+  };
+
+  // The serialized model, as the embedder's caller passes it: it says which
+  // external buffer group, and which bytes of it, hold the table.
+  const absl::string_view model_buffer(
+      reinterpret_cast<const char*>(model_bytes.data()), model_bytes.size());
+
+  ASSERT_OK_AND_ASSIGN(ScopedFile ref_file, ScopedFile::Open(ext_path));
+  std::unique_ptr<EmbeddingLookupText> ref_emb;
+  {
+    ScopedEnv off("LITERT_LM_EMBEDDING_FAST_PATH", "0");
+    ASSERT_OK_AND_ASSIGN(
+        ref_emb, EmbeddingLookupText::Create(
+                     *env_, &model, std::nullopt, std::move(ref_file),
+                     make_sections(), /*weight_in_memory_map=*/nullptr,
+                     model_buffer));
+  }
+  EXPECT_FALSE(ref_emb->HasNativeFastPathForTesting());
+
+  ASSERT_OK_AND_ASSIGN(ScopedFile fast_file, ScopedFile::Open(ext_path));
+  std::unique_ptr<EmbeddingLookupText> fast_emb;
+  {
+    ScopedEnv on("LITERT_LM_EMBEDDING_FAST_PATH", "1");
+    ASSERT_OK_AND_ASSIGN(
+        fast_emb, EmbeddingLookupText::Create(
+                      *env_, &model, std::nullopt, std::move(fast_file),
+                      make_sections(), /*weight_in_memory_map=*/nullptr,
+                      model_buffer));
+  }
+  EXPECT_TRUE(fast_emb->HasNativeFastPathForTesting());
+
+  std::vector<int> tokens = {0, 1, 17, 42, -1, 63};
+  Dimensions dims({1, 8, kDim});
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer ref_buf, GetTensorBuffer(dims));
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer fast_buf, GetTensorBuffer(dims));
+  ASSERT_OK(ref_emb->LookupPrefill(tokens, &ref_buf, 0));
+  ASSERT_OK(fast_emb->LookupPrefill(tokens, &fast_buf, 0));
+  auto ref_lock = ::litert::TensorBufferScopedLock::Create(
+      ref_buf, ::litert::TensorBuffer::LockMode::kRead);
+  auto fast_lock = ::litert::TensorBufferScopedLock::Create(
+      fast_buf, ::litert::TensorBuffer::LockMode::kRead);
+  EXPECT_EQ(std::memcmp(ref_lock->second, fast_lock->second,
+                        8 * kDim * sizeof(float)),
+            0);
+}
+
+namespace {
+
+// How the embedding table of `BuildSingleTokenEmbedderModel` is quantized.
+enum class TableQuant {
+  kNone,
+  // Affine per-channel (per-row) float32 scales with zero points of 0.
+  kPerChannel,
+  // Blockwise quantization described by `block_size` only.
+  kBlockSize,
+  // Blockwise quantization described by `block_shape = {1, block_size}`.
+  kBlockShape,
+};
+
+// Ops that `BuildSingleTokenEmbedderModel` adds beside the lookup chain:
+// DIV(1, SUB(tokens, 7)) on int32, which the embedding does not depend on and
+// which fails for token 7 (TFLite checks an integer divisor for zero).
+enum class SideDivision {
+  kNone,
+  // The quotient is a second output of the subgraph.
+  kSecondOutput,
+  // The quotient is neither an output nor read by any op.
+  kUnused,
+};
+
+// The token for which the side division fails.
+constexpr int kSideDivisionToken = 7;
+
+// A shape op that `BuildSingleTokenEmbedderModel` inserts on the lookup chain:
+// on the clamped token (int32 [1, 1]) before the RESHAPE to the lookup's
+// indices, or on the looked-up row (float32 [1, dim]) before the RESHAPE to
+// the output. `x` is that tensor, and `tokens` the subgraph's input.
+enum class ExtraShapeOp {
+  kNone,
+  // RESHAPE(x), with the shape of `x` in its options.
+  kReshapeShapeInOptions,
+  // EXPAND_DIMS(x, 0): the axis is an int32 scalar constant.
+  kExpandDimsConstantAxis,
+  // SQUEEZE(x) of dimension 0.
+  kSqueeze,
+  // RESHAPE(x, tokens), with the shape of `x` in its options. TFLite takes
+  // the options: `tokens`, [1, 1], is not a vector.
+  kReshapeTokensAsShape,
+  // EXPAND_DIMS(x, tokens): the axis is the token.
+  kExpandDimsTokensAsAxis,
+  // RESHAPE(x, MAXIMUM(tokens, 0)), with the shape of `x` in its options: the
+  // shape operand is computed by an op of the chain. TFLite takes the options
+  // again. For the looked-up row only.
+  kReshapeClampedTokenAsShape,
+  // RESHAPE(c, x), with the shape of `x` in its options: `x` is the shape
+  // operand, and the result is the constant `c`, row 0 of the table. For the
+  // looked-up row of a float32 table only.
+  kReshapeConstantWithInputAsShape,
+};
+
+struct SingleTokenEmbedderOptions {
+  int32_t vocab = 128;
+  int32_t dim = 64;
+  tflite::TensorType table_type = tflite::TensorType_FLOAT32;
+  TableQuant quant = TableQuant::kNone;
+  // The scales of a `kPerChannel` table, one per row. Generated when empty.
+  std::vector<float> per_channel_scales;
+  // Element type of the blockwise scales tensor (blockwise only).
+  tflite::TensorType scales_type = tflite::TensorType_FLOAT16;
+  int32_t block_size = 16;
+  // Appends `MUL(embedding, multiplier)` with `mul_activation` when set.
+  bool has_multiplier = false;
+  float multiplier = 1.0f;
+  tflite::ActivationFunctionType mul_activation =
+      tflite::ActivationFunctionType_NONE;
+  // Raw table bytes. Generated by `MakeTableBytes` when empty.
+  std::vector<uint8_t> table_bytes;
+  // When non-empty, the table lives in this external buffer group instead of
+  // in the flatbuffer.
+  std::string external_group;
+  // The byte offset of the table in `external_group`.
+  uint64_t external_offset = 0;
+  // The table's dimensions after `vocab`, whose product is `dim`: the table is
+  // [vocab, table_inner_shape...]. {dim} when empty.
+  std::vector<int32_t> table_inner_shape;
+  // The block shape of a `kBlockShape` table. {1, block_size} when empty.
+  std::vector<int32_t> block_shape;
+  // The shape of the blockwise scales tensor (blockwise only), which holds
+  // `vocab * dim / block_size` scales. {vocab, dim / block_size} when empty.
+  std::vector<int32_t> scales_shape;
+  // Element types the clamped token is cast through, in order, before a final
+  // cast back to int32 (`CAST` ops between MAXIMUM and the lookup). No cast
+  // when empty.
+  std::vector<tflite::TensorType> index_casts;
+  // Raw bytes of the blockwise scales tensor (blockwise only). Generated when
+  // empty.
+  std::vector<uint8_t> scales_bytes;
+  // When non-empty (float32 tables only, the table's byte size): the lookup
+  // reads `ADD(table, delta)` instead of the table, with these bytes as the
+  // inline float32 `delta` constant.
+  std::vector<uint8_t> table_delta_bytes;
+  // Ops beside the lookup chain (see `SideDivision`).
+  SideDivision side_division = SideDivision::kNone;
+  // Whether the model has a signature. Without one LiteRT gives the model its
+  // default signature and runs it through `tflite::Interpreter::Invoke()`,
+  // which suppresses denormals while the kernels run.
+  bool with_signature = true;
+  // Shape ops inserted on the token and on the looked-up row (see
+  // `ExtraShapeOp`).
+  ExtraShapeOp index_shape_op = ExtraShapeOp::kNone;
+  ExtraShapeOp output_shape_op = ExtraShapeOp::kNone;
+};
+
+size_t TableRowBytes(const SingleTokenEmbedderOptions& options) {
+  const size_t dim = static_cast<size_t>(options.dim);
+  switch (options.table_type) {
+    case tflite::TensorType_FLOAT32:
+      return dim * sizeof(float);
+    case tflite::TensorType_FLOAT16:
+      return dim * sizeof(uint16_t);
+    case tflite::TensorType_INT4:
+      return dim / 2;
+    case tflite::TensorType_INT2:
+      return dim / 4;
+    default:
+      return dim;
+  }
+}
+
+// Deterministic table contents covering positive and negative values.
+std::vector<uint8_t> MakeTableBytes(const SingleTokenEmbedderOptions& options) {
+  std::vector<uint8_t> bytes(static_cast<size_t>(options.vocab) *
+                             TableRowBytes(options));
+  if (options.table_type == tflite::TensorType_FLOAT32) {
+    for (size_t i = 0; i < bytes.size() / sizeof(float); ++i) {
+      const float value =
+          0.125f * (static_cast<float>((i * 37 + 11) % 201) - 100.0f);
+      std::memcpy(bytes.data() + i * sizeof(float), &value, sizeof(float));
+    }
+  } else if (options.table_type == tflite::TensorType_FLOAT16) {
+    for (size_t i = 0; i < bytes.size() / sizeof(uint16_t); ++i) {
+      const uint16_t value = FloatToHalfBits(
+          0.25f * (static_cast<float>((i * 29 + 3) % 97) - 48.0f));
+      std::memcpy(bytes.data() + i * sizeof(uint16_t), &value,
+                  sizeof(uint16_t));
+    }
+  } else {
+    for (size_t i = 0; i < bytes.size(); ++i) {
+      bytes[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFFu);
+    }
+  }
+  return bytes;
+}
+
+// Builds a single-token embedder:
+// MAXIMUM(tokens, 0) [-> CAST ...] [-> index_shape_op] -> RESHAPE ->
+// EMBEDDING_LOOKUP([vocab, dim]) [-> MUL] [-> output_shape_op] ->
+// RESHAPE([1, 1, dim]).
+// The table is a constant, or ADD(constant, delta) with `table_delta_bytes`;
+// with `table_inner_shape` it is [vocab, table_inner_shape...]. With
+// `side_division`, DIV(1, SUB(tokens, 7)) is computed beside the chain.
+std::vector<uint8_t> BuildSingleTokenEmbedderModel(
+    const SingleTokenEmbedderOptions& options) {
+  flatbuffers::FlatBufferBuilder b;
+  enum OpIdx {
+    kMaximum = 0,
+    kReshape = 1,
+    kEmbLookup = 2,
+    kMul = 3,
+    kCast = 4,
+    kAdd = 5,
+    kSub = 6,
+    kDiv = 7,
+    kExpandDims = 8,
+    kSqueeze = 9,
+  };
+  const std::vector<flatbuffers::Offset<tflite::OperatorCode>> opcodes = {
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_MAXIMUM),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_RESHAPE),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_EMBEDDING_LOOKUP),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_MUL),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_CAST),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_ADD),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_SUB),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_DIV),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_EXPAND_DIMS),
+      tflite::CreateOperatorCode(b, tflite::BuiltinOperator_SQUEEZE),
+  };
+
+  std::vector<flatbuffers::Offset<tflite::Buffer>> buffers;
+  buffers.push_back(tflite::CreateBuffer(b));
+  auto add_buf = [&](const void* data, size_t nbytes) -> uint32_t {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    buffers.push_back(tflite::CreateBuffer(b, b.CreateVector(bytes, nbytes)));
+    return static_cast<uint32_t>(buffers.size() - 1);
+  };
+
+  std::vector<flatbuffers::Offset<tflite::Tensor>> tensors;
+  auto add_tensor =
+      [&](const std::vector<int32_t>& shape, tflite::TensorType type,
+          const std::string& name, uint32_t buf = 0,
+          flatbuffers::Offset<tflite::QuantizationParameters> q = 0,
+          uint32_t external_buffer = 0) -> int32_t {
+    const int32_t idx = static_cast<int32_t>(tensors.size());
+    tensors.push_back(tflite::CreateTensor(
+        b, b.CreateVector(shape), type, buf, b.CreateString(name), q,
+        /*is_variable=*/false, /*sparsity=*/0, /*shape_signature=*/0,
+        /*has_rank=*/false, /*variant_tensors=*/0, external_buffer));
+    return idx;
+  };
+
+  const int32_t vocab = options.vocab;
+  const int32_t dim = options.dim;
+  const int32_t blocks = dim / options.block_size;
+  // The shapes of the table and of the row the lookup returns.
+  std::vector<int32_t> table_shape = {vocab};
+  std::vector<int32_t> row_shape = {1};
+  if (options.table_inner_shape.empty()) {
+    table_shape.push_back(dim);
+    row_shape.push_back(dim);
+  } else {
+    table_shape.insert(table_shape.end(), options.table_inner_shape.begin(),
+                       options.table_inner_shape.end());
+    row_shape.insert(row_shape.end(), options.table_inner_shape.begin(),
+                     options.table_inner_shape.end());
+  }
+
+  const int32_t zero = 0;
+  const int32_t flat_shape[1] = {1};
+  const int32_t out_shape[3] = {1, 1, dim};
+  const int32_t t_tokens =
+      add_tensor({1, 1}, tflite::TensorType_INT32, "tokens");
+  const int32_t t_zero = add_tensor({1, 1}, tflite::TensorType_INT32, "zero",
+                                    add_buf(&zero, sizeof(zero)));
+  const int32_t t_flat_shape =
+      add_tensor({1}, tflite::TensorType_INT32, "flat_shape",
+                 add_buf(flat_shape, sizeof(flat_shape)));
+  const int32_t t_out_shape =
+      add_tensor({3}, tflite::TensorType_INT32, "out_shape",
+                 add_buf(out_shape, sizeof(out_shape)));
+
+  flatbuffers::Offset<tflite::QuantizationParameters> quant = 0;
+  if (options.quant == TableQuant::kPerChannel) {
+    std::vector<float> scales(vocab);
+    for (int32_t r = 0; r < vocab; ++r) {
+      scales[r] = 0.011f * static_cast<float>(1 + (r % 13));
+    }
+    if (!options.per_channel_scales.empty()) {
+      scales = options.per_channel_scales;
+    }
+    const std::vector<int64_t> zero_points(vocab, 0);
+    quant = tflite::CreateQuantizationParameters(
+        b, /*min=*/0, /*max=*/0, b.CreateVector(scales),
+        b.CreateVector(zero_points), tflite::QuantizationDetails_NONE,
+        /*details=*/0, /*quantized_dimension=*/0);
+  } else if (options.quant == TableQuant::kBlockSize ||
+             options.quant == TableQuant::kBlockShape) {
+    const size_t num_scales = static_cast<size_t>(vocab) * blocks;
+    uint32_t scales_buf = 0;
+    if (!options.scales_bytes.empty()) {
+      scales_buf =
+          add_buf(options.scales_bytes.data(), options.scales_bytes.size());
+    } else if (options.scales_type == tflite::TensorType_FLOAT16) {
+      std::vector<uint16_t> scale_bits(num_scales);
+      for (size_t i = 0; i < num_scales; ++i) {
+        scale_bits[i] =
+            FloatToHalfBits(0.0625f * static_cast<float>(1 + (i % 15)));
+      }
+      scales_buf =
+          add_buf(scale_bits.data(), scale_bits.size() * sizeof(uint16_t));
+    } else {
+      // Not representable as float16, so that a float16 round trip of the
+      // scales would be visible.
+      std::vector<float> scales(num_scales);
+      for (size_t i = 0; i < num_scales; ++i) {
+        scales[i] = 0.0123f * static_cast<float>(1 + (i % 15));
+      }
+      scales_buf = add_buf(scales.data(), scales.size() * sizeof(float));
+    }
+    const int32_t t_scales = add_tensor(
+        options.scales_shape.empty() ? std::vector<int32_t>{vocab, blocks}
+                                     : options.scales_shape,
+        options.scales_type, "scales", scales_buf);
+    flatbuffers::Offset<flatbuffers::Vector<int32_t>> block_shape = 0;
+    if (options.quant == TableQuant::kBlockShape) {
+      block_shape = b.CreateVector<int32_t>(
+          options.block_shape.empty()
+              ? std::vector<int32_t>{1, options.block_size}
+              : options.block_shape);
+    }
+    auto block_q = tflite::CreateBlockwiseQuantization(
+        b, t_scales, /*zero_points=*/-1, options.block_size, block_shape);
+    quant = tflite::CreateQuantizationParameters(
+        b, /*min=*/0, /*max=*/0, /*scale=*/0, /*zero_point=*/0,
+        tflite::QuantizationDetails_BlockwiseQuantization, block_q.Union(),
+        /*quantized_dimension=*/1);
+  }
+
+  const std::vector<uint8_t> table_bytes = options.table_bytes.empty()
+                                               ? MakeTableBytes(options)
+                                               : options.table_bytes;
+  constexpr uint32_t kExternalBufferId = 1;
+  const bool external = !options.external_group.empty();
+  const int32_t t_table =
+      add_tensor(table_shape, options.table_type, "table",
+                 external ? 0 : add_buf(table_bytes.data(), table_bytes.size()),
+                 quant, external ? kExternalBufferId : 0);
+
+  const int32_t t_clamped =
+      add_tensor({1, 1}, tflite::TensorType_INT32, "clamped");
+  const int32_t t_flat_idx =
+      add_tensor({1}, tflite::TensorType_INT32, "flat_idx");
+  const int32_t t_raw_emb =
+      add_tensor(row_shape, tflite::TensorType_FLOAT32, "raw_emb");
+
+  std::vector<flatbuffers::Offset<tflite::Operator>> ops;
+  // Inserts `shape_op` on the tensor `x`, of element type `type` and shape
+  // `shape`, and returns the tensor that the chain continues with.
+  auto add_shape_op = [&](ExtraShapeOp shape_op, int32_t x,
+                          tflite::TensorType type,
+                          const std::vector<int32_t>& shape,
+                          const std::string& name) -> int32_t {
+    switch (shape_op) {
+      case ExtraShapeOp::kNone:
+        return x;
+      case ExtraShapeOp::kReshapeShapeInOptions:
+      case ExtraShapeOp::kReshapeTokensAsShape:
+      case ExtraShapeOp::kReshapeClampedTokenAsShape:
+      case ExtraShapeOp::kReshapeConstantWithInputAsShape: {
+        std::vector<int32_t> inputs = {x};
+        if (shape_op == ExtraShapeOp::kReshapeTokensAsShape) {
+          inputs.push_back(t_tokens);
+        } else if (shape_op == ExtraShapeOp::kReshapeClampedTokenAsShape) {
+          inputs.push_back(t_clamped);
+        } else if (shape_op == ExtraShapeOp::kReshapeConstantWithInputAsShape) {
+          const int32_t t_constant =
+              add_tensor(shape, type, name + "_constant",
+                         add_buf(table_bytes.data(), TableRowBytes(options)));
+          inputs = {t_constant, x};
+        }
+        const int32_t t_reshaped = add_tensor(shape, type, name);
+        ops.push_back(tflite::CreateOperator(
+            b, kReshape, b.CreateVector(inputs),
+            b.CreateVector<int32_t>({t_reshaped}),
+            tflite::BuiltinOptions_ReshapeOptions,
+            tflite::CreateReshapeOptions(b, b.CreateVector(shape)).Union()));
+        return t_reshaped;
+      }
+      case ExtraShapeOp::kExpandDimsConstantAxis:
+      case ExtraShapeOp::kExpandDimsTokensAsAxis: {
+        const int32_t t_axis =
+            shape_op == ExtraShapeOp::kExpandDimsConstantAxis
+                ? add_tensor({}, tflite::TensorType_INT32, name + "_axis",
+                             add_buf(&zero, sizeof(zero)))
+                : t_tokens;
+        std::vector<int32_t> expanded_shape = {1};
+        expanded_shape.insert(expanded_shape.end(), shape.begin(), shape.end());
+        const int32_t t_expanded = add_tensor(expanded_shape, type, name);
+        ops.push_back(tflite::CreateOperator(
+            b, kExpandDims, b.CreateVector<int32_t>({x, t_axis}),
+            b.CreateVector<int32_t>({t_expanded}),
+            tflite::BuiltinOptions_ExpandDimsOptions,
+            tflite::CreateExpandDimsOptions(b).Union()));
+        return t_expanded;
+      }
+      case ExtraShapeOp::kSqueeze: {
+        const int32_t t_squeezed = add_tensor(
+            std::vector<int32_t>(shape.begin() + 1, shape.end()), type, name);
+        ops.push_back(tflite::CreateOperator(
+            b, kSqueeze, b.CreateVector<int32_t>({x}),
+            b.CreateVector<int32_t>({t_squeezed}),
+            tflite::BuiltinOptions_SqueezeOptions,
+            tflite::CreateSqueezeOptions(b, b.CreateVector<int32_t>({0}))
+                .Union()));
+        return t_squeezed;
+      }
+    }
+    return x;
+  };
+  // The tensor that the lookup reads as its table.
+  int32_t t_lookup_table = t_table;
+  if (!options.table_delta_bytes.empty()) {
+    const int32_t t_delta =
+        add_tensor(table_shape, tflite::TensorType_FLOAT32, "table_delta",
+                   add_buf(options.table_delta_bytes.data(),
+                           options.table_delta_bytes.size()));
+    t_lookup_table =
+        add_tensor(table_shape, tflite::TensorType_FLOAT32, "table_sum");
+    ops.push_back(tflite::CreateOperator(
+        b, kAdd, b.CreateVector<int32_t>({t_table, t_delta}),
+        b.CreateVector<int32_t>({t_lookup_table}),
+        tflite::BuiltinOptions_AddOptions,
+        tflite::CreateAddOptions(b, tflite::ActivationFunctionType_NONE)
+            .Union()));
+  }
+  ops.push_back(tflite::CreateOperator(
+      b, kMaximum, b.CreateVector<int32_t>({t_tokens, t_zero}),
+      b.CreateVector<int32_t>({t_clamped})));
+  int32_t t_index = t_clamped;
+  if (!options.index_casts.empty()) {
+    std::vector<tflite::TensorType> cast_types = options.index_casts;
+    cast_types.push_back(tflite::TensorType_INT32);
+    tflite::TensorType from = tflite::TensorType_INT32;
+    for (size_t i = 0; i < cast_types.size(); ++i) {
+      const tflite::TensorType to = cast_types[i];
+      const int32_t t_cast =
+          add_tensor({1, 1}, to, "cast" + std::to_string(i));
+      ops.push_back(tflite::CreateOperator(
+          b, kCast, b.CreateVector<int32_t>({t_index}),
+          b.CreateVector<int32_t>({t_cast}), tflite::BuiltinOptions_CastOptions,
+          tflite::CreateCastOptions(b, from, to).Union()));
+      t_index = t_cast;
+      from = to;
+    }
+  }
+  t_index = add_shape_op(options.index_shape_op, t_index,
+                         tflite::TensorType_INT32, {1, 1}, "index_shape_op");
+  ops.push_back(tflite::CreateOperator(
+      b, kReshape, b.CreateVector<int32_t>({t_index, t_flat_shape}),
+      b.CreateVector<int32_t>({t_flat_idx})));
+  ops.push_back(tflite::CreateOperator(
+      b, kEmbLookup, b.CreateVector<int32_t>({t_flat_idx, t_lookup_table}),
+      b.CreateVector<int32_t>({t_raw_emb})));
+  int32_t t_last = t_raw_emb;
+  if (options.has_multiplier) {
+    const int32_t t_mul_const =
+        add_tensor({}, tflite::TensorType_FLOAT32, "mul_const",
+                   add_buf(&options.multiplier, sizeof(options.multiplier)));
+    const int32_t t_scaled =
+        add_tensor(row_shape, tflite::TensorType_FLOAT32, "scaled_emb");
+    ops.push_back(tflite::CreateOperator(
+        b, kMul, b.CreateVector<int32_t>({t_raw_emb, t_mul_const}),
+        b.CreateVector<int32_t>({t_scaled}), tflite::BuiltinOptions_MulOptions,
+        tflite::CreateMulOptions(b, options.mul_activation).Union()));
+    t_last = t_scaled;
+  }
+  t_last = add_shape_op(options.output_shape_op, t_last,
+                        tflite::TensorType_FLOAT32, row_shape,
+                        "output_shape_op");
+  const int32_t t_out =
+      add_tensor({1, 1, dim}, tflite::TensorType_FLOAT32, "embeddings");
+  ops.push_back(tflite::CreateOperator(
+      b, kReshape, b.CreateVector<int32_t>({t_last, t_out_shape}),
+      b.CreateVector<int32_t>({t_out})));
+
+  std::vector<int32_t> subgraph_outputs = {t_out};
+  std::vector<flatbuffers::Offset<tflite::TensorMap>> signature_outputs = {
+      tflite::CreateTensorMap(b, b.CreateString("embeddings"), t_out)};
+  if (options.side_division != SideDivision::kNone) {
+    const int32_t seven = kSideDivisionToken;
+    const int32_t one = 1;
+    const int32_t t_seven =
+        add_tensor({1, 1}, tflite::TensorType_INT32, "side_seven",
+                   add_buf(&seven, sizeof(seven)));
+    const int32_t t_one = add_tensor({1, 1}, tflite::TensorType_INT32,
+                                     "side_one", add_buf(&one, sizeof(one)));
+    const int32_t t_difference =
+        add_tensor({1, 1}, tflite::TensorType_INT32, "side_difference");
+    // Sorts after "embeddings": the embedding stays the first output.
+    const int32_t t_quotient =
+        add_tensor({1, 1}, tflite::TensorType_INT32, "side_quotient");
+    ops.push_back(tflite::CreateOperator(
+        b, kSub, b.CreateVector<int32_t>({t_tokens, t_seven}),
+        b.CreateVector<int32_t>({t_difference}),
+        tflite::BuiltinOptions_SubOptions,
+        tflite::CreateSubOptions(b, tflite::ActivationFunctionType_NONE)
+            .Union()));
+    ops.push_back(tflite::CreateOperator(
+        b, kDiv, b.CreateVector<int32_t>({t_one, t_difference}),
+        b.CreateVector<int32_t>({t_quotient}),
+        tflite::BuiltinOptions_DivOptions,
+        tflite::CreateDivOptions(b, tflite::ActivationFunctionType_NONE)
+            .Union()));
+    if (options.side_division == SideDivision::kSecondOutput) {
+      subgraph_outputs.push_back(t_quotient);
+      signature_outputs.push_back(tflite::CreateTensorMap(
+          b, b.CreateString("side_quotient"), t_quotient));
+    }
+  }
+
+  auto subgraph = tflite::CreateSubGraph(
+      b, b.CreateVector(tensors), b.CreateVector<int32_t>({t_tokens}),
+      b.CreateVector<int32_t>(subgraph_outputs), b.CreateVector(ops),
+      b.CreateString("main"));
+  auto sig = tflite::CreateSignatureDef(
+      b,
+      b.CreateVector(
+          {tflite::CreateTensorMap(b, b.CreateString("tokens"), t_tokens)}),
+      b.CreateVector(signature_outputs), b.CreateString("serving_default"), 0);
+  flatbuffers::Offset<
+      flatbuffers::Vector<flatbuffers::Offset<tflite::SignatureDef>>>
+      signature_defs = 0;
+  if (options.with_signature) signature_defs = b.CreateVector({sig});
+  flatbuffers::Offset<tflite::Model> model;
+  if (external) {
+    const std::vector<flatbuffers::Offset<tflite::ExternalBufferGroup>>
+        ext_groups = {
+            tflite::CreateExternalBufferGroupDirect(b, ""),
+            tflite::CreateExternalBufferGroupDirect(
+                b, options.external_group.c_str()),
+    };
+    const std::vector<flatbuffers::Offset<tflite::ExternalBuffer>> ext_bufs = {
+        tflite::CreateExternalBuffer(b, kExternalBufferId, /*group=*/1,
+                                     options.external_offset,
+                                     table_bytes.size(),
+                                     b.CreateString("unpacked")),
+    };
+    model = tflite::CreateModel(
+        b, 3, b.CreateVector(opcodes), b.CreateVector({subgraph}),
+        b.CreateString("single_token_embedder"), b.CreateVector(buffers), 0, 0,
+        signature_defs, b.CreateVector(ext_groups), b.CreateVector(ext_bufs));
+  } else {
+    model = tflite::CreateModel(
+        b, 3, b.CreateVector(opcodes), b.CreateVector({subgraph}),
+        b.CreateString("single_token_embedder"), b.CreateVector(buffers), 0, 0,
+        signature_defs);
+  }
+  b.Finish(model, "TFL3");
+  return std::vector<uint8_t>(b.GetBufferPointer(),
+                              b.GetBufferPointer() + b.GetSize());
+}
+
+// Arbitrary parameters of the synthetic 3-gram hashed PLE used below.
+constexpr int32_t kNgramEos = 30011;
+constexpr int32_t kNgramHeadDim = 16;
+constexpr size_t kNgramOutFloats = 8 * kNgramHeadDim;
+
+// The multipliers of `BuildTestNgramModel`, by distance from the current
+// token. Limb 4 = 1 on positions 0/1 and limb 1 = 1, limb 2 = 0 on position 2
+// cover the folded `ADD(tok, carry)` and carry-only limb forms.
+constexpr uint64_t kNgramMultipliers[3] = {
+    (1021ULL) | (77ULL << 11) | (1500ULL << 22) | (3ULL << 33) | (1ULL << 44),
+    (517ULL) | (2000ULL << 11) | (9ULL << 22) | (800ULL << 33) | (1ULL << 44),
+    (1999ULL) | (1ULL << 11) | (1234ULL << 33),
+};
+
+// The smallest current token whose product with its multiplier has bit 63.
+constexpr int kNgramFirstTopBitToken = 523335;
+
+std::vector<uint8_t> BuildTestNgramModel(
+    NgramEosRule rule = NgramEosRule::kStandard,
+    NgramLowering lowering = NgramLowering::kFloorDiv,
+    NgramHashVariant variant = NgramHashVariant::kStandard,
+    NgramTopBits top_bits = NgramTopBits::kUnsigned,
+    const NgramOutputMul* output_mul = nullptr) {
+  const std::array<uint64_t, 3> mults = {
+      kNgramMultipliers[0], kNgramMultipliers[1], kNgramMultipliers[2]};
+  return BuildNgramHashedPleModel(kNgramEos, mults, {211, 223, 227, 229},
+                                  {233, 239, 241, 251}, kNgramHeadDim, rule,
+                                  lowering, variant, top_bits, output_mul);
+}
+
+std::string TokensToString(absl::Span<const int> tokens) {
+  std::string out = "[";
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    if (i > 0) out += ", ";
+    out += std::to_string(tokens[i]);
+  }
+  return out + "]";
+}
+
+// A `LookupPrefill()` of `tokens` at `byte_offset` into a tensor that holds
+// two tokens (see `EmbeddingFastPathTest::ExpectPrefillOffsetCases`).
+struct PrefillOffsetCase {
+  size_t byte_offset;
+  std::vector<int> tokens;
+  bool ok;
+  // Part of the error message when not `ok`.
+  const char* message;
+};
+
+// For `PrefillAliasCase`: the token IDs are in a vector of their own, not in
+// the memory of the output tensor.
+constexpr size_t kOwnStorage = std::numeric_limits<size_t>::max();
+
+// A `LookupPrefill()` of `tokens` after `preceding` at `byte_offset`, with the
+// token IDs stored in the memory of the output tensor itself or in the guard
+// bytes behind it (see `EmbeddingFastPathTest::ExpectPrefillAliasCases`).
+struct PrefillAliasCase {
+  const char* name;
+  size_t byte_offset;
+  std::vector<int> tokens;
+  // Where the IDs of `tokens` are: at this byte offset from the tensor's first
+  // byte, or `kOwnStorage`. With no IDs, the empty span points there.
+  size_t tokens_at;
+  std::vector<int> preceding;
+  size_t preceding_at;
+  // Whether the IDs share bytes with the rows that the call writes.
+  bool overlaps;
+};
+
+}  // namespace
+
+// Fixture for tests comparing an embedder with the native fast path disabled
+// (`ref`, every lookup runs the compiled model) with one built from the same
+// model with the fast path allowed (`fast`).
+class EmbeddingFastPathTest : public EmbeddingLookupTextTest {
+ protected:
+  using WeightInMemoryMap =
+      absl::flat_hash_map<std::string, absl::Span<const std::byte>>;
+
+  struct EmbedderPair {
+    std::unique_ptr<EmbeddingLookupText> ref;
+    std::unique_ptr<EmbeddingLookupText> fast;
+  };
+
+  // Where the weights that a model keeps outside its flatbuffer are, as the
+  // caller of `EmbeddingLookupText::Create()` passes them.
+  struct ExternalWeights {
+    // Groups that are in memory.
+    const WeightInMemoryMap* weight_map = nullptr;
+    // The weight file (none when empty) and the groups that are sections of
+    // it.
+    std::string weight_file_path;
+    litert::Options::ScopedWeightSectionMap sections;
+    // The serialized model.
+    absl::string_view model_buffer;
+  };
+
+  void CreatePair(const Model& model, EmbedderPair* pair,
+                  const ExternalWeights& weights) {
+    auto create = [&](std::unique_ptr<EmbeddingLookupText>* embedder) {
+      std::optional<ScopedFile> file;
+      if (!weights.weight_file_path.empty()) {
+        ASSERT_OK_AND_ASSIGN(ScopedFile opened,
+                             ScopedFile::Open(weights.weight_file_path));
+        file = std::move(opened);
+      }
+      ASSERT_OK_AND_ASSIGN(
+          *embedder, EmbeddingLookupText::Create(
+                         *env_, &model, std::nullopt, std::move(file),
+                         weights.sections, weights.weight_map,
+                         weights.model_buffer));
+    };
+    {
+      ScopedEnv off(kFastPathEnvVariable, "0");
+      ASSERT_NO_FATAL_FAILURE(create(&pair->ref));
+    }
+    {
+      ScopedEnv on(kFastPathEnvVariable, "1");
+      ASSERT_NO_FATAL_FAILURE(create(&pair->fast));
+    }
+    ASSERT_FALSE(pair->ref->HasNativeFastPathForTesting());
+  }
+
+  void CreatePair(const Model& model, EmbedderPair* pair,
+                  const WeightInMemoryMap* weight_map = nullptr,
+                  absl::string_view model_buffer = {}) {
+    ExternalWeights weights;
+    weights.weight_map = weight_map;
+    weights.model_buffer = model_buffer;
+    CreatePair(model, pair, weights);
+  }
+
+  // Writes `bytes` to a new file `name` in the test's temporary directory and
+  // returns its path.
+  static std::string WriteTempFile(const std::string& name,
+                                   const std::vector<uint8_t>& bytes) {
+    const std::string path = ::testing::TempDir() + "/" + name;
+    FILE* f = std::fopen(path.c_str(), "wb");
+    EXPECT_NE(f, nullptr);
+    if (f != nullptr) {
+      EXPECT_EQ(std::fwrite(bytes.data(), 1, bytes.size(), f), bytes.size());
+      std::fclose(f);
+    }
+    return path;
+  }
+
+  // Copies `bytes` into `storage` at an address aligned like a LiteRT host
+  // memory buffer, and returns the copy.
+  static absl::Span<const std::byte> AlignedCopy(
+      const std::vector<uint8_t>& bytes, std::vector<std::byte>* storage) {
+    storage->assign(bytes.size() + LITERT_HOST_MEMORY_BUFFER_ALIGNMENT,
+                    std::byte{0});
+    const size_t misalignment = reinterpret_cast<uintptr_t>(storage->data()) %
+                                LITERT_HOST_MEMORY_BUFFER_ALIGNMENT;
+    std::byte* aligned =
+        storage->data() + (LITERT_HOST_MEMORY_BUFFER_ALIGNMENT - misalignment) %
+                              LITERT_HOST_MEMORY_BUFFER_ALIGNMENT;
+    std::memcpy(aligned, bytes.data(), bytes.size());
+    return absl::MakeConstSpan(aligned, bytes.size());
+  }
+
+  static absl::string_view AsStringView(const std::vector<uint8_t>& bytes) {
+    return absl::string_view(reinterpret_cast<const char*>(bytes.data()),
+                             bytes.size());
+  }
+
+  // Creates a `[1, capacity, ...]` float32 tensor matching the output layout
+  // of `embedder`.
+  Expected<TensorBuffer> CreatePrefillBuffer(EmbeddingLookupText& embedder,
+                                             size_t capacity) {
+    // `GetOutputBufferType()` returns by value: keep it alive while its
+    // dimensions are read.
+    const std::optional<RankedTensorType> output_type =
+        embedder.GetOutputBufferType();
+    const auto layout_dims = output_type.value().Layout().Dimensions();
+    Dimensions dims(layout_dims.begin(), layout_dims.end());
+    dims[1] = static_cast<int32_t>(capacity);
+    return GetTensorBuffer(dims);
+  }
+
+  // Runs `LookupPrefill` into a fresh tensor holding `capacity` tokens and
+  // returns all of its bytes (including the padding after `tokens`).
+  absl::Status PrefillBytes(EmbeddingLookupText& embedder,
+                            absl::Span<const int> tokens,
+                            absl::Span<const int> preceding, size_t capacity,
+                            std::vector<uint8_t>* bytes) {
+    LITERT_ASSIGN_OR_RETURN(TensorBuffer buffer,
+                            CreatePrefillBuffer(embedder, capacity));
+    absl::Status status = embedder.LookupPrefill(tokens, &buffer, 0, preceding);
+    if (!status.ok()) return status;
+    LITERT_ASSIGN_OR_RETURN(
+        auto lock, ::litert::TensorBufferScopedLock::Create(
+                       buffer, ::litert::TensorBuffer::LockMode::kRead));
+    const auto* data = static_cast<const uint8_t*>(lock.second);
+    bytes->assign(
+        data, data + capacity * embedder.GetFloatsPerToken() * sizeof(float));
+    return absl::OkStatus();
+  }
+
+  // Expects `ref` and `fast` to fill bit-identical prefill tensors.
+  void ExpectPrefillParity(EmbedderPair& pair, absl::Span<const int> tokens,
+                           absl::Span<const int> preceding, size_t capacity) {
+    std::vector<uint8_t> ref_bytes;
+    std::vector<uint8_t> fast_bytes;
+    ASSERT_OK(PrefillBytes(*pair.ref, tokens, preceding, capacity, &ref_bytes));
+    ASSERT_OK(
+        PrefillBytes(*pair.fast, tokens, preceding, capacity, &fast_bytes));
+    ASSERT_EQ(ref_bytes.size(), fast_bytes.size());
+    EXPECT_EQ(
+        std::memcmp(ref_bytes.data(), fast_bytes.data(), ref_bytes.size()), 0)
+        << "tokens=" << TokensToString(tokens)
+        << " preceding=" << TokensToString(preceding);
+  }
+
+  // Runs every case as `embedder.LookupPrefill(tokens, tensor, byte_offset,
+  // preceding)` on a tensor that holds two tokens and wraps host memory with
+  // guard bytes behind it. A failing case must leave the tensor and the guard
+  // untouched. A passing one writes the tokens' rows (as `reference` decodes
+  // them) and the default embedding into the rows after them, and nothing
+  // else: neither the rows before the offset nor the guard.
+  void ExpectPrefillOffsetCases(EmbeddingLookupText& embedder,
+                                EmbeddingLookupText& reference,
+                                const std::vector<int>& preceding,
+                                const std::vector<PrefillOffsetCase>& cases) {
+    constexpr size_t kTokens = 2;
+    constexpr size_t kGuardBytes = 64;
+    constexpr size_t kAlignment = 64;
+    constexpr uint8_t kSentinel = 0xA5;
+    const size_t floats = embedder.GetFloatsPerToken();
+    const size_t row = floats * sizeof(float);
+    const size_t tensor_bytes = kTokens * row;
+
+    // An aligned block: the tensor's bytes, then the guard.
+    std::vector<uint8_t> storage(tensor_bytes + kGuardBytes + kAlignment);
+    uint8_t* block = storage.data();
+    while (reinterpret_cast<uintptr_t>(block) % kAlignment != 0) ++block;
+
+    const std::optional<RankedTensorType> output_type =
+        embedder.GetOutputBufferType();
+    const auto layout_dims = output_type.value().Layout().Dimensions();
+    Dimensions dims(layout_dims.begin(), layout_dims.end());
+    dims[1] = static_cast<int32_t>(kTokens);
+    Layout layout(dims);
+    RankedTensorType tensor_type(ElementType::Float32, std::move(layout));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        TensorBuffer buffer,
+        TensorBuffer::CreateFromHostMemory(*env_, tensor_type, block,
+                                           tensor_bytes));
+
+    const std::vector<float>& default_row =
+        reference.GetDefaultEmbeddingVector();
+    ASSERT_EQ(default_row.size(), floats);
+    for (const PrefillOffsetCase& c : cases) {
+      SCOPED_TRACE("byte_offset=" + std::to_string(c.byte_offset) +
+                   " tokens=" + TokensToString(c.tokens));
+      std::fill(block, block + tensor_bytes + kGuardBytes, kSentinel);
+      const absl::Status status =
+          embedder.LookupPrefill(c.tokens, &buffer, c.byte_offset, preceding);
+
+      std::vector<uint8_t> expected(tensor_bytes + kGuardBytes, kSentinel);
+      if (c.ok) {
+        EXPECT_OK(status);
+        const size_t first = c.byte_offset / row;
+        ASSERT_LE(first + c.tokens.size(), kTokens);
+        std::vector<int> window = preceding;
+        std::vector<float> decoded(floats);
+        for (size_t i = 0; i < c.tokens.size(); ++i) {
+          window.push_back(c.tokens[i]);
+          ASSERT_OK(reference.LookupDecode(window, decoded));
+          std::memcpy(expected.data() + (first + i) * row, decoded.data(),
+                      row);
+        }
+        for (size_t t = first + c.tokens.size(); t < kTokens; ++t) {
+          std::memcpy(expected.data() + t * row, default_row.data(), row);
+        }
+      } else {
+        EXPECT_THAT(status,
+                    testing::status::StatusIs(absl::StatusCode::kInvalidArgument,
+                                              testing::HasSubstr(c.message)));
+      }
+      EXPECT_EQ(std::memcmp(block, expected.data(), expected.size()), 0);
+    }
+  }
+
+  // Runs every case as `LookupPrefill(tokens, tensor, byte_offset, preceding)`
+  // on `pair.ref` and on `pair.fast`, on a tensor that holds `capacity` tokens
+  // and wraps host memory with guard bytes behind it, where the case keeps its
+  // token IDs. A case whose IDs overlap the rows that the call writes is an
+  // InvalidArgumentError that leaves the tensor, the IDs and the guard
+  // untouched, and reaches no compiled model. Any other case writes the rows
+  // that the same prefill writes with the IDs in vectors of their own (the
+  // tokens' rows and the default embedding after them, as `pair.ref` computes
+  // them), and nothing else: neither the rows before the offset, where the
+  // IDs may be, nor the guard.
+  void ExpectPrefillAliasCases(EmbedderPair& pair, size_t capacity,
+                               const std::vector<PrefillAliasCase>& cases) {
+    constexpr size_t kGuardBytes = 64;
+    constexpr size_t kAlignment = 64;
+    constexpr uint8_t kSentinel = 0xA5;
+    const size_t row = pair.ref->GetFloatsPerToken() * sizeof(float);
+    const size_t tensor_bytes = capacity * row;
+    const size_t block_bytes = tensor_bytes + kGuardBytes;
+
+    // An aligned block: the tensor's bytes, then the guard.
+    std::vector<uint8_t> storage(block_bytes + kAlignment);
+    uint8_t* block = storage.data();
+    while (reinterpret_cast<uintptr_t>(block) % kAlignment != 0) ++block;
+
+    const std::optional<RankedTensorType> output_type =
+        pair.ref->GetOutputBufferType();
+    const auto layout_dims = output_type.value().Layout().Dimensions();
+    Dimensions dims(layout_dims.begin(), layout_dims.end());
+    dims[1] = static_cast<int32_t>(capacity);
+    Layout layout(dims);
+    RankedTensorType tensor_type(ElementType::Float32, std::move(layout));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        TensorBuffer buffer,
+        TensorBuffer::CreateFromHostMemory(*env_, tensor_type, block,
+                                           tensor_bytes));
+
+    // Stores `ids` at `block + at` and returns them as they are there, or
+    // returns `ids` themselves for `kOwnStorage`.
+    auto place = [&](const std::vector<int>& ids,
+                     size_t at) -> absl::Span<const int> {
+      if (at == kOwnStorage) return ids;
+      EXPECT_EQ(at % alignof(int), 0u);
+      EXPECT_LE(at + ids.size() * sizeof(int), block_bytes);
+      if (!ids.empty()) {
+        std::memcpy(block + at, ids.data(), ids.size() * sizeof(int));
+      }
+      return absl::MakeConstSpan(reinterpret_cast<const int*>(block + at),
+                                 ids.size());
+    };
+
+    for (EmbeddingLookupText* embedder : {pair.ref.get(), pair.fast.get()}) {
+      const bool is_fast = embedder == pair.fast.get();
+      for (const PrefillAliasCase& c : cases) {
+        SCOPED_TRACE(std::string(is_fast ? "fast: " : "ref: ") + c.name);
+        ASSERT_EQ(c.byte_offset % row, 0u);
+        ASSERT_LE(c.byte_offset, tensor_bytes);
+        std::fill(block, block + block_bytes, kSentinel);
+        const absl::Span<const int> tokens = place(c.tokens, c.tokens_at);
+        const absl::Span<const int> preceding =
+            place(c.preceding, c.preceding_at);
+        const std::vector<uint8_t> snapshot(block, block + block_bytes);
+
+        const size_t before = embedder->CompiledModelLookupCountForTesting();
+        const absl::Status status =
+            embedder->LookupPrefill(tokens, &buffer, c.byte_offset, preceding);
+        const size_t compiled_lookups =
+            embedder->CompiledModelLookupCountForTesting() - before;
+
+        std::vector<uint8_t> expected = snapshot;
+        if (c.overlaps) {
+          EXPECT_THAT(status, testing::status::StatusIs(
+                                  absl::StatusCode::kInvalidArgument,
+                                  testing::HasSubstr("must not overlap")));
+          EXPECT_EQ(compiled_lookups, 0u);
+        } else {
+          ASSERT_OK(status);
+          // The same prefill, with the IDs in vectors of their own.
+          std::vector<uint8_t> rows;
+          ASSERT_OK(PrefillBytes(*pair.ref, c.tokens, c.preceding,
+                                 capacity - c.byte_offset / row, &rows));
+          ASSERT_EQ(rows.size(), tensor_bytes - c.byte_offset);
+          std::memcpy(expected.data() + c.byte_offset, rows.data(),
+                      rows.size());
+          // Served natively.
+          if (is_fast) EXPECT_EQ(compiled_lookups, 0u);
+        }
+        EXPECT_EQ(std::memcmp(block, expected.data(), expected.size()), 0);
+      }
+    }
+  }
+
+  // Expects `ref` and `fast` to decode `window` (`[preceding..., token]`) to
+  // bit-identical embeddings.
+  void ExpectDecodeParity(EmbedderPair& pair, absl::Span<const int> window) {
+    std::vector<float> ref_out(pair.ref->GetFloatsPerToken());
+    std::vector<float> fast_out(pair.fast->GetFloatsPerToken());
+    ASSERT_OK(pair.ref->LookupDecode(window, ref_out));
+    ASSERT_OK(pair.fast->LookupDecode(window, fast_out));
+    ASSERT_EQ(ref_out.size(), fast_out.size());
+    EXPECT_EQ(std::memcmp(ref_out.data(), fast_out.data(),
+                          ref_out.size() * sizeof(float)),
+              0)
+        << "window=" << TokensToString(window);
+  }
+
+  // Decode, serial prefill (< 64 tokens) and parallel prefill (>= 64 tokens)
+  // parity for a single-token embedder with `vocab` rows. When `expect_native`
+  // is set, none of the `fast` lookups may reach the compiled model.
+  void ExpectSingleTokenParity(EmbedderPair& pair, int32_t vocab,
+                               bool expect_native) {
+    const size_t before = pair.fast->CompiledModelLookupCountForTesting();
+    for (int token : {-1, 0, 1, 2, 41, 42, vocab - 2, vocab - 1}) {
+      ExpectDecodeParity(pair, {token});
+    }
+    const std::vector<int> few = {3, vocab - 1, -1, 0, 17, 42, 5, -7, 1, 63};
+    ExpectPrefillParity(pair, few, {}, few.size() + 2);
+    std::vector<int> many(80);
+    for (int i = 0; i < 80; ++i) {
+      many[i] = (i % 13 == 0) ? -1 : ((i * 7 + 3) % vocab);
+    }
+    ExpectPrefillParity(pair, many, {}, many.size() + 4);
+    const size_t delta =
+        pair.fast->CompiledModelLookupCountForTesting() - before;
+    if (expect_native) {
+      EXPECT_EQ(delta, 0u);
+    } else {
+      EXPECT_GT(delta, 0u);
+    }
+  }
+
+  // For a pair built from the topology of `ngram_ple_topology_test_data.h`:
+  // decode and prefill parity on windows that cover the EOS and negative-token
+  // rewrites and both values of bit 63 of the hash, none of which may reach
+  // the compiled model of `pair.fast`. Defined with the replica's builder.
+  void ExpectPleReplicaParityServedNatively(EmbedderPair& pair);
+
+  // Runs `kPrefillThreads` threads prefilling `prefill_tokens[t]` and one
+  // thread decoding `decode_windows` concurrently on `pair.fast`, and expects
+  // every result to equal the single-threaded `pair.ref` result. With
+  // `failing_windows`, lookups that the compiled model rejects, one more
+  // thread decodes those, and expects the status code that `pair.ref` returns
+  // for each. `compiled_lookups_per_iteration` is the number of lookups that
+  // the native path leaves to the compiled model of `pair.fast` in one
+  // iteration of all the threads: one prefill of each of `prefill_tokens`, one
+  // decode of each of `decode_windows` and of `failing_windows`.
+  void ExpectConcurrentLookupsMatchReference(
+      EmbedderPair& pair, const std::vector<std::vector<int>>& prefill_tokens,
+      const std::vector<int>& preceding,
+      const std::vector<std::vector<int>>& decode_windows,
+      size_t compiled_lookups_per_iteration = 0,
+      const std::vector<std::vector<int>>& failing_windows = {}) {
+    constexpr int kIterations = 50;
+    EmbeddingLookupText& fast = *pair.fast;
+    const size_t floats = fast.GetFloatsPerToken();
+
+    std::vector<std::vector<uint8_t>> expected_prefill(prefill_tokens.size());
+    std::vector<TensorBuffer> buffers;
+    for (size_t t = 0; t < prefill_tokens.size(); ++t) {
+      const size_t capacity = prefill_tokens[t].size() + 2;
+      ASSERT_OK(PrefillBytes(*pair.ref, prefill_tokens[t], preceding, capacity,
+                             &expected_prefill[t]));
+      LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer buffer,
+                                  CreatePrefillBuffer(fast, capacity));
+      buffers.push_back(std::move(buffer));
+    }
+    std::vector<std::vector<float>> expected_decode;
+    for (const auto& window : decode_windows) {
+      expected_decode.emplace_back(floats);
+      ASSERT_OK(pair.ref->LookupDecode(window, expected_decode.back()));
+    }
+    // After every expected output: the lookups that the reference rejects.
+    std::vector<absl::StatusCode> expected_failure;
+    for (const auto& window : failing_windows) {
+      std::vector<float> out(floats);
+      const absl::Status status = pair.ref->LookupDecode(window, out);
+      ASSERT_FALSE(status.ok()) << "window=" << TokensToString(window);
+      expected_failure.push_back(status.code());
+    }
+
+    const size_t before = fast.CompiledModelLookupCountForTesting();
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (size_t t = 0; t < prefill_tokens.size(); ++t) {
+      threads.emplace_back([&, t]() {
+        for (int iter = 0; iter < kIterations; ++iter) {
+          if (!fast.LookupPrefill(prefill_tokens[t], &buffers[t], 0, preceding)
+                   .ok()) {
+            ++failures;
+            continue;
+          }
+          auto lock = ::litert::TensorBufferScopedLock::Create(
+              buffers[t], ::litert::TensorBuffer::LockMode::kRead);
+          if (!lock.HasValue() ||
+              std::memcmp(lock->second, expected_prefill[t].data(),
+                          expected_prefill[t].size()) != 0) {
+            ++failures;
+          }
+        }
+      });
+    }
+    threads.emplace_back([&]() {
+      std::vector<float> out(floats);
+      for (int iter = 0; iter < kIterations; ++iter) {
+        for (size_t w = 0; w < decode_windows.size(); ++w) {
+          if (!fast.LookupDecode(decode_windows[w], out).ok() ||
+              std::memcmp(out.data(), expected_decode[w].data(),
+                          floats * sizeof(float)) != 0) {
+            ++failures;
+          }
+        }
+      }
+    });
+    if (!failing_windows.empty()) {
+      threads.emplace_back([&]() {
+        std::vector<float> out(floats);
+        for (int iter = 0; iter < kIterations; ++iter) {
+          for (size_t w = 0; w < failing_windows.size(); ++w) {
+            const absl::Status status =
+                fast.LookupDecode(failing_windows[w], out);
+            if (status.ok() || status.code() != expected_failure[w]) {
+              ++failures;
+            }
+          }
+        }
+      });
+    }
+    for (std::thread& thread : threads) thread.join();
+    EXPECT_EQ(failures.load(), 0);
+    // The compiled model path is serialized, so its lookups are counted
+    // exactly: those that the native path left to it, and no others. 0 means
+    // that everything above stayed on the native path.
+    EXPECT_EQ(fast.CompiledModelLookupCountForTesting() - before,
+              kIterations * compiled_lookups_per_iteration);
+  }
+};
+
+struct DtypeCase {
+  const char* name;
+  tflite::TensorType table_type;
+  TableQuant quant;
+  tflite::TensorType scales_type;
+  bool has_multiplier;
+  bool expect_fast_path;
+};
+
+class EmbeddingFastPathDtypeTest
+    : public EmbeddingFastPathTest,
+      public testing::WithParamInterface<DtypeCase> {};
+
+TEST_P(EmbeddingFastPathDtypeTest, SingleTokenMatchesCompiledModelBitForBit) {
+  const DtypeCase& param = GetParam();
+  SingleTokenEmbedderOptions options;
+  options.table_type = param.table_type;
+  options.quant = param.quant;
+  options.scales_type = param.scales_type;
+  options.has_multiplier = param.has_multiplier;
+  options.multiplier = 0.5f;
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  EXPECT_EQ(pair.fast->HasNativeFastPathForTesting(), param.expect_fast_path);
+  ExpectSingleTokenParity(pair, options.vocab, param.expect_fast_path);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DtypesAndScaleLayouts, EmbeddingFastPathDtypeTest,
+    testing::Values(
+        DtypeCase{"Float32WithMultiplier", tflite::TensorType_FLOAT32,
+                  TableQuant::kNone, tflite::TensorType_FLOAT16,
+                  /*has_multiplier=*/true, /*expect_fast_path=*/true},
+        // TFLite has no float16-table -> float32 lookup (the kernel treats the
+        // table as hybrid int8 data), so there is no native float16 decoding:
+        // float16 tables are rejected structurally and keep the compiled
+        // model.
+        DtypeCase{"Float16TableIsRejected", tflite::TensorType_FLOAT16,
+                  TableQuant::kNone, tflite::TensorType_FLOAT16,
+                  /*has_multiplier=*/false, /*expect_fast_path=*/false},
+        DtypeCase{"Int8PerChannel", tflite::TensorType_INT8,
+                  TableQuant::kPerChannel, tflite::TensorType_FLOAT16,
+                  /*has_multiplier=*/false, /*expect_fast_path=*/true},
+        DtypeCase{"Int4PerChannel", tflite::TensorType_INT4,
+                  TableQuant::kPerChannel, tflite::TensorType_FLOAT16,
+                  /*has_multiplier=*/true, /*expect_fast_path=*/true},
+        DtypeCase{"Int2PerChannel", tflite::TensorType_INT2,
+                  TableQuant::kPerChannel, tflite::TensorType_FLOAT16,
+                  /*has_multiplier=*/false, /*expect_fast_path=*/true},
+        DtypeCase{"Int4BlockSizeFloat16Scales", tflite::TensorType_INT4,
+                  TableQuant::kBlockSize, tflite::TensorType_FLOAT16,
+                  /*has_multiplier=*/false, /*expect_fast_path=*/true},
+        DtypeCase{"Int2BlockSizeFloat16Scales", tflite::TensorType_INT2,
+                  TableQuant::kBlockSize, tflite::TensorType_FLOAT16,
+                  /*has_multiplier=*/true, /*expect_fast_path=*/true},
+        // Blockwise float32 scales keep the compiled model: TFLite reads them
+        // as float32 only for a table quantized with a block shape (for one
+        // with a block size it reads the scales tensor as float16 whatever its
+        // type), and the graph API does not tell the two kinds of table apart.
+        // These cases still check that the compiled model serves them.
+        DtypeCase{"Int8BlockShapeFloat32Scales", tflite::TensorType_INT8,
+                  TableQuant::kBlockShape, tflite::TensorType_FLOAT32,
+                  /*has_multiplier=*/false, /*expect_fast_path=*/false},
+        DtypeCase{"Int4BlockShapeFloat32Scales", tflite::TensorType_INT4,
+                  TableQuant::kBlockShape, tflite::TensorType_FLOAT32,
+                  /*has_multiplier=*/true, /*expect_fast_path=*/false},
+        DtypeCase{"Int8BlockShapeFloat16Scales", tflite::TensorType_INT8,
+                  TableQuant::kBlockShape, tflite::TensorType_FLOAT16,
+                  /*has_multiplier=*/false, /*expect_fast_path=*/true},
+        DtypeCase{"Int4BlockShapeFloat16Scales", tflite::TensorType_INT4,
+                  TableQuant::kBlockShape, tflite::TensorType_FLOAT16,
+                  /*has_multiplier=*/true, /*expect_fast_path=*/true},
+        DtypeCase{"Int2BlockShapeFloat16Scales", tflite::TensorType_INT2,
+                  TableQuant::kBlockShape, tflite::TensorType_FLOAT16,
+                  /*has_multiplier=*/false, /*expect_fast_path=*/true},
+        DtypeCase{"Int2BlockShapeFloat32Scales", tflite::TensorType_INT2,
+                  TableQuant::kBlockShape, tflite::TensorType_FLOAT32,
+                  /*has_multiplier=*/false, /*expect_fast_path=*/false}),
+    [](const testing::TestParamInfo<DtypeCase>& info) {
+      return std::string(info.param.name);
+    });
+
+TEST_F(EmbeddingFastPathTest, InMemoryWeightMapTableUsesFastPath) {
+  constexpr char kGroup[] = "in_memory_weights";
+  SingleTokenEmbedderOptions options;
+  options.table_type = tflite::TensorType_INT4;
+  options.quant = TableQuant::kBlockSize;
+  options.external_group = kGroup;
+  const std::vector<uint8_t> table = MakeTableBytes(options);
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+
+  // The table is only reachable through the in-memory weight map (there is no
+  // weight file), in storage aligned like a LiteRT host memory buffer.
+  std::vector<std::byte> storage(table.size() +
+                                 LITERT_HOST_MEMORY_BUFFER_ALIGNMENT);
+  const size_t misalignment = reinterpret_cast<uintptr_t>(storage.data()) %
+                              LITERT_HOST_MEMORY_BUFFER_ALIGNMENT;
+  std::byte* aligned =
+      storage.data() + (LITERT_HOST_MEMORY_BUFFER_ALIGNMENT - misalignment) %
+                           LITERT_HOST_MEMORY_BUFFER_ALIGNMENT;
+  std::memcpy(aligned, table.data(), table.size());
+  WeightInMemoryMap weight_map;
+  weight_map.emplace(kGroup, absl::MakeConstSpan(aligned, table.size()));
+
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(
+      CreatePair(model, &pair, &weight_map, AsStringView(model_bytes)));
+  EXPECT_TRUE(pair.fast->HasNativeFastPathForTesting());
+  ExpectSingleTokenParity(pair, options.vocab, /*expect_native=*/true);
+}
+
+TEST_F(EmbeddingFastPathTest, SingleTokenOutOfRangeTokenFallsBack) {
+  SingleTokenEmbedderOptions options;
+  options.table_type = tflite::TensorType_INT4;
+  options.quant = TableQuant::kBlockSize;
+  const int32_t vocab = options.vocab;
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+  const size_t floats = pair.ref->GetFloatsPerToken();
+
+  // Reference outputs are taken before any out-of-range token is sent to the
+  // reference model.
+  const std::vector<int> valid_tokens = {0, 5, vocab - 1};
+  std::vector<std::vector<float>> expected;
+  for (int token : valid_tokens) {
+    expected.emplace_back(floats);
+    ASSERT_OK(pair.ref->LookupDecode(token, expected.back()));
+  }
+
+  // The last row is still served natively.
+  std::vector<float> out(floats);
+  size_t fast_before = pair.fast->CompiledModelLookupCountForTesting();
+  ASSERT_OK(pair.fast->LookupDecode(vocab - 1, out));
+  EXPECT_EQ(out, expected.back());
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), fast_before);
+
+  // Tokens at and above the number of rows are left to the compiled model,
+  // which rejects them exactly as it does without the fast path.
+  for (int token : {vocab, vocab + 1000}) {
+    SCOPED_TRACE(token);
+    const size_t ref_before = pair.ref->CompiledModelLookupCountForTesting();
+    fast_before = pair.fast->CompiledModelLookupCountForTesting();
+    std::vector<float> ref_out(floats);
+    const absl::Status ref_status = pair.ref->LookupDecode(token, ref_out);
+    const absl::Status fast_status = pair.fast->LookupDecode(token, out);
+    EXPECT_FALSE(ref_status.ok());
+    EXPECT_FALSE(fast_status.ok());
+    EXPECT_EQ(ref_status.code(), fast_status.code());
+    EXPECT_EQ(pair.ref->CompiledModelLookupCountForTesting() - ref_before, 1u);
+    EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting() - fast_before,
+              1u);
+  }
+
+  // A prefill containing an out-of-range token fails in both as well.
+  const std::vector<int> bad_prefill = {1, 2, vocab, 3};
+  std::vector<uint8_t> bytes;
+  const absl::Status ref_prefill =
+      PrefillBytes(*pair.ref, bad_prefill, {}, bad_prefill.size(), &bytes);
+  const absl::Status fast_prefill =
+      PrefillBytes(*pair.fast, bad_prefill, {}, bad_prefill.size(), &bytes);
+  EXPECT_FALSE(ref_prefill.ok());
+  EXPECT_FALSE(fast_prefill.ok());
+  EXPECT_EQ(ref_prefill.code(), fast_prefill.code());
+
+  // Valid lookups are unaffected afterwards.
+  for (size_t i = 0; i < valid_tokens.size(); ++i) {
+    SCOPED_TRACE(valid_tokens[i]);
+    std::vector<float> ref_out(floats);
+    ASSERT_OK(pair.ref->LookupDecode(valid_tokens[i], ref_out));
+    ASSERT_OK(pair.fast->LookupDecode(valid_tokens[i], out));
+    EXPECT_EQ(ref_out, expected[i]);
+    EXPECT_EQ(out, expected[i]);
+  }
+  ExpectPrefillParity(pair, {4, vocab - 1, -1, 9}, {}, 6);
+}
+
+TEST_F(EmbeddingFastPathTest, SingleTokenNegativeTokensUseDefaultEmbedding) {
+  SingleTokenEmbedderOptions options;
+  options.table_type = tflite::TensorType_INT8;
+  options.quant = TableQuant::kPerChannel;
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+
+  const size_t before = pair.fast->CompiledModelLookupCountForTesting();
+  std::vector<float> out(pair.fast->GetFloatsPerToken());
+  for (int token : {-1, -2, -3, -4, -1000}) {
+    SCOPED_TRACE(token);
+    ASSERT_OK(pair.fast->LookupDecode(token, out));
+    EXPECT_EQ(out, pair.fast->GetDefaultEmbeddingVector());
+    ExpectDecodeParity(pair, {token});
+  }
+  EXPECT_EQ(pair.fast->GetDefaultEmbeddingVector(),
+            pair.ref->GetDefaultEmbeddingVector());
+  ExpectPrefillParity(pair, {-1, 7, -2, -3, 9, -4}, {}, 8);
+  std::vector<int> many(96);
+  for (int i = 0; i < 96; ++i) {
+    many[i] = (i % 5 == 0) ? -1 - (i % 4) : (i * 11 + 1) % options.vocab;
+  }
+  ExpectPrefillParity(pair, many, {}, many.size());
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), before);
+}
+
+TEST_F(EmbeddingFastPathTest, MulWithFusedActivationIsRejected) {
+  // Probe rows (0, 1, 42 and the last row) are strictly positive, so RELU is
+  // the identity on them and self-verification alone would not notice it.
+  // Every other row is negative and clamped to 0 by the fused RELU.
+  SingleTokenEmbedderOptions options;
+  options.table_type = tflite::TensorType_FLOAT32;
+  options.has_multiplier = true;
+  options.multiplier = 0.5f;
+  options.mul_activation = tflite::ActivationFunctionType_RELU;
+  std::vector<float> table(static_cast<size_t>(options.vocab) * options.dim);
+  for (int32_t row = 0; row < options.vocab; ++row) {
+    const bool probe_row =
+        row == 0 || row == 1 || row == 42 || row == options.vocab - 1;
+    for (int32_t col = 0; col < options.dim; ++col) {
+      const float magnitude = 0.25f * static_cast<float>(1 + (row + col) % 9);
+      table[static_cast<size_t>(row) * options.dim + col] =
+          probe_row ? magnitude : -magnitude;
+    }
+  }
+  options.table_bytes.resize(table.size() * sizeof(float));
+  std::memcpy(options.table_bytes.data(), table.data(),
+              options.table_bytes.size());
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  EXPECT_FALSE(pair.fast->HasNativeFastPathForTesting());
+
+  // A negative row is clamped by the compiled model, in both embedders.
+  std::vector<float> ref_out(pair.ref->GetFloatsPerToken());
+  ASSERT_OK(pair.ref->LookupDecode(7, ref_out));
+  EXPECT_THAT(ref_out, testing::Each(testing::Eq(0.0f)));
+  ExpectDecodeParity(pair, {7});
+  ExpectSingleTokenParity(pair, options.vocab, /*expect_native=*/false);
+}
+
+// An element of a table row and the multiplier of the trailing MUL, where the
+// element or its product is not zero or a normal float: kernels differ on
+// those.
+struct MulOutsideNormalFloatsCase {
+  const char* name;
+  float multiplier;
+  float element;
+};
+
+class EmbeddingFastPathMulTest
+    : public EmbeddingFastPathTest,
+      public testing::WithParamInterface<MulOutsideNormalFloatsCase> {};
+
+TEST_P(EmbeddingFastPathMulTest, RowOutsideNormalFloatsIsLeftToCompiledModel) {
+  const MulOutsideNormalFloatsCase& param = GetParam();
+  // Not a row that initialization probes (0, 1, 42 and the last row), so
+  // self-verification does not see the element.
+  constexpr int kRow = 7;
+  SingleTokenEmbedderOptions options;
+  options.table_type = tflite::TensorType_FLOAT32;
+  options.has_multiplier = true;
+  options.multiplier = param.multiplier;
+  options.table_bytes = MakeTableBytes(options);
+  // The element and its negative, among the row's ordinary elements.
+  for (int32_t col = 0; col < options.dim; col += 3) {
+    const float element = (col % 2 == 0) ? param.element : -param.element;
+    std::memcpy(options.table_bytes.data() +
+                    (static_cast<size_t>(kRow) * options.dim + col) *
+                        sizeof(float),
+                &element, sizeof(float));
+  }
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+
+  // The compiled model decodes the row, whichever kernel runs its MUL.
+  size_t before = pair.fast->CompiledModelLookupCountForTesting();
+  ExpectDecodeParity(pair, {kRow});
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting() - before, 1u);
+
+  // In a prefill, serial (< 64 tokens) or parallel, only the tokens of the
+  // row reach the compiled model.
+  const std::vector<int> few = {3, kRow, -1, 9, kRow, 5};
+  before = pair.fast->CompiledModelLookupCountForTesting();
+  ExpectPrefillParity(pair, few, {}, few.size() + 2);
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting() - before, 2u);
+  std::vector<int> many(80);
+  for (int i = 0; i < 80; ++i) {
+    many[i] = (i % 13 == 0) ? -1 : 8 + i;
+  }
+  many[50] = kRow;
+  before = pair.fast->CompiledModelLookupCountForTesting();
+  ExpectPrefillParity(pair, many, {}, many.size() + 4);
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting() - before, 1u);
+
+  // Every other row stays on the native path.
+  ExpectSingleTokenParity(pair, options.vocab, /*expect_native=*/true);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OperandsAndProducts, EmbeddingFastPathMulTest,
+    testing::Values(
+        // TFLite's built-in MUL clamps the product to the finite floats, also
+        // without a fused activation. XNNPACK does not.
+        MulOutsideNormalFloatsCase{"Overflow", 2.0f,
+                                   std::numeric_limits<float>::max()},
+        MulOutsideNormalFloatsCase{"InfinityTimesOne", 1.0f,
+                                   std::numeric_limits<float>::infinity()},
+        MulOutsideNormalFloatsCase{"NaN", 2.0f,
+                                   std::numeric_limits<float>::quiet_NaN()},
+        // A kernel that runs with denormals suppressed, as XNNPACK's do,
+        // reads a subnormal operand as zero and returns zero for a subnormal
+        // product.
+        MulOutsideNormalFloatsCase{"SubnormalOperand", 1e10f, 1e-40f},
+        MulOutsideNormalFloatsCase{"SubnormalProduct", 0.25f, 2e-38f}),
+    [](const testing::TestParamInfo<MulOutsideNormalFloatsCase>& info) {
+      return std::string(info.param.name);
+    });
+
+// The scale of row 7 of a table that has one float32 scale per row.
+// Initialization does not probe that row.
+struct PerRowScaleCase {
+  const char* name;
+  tflite::TensorType table_type;
+  float scale;
+  bool expect_fast_path;
+};
+
+class EmbeddingFastPathPerRowScaleTest
+    : public EmbeddingFastPathTest,
+      public testing::WithParamInterface<PerRowScaleCase> {};
+
+TEST_P(EmbeddingFastPathPerRowScaleTest,
+       SubnormalScaleOrQuotientKeepsCompiledModel) {
+  const PerRowScaleCase& param = GetParam();
+  constexpr int kRow = 7;
+  SingleTokenEmbedderOptions options;
+  options.table_type = param.table_type;
+  options.quant = TableQuant::kPerChannel;
+  // The compiled model then runs with denormals suppressed: it returns zeros
+  // for a row whose scale, or whose scale divided by 16 (4-bit table) or by 64
+  // (2-bit table), is subnormal.
+  options.with_signature = false;
+  options.per_channel_scales.resize(options.vocab);
+  for (int32_t r = 0; r < options.vocab; ++r) {
+    options.per_channel_scales[r] = 0.011f * static_cast<float>(1 + (r % 13));
+  }
+  options.per_channel_scales[kRow] = param.scale;
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  EXPECT_EQ(pair.fast->HasNativeFastPathForTesting(), param.expect_fast_path);
+  ExpectDecodeParity(pair, {kRow});
+  ExpectSingleTokenParity(pair, options.vocab, param.expect_fast_path);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Scales, EmbeddingFastPathPerRowScaleTest,
+    testing::Values(
+        PerRowScaleCase{"Int8SubnormalScale", tflite::TensorType_INT8, 1e-40f,
+                        /*expect_fast_path=*/false},
+        PerRowScaleCase{"Int4SubnormalQuotient", tflite::TensorType_INT4,
+                        8.0f * std::numeric_limits<float>::min(),
+                        /*expect_fast_path=*/false},
+        PerRowScaleCase{"Int2SubnormalQuotient", tflite::TensorType_INT2,
+                        32.0f * std::numeric_limits<float>::min(),
+                        /*expect_fast_path=*/false},
+        // The same scale is large enough for an 8-bit table, whose kernel does
+        // not divide it.
+        PerRowScaleCase{"Int8SmallNormalScale", tflite::TensorType_INT8,
+                        8.0f * std::numeric_limits<float>::min(),
+                        /*expect_fast_path=*/true},
+        // A row of zeros, in every floating-point mode.
+        PerRowScaleCase{"Int4ZeroScale", tflite::TensorType_INT4, 0.0f,
+                        /*expect_fast_path=*/true}),
+    [](const testing::TestParamInfo<PerRowScaleCase>& info) {
+      return std::string(info.param.name);
+    });
+
+TEST_F(EmbeddingFastPathTest,
+       WindowedRowOutsideNormalFloatsIsLeftToCompiledModel) {
+  // The products of one table row overflow: the row has the largest float16
+  // scale. It is a row of the first bigram head, which has 211 rows, so about
+  // one window in 211 reads it. No window that initialization probes does.
+  constexpr int32_t kRow = 57;
+  const NgramOutputMul output_mul = {/*multiplier=*/1e34f,
+                                     /*large_scale_row=*/kRow};
+  std::vector<uint8_t> model_bytes = BuildTestNgramModel(
+      NgramEosRule::kStandard, NgramLowering::kFloorDiv,
+      NgramHashVariant::kStandard, NgramTopBits::kUnsigned, &output_mul);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+
+  // The first current token after the token 13 whose window reads the row: a
+  // bigram head hashes the current token and the one before it. The compiled
+  // model decodes that window, and no window before it.
+  int reading_token = -1;
+  for (int token = 20; token < 4000 && reading_token < 0; ++token) {
+    const size_t before = pair.fast->CompiledModelLookupCountForTesting();
+    ExpectDecodeParity(pair, {11, 13, token});
+    if (pair.fast->CompiledModelLookupCountForTesting() != before) {
+      reading_token = token;
+    }
+  }
+  ASSERT_GE(reading_token, 0);
+
+  // A prefill that ends with that window, serial (<= 8 tokens) and parallel.
+  for (size_t length : {size_t{6}, size_t{24}}) {
+    SCOPED_TRACE(length);
+    std::vector<int> tokens(length);
+    for (size_t i = 0; i < length; ++i) {
+      tokens[i] = 100 + 37 * static_cast<int>(i);
+    }
+    tokens[length - 2] = 13;
+    tokens[length - 1] = reading_token;
+    const size_t before = pair.fast->CompiledModelLookupCountForTesting();
+    ExpectPrefillParity(pair, tokens, {21, 22}, length + 1);
+    EXPECT_GE(pair.fast->CompiledModelLookupCountForTesting() - before, 1u);
+  }
+}
+
+TEST_F(EmbeddingFastPathTest, WindowedTokensAtLimitFallBack) {
+  std::vector<uint8_t> model_bytes = BuildTestNgramModel();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+  ASSERT_EQ(pair.fast->GetFloatsPerToken(), kNgramOutFloats);
+
+  // The largest token below the limit is served natively at every position.
+  size_t before = pair.fast->CompiledModelLookupCountForTesting();
+  for (size_t pos = 0; pos < 3; ++pos) {
+    std::vector<int> window = {5, 7, 9};
+    window[pos] = 999999;
+    ExpectDecodeParity(pair, window);
+  }
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), before);
+
+  // Tokens at or above the limit go to the compiled model, whatever their
+  // position. Stay below 2^20, where the graph's int32 limbs would overflow.
+  for (int big : {1000000, 1048575}) {
+    for (size_t pos = 0; pos < 3; ++pos) {
+      std::vector<int> window = {5, 7, 9};
+      window[pos] = big;
+      SCOPED_TRACE(TokensToString(window));
+      before = pair.fast->CompiledModelLookupCountForTesting();
+      ExpectDecodeParity(pair, window);
+      EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting() - before, 1u);
+    }
+
+    // Prefill with the large token in `preceding_tokens`: only the first
+    // window still contains it.
+    std::vector<int> tokens(12);
+    for (int i = 0; i < 12; ++i) tokens[i] = 100 + 37 * i;
+    before = pair.fast->CompiledModelLookupCountForTesting();
+    ExpectPrefillParity(pair, tokens, {big, 11}, tokens.size() + 1);
+    EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting() - before, 1u);
+
+    // Prefill with the large token among the tokens: the three windows
+    // containing it fall back, the others stay native.
+    tokens[4] = big;
+    before = pair.fast->CompiledModelLookupCountForTesting();
+    ExpectPrefillParity(pair, tokens, {21, 22}, tokens.size() + 1);
+    EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting() - before, 3u);
+  }
+}
+
+TEST_F(EmbeddingFastPathTest, WindowedNegativeTokensStayOnFastPath) {
+  std::vector<uint8_t> model_bytes = BuildTestNgramModel();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+
+  const size_t before = pair.fast->CompiledModelLookupCountForTesting();
+  // A negative (multimodal) token at every position, with real tokens before
+  // and after.
+  for (int negative : {-1, -2, -3, -4}) {
+    for (size_t pos = 0; pos < 3; ++pos) {
+      std::vector<int> window = {5, 7, 9};
+      window[pos] = negative;
+      ExpectDecodeParity(pair, window);
+    }
+  }
+  // Runs of negative tokens, and negative tokens next to EOS.
+  const std::vector<std::vector<int>> windows = {
+      {-1, -1, 9},
+      {5, -2, -3},
+      {-1, -2, -3},
+      {-4, 7, -1},
+      {-1, kNgramEos, 9},
+      {kNgramEos, -1, 9},
+      {5, kNgramEos, -2},
+      {-3, 7, kNgramEos},
+      {kNgramEos, kNgramEos, -1},
+      {-1},
+      {-2, 40},
+  };
+  for (const auto& window : windows) ExpectDecodeParity(pair, window);
+
+  // Serial prefill (<= 8 tokens), negative tokens in `preceding_tokens`.
+  ExpectPrefillParity(pair, {10, -1, 20, -2, -3, 30, 40, -4}, {-1, 3}, 9);
+  ExpectPrefillParity(pair, {-2, -2, 50}, {}, 4);
+  // Parallel prefill (> 8 tokens).
+  std::vector<int> many(40);
+  for (int i = 0; i < 40; ++i) {
+    if (i % 7 == 0 || i % 7 == 1) {
+      many[i] = -1 - (i % 4);
+    } else if (i == 23) {
+      many[i] = kNgramEos;
+    } else {
+      many[i] = (i * 2731 + 19) % kNgramEos;
+    }
+  }
+  ExpectPrefillParity(pair, many, {-2, -1}, many.size() + 2);
+  ExpectPrefillParity(pair, many, {60, -3}, many.size());
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), before);
+}
+
+// Graphs whose EOS replacement rule disagrees with the native path keep the
+// same Select / Slice structure as the standard graph and only differ in the
+// Select conditions. The graph match checks those conditions op by op and
+// rejects every such graph before any self-verification probe runs, also a
+// rule that no probe would notice (kJointReset).
+class EmbeddingFastPathEosRuleTest
+    : public EmbeddingFastPathTest,
+      public testing::WithParamInterface<NgramEosRule> {};
+
+TEST_P(EmbeddingFastPathEosRuleTest, MismatchingRuleKeepsCompiledModel) {
+  const NgramEosRule rule = GetParam();
+
+  // Embedder for the standard rule, which the native path implements.
+  std::vector<uint8_t> standard_bytes = BuildTestNgramModel();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model standard_model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(standard_bytes)));
+  EmbedderPair standard;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(standard_model, &standard));
+  ASSERT_TRUE(standard.fast->HasNativeFastPathForTesting());
+
+  std::vector<uint8_t> model_bytes = BuildTestNgramModel(rule);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  EXPECT_FALSE(pair.fast->HasNativeFastPathForTesting());
+  // Rejected structurally: only the lookup of the default embedding ran when
+  // the embedder was created, no self-verification probe.
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), 1u);
+
+  // The window on which this rule differs from the standard rule.
+  std::vector<int> differing;
+  switch (rule) {
+    case NgramEosRule::kCurrentNegativeThreshold:
+      differing = {5, 7, -1};
+      break;
+    case NgramEosRule::kRawPrevEosCompare:
+      differing = {5, -1, 9};
+      break;
+    case NgramEosRule::kExtraResetToken:
+      differing = {5, kNgramExtraResetToken, 9};
+      break;
+    case NgramEosRule::kJointReset:
+      differing = {5, kNgramExtraResetToken, kNgramJointResetToken};
+      break;
+    case NgramEosRule::kStandard:
+      FAIL() << "The standard rule matches the native path.";
+  }
+
+  auto reference_decode = [](EmbedderPair& p, absl::Span<const int> window,
+                             std::vector<float>* out) {
+    out->assign(p.ref->GetFloatsPerToken(), 0.0f);
+    ASSERT_OK(p.ref->LookupDecode(window, *out));
+  };
+  std::vector<float> rule_out;
+  std::vector<float> standard_out;
+
+  // The graph really computes something else than the standard rule there...
+  ASSERT_NO_FATAL_FAILURE(reference_decode(pair, differing, &rule_out));
+  ASSERT_NO_FATAL_FAILURE(reference_decode(standard, differing, &standard_out));
+  EXPECT_NE(rule_out, standard_out) << TokensToString(differing);
+
+  // ...while agreeing with it on windows without the distinguishing value,
+  // including negative and EOS tokens in the other positions.
+  std::vector<std::vector<int>> agreeing = {
+      {-1, -1, 0},       {-1, 1, 2},     {kNgramEos, 1, 2}, {1, kNgramEos, 2},
+      {1, 2, kNgramEos}, {42, 100, 999}, {5, 7, 9},         {-1, 7, 9},
+  };
+  if (rule == NgramEosRule::kJointReset) {
+    // Each of the two tokens of the joint reset alone changes nothing, at any
+    // position: values that single-position probes would use.
+    agreeing.push_back({5, kNgramExtraResetToken, 9});
+    agreeing.push_back({5, 7, kNgramJointResetToken});
+    agreeing.push_back({kNgramExtraResetToken, 7, kNgramJointResetToken});
+    agreeing.push_back({kNgramJointResetToken, kNgramExtraResetToken, 9});
+    agreeing.push_back(
+        {5, kNgramExtraResetToken, kNgramJointResetToken + 1});
+  }
+  for (const auto& window : agreeing) {
+    ASSERT_NO_FATAL_FAILURE(reference_decode(pair, window, &rule_out));
+    ASSERT_NO_FATAL_FAILURE(reference_decode(standard, window, &standard_out));
+    EXPECT_EQ(rule_out, standard_out) << TokensToString(window);
+  }
+
+  // With the fast path rejected, every lookup cleanly falls back to the
+  // compiled model and matches the reference, also on the differing windows.
+  const size_t before = pair.fast->CompiledModelLookupCountForTesting();
+  for (const std::vector<int>& window :
+       std::vector<std::vector<int>>{
+           differing,
+           {5, 7, -1},
+           {5, -1, 9},
+           {5, kNgramExtraResetToken, 9},
+           {5, kNgramExtraResetToken, kNgramJointResetToken},
+           {5, 7, 9},
+           {-1, -1, 4}}) {
+    ExpectDecodeParity(pair, window);
+  }
+  ExpectPrefillParity(pair, {5, -1, 9, kNgramExtraResetToken, 12, -1},
+                      {3, kNgramExtraResetToken}, 7);
+  ExpectPrefillParity(
+      pair, {kNgramJointResetToken, 5, kNgramExtraResetToken,
+             kNgramJointResetToken, 9},
+      {5, kNgramExtraResetToken}, 6);
+  std::vector<int> many(24);
+  for (int i = 0; i < 24; ++i) {
+    many[i] = (i % 6 == 2)   ? -1
+              : (i % 6 == 4) ? kNgramExtraResetToken
+                             : 50 + 13 * i;
+  }
+  ExpectPrefillParity(pair, many, {5, -1}, many.size() + 1);
+  EXPECT_GT(pair.fast->CompiledModelLookupCountForTesting(), before);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    EosRules, EmbeddingFastPathEosRuleTest,
+    testing::Values(NgramEosRule::kCurrentNegativeThreshold,
+                    NgramEosRule::kRawPrevEosCompare,
+                    NgramEosRule::kExtraResetToken,
+                    NgramEosRule::kJointReset),
+    [](const testing::TestParamInfo<NgramEosRule>& info) -> std::string {
+      switch (info.param) {
+        case NgramEosRule::kCurrentNegativeThreshold:
+          return "CurrentNegativeThreshold";
+        case NgramEosRule::kRawPrevEosCompare:
+          return "RawPrevEosCompare";
+        case NgramEosRule::kExtraResetToken:
+          return "ExtraResetToken";
+        case NgramEosRule::kJointReset:
+          return "JointReset";
+        case NgramEosRule::kStandard:
+          return "Standard";
+      }
+      return "Unknown";
+    });
+
+TEST_F(EmbeddingFastPathTest, ConcurrentSingleTokenPrefillAndDecode) {
+  SingleTokenEmbedderOptions options;
+  options.table_type = tflite::TensorType_INT4;
+  options.quant = TableQuant::kBlockSize;
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+
+  // >= 64 tokens per prefill so that every prefill uses the worker pool.
+  constexpr int kPrefillThreads = 4;
+  std::vector<std::vector<int>> prefill_tokens(kPrefillThreads);
+  for (int t = 0; t < kPrefillThreads; ++t) {
+    prefill_tokens[t].resize(80 + 16 * t);
+    for (size_t i = 0; i < prefill_tokens[t].size(); ++i) {
+      prefill_tokens[t][i] =
+          (i % 17 == 3)
+              ? -1
+              : static_cast<int>((i * (7 + 2 * t) + t) % options.vocab);
+    }
+  }
+  ExpectConcurrentLookupsMatchReference(
+      pair, prefill_tokens, /*preceding=*/{},
+      /*decode_windows=*/{{0}, {1}, {-1}, {options.vocab - 1}, {77}});
+}
+
+TEST_F(EmbeddingFastPathTest, ConcurrentWindowedPrefillAndDecode) {
+  std::vector<uint8_t> model_bytes = BuildTestNgramModel();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+
+  // > 8 tokens per prefill so that every prefill uses the worker pool.
+  constexpr int kPrefillThreads = 4;
+  std::vector<std::vector<int>> prefill_tokens(kPrefillThreads);
+  for (int t = 0; t < kPrefillThreads; ++t) {
+    prefill_tokens[t].resize(24 + 8 * t);
+    for (size_t i = 0; i < prefill_tokens[t].size(); ++i) {
+      if (i % 11 == 5) {
+        prefill_tokens[t][i] = -1;
+      } else if (i % 13 == 7) {
+        prefill_tokens[t][i] = kNgramEos;
+      } else {
+        prefill_tokens[t][i] =
+            static_cast<int>((i * (2731 + 2 * t) + 19 + t) % kNgramEos);
+      }
+    }
+  }
+  ExpectConcurrentLookupsMatchReference(
+      pair, prefill_tokens, /*preceding=*/{1000, 2000},
+      /*decode_windows=*/
+      {{5, 7, 9}, {-1, 7, 9}, {5, kNgramEos, 9}, {5, 7, -2}, {3}});
+}
+
+// Lookups that the native path leaves to the compiled model, from several
+// threads at once. The compiled model has one input buffer and one output
+// buffer, which a lookup writes, runs and reads: unless that is one step, a
+// thread reads the embedding of another thread's token. Rows 7 and 9 are valid
+// rows that the native path does not serve (their products overflow, resp.
+// their elements are subnormal), neither is probed at initialization, and the
+// tokens 128 and 1128 are beyond the table: the compiled model rejects them.
+TEST_F(EmbeddingFastPathTest, ConcurrentSingleTokenFallbackToCompiledModel) {
+  constexpr int kOverflowRow = 7;
+  constexpr int kSubnormalRow = 9;
+  SingleTokenEmbedderOptions options;
+  options.table_type = tflite::TensorType_FLOAT32;
+  options.has_multiplier = true;
+  options.multiplier = 2.0f;
+  options.table_bytes = MakeTableBytes(options);
+  // `element` and its negative, among the row's ordinary elements.
+  auto set_elements = [&options](int row, float element) {
+    for (int32_t col = 0; col < options.dim; col += 3) {
+      const float value = (col % 2 == 0) ? element : -element;
+      std::memcpy(options.table_bytes.data() +
+                      (static_cast<size_t>(row) * options.dim + col) *
+                          sizeof(float),
+                  &value, sizeof(float));
+    }
+  };
+  set_elements(kOverflowRow, std::numeric_limits<float>::max());
+  set_elements(kSubnormalRow, 1e-40f);
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+
+  // Prefills that use the worker pool (>= 64 tokens) and serial ones, each
+  // with one token of either row: 2 compiled model lookups per prefill.
+  const std::vector<size_t> prefill_sizes = {80, 96, 10, 40};
+  std::vector<std::vector<int>> prefill_tokens(prefill_sizes.size());
+  for (size_t t = 0; t < prefill_sizes.size(); ++t) {
+    prefill_tokens[t].resize(prefill_sizes[t]);
+    for (size_t i = 0; i < prefill_tokens[t].size(); ++i) {
+      if (i == 5) {
+        prefill_tokens[t][i] = kOverflowRow;
+      } else if (i == 8) {
+        prefill_tokens[t][i] = kSubnormalRow;
+      } else if (i % 17 == 3) {
+        prefill_tokens[t][i] = -1;
+      } else {
+        // Rows 10 to 127.
+        prefill_tokens[t][i] =
+            10 + static_cast<int>((i * (7 + 2 * t) + t) % 118);
+      }
+    }
+  }
+  ExpectConcurrentLookupsMatchReference(
+      pair, prefill_tokens, /*preceding=*/{},
+      /*decode_windows=*/
+      {{kOverflowRow}, {kSubnormalRow}, {0}, {-1}, {options.vocab - 1}},
+      // 2 per prefill, 2 of the decode windows, and the 2 failing windows.
+      /*compiled_lookups_per_iteration=*/prefill_sizes.size() * 2 + 2 + 2,
+      /*failing_windows=*/{{options.vocab}, {options.vocab + 1000}});
+}
+
+// The same for a windowed embedder: a window with a token at or above the
+// native path's token limit (and below 2^20, where the graph's int32 limbs
+// would overflow) is left to the compiled model, while other threads' prefills
+// stay on the native path and use its worker pool.
+TEST_F(EmbeddingFastPathTest, ConcurrentWindowedFallbackToCompiledModel) {
+  std::vector<uint8_t> model_bytes = BuildTestNgramModel();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+
+  const std::vector<size_t> prefill_sizes = {8, 24, 24, 32};
+  // The first of the prefills have a token at the limit: the three windows
+  // that contain it fall back.
+  constexpr size_t kPrefillsWithLargeToken = 2;
+  std::vector<std::vector<int>> prefill_tokens(prefill_sizes.size());
+  for (size_t t = 0; t < prefill_sizes.size(); ++t) {
+    prefill_tokens[t].resize(prefill_sizes[t]);
+    for (size_t i = 0; i < prefill_tokens[t].size(); ++i) {
+      if (i % 11 == 5) {
+        prefill_tokens[t][i] = -1;
+      } else if (i % 13 == 7) {
+        prefill_tokens[t][i] = kNgramEos;
+      } else {
+        prefill_tokens[t][i] =
+            static_cast<int>((i * (2731 + 2 * t) + 19 + t) % kNgramEos);
+      }
+    }
+    if (t < kPrefillsWithLargeToken) {
+      prefill_tokens[t][1] = 1000000 + static_cast<int>(t);
+    }
+  }
+  ExpectConcurrentLookupsMatchReference(
+      pair, prefill_tokens, /*preceding=*/{1000, 2000},
+      /*decode_windows=*/
+      {{5, 7, 1000000},
+       {5, 1048575, 9},
+       {1000001, 7, 9},
+       {5, 7, 9},
+       {-1, 7, 9}},
+      // 3 per prefill with a large token, and 3 of the decode windows.
+      /*compiled_lookups_per_iteration=*/kPrefillsWithLargeToken * 3 + 3);
+}
+
+// The byte offset of a prefill is validated before either path writes: an
+// offset that is not a whole number of tokens, or that leaves no room for the
+// tokens, is rejected without touching the tensor or the memory behind it.
+TEST_F(EmbeddingFastPathTest, PrefillByteOffsetIsValidatedBeforeAnyWrite) {
+  SingleTokenEmbedderOptions options;
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+  // [1, 1, 64] floats per token: 256 bytes, in a [1, 2, 64] tensor.
+  const size_t row = pair.ref->GetFloatsPerToken() * sizeof(float);
+  ASSERT_EQ(row, 256u);
+
+  const std::vector<PrefillOffsetCase> cases = {
+      // The finding: 4 + 256 <= 512, but the padding row would end at 516.
+      {4, {5}, false, "multiple of the bytes per token"},
+      {1, {5}, false, "multiple of the bytes per token"},
+      // The last token of the tensor: nothing left to pad.
+      {row, {5}, true, ""},
+      {row, {5, 6}, false, "must not exceed the size of the output tensor"},
+      // No room at all, and an offset beyond the tensor.
+      {2 * row, {5}, false, "must not exceed the size of the output tensor"},
+      {3 * row, {5}, false, "must not exceed the size of the output tensor"},
+      // One token and one padding row.
+      {0, {5}, true, ""},
+      {0, {5, 6}, true, ""},
+  };
+  for (EmbeddingLookupText* embedder : {pair.ref.get(), pair.fast.get()}) {
+    SCOPED_TRACE(embedder == pair.fast.get() ? "fast" : "ref");
+    const size_t before = embedder->CompiledModelLookupCountForTesting();
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectPrefillOffsetCases(*embedder, *pair.ref, /*preceding=*/{}, cases));
+    if (embedder == pair.fast.get()) {
+      // The valid cases stayed on the native path.
+      EXPECT_EQ(embedder->CompiledModelLookupCountForTesting(), before);
+    }
+  }
+}
+
+TEST_F(EmbeddingFastPathTest,
+       WindowedPrefillByteOffsetIsValidatedBeforeAnyWrite) {
+  std::vector<uint8_t> model_bytes = BuildTestNgramModel();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+  const size_t row = pair.ref->GetFloatsPerToken() * sizeof(float);
+  ASSERT_EQ(row, kNgramOutFloats * sizeof(float));
+
+  const std::vector<PrefillOffsetCase> cases = {
+      {4, {7}, false, "multiple of the bytes per token"},
+      {row - 4, {7}, false, "multiple of the bytes per token"},
+      {row, {7}, true, ""},
+      {row, {7, 8}, false, "must not exceed the size of the output tensor"},
+      {2 * row, {7}, false, "must not exceed the size of the output tensor"},
+      {0, {7}, true, ""},
+      {0, {-1, kNgramEos}, true, ""},
+  };
+  const std::vector<int> preceding = {5, 6};
+  for (EmbeddingLookupText* embedder : {pair.ref.get(), pair.fast.get()}) {
+    SCOPED_TRACE(embedder == pair.fast.get() ? "fast" : "ref");
+    const size_t before = embedder->CompiledModelLookupCountForTesting();
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectPrefillOffsetCases(*embedder, *pair.ref, preceding, cases));
+    if (embedder == pair.fast.get()) {
+      EXPECT_EQ(embedder->CompiledModelLookupCountForTesting(), before);
+    }
+  }
+}
+
+// The token IDs of a prefill are read while its rows are written (by the
+// worker threads of the native path, and again by the per-token path), so IDs
+// that share bytes with the rows the call writes would be read back as
+// embedding data. Such a call is declined before anything is written, alike
+// with and without the fast path, whether the IDs are the tokens or the
+// preceding tokens, and whether they are in a token's row or in a row that
+// gets the default embedding. IDs that the call does not write over are fine,
+// also in the same tensor: in a row before the byte offset.
+TEST_F(EmbeddingFastPathTest, PrefillRejectsInputsThatOverlapTheWrittenRows) {
+  SingleTokenEmbedderOptions options;
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+  // [1, 1, 64] floats per token: a row of 256 bytes holds 64 IDs.
+  const size_t row = pair.ref->GetFloatsPerToken() * sizeof(float);
+  ASSERT_EQ(row, 256u);
+  constexpr size_t kCapacity = 80;
+  const size_t tensor_bytes = kCapacity * row;
+
+  // Enough tokens for the worker pool (>= 64).
+  std::vector<int> eighty(80);
+  for (size_t i = 0; i < eighty.size(); ++i) {
+    eighty[i] = static_cast<int>((i * 7 + 3) % options.vocab);
+  }
+  std::vector<int> sixty_four(64);
+  for (size_t i = 0; i < sixty_four.size(); ++i) {
+    sixty_four[i] =
+        (i % 13 == 4) ? -1 : static_cast<int>((i * 5 + 1) % options.vocab);
+  }
+  const std::vector<PrefillAliasCase> cases = {
+      // The finding: row 0 is written over tokens[1] before it is read.
+      {"Serial", 0, {0, 1}, 0, {}, kOwnStorage, true},
+      {"Parallel", 0, eighty, 0, {}, kOwnStorage, true},
+      {"InAPaddingRow", 0, {3, 5, 9}, 79 * row, {}, kOwnStorage, true},
+      {"AcrossTheFirstWrittenByte", row, {3, 5, 9, 11}, row - 8, {},
+       kOwnStorage, true},
+      {"AcrossTheLastWrittenByte", 0, {3, 5, 9, 11}, tensor_bytes - 8, {},
+       kOwnStorage, true},
+      {"PrecedingOnly", 0, {3, 5}, kOwnStorage, {7, 9}, 2 * row, true},
+      {"InAWrittenRowBehindTheOffset", row, {4, 6}, 3 * row, {}, kOwnStorage,
+       true},
+      // Not written over. The first one is read by the worker threads while
+      // they write the other rows.
+      {"ParallelInTheRowBeforeTheOffset", row, sixty_four, 0, {}, kOwnStorage,
+       false},
+      {"EndsAtTheFirstWrittenByte", 2 * row, {3, 5, 9}, 2 * row - 12, {},
+       kOwnStorage, false},
+      {"BeginsBehindTheTensor", 0, {3, 5, 9, 11, 13}, tensor_bytes, {},
+       kOwnStorage, false},
+      {"PrecedingInTheRowBeforeTheOffset", row, {3, 5}, kOwnStorage, {7, 9},
+       16, false},
+      // An empty span overlaps nothing, wherever it points.
+      {"EmptyPrecedingInAWrittenRow", 0, {3, 5}, kOwnStorage, {}, 8, false},
+      {"EmptyTokensInAWrittenRow", 0, {}, 8, {}, kOwnStorage, false},
+  };
+  ASSERT_NO_FATAL_FAILURE(ExpectPrefillAliasCases(pair, kCapacity, cases));
+}
+
+TEST_F(EmbeddingFastPathTest,
+       WindowedPrefillRejectsInputsThatOverlapTheWrittenRows) {
+  std::vector<uint8_t> model_bytes = BuildTestNgramModel();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+  const size_t row = pair.ref->GetFloatsPerToken() * sizeof(float);
+  ASSERT_EQ(row, kNgramOutFloats * sizeof(float));
+  constexpr size_t kCapacity = 32;
+
+  // Few enough tokens for the serial path (<= 8), and enough for the worker
+  // pool.
+  const std::vector<int> six = {11, 12, -1, 13, kNgramEos, 14};
+  std::vector<int> many(24);
+  for (size_t i = 0; i < many.size(); ++i) {
+    if (i % 11 == 5) {
+      many[i] = -1;
+    } else if (i % 13 == 7) {
+      many[i] = kNgramEos;
+    } else {
+      many[i] = static_cast<int>((i * 2731 + 19) % kNgramEos);
+    }
+  }
+  // The 24 IDs of `many` take the first 96 bytes of a row.
+  ASSERT_LE(many.size() * sizeof(int), 96u);
+  const std::vector<PrefillAliasCase> cases = {
+      {"Serial", 0, six, 0, {5, 6}, kOwnStorage, true},
+      {"Parallel", 0, many, 0, {5, 6}, kOwnStorage, true},
+      {"PrecedingSerial", 0, six, kOwnStorage, {5, 6}, row, true},
+      {"PrecedingParallel", 0, many, kOwnStorage, {5, 6}, 0, true},
+      // Not written over: read by the worker threads while they write the
+      // other rows, resp. by the serial path.
+      {"ParallelBothInTheRowBeforeTheOffset", row, many, 0, {5, 6}, 96, false},
+      {"SerialInTheRowBeforeTheOffset", row, six, 0, {5, 6}, kOwnStorage,
+       false},
+  };
+  ASSERT_NO_FATAL_FAILURE(ExpectPrefillAliasCases(pair, kCapacity, cases));
+}
+
+// A token ID cast through a type that cannot hold every ID is not looked up
+// as itself: float16 has 11 significant bits, so 2049 becomes 2048. Every row
+// the self-verification probes (0, 1, 42 and the last one, 4096) survives the
+// cast, so only the structure of the graph tells.
+TEST_F(EmbeddingFastPathTest, LossyIndexCastIsRejectedStructurally) {
+  SingleTokenEmbedderOptions options;
+  options.vocab = 4097;
+  options.table_type = tflite::TensorType_FLOAT32;
+  // Pairwise distinct rows.
+  std::vector<float> table(static_cast<size_t>(options.vocab) * options.dim);
+  for (size_t i = 0; i < table.size(); ++i) table[i] = static_cast<float>(i);
+  options.table_bytes.resize(table.size() * sizeof(float));
+  std::memcpy(options.table_bytes.data(), table.data(),
+              options.table_bytes.size());
+  std::vector<uint8_t> plain_bytes = BuildSingleTokenEmbedderModel(options);
+  // INT32 -> FLOAT16 -> INT32.
+  options.index_casts = {tflite::TensorType_FLOAT16};
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  EXPECT_FALSE(pair.fast->HasNativeFastPathForTesting());
+  // Only the lookup of the default embedding ran when the embedder was
+  // created: the graph was rejected before any self-verification probe.
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), 1u);
+
+  // The same table without the casts, served natively.
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model plain_model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(plain_bytes)));
+  EmbedderPair plain;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(plain_model, &plain));
+  ASSERT_TRUE(plain.fast->HasNativeFastPathForTesting());
+
+  const size_t floats = pair.ref->GetFloatsPerToken();
+  std::vector<float> fast_2049(floats), ref_2049(floats), ref_2048(floats);
+  std::vector<float> row_2048(floats), row_2049(floats);
+  ASSERT_OK(pair.fast->LookupDecode(2049, fast_2049));
+  ASSERT_OK(pair.ref->LookupDecode(2049, ref_2049));
+  ASSERT_OK(pair.ref->LookupDecode(2048, ref_2048));
+  ASSERT_OK(plain.fast->LookupDecode(2048, row_2048));
+  ASSERT_OK(plain.fast->LookupDecode(2049, row_2049));
+  // Token 2049 is looked up as row 2048 by the graph, and so by the embedder
+  // with the fast path allowed, not as row 2049.
+  EXPECT_EQ(ref_2049, row_2048);
+  EXPECT_EQ(ref_2049, ref_2048);
+  EXPECT_NE(ref_2049, row_2049);
+  EXPECT_EQ(fast_2049, ref_2049);
+  ExpectSingleTokenParity(pair, options.vocab, /*expect_native=*/false);
+  ExpectPrefillParity(pair, {2047, 2048, 2049, 2050, 2051, 4095, 4096}, {}, 8);
+}
+
+// A cast between int32 and int64 is the identity on a token ID.
+TEST_F(EmbeddingFastPathTest, LosslessInt64IndexCastKeepsFastPath) {
+  SingleTokenEmbedderOptions options;
+  options.table_type = tflite::TensorType_INT4;
+  options.quant = TableQuant::kBlockSize;
+  options.index_casts = {tflite::TensorType_INT64};
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  EXPECT_TRUE(pair.fast->HasNativeFastPathForTesting());
+  ExpectSingleTokenParity(pair, options.vocab, /*expect_native=*/true);
+}
+
+// A shape op on the lookup chain keeps the native path only if its shape is
+// the same for every token: the chain is its data operand, and its shape or
+// axis is in its options or is a constant of the model. With the token as the
+// axis of an EXPAND_DIMS, TFLite rejects the tokens that are no axis of the
+// tensor. With 3 rows every token is one (0, 1 and 2 for a tensor of rank 2),
+// so every probe of the self-verification passes: only the structure of the
+// graph tells. A RESHAPE takes its shape from its options when its shape
+// operand is not a vector, as the [1, 1] tokens are not, whether they are the
+// subgraph's input or computed from it: harmless, and declined all the same.
+struct ShapeOpCase {
+  const char* name;
+  ExtraShapeOp index_shape_op;
+  ExtraShapeOp output_shape_op;
+  int32_t vocab;
+  bool expect_fast_path;
+};
+
+class EmbeddingFastPathShapeOpTest
+    : public EmbeddingFastPathTest,
+      public testing::WithParamInterface<ShapeOpCase> {};
+
+TEST_P(EmbeddingFastPathShapeOpTest, OnlyTokenIndependentShapeOpsKeepFastPath) {
+  const ShapeOpCase& param = GetParam();
+  SingleTokenEmbedderOptions options;
+  options.vocab = param.vocab;
+  options.table_type = tflite::TensorType_FLOAT32;
+  options.index_shape_op = param.index_shape_op;
+  options.output_shape_op = param.output_shape_op;
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  EXPECT_EQ(pair.fast->HasNativeFastPathForTesting(), param.expect_fast_path);
+  if (!param.expect_fast_path) {
+    // Only the lookup of the default embedding ran when the embedder was
+    // created: the graph was rejected before any self-verification probe.
+    EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), 1u);
+  }
+
+  if (param.vocab >= 128) {
+    ExpectSingleTokenParity(pair, param.vocab, param.expect_fast_path);
+  } else {
+    ASSERT_EQ(param.vocab, 3);
+    for (int token : {-1, 0, 1, 2}) {
+      ExpectDecodeParity(pair, {token});
+    }
+    ExpectPrefillParity(pair, {2, 0, -1, 1, 2}, {}, 6);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ShapeOps, EmbeddingFastPathShapeOpTest,
+    testing::Values(
+        ShapeOpCase{"IndexReshapeShapeInOptions",
+                    ExtraShapeOp::kReshapeShapeInOptions, ExtraShapeOp::kNone,
+                    128, true},
+        ShapeOpCase{"IndexExpandDimsConstantAxis",
+                    ExtraShapeOp::kExpandDimsConstantAxis, ExtraShapeOp::kNone,
+                    128, true},
+        ShapeOpCase{"IndexSqueeze", ExtraShapeOp::kSqueeze, ExtraShapeOp::kNone,
+                    128, true},
+        ShapeOpCase{"OutputReshapeShapeInOptions", ExtraShapeOp::kNone,
+                    ExtraShapeOp::kReshapeShapeInOptions, 128, true},
+        ShapeOpCase{"OutputExpandDimsConstantAxis", ExtraShapeOp::kNone,
+                    ExtraShapeOp::kExpandDimsConstantAxis, 128, true},
+        ShapeOpCase{"OutputSqueeze", ExtraShapeOp::kNone,
+                    ExtraShapeOp::kSqueeze, 128, true},
+        ShapeOpCase{"IndexReshapeTokensAsShape",
+                    ExtraShapeOp::kReshapeTokensAsShape, ExtraShapeOp::kNone,
+                    128, false},
+        ShapeOpCase{"OutputReshapeTokensAsShape", ExtraShapeOp::kNone,
+                    ExtraShapeOp::kReshapeTokensAsShape, 128, false},
+        ShapeOpCase{"OutputReshapeComputedShape", ExtraShapeOp::kNone,
+                    ExtraShapeOp::kReshapeClampedTokenAsShape, 128, false},
+        ShapeOpCase{"IndexExpandDimsTokensAsAxis",
+                    ExtraShapeOp::kExpandDimsTokensAsAxis, ExtraShapeOp::kNone,
+                    3, false},
+        ShapeOpCase{"OutputExpandDimsTokensAsAxis", ExtraShapeOp::kNone,
+                    ExtraShapeOp::kExpandDimsTokensAsAxis, 3, false}),
+    [](const testing::TestParamInfo<ShapeOpCase>& info) {
+      return std::string(info.param.name);
+    });
+
+// The looked-up row as the shape operand of a RESHAPE of a constant, not as
+// its data: the op takes its shape from its options (the row is no int32
+// vector) and returns the constant, whatever the token. The constant is row 0
+// of the table, and so is every row that the self-verification probes (0, 1,
+// 42 and the last one, 127): only the structure of the graph tells that the
+// model does not return the token's row.
+TEST_F(EmbeddingFastPathTest,
+       LookupResultAsShapeOperandIsRejectedStructurally) {
+  SingleTokenEmbedderOptions options;
+  options.vocab = 128;
+  options.table_type = tflite::TensorType_FLOAT32;
+  options.table_bytes = MakeTableBytes(options);
+  const size_t row_bytes = TableRowBytes(options);
+  for (size_t probed_row : {1, 42, 127}) {
+    std::memcpy(options.table_bytes.data() + probed_row * row_bytes,
+                options.table_bytes.data(), row_bytes);
+  }
+  std::vector<uint8_t> plain_bytes = BuildSingleTokenEmbedderModel(options);
+  options.output_shape_op = ExtraShapeOp::kReshapeConstantWithInputAsShape;
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  EXPECT_FALSE(pair.fast->HasNativeFastPathForTesting());
+  // Only the lookup of the default embedding ran when the embedder was
+  // created: the graph was rejected before any self-verification probe.
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), 1u);
+
+  // The same table without the extra op, served natively.
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model plain_model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(plain_bytes)));
+  EmbedderPair plain;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(plain_model, &plain));
+  ASSERT_TRUE(plain.fast->HasNativeFastPathForTesting());
+
+  // The model returns the constant, row 0, for token 7, and so does the
+  // embedder with the fast path allowed: not row 7.
+  const size_t floats = pair.ref->GetFloatsPerToken();
+  std::vector<float> ref_7(floats), fast_7(floats);
+  std::vector<float> row_0(floats), row_7(floats);
+  ASSERT_OK(pair.ref->LookupDecode(7, ref_7));
+  ASSERT_OK(pair.fast->LookupDecode(7, fast_7));
+  ASSERT_OK(plain.fast->LookupDecode(0, row_0));
+  ASSERT_OK(plain.fast->LookupDecode(7, row_7));
+  EXPECT_EQ(ref_7, row_0);
+  EXPECT_EQ(fast_7, ref_7);
+  EXPECT_NE(fast_7, row_7);
+  ExpectSingleTokenParity(pair, options.vocab, /*expect_native=*/false);
+}
+
+// The finding: an EXPAND_DIMS between the looked-up rows and the final
+// RESHAPE, whose axis is computed from the current token. With a current
+// multiplier of 1 the first carry of the hash is floor(token / 2048), and the
+// rows have rank 2: the axes 0, 1 and 2 give the same elements in the same
+// order, and from token 6144 on TFLite rejects the axis. The self-verification
+// probes no token that large (the EOS token is 2), so only the structure of
+// the graph tells. The same graph with a constant axis keeps the native path.
+TEST_F(EmbeddingFastPathTest,
+       WindowedExpandDimsAxisFromTheHashIsRejectedStructurally) {
+  auto build = [](NgramOutputExpandDims expand_dims) {
+    const std::array<uint64_t, 3> mults = {1, kNgramMultipliers[1],
+                                           kNgramMultipliers[2]};
+    return BuildNgramHashedPleModel(
+        /*eos_id=*/2, mults, {211, 223, 227, 229}, {233, 239, 241, 251},
+        kNgramHeadDim, NgramEosRule::kStandard, NgramLowering::kFloorDiv,
+        NgramHashVariant::kStandard, NgramTopBits::kUnsigned,
+        /*output_mul=*/nullptr, expand_dims);
+  };
+  const std::vector<int> preceding = {5, 7};
+  std::vector<int> many(24);
+  for (size_t i = 0; i < many.size(); ++i) {
+    many[i] = (i % 7 == 3) ? -1 : static_cast<int>(i * 263);
+  }
+
+  {
+    SCOPED_TRACE("constant axis");
+    std::vector<uint8_t> model_bytes =
+        build(NgramOutputExpandDims::kConstantAxis);
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        Model model,
+        Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+    EmbedderPair pair;
+    ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+    ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+    const size_t before = pair.fast->CompiledModelLookupCountForTesting();
+    for (int current : {0, 5, 2047, 2048, 4096, 6144, 999999}) {
+      ExpectDecodeParity(pair, {5, 7, current});
+    }
+    // A serial prefill (<= 8 tokens) and one on the worker pool.
+    ExpectPrefillParity(pair, {9, 2048, 6144, -1, 2, 8191}, preceding, 7);
+    ExpectPrefillParity(pair, many, preceding, many.size() + 2);
+    EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), before);
+  }
+
+  SCOPED_TRACE("axis from the hash");
+  std::vector<uint8_t> model_bytes = build(NgramOutputExpandDims::kCarryAxis);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  EXPECT_FALSE(pair.fast->HasNativeFastPathForTesting());
+  // Only the lookup of the default embedding ran when the embedder was
+  // created: the graph was rejected before any self-verification probe.
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), 1u);
+
+  // Current tokens below 6144: the axis is 0, 1 or 2.
+  for (int current : {0, 5, 2047, 2048, 4095, 4096, 6143}) {
+    ExpectDecodeParity(pair, {5, 7, current});
+  }
+  ExpectPrefillParity(pair, {9, 2048, 4096, -1, 2, 6143}, preceding, 7);
+
+  // From 6144 on the axis is above the rank, and the lookup fails in the
+  // model, and so in the embedder with the fast path allowed: it does not
+  // return rows as if nothing had happened. Checked last: nothing is looked
+  // up after a failure.
+  const size_t floats = pair.ref->GetFloatsPerToken();
+  for (int current : {6144, 8191, 500000}) {
+    SCOPED_TRACE(current);
+    const std::vector<int> window = {5, 7, current};
+    std::vector<float> out(floats);
+    const absl::Status ref_status = pair.ref->LookupDecode(window, out);
+    const absl::Status fast_status = pair.fast->LookupDecode(window, out);
+    EXPECT_FALSE(ref_status.ok());
+    EXPECT_FALSE(fast_status.ok());
+    EXPECT_EQ(ref_status.code(), fast_status.code());
+  }
+  const std::vector<int> failing_prefill = {9, 2048, 6144, 11};
+  std::vector<uint8_t> bytes;
+  const absl::Status ref_prefill = PrefillBytes(
+      *pair.ref, failing_prefill, preceding, failing_prefill.size(), &bytes);
+  const absl::Status fast_prefill = PrefillBytes(
+      *pair.fast, failing_prefill, preceding, failing_prefill.size(), &bytes);
+  EXPECT_FALSE(ref_prefill.ok());
+  EXPECT_FALSE(fast_prefill.ok());
+  EXPECT_EQ(ref_prefill.code(), fast_prefill.code());
+}
+
+// Ops beside the lookup chain, DIV(1, SUB(tokens, 7)), which the embedding
+// does not depend on: the compiled model runs them all the same, and the
+// division fails for token 7. Every row the self-verification probes (0, 1,
+// 42 and the last one, 127) passes, so only the structure of the graph tells
+// that the native path would not do what the model does. With the quotient as
+// a second output of the subgraph, and with the quotient left unused.
+class EmbeddingFastPathSideDivisionTest
+    : public EmbeddingFastPathTest,
+      public testing::WithParamInterface<SideDivision> {};
+
+TEST_P(EmbeddingFastPathSideDivisionTest, OpsBesideTheLookupKeepCompiledModel) {
+  SingleTokenEmbedderOptions options;
+  options.vocab = 128;
+  options.table_type = tflite::TensorType_FLOAT32;
+  std::vector<uint8_t> plain_bytes = BuildSingleTokenEmbedderModel(options);
+  options.side_division = GetParam();
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  EXPECT_FALSE(pair.fast->HasNativeFastPathForTesting());
+  // Only the lookup of the default embedding ran when the embedder was
+  // created: the graph was rejected before any self-verification probe.
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), 1u);
+
+  // The same table without the side ops, served natively.
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model plain_model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(plain_bytes)));
+  EmbedderPair plain;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(plain_model, &plain));
+  ASSERT_TRUE(plain.fast->HasNativeFastPathForTesting());
+
+  // Token 7 fails in the model, and so in the embedder with the fast path
+  // allowed: it does not return row 7 as if nothing had happened.
+  const size_t floats = pair.ref->GetFloatsPerToken();
+  std::vector<float> row(floats);
+  EXPECT_FALSE(pair.ref->LookupDecode(kSideDivisionToken, row).ok());
+  EXPECT_FALSE(pair.fast->LookupDecode(kSideDivisionToken, row).ok());
+  for (EmbeddingLookupText* embedder : {pair.ref.get(), pair.fast.get()}) {
+    SCOPED_TRACE(embedder == pair.fast.get() ? "fast" : "ref");
+    std::vector<uint8_t> bytes;
+    const std::vector<int> prefill = {5, 6, kSideDivisionToken, 8};
+    EXPECT_FALSE(
+        PrefillBytes(*embedder, prefill, {}, prefill.size(), &bytes).ok());
+  }
+  // The plain model has a row 7.
+  ASSERT_OK(plain.fast->LookupDecode(kSideDivisionToken, row));
+
+  // The embedders still serve every other token, alike, and as the plain
+  // model does.
+  ExpectSingleTokenParity(pair, options.vocab, /*expect_native=*/false);
+  for (int token : {0, 6, 8, 42, 127}) {
+    std::vector<float> side_row(floats);
+    std::vector<float> plain_row(floats);
+    ASSERT_OK(pair.fast->LookupDecode(token, side_row));
+    ASSERT_OK(plain.fast->LookupDecode(token, plain_row));
+    EXPECT_EQ(side_row, plain_row) << "token=" << token;
+  }
+}
+
+namespace {
+std::string SideDivisionName(const testing::TestParamInfo<SideDivision>& info) {
+  return info.param == SideDivision::kSecondOutput ? "SecondSubgraphOutput"
+                                                   : "UnusedOp";
+}
+}  // namespace
+
+INSTANTIATE_TEST_SUITE_P(SideDivision, EmbeddingFastPathSideDivisionTest,
+                         testing::Values(SideDivision::kSecondOutput,
+                                         SideDivision::kUnused),
+                         SideDivisionName);
+
+namespace {
+
+// A block of host memory for a tensor buffer, with guard bytes behind it, all
+// a sentinel value: what a lookup wrote, and where, shows.
+class GuardedHostMemory {
+ public:
+  static constexpr uint8_t kSentinel = 0xA5;
+
+  explicit GuardedHostMemory(size_t bytes)
+      : bytes_(bytes), storage_(bytes + kGuardBytes + kAlignment) {
+    block_ = storage_.data();
+    while (reinterpret_cast<uintptr_t>(block_) % kAlignment != 0) ++block_;
+    Reset();
+  }
+
+  uint8_t* data() { return block_; }
+  size_t size() const { return bytes_; }
+  void Reset() { std::fill(block_, block_ + bytes_ + kGuardBytes, kSentinel); }
+  // Whether every byte from `offset` on, guard included, is the sentinel.
+  bool UntouchedFrom(size_t offset) const {
+    return std::all_of(block_ + offset, block_ + bytes_ + kGuardBytes,
+                       [](uint8_t byte) { return byte == kSentinel; });
+  }
+
+ private:
+  static constexpr size_t kGuardBytes = 64;
+  static constexpr size_t kAlignment = 64;
+
+  const size_t bytes_;
+  std::vector<uint8_t> storage_;
+  uint8_t* block_ = nullptr;
+};
+
+}  // namespace
+
+// LookupPrefill() writes rows of floats into the locked tensor and bounds
+// them by the tensor's bytes. A tensor of another element type packs the same
+// shape into a different number of bytes: [1, 2, 64] float16 locks 256 bytes,
+// while its hardware allocation (Size()) may well be the 512 bytes of two
+// float32 rows. Such a destination is declined before anything is written.
+TEST_F(EmbeddingFastPathTest,
+       PrefillRejectsNonFloat32DestinationBeforeAnyWrite) {
+  SingleTokenEmbedderOptions options;
+  options.vocab = 128;
+  options.dim = 64;
+  options.table_type = tflite::TensorType_FLOAT32;
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+  const size_t row = pair.ref->GetFloatsPerToken() * sizeof(float);
+  ASSERT_EQ(row, 256u);
+
+  struct Destination {
+    ElementType element_type;
+    size_t packed_bytes;
+  };
+  for (const Destination& destination :
+       {Destination{ElementType::Float16, row},
+        Destination{ElementType::Int32, 2 * row}}) {
+    SCOPED_TRACE(destination.element_type == ElementType::Float16 ? "float16"
+                                                                  : "int32");
+    GuardedHostMemory memory(2 * row);
+    Dimensions dims({1, 2, 64});
+    RankedTensorType tensor_type(destination.element_type, Layout(dims));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        TensorBuffer buffer,
+        TensorBuffer::CreateFromHostMemory(*env_, tensor_type, memory.data(),
+                                           memory.size()));
+    LITERT_ASSERT_OK_AND_ASSIGN(size_t buffer_size, buffer.Size());
+    LITERT_ASSERT_OK_AND_ASSIGN(size_t packed_size, buffer.PackedSize());
+    ASSERT_EQ(buffer_size, 2 * row);
+    ASSERT_EQ(packed_size, destination.packed_bytes);
+
+    struct Call {
+      size_t byte_offset;
+      std::vector<int> tokens;
+    };
+    const std::vector<Call> calls = {
+        {0, {3, 5}}, {0, {3}}, {row, {5}}, {0, {-1}}, {0, {3, -1}}};
+    for (EmbeddingLookupText* embedder : {pair.ref.get(), pair.fast.get()}) {
+      SCOPED_TRACE(embedder == pair.fast.get() ? "fast" : "ref");
+      for (const Call& call : calls) {
+        SCOPED_TRACE("byte_offset=" + std::to_string(call.byte_offset) +
+                     " tokens=" + TokensToString(call.tokens));
+        memory.Reset();
+        const size_t before = embedder->CompiledModelLookupCountForTesting();
+        EXPECT_THAT(
+            embedder->LookupPrefill(call.tokens, &buffer, call.byte_offset),
+            testing::status::StatusIs(absl::StatusCode::kInvalidArgument,
+                                      testing::HasSubstr("float32")));
+        EXPECT_TRUE(memory.UntouchedFrom(0));
+        EXPECT_EQ(embedder->CompiledModelLookupCountForTesting(), before);
+      }
+    }
+  }
+}
+
+// The bytes LookupPrefill() may write are those a lock of the tensor exposes,
+// its packed size, not the size of the allocation behind it: [1, 2, 64]
+// float32 over 1024 bytes is 512 bytes of tensor. The tokens and the padding
+// stay inside them, and the bounds an error reports are those.
+TEST_F(EmbeddingFastPathTest, PrefillBoundsFollowPackedSizeNotBufferSize) {
+  SingleTokenEmbedderOptions options;
+  options.vocab = 128;
+  options.dim = 64;
+  options.table_type = tflite::TensorType_FLOAT32;
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+  const size_t floats = pair.ref->GetFloatsPerToken();
+  const size_t row = floats * sizeof(float);
+  ASSERT_EQ(row, 256u);
+  constexpr size_t kTokens = 2;
+  const size_t tensor_bytes = kTokens * row;
+
+  // Twice the tensor's bytes behind the buffer.
+  GuardedHostMemory memory(2 * tensor_bytes);
+  Dimensions dims({1, 2, 64});
+  RankedTensorType tensor_type(ElementType::Float32, Layout(dims));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer buffer,
+      TensorBuffer::CreateFromHostMemory(*env_, tensor_type, memory.data(),
+                                         memory.size()));
+  LITERT_ASSERT_OK_AND_ASSIGN(size_t buffer_size, buffer.Size());
+  LITERT_ASSERT_OK_AND_ASSIGN(size_t packed_size, buffer.PackedSize());
+  ASSERT_EQ(buffer_size, 2 * tensor_bytes);
+  ASSERT_EQ(packed_size, tensor_bytes);
+
+  const std::vector<float>& default_row = pair.ref->GetDefaultEmbeddingVector();
+  ASSERT_EQ(default_row.size(), floats);
+  struct Call {
+    size_t byte_offset;
+    std::vector<int> tokens;
+    bool ok;
+  };
+  const std::vector<Call> calls = {
+      {0, {3, 5}, true},     {0, {3}, true},        {row, {5}, true},
+      {0, {-1, 9}, true},    {row, {5, 7}, false},  {2 * row, {5}, false},
+      {3 * row, {5}, false}, {4 * row, {5}, false},
+  };
+  for (EmbeddingLookupText* embedder : {pair.ref.get(), pair.fast.get()}) {
+    SCOPED_TRACE(embedder == pair.fast.get() ? "fast" : "ref");
+    for (const Call& call : calls) {
+      SCOPED_TRACE("byte_offset=" + std::to_string(call.byte_offset) +
+                   " tokens=" + TokensToString(call.tokens));
+      memory.Reset();
+      const size_t before = embedder->CompiledModelLookupCountForTesting();
+      const absl::Status status =
+          embedder->LookupPrefill(call.tokens, &buffer, call.byte_offset);
+      if (!call.ok) {
+        // The size an error reports is the tensor's, not the allocation's.
+        EXPECT_THAT(status,
+                    testing::status::StatusIs(
+                        absl::StatusCode::kInvalidArgument,
+                        testing::HasSubstr("Output tensor bytes: " +
+                                           std::to_string(tensor_bytes))));
+        EXPECT_TRUE(memory.UntouchedFrom(0));
+        EXPECT_EQ(embedder->CompiledModelLookupCountForTesting(), before);
+        continue;
+      }
+      ASSERT_OK(status);
+      // The rows before the offset stay, the tokens' rows and the default
+      // embedding after them fill the tensor, and nothing is written past the
+      // tensor's bytes: not into the rest of the allocation.
+      std::vector<uint8_t> expected(tensor_bytes, GuardedHostMemory::kSentinel);
+      const size_t first = call.byte_offset / row;
+      std::vector<float> decoded(floats);
+      for (size_t i = 0; i < call.tokens.size(); ++i) {
+        ASSERT_OK(pair.ref->LookupDecode(call.tokens[i], decoded));
+        std::memcpy(expected.data() + (first + i) * row, decoded.data(), row);
+      }
+      for (size_t t = first + call.tokens.size(); t < kTokens; ++t) {
+        std::memcpy(expected.data() + t * row, default_row.data(), row);
+      }
+      EXPECT_EQ(std::memcmp(memory.data(), expected.data(), tensor_bytes), 0);
+      EXPECT_TRUE(memory.UntouchedFrom(tensor_bytes));
+    }
+  }
+}
+
+// LookupDecode() into a tensor buffer: as LookupPrefill(), a destination that
+// is not float32 is declined before anything is written ([1, 1, 64] float16
+// locks 128 bytes, half an embedding), and the one embedding is written to the
+// tensor's packed bytes, whatever the size of the allocation behind them.
+TEST_F(EmbeddingFastPathTest,
+       DecodeRejectsNonFloat32DestinationAndFollowsPackedSize) {
+  SingleTokenEmbedderOptions options;
+  options.vocab = 128;
+  options.dim = 64;
+  options.table_type = tflite::TensorType_FLOAT32;
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+  const size_t floats = pair.ref->GetFloatsPerToken();
+  const size_t row = floats * sizeof(float);
+  ASSERT_EQ(row, 256u);
+  const std::vector<float>& default_row = pair.ref->GetDefaultEmbeddingVector();
+  Dimensions dims({1, 1, 64});
+
+  struct Destination {
+    ElementType element_type;
+    size_t packed_bytes;
+  };
+  for (const Destination& destination :
+       {Destination{ElementType::Float16, row / 2},
+        Destination{ElementType::Int32, row}}) {
+    SCOPED_TRACE(destination.element_type == ElementType::Float16 ? "float16"
+                                                                  : "int32");
+    GuardedHostMemory memory(row);
+    RankedTensorType tensor_type(destination.element_type, Layout(dims));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        TensorBuffer buffer,
+        TensorBuffer::CreateFromHostMemory(*env_, tensor_type, memory.data(),
+                                           memory.size()));
+    LITERT_ASSERT_OK_AND_ASSIGN(size_t buffer_size, buffer.Size());
+    LITERT_ASSERT_OK_AND_ASSIGN(size_t packed_size, buffer.PackedSize());
+    ASSERT_EQ(buffer_size, row);
+    ASSERT_EQ(packed_size, destination.packed_bytes);
+    for (EmbeddingLookupText* embedder : {pair.ref.get(), pair.fast.get()}) {
+      SCOPED_TRACE(embedder == pair.fast.get() ? "fast" : "ref");
+      for (int token : {5, 127, -1}) {
+        SCOPED_TRACE("token=" + std::to_string(token));
+        const size_t before = embedder->CompiledModelLookupCountForTesting();
+        EXPECT_THAT(
+            embedder->LookupDecode(token, &buffer),
+            testing::status::StatusIs(absl::StatusCode::kInvalidArgument,
+                                      testing::HasSubstr("float32")));
+        EXPECT_TRUE(memory.UntouchedFrom(0));
+        EXPECT_EQ(embedder->CompiledModelLookupCountForTesting(), before);
+      }
+    }
+  }
+
+  // Float32, with twice the tensor's bytes behind the buffer: one embedding,
+  // in the tensor's bytes.
+  GuardedHostMemory memory(2 * row);
+  RankedTensorType tensor_type(ElementType::Float32, Layout(dims));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer buffer,
+      TensorBuffer::CreateFromHostMemory(*env_, tensor_type, memory.data(),
+                                         memory.size()));
+  LITERT_ASSERT_OK_AND_ASSIGN(size_t buffer_size, buffer.Size());
+  LITERT_ASSERT_OK_AND_ASSIGN(size_t packed_size, buffer.PackedSize());
+  ASSERT_EQ(buffer_size, 2 * row);
+  ASSERT_EQ(packed_size, row);
+  for (EmbeddingLookupText* embedder : {pair.ref.get(), pair.fast.get()}) {
+    SCOPED_TRACE(embedder == pair.fast.get() ? "fast" : "ref");
+    for (int token : {5, 127, -1}) {
+      SCOPED_TRACE("token=" + std::to_string(token));
+      memory.Reset();
+      ASSERT_OK(embedder->LookupDecode(token, &buffer));
+      std::vector<float> expected(floats);
+      if (token < 0) {
+        expected = default_row;
+      } else {
+        ASSERT_OK(pair.ref->LookupDecode(token, expected));
+      }
+      EXPECT_EQ(std::memcmp(memory.data(), expected.data(), row), 0);
+      EXPECT_TRUE(memory.UntouchedFrom(row));
+    }
+  }
+}
+
+// TFLite does not read a float16 table with a float32 output as IEEE half
+// floats. With a table that is zero except for one row that no
+// self-verification probe (0, 1, 42, 127) looks up, only the table's type
+// tells.
+TEST_F(EmbeddingFastPathTest, Float16TableIsRejectedStructurally) {
+  constexpr int kNonZeroRow = 80;
+  SingleTokenEmbedderOptions options;
+  options.vocab = 128;
+  options.table_type = tflite::TensorType_FLOAT16;
+  options.table_bytes.assign(
+      static_cast<size_t>(options.vocab) * TableRowBytes(options), 0);
+  std::vector<float> half_floats(options.dim);
+  for (int32_t col = 0; col < options.dim; ++col) {
+    half_floats[col] = 1.5f + 0.25f * static_cast<float>(col);
+    const uint16_t bits = FloatToHalfBits(half_floats[col]);
+    std::memcpy(options.table_bytes.data() +
+                    kNonZeroRow * TableRowBytes(options) +
+                    col * sizeof(uint16_t),
+                &bits, sizeof(bits));
+  }
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  EXPECT_FALSE(pair.fast->HasNativeFastPathForTesting());
+  // Rejected before any self-verification probe: only the lookup of the
+  // default embedding ran.
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), 1u);
+
+  for (int token : {kNonZeroRow, 0, 1, 42, 127}) {
+    ExpectDecodeParity(pair, {token});
+  }
+  // What the compiled model returns for the row is not its half floats.
+  std::vector<float> ref_out(pair.ref->GetFloatsPerToken());
+  ASSERT_OK(pair.ref->LookupDecode(kNonZeroRow, ref_out));
+  EXPECT_NE(ref_out, half_floats);
+  ExpectPrefillParity(pair, {79, kNonZeroRow, 81, -1, kNonZeroRow}, {}, 6);
+}
+
+// For a table quantized blockwise with a block size, TFLite reads the scales
+// tensor as float16 whatever its type. With float32 scales that are zero
+// except in one row that no self-verification probe (0, 1, 42, 127) looks up,
+// a native read of the scales as float32 agrees with the compiled model on
+// every probe and differs on that row: only the type of the scales tells.
+TEST_F(EmbeddingFastPathTest, Float32BlockwiseScalesAreRejectedStructurally) {
+  constexpr int kNonZeroRow = 80;
+  SingleTokenEmbedderOptions options;
+  options.vocab = 128;
+  options.table_type = tflite::TensorType_INT4;
+  options.quant = TableQuant::kBlockSize;
+  options.scales_type = tflite::TensorType_FLOAT32;
+  const int32_t blocks = options.dim / options.block_size;
+  std::vector<float> scales(static_cast<size_t>(options.vocab) * blocks, 0.0f);
+  for (int32_t block = 0; block < blocks; ++block) {
+    scales[static_cast<size_t>(kNonZeroRow) * blocks + block] = 1.0f;
+  }
+  options.scales_bytes.resize(scales.size() * sizeof(float));
+  std::memcpy(options.scales_bytes.data(), scales.data(),
+              options.scales_bytes.size());
+  const std::vector<uint8_t> table = MakeTableBytes(options);
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  EXPECT_FALSE(pair.fast->HasNativeFastPathForTesting());
+  // Rejected before any self-verification probe: only the lookup of the
+  // default embedding ran.
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), 1u);
+
+  for (int token : {kNonZeroRow, 0, 1, 42, 127}) {
+    ExpectDecodeParity(pair, {token});
+  }
+  // What the compiled model returns for the row is not the row times its
+  // float32 scale of 1: the sign-extended nibbles of the row, low one first.
+  std::vector<float> float32_read(options.dim);
+  for (int32_t col = 0; col < options.dim; ++col) {
+    const uint8_t packed =
+        table[static_cast<size_t>(kNonZeroRow) * TableRowBytes(options) +
+              col / 2];
+    const uint8_t nibble = (col % 2 == 0) ? (packed & 0x0Fu) : (packed >> 4);
+    float32_read[col] =
+        static_cast<float>(nibble >= 8 ? static_cast<int>(nibble) - 16
+                                       : static_cast<int>(nibble));
+  }
+  std::vector<float> ref_out(pair.ref->GetFloatsPerToken());
+  ASSERT_OK(pair.ref->LookupDecode(kNonZeroRow, ref_out));
+  EXPECT_NE(ref_out, float32_read);
+  ExpectPrefillParity(pair, {79, kNonZeroRow, 81, -1, kNonZeroRow}, {}, 6);
+}
+
+// The lookup's table has to be a constant of the model. Here it is
+// ADD(constant, delta), with the constant in the model's only external
+// weights and a delta that is zero except in one row that no
+// self-verification probe (0, 1, 42, 127) looks up: decoding rows from those
+// weights agrees with the compiled model on every probe and differs on that
+// row.
+TEST_F(EmbeddingFastPathTest, NonConstantTableIsRejectedStructurally) {
+  constexpr char kGroup[] = "in_memory_weights";
+  constexpr int kNonZeroRow = 80;
+  SingleTokenEmbedderOptions options;
+  options.vocab = 128;
+  options.table_type = tflite::TensorType_FLOAT32;
+  options.external_group = kGroup;
+  const std::vector<uint8_t> table = MakeTableBytes(options);
+  std::vector<float> delta(static_cast<size_t>(options.vocab) * options.dim,
+                           0.0f);
+  for (int32_t col = 0; col < options.dim; ++col) {
+    delta[static_cast<size_t>(kNonZeroRow) * options.dim + col] = 1.0f;
+  }
+  ASSERT_EQ(delta.size() * sizeof(float), table.size());
+  options.table_delta_bytes.resize(table.size());
+  std::memcpy(options.table_delta_bytes.data(), delta.data(), table.size());
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+
+  // The constant is only reachable through the in-memory weight map, in
+  // storage aligned like a LiteRT host memory buffer.
+  std::vector<std::byte> storage(table.size() +
+                                 LITERT_HOST_MEMORY_BUFFER_ALIGNMENT);
+  const size_t misalignment = reinterpret_cast<uintptr_t>(storage.data()) %
+                              LITERT_HOST_MEMORY_BUFFER_ALIGNMENT;
+  std::byte* aligned =
+      storage.data() + (LITERT_HOST_MEMORY_BUFFER_ALIGNMENT - misalignment) %
+                           LITERT_HOST_MEMORY_BUFFER_ALIGNMENT;
+  std::memcpy(aligned, table.data(), table.size());
+  WeightInMemoryMap weight_map;
+  weight_map.emplace(kGroup, absl::MakeConstSpan(aligned, table.size()));
+
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(
+      CreatePair(model, &pair, &weight_map, AsStringView(model_bytes)));
+  EXPECT_FALSE(pair.fast->HasNativeFastPathForTesting());
+  // Rejected before any self-verification probe: only the lookup of the
+  // default embedding ran.
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), 1u);
+
+  for (int token : {kNonZeroRow, 0, 1, 42, 127}) {
+    ExpectDecodeParity(pair, {token});
+  }
+  // The compiled model's row is the weights' row plus the delta, not the
+  // weights' row.
+  std::vector<float> weights_row(options.dim);
+  std::memcpy(weights_row.data(),
+              table.data() + static_cast<size_t>(kNonZeroRow) * options.dim *
+                                 sizeof(float),
+              options.dim * sizeof(float));
+  std::vector<float> weights_row_plus_delta = weights_row;
+  for (float& value : weights_row_plus_delta) value += 1.0f;
+  std::vector<float> ref_out(pair.ref->GetFloatsPerToken());
+  ASSERT_OK(pair.ref->LookupDecode(kNonZeroRow, ref_out));
+  EXPECT_NE(ref_out, weights_row);
+  EXPECT_EQ(ref_out, weights_row_plus_delta);
+  ExpectPrefillParity(pair, {79, kNonZeroRow, 81, -1, kNonZeroRow}, {}, 6);
+}
+
+// A blockwise quantized table of rank above 2 is not read as rows of
+// `row_dim / block_size` blocks. Here a [128, 2, 2, 4] INT8 table has block
+// shape [1, 1, 1, 8] and float16 scales [128, 1, 2, 1]: two scales A and B per
+// row, as many (and as many bytes) as for a [128, 16] table with blocks of 8,
+// which is what the graph API reports. TFLite uses them as A, B, A, B over the
+// row's four lines of 4 elements (the scale dimension of extent 1 broadcasts);
+// read as two blocks of 8 they would be A, A, B, B. A and B are equal in every
+// row a self-verification probe looks up (0, 1, 42, 127) and differ in one
+// other row, so only the table's rank tells.
+TEST_F(EmbeddingFastPathTest, BlockwiseTableOfRankAboveTwoIsRejectedStructurally) {
+  constexpr int kTwoScaleRow = 80;
+  SingleTokenEmbedderOptions options;
+  options.vocab = 128;
+  options.dim = 16;
+  options.table_inner_shape = {2, 2, 4};
+  options.table_type = tflite::TensorType_INT8;
+  options.quant = TableQuant::kBlockShape;
+  options.block_size = 8;
+  options.block_shape = {1, 1, 1, 8};
+  options.scales_shape = {options.vocab, 1, 2, 1};
+  std::vector<float> scales(static_cast<size_t>(options.vocab) * 2);
+  std::vector<uint16_t> scale_bits(scales.size());
+  for (int32_t row = 0; row < options.vocab; ++row) {
+    const float a = 0.0625f * static_cast<float>(1 + row % 7);
+    scales[static_cast<size_t>(row) * 2] = a;
+    scales[static_cast<size_t>(row) * 2 + 1] =
+        row == kTwoScaleRow ? 4.0f * a : a;
+  }
+  for (size_t i = 0; i < scales.size(); ++i) {
+    scale_bits[i] = FloatToHalfBits(scales[i]);
+  }
+  options.scales_bytes.resize(scale_bits.size() * sizeof(uint16_t));
+  std::memcpy(options.scales_bytes.data(), scale_bits.data(),
+              options.scales_bytes.size());
+  const std::vector<uint8_t> table = MakeTableBytes(options);
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  EXPECT_FALSE(pair.fast->HasNativeFastPathForTesting());
+  // Rejected before any self-verification probe: only the lookup of the
+  // default embedding ran.
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), 1u);
+
+  for (int token : {kTwoScaleRow, 0, 1, 42, 127}) {
+    ExpectDecodeParity(pair, {token});
+  }
+  // What the compiled model returns for the row: its elements times A, B, A,
+  // B by lines of 4, not times A, A, B, B by blocks of 8.
+  std::vector<float> read_by_lines(options.dim);
+  std::vector<float> read_by_blocks(options.dim);
+  for (int32_t e = 0; e < options.dim; ++e) {
+    const float value = static_cast<float>(static_cast<int8_t>(
+        table[static_cast<size_t>(kTwoScaleRow) * options.dim + e]));
+    const size_t row_scales = static_cast<size_t>(kTwoScaleRow) * 2;
+    read_by_lines[e] = scales[row_scales + (e / 4) % 2] * value;
+    read_by_blocks[e] = scales[row_scales + e / 8] * value;
+  }
+  ASSERT_NE(read_by_lines, read_by_blocks);
+  std::vector<float> ref_out(pair.ref->GetFloatsPerToken());
+  ASSERT_OK(pair.ref->LookupDecode(kTwoScaleRow, ref_out));
+  EXPECT_EQ(ref_out, read_by_lines);
+  EXPECT_NE(ref_out, read_by_blocks);
+  ExpectPrefillParity(pair, {79, kTwoScaleRow, 81, -1, kTwoScaleRow}, {}, 6);
+}
+
+// A table of rank above 2 is rows of its inner dimensions' product for a
+// float32 table and for a table with one scale per row, which keep the native
+// path; a blockwise quantized one keeps the compiled model, also where its
+// scales happen to lie as the native path would read them.
+TEST_F(EmbeddingFastPathTest, TableOfRankThreeUsesFastPathUnlessBlockwise) {
+  struct RankCase {
+    const char* name;
+    tflite::TensorType table_type;
+    TableQuant quant;
+    bool expect_fast_path;
+  };
+  const RankCase cases[] = {
+      {"float32", tflite::TensorType_FLOAT32, TableQuant::kNone, true},
+      {"int8 per channel", tflite::TensorType_INT8, TableQuant::kPerChannel,
+       true},
+      {"int4 per channel", tflite::TensorType_INT4, TableQuant::kPerChannel,
+       true},
+      {"int8 block shape", tflite::TensorType_INT8, TableQuant::kBlockShape,
+       false},
+      {"int4 block shape", tflite::TensorType_INT4, TableQuant::kBlockShape,
+       false},
+  };
+  for (const RankCase& c : cases) {
+    SCOPED_TRACE(c.name);
+    SingleTokenEmbedderOptions options;
+    options.vocab = 128;
+    options.dim = 64;
+    options.table_inner_shape = {4, 16};
+    options.table_type = c.table_type;
+    options.quant = c.quant;
+    // One block per line of 16 elements: scales [128, 4, 1].
+    options.block_size = 16;
+    options.block_shape = {1, 1, 16};
+    options.scales_shape = {options.vocab, 4, 1};
+    std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        Model model,
+        Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+    EmbedderPair pair;
+    ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+    EXPECT_EQ(pair.fast->HasNativeFastPathForTesting(), c.expect_fast_path);
+    ExpectSingleTokenParity(pair, options.vocab, c.expect_fast_path);
+  }
+}
+
+// The table is in external buffer group "table_weights", a section of the
+// weight file. The in-memory weight map holds one other group, of the table's
+// size, whose bytes equal the table in every row a self-verification probe
+// looks up (0, 1, 42, 127) and differ in one other row. The table is read
+// from the group the model names for it, not from the group that is alone in
+// the map and has its size.
+TEST_F(EmbeddingFastPathTest, ExternalTableIsReadFromItsGroupNotAGroupOfItsSize) {
+  constexpr char kTableGroup[] = "table_weights";
+  constexpr char kOtherGroup[] = "other_weights";
+  constexpr int kDifferentRow = 80;
+  constexpr size_t kSectionOffset = 4096;
+  SingleTokenEmbedderOptions options;
+  options.vocab = 128;
+  options.table_type = tflite::TensorType_FLOAT32;
+  options.external_group = kTableGroup;
+  const std::vector<uint8_t> table = MakeTableBytes(options);
+  const size_t row_bytes = TableRowBytes(options);
+  std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+
+  // The weight file: the table's group is the section after a prefix.
+  std::vector<uint8_t> file_bytes(kSectionOffset, 0xA5);
+  file_bytes.insert(file_bytes.end(), table.begin(), table.end());
+  ExternalWeights weights;
+  weights.weight_file_path =
+      WriteTempFile("table_group_weights.bin", file_bytes);
+  weights.sections[kTableGroup] = {kSectionOffset, table.size()};
+
+  // The other group: the table with another row `kDifferentRow`.
+  std::vector<uint8_t> other = table;
+  for (size_t i = 0; i < row_bytes / sizeof(float); ++i) {
+    const float value = 1000.0f + static_cast<float>(i);
+    std::memcpy(other.data() + kDifferentRow * row_bytes + i * sizeof(float),
+                &value, sizeof(float));
+  }
+  ASSERT_EQ(other.size(), table.size());
+  ASSERT_NE(other, table);
+  std::vector<std::byte> other_storage;
+  WeightInMemoryMap weight_map;
+  weight_map.emplace(kOtherGroup, AlignedCopy(other, &other_storage));
+  weights.weight_map = &weight_map;
+  weights.model_buffer = AsStringView(model_bytes);
+
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair, weights));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+  ExpectSingleTokenParity(pair, options.vocab, /*expect_native=*/true);
+
+  // The row in which the groups differ is the table's, served natively.
+  const size_t before = pair.fast->CompiledModelLookupCountForTesting();
+  ExpectDecodeParity(pair, {kDifferentRow});
+  std::vector<float> fast_out(pair.fast->GetFloatsPerToken());
+  ASSERT_OK(pair.fast->LookupDecode(kDifferentRow, fast_out));
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), before);
+  ASSERT_EQ(fast_out.size() * sizeof(float), row_bytes);
+  EXPECT_EQ(std::memcmp(fast_out.data(),
+                        table.data() + kDifferentRow * row_bytes, row_bytes),
+            0);
+  EXPECT_NE(std::memcmp(fast_out.data(),
+                        other.data() + kDifferentRow * row_bytes, row_bytes),
+            0);
+  ExpectPrefillParity(pair, {79, kDifferentRow, 81, -1, kDifferentRow}, {}, 6);
+}
+
+// The table is a range inside a larger external buffer group, not the whole
+// group: the native path reads it at the external buffer's offset, from a
+// section of the weight file and from the in-memory weight map alike.
+TEST_F(EmbeddingFastPathTest, ExternalTableAtAnOffsetInsideALargerGroup) {
+  constexpr char kGroup[] = "all_weights";
+  constexpr size_t kSectionOffset = 4096;
+  constexpr size_t kTableOffset = 256;
+  for (const bool in_memory : {false, true}) {
+    SCOPED_TRACE(in_memory ? "in memory" : "file section");
+    SingleTokenEmbedderOptions options;
+    options.table_type = tflite::TensorType_INT4;
+    options.quant = TableQuant::kBlockSize;
+    options.external_group = kGroup;
+    options.external_offset = kTableOffset;
+    const std::vector<uint8_t> table = MakeTableBytes(options);
+    std::vector<uint8_t> model_bytes = BuildSingleTokenEmbedderModel(options);
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        Model model,
+        Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+
+    // The group: other weights, the table, more weights.
+    std::vector<uint8_t> group(kTableOffset, 0x5A);
+    group.insert(group.end(), table.begin(), table.end());
+    group.insert(group.end(), 192, 0xC3);
+
+    ExternalWeights weights;
+    weights.model_buffer = AsStringView(model_bytes);
+    std::vector<std::byte> storage;
+    WeightInMemoryMap weight_map;
+    if (in_memory) {
+      weight_map.emplace(kGroup, AlignedCopy(group, &storage));
+      weights.weight_map = &weight_map;
+    } else {
+      std::vector<uint8_t> file_bytes(kSectionOffset, 0xA5);
+      file_bytes.insert(file_bytes.end(), group.begin(), group.end());
+      weights.weight_file_path =
+          WriteTempFile("offset_group_weights.bin", file_bytes);
+      weights.sections[kGroup] = {kSectionOffset, group.size()};
+    }
+    EmbedderPair pair;
+    ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair, weights));
+    EXPECT_TRUE(pair.fast->HasNativeFastPathForTesting());
+    ExpectSingleTokenParity(pair, options.vocab, /*expect_native=*/true);
+    for (int token : {0, options.vocab / 2, options.vocab - 1}) {
+      ExpectDecodeParity(pair, {token});
+    }
+  }
+}
+
+// Where the model's external table is cannot be told for certain: the native
+// path is not used, and the compiled model serves every lookup. The table is
+// never taken from "the only group" or "the group of its size".
+TEST_F(EmbeddingFastPathTest, ExternalTableThatDoesNotResolveKeepsCompiledModel) {
+  constexpr char kGroup[] = "table_weights";
+  constexpr size_t kSectionOffset = 4096;
+  SingleTokenEmbedderOptions options;
+  options.table_type = tflite::TensorType_INT4;
+  options.quant = TableQuant::kBlockSize;
+  options.external_group = kGroup;
+  const std::vector<uint8_t> table = MakeTableBytes(options);
+  const std::vector<uint8_t> model_bytes =
+      BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+
+  std::vector<std::byte> storage;
+  WeightInMemoryMap weight_map;
+  weight_map.emplace(kGroup, AlignedCopy(table, &storage));
+  std::vector<uint8_t> file_bytes(kSectionOffset, 0xA5);
+  file_bytes.insert(file_bytes.end(), table.begin(), table.end());
+  const std::string weight_file_path =
+      WriteTempFile("unresolved_group_weights.bin", file_bytes);
+
+  // Serialized models that are not this model's.
+  SingleTokenEmbedderOptions inline_options = options;
+  inline_options.external_group.clear();
+  const std::vector<uint8_t> inline_model_bytes =
+      BuildSingleTokenEmbedderModel(inline_options);
+  SingleTokenEmbedderOptions larger_options = options;
+  larger_options.vocab = options.vocab + 1;
+  const std::vector<uint8_t> larger_model_bytes =
+      BuildSingleTokenEmbedderModel(larger_options);
+  const std::vector<uint8_t> truncated_model_bytes(
+      model_bytes.begin(), model_bytes.begin() + model_bytes.size() / 2);
+  std::vector<uint8_t> garbage_bytes(4096);
+  for (size_t i = 0; i < garbage_bytes.size(); ++i) {
+    garbage_bytes[i] = static_cast<uint8_t>((i * 131 + 7) & 0xFFu);
+  }
+  // A flatbuffer header that points outside the buffer.
+  const std::vector<uint8_t> tiny_bytes = {0xFF, 0xFF, 0xFF, 0x7F,
+                                           'T',  'F',  'L',  '3'};
+
+  struct DeclineCase {
+    const char* name;
+    bool in_memory;
+    bool in_file;
+    const std::vector<uint8_t>* model_buffer;  // none when null
+  };
+  const DeclineCase cases[] = {
+      {"no serialized model, in memory", true, false, nullptr},
+      {"no serialized model, file section", false, true, nullptr},
+      {"group in memory and in the file", true, true, &model_bytes},
+      {"serialized model without external table", true, false,
+       &inline_model_bytes},
+      {"serialized model with another table shape", true, false,
+       &larger_model_bytes},
+      {"truncated serialized model", true, false, &truncated_model_bytes},
+      {"garbage instead of a model", false, true, &garbage_bytes},
+      {"flatbuffer header out of bounds", true, false, &tiny_bytes},
+  };
+  for (const DeclineCase& c : cases) {
+    SCOPED_TRACE(c.name);
+    ExternalWeights weights;
+    if (c.in_memory) weights.weight_map = &weight_map;
+    if (c.in_file) {
+      weights.weight_file_path = weight_file_path;
+      weights.sections[kGroup] = {kSectionOffset, table.size()};
+    }
+    if (c.model_buffer != nullptr) {
+      weights.model_buffer = AsStringView(*c.model_buffer);
+    }
+    EmbedderPair pair;
+    ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair, weights));
+    EXPECT_FALSE(pair.fast->HasNativeFastPathForTesting());
+    // Declined before any self-verification probe: only the lookup of the
+    // default embedding ran.
+    EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), 1u);
+    ExpectSingleTokenParity(pair, options.vocab, /*expect_native=*/false);
+  }
+
+  // The same sources with the model's own serialized bytes resolve.
+  for (const bool in_memory : {false, true}) {
+    SCOPED_TRACE(in_memory ? "resolves in memory" : "resolves in the file");
+    ExternalWeights weights;
+    weights.model_buffer = AsStringView(model_bytes);
+    if (in_memory) {
+      weights.weight_map = &weight_map;
+    } else {
+      weights.weight_file_path = weight_file_path;
+      weights.sections[kGroup] = {kSectionOffset, table.size()};
+    }
+    EmbedderPair pair;
+    ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair, weights));
+    EXPECT_TRUE(pair.fast->HasNativeFastPathForTesting());
+    ExpectSingleTokenParity(pair, options.vocab, /*expect_native=*/true);
+  }
+}
+
+// The lowering of floor divisions and floored remainders that a model
+// converter emits (DIV / SIGN / NOT_EQUAL / LOGICAL_AND / SUB / SELECT, and a
+// non-negative fixup after every FLOOR_MOD by the primes) is matched like the
+// FLOOR_DIV form.
+TEST_F(EmbeddingFastPathTest, WindowedNgramSignFixupLoweringUsesFastPath) {
+  std::vector<uint8_t> model_bytes = BuildTestNgramModel(
+      NgramEosRule::kStandard, NgramLowering::kSignFixup);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+
+  // The two lowerings compute the same embeddings.
+  std::vector<uint8_t> floor_div_bytes = BuildTestNgramModel();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model floor_div_model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(floor_div_bytes)));
+  EmbedderPair floor_div;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(floor_div_model, &floor_div));
+
+  const size_t before = pair.fast->CompiledModelLookupCountForTesting();
+  const std::vector<std::vector<int>> windows = {
+      {5, 7, 9},        {-1, -1, 0},          {-1, 7, 9},
+      {5, -2, 9},       {5, 7, -3},           {kNgramEos, 7, 9},
+      {5, kNgramEos, 9}, {5, 7, kNgramEos},    {kNgramEos, kNgramEos, 4},
+      {-4, kNgramEos, -1}, {999999, 999998, 999997}, {2047, 2048, 4095},
+      {3},              {-2, 40},
+  };
+  std::vector<float> lowered_out(kNgramOutFloats);
+  std::vector<float> floor_div_out(kNgramOutFloats);
+  for (const auto& window : windows) {
+    ExpectDecodeParity(pair, window);
+    ASSERT_OK(pair.ref->LookupDecode(window, lowered_out));
+    ASSERT_OK(floor_div.ref->LookupDecode(window, floor_div_out));
+    EXPECT_EQ(lowered_out, floor_div_out) << TokensToString(window);
+  }
+  // Serial (<= 8 tokens) and parallel prefill.
+  ExpectPrefillParity(pair, {10, -1, 20, kNgramEos, -3, 30, 40, -4}, {-1, 3},
+                      9);
+  std::vector<int> many(40);
+  for (int i = 0; i < 40; ++i) {
+    if (i % 7 == 1) {
+      many[i] = -1 - (i % 4);
+    } else if (i == 23) {
+      many[i] = kNgramEos;
+    } else {
+      many[i] = (i * 2731 + 19) % 999983;
+    }
+  }
+  ExpectPrefillParity(pair, many, {60, -3}, many.size() + 2);
+  // All of it natively.
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), before);
+}
+
+// Changes to the hash computation that the self-verification probes do not
+// see, because they only matter for a few tokens (kLimbTweak) or do not
+// change any result (kPassthroughOp, kTokenCast): the graph match accepts no
+// op it has not checked on the way from the window to the row indices.
+class EmbeddingFastPathHashVariantTest
+    : public EmbeddingFastPathTest,
+      public testing::WithParamInterface<NgramHashVariant> {};
+
+TEST_P(EmbeddingFastPathHashVariantTest, UncheckedHashOpKeepsCompiledModel) {
+  const NgramHashVariant variant = GetParam();
+
+  std::vector<uint8_t> standard_bytes = BuildTestNgramModel();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model standard_model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(standard_bytes)));
+  EmbedderPair standard;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(standard_model, &standard));
+  ASSERT_TRUE(standard.fast->HasNativeFastPathForTesting());
+
+  std::vector<uint8_t> model_bytes = BuildTestNgramModel(
+      NgramEosRule::kStandard, NgramLowering::kFloorDiv, variant);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  EXPECT_FALSE(pair.fast->HasNativeFastPathForTesting());
+  // Rejected by the graph match, before any self-verification probe: only
+  // the lookup of the default embedding ran.
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), 1u);
+
+  // A current token whose product with the multiplier has
+  // `kNgramTweakedLimb` as its limb 0. Limb 0 of the multiplier of
+  // `BuildTestNgramModel` is 1021.
+  int tweaked_token = -1;
+  for (int token = 0; token < 2048; ++token) {
+    if ((token * 1021) % 2048 == kNgramTweakedLimb) {
+      tweaked_token = token;
+      break;
+    }
+  }
+  ASSERT_GE(tweaked_token, 0);
+
+  std::vector<float> variant_out(kNgramOutFloats);
+  std::vector<float> standard_out(kNgramOutFloats);
+  const std::vector<std::vector<int>> windows = {
+      {5, 7, tweaked_token}, {5, 7, 9},         {-1, 7, 9},
+      {5, kNgramEos, 9},     {5, 7, -2},        {tweaked_token, 7, 9},
+      {5, tweaked_token, 9}, {42, 100, 999},
+  };
+  for (const auto& window : windows) {
+    SCOPED_TRACE(TokensToString(window));
+    ASSERT_OK(pair.ref->LookupDecode(window, variant_out));
+    ASSERT_OK(standard.ref->LookupDecode(window, standard_out));
+    if (variant == NgramHashVariant::kLimbTweak &&
+        window.back() == tweaked_token) {
+      // The graph really computes another hash for this token...
+      EXPECT_NE(variant_out, standard_out);
+    } else {
+      // ...and the standard one everywhere else.
+      EXPECT_EQ(variant_out, standard_out);
+    }
+    // Either way the compiled model serves it.
+    ExpectDecodeParity(pair, window);
+  }
+  ExpectPrefillParity(pair, {5, -1, tweaked_token, 9, kNgramEos, tweaked_token},
+                      {3, 4}, 7);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    HashVariants, EmbeddingFastPathHashVariantTest,
+    testing::Values(NgramHashVariant::kLimbTweak,
+                    NgramHashVariant::kPassthroughOp,
+                    NgramHashVariant::kTokenCast),
+    [](const testing::TestParamInfo<NgramHashVariant>& info) -> std::string {
+      switch (info.param) {
+        case NgramHashVariant::kLimbTweak:
+          return "LimbTweak";
+        case NgramHashVariant::kPassthroughOp:
+          return "PassthroughOp";
+        case NgramHashVariant::kTokenCast:
+          return "TokenCast";
+        case NgramHashVariant::kStandard:
+          return "Standard";
+      }
+      return "Unknown";
+    });
+
+namespace {
+
+// Windows for `BuildTestNgramModel` whose hash has bit 63 set at both n-gram
+// levels: only the product of the current token reaches that bit.
+std::vector<std::vector<int>> NgramTopBitWindows() {
+  return {
+      {5, 7, kNgramFirstTopBitToken},
+      {5, 7, 600000},
+      {5, 7, 999999},
+      {-1, 7, 700000},
+      {5, kNgramEos, kNgramFirstTopBitToken + 1},
+      {kNgramFirstTopBitToken},
+  };
+}
+
+// Windows whose hash has bit 63 clear at both levels. In the last one the
+// products of both tokens have the bit, so their XOR does not.
+std::vector<std::vector<int>> NgramLowBitWindows() {
+  return {
+      {5, 7, kNgramFirstTopBitToken - 1},
+      {5, 7, 9},
+      {42, 100, 999},
+      {-1, -1, 0},
+      {5, 600002, 600003},
+  };
+}
+
+}  // namespace
+
+// A graph takes the 64-bit hash as an unsigned integer (bit 63 weighs 2^63) or,
+// as a model converter emits a signed remainder, as a two's-complement int64
+// (bit 63 weighs -2^63, the padding bits 64 and 65 weigh nothing). The two
+// differ exactly on the windows whose hash has bit 63 set, which no token of a
+// real vocabulary reaches but larger tokens do. Both are matched, and the
+// native path computes the reading of the graph.
+TEST_F(EmbeddingFastPathTest, WindowedNgramSignedHashUsesFastPath) {
+  // Bit 63 of the current token's product starts at kNgramFirstTopBitToken,
+  // and the products of the other tokens used below stay under it.
+  ASSERT_EQ((uint64_t{kNgramFirstTopBitToken} * kNgramMultipliers[0]) >> 63,
+            1u);
+  ASSERT_EQ((uint64_t{kNgramFirstTopBitToken - 1} * kNgramMultipliers[0]) >> 63,
+            0u);
+  ASSERT_EQ((uint64_t{7} * kNgramMultipliers[1]) >> 63, 0u);
+  ASSERT_EQ((uint64_t{5} * kNgramMultipliers[2]) >> 63, 0u);
+  ASSERT_EQ((uint64_t{kNgramEos} * kNgramMultipliers[1]) >> 63, 0u);
+  ASSERT_EQ((uint64_t{kNgramEos} * kNgramMultipliers[2]) >> 63, 0u);
+
+  std::vector<uint8_t> signed_bytes = BuildTestNgramModel(
+      NgramEosRule::kStandard, NgramLowering::kFloorDiv,
+      NgramHashVariant::kStandard, NgramTopBits::kSigned);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model signed_model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(signed_bytes)));
+  EmbedderPair signed_pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(signed_model, &signed_pair));
+  ASSERT_TRUE(signed_pair.fast->HasNativeFastPathForTesting());
+
+  std::vector<uint8_t> unsigned_bytes = BuildTestNgramModel(
+      NgramEosRule::kStandard, NgramLowering::kFloorDiv,
+      NgramHashVariant::kStandard, NgramTopBits::kUnsigned);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model unsigned_model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(unsigned_bytes)));
+  EmbedderPair unsigned_pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(unsigned_model, &unsigned_pair));
+  ASSERT_TRUE(unsigned_pair.fast->HasNativeFastPathForTesting());
+
+  const size_t signed_before =
+      signed_pair.fast->CompiledModelLookupCountForTesting();
+  const size_t unsigned_before =
+      unsigned_pair.fast->CompiledModelLookupCountForTesting();
+
+  std::vector<float> signed_out(kNgramOutFloats);
+  std::vector<float> unsigned_out(kNgramOutFloats);
+  for (const auto& window : NgramTopBitWindows()) {
+    SCOPED_TRACE(TokensToString(window));
+    ExpectDecodeParity(signed_pair, window);
+    ExpectDecodeParity(unsigned_pair, window);
+    // Bit 63 is set: the two graphs look up different rows.
+    ASSERT_OK(signed_pair.ref->LookupDecode(window, signed_out));
+    ASSERT_OK(unsigned_pair.ref->LookupDecode(window, unsigned_out));
+    EXPECT_NE(signed_out, unsigned_out);
+  }
+  for (const auto& window : NgramLowBitWindows()) {
+    SCOPED_TRACE(TokensToString(window));
+    ExpectDecodeParity(signed_pair, window);
+    ExpectDecodeParity(unsigned_pair, window);
+    // Bit 63 is clear: the two graphs agree.
+    ASSERT_OK(signed_pair.ref->LookupDecode(window, signed_out));
+    ASSERT_OK(unsigned_pair.ref->LookupDecode(window, unsigned_out));
+    EXPECT_EQ(signed_out, unsigned_out);
+  }
+
+  // Serial (<= 8 tokens) and parallel prefill with tokens that set bit 63.
+  const std::vector<int> few = {10,        kNgramFirstTopBitToken,
+                                -1,        600000,
+                                kNgramEos, 999999,
+                                40,        kNgramFirstTopBitToken - 1};
+  std::vector<int> many(40);
+  for (int i = 0; i < 40; ++i) {
+    many[i] = (i % 3 == 0) ? kNgramFirstTopBitToken + i
+                           : (i * 2731 + 19) % kNgramEos;
+  }
+  for (EmbedderPair* pair : {&signed_pair, &unsigned_pair}) {
+    ExpectPrefillParity(*pair, few, {-1, 700000}, few.size() + 1);
+    ExpectPrefillParity(*pair, many, {5, kNgramFirstTopBitToken},
+                        many.size() + 2);
+  }
+
+  // All of it natively, on both graphs.
+  EXPECT_EQ(signed_pair.fast->CompiledModelLookupCountForTesting(),
+            signed_before);
+  EXPECT_EQ(unsigned_pair.fast->CompiledModelLookupCountForTesting(),
+            unsigned_before);
+}
+
+// A weight of bit 63 that is neither 2^63 nor -2^63 modulo the prime, or a
+// weight of a padding bit that is neither 0 nor what the bit would weigh, is
+// not a hash the native path computes.
+class EmbeddingFastPathTopBitsTest
+    : public EmbeddingFastPathTest,
+      public testing::WithParamInterface<NgramTopBits> {};
+
+TEST_P(EmbeddingFastPathTopBitsTest,
+       UnrecognizedHighBitWeightKeepsCompiledModel) {
+  const NgramTopBits top_bits = GetParam();
+  std::vector<uint8_t> model_bytes = BuildTestNgramModel(
+      NgramEosRule::kStandard, NgramLowering::kFloorDiv,
+      NgramHashVariant::kStandard, top_bits);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  EXPECT_FALSE(pair.fast->HasNativeFastPathForTesting());
+  // Rejected by the graph match, before any self-verification probe: only
+  // the lookup of the default embedding ran.
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), 1u);
+
+  // The graph with the signed weights that this one is a corruption of.
+  std::vector<uint8_t> signed_bytes = BuildTestNgramModel(
+      NgramEosRule::kStandard, NgramLowering::kFloorDiv,
+      NgramHashVariant::kStandard, NgramTopBits::kSigned);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model signed_model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(signed_bytes)));
+  EmbedderPair signed_pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(signed_model, &signed_pair));
+
+  std::vector<float> out(kNgramOutFloats);
+  std::vector<float> signed_out(kNgramOutFloats);
+  for (const auto& window : NgramTopBitWindows()) {
+    SCOPED_TRACE(TokensToString(window));
+    // The compiled model serves it.
+    ExpectDecodeParity(pair, window);
+    ASSERT_OK(pair.ref->LookupDecode(window, out));
+    ASSERT_OK(signed_pair.ref->LookupDecode(window, signed_out));
+    if (top_bits == NgramTopBits::kCorruptPaddingBit) {
+      // The padding bits are always 0, so their weight is never used: the
+      // graph computes what the signed one does. Rejecting it is the strict
+      // rule, not a difference in the result.
+      EXPECT_EQ(out, signed_out);
+    } else {
+      // Another weight of bit 63 is another hash where the bit is set.
+      EXPECT_NE(out, signed_out);
+    }
+  }
+  for (const auto& window : NgramLowBitWindows()) {
+    SCOPED_TRACE(TokensToString(window));
+    ExpectDecodeParity(pair, window);
+    ASSERT_OK(pair.ref->LookupDecode(window, out));
+    ASSERT_OK(signed_pair.ref->LookupDecode(window, signed_out));
+    EXPECT_EQ(out, signed_out);
+  }
+  ExpectPrefillParity(pair,
+                      {10, kNgramFirstTopBitToken, -1, 600000, kNgramEos,
+                       999999, 40, kNgramFirstTopBitToken - 1},
+                      {-1, 700000}, 9);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TopBits, EmbeddingFastPathTopBitsTest,
+    testing::Values(NgramTopBits::kCorruptTopBit,
+                    NgramTopBits::kCorruptPaddingBit),
+    [](const testing::TestParamInfo<NgramTopBits>& info) -> std::string {
+      switch (info.param) {
+        case NgramTopBits::kCorruptTopBit:
+          return "CorruptTopBit";
+        case NgramTopBits::kCorruptPaddingBit:
+          return "CorruptPaddingBit";
+        case NgramTopBits::kSigned:
+          return "Signed";
+        case NgramTopBits::kUnsigned:
+          return "Unsigned";
+      }
+      return "Unknown";
+    });
+
+namespace {
+
+// The multipliers in the constants of `ngram_ple_topology_test_data.h`, of the
+// current token and of the token before it, and the smallest tokens whose
+// product with them has bit 63.
+constexpr uint64_t kPleReplicaCurrentMultiplier =
+    (1929ULL) | (474ULL << 11) | (940ULL << 22) | (711ULL << 33) | (1ULL << 44);
+constexpr uint64_t kPleReplicaPreviousMultiplier =
+    (1845ULL) | (1567ULL << 11) | (8ULL << 22) | (293ULL << 33) | (1ULL << 44);
+constexpr int kPleReplicaFirstTopBitToken = 389114;
+constexpr int kPleReplicaFirstTopBitPreviousToken = 458668;
+// The EOS token in those constants.
+constexpr int kPleReplicaEos = 248046;
+
+// Windows for the topology replica whose hash has bit 63 set at one n-gram
+// level at least.
+std::vector<std::vector<int>> PleReplicaTopBitWindows() {
+  return {
+      {5, 7, kPleReplicaFirstTopBitToken},
+      {5, 7, 500000},
+      {5, 7, 2 * kPleReplicaFirstTopBitToken - 2},
+      {-1, 7, 600000},
+      {5, kPleReplicaEos, kPleReplicaFirstTopBitToken + 1},
+      {5, kPleReplicaFirstTopBitPreviousToken, 9},
+      {kPleReplicaFirstTopBitToken},
+  };
+}
+
+// Windows whose hash has bit 63 clear at both levels: the token below the
+// first one with the bit, a product that wraps around 2^64, and two products
+// that both have the bit.
+std::vector<std::vector<int>> PleReplicaLowBitWindows() {
+  return {
+      {5, 7, kPleReplicaFirstTopBitToken - 1},
+      {5, 7, 2 * kPleReplicaFirstTopBitToken - 1},
+      {5, kPleReplicaFirstTopBitPreviousToken, kPleReplicaFirstTopBitToken},
+  };
+}
+
+// [33, heads], bit-major: the weights of the bits [first_bit, first_bit + 33)
+// of the 64-bit hash for each of `primes`, as a model converter emits them:
+// 2^bit mod prime, except that bit 63 weighs -2^63 mod prime (the hash is a
+// two's-complement int64) and the padding bits 64 and 65 weigh 0.
+std::vector<int32_t> NgramPleHashWeights(const std::vector<int32_t>& primes,
+                                         int first_bit) {
+  std::vector<int32_t> weights;
+  for (int bit = first_bit; bit < first_bit + 33; ++bit) {
+    for (int32_t prime : primes) {
+      uint64_t value = 1 % prime;
+      for (int i = 0; i < bit; ++i) value = (value * 2) % prime;
+      if (bit == 63) value = (prime - value) % prime;
+      if (bit > 63) value = 0;
+      weights.push_back(static_cast<int32_t>(value));
+    }
+  }
+  return weights;
+}
+
+struct NgramPleReplicaOptions {
+  // The primes of the 8 heads of the bigram and of the trigram level.
+  std::vector<int32_t> bi_primes;
+  std::vector<int32_t> tri_primes;
+  // Tensors 21..24. Generated from the primes (`NgramPleHashWeights`) when
+  // empty.
+  std::vector<int32_t> bi_weights_low;
+  std::vector<int32_t> bi_weights_high;
+  std::vector<int32_t> tri_weights_low;
+  std::vector<int32_t> tri_weights_high;
+  // Consecutive row ranges per head (the table has the sum of the primes as
+  // rows), or every head at offset 0 (the largest prime as rows).
+  bool consecutive_offsets = true;
+  // Floats per head. The topology has 128: another value changes the second
+  // dimension of the table, the lookup's output, the model output and its
+  // reshape constant, and the block size.
+  int32_t head_dim = 128;
+};
+
+// Builds a 3-gram hashed per-layer embedder with the op-for-op topology of
+// `ngram_ple_topology_test_data.h` (the graph a model converter emits), with
+// the hash constants of `options` and an INT4 table with blockwise float16
+// scales. Returns the number of table rows in `num_rows`.
+std::vector<uint8_t> BuildNgramPleTopologyReplica(
+    const NgramPleReplicaOptions& options, int32_t* num_rows) {
+  using ngram_ple_topology::kPleReplicaConsts;
+  using ngram_ple_topology::kPleReplicaOps;
+  using ngram_ple_topology::kPleReplicaTensors;
+  // Tensors that the topology leaves to the test, or that depend on the
+  // floats per head.
+  constexpr int kOutputShape = 10;
+  constexpr int kTable = 19;
+  constexpr int kBiWeightsLow = 21;
+  constexpr int kBiWeightsHigh = 22;
+  constexpr int kTriWeightsLow = 23;
+  constexpr int kTriWeightsHigh = 24;
+  constexpr int kTriOffsets = 41;
+  constexpr int kTriPrimes = 42;
+  constexpr int kBiOffsets = 43;
+  constexpr int kBiPrimes = 44;
+  constexpr int kSignOnes = 46;
+  constexpr int kLookupOutput = 305;
+  constexpr int kOutput = 306;
+  constexpr int kScales = 307;
+  const int32_t head_dim = options.head_dim;
+  const int32_t total_heads = static_cast<int32_t>(options.bi_primes.size() +
+                                                   options.tri_primes.size());
+
+  flatbuffers::FlatBufferBuilder b;
+
+  // Operator codes, in order of first use.
+  std::vector<flatbuffers::Offset<tflite::OperatorCode>> opcodes;
+  std::map<int, uint32_t> opcode_index;
+  for (const auto& op : kPleReplicaOps) {
+    if (opcode_index.count(op.code) != 0) continue;
+    opcode_index[op.code] = static_cast<uint32_t>(opcodes.size());
+    const auto builtin = static_cast<tflite::BuiltinOperator>(op.code);
+    // Builtin codes above 126 do not fit the deprecated int8 code field.
+    opcodes.push_back(tflite::CreateOperatorCode(
+        b,
+        op.code < tflite::BuiltinOperator_PLACEHOLDER_FOR_GREATER_OP_CODES
+            ? builtin
+            : tflite::BuiltinOperator_PLACEHOLDER_FOR_GREATER_OP_CODES,
+        /*custom_code=*/0, /*version=*/1, builtin));
+  }
+
+  // The int32 constants: the listed ones, and the hash constants.
+  std::map<int, std::vector<int32_t>> constants;
+  for (const auto& constant : kPleReplicaConsts) {
+    constants[constant.tensor].assign(constant.values,
+                                      constant.values + constant.count);
+  }
+  int32_t rows = 0;
+  auto offsets_of = [&](const std::vector<int32_t>& primes) {
+    std::vector<int32_t> offsets;
+    for (int32_t prime : primes) {
+      if (options.consecutive_offsets) {
+        offsets.push_back(rows);
+        rows += prime;
+      } else {
+        offsets.push_back(0);
+        rows = std::max(rows, prime);
+      }
+    }
+    return offsets;
+  };
+  auto weights_or = [](const std::vector<int32_t>& weights,
+                       const std::vector<int32_t>& primes, int first_bit) {
+    return weights.empty() ? NgramPleHashWeights(primes, first_bit) : weights;
+  };
+  constants[kBiPrimes] = options.bi_primes;
+  constants[kBiOffsets] = offsets_of(options.bi_primes);
+  constants[kTriPrimes] = options.tri_primes;
+  constants[kTriOffsets] = offsets_of(options.tri_primes);
+  constants[kBiWeightsLow] =
+      weights_or(options.bi_weights_low, options.bi_primes, 0);
+  constants[kBiWeightsHigh] =
+      weights_or(options.bi_weights_high, options.bi_primes, 33);
+  constants[kTriWeightsLow] =
+      weights_or(options.tri_weights_low, options.tri_primes, 0);
+  constants[kTriWeightsHigh] =
+      weights_or(options.tri_weights_high, options.tri_primes, 33);
+  constants[kSignOnes] = std::vector<int32_t>(6 * 11, 1);
+  constants[kOutputShape] = {1, 1, 1, total_heads * head_dim};
+  *num_rows = rows;
+
+  std::vector<flatbuffers::Offset<tflite::Buffer>> buffers;
+  buffers.push_back(tflite::CreateBuffer(b));
+  auto add_buf = [&](const void* data, size_t nbytes) -> uint32_t {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    buffers.push_back(tflite::CreateBuffer(b, b.CreateVector(bytes, nbytes)));
+    return static_cast<uint32_t>(buffers.size() - 1);
+  };
+
+  // Table bytes without a short period, so that different rows differ.
+  std::vector<uint8_t> table_bytes(static_cast<size_t>(rows) * (head_dim / 2));
+  for (size_t i = 0; i < table_bytes.size(); ++i) {
+    table_bytes[i] =
+        static_cast<uint8_t>((static_cast<uint32_t>(i) * 2654435761u) >> 24);
+  }
+  std::vector<uint16_t> scale_bits(rows);
+  for (int32_t r = 0; r < rows; ++r) {
+    scale_bits[r] = FloatToHalfBits(0.03125f * static_cast<float>(1 + (r % 11)));
+  }
+
+  std::vector<flatbuffers::Offset<tflite::Tensor>> tensors;
+  for (int i = 0; i < static_cast<int>(std::size(kPleReplicaTensors)); ++i) {
+    const auto& tensor = kPleReplicaTensors[i];
+    std::vector<int32_t> shape(tensor.dims, tensor.dims + tensor.rank);
+    uint32_t buffer = 0;
+    flatbuffers::Offset<tflite::QuantizationParameters> quant = 0;
+    if (i == kTable) {
+      shape = {rows, head_dim};
+      buffer = add_buf(table_bytes.data(), table_bytes.size());
+      quant = tflite::CreateQuantizationParameters(
+          b, /*min=*/0, /*max=*/0, /*scale=*/0, /*zero_point=*/0,
+          tflite::QuantizationDetails_BlockwiseQuantization,
+          tflite::CreateBlockwiseQuantization(b, kScales, /*zero_points=*/-1,
+                                              /*block_size=*/head_dim)
+              .Union(),
+          /*quantized_dimension=*/1);
+    } else if (i == kScales) {
+      shape = {rows, 1};
+      buffer =
+          add_buf(scale_bits.data(), scale_bits.size() * sizeof(uint16_t));
+    } else if (i == kLookupOutput) {
+      shape = {total_heads, head_dim};
+    } else if (i == kOutput) {
+      shape = {1, 1, 1, total_heads * head_dim};
+    } else if (auto it = constants.find(i); it != constants.end()) {
+      buffer =
+          add_buf(it->second.data(), it->second.size() * sizeof(int32_t));
+    }
+    tensors.push_back(tflite::CreateTensor(
+        b, b.CreateVector(shape), static_cast<tflite::TensorType>(tensor.type),
+        buffer, b.CreateString("t" + std::to_string(i)), quant));
+  }
+
+  std::vector<flatbuffers::Offset<tflite::Operator>> ops;
+  for (const auto& op : kPleReplicaOps) {
+    std::vector<int32_t> inputs;
+    for (int16_t input : op.inputs) {
+      if (input >= 0) inputs.push_back(input);
+    }
+    // Only the concatenations carry options, as in the converter's output:
+    // every other op, the arithmetic ones included, has none.
+    const bool concat = op.code == tflite::BuiltinOperator_CONCATENATION;
+    ops.push_back(tflite::CreateOperator(
+        b, opcode_index[op.code], b.CreateVector(inputs),
+        b.CreateVector<int32_t>({op.output}),
+        concat ? tflite::BuiltinOptions_ConcatenationOptions
+               : tflite::BuiltinOptions_NONE,
+        concat ? tflite::CreateConcatenationOptions(b, /*axis=*/2).Union()
+               : 0));
+  }
+
+  auto subgraph = tflite::CreateSubGraph(
+      b, b.CreateVector(tensors), b.CreateVector<int32_t>({0}),
+      b.CreateVector<int32_t>({kOutput}), b.CreateVector(ops),
+      b.CreateString("main"));
+  auto sig = tflite::CreateSignatureDef(
+      b,
+      b.CreateVector({tflite::CreateTensorMap(b, b.CreateString("tokens"), 0)}),
+      b.CreateVector(
+          {tflite::CreateTensorMap(b, b.CreateString("ple"), kOutput)}),
+      b.CreateString("serving_default"), 0);
+  auto model = tflite::CreateModel(
+      b, 3, b.CreateVector(opcodes), b.CreateVector({subgraph}),
+      b.CreateString("ngram_ple_topology"), b.CreateVector(buffers), 0, 0,
+      b.CreateVector({sig}));
+  b.Finish(model, "TFL3");
+  return std::vector<uint8_t>(b.GetBufferPointer(),
+                              b.GetBufferPointer() + b.GetSize());
+}
+
+}  // namespace
+
+void EmbeddingFastPathTest::ExpectPleReplicaParityServedNatively(
+    EmbedderPair& pair) {
+  // Where bit 63 of the products starts, from the multipliers.
+  ASSERT_EQ((uint64_t{kPleReplicaFirstTopBitToken} *
+             kPleReplicaCurrentMultiplier) >>
+                63,
+            1u);
+  ASSERT_EQ((uint64_t{kPleReplicaFirstTopBitToken - 1} *
+             kPleReplicaCurrentMultiplier) >>
+                63,
+            0u);
+  // Twice the first token with the bit: the product wraps around 2^64.
+  ASSERT_EQ((uint64_t{2 * kPleReplicaFirstTopBitToken - 2} *
+             kPleReplicaCurrentMultiplier) >>
+                63,
+            1u);
+  ASSERT_EQ((uint64_t{2 * kPleReplicaFirstTopBitToken - 1} *
+             kPleReplicaCurrentMultiplier) >>
+                63,
+            0u);
+  ASSERT_EQ((uint64_t{kPleReplicaFirstTopBitPreviousToken} *
+             kPleReplicaPreviousMultiplier) >>
+                63,
+            1u);
+  ASSERT_EQ((uint64_t{kPleReplicaFirstTopBitPreviousToken - 1} *
+             kPleReplicaPreviousMultiplier) >>
+                63,
+            0u);
+
+  const size_t before = pair.fast->CompiledModelLookupCountForTesting();
+  // Negative (multimodal) tokens and EOS at every position and in pairs,
+  // ordinary tokens, and the largest tokens the native path serves.
+  std::vector<std::vector<int>> windows = {
+      {5, 7, 9},
+      {42, 100, 999},
+      {0, 0, 0},
+      {-1, -1, -1},
+      {kPleReplicaEos, kPleReplicaEos, kPleReplicaEos},
+      {999999, 999998, 999997},
+      {kPleReplicaEos - 1, kPleReplicaEos + 1, 123456},
+      {2047, 2048, 4095},
+      {7},
+      {-2, 40},
+  };
+  for (size_t pos = 0; pos < 3; ++pos) {
+    for (int special : {-4, -1, 0, 1, kPleReplicaEos - 1, kPleReplicaEos,
+                        kPleReplicaEos + 1}) {
+      std::vector<int> window = {5, 7, 9};
+      window[pos] = special;
+      windows.push_back(window);
+    }
+    for (size_t other = pos + 1; other < 3; ++other) {
+      for (int first : {-1, kPleReplicaEos}) {
+        for (int second : {-1, kPleReplicaEos}) {
+          std::vector<int> window = {5, 7, 9};
+          window[pos] = first;
+          window[other] = second;
+          windows.push_back(window);
+        }
+      }
+    }
+  }
+  // Both values of bit 63 of the hash.
+  for (const auto& window : PleReplicaTopBitWindows()) {
+    windows.push_back(window);
+  }
+  for (const auto& window : PleReplicaLowBitWindows()) {
+    windows.push_back(window);
+  }
+  // Deterministic pseudo-random tokens below the native path's limit.
+  uint32_t state = 12345;
+  auto next_token = [&state]() {
+    state = state * 1664525u + 1013904223u;
+    return static_cast<int>((state >> 8) % 1000000u);
+  };
+  for (int i = 0; i < 64; ++i) {
+    windows.push_back({next_token(), next_token(), next_token()});
+  }
+  for (const auto& window : windows) ExpectDecodeParity(pair, window);
+
+  // Serial (<= 8 tokens) and parallel prefill, with tokens that set bit 63.
+  ExpectPrefillParity(pair,
+                      {10, -1, kPleReplicaFirstTopBitToken, kPleReplicaEos,
+                       -3, 600000, 40, -4},
+                      {-1, 3}, 9);
+  ExpectPrefillParity(pair, {-2, kPleReplicaEos, 50}, {}, 4);
+  std::vector<int> many(48);
+  for (int i = 0; i < 48; ++i) {
+    if (i % 7 == 1) {
+      many[i] = -1 - (i % 4);
+    } else if (i % 11 == 5) {
+      many[i] = kPleReplicaEos;
+    } else if (i % 5 == 3) {
+      many[i] = kPleReplicaFirstTopBitToken + i;
+    } else {
+      many[i] = next_token();
+    }
+  }
+  ExpectPrefillParity(pair, many, {60, kPleReplicaEos}, many.size() + 2);
+  ExpectPrefillParity(pair, many, {-2, kPleReplicaFirstTopBitPreviousToken},
+                      many.size());
+  // Every lookup above was served natively.
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), before);
+}
+
+// The graph of a 3-gram hashed per-layer embedder exactly as a model
+// converter emits it (258 ops: vector-prefix negative clamps, floor divisions
+// and non-negative remainders lowered to DIV / SIGN / SELECT, ops without
+// option tables, the hash taken as a two's-complement int64) is matched
+// structurally and served natively.
+TEST_F(EmbeddingFastPathTest, PerLayerEmbedderTopologyReplicaUsesFastPath) {
+  ASSERT_EQ(std::size(ngram_ple_topology::kPleReplicaOps), 258u);
+  ASSERT_EQ(std::size(ngram_ple_topology::kPleReplicaTensors), 308u);
+  NgramPleReplicaOptions options;
+  options.bi_primes = {211, 223, 227, 229, 233, 239, 241, 251};
+  options.tri_primes = {257, 263, 269, 271, 277, 281, 283, 293};
+  int32_t num_rows = 0;
+  std::vector<uint8_t> model_bytes =
+      BuildNgramPleTopologyReplica(options, &num_rows);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+  ASSERT_EQ(pair.fast->GetTokenWindowSize(), 3u);
+  // 2 n-gram levels x 8 heads x 128 floats.
+  ASSERT_EQ(pair.fast->GetFloatsPerToken(), 2048u);
+  const std::optional<RankedTensorType> output_type =
+      pair.fast->GetOutputBufferType();
+  const auto output_dims = output_type.value().Layout().Dimensions();
+  EXPECT_THAT(std::vector<int32_t>(output_dims.begin(), output_dims.end()),
+              testing::ElementsAre(1, 1, 1, 2048));
+
+  ASSERT_NO_FATAL_FAILURE(ExpectPleReplicaParityServedNatively(pair));
+}
+
+// The same 258 ops with the primes and the weight tables that the model
+// converter emitted, verbatim. Those primes are about 10^7 each, so the table
+// is kept small in its other dimension: every head starts at row 0 and has 2
+// floats instead of 128.
+TEST_F(EmbeddingFastPathTest, PerLayerEmbedderHashConstantsUseFastPath) {
+  namespace topology = ngram_ple_topology;
+  NgramPleReplicaOptions options;
+  options.bi_primes.assign(std::begin(topology::kPleHashBigramPrimes),
+                           std::end(topology::kPleHashBigramPrimes));
+  options.tri_primes.assign(std::begin(topology::kPleHashTrigramPrimes),
+                            std::end(topology::kPleHashTrigramPrimes));
+  options.bi_weights_low.assign(
+      std::begin(topology::kPleHashBigramWeightsLow),
+      std::end(topology::kPleHashBigramWeightsLow));
+  options.bi_weights_high.assign(
+      std::begin(topology::kPleHashBigramWeightsHigh),
+      std::end(topology::kPleHashBigramWeightsHigh));
+  options.tri_weights_low.assign(
+      std::begin(topology::kPleHashTrigramWeightsLow),
+      std::end(topology::kPleHashTrigramWeightsLow));
+  options.tri_weights_high.assign(
+      std::begin(topology::kPleHashTrigramWeightsHigh),
+      std::end(topology::kPleHashTrigramWeightsHigh));
+  options.consecutive_offsets = false;
+  options.head_dim = 2;
+
+  // The tables that the tests generate for small primes follow the same
+  // convention as the converter's: for these primes they are these tables.
+  EXPECT_EQ(NgramPleHashWeights(options.bi_primes, 0), options.bi_weights_low);
+  EXPECT_EQ(NgramPleHashWeights(options.bi_primes, 33),
+            options.bi_weights_high);
+  EXPECT_EQ(NgramPleHashWeights(options.tri_primes, 0),
+            options.tri_weights_low);
+  EXPECT_EQ(NgramPleHashWeights(options.tri_primes, 33),
+            options.tri_weights_high);
+
+  int32_t num_rows = 0;
+  std::vector<uint8_t> model_bytes =
+      BuildNgramPleTopologyReplica(options, &num_rows);
+  // The largest prime.
+  ASSERT_EQ(num_rows, 10000339);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model,
+      Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePair(model, &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+  ASSERT_EQ(pair.fast->GetTokenWindowSize(), 3u);
+  // 2 n-gram levels x 8 heads x 2 floats.
+  ASSERT_EQ(pair.fast->GetFloatsPerToken(), 32u);
+
+  ASSERT_NO_FATAL_FAILURE(ExpectPleReplicaParityServedNatively(pair));
+}
+
+// ---------------------------------------------------------------------------
+// Models whose compiled model the native fast path must not replace, although
+// every probe of its self-verification passes: what the two paths differ in is
+// in a row, or in a floating-point mode, that no probe reads.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A row that initialization does not probe (it probes 0, 1, 42 and the last
+// row).
+constexpr int kUnprobedRow = 7;
+
+// Returns the model serialized in `model_bytes` after `edit` changed it.
+std::vector<uint8_t> EditModel(
+    const std::vector<uint8_t>& model_bytes,
+    const std::function<void(tflite::ModelT&)>& edit) {
+  std::unique_ptr<tflite::ModelT> model(
+      tflite::GetModel(model_bytes.data())->UnPack());
+  edit(*model);
+  flatbuffers::FlatBufferBuilder b;
+  tflite::FinishModelBuffer(b, tflite::Model::Pack(b, model.get()));
+  return std::vector<uint8_t>(b.GetBufferPointer(),
+                              b.GetBufferPointer() + b.GetSize());
+}
+
+// The builtin code of `op`, an operator of `model`.
+tflite::BuiltinOperator BuiltinCode(const tflite::ModelT& model,
+                                    const tflite::OperatorT& op) {
+  const tflite::OperatorCodeT& code = *model.operator_codes[op.opcode_index];
+  return std::max(code.builtin_code, static_cast<tflite::BuiltinOperator>(
+                                         code.deprecated_builtin_code));
+}
+
+// The index of the tensor `name` of `subgraph`.
+int32_t TensorIndexByName(const tflite::SubGraphT& subgraph,
+                          const std::string& name) {
+  for (size_t i = 0; i < subgraph.tensors.size(); ++i) {
+    if (subgraph.tensors[i]->name == name) return static_cast<int32_t>(i);
+  }
+  ADD_FAILURE() << "no tensor " << name;
+  return 0;
+}
+
+// The table of the EMBEDDING_LOOKUP of subgraph `subgraph_index`: the index
+// of the tensor.
+int32_t LookupTableIndex(const tflite::ModelT& model, size_t subgraph_index) {
+  for (const auto& op : model.subgraphs[subgraph_index]->operators) {
+    if (BuiltinCode(model, *op) == tflite::BuiltinOperator_EMBEDDING_LOOKUP) {
+      return op->inputs[1];
+    }
+  }
+  ADD_FAILURE() << "no EMBEDDING_LOOKUP";
+  return 0;
+}
+
+// Takes the bytes of tensor `tensor_index` of subgraph `subgraph_index` out of
+// the flatbuffer: the tensor becomes an external buffer, all of the new group
+// `group`. Returns the bytes.
+std::vector<uint8_t> MakeTensorExternal(tflite::ModelT& model,
+                                        size_t subgraph_index,
+                                        int32_t tensor_index,
+                                        const std::string& group) {
+  tflite::TensorT& tensor =
+      *model.subgraphs[subgraph_index]->tensors[tensor_index];
+  const std::vector<uint8_t> bytes = model.buffers[tensor.buffer]->data;
+  EXPECT_FALSE(bytes.empty());
+  tensor.buffer = 0;
+  if (model.external_buffer_groups.empty()) {
+    // Group 0 has no name, as in `BuildSingleTokenEmbedderModel()`.
+    model.external_buffer_groups.push_back(
+        std::make_unique<tflite::ExternalBufferGroupT>());
+  }
+  auto new_group = std::make_unique<tflite::ExternalBufferGroupT>();
+  new_group->name = group;
+  model.external_buffer_groups.push_back(std::move(new_group));
+  uint32_t id = 1;
+  for (const auto& other : model.external_buffers) {
+    id = std::max(id, other->id + 1);
+  }
+  auto external = std::make_unique<tflite::ExternalBufferT>();
+  external->id = id;
+  external->group =
+      static_cast<uint32_t>(model.external_buffer_groups.size() - 1);
+  external->offset = 0;
+  external->length = bytes.size();
+  external->packing = "unpacked";
+  model.external_buffers.push_back(std::move(external));
+  tensor.external_buffer = id;
+  return bytes;
+}
+
+// What `EditArithmeticOptions()` gives an op.
+enum class OptionsEdit {
+  // The options of another op: MulOptions for an ADD, AddOptions for a SUB, a
+  // MUL and a DIV, with `activation`.
+  kOfAnotherOp,
+  // No options.
+  kNone,
+};
+
+// Gives every `code` op (an ADD, SUB, MUL or DIV) of the model in
+// `model_bytes` the options `edit`, and returns the model and, in `edited`,
+// the number of those ops.
+std::vector<uint8_t> EditArithmeticOptions(
+    const std::vector<uint8_t>& model_bytes, tflite::BuiltinOperator code,
+    OptionsEdit edit, tflite::ActivationFunctionType activation,
+    size_t* edited) {
+  *edited = 0;
+  return EditModel(model_bytes, [&](tflite::ModelT& model) {
+    for (const auto& subgraph : model.subgraphs) {
+      for (const auto& op : subgraph->operators) {
+        if (BuiltinCode(model, *op) != code) continue;
+        ++*edited;
+        if (edit == OptionsEdit::kNone) {
+          op->builtin_options.Reset();
+        } else if (code == tflite::BuiltinOperator_ADD) {
+          tflite::MulOptionsT options;
+          options.fused_activation_function = activation;
+          op->builtin_options.Set(std::move(options));
+        } else {
+          tflite::AddOptionsT options;
+          options.fused_activation_function = activation;
+          op->builtin_options.Set(std::move(options));
+        }
+      }
+    }
+  });
+}
+
+// Adds the entry `name` with the bytes of `value` to the metadata of the model
+// in `model_bytes`.
+std::vector<uint8_t> AddMetadata(const std::vector<uint8_t>& model_bytes,
+                                 const std::string& name,
+                                 const std::string& value) {
+  return EditModel(model_bytes, [&](tflite::ModelT& model) {
+    auto buffer = std::make_unique<tflite::BufferT>();
+    buffer->data.assign(value.begin(), value.end());
+    model.buffers.push_back(std::move(buffer));
+    auto metadata = std::make_unique<tflite::MetadataT>();
+    metadata->name = name;
+    metadata->buffer = static_cast<uint32_t>(model.buffers.size() - 1);
+    model.metadata.push_back(std::move(metadata));
+  });
+}
+
+float FloatFromBits(uint32_t bits) {
+  float value = 0.0f;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+
+// `value / 2`, computed when the test runs, in the floating-point mode of the
+// calling thread.
+float HalveAtRunTime(float value) {
+  volatile float dividend = value;
+  volatile float divisor = 2.0f;
+  volatile float quotient = dividend / divisor;
+  return quotient;
+}
+
+// The floating-point mode of the calling thread while the object is alive:
+// with `suppress_denormals`, subnormal results are flushed to zero and
+// subnormal operands are read as zero, as while `tflite::Interpreter::Invoke()`
+// runs (which sets the mode with the same class); otherwise the mode is left
+// as it is (IEEE arithmetic).
+class ScopedFloatMode {
+ public:
+  explicit ScopedFloatMode(bool suppress_denormals) {
+    if (suppress_denormals) suppress_.emplace();
+  }
+
+ private:
+  std::optional<ruy::ScopedSuppressDenormals> suppress_;
+};
+
+const char* FloatModeName(bool suppress_denormals) {
+  return suppress_denormals ? "denormals suppressed" : "IEEE";
+}
+
+// Windows of the model of `BuildTestNgramModel()`: ordinary tokens, EOS and
+// negative tokens at every position.
+std::vector<std::vector<int>> TestNgramWindows() {
+  return {{-1, -1, 0},       {1, 2, 3},         {11, 13, 500},
+          {kNgramEos, 5, 6}, {7, kNgramEos, 9}, {100, 200, kNgramEos},
+          {-1, 5, -2},       {4000, 3000, 2000}};
+}
+
+}  // namespace
+
+class EmbeddingFastPathFallbackTest : public EmbeddingFastPathTest {
+ protected:
+  // What a test passes to `EmbeddingLookupText::Create()`, the model aside.
+  struct CreateArgs {
+    std::optional<std::string> signature_key;
+    const WeightInMemoryMap* weight_map = nullptr;
+    std::string weight_file_path;
+    litert::Options::ScopedWeightSectionMap sections;
+    absl::string_view model_buffer;
+  };
+
+  // How the caller hands LiteRT the bytes of an external buffer group.
+  enum class WeightSource { kMemoryMap, kFileSection };
+
+  static const char* WeightSourceName(WeightSource source) {
+    return source == WeightSource::kMemoryMap ? "memory map" : "file section";
+  }
+
+  // The bytes of external buffer groups as the caller keeps them, in memory
+  // or as sections of one weight file.
+  struct GroupSources {
+    WeightInMemoryMap map;
+    std::vector<std::unique_ptr<std::vector<std::byte>>> storage;
+    std::string weight_file_path;
+    litert::Options::ScopedWeightSectionMap sections;
+
+    CreateArgs Args() const {
+      CreateArgs args;
+      if (!map.empty()) args.weight_map = &map;
+      args.weight_file_path = weight_file_path;
+      args.sections = sections;
+      return args;
+    }
+  };
+
+  // Makes `bytes` the group `group` of `sources`, as `kind`.
+  static void AddGroupSource(WeightSource kind, const std::string& group,
+                             const std::vector<uint8_t>& bytes,
+                             GroupSources* sources) {
+    if (kind == WeightSource::kMemoryMap) {
+      sources->storage.push_back(std::make_unique<std::vector<std::byte>>());
+      sources->map.emplace(group,
+                           AlignedCopy(bytes, sources->storage.back().get()));
+      return;
+    }
+    // At a non-zero offset of the weight file, as in a LiteRT-LM container.
+    constexpr size_t kSectionOffset = 4096;
+    std::vector<uint8_t> file_bytes(kSectionOffset + bytes.size(), 0xA5);
+    std::memcpy(file_bytes.data() + kSectionOffset, bytes.data(), bytes.size());
+    sources->weight_file_path = WriteTempFile(
+        "fallback_weights_" + std::to_string(NextFileNumber()) + ".bin",
+        file_bytes);
+    sources->sections[group] = {kSectionOffset, bytes.size()};
+  }
+
+  // Writes `files` (name and bytes) into a new directory under the test's
+  // temporary directory, and returns the directory.
+  static std::string WriteFiles(
+      const std::map<std::string, std::vector<uint8_t>>& files) {
+    const std::string name = "fallback_" + std::to_string(NextFileNumber());
+    std::filesystem::create_directories(
+        std::filesystem::path(::testing::TempDir()) / name);
+    for (const auto& [file, bytes] : files) {
+      WriteTempFile(name + "/" + file, bytes);
+    }
+    return ::testing::TempDir() + "/" + name;
+  }
+
+  // Loads the model `model_bytes`: from the buffer, or from a file of a new
+  // directory that also holds `files_beside_model`.
+  Expected<Model> LoadModel(
+      const std::vector<uint8_t>& model_bytes, bool from_file,
+      std::map<std::string, std::vector<uint8_t>> files_beside_model = {}) {
+    if (!from_file) {
+      return Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes));
+    }
+    files_beside_model["model.tflite"] = model_bytes;
+    return Model::CreateFromFile(
+        *env_, WriteFiles(files_beside_model) + "/model.tflite");
+  }
+
+  void CreatePairWith(const Model& model, const CreateArgs& args,
+                      EmbedderPair* pair) {
+    auto create = [&](std::unique_ptr<EmbeddingLookupText>* embedder) {
+      std::optional<ScopedFile> file;
+      if (!args.weight_file_path.empty()) {
+        ASSERT_OK_AND_ASSIGN(ScopedFile opened,
+                             ScopedFile::Open(args.weight_file_path));
+        file = std::move(opened);
+      }
+      ASSERT_OK_AND_ASSIGN(
+          *embedder, EmbeddingLookupText::Create(
+                         *env_, &model, args.signature_key, std::move(file),
+                         args.sections, args.weight_map, args.model_buffer));
+    };
+    {
+      ScopedEnv off(kFastPathEnvVariable, "0");
+      ASSERT_NO_FATAL_FAILURE(create(&pair->ref));
+    }
+    {
+      ScopedEnv on(kFastPathEnvVariable, "1");
+      ASSERT_NO_FATAL_FAILURE(create(&pair->fast));
+    }
+    ASSERT_FALSE(pair->ref->HasNativeFastPathForTesting());
+  }
+
+  // One window per row of a single-token embedder with `vocab` rows.
+  static std::vector<std::vector<int>> EveryRow(int32_t vocab) {
+    std::vector<std::vector<int>> windows;
+    for (int token = 0; token < vocab; ++token) windows.push_back({token});
+    return windows;
+  }
+
+  // Expects that `pair.fast`, just created, kept the compiled model, for a
+  // reason found in the graph before any probe ran (its compiled model ran
+  // once, for the default embedding), and decodes `windows` as `pair.ref`.
+  void ExpectKeepsCompiledModel(EmbedderPair& pair,
+                                const std::vector<std::vector<int>>& windows) {
+    EXPECT_FALSE(pair.fast->HasNativeFastPathForTesting());
+    EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), 1u);
+    for (const std::vector<int>& window : windows) {
+      ExpectDecodeParity(pair, window);
+    }
+  }
+
+  // Expects that `pair.fast` has the native path and decodes `windows` on it,
+  // as `pair.ref` decodes them.
+  void ExpectServedNatively(EmbedderPair& pair,
+                            const std::vector<std::vector<int>>& windows) {
+    ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+    const size_t before = pair.fast->CompiledModelLookupCountForTesting();
+    for (const std::vector<int>& window : windows) {
+      ExpectDecodeParity(pair, window);
+    }
+    EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting() - before, 0u);
+  }
+
+  // Expects `embedder` to decode `token` to the floats at `expected`.
+  void ExpectRowBytes(EmbeddingLookupText& embedder, int token,
+                      const uint8_t* expected) {
+    std::vector<float> out(embedder.GetFloatsPerToken());
+    ASSERT_OK(embedder.LookupDecode(token, out));
+    EXPECT_EQ(std::memcmp(out.data(), expected, out.size() * sizeof(float)), 0)
+        << "token " << token;
+  }
+
+  // Expects `embedder` and `other` to decode every one of `vocab` tokens to
+  // the same floats.
+  void ExpectSameRows(EmbeddingLookupText& embedder, EmbeddingLookupText& other,
+                      int32_t vocab) {
+    std::vector<float> out(embedder.GetFloatsPerToken());
+    std::vector<float> other_out(other.GetFloatsPerToken());
+    ASSERT_EQ(out.size(), other_out.size());
+    for (int token = 0; token < vocab; ++token) {
+      ASSERT_OK(embedder.LookupDecode(token, out));
+      ASSERT_OK(other.LookupDecode(token, other_out));
+      EXPECT_EQ(
+          std::memcmp(out.data(), other_out.data(), out.size() * sizeof(float)),
+          0)
+          << "token " << token;
+    }
+  }
+
+  // An embedder that runs the compiled model of the model `model_bytes`, which
+  // has no external weights. `model_bytes` outlive it.
+  void CreateReference(const std::vector<uint8_t>& model_bytes,
+                       std::optional<Model>* model,
+                       std::unique_ptr<EmbeddingLookupText>* embedder) {
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        *model,
+        Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+    ScopedEnv off(kFastPathEnvVariable, "0");
+    ASSERT_OK_AND_ASSIGN(*embedder,
+                         EmbeddingLookupText::Create(*env_, &**model));
+  }
+
+  // Two single-token subgraphs with a float32 table each, `tables[0]` and
+  // `tables[1]`, which differ in row `kUnprobedRow` only, and the signatures
+  // `signatures` (key and subgraph). With `external_group`, the table of
+  // subgraph 1 is that external buffer group.
+  static std::vector<uint8_t> BuildTwoSubgraphModel(
+      const std::vector<std::pair<std::string, uint32_t>>& signatures,
+      std::vector<uint8_t> tables[2], int32_t* vocab,
+      const std::string& external_group = "") {
+    SingleTokenEmbedderOptions options;
+    *vocab = options.vocab;
+    tables[0] = MakeTableBytes(options);
+    tables[1] = tables[0];
+    for (int32_t e = 0; e < options.dim; ++e) {
+      const float value = 1000.0f + static_cast<float>(e);
+      std::memcpy(tables[1].data() +
+                      (static_cast<size_t>(kUnprobedRow) * options.dim + e) *
+                          sizeof(float),
+                  &value, sizeof(float));
+    }
+    const std::vector<uint8_t> single = BuildSingleTokenEmbedderModel(options);
+    // The object API leaves an empty string out of the flatbuffer, and a
+    // signature without a key is not a model: an empty key is written as one
+    // character, which is cut below.
+    std::vector<uint8_t> model_bytes =
+        EditModel(single, [&](tflite::ModelT& model) {
+          std::unique_ptr<tflite::ModelT> copy(
+              tflite::GetModel(single.data())->UnPack());
+          model.subgraphs.push_back(std::move(copy->subgraphs[0]));
+          tflite::SubGraphT& second = *model.subgraphs[1];
+          second.name = "second";
+          const int32_t table = LookupTableIndex(model, 1);
+          auto buffer = std::make_unique<tflite::BufferT>();
+          buffer->data = tables[1];
+          model.buffers.push_back(std::move(buffer));
+          second.tensors[table]->buffer =
+              static_cast<uint32_t>(model.buffers.size() - 1);
+          if (!external_group.empty()) {
+            MakeTensorExternal(model, 1, table, external_group);
+          }
+          model.signature_defs.clear();
+          for (const auto& [key, subgraph_index] : signatures) {
+            const tflite::SubGraphT& subgraph =
+                *model.subgraphs[subgraph_index];
+            auto signature = std::make_unique<tflite::SignatureDefT>();
+            signature->signature_key = key.empty() ? "?" : key;
+            signature->subgraph_index = subgraph_index;
+            auto input = std::make_unique<tflite::TensorMapT>();
+            input->name = "tokens";
+            input->tensor_index = TensorIndexByName(subgraph, "tokens");
+            signature->inputs.push_back(std::move(input));
+            auto output = std::make_unique<tflite::TensorMapT>();
+            output->name = "embeddings";
+            output->tensor_index = TensorIndexByName(subgraph, "embeddings");
+            signature->outputs.push_back(std::move(output));
+            model.signature_defs.push_back(std::move(signature));
+          }
+        });
+    const tflite::Model* model = tflite::GetModel(model_bytes.data());
+    for (size_t i = 0; i < signatures.size(); ++i) {
+      if (!signatures[i].first.empty()) continue;
+      // A string is its length, a uint32, and its characters, with a 0 after
+      // them.
+      const flatbuffers::String* key =
+          model->signature_defs()
+              ->Get(static_cast<flatbuffers::uoffset_t>(i))
+              ->signature_key();
+      const size_t at =
+          reinterpret_cast<const uint8_t*>(key) - model_bytes.data();
+      std::memset(model_bytes.data() + at, 0, sizeof(uint32_t) + 1);
+    }
+    return model_bytes;
+  }
+
+  // A signature key that `EmbeddingLookupText::Create()` is given for a model
+  // of `BuildTwoSubgraphModel()`, the subgraph that the compiled model then
+  // runs, and whether the native path serves it.
+  struct SignatureCase {
+    std::optional<std::string> key;
+    uint32_t subgraph;
+    bool native;
+  };
+
+  // For every case: the compiled model runs the case's subgraph (row
+  // `kUnprobedRow` is its table's), and the native path, if the case has one,
+  // reads that subgraph's table.
+  void ExpectSignatureCases(
+      const std::vector<std::pair<std::string, uint32_t>>& signatures,
+      const std::vector<SignatureCase>& cases,
+      const std::string& external_group = "") {
+    std::vector<uint8_t> tables[2];
+    int32_t vocab = 0;
+    const std::vector<uint8_t> model_bytes =
+        BuildTwoSubgraphModel(signatures, tables, &vocab, external_group);
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        Model model,
+        Model::CreateFromBuffer(litert::BufferRef<uint8_t>(model_bytes)));
+    GroupSources sources;
+    if (!external_group.empty()) {
+      AddGroupSource(WeightSource::kMemoryMap, external_group, tables[1],
+                     &sources);
+    }
+    const size_t row_bytes = tables[0].size() / static_cast<size_t>(vocab);
+    for (const SignatureCase& c : cases) {
+      SCOPED_TRACE("signature key " +
+                   (c.key.has_value() ? "'" + *c.key + "'" : "(none)"));
+      CreateArgs args = sources.Args();
+      args.signature_key = c.key;
+      if (!external_group.empty()) {
+        args.model_buffer = AsStringView(model_bytes);
+      }
+      EmbedderPair pair;
+      ASSERT_NO_FATAL_FAILURE(CreatePairWith(model, args, &pair));
+      ExpectRowBytes(*pair.ref, kUnprobedRow,
+                     tables[c.subgraph].data() + kUnprobedRow * row_bytes);
+      if (c.native) {
+        ExpectServedNatively(pair, EveryRow(vocab));
+      } else {
+        ExpectKeepsCompiledModel(pair, EveryRow(vocab));
+      }
+    }
+  }
+
+ private:
+  static int NextFileNumber() {
+    static int number = 0;
+    return number++;
+  }
+};
+
+// --- Case 1: the caller's weight sources -----------------------------------
+
+// A model loaded from a file has, as the weights of an external table, a copy
+// of the group's file beside the model. The compiled model reads the group
+// from the caller's memory map or file section instead, when it is in one.
+// With a source that differs from the file in a row that no probe reads, the
+// native path returned the file's row. Without the serialized model it cannot
+// tell that the table is an external buffer and keeps the compiled model;
+// with it, it reads the caller's source.
+TEST_F(EmbeddingFastPathFallbackTest,
+       TableBesideTheModelFileIsReadFromTheCallersSource) {
+  constexpr char kGroup[] = "table_weights.bin";
+  SingleTokenEmbedderOptions options;
+  options.external_group = kGroup;
+  const std::vector<uint8_t> file_table = MakeTableBytes(options);
+  const size_t row_bytes = TableRowBytes(options);
+  std::vector<uint8_t> source_table = file_table;
+  for (int32_t e = 0; e < options.dim; ++e) {
+    const float value = 1000.0f + static_cast<float>(e);
+    std::memcpy(
+        source_table.data() + kUnprobedRow * row_bytes + e * sizeof(float),
+        &value, sizeof(float));
+  }
+  const std::vector<uint8_t> model_bytes =
+      BuildSingleTokenEmbedderModel(options);
+  const std::map<std::string, std::vector<uint8_t>> files = {
+      {kGroup, file_table}};
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model, LoadModel(model_bytes, /*from_file=*/true, files));
+
+  for (WeightSource kind :
+       {WeightSource::kMemoryMap, WeightSource::kFileSection}) {
+    for (bool with_model_buffer : {false, true}) {
+      SCOPED_TRACE(std::string(WeightSourceName(kind)) +
+                   (with_model_buffer ? ", with" : ", without") +
+                   " the serialized model");
+      GroupSources sources;
+      AddGroupSource(kind, kGroup, source_table, &sources);
+      CreateArgs args = sources.Args();
+      if (with_model_buffer) args.model_buffer = AsStringView(model_bytes);
+      EmbedderPair pair;
+      ASSERT_NO_FATAL_FAILURE(CreatePairWith(model, args, &pair));
+      // The compiled model reads the caller's source, not the file.
+      ExpectRowBytes(*pair.ref, kUnprobedRow,
+                     source_table.data() + kUnprobedRow * row_bytes);
+      if (with_model_buffer) {
+        ExpectServedNatively(pair, EveryRow(options.vocab));
+      } else {
+        ExpectKeepsCompiledModel(pair, EveryRow(options.vocab));
+      }
+    }
+  }
+}
+
+// The blockwise scales of the table as an external buffer, with a copy beside
+// the model file and other scales for row `kUnprobedRow` in the caller's
+// source: the native path dequantized that row with the file's scales. Only
+// the table may be an external buffer of a model that is given weight
+// sources.
+TEST_F(EmbeddingFastPathFallbackTest,
+       ScalesInTheCallersSourceKeepCompiledModel) {
+  constexpr char kGroup[] = "scale_weights.bin";
+  SingleTokenEmbedderOptions options;
+  options.table_type = tflite::TensorType_INT4;
+  options.quant = TableQuant::kBlockSize;
+  std::vector<uint8_t> file_scales;
+  const std::vector<uint8_t> model_bytes = EditModel(
+      BuildSingleTokenEmbedderModel(options), [&](tflite::ModelT& model) {
+        file_scales = MakeTensorExternal(
+            model, 0, TensorIndexByName(*model.subgraphs[0], "scales"), kGroup);
+      });
+  const size_t blocks = static_cast<size_t>(options.dim / options.block_size);
+  ASSERT_EQ(file_scales.size(), options.vocab * blocks * sizeof(uint16_t));
+  std::vector<uint8_t> source_scales = file_scales;
+  for (size_t block = 0; block < blocks; ++block) {
+    const uint16_t scale = FloatToHalfBits(3.0f + static_cast<float>(block));
+    std::memcpy(source_scales.data() +
+                    (kUnprobedRow * blocks + block) * sizeof(uint16_t),
+                &scale, sizeof(scale));
+  }
+  const std::map<std::string, std::vector<uint8_t>> files = {
+      {kGroup, file_scales}};
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model, LoadModel(model_bytes, /*from_file=*/true, files));
+
+  // The same model with the scales of the caller's source in the flatbuffer.
+  options.scales_bytes = source_scales;
+  const std::vector<uint8_t> inline_bytes =
+      BuildSingleTokenEmbedderModel(options);
+  std::optional<Model> inline_model;
+  std::unique_ptr<EmbeddingLookupText> inline_ref;
+  ASSERT_NO_FATAL_FAILURE(
+      CreateReference(inline_bytes, &inline_model, &inline_ref));
+
+  for (WeightSource kind :
+       {WeightSource::kMemoryMap, WeightSource::kFileSection}) {
+    for (bool with_model_buffer : {false, true}) {
+      SCOPED_TRACE(std::string(WeightSourceName(kind)) +
+                   (with_model_buffer ? ", with" : ", without") +
+                   " the serialized model");
+      GroupSources sources;
+      AddGroupSource(kind, kGroup, source_scales, &sources);
+      CreateArgs args = sources.Args();
+      if (with_model_buffer) args.model_buffer = AsStringView(model_bytes);
+      EmbedderPair pair;
+      ASSERT_NO_FATAL_FAILURE(CreatePairWith(model, args, &pair));
+      // The compiled model reads the scales of the caller's source.
+      ExpectSameRows(*pair.ref, *inline_ref, options.vocab);
+      ExpectKeepsCompiledModel(pair, EveryRow(options.vocab));
+    }
+  }
+}
+
+// A constant of the n-gram hash (the multiplier limb of the first MUL) as an
+// external buffer, with a copy beside the model file and the same bytes in
+// the caller's source: the graph does not tell which of the two the compiled
+// model reads, so the hash is not taken from the model's weights.
+TEST_F(EmbeddingFastPathFallbackTest,
+       HashConstantInTheCallersSourceKeepsCompiledModel) {
+  constexpr char kGroup[] = "hash_weights.bin";
+  std::vector<uint8_t> constant;
+  const std::vector<uint8_t> model_bytes =
+      EditModel(BuildTestNgramModel(), [&](tflite::ModelT& model) {
+        for (const auto& op : model.subgraphs[0]->operators) {
+          if (BuiltinCode(model, *op) != tflite::BuiltinOperator_MUL) continue;
+          for (const int32_t input : op->inputs) {
+            const tflite::TensorT& tensor = *model.subgraphs[0]->tensors[input];
+            if (tensor.type == tflite::TensorType_INT32 && tensor.buffer != 0 &&
+                !model.buffers[tensor.buffer]->data.empty()) {
+              constant = MakeTensorExternal(model, 0, input, kGroup);
+              return;
+            }
+          }
+        }
+      });
+  ASSERT_FALSE(constant.empty());
+  const std::map<std::string, std::vector<uint8_t>> files = {
+      {kGroup, constant}};
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Model model, LoadModel(model_bytes, /*from_file=*/true, files));
+
+  for (WeightSource kind :
+       {WeightSource::kMemoryMap, WeightSource::kFileSection}) {
+    for (bool with_model_buffer : {false, true}) {
+      SCOPED_TRACE(std::string(WeightSourceName(kind)) +
+                   (with_model_buffer ? ", with" : ", without") +
+                   " the serialized model");
+      GroupSources sources;
+      AddGroupSource(kind, kGroup, constant, &sources);
+      CreateArgs args = sources.Args();
+      if (with_model_buffer) args.model_buffer = AsStringView(model_bytes);
+      EmbedderPair pair;
+      ASSERT_NO_FATAL_FAILURE(CreatePairWith(model, args, &pair));
+      ExpectKeepsCompiledModel(pair, TestNgramWindows());
+    }
+  }
+}
+
+// Without weight sources, the weights that a model loaded from a file has
+// for its table are the table, in the flatbuffer or beside the model file:
+// the compiled model has nothing else to read. With a weight source that is
+// not the table's, the serialized model has to say that the table is in the
+// flatbuffer.
+TEST_F(EmbeddingFastPathFallbackTest,
+       ModelWithoutSourceForItsTableKeepsFastPath) {
+  constexpr char kGroup[] = "table_weights.bin";
+  SingleTokenEmbedderOptions inline_options;
+  const std::vector<uint8_t> inline_bytes =
+      BuildSingleTokenEmbedderModel(inline_options);
+  SingleTokenEmbedderOptions external_options;
+  external_options.external_group = kGroup;
+  const std::vector<uint8_t> external_bytes =
+      BuildSingleTokenEmbedderModel(external_options);
+
+  for (bool external : {false, true}) {
+    const std::vector<uint8_t>& model_bytes =
+        external ? external_bytes : inline_bytes;
+    std::map<std::string, std::vector<uint8_t>> files;
+    if (external) files[kGroup] = MakeTableBytes(external_options);
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        Model model, LoadModel(model_bytes, /*from_file=*/true, files));
+    for (bool with_model_buffer : {false, true}) {
+      SCOPED_TRACE(std::string("model file, table ") +
+                   (external ? "beside it" : "in it") +
+                   (with_model_buffer ? ", with" : ", without") +
+                   " the serialized model");
+      CreateArgs args;
+      if (with_model_buffer) args.model_buffer = AsStringView(model_bytes);
+      EmbedderPair pair;
+      ASSERT_NO_FATAL_FAILURE(CreatePairWith(model, args, &pair));
+      ExpectServedNatively(pair, EveryRow(inline_options.vocab));
+    }
+  }
+
+  // A model from a buffer, with its table in it, and a group in the caller's
+  // memory map that the model does not have.
+  LITERT_ASSERT_OK_AND_ASSIGN(Model model,
+                              LoadModel(inline_bytes, /*from_file=*/false));
+  GroupSources sources;
+  AddGroupSource(WeightSource::kMemoryMap, "unrelated_weights",
+                 std::vector<uint8_t>(64, 0x5A), &sources);
+  for (bool with_model_buffer : {false, true}) {
+    SCOPED_TRACE(std::string("unrelated group") +
+                 (with_model_buffer ? ", with" : ", without") +
+                 " the serialized model");
+    CreateArgs args = sources.Args();
+    if (with_model_buffer) args.model_buffer = AsStringView(inline_bytes);
+    EmbedderPair pair;
+    ASSERT_NO_FATAL_FAILURE(CreatePairWith(model, args, &pair));
+    if (with_model_buffer) {
+      ExpectServedNatively(pair, EveryRow(inline_options.vocab));
+    } else {
+      ExpectKeepsCompiledModel(pair, EveryRow(inline_options.vocab));
+    }
+  }
+}
+
+// The topologies of the models that the fast path is for, packed as a
+// LiteRT-LM container packs them: only the lookup's table is an external
+// buffer, in a section of the weight file or in the memory map, and the
+// caller passes the serialized model. They stay on the native path.
+TEST_F(EmbeddingFastPathFallbackTest,
+       PerLayerEmbedderTopologyWithExternalTableUsesFastPath) {
+  constexpr char kGroup[] = "ple_table";
+  NgramPleReplicaOptions options;
+  options.bi_primes = {211, 223, 227, 229, 233, 239, 241, 251};
+  options.tri_primes = {257, 263, 269, 271, 277, 281, 283, 293};
+  int32_t num_rows = 0;
+  std::vector<uint8_t> table;
+  const std::vector<uint8_t> model_bytes =
+      EditModel(BuildNgramPleTopologyReplica(options, &num_rows),
+                [&](tflite::ModelT& model) {
+                  table = MakeTensorExternal(
+                      model, 0, LookupTableIndex(model, 0), kGroup);
+                });
+  ASSERT_FALSE(table.empty());
+  LITERT_ASSERT_OK_AND_ASSIGN(Model model,
+                              LoadModel(model_bytes, /*from_file=*/false));
+  for (WeightSource kind :
+       {WeightSource::kFileSection, WeightSource::kMemoryMap}) {
+    SCOPED_TRACE(WeightSourceName(kind));
+    GroupSources sources;
+    AddGroupSource(kind, kGroup, table, &sources);
+    CreateArgs args = sources.Args();
+    args.model_buffer = AsStringView(model_bytes);
+    EmbedderPair pair;
+    ASSERT_NO_FATAL_FAILURE(CreatePairWith(model, args, &pair));
+    ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+    ASSERT_NO_FATAL_FAILURE(ExpectPleReplicaParityServedNatively(pair));
+  }
+}
+
+TEST_F(EmbeddingFastPathFallbackTest,
+       QuantizedTableWithMultiplierAndExternalTableUsesFastPath) {
+  constexpr char kGroup[] = "embedder_table";
+  SingleTokenEmbedderOptions options;
+  options.table_type = tflite::TensorType_INT4;
+  options.quant = TableQuant::kBlockSize;
+  options.has_multiplier = true;
+  options.multiplier = 8.0f;
+  options.external_group = kGroup;
+  const std::vector<uint8_t> table = MakeTableBytes(options);
+  const std::vector<uint8_t> model_bytes =
+      BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(Model model,
+                              LoadModel(model_bytes, /*from_file=*/false));
+  for (WeightSource kind :
+       {WeightSource::kFileSection, WeightSource::kMemoryMap}) {
+    SCOPED_TRACE(WeightSourceName(kind));
+    GroupSources sources;
+    AddGroupSource(kind, kGroup, table, &sources);
+    CreateArgs args = sources.Args();
+    args.model_buffer = AsStringView(model_bytes);
+    EmbedderPair pair;
+    ASSERT_NO_FATAL_FAILURE(CreatePairWith(model, args, &pair));
+    ExpectServedNatively(pair, EveryRow(options.vocab));
+    ExpectSingleTokenParity(pair, options.vocab, /*expect_native=*/true);
+  }
+}
+
+// --- Case 2: options of another op ------------------------------------------
+
+// An ADD, SUB, MUL or DIV that carries the options of another op (TFLite
+// reads them as no options and runs the model), or no options at all.
+struct ArithmeticOptionsCase {
+  const char* name;
+  // The model is `BuildTestNgramModel()` with the lowered floor divisions,
+  // which have a SUB and a DIV; or a single-token embedder with a trailing
+  // MUL.
+  bool windowed;
+  tflite::BuiltinOperator code;
+};
+
+class EmbeddingFastPathArithmeticOptionsTest
+    : public EmbeddingFastPathFallbackTest,
+      public testing::WithParamInterface<ArithmeticOptionsCase> {
+ protected:
+  // Creates embedders of the case's model with the options `edit` on its
+  // `code` ops, loaded from a buffer and from a file, with and without the
+  // serialized model, and expects the native path (`expect_native`) or the
+  // compiled model.
+  void ExpectForEveryWayToCreate(OptionsEdit edit, bool expect_native) {
+    const ArithmeticOptionsCase& param = GetParam();
+    SingleTokenEmbedderOptions options;
+    options.has_multiplier = true;
+    options.multiplier = 0.5f;
+    const std::vector<uint8_t> base =
+        param.windowed ? BuildTestNgramModel(NgramEosRule::kStandard,
+                                             NgramLowering::kSignFixup)
+                       : BuildSingleTokenEmbedderModel(options);
+    const std::vector<std::vector<int>> windows =
+        param.windowed ? TestNgramWindows() : EveryRow(options.vocab);
+    size_t edited = 0;
+    // A RELU that TFLite does not apply: the options are not the op's.
+    const std::vector<uint8_t> model_bytes = EditArithmeticOptions(
+        base, param.code, edit,
+        param.windowed ? tflite::ActivationFunctionType_NONE
+                       : tflite::ActivationFunctionType_RELU,
+        &edited);
+    ASSERT_GT(edited, 0u);
+    for (bool from_file : {false, true}) {
+      LITERT_ASSERT_OK_AND_ASSIGN(Model model,
+                                  LoadModel(model_bytes, from_file));
+      for (bool with_model_buffer : {false, true}) {
+        SCOPED_TRACE(std::string(from_file ? "from a file" : "from a buffer") +
+                     (with_model_buffer ? ", with" : ", without") +
+                     " the serialized model");
+        CreateArgs args;
+        if (with_model_buffer) args.model_buffer = AsStringView(model_bytes);
+        EmbedderPair pair;
+        ASSERT_NO_FATAL_FAILURE(CreatePairWith(model, args, &pair));
+        if (expect_native) {
+          ExpectServedNatively(pair, windows);
+        } else {
+          ExpectKeepsCompiledModel(pair, windows);
+        }
+      }
+    }
+  }
+};
+
+// Reading the fused activation of such an op took the options for the op's
+// own and dereferenced a null pointer.
+TEST_P(EmbeddingFastPathArithmeticOptionsTest,
+       OptionsOfAnotherOpKeepCompiledModel) {
+  ExpectForEveryWayToCreate(OptionsEdit::kOfAnotherOp, /*expect_native=*/false);
+}
+
+// No options are no fused activation.
+TEST_P(EmbeddingFastPathArithmeticOptionsTest, NoOptionsKeepFastPath) {
+  ExpectForEveryWayToCreate(OptionsEdit::kNone, /*expect_native=*/true);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Ops, EmbeddingFastPathArithmeticOptionsTest,
+    testing::Values(ArithmeticOptionsCase{"OutputMul", /*windowed=*/false,
+                                          tflite::BuiltinOperator_MUL},
+                    ArithmeticOptionsCase{"HashAdd", /*windowed=*/true,
+                                          tflite::BuiltinOperator_ADD},
+                    ArithmeticOptionsCase{"HashSub", /*windowed=*/true,
+                                          tflite::BuiltinOperator_SUB},
+                    ArithmeticOptionsCase{"HashMul", /*windowed=*/true,
+                                          tflite::BuiltinOperator_MUL},
+                    ArithmeticOptionsCase{"HashDiv", /*windowed=*/true,
+                                          tflite::BuiltinOperator_DIV}),
+    [](const testing::TestParamInfo<ArithmeticOptionsCase>& info) {
+      return std::string(info.param.name);
+    });
+
+// --- Case 3: reduced precision ----------------------------------------------
+
+// With `reduced_precision_support` in the model's metadata, XNNPACK computes
+// the MUL after the lookup in half precision on CPUs that have it: 2049 * 2
+// is then 4096, where the native path returns 4098. The probe rows are ones.
+// The entry keeps the compiled model on every CPU, whatever its value.
+TEST_F(EmbeddingFastPathFallbackTest,
+       ReducedPrecisionMetadataKeepsCompiledModel) {
+  SingleTokenEmbedderOptions options;
+  options.has_multiplier = true;
+  options.multiplier = 2.0f;
+  std::vector<float> table(static_cast<size_t>(options.vocab) * options.dim,
+                           1.0f);
+  for (int32_t e = 0; e < options.dim; ++e) {
+    table[static_cast<size_t>(kUnprobedRow) * options.dim + e] = 2049.0f;
+  }
+  options.table_bytes.resize(table.size() * sizeof(float));
+  std::memcpy(options.table_bytes.data(), table.data(),
+              options.table_bytes.size());
+  const std::vector<uint8_t> base = BuildSingleTokenEmbedderModel(options);
+
+  for (const char* value : {"fp16accfp16", "fp16accfp32", "bf16accfp32",
+                            "fp16bf16accfp16", "", "x"}) {
+    SCOPED_TRACE(std::string("reduced_precision_support='") + value + "'");
+    const std::vector<uint8_t> model_bytes =
+        AddMetadata(base, "reduced_precision_support", value);
+    for (bool with_model_buffer : {false, true}) {
+      LITERT_ASSERT_OK_AND_ASSIGN(Model model,
+                                  LoadModel(model_bytes, /*from_file=*/false));
+      CreateArgs args;
+      if (with_model_buffer) args.model_buffer = AsStringView(model_bytes);
+      EmbedderPair pair;
+      ASSERT_NO_FATAL_FAILURE(CreatePairWith(model, args, &pair));
+      ExpectKeepsCompiledModel(pair, EveryRow(options.vocab));
+    }
+  }
+
+  // Without the entry, and with the value under another name.
+  for (const std::vector<uint8_t>& model_bytes :
+       {base, AddMetadata(base, "other_metadata", "fp16accfp16")}) {
+    LITERT_ASSERT_OK_AND_ASSIGN(Model model,
+                                LoadModel(model_bytes, /*from_file=*/false));
+    EmbedderPair pair;
+    ASSERT_NO_FATAL_FAILURE(CreatePairWith(model, CreateArgs(), &pair));
+    ExpectServedNatively(pair, EveryRow(options.vocab));
+    // 2049 * 2 in float32.
+    std::vector<float> out(pair.fast->GetFloatsPerToken());
+    ASSERT_OK(pair.fast->LookupDecode(kUnprobedRow, out));
+    EXPECT_THAT(out, testing::Each(testing::Eq(4098.0f)));
+  }
+}
+
+// --- Case 4: the subgraph that a signature key runs -------------------------
+
+// `CompiledModel::Run()` resolves an empty key to the model's first
+// signature. The native path looked for a signature whose key is empty, found
+// the second one, and read the table of its subgraph.
+TEST_F(EmbeddingFastPathFallbackTest,
+       EmptyKeyRunsTheFirstSignatureNotTheOneWithAnEmptyKey) {
+  const std::vector<std::pair<std::string, uint32_t>> signatures = {{"main", 0},
+                                                                    {"", 1}};
+  const std::vector<SignatureCase> cases = {
+      {/*key=*/"", /*subgraph=*/0, /*native=*/true},
+      {/*key=*/"main", /*subgraph=*/0, /*native=*/true},
+      {/*key=*/std::nullopt, /*subgraph=*/0, /*native=*/true}};
+  ASSERT_NO_FATAL_FAILURE(ExpectSignatureCases(signatures, cases));
+}
+
+TEST_F(EmbeddingFastPathFallbackTest, EachKeyRunsTheSubgraphOfItsSignature) {
+  const std::vector<std::pair<std::string, uint32_t>> signatures = {
+      {"", 0}, {"main", 1}};
+  const std::vector<SignatureCase> cases = {
+      {/*key=*/"", /*subgraph=*/0, /*native=*/true},
+      {/*key=*/"main", /*subgraph=*/1, /*native=*/true},
+      {/*key=*/std::nullopt, /*subgraph=*/0, /*native=*/true}};
+  ASSERT_NO_FATAL_FAILURE(ExpectSignatureCases(signatures, cases));
+}
+
+// The first signature runs the second subgraph: the signature's index is not
+// the subgraph's. An external table of that subgraph is found in the
+// serialized model by the subgraph's index.
+TEST_F(EmbeddingFastPathFallbackTest, SignatureIndexIsNotTheSubgraphIndex) {
+  const std::vector<std::pair<std::string, uint32_t>> signatures = {{"main", 1},
+                                                                    {"", 0}};
+  const std::vector<SignatureCase> cases = {
+      {/*key=*/"main", /*subgraph=*/1, /*native=*/true},
+      {/*key=*/"", /*subgraph=*/1, /*native=*/true},
+      {/*key=*/std::nullopt, /*subgraph=*/1, /*native=*/true}};
+  {
+    SCOPED_TRACE("tables in the flatbuffer");
+    ASSERT_NO_FATAL_FAILURE(ExpectSignatureCases(signatures, cases));
+  }
+  {
+    SCOPED_TRACE("table of the second subgraph in the memory map");
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectSignatureCases(signatures, cases, "second_table"));
+  }
+}
+
+// A signature with the key that LiteRT gives a model without signatures is
+// run as the model's primary subgraph, whichever subgraph it names: here the
+// other one, whose table the native path would read.
+TEST_F(EmbeddingFastPathFallbackTest,
+       DefaultKeyOnAnotherSubgraphKeepsCompiledModel) {
+  const auto default_key = litert::CompiledModel::DefaultSignatureKey();
+  const std::vector<std::pair<std::string, uint32_t>> signatures = {
+      {std::string(default_key.data(), default_key.size()), 1}, {"x", 0}};
+  const std::vector<SignatureCase> cases = {
+      {/*key=*/std::nullopt, /*subgraph=*/0, /*native=*/false},
+      {/*key=*/"x", /*subgraph=*/0, /*native=*/true}};
+  ASSERT_NO_FATAL_FAILURE(ExpectSignatureCases(signatures, cases));
+}
+
+// --- Case 5: the floating-point mode at creation ----------------------------
+
+// A model without signatures runs with denormals suppressed
+// (`tflite::Interpreter::Invoke()`): its lookup kernel divides the scale of a
+// 4-bit row by 16, and that of a 2-bit row by 64, to a subnormal quotient
+// that it takes as zero. An embedder created on a thread that suppresses
+// denormals computed the same quotient as zero, which it accepts, and then
+// decoded the row with the scale itself on a thread that does not. The scale
+// is judged on its bits, in every mode.
+struct ScaleModeCase {
+  const char* name;
+  tflite::TensorType table_type;
+  // The bits of the scale of row `kUnprobedRow`.
+  uint32_t scale_bits;
+  bool expect_fast_path;
+};
+
+class EmbeddingFastPathScaleModeTest
+    : public EmbeddingFastPathFallbackTest,
+      public testing::WithParamInterface<ScaleModeCase> {};
+
+TEST_P(EmbeddingFastPathScaleModeTest,
+       ScaleIsJudgedTheSameInEveryFloatingPointMode) {
+  const ScaleModeCase& param = GetParam();
+  SingleTokenEmbedderOptions options;
+  options.table_type = param.table_type;
+  options.quant = TableQuant::kPerChannel;
+  options.with_signature = false;
+  options.per_channel_scales.resize(options.vocab);
+  for (int32_t r = 0; r < options.vocab; ++r) {
+    options.per_channel_scales[r] = 0.011f * static_cast<float>(1 + (r % 13));
+  }
+  options.per_channel_scales[kUnprobedRow] = FloatFromBits(param.scale_bits);
+  const std::vector<uint8_t> model_bytes =
+      BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(Model model,
+                              LoadModel(model_bytes, /*from_file=*/false));
+
+  for (bool create_suppressed : {false, true}) {
+    EmbedderPair pair;
+    {
+      ScopedFloatMode mode(create_suppressed);
+      // The mode is in effect: half the smallest normal float is zero in it.
+      ASSERT_EQ(HalveAtRunTime(std::numeric_limits<float>::min()) == 0.0f,
+                create_suppressed);
+      ASSERT_NO_FATAL_FAILURE(CreatePairWith(model, CreateArgs(), &pair));
+    }
+    SCOPED_TRACE(std::string("created with ") +
+                 FloatModeName(create_suppressed));
+    EXPECT_EQ(pair.fast->HasNativeFastPathForTesting(), param.expect_fast_path);
+    if (!param.expect_fast_path) {
+      // Declined on the scale, before a probe ran.
+      EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting(), 1u);
+    }
+    for (bool decode_suppressed : {false, true}) {
+      SCOPED_TRACE(std::string("decoded with ") +
+                   FloatModeName(decode_suppressed));
+      ScopedFloatMode mode(decode_suppressed);
+      const size_t before = pair.fast->CompiledModelLookupCountForTesting();
+      for (int token = 0; token < options.vocab; ++token) {
+        ExpectDecodeParity(pair, {token});
+      }
+      const std::vector<int> few = {3, kUnprobedRow, -1, 0, 17, kUnprobedRow};
+      ExpectPrefillParity(pair, few, {}, few.size() + 2);
+      if (param.expect_fast_path) {
+        EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting() - before, 0u);
+      }
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Scales, EmbeddingFastPathScaleModeTest,
+    testing::Values(
+        // 8 * FLT_MIN / 16 and 32 * FLT_MIN / 64 are FLT_MIN / 2.
+        ScaleModeCase{"Int4SubnormalQuotient", tflite::TensorType_INT4,
+                      0x02000000u, /*expect_fast_path=*/false},
+        ScaleModeCase{"Int2SubnormalQuotient", tflite::TensorType_INT2,
+                      0x03000000u, /*expect_fast_path=*/false},
+        // The smallest scale that a kernel takes as it is, and the float
+        // below it: FLT_MIN, times 16 for a 4-bit and times 64 for a 2-bit
+        // table, is the largest scale that is declined.
+        ScaleModeCase{"Int8LargestDeclinedScale", tflite::TensorType_INT8,
+                      0x00800000u, /*expect_fast_path=*/false},
+        ScaleModeCase{"Int8SmallestAcceptedScale", tflite::TensorType_INT8,
+                      0x00800001u, /*expect_fast_path=*/true},
+        ScaleModeCase{"Int4LargestDeclinedScale", tflite::TensorType_INT4,
+                      0x02800000u, /*expect_fast_path=*/false},
+        ScaleModeCase{"Int4SmallestAcceptedScale", tflite::TensorType_INT4,
+                      0x02800001u, /*expect_fast_path=*/true},
+        ScaleModeCase{"Int2LargestDeclinedScale", tflite::TensorType_INT2,
+                      0x03800000u, /*expect_fast_path=*/false},
+        ScaleModeCase{"Int2SmallestAcceptedScale", tflite::TensorType_INT2,
+                      0x03800001u, /*expect_fast_path=*/true},
+        // The sign is not part of the magnitude.
+        ScaleModeCase{"Int4NegativeLargestDeclinedScale",
+                      tflite::TensorType_INT4, 0x82800000u,
+                      /*expect_fast_path=*/false},
+        ScaleModeCase{"Int4NegativeSmallestAcceptedScale",
+                      tflite::TensorType_INT4, 0x82800001u,
+                      /*expect_fast_path=*/true}),
+    [](const testing::TestParamInfo<ScaleModeCase>& info) {
+      return std::string(info.param.name);
+    });
+
+TEST(EmbeddingFastPathScaleBitsTest, CasesAreTheScalesTheyAreNamedAfter) {
+  EXPECT_EQ(FloatFromBits(0x02000000u),
+            8.0f * std::numeric_limits<float>::min());
+  EXPECT_EQ(FloatFromBits(0x03000000u),
+            32.0f * std::numeric_limits<float>::min());
+  EXPECT_EQ(FloatFromBits(0x00800000u), std::numeric_limits<float>::min());
+  EXPECT_EQ(FloatFromBits(0x02800000u),
+            16.0f * std::numeric_limits<float>::min());
+  EXPECT_EQ(FloatFromBits(0x03800000u),
+            64.0f * std::numeric_limits<float>::min());
+}
+
+// The product of a row's elements and the scalar of the trailing MUL is
+// subnormal: a kernel that suppresses denormals returns zero. The native path
+// tests the scalar on its bits at creation, and leaves a row with such a
+// product to the compiled model, whether the thread that multiplies flushes
+// the product to zero or not. Neither the mode at creation nor the mode of the
+// thread that decodes matters.
+TEST_F(EmbeddingFastPathFallbackTest,
+       SubnormalProductMatchesCompiledModelInEveryFloatingPointMode) {
+  for (bool with_signature : {true, false}) {
+    SingleTokenEmbedderOptions options;
+    options.has_multiplier = true;
+    options.multiplier = 0.125f;
+    options.with_signature = with_signature;
+    options.table_bytes = MakeTableBytes(options);
+    for (int32_t e = 0; e < options.dim; ++e) {
+      // 4 * FLT_MIN * 0.125 is FLT_MIN / 2.
+      const float element =
+          (e % 2 == 0 ? 4.0f : -4.0f) * std::numeric_limits<float>::min();
+      std::memcpy(options.table_bytes.data() +
+                      (static_cast<size_t>(kUnprobedRow) * options.dim + e) *
+                          sizeof(float),
+                  &element, sizeof(float));
+    }
+    const std::vector<uint8_t> model_bytes =
+        BuildSingleTokenEmbedderModel(options);
+    LITERT_ASSERT_OK_AND_ASSIGN(Model model,
+                                LoadModel(model_bytes, /*from_file=*/false));
+    for (bool create_suppressed : {false, true}) {
+      EmbedderPair pair;
+      {
+        ScopedFloatMode mode(create_suppressed);
+        ASSERT_NO_FATAL_FAILURE(CreatePairWith(model, CreateArgs(), &pair));
+      }
+      SCOPED_TRACE(std::string(with_signature ? "with" : "without") +
+                   " a signature, created with " +
+                   FloatModeName(create_suppressed));
+      ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+      for (bool decode_suppressed : {false, true}) {
+        SCOPED_TRACE(std::string("decoded with ") +
+                     FloatModeName(decode_suppressed));
+        ScopedFloatMode mode(decode_suppressed);
+        // Every other row is served natively.
+        const size_t before = pair.fast->CompiledModelLookupCountForTesting();
+        for (int token = 0; token < options.vocab; ++token) {
+          if (token != kUnprobedRow) ExpectDecodeParity(pair, {token});
+        }
+        EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting() - before, 0u);
+        // The row: zeros, as the compiled model returns them. It is the
+        // compiled model that decodes it.
+        ExpectDecodeParity(pair, {kUnprobedRow});
+        EXPECT_GT(pair.fast->CompiledModelLookupCountForTesting() - before, 0u);
+        std::vector<float> out(pair.fast->GetFloatsPerToken());
+        ASSERT_OK(pair.fast->LookupDecode(kUnprobedRow, out));
+        EXPECT_THAT(out, testing::Each(testing::Eq(0.0f)));
+        // A serial prefill (fewer than 64 tokens) runs on this thread.
+        const std::vector<int> few = {3,  kUnprobedRow, -1, 0,
+                                      17, kUnprobedRow, 5};
+        ExpectPrefillParity(pair, few, {}, few.size() + 2);
+      }
+    }
+  }
+}
+
+// A multi-token prefill computes its rows on the threads of a pool, which keep
+// the floating-point mode of the thread whose prefill started them, whatever
+// the mode of the threads that look up later. The models here have a
+// signature, so their compiled model runs without suppressing denormals, and
+// a table of rank 7, whose MUL XNNPACK does not take: on a thread with IEEE
+// arithmetic the compiled model returns the subnormal products of row
+// `kUnprobedRow`. Pool threads that flush computed them as zero, which the
+// native path took for a product on which kernels agree, and served.
+struct PoolModeCase {
+  const char* name;
+  tflite::TensorType table_type;
+};
+
+class EmbeddingFastPathPoolModeTest
+    : public EmbeddingFastPathFallbackTest,
+      public testing::WithParamInterface<PoolModeCase> {};
+
+TEST_P(EmbeddingFastPathPoolModeTest,
+       SubnormalProductIsLeftToCompiledModelWhateverThePoolThreadsFlush) {
+  const PoolModeCase& param = GetParam();
+  SingleTokenEmbedderOptions options;
+  options.table_type = param.table_type;
+  options.has_multiplier = true;
+  options.with_signature = true;
+  options.table_inner_shape = {1, 1, 1, 1, 1, options.dim};
+  options.table_bytes = MakeTableBytes(options);
+  const size_t row_bytes = TableRowBytes(options);
+  if (param.table_type == tflite::TensorType_FLOAT32) {
+    // 4 * FLT_MIN * 0.125 is FLT_MIN / 2.
+    options.multiplier = 0.125f;
+    for (int32_t e = 0; e < options.dim; ++e) {
+      const float element =
+          (e % 2 == 0 ? 4.0f : -4.0f) * std::numeric_limits<float>::min();
+      std::memcpy(options.table_bytes.data() + kUnprobedRow * row_bytes +
+                      e * sizeof(float),
+                  &element, sizeof(float));
+    }
+  } else {
+    // A 4-bit row of elements 16 / 16 with the smallest scale that the fast
+    // path accepts, just above 16 * FLT_MIN: times 1 / 32 that is FLT_MIN / 2.
+    options.multiplier = 0.03125f;
+    options.quant = TableQuant::kPerChannel;
+    options.per_channel_scales.resize(options.vocab);
+    for (int32_t r = 0; r < options.vocab; ++r) {
+      options.per_channel_scales[r] = 0.011f * static_cast<float>(1 + (r % 13));
+    }
+    options.per_channel_scales[kUnprobedRow] = FloatFromBits(0x02800001u);
+    std::fill_n(options.table_bytes.begin() + kUnprobedRow * row_bytes,
+                row_bytes, uint8_t{0x11});
+  }
+  const std::vector<uint8_t> model_bytes =
+      BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(Model model,
+                              LoadModel(model_bytes, /*from_file=*/false));
+
+  // Prefills of 64 tokens and more run on the pool.
+  const std::vector<int> start_pool(64, 0);
+  std::vector<int> with_row(64);
+  for (int i = 0; i < 64; ++i) with_row[i] = (i * 7 + 3) % options.vocab;
+  with_row[17] = kUnprobedRow;
+  with_row[40] = kUnprobedRow;
+
+  for (bool pool_suppressed : {true, false}) {
+    EmbedderPair pair;
+    ASSERT_NO_FATAL_FAILURE(CreatePairWith(model, CreateArgs(), &pair));
+    ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+    {
+      // The first prefill on the pool starts its threads.
+      ScopedFloatMode mode(pool_suppressed);
+      ExpectPrefillParity(pair, start_pool, {}, start_pool.size());
+    }
+    for (bool lookup_suppressed : {false, true}) {
+      SCOPED_TRACE(std::string("pool started with ") +
+                   FloatModeName(pool_suppressed) + ", looked up with " +
+                   FloatModeName(lookup_suppressed));
+      ScopedFloatMode mode(lookup_suppressed);
+      // What the compiled model returns for the row in this mode: the
+      // subnormal products, unless this thread flushes them.
+      std::vector<float> row(pair.ref->GetFloatsPerToken());
+      ASSERT_OK(pair.ref->LookupDecode(kUnprobedRow, row));
+      uint32_t first_bits = 0;
+      std::memcpy(&first_bits, row.data(), sizeof(first_bits));
+      EXPECT_EQ(first_bits, lookup_suppressed ? 0u : 0x00400000u);
+
+      const size_t before = pair.fast->CompiledModelLookupCountForTesting();
+      ExpectPrefillParity(pair, with_row, {}, with_row.size() + 2);
+      // The row's two tokens, and no other, were left to the compiled model.
+      EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting() - before, 2u);
+      ExpectDecodeParity(pair, {kUnprobedRow});
+      const std::vector<int> few = {3, kUnprobedRow, -1, 0, 17};
+      ExpectPrefillParity(pair, few, {}, few.size() + 2);
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Tables, EmbeddingFastPathPoolModeTest,
+    testing::Values(PoolModeCase{"Float32", tflite::TensorType_FLOAT32},
+                    PoolModeCase{"Int4PerRow", tflite::TensorType_INT4}),
+    [](const testing::TestParamInfo<PoolModeCase>& info) {
+      return std::string(info.param.name);
+    });
+
+// A product that IEEE arithmetic rounds to zero, of an element and a scalar
+// that are not zero, cannot be told from one that a flushing thread computed
+// from a subnormal product: the row is left to the compiled model. A zero
+// element, and a scalar of zero, give a zero in every mode and stay native.
+TEST_F(EmbeddingFastPathFallbackTest,
+       ProductThatUnderflowsToZeroIsLeftToCompiledModel) {
+  constexpr int kZeroElementRow = 9;
+  SingleTokenEmbedderOptions options;
+  options.has_multiplier = true;
+  options.multiplier = 1e-30f;
+  options.table_bytes = MakeTableBytes(options);
+  const size_t row_bytes = TableRowBytes(options);
+  for (int32_t e = 0; e < options.dim; ++e) {
+    // 1e-30 * 1e-30 is below every float.
+    const float tiny = e % 2 == 0 ? 1e-30f : -1e-30f;
+    std::memcpy(options.table_bytes.data() + kUnprobedRow * row_bytes +
+                    e * sizeof(float),
+                &tiny, sizeof(float));
+    // Zeros among ordinary elements.
+    if (e % 3 == 0) {
+      const float zero = e % 2 == 0 ? 0.0f : -0.0f;
+      std::memcpy(options.table_bytes.data() + kZeroElementRow * row_bytes +
+                      e * sizeof(float),
+                  &zero, sizeof(float));
+    }
+  }
+  const std::vector<uint8_t> model_bytes =
+      BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(Model model,
+                              LoadModel(model_bytes, /*from_file=*/false));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePairWith(model, CreateArgs(), &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+
+  // Every other row is served natively, the one with zeros included.
+  size_t before = pair.fast->CompiledModelLookupCountForTesting();
+  for (int token = 0; token < options.vocab; ++token) {
+    if (token != kUnprobedRow) ExpectDecodeParity(pair, {token});
+  }
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting() - before, 0u);
+
+  before = pair.fast->CompiledModelLookupCountForTesting();
+  ExpectDecodeParity(pair, {kUnprobedRow});
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting() - before, 1u);
+  std::vector<float> out(pair.fast->GetFloatsPerToken());
+  ASSERT_OK(pair.fast->LookupDecode(kUnprobedRow, out));
+  EXPECT_THAT(out, testing::Each(testing::Eq(0.0f)));
+}
+
+// The multiply loop of a row has a vector body and a scalar remainder: a row
+// of 67 floats has both. A product on which kernels differ leaves the row to
+// the compiled model wherever it is in the row.
+TEST_F(EmbeddingFastPathFallbackTest,
+       SubnormalProductInAnyColumnIsLeftToCompiledModel) {
+  constexpr int kLastColumnRow = 7;
+  constexpr int kFirstColumnsRow = 9;
+  SingleTokenEmbedderOptions options;
+  options.dim = 67;
+  options.has_multiplier = true;
+  options.multiplier = 0.125f;
+  options.table_bytes = MakeTableBytes(options);
+  const size_t row_bytes = TableRowBytes(options);
+  // 4 * FLT_MIN * 0.125 is FLT_MIN / 2: the only such product of its row.
+  const float last = 4.0f * std::numeric_limits<float>::min();
+  std::memcpy(options.table_bytes.data() + kLastColumnRow * row_bytes +
+                  (options.dim - 1) * sizeof(float),
+              &last, sizeof(float));
+  const float early = -4.0f * std::numeric_limits<float>::min();
+  std::memcpy(options.table_bytes.data() + kFirstColumnsRow * row_bytes +
+                  3 * sizeof(float),
+              &early, sizeof(float));
+  const std::vector<uint8_t> model_bytes =
+      BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(Model model,
+                              LoadModel(model_bytes, /*from_file=*/false));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePairWith(model, CreateArgs(), &pair));
+  ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+  ASSERT_EQ(pair.fast->GetFloatsPerToken(), 67u);
+
+  size_t before = pair.fast->CompiledModelLookupCountForTesting();
+  for (int token = 0; token < options.vocab; ++token) {
+    if (token != kLastColumnRow && token != kFirstColumnsRow) {
+      ExpectDecodeParity(pair, {token});
+    }
+  }
+  EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting() - before, 0u);
+  for (int token : {kLastColumnRow, kFirstColumnsRow}) {
+    SCOPED_TRACE(token);
+    before = pair.fast->CompiledModelLookupCountForTesting();
+    ExpectDecodeParity(pair, {token});
+    EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting() - before, 1u);
+  }
+}
+
+TEST_F(EmbeddingFastPathFallbackTest, MultiplierOfZeroKeepsEveryRowNative) {
+  SingleTokenEmbedderOptions options;
+  options.has_multiplier = true;
+  options.multiplier = 0.0f;
+  const std::vector<uint8_t> model_bytes =
+      BuildSingleTokenEmbedderModel(options);
+  LITERT_ASSERT_OK_AND_ASSIGN(Model model,
+                              LoadModel(model_bytes, /*from_file=*/false));
+  EmbedderPair pair;
+  ASSERT_NO_FATAL_FAILURE(CreatePairWith(model, CreateArgs(), &pair));
+  ExpectServedNatively(pair, EveryRow(options.vocab));
+  ExpectSingleTokenParity(pair, options.vocab, /*expect_native=*/true);
+}
+
+// The windowed n-gram embedder, whose prefill of more than 8 tokens runs on
+// the pool: one table row has a scale so small that its products with the
+// scalar of the trailing MUL are subnormal. A window that reads the row is
+// left to the compiled model, whichever mode the pool threads and the thread
+// that looks up are in. (XNNPACK runs this model's MUL, of rank 2, and
+// suppresses denormals for it on every thread, so the compiled model returns
+// zeros here in every mode: unlike for the models above, pool threads that
+// flush served the same zeros.)
+TEST_F(
+    EmbeddingFastPathFallbackTest,
+    WindowedSubnormalProductIsLeftToCompiledModelWhateverThePoolThreadsFlush) {
+  // A row of the first bigram head, which has 211 rows: about one window in
+  // 211 reads it, and no window that initialization probes.
+  constexpr int32_t kRow = 57;
+  // 2^-116: with the row's scale of 2^-14, an element k (at most 8 in
+  // magnitude) gives k * 2^-130, below FLT_MIN = 2^-126. The other scales are
+  // at least 2^-5: their products are zero or at least 2^-121.
+  const NgramOutputMul output_mul = {/*multiplier=*/FloatFromBits(0x05800000u),
+                                     /*large_scale_row=*/kRow + 1};
+  const std::vector<uint8_t> model_bytes = EditModel(
+      BuildTestNgramModel(NgramEosRule::kStandard, NgramLowering::kFloorDiv,
+                          NgramHashVariant::kStandard, NgramTopBits::kUnsigned,
+                          &output_mul),
+      [&](tflite::ModelT& model) {
+        tflite::SubGraphT& subgraph = *model.subgraphs[0];
+        const tflite::TensorT& table =
+            *subgraph.tensors[LookupTableIndex(model, 0)];
+        const tflite::TensorT& scales =
+            *subgraph
+                 .tensors[table.quantization->details.AsBlockwiseQuantization()
+                              ->scales];
+        std::vector<uint8_t>& scale_bytes = model.buffers[scales.buffer]->data;
+        const size_t blocks =
+            scale_bytes.size() / sizeof(uint16_t) / table.shape[0];
+        const uint16_t smallest_normal_half = 0x0400u;  // 2^-14
+        for (size_t block = 0; block < blocks; ++block) {
+          std::memcpy(
+              scale_bytes.data() + (kRow * blocks + block) * sizeof(uint16_t),
+              &smallest_normal_half, sizeof(uint16_t));
+        }
+      });
+  LITERT_ASSERT_OK_AND_ASSIGN(Model model,
+                              LoadModel(model_bytes, /*from_file=*/false));
+
+  int reading_token = -1;
+  for (bool pool_suppressed : {true, false}) {
+    EmbedderPair pair;
+    ASSERT_NO_FATAL_FAILURE(CreatePairWith(model, CreateArgs(), &pair));
+    ASSERT_TRUE(pair.fast->HasNativeFastPathForTesting());
+    if (reading_token < 0) {
+      // The first current token after the token 13 whose window reads the
+      // row: the compiled model decodes that window, and no window before it.
+      for (int token = 20; token < 4000 && reading_token < 0; ++token) {
+        const size_t before = pair.fast->CompiledModelLookupCountForTesting();
+        ExpectDecodeParity(pair, {11, 13, token});
+        if (pair.fast->CompiledModelLookupCountForTesting() != before) {
+          reading_token = token;
+        }
+      }
+      ASSERT_GE(reading_token, 0);
+    }
+    std::vector<int> tokens(24);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      tokens[i] = 100 + 37 * static_cast<int>(i);
+    }
+    {
+      // The first prefill on the pool starts its threads: none of these
+      // windows reads the row.
+      ScopedFloatMode mode(pool_suppressed);
+      const size_t before = pair.fast->CompiledModelLookupCountForTesting();
+      ExpectPrefillParity(pair, tokens, {21, 22}, tokens.size() + 1);
+      ASSERT_EQ(pair.fast->CompiledModelLookupCountForTesting() - before, 0u);
+    }
+    tokens[tokens.size() - 2] = 13;
+    tokens[tokens.size() - 1] = reading_token;
+    for (bool lookup_suppressed : {false, true}) {
+      SCOPED_TRACE(std::string("pool started with ") +
+                   FloatModeName(pool_suppressed) + ", looked up with " +
+                   FloatModeName(lookup_suppressed));
+      ScopedFloatMode mode(lookup_suppressed);
+      const size_t before = pair.fast->CompiledModelLookupCountForTesting();
+      ExpectPrefillParity(pair, tokens, {21, 22}, tokens.size() + 1);
+      // The last window, and no other, was left to the compiled model.
+      EXPECT_EQ(pair.fast->CompiledModelLookupCountForTesting() - before, 1u);
+    }
+  }
 }
 
 }  // namespace litert::lm

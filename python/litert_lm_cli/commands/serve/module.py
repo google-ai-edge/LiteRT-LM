@@ -27,6 +27,7 @@ import litert_lm
 from litert_lm_cli import common
 from litert_lm_cli import help_formatter
 from litert_lm_cli.commands.serve import gemini_handler
+from litert_lm_cli.commands.serve import openai_common
 from litert_lm_cli.commands.serve import openai_handler
 from litert_lm_cli.commands.serve import util
 
@@ -105,6 +106,15 @@ def run_server(
     ),
 )
 @click.option("--verbose", is_flag=True, help="Enable verbose logging")
+@click.option(
+    "--allow-private-image-urls",
+    is_flag=True,
+    hidden=True,
+    default=False,
+    help=(
+        "Allow downloading image_url images from private/loopback IP addresses."
+    ),
+)
 def serve(
     host: str,
     port: int,
@@ -112,6 +122,7 @@ def serve(
     api: str,
     cors_origin: tuple[str, ...],
     verbose: bool,
+    allow_private_image_urls: bool,
 ) -> None:
   """Starts a local HTTP server speaking the OpenAI or Gemini API protocol.
 
@@ -121,6 +132,8 @@ def serve(
     api: The API protocol to use (openai or gemini).
     cors_origin: Allowed CORS origins.
     verbose: Whether to enable verbose logging.
+    allow_private_image_urls: Whether to allow fetching image_url targets that
+      resolve to private or loopback IP addresses.
   """
   if verbose:
     litert_lm.set_min_log_severity(litert_lm.LogSeverity.VERBOSE)
@@ -135,7 +148,11 @@ def serve(
   else:
     raise click.BadParameter(f"Unsupported API: {api}")
 
-  run_server(host, port, handler_class, api_name, cors_origin)
+  openai_common.set_allow_private_image_urls(allow_private_image_urls)
+  try:
+    run_server(host, port, handler_class, api_name, cors_origin)
+  finally:
+    openai_common.set_allow_private_image_urls(False)
 
 
 def register(cli: click.Group) -> None:

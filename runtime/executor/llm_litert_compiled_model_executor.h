@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LM_RUNTIME_EXECUTOR_LLM_LITERT_COMPILED_MODEL_EXECUTOR_H_
 #define THIRD_PARTY_ODML_LITERT_LM_RUNTIME_EXECUTOR_LLM_LITERT_COMPILED_MODEL_EXECUTOR_H_
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -58,6 +59,10 @@
 #include "runtime/proto/executor_metadata.pb.h"
 
 namespace litert::lm {
+
+// Test-only access to the cached decode plan of an executor. Defined in
+// llm_litert_compiled_model_executor_test.cc.
+class CachedDecodePlanTestPeer;
 
 // GPU executor that implements the shared functionalities for all GPU backends
 // (OpenCl/WebGpu/Metal/etc.). Note that this class itself is not instantiable,
@@ -662,6 +667,46 @@ class LlmLiteRtCompiledModelExecutorBase : public LlmExecutor {
   // next MTP round then goes through the priming path.
   bool mtp_primed_ = false;
 
+  // Pre-ordered signature input/output buffer vectors for single-head static
+  // decode steps, avoiding per-step flat_hash_map allocations, TensorBuffer
+  // duplications, and string-keyed signature lookups across all state tensors.
+  struct CachedDecodePlan {
+    const StateInterface* state = nullptr;
+    size_t signature_index = 0;
+    std::array<std::vector<TensorBuffer>, 2> inputs;
+    std::array<std::vector<TensorBuffer>, 2> outputs;
+    std::array<bool, 2> populated = {false, false};
+    std::vector<std::pair<absl::string_view, const void*>> input_handles;
+    std::vector<std::pair<absl::string_view, const void*>> output_handles;
+  };
+  std::optional<CachedDecodePlan> cached_decode_plan_;
+
+  // The state for which building `cached_decode_plan_` failed, e.g. because the
+  // decode signature has a tensor that nothing binds (the KV cache inputs that
+  // `LitertState::AllocationPolicy::kGpuOptimizedInplace` leaves to the GPU
+  // delegate). Decode steps with this state go straight to the generic binding
+  // path instead of rebuilding, and failing, the plan on every token. It lives
+  // outside the plan because the plan itself is dropped on every sampler input
+  // swap. Only compared, never dereferenced; a stale value costs speed, never
+  // correctness. Cleared by `InvalidateCachedDecodePlan()`.
+  const StateInterface* decode_plan_unsupported_state_ = nullptr;
+
+  // Number of attempts to build the cached decode plan for a state bank. Only
+  // touched when a plan is built, never on the cached hit path. Read by tests.
+  size_t cached_decode_plan_build_count_ = 0;
+
+  // Drops the cached decode plan and forgets a remembered build failure. Must
+  // be called whenever the state object bound by decode steps may be replaced:
+  // the plan and the failure memo are keyed by its address, which a new state
+  // may reuse.
+  void InvalidateCachedDecodePlan() {
+    cached_decode_plan_.reset();
+    decode_plan_unsupported_state_ = nullptr;
+  }
+
+  // Reusable [1, 1] int32 output token buffer for single-head Decode() steps.
+  std::optional<TensorBuffer> decode_output_tokens_;
+
   // Decides, for every decode step, whether to run an MTP round, according to
   // the requested `SpeculativeDecodingMode`.
   // Note: the executor, and hence the adaptive gating policy and its
@@ -671,6 +716,10 @@ class LlmLiteRtCompiledModelExecutorBase : public LlmExecutor {
   SpeculativeDecodingController speculative_decoding_controller_;
 
  private:
+  // Tests read and drive the cached decode plan through this peer, which takes
+  // the executor by reference (no test subclass, no downcast).
+  friend class CachedDecodePlanTestPeer;
+
   // Initializes and fills global (and optional local) attention mask buffers
   // in `input_buffers` for `[start_timestep, start_timestep + steps)`, unless
   // causal host-mask filling can be skipped for the active GPU configuration.

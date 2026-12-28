@@ -26,8 +26,11 @@
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/internal/scoped_file.h"  // from @litert
 #include "litert/cc/litert_compiled_model.h"  // from @litert
@@ -49,19 +52,31 @@ namespace litert::lm {
 // to tell a delegate to move embedding lookups to the CPU.
 class EmbeddingLookupText : public EmbeddingLookup {
  public:
-  ~EmbeddingLookupText() override = default;
+  ~EmbeddingLookupText() override;
 
   // Creates a EmbeddingLookupText instance. The reference of |model| is kept
   // in the returned instance, so the caller must ensure that |model| outlives
   // the returned instance.  If the model has more than one signature, and
   // signature_key is not provided, the first signature will be used by default.
+  //
+  // |model_buffer| is the serialized model (the flatbuffer) that |model| was
+  // created from, when the caller has it. It is read during Create() only,
+  // for what the model's graph does not tell: which of the model's constants
+  // are external buffers, where a model with external weights keeps its
+  // embedding table (the table's external buffer group, offset and length),
+  // and which kind of options an op carries. It is needed whenever
+  // |external_weight_sections| or |weight_in_memory_map| are passed, with the
+  // table in them or not: without it such a model is served by the compiled
+  // model, not by the native fast path. A model that is given no weight
+  // sources and has its table in the flatbuffer does not need it.
   static absl::StatusOr<std::unique_ptr<EmbeddingLookupText>> Create(
       litert::Environment& env, const litert::Model* absl_nonnull model,
       std::optional<std::string> signature_key = std::nullopt,
       std::optional<ScopedFile> external_weight_file = std::nullopt,
       litert::Options::ScopedWeightSectionMap external_weight_sections = {},
       const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
-          weight_in_memory_map = nullptr);
+          weight_in_memory_map = nullptr,
+      absl::string_view model_buffer = {});
 
   static absl::StatusOr<std::unique_ptr<EmbeddingLookupText>> Create(
       litert::Environment& env, litert::CompiledModel compiled_model,
@@ -112,7 +127,17 @@ class EmbeddingLookupText : public EmbeddingLookup {
   //
   // bytes_offset is used to indicate what byte to start writing to in the
   // output_tensor. This is used in cases where the output_tensor has already
-  // had some embeddings written to it.
+  // had some embeddings written to it. It must address a whole token: a
+  // multiple of the bytes per token (GetFloatsPerToken() * sizeof(float)) that
+  // leaves room for `tokens` in the output tensor. Anything else is an
+  // InvalidArgumentError, returned before anything is written. The tokens the
+  // output tensor can hold after `tokens` get the default embedding.
+  //
+  // `tokens` and `preceding_tokens` must not overlap the bytes of the output
+  // tensor that the call writes (the tokens' rows and the default embeddings
+  // after them): that, too, is an InvalidArgumentError, returned before
+  // anything is written. Token IDs kept elsewhere in the tensor's memory (e.g.
+  // in rows before `byte_offset`) are fine.
   absl::Status LookupPrefill(absl::Span<const int> tokens,
                              litert::TensorBuffer* prefill_output,
                              size_t byte_offset) override;
@@ -140,6 +165,16 @@ class EmbeddingLookupText : public EmbeddingLookup {
     return output_buffer_type_;
   }
 
+  // Returns true if the direct CPU fast path is active (for testing).
+  bool HasNativeFastPathForTesting() const { return fast_path_ != nullptr; }
+
+  // Returns how many token windows were sent through the compiled model, i.e.
+  // were not served by the direct CPU fast path (for testing).
+  size_t CompiledModelLookupCountForTesting() const {
+    absl::MutexLock lock(compiled_model_mu_);
+    return compiled_model_lookup_count_;
+  }
+
  protected:
   EmbeddingLookupText(
       litert::Environment& env, const litert::Model* model,
@@ -147,23 +182,14 @@ class EmbeddingLookupText : public EmbeddingLookup {
       std::optional<ScopedFile> external_weight_file,
       litert::Options::ScopedWeightSectionMap external_weight_sections,
       const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
-          weight_in_memory_map = nullptr)
-      : env_(env),
-        model_(model),
-        signature_key_(std::move(signature_key)),
-        external_weight_file_(std::move(external_weight_file)),
-        external_weight_sections_(std::move(external_weight_sections)),
-        weight_in_memory_map_(weight_in_memory_map) {}
+          weight_in_memory_map = nullptr,
+      absl::string_view model_buffer = {});
 
   // Creates a EmbeddingLookupText instance with an already compiled LiteRT
   // model. Used in the streaming model loading path.
   EmbeddingLookupText(litert::Environment& env,
                       litert::CompiledModel compiled_model,
-                      std::optional<std::string> signature_key)
-      : env_(env),
-        model_(nullptr),
-        compiled_model_(std::move(compiled_model)),
-        signature_key_(std::move(signature_key)) {}
+                      std::optional<std::string> signature_key);
 
   // Loads the provided model. This must be called before Lookup.
   absl::Status Initialize();
@@ -179,6 +205,30 @@ class EmbeddingLookupText : public EmbeddingLookup {
   // `token_window_size_` and copies the output into `buffer`.
   absl::Status LookupWindow(absl::Span<const int32_t> window,
                             absl::Span<uint8_t> buffer);
+  // The compiled model path of `LookupWindow()`. Calls from several threads
+  // are serialized (`compiled_model_mu_`).
+  absl::Status LookupWindowWithCompiledModel(absl::Span<const int32_t> window,
+                                             absl::Span<uint8_t> buffer)
+      ABSL_LOCKS_EXCLUDED(compiled_model_mu_);
+
+  // Attempts to build and bit-for-bit self-verify a direct CPU fast path
+  // (bypassing per-token TFLite interpreter dispatch for supported single-table
+  // and windowed n-gram hash embedders). Silently leaves `fast_path_` null on
+  // any unsupported graph or verification mismatch.
+  void MaybeInitializeFastPath();
+
+  struct NativeFastPath;
+  std::unique_ptr<NativeFastPath> fast_path_;
+
+  // Serializes the compiled model path. A lookup there writes the model's one
+  // input buffer, runs the model and reads its output buffer: one step for
+  // the lookups of every thread, together with the count below. The model and
+  // the buffer vectors themselves are set by `Initialize()` and never changed
+  // afterwards. Lookups that the direct CPU fast path serves do not take it.
+  mutable absl::Mutex compiled_model_mu_;
+
+  // Number of `LookupWindowWithCompiledModel()` calls.
+  size_t compiled_model_lookup_count_ ABSL_GUARDED_BY(compiled_model_mu_) = 0;
 
   // The environment for the embedding lookup.
   litert::Environment& env_;
@@ -217,6 +267,9 @@ class EmbeddingLookupText : public EmbeddingLookup {
   litert::Options::ScopedWeightSectionMap external_weight_sections_;
   const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
       weight_in_memory_map_ = nullptr;
+  // The serialized model that `model_` was created from, if the caller passed
+  // it. Only valid, and only read, while `Initialize()` runs.
+  absl::string_view model_buffer_;
 };
 
 }  // namespace litert::lm
