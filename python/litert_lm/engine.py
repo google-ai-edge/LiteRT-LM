@@ -18,9 +18,12 @@ from __future__ import annotations
 import collections.abc
 import ctypes
 import json
+import threading
 from typing import Any
 import warnings
+import weakref
 
+from . import _lifecycle
 from . import interfaces
 from . import tools as litert_tools
 from ._experimental_flags import ExperimentalFlags
@@ -34,6 +37,7 @@ from ._ffi import KvCacheType
 from ._ffi import LiteRtLmError
 from ._ffi import StatusCode
 from ._messages import Message
+from ._messages import Role
 from .conversation import Conversation
 from .session import Session
 from .utils import _parse_token_union
@@ -125,6 +129,16 @@ class Engine(interfaces.AbstractEngine):
     )
     self._lib = _get_lib()
     self._engine_ptr = None
+    # The conversations and sessions (including clones) whose native objects
+    # aren't deleted yet.
+    self._children_lock = threading.Lock()
+    self._children: weakref.WeakSet[Any] = weakref.WeakSet()
+    # Non-cyclic map of `id(child)` -> `child._native_deleted` for every child
+    # whose native handle is still alive. Unlike `_children`, cyclic GC cannot
+    # clear entries before the child's `__del__` runs.
+    self._native_children: dict[int, threading.Event] = {}
+    # Set when `__del__` defers engine deletion until the last child finishes.
+    self._close_pending = False
 
     settings = create_checked(
         self._lib,
@@ -351,22 +365,110 @@ class Engine(interfaces.AbstractEngine):
         )
 
   def close(self):
-    """Deletes the native engine. Calling it again has no effect."""
-    if hasattr(self, "_engine_ptr") and self._engine_ptr and self._lib:
-      try:
-        self._lib.litert_lm_engine_delete(self._engine_ptr)
-      except Exception:  # pylint: disable=broad-exception-caught
-        pass
-      self._engine_ptr = None
+    """Deletes the native engine. Calling it again has no effect.
+
+    Close the engine's conversations and sessions (including clones) first. It
+    waits for the ones closed during a stream, whose native objects are deleted
+    when the stream ends.
+
+    Raises:
+      LiteRtLmError: With status code `FAILED_PRECONDITION`, if a conversation
+        or session of the engine is still open. The engine stays open.
+    """
+    self._close(raise_if_children_open=True)
 
   def __del__(self):
-    self.close()
+    try:
+      self._close(raise_if_children_open=False)
+    except Exception:  # pylint: disable=broad-exception-caught
+      pass
+
+  def _close(self, raise_if_children_open: bool) -> None:
+    """Deletes the native engine unless its children are still open.
+
+    Args:
+      raise_if_children_open: Whether to raise if a conversation or session of
+        the engine is still open. If False, the engine is left open instead,
+        rather than deleted under them.
+
+    Raises:
+      LiteRtLmError: If `raise_if_children_open` and a conversation or session
+        of the engine is still open.
+    """
+    if getattr(self, "_children_lock", None) is None:
+      return
+    while True:
+      with self._children_lock:
+        if not getattr(self, "_engine_ptr", None) or not self._lib:
+          return
+        num_open = sum(1 for c in self._children if not c._is_closed())  # pylint: disable=protected-access
+        if num_open:
+          if raise_if_children_open:
+            raise LiteRtLmError(
+                f"The engine has {num_open} open conversation(s) or session(s)."
+                " Close them before closing the engine.",
+                status_code=StatusCode.FAILED_PRECONDITION,
+            )
+          self._close_pending = True
+          return
+        pending_events = list(self._native_children.values())
+        if not pending_events:
+          engine_ptr, self._engine_ptr = self._engine_ptr, None
+          lib = self._lib
+          break
+        if not raise_if_children_open or _lifecycle.in_stream_callback():
+          # Defer deletion to `_unregister_child` so cyclic GC won't deadlock
+          # waiting on a child whose `__del__` runs on this thread next, and a
+          # stream callback thread won't block waiting for the stream that
+          # deletes the child.
+          self._close_pending = True
+          return
+      for event in pending_events:
+        # Closed during a stream (or awaiting GC finalization): wait until
+        # native deletion completes.
+        event.wait()
+
+    self._delete_native_engine(lib, engine_ptr)
+
+  @staticmethod
+  def _delete_native_engine(lib: Any, engine_ptr: Any) -> None:
+    def delete():
+      try:
+        lib.litert_lm_engine_delete(engine_ptr)
+      except Exception:  # pylint: disable=broad-exception-caught
+        pass
+
+    _lifecycle.run_outside_stream_callback(delete)
+
+  def _register_child(self, child: Any) -> None:
+    """Tracks a conversation or session created from this engine."""
+    with self._children_lock:
+      self._children.add(child)
+      self._native_children[id(child)] = child._native_deleted  # pylint: disable=protected-access
+
+  def _unregister_child(self, child: Any) -> None:
+    """Untracks a conversation or session whose native object is deleted."""
+    engine_ptr = None
+    lib = None
+    with self._children_lock:
+      self._children.discard(child)
+      self._native_children.pop(id(child), None)
+      if (
+          self._close_pending
+          and not self._native_children
+          and self._engine_ptr
+          and self._lib
+      ):
+        engine_ptr, self._engine_ptr = self._engine_ptr, None
+        lib = self._lib
+    if engine_ptr is not None and lib is not None:
+      self._delete_native_engine(lib, engine_ptr)
 
   def __exit__(self, exc_type, exc_val, exc_tb):
     self.close()
 
   def _check_open(self) -> None:
-    if not self._engine_ptr:
+    if not self._engine_ptr or self._close_pending:
       raise LiteRtLmError(
           "Engine is closed.", status_code=StatusCode.FAILED_PRECONDITION
       )
@@ -390,7 +492,7 @@ class Engine(interfaces.AbstractEngine):
       filter_channel_content_from_kv_cache: bool | None = None,
       thinking_config: interfaces.ThinkingConfig | None = None,
       sampler_config: interfaces.SamplerConfig | None = None,
-      system_message: str | None = None,
+      system_message: str | Message | None = None,
       constrained_decoding_config: (
           interfaces.ConstrainedDecodingConfig | None
       ) = None,
@@ -402,6 +504,7 @@ class Engine(interfaces.AbstractEngine):
       speculative_decoding_config: (
           interfaces.SpeculativeDecodingConfig | None
       ) = None,
+      allow_file_paths: bool | None = None,
   ) -> Conversation:
     warn_enable_speculative_decoding_deprecated(enable_speculative_decoding)
     self._check_open()
@@ -433,13 +536,44 @@ class Engine(interfaces.AbstractEngine):
       finally:
         self._lib.litert_lm_session_config_delete(session_config)
 
-      if system_message:
-        call_checked(
-            self._lib,
-            "litert_lm_conversation_config_set_system_message",
-            conv_config,
-            system_message,
-        )
+      if system_message is not None:
+        if isinstance(system_message, Message):
+          if system_message.role != Role.SYSTEM:
+            raise ValueError(
+                "system_message must have Role.SYSTEM, got"
+                f" {system_message.role!r}."
+            )
+          content = system_message.to_json().get("content")
+          has_content = bool(content) and not (
+              isinstance(content, list)
+              and all(
+                  isinstance(c, dict)
+                  and c.get("type") == "text"
+                  and not c.get("text")
+                  for c in content
+              )
+          )
+          if has_content:
+            call_checked(
+                self._lib,
+                "litert_lm_conversation_config_set_system_message",
+                conv_config,
+                # The C API takes the content of the system message.
+                json.dumps(content),
+            )
+        elif isinstance(system_message, str):
+          if system_message:
+            call_checked(
+                self._lib,
+                "litert_lm_conversation_config_set_system_message",
+                conv_config,
+                json.dumps(system_message),
+            )
+        else:
+          raise TypeError(
+              "system_message must be a str or Message, got"
+              f" {type(system_message).__name__}."
+          )
 
       if messages:
         serialized_messages = [
@@ -515,6 +649,14 @@ class Engine(interfaces.AbstractEngine):
             "litert_lm_conversation_config_set_filter_channel_content_from_kv_cache",
             conv_config,
             filter_channel_content_from_kv_cache,
+        )
+
+      if allow_file_paths is not None:
+        call_checked(
+            self._lib,
+            "litert_lm_conversation_config_set_allow_file_paths",
+            conv_config,
+            allow_file_paths,
         )
 
       if thinking_config is not None:

@@ -1,0 +1,13 @@
+<|im_start|>system
+You are a helpful function-calling AI assistant. You are provided with function signatures within <functions></functions> XML tags. You may call one or more functions to assist with the user query. Output any function calls within <function_calls></function_calls> XML tags. Do not make assumptions about what values to plug into functions.<functions>[{"type": "function", "function": {"name": "get_weather", "description": "Get current weather for a location.", "parameters": {"type": "object", "properties": {"location": {"type": "string", "description": "City name"}}, "required": ["location"]}}}]</functions><|im_end|>
+<|im_start|>user
+What is the weather in London and Paris?<|im_end|>
+<|im_start|>assistant
+<function_calls>get_weather(location="London")</function_calls><|im_end|>
+<|im_start|>environment
+{"location": "London", "temperature": "18C"}<|im_end|>
+<|im_start|>assistant
+<function_calls>get_weather(location="Paris")</function_calls><|im_end|>
+<|im_start|>environment
+{"location": "Paris", "temperature": "22C"}<|im_end|>
+<|im_start|>assistant

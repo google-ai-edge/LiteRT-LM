@@ -125,7 +125,9 @@ adb shell $DEVICE_DIR/omni_runner \
 | `--model_path` | `""` | Path to a `.litertlm` package or model directory. |
 | `--model_name` | *(inferred)* | Model name (e.g., `parakeet-tdt-0.6b-v3`, `kokoro`, `bonsai-flux2`, `minicpm-o-4.5`, `qwen2.5-omni-3b`). |
 | `--backend` | `"cpu"` | Hardware accelerator: `cpu`, `gpu`, or `npu`. |
-| `--cache_dir` | `"/tmp/omni_cache"` | Directory for downloaded models and serialized GPU/XNNPack caches. |
+| `--cache_dir` | `"/tmp/omni_cache"` | Directory for downloaded models and serialized GPU/XNNPack/NPU caches. |
+| `--litert_dispatch_lib_dir` | `""` | Directory containing LiteRT NPU dispatch and compiler plugin shared libraries (defaults to the model file's parent directory when empty). |
+| `--npu_allow_cpu_fallback` | `false` | On NVIDIA NPU (Text-to-Image), allow CPU fallback instead of failing when a graph is not fully accelerated. |
 | `--audio_path` | `""` | Input WAV file for ASR or Any-to-Any. |
 | `--image_path` | `""` | Input PNG/JPEG/BMP image file for Any-to-Any. |
 | `--text` | `""` | Input text prompt for TTS, Text-to-Image, or Any-to-Any. |
@@ -141,9 +143,75 @@ adb shell $DEVICE_DIR/omni_runner \
 | `--cfg_weight` | *(model default)* | Optional classifier-free guidance weight for Any-to-Any image generation. |
 | `--image_temperature` | *(model default)* | Optional sampling temperature for Any-to-Any image token generation. |
 | `--language` / `--voice` | `""` / `""` | Optional TTS / Any-to-Any language code (BCP-47; defaults to `"en-US"` for TTS and model default for Any-to-Any) and optional voice ID (e.g., `af_heart`, `Chelsie`, `Ethan`). |
-| `--img_size` / `--steps` / `--seed` | `0` / `4` / `42` | Text-to-Image resolution, denoising steps, and random seed (`--seed` is also used for Any-to-Any image generation). |
+| `--img_size` / `--steps` / `--seed` | `0` / `4` / `42` | Text-to-Image resolution (`0` uses the bundle's static size; non-zero mismatches fail before compilation), denoising steps, and random seed (`--seed=0` is honoured; `--seed` is also used for Any-to-Any image generation). |
+| `--num_images` | `1` | Number of images to generate in one Text-to-Image session (`<stem>_<iii>.<ext>` output naming for `N > 1`, preserving extension or defaulting to `.png`; image `i` uses seed `--seed + i`). |
+| `--prompts_file` | `""` | UTF-8 file with one Text-to-Image prompt per line (image `i` uses line `i mod P`). |
+| `--init_latent_path` | `""` | Float32 little-endian C-order `.npy` (v1/v2/v3) of shape `(K, 128, H/16, W/16)` (`K >= 1`) supplying deterministic initial denoiser latents (`i mod K`) instead of RNG. |
+| `--final_latent_path` | `""` | Debug-only: saves final denoised latents (after the last step, before BN denormalization and unpatchify) as NPY 1.0 `'<f4'` `(1, 128, H/16, W/16)` (`<stem>_<iii>.<ext>` for `N > 1`, preserving extension or defaulting to `.npy`). |
+| `--stage_dump_dir` | `""` | Debug-only (Text-to-Image): writes `init_latent.npy` and every graph invocation's output tensors as NPY 1.0 `'<f4'` files under `<dir>/img<iii>/`. Timings of a dump run are not valid. |
 
 <!-- mdformat on -->
+
+### Running FLUX.2-klein on NVIDIA NPU (TensorRT-RTX)
+
+When `--backend=npu` is used with a dispatch library directory containing
+`libLiteRtDispatch_Nvidia.so` (or `libLiteRtDispatch_Nvidia.dll` on Windows),
+LiteRT-Omni automatically enables the NVIDIA TensorRT-RTX compilation and
+dispatch path:
+
+```sh
+# Point the loader at the NVIDIA compiler/dispatch libraries and TensorRT-RTX
+# runtime, and specify a writable --cache_dir for persisted TensorRT plans.
+LITERT_NVIDIA_TENSORRT_RTX_LIBRARY=/path/to/TensorRT-RTX/lib/libtensorrt_rtx.so.1 \
+LD_LIBRARY_PATH=/path/to/nvidia_libs:/path/to/TensorRT-RTX/lib \
+omni_runner \
+    --model_name=flux2-klein \
+    --model_path=/path/to/flux2-klein-4b.litertlm \
+    --backend=npu \
+    --litert_dispatch_lib_dir=/path/to/nvidia_libs \
+    --cache_dir=/tmp/flux2_nv_cache \
+    --steps=4 --seed=42 \
+    --text="A red fox sitting in fresh snow at sunrise" \
+    --output_path=/tmp/fox.png
+```
+
+Key behaviors for Text-to-Image on NVIDIA NPU:
+
+*   **Persistent disk caches**: `OmniRegistry` configures LiteRT's
+    `kCompilerCacheDir` and sets `LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR`,
+    `LITERT_NVIDIA_DISPATCH_RUNTIME_CACHE_DIR`, and `CUDA_CACHE_PATH` under
+    `<cache_dir>/nvidia/{aot,runtime,cuda}` (preserving any caller-supplied
+    values). FLUX.2 on NVIDIA NPU requires a writable cache directory;
+    `--cache_dir=:nocache` or an unwritable/unresolved cache directory is
+    rejected with `InvalidArgumentError` (or `PermissionDeniedError` for an
+    explicit unwritable `--cache_dir`).
+*   **Strict full acceleration by default**: Each of the 12 FLUX.2-klein graphs
+    (3 text encoder shards, 8 DiT chunks, 1 VAE decoder) compiles with
+    `LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion` (scoped to compilation
+    and restored via RAII) and rejects partial acceleration, failing engine
+    creation naming the failing graph. Pass `--npu_allow_cpu_fallback` to allow
+    CPU fallback. Every graph emits an `OMNI_NPU_GRAPH
+    {"name":...,"fully_accelerated":true|false}` info line on stderr.
+*   **Warm multi-image benchmarking & machine-readable output**: Before engine
+    creation, Text-to-Image runs print one flushed `OMNI_T2I_CONFIG {...}` JSON
+    line to stdout (including sorted `LITERT_NVIDIA_*` environment variables).
+    Each generated image prints one `OMNI_T2I_TIMING
+    {"img_size":..,"steps":..,"seed":..,"init_ms":..,"text_encode_ms":..,"denoise_step_ms":[..],"vae_decode_ms":..,"total_ms":..}`
+    JSON line to stdout. Use `--num_images=N` with `--prompts_file` and
+    `--init_latent_path` to reuse one engine and session across warmup and timed
+    images.
+*   **Device-resident CUDA buffers**: Inter-shard buffers in the FLUX.2-klein
+    text encoder and denoiser stay resident in CUDA memory by default. Set
+    `LITERT_NVIDIA_OMNI_DEVICE_RESIDENT=0` (or `false`) to revert to host
+    staging buffers for A/B debugging.
+*   **Debug tensor dumps**: Use `--final_latent_path` to capture denoised
+    latents (NCHW `[1, C, H/16, W/16]`) before VAE decoding, or
+    `--stage_dump_dir=<dir>` to dump every graph's outputs
+    (`<dir>/img<iii>/<nnn>_<resource>__<output>.npy` and packed `[1, tokens, C]`
+    `<dir>/img<iii>/init_latent.npy`) for offline CPU-vs-NPU comparison.
+    **Timings recorded during a `--stage_dump_dir` run are not valid** for
+    benchmarking because every intermediate tensor is read back and written to
+    disk.
 
 --------------------------------------------------------------------------------
 
