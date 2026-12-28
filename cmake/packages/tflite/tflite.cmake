@@ -21,6 +21,9 @@ setup_external_install_structure("${LITERTLM_TFLITE_INSTALL_PREFIX}")
 # build against the same TFLite delegate and XNNPACK microkernels (including
 # ARM64 I8MM kernels for qs8_qc4w).
 set(LITERTLM_TFLITE_TAG "2b1a2b68725aa6363c5d6c31ab131eb489a9e124" CACHE STRING "TFLite git tag")
+set(LITERTLM_TFLITE_URL
+    "https://github.com/tensorflow/tensorflow/archive/${LITERTLM_TFLITE_TAG}.tar.gz"
+    CACHE STRING "TensorFlow archive URL used by the TFLite build")
 
 # TFLite's CMake build fetches Eigen by cloning gitlab.com, which is frequently
 # rate limited on CI ("GitLab is currently unable to handle this request due to
@@ -68,14 +71,10 @@ if(NOT EXISTS "${LITERTLM_TFLITE_STATIC_LIB}")
             opencl_headers_external
             protobuf_external
             sentencepiece_external
-        GIT_REPOSITORY  https://github.com/tensorflow/tensorflow.git
-        GIT_TAG         ${LITERTLM_TFLITE_TAG}
+        URL             "${LITERTLM_TFLITE_URL}"
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
         PREFIX          "${LITERTLM_TFLITE_EXT_PREFIX}"
         SOURCE_SUBDIR   "tensorflow/lite"
-        UPDATE_COMMAND
-            git fetch origin ${LITERTLM_TFLITE_TAG}
-            COMMAND git reset --hard FETCH_HEAD
-            COMMAND git clean -dfx
         PATCH_COMMAND
             ${CMAKE_COMMAND}
             "-DLITERTLM_ORCHESTRATION_PHASE=${LITERTLM_ORCHESTRATION_PHASE}"
@@ -161,6 +160,7 @@ if(NOT EXISTS "${LITERTLM_TFLITE_STATIC_LIB}")
             "-DLITERTLM_TFLITE_BUILD_DIR=${LITERTLM_TFLITE_BUILD_DIR}"
             "-DLITERTLM_TFLITE_PACKAGE_DIR=${LITERTLM_TFLITE_PACKAGE_DIR}"
             "-DLITERTLM_TENSORFLOW_SRC_DIR=${LITERTLM_TENSORFLOW_SRC_DIR}"
+            "-DTENSORFLOW_SOURCE_DIR=${LITERTLM_TENSORFLOW_SRC_DIR}"
             "-DLITERTLM_FLATC_EXECUTABLE=${LITERTLM_FLATC_EXECUTABLE}"
             "-DLITERTLM_PATCHES_DIR=${LITERTLM_PATCHES_DIR}"
             ${LITERTLM_TFLITE_PLATFORM_ARGS}
