@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "minizip/ioapi.h"  // from @minizip
 #include "minizip/unzip.h"  // from @minizip
@@ -131,6 +132,16 @@ ExtractFilesfromZipFile(absl::string_view data) {
     int error = unzGoToFirstFile(zf);
     while (error == UNZ_OK) {
       ABSL_ASSIGN_OR_RETURN(auto zip_file_info, GetCurrentZipFileInfo(zf));
+      // Bound the entry offset and size to the archive buffer before recording
+      // them, as both come from the untrusted ZIP central directory and are
+      // later used to construct spans/string_views over the backing buffer.
+      const ZPOS64_T data_size = static_cast<ZPOS64_T>(data.size());
+      if (zip_file_info.position > data_size ||
+          zip_file_info.size > data_size - zip_file_info.position) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("Zip archive entry ", zip_file_info.name,
+                         " extends past end of archive."));
+      }
       // Store result in map.
       files[zip_file_info.name] = OffsetAndSize{
           .offset = static_cast<size_t>(zip_file_info.position),

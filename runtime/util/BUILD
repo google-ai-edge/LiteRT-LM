@@ -652,6 +652,7 @@ cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@minizip//:zlib_minizip",
         "@zlib",
@@ -664,9 +665,11 @@ cc_test(
     data = ["//runtime/testdata"],
     deps = [
         ":memory_mapped_file",
+        ":model_asset_bundle_resources",
         ":test_utils",
         ":zip_utils",
         "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings:string_view",
     ],
 )
