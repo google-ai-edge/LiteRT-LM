@@ -37,7 +37,7 @@ Using an engine, conversation or session after `close()` raises
 `FAILED_PRECONDITION`. Invalid arguments checked in Python still raise
 `ValueError` or `TypeError`.
 
-`cancel_process()` on a conversation or session makes the call or stream that
+`cancel()` on a conversation or session makes the call or stream that
 it interrupts raise `CANCELLED`, and later calls on that object raise
 `FAILED_PRECONDITION`; `close()` still works. A cancel while nothing runs does
 nothing. To continue after a cancel, clone the conversation or session before

@@ -430,7 +430,7 @@ class Conversation(interfaces.AbstractConversation):
         c_type = LiteRtLmConstraintType.NONE
         if response_format.type == interfaces.ResponseFormat.Type.REGEX:
           c_type = LiteRtLmConstraintType.REGEX
-        elif response_format.type == interfaces.ResponseFormat.Type.JSON_OBJECT:
+        elif response_format.type == interfaces.ResponseFormat.Type.JSON_SCHEMA:
           c_type = LiteRtLmConstraintType.JSON_SCHEMA
         call_checked(
             self._lib,
@@ -784,7 +784,7 @@ class Conversation(interfaces.AbstractConversation):
     finally:
       self._lib.litert_lm_benchmark_info_delete(info_ptr)
 
-  def cancel_process(self) -> None:
+  def cancel(self) -> None:
     self._cancel_requested = True
     if self._ptr:
       call_checked(

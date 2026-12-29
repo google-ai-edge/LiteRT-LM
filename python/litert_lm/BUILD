@@ -249,6 +249,19 @@ py_test(
 )
 
 py_test(
+    name = "aliases_test",
+    srcs = ["aliases_test.py"],
+    data = ["//runtime/testdata"],
+    imports = [".."],
+    tags = ["nowindows"],
+    deps = [
+        ":litert_lm",
+        "@absl_py//absl/flags",
+        "@absl_py//absl/testing:absltest",
+    ],
+)
+
+py_test(
     name = "errors_test",
     srcs = ["errors_test.py"],
     imports = [".."],

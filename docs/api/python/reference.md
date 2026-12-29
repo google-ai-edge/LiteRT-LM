@@ -822,12 +822,12 @@ The number of tokens in the KV Cache (prefill + decode).
 
 ### Methods
 
-<h4 id="litert_lm.AbstractConversation.cancel_process"><code>cancel_process</code></h4>
+<h4 id="litert_lm.AbstractConversation.cancel"><code>cancel</code></h4>
 
 [View source](https://github.com/google-ai-edge/LiteRT-LM/blob/main/python/litert_lm/interfaces.py)
 
 <pre>
-<code>cancel_process() -> None
+<code>cancel() -> None
 </code></pre>
 
 Cancels the current inference process.
@@ -841,6 +841,16 @@ to keep its state. A cancel while nothing runs does nothing.
 With automatic tool calling, a cancel while the tools run (between native
 rounds) also makes the turn raise `CANCELLED`, but leaves the conversation
 usable, as nothing native was interrupted.
+
+<h4 id="litert_lm.AbstractConversation.cancel_process"><code>cancel_process</code></h4>
+
+[View source](https://github.com/google-ai-edge/LiteRT-LM/blob/main/python/litert_lm/interfaces.py)
+
+<pre>
+<code>cancel_process() -> None
+</code></pre>
+
+Deprecated: use `cancel()`, which has the same behavior.
 
 <h4 id="litert_lm.AbstractConversation.clone"><code>clone</code></h4>
 
@@ -2285,13 +2295,12 @@ Abstract base class for managing LiteRT-LM sessions.
 
 ### Methods
 
-<h4 id="litert_lm.AbstractSession.cancel_process"><code>cancel_process</code></h4>
+<h4 id="litert_lm.AbstractSession.cancel"><code>cancel</code></h4>
 
 [View source](https://github.com/google-ai-edge/LiteRT-LM/blob/main/python/litert_lm/interfaces.py)
 
 <pre>
-<code>@abc.abstractmethod</code>
-<code>cancel_process() -> None
+<code>cancel() -> None
 </code></pre>
 
 Cancels the ongoing inference process.
@@ -2301,6 +2310,16 @@ The interrupted call or stream (e.g. `run_decode`, or iterating
 calls on this session raise one with `FAILED_PRECONDITION`; `close()`
 still works. Clone the session before a call you may cancel to keep its
 state. A cancel while nothing runs does nothing.
+
+<h4 id="litert_lm.AbstractSession.cancel_process"><code>cancel_process</code></h4>
+
+[View source](https://github.com/google-ai-edge/LiteRT-LM/blob/main/python/litert_lm/interfaces.py)
+
+<pre>
+<code>cancel_process() -> None
+</code></pre>
+
+Deprecated: use `cancel()`, which has the same behavior.
 
 <h4 id="litert_lm.AbstractSession.clone"><code>clone</code></h4>
 
@@ -4175,12 +4194,12 @@ See base class.
 
 ### Methods
 
-<h4 id="litert_lm.Conversation.cancel_process"><code>cancel_process</code></h4>
+<h4 id="litert_lm.Conversation.cancel"><code>cancel</code></h4>
 
 [View source](https://github.com/google-ai-edge/LiteRT-LM/blob/main/python/litert_lm/conversation.py)
 
 <pre>
-<code>cancel_process() -> None
+<code>cancel() -> None
 </code></pre>
 
 Cancels the current inference process.
@@ -4194,6 +4213,16 @@ to keep its state. A cancel while nothing runs does nothing.
 With automatic tool calling, a cancel while the tools run (between native
 rounds) also makes the turn raise `CANCELLED`, but leaves the conversation
 usable, as nothing native was interrupted.
+
+<h4 id="litert_lm.Conversation.cancel_process"><code>cancel_process</code></h4>
+
+[View source](https://github.com/google-ai-edge/LiteRT-LM/blob/main/python/litert_lm/interfaces.py)
+
+<pre>
+<code>cancel_process() -> None
+</code></pre>
+
+Deprecated: use `cancel()`, which has the same behavior.
 
 <h4 id="litert_lm.Conversation.clone"><code>clone</code></h4>
 
@@ -5380,7 +5409,7 @@ Deletes the native engine. Calling it again has no effect.
     filter_channel_content_from_kv_cache: (bool | None) = None,
     thinking_config: (interfaces.ThinkingConfig | None) = None,
     sampler_config: (interfaces.SamplerConfig | None) = None,
-    system_message: (str | None) = None,
+    system_message: (str | Message | None) = None,
     constrained_decoding_config: (interfaces.ConstrainedDecodingConfig | None) = None,
     lora_config: (interfaces.LoraConfig | None) = None,
     max_output_tokens: (int | None) = None,
@@ -7210,7 +7239,7 @@ The kind of constraint, a <a href="#litert_lm.ResponseFormat.Type"><code>Respons
 <td>
 
 The JSON schema string if `type` is
-<a href="#litert_lm.ResponseFormat.Type.JSON_OBJECT"><code>ResponseFormat.Type.JSON_OBJECT</code></a>, or the regex pattern if `type` is
+<a href="#litert_lm.ResponseFormat.Type.JSON_SCHEMA"><code>ResponseFormat.Type.JSON_SCHEMA</code></a>, or the regex pattern if `type` is
 <a href="#litert_lm.ResponseFormat.Type.REGEX"><code>ResponseFormat.Type.REGEX</code></a>.
 
 </td>
@@ -7300,6 +7329,8 @@ Return self==value.
 
 The kinds of response format constraints.
 
+`JSON_OBJECT` is a deprecated alias of `JSON_SCHEMA`, with the same value.
+
 <table>
 <tr><th colspan="2"><h3>Class Variables</h3></th></tr>
 
@@ -7307,6 +7338,17 @@ The kinds of response format constraints.
 <td>
 
 JSON_OBJECT<a id="litert_lm.ResponseFormat.Type.JSON_OBJECT"></a>
+
+</td>
+<td>
+
+`2`
+
+</td>
+</tr><tr>
+<td>
+
+JSON_SCHEMA<a id="litert_lm.ResponseFormat.Type.JSON_SCHEMA"></a>
 
 </td>
 <td>
@@ -7589,12 +7631,12 @@ Inherits From: [`AbstractSession`](#litert_lm.AbstractSession)
 
 ### Methods
 
-<h4 id="litert_lm.Session.cancel_process"><code>cancel_process</code></h4>
+<h4 id="litert_lm.Session.cancel"><code>cancel</code></h4>
 
 [View source](https://github.com/google-ai-edge/LiteRT-LM/blob/main/python/litert_lm/session.py)
 
 <pre>
-<code>cancel_process() -> None
+<code>cancel() -> None
 </code></pre>
 
 Cancels the ongoing inference process.
@@ -7604,6 +7646,16 @@ The interrupted call or stream (e.g. `run_decode`, or iterating
 calls on this session raise one with `FAILED_PRECONDITION`; `close()`
 still works. Clone the session before a call you may cancel to keep its
 state. A cancel while nothing runs does nothing.
+
+<h4 id="litert_lm.Session.cancel_process"><code>cancel_process</code></h4>
+
+[View source](https://github.com/google-ai-edge/LiteRT-LM/blob/main/python/litert_lm/interfaces.py)
+
+<pre>
+<code>cancel_process() -> None
+</code></pre>
+
+Deprecated: use `cancel()`, which has the same behavior.
 
 <h4 id="litert_lm.Session.clone"><code>clone</code></h4>
 

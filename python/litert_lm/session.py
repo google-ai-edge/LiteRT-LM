@@ -284,7 +284,7 @@ class Session(interfaces.AbstractSession):
     finally:
       self._lib.litert_lm_benchmark_info_delete(info_ptr)
 
-  def cancel_process(self) -> None:
+  def cancel(self) -> None:
     if self._ptr:
       call_checked(self._lib, "litert_lm_session_cancel_process", self._ptr)
 

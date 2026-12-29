@@ -650,16 +650,21 @@ class ResponseFormat:
   Attributes:
     type: The kind of constraint, a `ResponseFormat.Type` value.
     schema_or_pattern: The JSON schema string if `type` is
-      `ResponseFormat.Type.JSON_OBJECT`, or the regex pattern if `type` is
+      `ResponseFormat.Type.JSON_SCHEMA`, or the regex pattern if `type` is
       `ResponseFormat.Type.REGEX`.
   """
 
   class Type:
-    """The kinds of response format constraints."""
+    """The kinds of response format constraints.
+
+    `JSON_OBJECT` is a deprecated alias of `JSON_SCHEMA`, with the same value.
+    """
 
     NONE = 0
     REGEX = 1
-    JSON_OBJECT = 2
+    JSON_SCHEMA = 2
+    # Deprecated: use JSON_SCHEMA.
+    JSON_OBJECT = JSON_SCHEMA
 
   type: int
   schema_or_pattern: str
@@ -678,7 +683,7 @@ class ResponseFormat:
         json.loads(schema)
       except json.JSONDecodeError as e:
         raise ValueError(f"Invalid JSON schema string: {e}") from e
-    return cls(type=cls.Type.JSON_OBJECT, schema_or_pattern=schema)
+    return cls(type=cls.Type.JSON_SCHEMA, schema_or_pattern=schema)
 
   @classmethod
   def regex(cls, pattern: str) -> ResponseFormat:
@@ -956,7 +961,7 @@ class AbstractConversation(abc.ABC):
   def get_benchmark_info(self) -> BenchmarkInfo:
     """Returns the benchmark info of the conversation."""
 
-  def cancel_process(self) -> None:
+  def cancel(self) -> None:
     """Cancels the current inference process.
 
     The interrupted call or stream (`send_message`, or iterating
@@ -969,6 +974,13 @@ class AbstractConversation(abc.ABC):
     rounds) also makes the turn raise `CANCELLED`, but leaves the conversation
     usable, as nothing native was interrupted.
     """
+    if type(self).cancel_process is not AbstractConversation.cancel_process:
+      self.cancel_process()
+
+  def cancel_process(self) -> None:
+    """Deprecated: use `cancel()`, which has the same behavior."""
+    if type(self).cancel is not AbstractConversation.cancel:
+      self.cancel()
 
   def get_debug_artifacts(self) -> DebugArtifacts | None:
     """Retrieves intermediate tensor dumps and execution trace logs.
@@ -1296,8 +1308,7 @@ class AbstractSession(abc.ABC):
   def get_benchmark_info(self) -> BenchmarkInfo:
     """Returns the benchmark info of the session."""
 
-  @abc.abstractmethod
-  def cancel_process(self) -> None:
+  def cancel(self) -> None:
     """Cancels the ongoing inference process.
 
     The interrupted call or stream (e.g. `run_decode`, or iterating
@@ -1306,6 +1317,18 @@ class AbstractSession(abc.ABC):
     still works. Clone the session before a call you may cancel to keep its
     state. A cancel while nothing runs does nothing.
     """
+    if type(self).cancel_process is not AbstractSession.cancel_process:
+      self.cancel_process()
+      return
+    raise NotImplementedError("Subclasses must implement cancel().")
+
+  def cancel_process(self) -> None:
+    """Deprecated: use `cancel()`, which has the same behavior."""
+    if type(self).cancel is not AbstractSession.cancel:
+      self.cancel()
+      return
+    if type(self).cancel_process is AbstractSession.cancel_process:
+      raise NotImplementedError("Subclasses must implement cancel().")
 
   def get_debug_artifacts(self) -> DebugArtifacts | None:
     """Retrieves intermediate tensor dumps and execution trace logs.

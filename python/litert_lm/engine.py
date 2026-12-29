@@ -34,6 +34,7 @@ from ._ffi import KvCacheType
 from ._ffi import LiteRtLmError
 from ._ffi import StatusCode
 from ._messages import Message
+from ._messages import Role
 from .conversation import Conversation
 from .session import Session
 from .utils import _parse_token_union
@@ -390,7 +391,7 @@ class Engine(interfaces.AbstractEngine):
       filter_channel_content_from_kv_cache: bool | None = None,
       thinking_config: interfaces.ThinkingConfig | None = None,
       sampler_config: interfaces.SamplerConfig | None = None,
-      system_message: str | None = None,
+      system_message: str | Message | None = None,
       constrained_decoding_config: (
           interfaces.ConstrainedDecodingConfig | None
       ) = None,
@@ -434,13 +435,44 @@ class Engine(interfaces.AbstractEngine):
       finally:
         self._lib.litert_lm_session_config_delete(session_config)
 
-      if system_message:
-        call_checked(
-            self._lib,
-            "litert_lm_conversation_config_set_system_message",
-            conv_config,
-            system_message,
-        )
+      if system_message is not None:
+        if isinstance(system_message, Message):
+          if system_message.role != Role.SYSTEM:
+            raise ValueError(
+                "system_message must have Role.SYSTEM, got"
+                f" {system_message.role!r}."
+            )
+          content = system_message.to_json().get("content")
+          has_content = bool(content) and not (
+              isinstance(content, list)
+              and all(
+                  isinstance(c, dict)
+                  and c.get("type") == "text"
+                  and not c.get("text")
+                  for c in content
+              )
+          )
+          if has_content:
+            call_checked(
+                self._lib,
+                "litert_lm_conversation_config_set_system_message",
+                conv_config,
+                # The C API takes the content of the system message.
+                json.dumps(content),
+            )
+        elif isinstance(system_message, str):
+          if system_message:
+            call_checked(
+                self._lib,
+                "litert_lm_conversation_config_set_system_message",
+                conv_config,
+                json.dumps(system_message),
+            )
+        else:
+          raise TypeError(
+              "system_message must be a str or Message, got"
+              f" {type(system_message).__name__}."
+          )
 
       if messages:
         serialized_messages = [
