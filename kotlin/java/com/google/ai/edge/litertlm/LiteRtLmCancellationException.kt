@@ -19,8 +19,8 @@ import java.util.concurrent.CancellationException
 
 /**
  * Exception thrown, or passed to the error callback of a stream, when an operation is cancelled
- * while it runs, e.g. with [Session.cancelProcess], [Session.close], or
- * [Conversation.cancelProcess].
+ * while it runs, e.g. with [Session.cancel], [Session.close], or
+ * [Conversation.cancel].
  *
  * It is a [CancellationException], as coroutines expect, with [statusCode] [StatusCode.CANCELLED]
  * like the cancellation errors of the other LiteRT-LM APIs. Like every LiteRT-LM error with a

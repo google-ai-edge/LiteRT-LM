@@ -31,7 +31,7 @@ import kotlinx.coroutines.flow.callbackFlow
  * until the session is closed: [Engine.close] throws while the engine has open sessions.
  *
  * The operations of a session must not overlap: they run one at a time, and while a stream (e.g.
- * [generateContentStream] or [runDecodeStream]) is running, only [cancelProcess] and [close] can be
+ * [generateContentStream] or [runDecodeStream]) is running, only [cancel] and [close] can be
  * called, and the other operations throw [IllegalStateException]. The callbacks of a stream run on
  * a background thread and must not call the session's blocking operations.
  *
@@ -41,8 +41,8 @@ import kotlinx.coroutines.flow.callbackFlow
 class Session internal constructor(private val handle: Long, private val engine: Engine) :
   AutoCloseable {
   /**
-   * Guards the state below. It is only held for short periods, so that [cancelProcess] can run
-   * while a blocking operation holds [operationLock].
+   * Guards the state below. It is only held for short periods, so that [cancel] can run while a
+   * blocking operation holds [operationLock].
    */
   private val stateLock = Any()
 
@@ -117,7 +117,7 @@ class Session internal constructor(private val handle: Long, private val engine:
    *
    * @param inputData An array of [InputData] to be processed by the model.
    * @throws IllegalStateException if the session is not alive or a stream is running.
-   * @throws LiteRtLmCancellationException if the prefill is cancelled with [cancelProcess].
+   * @throws LiteRtLmCancellationException if the prefill is cancelled with [cancel].
    */
   fun runPrefill(inputData: List<InputData>) {
     withOperation { LiteRtLmJni.nativeRunPrefill(handle, inputData.toTypedArray()) }
@@ -131,7 +131,7 @@ class Session internal constructor(private val handle: Long, private val engine:
    *
    * @return The generated content as a [String].
    * @throws IllegalStateException if the session is not alive or a stream is running.
-   * @throws LiteRtLmCancellationException if the decode step is cancelled with [cancelProcess].
+   * @throws LiteRtLmCancellationException if the decode step is cancelled with [cancel].
    */
   fun runDecode(): String = withOperation { LiteRtLmJni.nativeRunDecode(handle) }
 
@@ -157,11 +157,11 @@ class Session internal constructor(private val handle: Long, private val engine:
    *
    * The decode step starts when the flow is collected. The flow completes after the last chunk. It
    * throws an [IllegalStateException] if the session is not alive or a stream is running, a
-   * [LiteRtLmCancellationException] if the decode step is cancelled with [cancelProcess] or
-   * [close], and a [LiteRtLmJniException] if the stream can't be started or fails.
+   * [LiteRtLmCancellationException] if the decode step is cancelled with [cancel] or [close], and a
+   * [LiteRtLmJniException] if the stream can't be started or fails.
    *
    * If the collector is cancelled before the flow completes, e.g. with `take(1)`, the decode step
-   * is cancelled like with [cancelProcess], so the session can't be used anymore.
+   * is cancelled like with [cancel], so the session can't be used anymore.
    *
    * @return A [Flow] of the generated text chunks.
    */
@@ -205,7 +205,7 @@ class Session internal constructor(private val handle: Long, private val engine:
    *   instead.
    * @return The generated content as a [String].
    * @throws IllegalStateException if the session is not alive or a stream is running.
-   * @throws LiteRtLmCancellationException if the generation is cancelled with [cancelProcess].
+   * @throws LiteRtLmCancellationException if the generation is cancelled with [cancel].
    * @throws LiteRtLmJniException if [inputData] is empty or the generation fails.
    */
   fun generateContent(inputData: List<InputData>): String = withOperation {
@@ -237,11 +237,11 @@ class Session internal constructor(private val handle: Long, private val engine:
    * This handles both the prefilling and decoding steps, which start when the flow is collected.
    * The flow completes after the last chunk. It throws an [IllegalStateException] if the session is
    * not alive or a stream is running, a [LiteRtLmCancellationException] if the generation is
-   * cancelled with [cancelProcess] or [close], and a [LiteRtLmJniException] if [inputData] is empty
-   * or the stream can't be started or fails.
+   * cancelled with [cancel] or [close], and a [LiteRtLmJniException] if [inputData] is empty or
+   * the stream can't be started or fails.
    *
    * If the collector is cancelled before the flow completes, e.g. with `take(1)`, the generation is
-   * cancelled like with [cancelProcess], so the session can't be used anymore.
+   * cancelled like with [cancel], so the session can't be used anymore.
    *
    * @param inputData An array of [InputData] to be processed by the model. It is added after the
    *   input data added by [runPrefill], if any. Must not be empty: the native session rejects empty
@@ -286,7 +286,7 @@ class Session internal constructor(private val handle: Long, private val engine:
    * @return The scores of the target texts, in the order of [targets].
    * @throws IllegalArgumentException if [targets] is empty.
    * @throws IllegalStateException if the session is not alive or a stream is running.
-   * @throws LiteRtLmCancellationException if the scoring is cancelled with [cancelProcess].
+   * @throws LiteRtLmCancellationException if the scoring is cancelled with [cancel].
    * @throws LiteRtLmJniException if [targets] is invalid or the scoring fails.
    */
   fun runTextScoring(targets: List<String>): List<TextScore> {
@@ -335,7 +335,7 @@ class Session internal constructor(private val handle: Long, private val engine:
    *
    * @throws IllegalStateException if the session is closed.
    */
-  fun cancelProcess() {
+  fun cancel() {
     synchronized(stateLock) {
       // FAILED_PRECONDITION: the session is used after it was closed.
       checkState(!closed) { "Session is not alive." }
@@ -343,6 +343,16 @@ class Session internal constructor(private val handle: Long, private val engine:
       cancelled = true
     }
     cancelNative()
+  }
+
+  /**
+   * Same as [cancel].
+   *
+   * @throws IllegalStateException if the session is closed.
+   */
+  @Deprecated(message = "Use cancel instead.", replaceWith = ReplaceWith("cancel()"))
+  fun cancelProcess() {
+    cancel()
   }
 
   /**
@@ -382,7 +392,7 @@ class Session internal constructor(private val handle: Long, private val engine:
   /** Throws [IllegalStateException] if the session is not alive or a stream is running. */
   private fun checkCanStartOperation() {
     // Both are FAILED_PRECONDITION, the code for an operation in the wrong state: the session is
-    // dead after close() and cancelProcess(), and its operations can't overlap with a stream.
+    // dead after close() and cancel(), and its operations can't overlap with a stream.
     checkState(!closed && !cancelled) { "Session is not alive." }
     checkState(runningStream == null) { "A stream is running in the session." }
   }
@@ -450,7 +460,7 @@ class Session internal constructor(private val handle: Long, private val engine:
 
   /**
    * Cancels [stream], whose flow collector was cancelled, if it is still running. The session can't
-   * be used afterwards, as after [cancelProcess].
+   * be used afterwards, as after [cancel].
    */
   private fun cancelStream(stream: StreamCallback) {
     synchronized(stateLock) {

@@ -82,7 +82,7 @@ class Conversation(
     get() = _isAlive.get()
 
   /**
-   * Set by [cancelProcess] and cleared when a message starts. The automatic tool calls of a message
+   * Set by [cancel] and cleared when a message starts. The automatic tool calls of a message
    * run in Kotlin between two native rounds, while the native conversation is idle and ignores a
    * cancellation, so the message checks it before starting the next round and then ends with a
    * [LiteRtLmCancellationException].
@@ -125,7 +125,7 @@ class Conversation(
    *   say how the turn ended.
    * @throws IllegalStateException if the conversation is not alive, if the native layer returns an
    *   invalid response, or if the tool call limit is exceeded.
-   * @throws LiteRtLmCancellationException if the message is cancelled with [cancelProcess].
+   * @throws LiteRtLmCancellationException if the message is cancelled with [cancel].
    * @throws LiteRtLmJniException if an error occurs during the native call.
    */
   @JvmOverloads
@@ -199,7 +199,7 @@ class Conversation(
     throw toolCallLimitExceededException()
   }
 
-  /** Throws a [LiteRtLmCancellationException] if [cancelProcess] was called during the message. */
+  /** Throws a [LiteRtLmCancellationException] if [cancel] was called during the message. */
   private fun throwIfCancelRequested() {
     if (cancelRequested) throw LiteRtLmCancellationException(CANCELLED_MESSAGE)
   }
@@ -228,7 +228,7 @@ class Conversation(
    *   say how the turn ended.
    * @throws IllegalStateException if the conversation is not alive, if the native layer returns an
    *   invalid response, or if the tool call limit is exceeded.
-   * @throws LiteRtLmCancellationException if the message is cancelled with [cancelProcess].
+   * @throws LiteRtLmCancellationException if the message is cancelled with [cancel].
    * @throws LiteRtLmJniException if an error occurs during the native call.
    */
   @JvmOverloads
@@ -280,7 +280,7 @@ class Conversation(
    *   say how the turn ended.
    * @throws IllegalStateException if the conversation is not alive, if the native layer returns an
    *   invalid response, or if the tool call limit is exceeded.
-   * @throws LiteRtLmCancellationException if the message is cancelled with [cancelProcess].
+   * @throws LiteRtLmCancellationException if the message is cancelled with [cancel].
    * @throws LiteRtLmJniException if an error occurs during the native call.
    */
   @JvmOverloads
@@ -1023,7 +1023,7 @@ class Conversation(
     }
 
     /**
-     * Ends the message with a [LiteRtLmCancellationException] if [cancelProcess] was called during
+     * Ends the message with a [LiteRtLmCancellationException] if [cancel] was called during
      * it.
      *
      * @return Whether the message was cancelled.
@@ -1064,10 +1064,20 @@ class Conversation(
    * @throws IllegalStateException if the conversation is closed.
    */
   // b/450903294 is a pending feature request to roll the internal state back.
-  fun cancelProcess() {
+  fun cancel() {
     checkIsAlive()
     cancelRequested = true
     LiteRtLmJni.nativeConversationCancelProcess(handle)
+  }
+
+  /**
+   * Same as [cancel].
+   *
+   * @throws IllegalStateException if the conversation is closed.
+   */
+  @Deprecated(message = "Use cancel instead.", replaceWith = ReplaceWith("cancel()"))
+  fun cancelProcess() {
+    cancel()
   }
 
   /**
@@ -1281,7 +1291,7 @@ interface MessageCallback {
    * Called when an error occurs during the response streaming process.
    *
    * @param throwable The error that occurred. This will be a [LiteRtLmCancellationException] if the
-   *   message was cancelled with [Conversation.cancelProcess], and a [LiteRtLmJniException] for
+   *   message was cancelled with [Conversation.cancel], and a [LiteRtLmJniException] for
    *   errors of the native layer.
    */
   fun onError(throwable: Throwable)

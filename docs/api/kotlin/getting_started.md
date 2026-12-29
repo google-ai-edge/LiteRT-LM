@@ -667,7 +667,7 @@ have a status code too.
 
 Errors detected by the Kotlin API itself are `LiteRtLmIllegalStateException`s:
 `IllegalStateException`s, as before, with a status code. Using an object after
-it was closed (or a session after `cancelProcess()`), before it was initialized,
+it was closed (or a session after `cancel()`), before it was initialized,
 or while a stream is running is `FAILED_PRECONDITION`. A turn whose model calls
 tools in too many rounds is `RESOURCE_EXHAUSTED`. A full context window (KV
 cache) is `RESOURCE_EXHAUSTED` too, as in the C API; its message tells it apart
@@ -694,7 +694,7 @@ API before any LiteRT-LM operation runs.
 
 ### Cancellation
 
-`cancelProcess()` interrupts the call or stream that is running on a
+`cancel()` interrupts the call or stream that is running on a
 `Conversation` or `Session`. The interrupted call throws a
 `LiteRtLmCancellationException`, a `java.util.concurrent.CancellationException`
 whose `statusCode` is `StatusCode.CANCELLED`: `sendMessage()` and the blocking
@@ -710,7 +710,7 @@ The interrupted object can't be reused, but `close()` still works:
     tool calling rounds, e.g. while a tool runs, ends the message with
     `LiteRtLmCancellationException`; do not reuse the conversation afterwards, as
     the model's tool call is already in its history.
--   A `Session` can't be used after any `cancelProcess()`: its later calls throw
+-   A `Session` can't be used after any `cancel()`: its later calls throw
     a `LiteRtLmIllegalStateException` with `StatusCode.FAILED_PRECONDITION`.
 
 A cancel that lands right before a call starts doesn't interrupt it. Clone the
