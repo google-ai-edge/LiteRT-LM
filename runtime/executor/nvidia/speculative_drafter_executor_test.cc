@@ -1341,6 +1341,69 @@ TEST_F(SpeculativeDrafterExecutorTest,
 
 // What is forwarded to the stock executor.
 
+// A round emits all its tokens at once, the priming token of a drafter that
+// is not primed among them. Where the caller takes fewer tokens than that, the
+// step is a plain one: a response never gets a token beyond its last.
+TEST_F(SpeculativeDrafterExecutorTest, EmitsNoMoreTokensThanTheCallerTakes) {
+  ASSERT_OK(Prefill({3, 1, 4, 1, 5, 9}));
+  // A step of a response that has `budget` tokens left: the number of tokens
+  // that it emits, which are the fake LM's.
+  const auto decode = [this](int budget) {
+    ExecutorDecodeParams params = RoundParams();
+    params.SetMaxNumTokensToEmit(budget);
+    auto tokens = executor_->Decode(params);
+    EXPECT_OK(tokens);
+    if (!tokens.ok() || tokens->size() != 1) {
+      ADD_FAILURE() << "Expected the tokens of one candidate.";
+      return -1;
+    }
+    for (int token : (*tokens)[0]) {
+      EXPECT_EQ(token, FakeLmNextToken(context_))
+          << "Context size: " << context_.size();
+      context_.push_back(token);
+    }
+    return static_cast<int>((*tokens)[0].size());
+  };
+
+  // A step without a limit: the priming token, the drafts, and one more.
+  ASSERT_EQ(Decode(SpeculativeDecodingMode::kOn), 1 + num_drafts_ + 1);
+  ASSERT_TRUE(executor_->primed_for_testing());
+  // The most tokens of a round of a primed drafter.
+  const int round_tokens = num_drafts_ + 1;
+  ASSERT_GT(round_tokens, 1);
+
+  // Room for a round: a round.
+  const int64_t rounds = Stats().mtp_rounds();
+  EXPECT_EQ(decode(round_tokens), round_tokens);
+  EXPECT_EQ(Stats().mtp_rounds(), rounds + 1);
+  EXPECT_TRUE(executor_->primed_for_testing());
+  // One token less: a plain step, after which the drafter is not primed.
+  EXPECT_EQ(decode(round_tokens - 1), 1);
+  EXPECT_EQ(Stats().mtp_rounds(), rounds + 1);
+  EXPECT_FALSE(executor_->primed_for_testing());
+  // A round now emits its priming token too, and needs room for it.
+  EXPECT_EQ(decode(round_tokens), 1);
+  EXPECT_EQ(Stats().mtp_rounds(), rounds + 1);
+  EXPECT_EQ(decode(round_tokens + 1), round_tokens + 1);
+  EXPECT_EQ(Stats().mtp_rounds(), rounds + 2);
+
+  // Responses of every short length, as a session generates them: each step
+  // is told what is left, and none overshoots it.
+  for (int length = 1; length <= round_tokens + 2; ++length) {
+    int left = length;
+    while (left > 0) {
+      const int emitted = decode(left);
+      ASSERT_GE(emitted, 1);
+      ASSERT_LE(emitted, left) << "Response of " << length << " tokens.";
+      left -= emitted;
+    }
+  }
+  EXPECT_GT(Stats().mtp_rounds(), rounds + 2);
+  // The end of the context, where steps are plain too, was not what limited
+  // them.
+  EXPECT_LT(context_.size() + round_tokens + 1, kContextSize);
+}
+
 TEST_F(SpeculativeDrafterExecutorTest, ForwardsTheOtherCalls) {
   ASSERT_OK(Prefill({3, 1, 4}));
 

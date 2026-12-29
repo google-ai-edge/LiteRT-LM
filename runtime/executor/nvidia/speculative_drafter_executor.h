@@ -114,7 +114,10 @@ class SpeculativeDrafterExecutor : public LlmExecutor {
 
   absl::StatusOr<std::vector<std::vector<int>>> Decode() override;
   // Runs a speculative round or a plain step, as the mode of `decode_params`
-  // (or the mode the executor was created with) asks for.
+  // (or the mode the executor was created with) asks for. A round emits all
+  // its tokens at once, so the step is a plain one where a round could emit
+  // more tokens than the context has room for, or than
+  // `decode_params.GetMaxNumTokensToEmit()`, if set, says the caller takes.
   absl::StatusOr<std::vector<std::vector<int>>> Decode(
       const ExecutorDecodeParams& decode_params) override;
   absl::Status Decode(const ExecutorInputs& inputs,

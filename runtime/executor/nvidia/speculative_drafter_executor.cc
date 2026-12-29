@@ -623,8 +623,9 @@ SpeculativeDrafterExecutor::DecodeStep(
                             context.runtime_config().sampler_params));
   const bool primed = context.runtime_state().ran_decode && was_primed;
   // A round moves the current step by up to `max_round_tokens()` tokens, and
-  // by one more with a priming decode. Near the end of the context, decode
-  // plainly instead; such steps are not reported to the adaptive policy.
+  // by one more with a priming decode, all at once. Near the end of the
+  // context, and where the caller takes fewer tokens than that, decode plainly
+  // instead; such steps are not reported to the adaptive policy.
   if (decision.speculate) {
     if (Internals::signatures(*inner_).input_mrope_positions.has_value() ||
         Internals::prefill_signatures(*inner_)
@@ -639,7 +640,14 @@ SpeculativeDrafterExecutor::DecodeStep(
         static_cast<int>(
             Internals::executor_settings(*inner_).GetMaxNumTokens()) -
         context.runtime_state().current_step;
-    if (round_tokens > remaining_tokens) {
+    // The tokens that the caller takes before its response ends, if it said:
+    // a round that emitted more would leave tokens in the context that the
+    // caller never asked for.
+    const std::optional<int> max_num_tokens_to_emit =
+        decode_params.GetMaxNumTokensToEmit();
+    if (round_tokens > remaining_tokens ||
+        (max_num_tokens_to_emit.has_value() &&
+         round_tokens > *max_num_tokens_to_emit)) {
       decision = SpeculativeDecodingController::Decision();
     }
   }
