@@ -89,6 +89,7 @@ cc_library(
         "//runtime/executor/litert:state",
         "//runtime/executor/nvidia:speculative_drafter_kind",
         "//runtime/executor/nvidia:tensor_buffer_copier",
+        "//runtime/proto:executor_metadata_cc_proto",
         "//runtime/proto:sampler_params_cc_proto",
         "//runtime/util:litert_status_util",
     ],

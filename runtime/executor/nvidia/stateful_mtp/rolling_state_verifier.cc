@@ -64,6 +64,7 @@
 #include "runtime/executor/nvidia/speculative_drafter_kind.h"
 #include "runtime/executor/nvidia/tensor_buffer_copier.h"
 #include "runtime/executor/state_interface.h"
+#include "runtime/proto/executor_metadata.pb.h"
 #include "runtime/proto/sampler_params.pb.h"
 #include "runtime/util/status_macros.h"
 
@@ -75,6 +76,20 @@ constexpr absl::string_view kPrefillPrefix = "prefill";
 constexpr absl::string_view kVerifyPrefix = "verify";
 constexpr absl::string_view kVstepPrefix = "kv_cache_vstep";
 constexpr absl::string_view kStatePrefix = "kv_cache_";
+
+// The name prefixes of the states that are indexed by position: a row of a
+// pass writes the entry of its own position (or of its completed block) and
+// reads only entries before it, so the entries of rejected rows are never
+// read. Every other state needs per-row outputs to be rolled back.
+constexpr absl::string_view kPositionIndexedStatePrefixes[] = {
+    "kv_cache_k_",
+    "kv_cache_v_",
+    "k_cache_",
+    "v_cache_",
+    "kv_cache_idx_k_",
+    "kv_cache_idx_blk_",
+    "kv_cache_idx_block_k_",
+};
 
 // What `MtpStatsOptedIn()` has to say of a malformed LITERT_NVIDIA_MTP_STATS.
 void LogWarning(absl::string_view message) { ABSL_LOG(WARNING) << message; }
@@ -155,6 +170,44 @@ absl::StatusOr<std::pair<int, std::string>> ParseVstepOutputName(
 bool HasRingNameToken(absl::string_view name) {
   for (absl::string_view token : absl::StrSplit(name, '_')) {
     if (token == "ring") return true;
+  }
+  return false;
+}
+
+// Whether the executor metadata declares `state_name` a global key or value
+// cache, which is indexed by position.
+bool IsGlobalCacheInMetadata(const proto::ExecutorMetadata* executor_metadata,
+                             absl::string_view state_name) {
+  if (executor_metadata == nullptr) {
+    return false;
+  }
+  for (const proto::StateBuffer& state_buffer :
+       executor_metadata->llm_executor_metadata().state_buffers()) {
+    if (state_buffer.type() != proto::StateBuffer::TYPE_GLOBAL_KEY_CACHE &&
+        state_buffer.type() != proto::StateBuffer::TYPE_GLOBAL_VALUE_CACHE) {
+      continue;
+    }
+    if (state_buffer.prefill_input_name() == state_name ||
+        state_buffer.prefill_output_name() == state_name ||
+        state_buffer.decode_input_name() == state_name ||
+        state_buffer.decode_output_name() == state_name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Whether `state_name` is positively known to be indexed by position: by the
+// executor metadata, or by its name.
+bool IsPositionIndexedState(const proto::ExecutorMetadata* executor_metadata,
+                            absl::string_view state_name) {
+  if (IsGlobalCacheInMetadata(executor_metadata, state_name)) {
+    return true;
+  }
+  for (absl::string_view prefix : kPositionIndexedStatePrefixes) {
+    if (absl::StartsWith(state_name, prefix)) {
+      return true;
+    }
   }
   return false;
 }
@@ -658,7 +711,23 @@ RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
       continue;
     }
 
-    ++summary.position_indexed_states;
+    if (IsPositionIndexedState(host.executor_metadata, state_name)) {
+      ++summary.position_indexed_states;
+      continue;
+    }
+
+    // Neither per-row outputs nor a cache that is indexed by position: the
+    // rows of rejected drafts would stay in the state. Fail closed.
+    return absl::FailedPreconditionError(absl::StrCat(
+        "State tensor ", state_name, " (", state_bytes, " bytes) of signature ",
+        selected.key, " has no per-row outputs ", kVstepPrefix, "<t>_",
+        absl::StartsWith(state_name, kStatePrefix)
+            ? absl::string_view(state_name).substr(kStatePrefix.size())
+            : absl::string_view(state_name),
+        " for t in [0, ", width - 2,
+        "] and is not a cache that is indexed by position, so a verify pass "
+        "that rejects a draft could not roll it back; export the per-row "
+        "verify states, or pass --speculative_decoding=off."));
   }
 
   ABSL_LOG(INFO) << "RollingStateVerifier (" << selected.key << ", W=" << width

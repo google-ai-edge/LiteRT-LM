@@ -148,6 +148,22 @@ struct RollingStateVerifierTimingStats {
 // rolling verify states (`kv_cache_vstep<t>_<suffix>`) and/or maintains
 // micro-block position rings without step outputs.
 //
+// Every state of the signature (an input that the base model's state holds
+// and that is also an output) is one of, in this order:
+//   - rolling: it has the per-row outputs `kv_cache_vstep<t>_<suffix>` for
+//     every t in [0, W - 2], where the state is `kv_cache_<suffix>`. An
+//     incomplete set is an error.
+//   - a position ring: `ring` is a token of its name, and it is of rank 3 with
+//     a first dimension of 1.
+//   - indexed by position: the executor metadata declares it a global key or
+//     value cache, or its name starts with one of `kv_cache_k_`,
+//     `kv_cache_v_`, `k_cache_`, `v_cache_`, `kv_cache_idx_k_`,
+//     `kv_cache_idx_blk_`, `kv_cache_idx_block_k_`. The entries that rejected
+//     rows wrote are never read.
+// `Create()` fails with FailedPrecondition, naming the tensor, for a state
+// that is none of these: the verifier could not take the rows of rejected
+// drafts out of it again.
+//
 // Rolling state rollbacks go through `TensorBufferCopier` (one batched copy per
 // non-full pass). Position rings lacking step outputs are protected without
 // extra copies by `max_draft_tokens(position)`, which ensures a draft row never
