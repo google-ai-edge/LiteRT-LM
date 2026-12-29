@@ -16,12 +16,17 @@
 #define THIRD_PARTY_ODML_LITERT_LM_RUNTIME_EXECUTOR_NVIDIA_EXECUTOR_INTERNALS_H_
 
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "runtime/components/embedding_lookup/embedding_lookup_manager.h"
 #include "runtime/components/random_state.h"
 #include "runtime/executor/executor_stats.h"
@@ -38,8 +43,9 @@
 
 namespace litert::lm::nvidia {
 
-// The parts of the stock compiled model executor that the executor of a
-// speculative drafter works with, and that the stock executor keeps protected.
+// The parts of the stock compiled model executor that NVIDIA-only executors
+// (speculative drafters and continuous batching slots) work with, and that the
+// stock executor keeps protected.
 //
 // This is the one place that names protected members of
 // `LlmLiteRtCompiledModelExecutorBase`. The class is never instantiated: it
@@ -66,8 +72,20 @@ class ExecutorInternals : public LlmLiteRtCompiledModelExecutorBase {
     return *(executor.*&ExecutorInternals::state_);
   }
 
+  // Mutable handle to the KV cache state, for swapping a slot's state in and
+  // out of a shared stock executor.
+  static std::unique_ptr<StateInterface>& state_ptr(Executor& executor) {
+    return executor.*&ExecutorInternals::state_;
+  }
+
   static LlmContext& context(Executor& executor) {
     return *(executor.*&ExecutorInternals::llm_context_);
+  }
+
+  // Mutable handle to the executor's context, for swapping a slot's context in
+  // and out of a shared stock executor.
+  static std::unique_ptr<LlmContext>& context_ptr(Executor& executor) {
+    return executor.*&ExecutorInternals::llm_context_;
   }
 
   // The settings the executor runs with, e.g. with its maximum number of
@@ -154,6 +172,17 @@ class ExecutorInternals : public LlmLiteRtCompiledModelExecutorBase {
     return (executor.*&ExecutorInternals::GetTokenToDecode)(ExecutorInputs());
   }
 
+  // Whether the model uses the single-buffer KV cache parameter tensor.
+  static bool gpu_optimized_single_buffer_cache(const Executor& executor) {
+    return executor.*&ExecutorInternals::gpu_optimized_single_buffer_cache_;
+  }
+
+  // The logits activation data type observed when creating the executor.
+  static std::optional<Executor::LogitsDataType> logits_data_type(
+      const Executor& executor) {
+    return executor.*&ExecutorInternals::logits_data_type_;
+  }
+
   // Marks the pending token as processed.
   static absl::Status ConsumePendingToken(
       Executor& executor,
@@ -161,6 +190,45 @@ class ExecutorInternals : public LlmLiteRtCompiledModelExecutorBase {
     return (executor.*
             &ExecutorInternals::ConsumePendingOrAddProcessedToken)(token);
   }
+
+  // Runs `signature` once through the stock executor with `input_buffers` and
+  // `output_buffers` (including state buffers).
+  static absl::Status RunSignature(
+      Executor& executor, absl::string_view signature,
+      absl::flat_hash_map<absl::string_view, TensorBuffer>& input_buffers,
+      absl::flat_hash_map<absl::string_view, TensorBuffer>& output_buffers,
+      bool async) {
+    return (executor.*Access::kRunSignature)(signature, input_buffers,
+                                             output_buffers, async);
+  }
+
+  // Writes `unprocessed_token` (token ID or embedding) into `input_buffer`.
+  static absl::Status FillInputBufferWithToken(
+      Executor& executor,
+      const std::vector<std::shared_ptr<TokenData>>& unprocessed_token,
+      TensorBuffer& input_buffer, bool is_per_layer_embedding = false,
+      bool write_token_id = false) {
+    return (executor.*Access::kFillInputBufferWithToken)(
+        unprocessed_token, input_buffer, is_per_layer_embedding,
+        write_token_id);
+  }
+
+  // Returns the first selected prefill signature key of the compiled model.
+  static absl::StatusOr<std::string> GetPrefillSignatureKey(
+      const Executor& executor) {
+    return (executor.*Access::kGetPrefillSignatureKey)();
+  }
+
+ private:
+  // Keeps the stock member names unshadowed so the public static methods above
+  // can carry the same names as the protected methods they forward to.
+  struct Access : public Executor {
+    static constexpr auto kRunSignature = &Access::RunSignature;
+    static constexpr auto kFillInputBufferWithToken =
+        &Access::FillInputBufferWithToken;
+    static constexpr auto kGetPrefillSignatureKey =
+        &Access::GetPrefillSignatureKey;
+  };
 };
 
 }  // namespace litert::lm::nvidia

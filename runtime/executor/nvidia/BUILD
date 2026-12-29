@@ -100,9 +100,12 @@ cc_library(
     hdrs = ["executor_internals.h"],
     deps = [
         "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
         "@litert//litert/cc:litert_compiled_model",
+        "@litert//litert/cc:litert_tensor_buffer",
         "//runtime/components:random_state",
         "//runtime/components/embedding_lookup:embedding_lookup_manager",
         "//runtime/executor:executor_stats",
