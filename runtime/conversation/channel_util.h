@@ -77,6 +77,40 @@ std::optional<std::string> GetOpenChannelName(
 // The returned view points into `channel.end` and must not outlive `channel`.
 absl::string_view GetEmptyBodyChannelEnd(const Channel& channel);
 
+// Result of stripping trailing closed channel blocks from a generation prompt.
+// Both views point into the input text passed to
+// `StripTrailingClosedChannels` and must not outlive it.
+struct StrippedClosedChannels {
+  // The text remaining before the stripped trailing closed channel block(s).
+  absl::string_view prefix;
+  // Trailing ASCII whitespace that appeared after the last stripped closed
+  // channel block (e.g. "\n\n" in
+  // "<|im_start|>assistant\n<think>\n\n</think>\n\n").
+  absl::string_view trailing_whitespace;
+};
+
+// Strips one or more consecutive closed channel blocks from the end of `text`,
+// ignoring ASCII whitespace after the final block and between stripped blocks.
+// Channels with an empty `channel_name`, `start`, or `end` are ignored.
+// Returns `std::nullopt` if `text` does not end with a closed channel block.
+std::optional<StrippedClosedChannels> StripTrailingClosedChannels(
+    absl::string_view text, const std::vector<Channel>& channels);
+
+// Recovers assistant refill text when `new_string` does not start with
+// `old_string` because `old_string` ended with a generation prompt containing
+// closed channel block(s) (e.g. Gemma 4's `<|channel>thought\n<channel|>` or
+// Qwen's `<think>\n\n</think>\n\n`) that the template omitted when re-rendering
+// the completed assistant turn in `new_string`.
+//
+// `old_base_string` is the prompt rendered for the same `old_messages` with
+// `add_generation_prompt = false`. Returns the remaining assistant suffix to
+// prefill after the closed channel block already in the KV cache, or
+// `std::nullopt` if recovery does not apply (including when `new_string`
+// preserves a configured channel block at the start of the assistant turn).
+std::optional<std::string> TryGetRefillTextAfterClosedChannelPrompt(
+    absl::string_view old_string, absl::string_view old_base_string,
+    absl::string_view new_string, const std::vector<Channel>& channels);
+
 }  // namespace litert::lm
 
 #endif  // THIRD_PARTY_ODML_LITERT_LM_RUNTIME_CONVERSATION_CHANNEL_UTIL_H_

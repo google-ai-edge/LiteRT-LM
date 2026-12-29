@@ -1723,14 +1723,28 @@ absl::StatusOr<std::string> Conversation::GetPrefillTextForMessages(
   // Render the `new` string.
   ABSL_ASSIGN_OR_RETURN(std::string new_string, ApplyTemplate(new_context));
 
-  if (old_string.length() > new_string.length()) {
-    return absl::InternalError(
-        absl::StrCat("The new rendered string is shorter than the previous "
-                     "rendered string. \nold_string: ",
-                     old_string, "\nnew_string: ", new_string));
-  }
+  if (!absl::StartsWith(new_string, old_string)) {
+    if (add_generation_prompt_to_old) {
+      PromptTemplateInput old_base_context = old_context;
+      old_base_context.add_generation_prompt = false;
+      ABSL_ASSIGN_OR_RETURN(std::string old_base_string,
+                            ApplyTemplate(old_base_context));
+      if (std::optional<std::string> refill_text =
+              TryGetRefillTextAfterClosedChannelPrompt(
+                  old_string, old_base_string, new_string,
+                  config_.GetChannels());
+          refill_text.has_value()) {
+        return *std::move(refill_text);
+      }
+    }
 
-  if (new_string.substr(0, old_string.size()) != old_string) {
+    if (old_string.length() > new_string.length()) {
+      return absl::InternalError(
+          absl::StrCat("The new rendered string is shorter than the previous "
+                       "rendered string. \nold_string: ",
+                       old_string, "\nnew_string: ", new_string));
+    }
+
     return absl::InternalError(
         absl::StrCat("The new rendered string does not start with the previous "
                      "rendered string. \nold_string: ",

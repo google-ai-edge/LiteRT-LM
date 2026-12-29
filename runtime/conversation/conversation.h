@@ -891,7 +891,12 @@ class Conversation {
   //   `new_string`). Set to true when rewinding to a checkpoint taken after
   //   prefilling the user turn, because the KV cache at that checkpoint already
   //   contains the generation prompt (e.g. `<|turn>model\n`) and subtracting it
-  //   from `new_string` avoids duplicating the assistant turn header.
+  //   from `new_string` avoids duplicating the assistant turn header. If
+  //   `new_string` does not start with `old_string` because the generation
+  //   prompt appended a closed channel block omitted on completed assistant
+  //   turns (e.g. Gemma 4's `<|channel>thought\n<channel|>` or Qwen's
+  //   `<think>\n\n</think>\n\n`), stripping those trailing closed channel
+  //   block(s) recovers the remaining assistant refill text.
   absl::StatusOr<std::string> GetPrefillTextForMessages(
       absl::Span<const Message> old_messages,
       absl::Span<const Message> new_messages,
