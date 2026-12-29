@@ -14,7 +14,9 @@
 
 #include "omni/base/async_stage_scheduler.h"
 
+#include <atomic>
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -289,6 +291,139 @@ TEST(AsyncStageSchedulerTest, IntermediateStageOutOfRangeErrorIsForwarded) {
 
   EXPECT_TRUE(absl::IsOutOfRange(final_status));
   EXPECT_EQ(final_status.message(), "Intermediate stage index out of bounds");
+}
+
+TEST(AsyncStageSchedulerTest, StopWaitsForInFlightEosCallback) {
+  TestSourceStage stage1({10});
+  TestTransformStage stage2(&stage1);
+
+  ::litert::lm::ThreadPool pool("test_pool", 4);
+  ::litert::lm::ThreadPool helper_pool("helper_pool", 1);
+  absl::Notification eos_entered;
+  absl::Notification allow_callback_exit;
+  absl::Notification callback_finished;
+
+  std::vector<internal::StageBase*> stages = {&stage1, &stage2};
+  auto scheduler = std::make_unique<AsyncStageScheduler<std::string>>(
+      stages, &stage2, &pool,
+      [&](absl::StatusOr<std::string> res) -> absl::Status {
+        if (!res.ok()) {
+          eos_entered.Notify();
+          allow_callback_exit.WaitForNotification();
+          callback_finished.Notify();
+          return res.status();
+        }
+        return absl::OkStatus();
+      });
+
+  ASSERT_TRUE(scheduler->Start().ok());
+  eos_entered.WaitForNotification();
+
+  ASSERT_TRUE(helper_pool
+                  .Schedule([&allow_callback_exit]() {
+                    absl::SleepFor(absl::Milliseconds(30));
+                    allow_callback_exit.Notify();
+                  })
+                  .ok());
+
+  EXPECT_TRUE(scheduler->Stop(absl::Seconds(5)).ok());
+  EXPECT_TRUE(callback_finished.HasBeenNotified());
+  scheduler.reset();
+}
+
+class FailingAfterNotificationStage
+    : public SingleThreadedStageWithDeque<std::string> {
+ public:
+  explicit FailingAfterNotificationStage(absl::Notification* trigger)
+      : trigger_(*trigger) {}
+
+ protected:
+  bool NeedScheduleInternal() const override { return !failed_; }
+
+  absl::Status ScheduleInternal() override {
+    absl::Cleanup cleanup = [this] { SetState(State::kIdle); };
+    trigger_.WaitForNotification();
+    failed_ = true;
+    return absl::InternalError("Injected sibling failure");
+  }
+
+ private:
+  absl::Notification& trigger_;
+  bool failed_ = false;
+};
+
+TEST(AsyncStageSchedulerTest, StopWaitsForSiblingStageTaskAfterError) {
+  BlockingSourceStage blocking_stage;
+  absl::Notification sibling_started;
+  FailingAfterNotificationStage failing_stage(&sibling_started);
+
+  ::litert::lm::ThreadPool pool("test_pool", 4);
+  ::litert::lm::ThreadPool helper_pool("helper_pool", 1);
+  absl::Notification error_received;
+
+  std::vector<internal::StageBase*> stages = {&blocking_stage, &failing_stage};
+  auto scheduler = std::make_unique<AsyncStageScheduler<std::string>>(
+      stages, &failing_stage, &pool,
+      [&error_received](absl::StatusOr<std::string> res) -> absl::Status {
+        if (!res.ok()) {
+          error_received.Notify();
+          return res.status();
+        }
+        return absl::OkStatus();
+      });
+
+  ASSERT_TRUE(scheduler->Start().ok());
+  blocking_stage.WaitForTaskStarted();
+  sibling_started.Notify();
+  error_received.WaitForNotification();
+
+  ASSERT_TRUE(helper_pool
+                  .Schedule([&blocking_stage]() {
+                    absl::SleepFor(absl::Milliseconds(30));
+                    blocking_stage.AllowTaskFinish();
+                  })
+                  .ok());
+
+  EXPECT_TRUE(scheduler->Stop(absl::Seconds(5)).ok());
+  EXPECT_TRUE(blocking_stage.IsTaskFinished());
+  scheduler.reset();
+}
+
+TEST(AsyncStageSchedulerTest,
+     EosCallbackReturningOkStopsSchedulerAndAllowsSubsequentStop) {
+  TestSourceStage stage1({10, 20});
+  TestTransformStage stage2(&stage1);
+
+  ::litert::lm::ThreadPool pool("test_pool", 4);
+  std::vector<internal::StageBase*> stages = {&stage1, &stage2};
+  absl::Notification eos_seen;
+  std::atomic<int> eos_callback_count{0};
+  bool running_in_eos_callback = true;
+
+  std::unique_ptr<AsyncStageScheduler<std::string>> scheduler;
+  scheduler = std::make_unique<AsyncStageScheduler<std::string>>(
+      stages, &stage2, &pool,
+      [&scheduler, &eos_seen, &eos_callback_count, &running_in_eos_callback](
+          absl::StatusOr<std::string> res) -> absl::Status {
+        if (!res.ok()) {
+          running_in_eos_callback = scheduler->IsRunning();
+          if (eos_callback_count.fetch_add(1, std::memory_order_relaxed) == 0) {
+            eos_seen.Notify();
+          }
+          return absl::OkStatus();
+        }
+        return absl::OkStatus();
+      });
+
+  ASSERT_TRUE(scheduler->Start().ok());
+  eos_seen.WaitForNotification();
+
+  EXPECT_FALSE(running_in_eos_callback);
+  EXPECT_FALSE(scheduler->IsRunning());
+  EXPECT_TRUE(scheduler->WaitForIdleOrStopped(absl::Seconds(1)).ok());
+  EXPECT_TRUE(scheduler->Stop(absl::Seconds(1)).ok());
+  EXPECT_TRUE(scheduler->Stop(absl::Seconds(1)).ok());
+  EXPECT_EQ(eos_callback_count.load(std::memory_order_relaxed), 1);
 }
 
 }  // namespace

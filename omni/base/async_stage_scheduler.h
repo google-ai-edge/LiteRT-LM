@@ -22,6 +22,7 @@
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/functional/any_invocable.h"  // from @com_google_absl
+#include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -54,6 +55,10 @@ class AsyncStageScheduler {
         output_stage_(*output_stage),
         thread_pool_(*thread_pool),
         callback_(std::move(callback)) {}
+
+  // Stops the async scheduler if it was started, waiting for in-flight tasks
+  // to exit before destroying scheduler state.
+  ~AsyncStageScheduler() { ABSL_CHECK_OK(Stop(absl::Seconds(5))); }
 
   // Starts the async scheduler.
   // Returns absl::AlreadyExistsError if the scheduler is already running.
@@ -128,14 +133,10 @@ class AsyncStageScheduler {
       absl::MutexLock lock(mutex_);
       if (state_ == State::kRunning) {
         should_call = true;
+        state_ = State::kStopping;
+      } else if (state_ == State::kNotStarted) {
+        state_ = State::kStopped;
       }
-      // Note: Transition directly to kStopped rather than kStopping.
-      // kStopping is a transitional state reserved for an external caller in
-      // Stop() actively waiting on `!IsAnyStageRunning()`. Here, in an internal
-      // error/EOS callback triggered from worker threads, setting kStopped
-      // immediately halts the recursive scheduling loop and ensures subsequent
-      // calls to Stop() or Reset() exit cleanly without waiting on timeouts.
-      state_ = State::kStopped;
     }
     if (should_call) {
       callback_(status).IgnoreError();
