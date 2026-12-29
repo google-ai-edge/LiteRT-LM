@@ -16,6 +16,7 @@
 # desktop command line tools link these targets: nothing here is a dependency
 # of the core runtime libraries.
 
+# [Google-internal load of `cc_binary`]
 # [Google-internal load of `cc_library`]
 
 package(
@@ -598,7 +599,10 @@ cc_library(
         "//runtime/util:litert_status_util",
         "//runtime/util:litert_util",
         "//runtime/util:nvidia_dispatch_library",
-    ],
+    ] + select({
+        "@platforms//os:linux": [":continuous_batching_registration"],
+        "//conditions:default": [],
+    }),
 )
 
 cc_test(
@@ -1234,5 +1238,127 @@ cc_test(
         "//runtime/proto:sampler_params_cc_proto",
         "//runtime/util:convert_tensor_buffer",
         "//runtime/util:test_utils",
+    ],
+)
+
+cc_library(
+    name = "continuous_batching_backend",
+    srcs = ["continuous_batching_backend.cc"],
+    hdrs = ["continuous_batching_backend.h"],
+    deps = [
+        ":slot_executor",
+        ":slot_pool",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "//runtime/components:model_resources",
+        "//runtime/executor:executor_backend_registry",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/executor:llm_executor",
+        "//runtime/executor:llm_executor_settings",
+        "//runtime/proto:executor_metadata_cc_proto",
+        "//runtime/util:nvidia_dispatch_library",
+    ],
+)
+
+cc_library(
+    name = "continuous_batching_registration",
+    srcs = ["continuous_batching_registration.cc"],
+    deps = [":continuous_batching_backend"],
+    alwayslink = True,
+)
+
+cc_test(
+    name = "continuous_batching_backend_test",
+    srcs = ["continuous_batching_backend_test.cc"],
+    data = [
+        "//runtime/testdata",
+        "//runtime/testdata:checksum_fake_lm_models",
+    ],
+    tags = [
+        "noandroid",
+        "noios",
+        "nomacos",
+        "nowindows",
+    ],
+    deps = [
+        ":continuous_batching_backend",
+        ":continuous_batching_registration",
+        ":slot_pool",
+        ":slot_step_runner",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/functional:any_invocable",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_macros",
+        "@litert//litert/cc:litert_model",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "//runtime/components:model_resources",
+        "//runtime/core:engine_advanced_impl",
+        "//runtime/engine:engine_factory",
+        "//runtime/engine:engine_interface",
+        "//runtime/engine:engine_settings",
+        "//runtime/engine:io_types",
+        "//runtime/executor:executor_backend_registry",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/executor:llm_executor",
+        "//runtime/executor:llm_executor_io_types",
+        "//runtime/executor:llm_executor_settings",
+        "//runtime/executor:speculative_decoding_mode",
+        "//runtime/executor/nvidia/stateful_mtp:fake_model_test_utils",
+        "//runtime/proto:executor_metadata_cc_proto",
+        "//runtime/proto:llm_metadata_cc_proto",
+        "//runtime/util:convert_tensor_buffer",
+        "//runtime/util:scoped_file",
+        "//runtime/util:test_utils",
+    ],
+)
+
+# Linux C API shared library with NVIDIA continuous batching registration
+# linked in. Drop-in replacement for //c/internal:select_so_linux_x86_64
+# with identical SONAME (`liblitert-lm.so`) and exported `litert_lm_*` symbols.
+cc_binary(
+    name = "litert-lm",
+    additional_linker_inputs = [":litert_lm_nvidia_c_api_linux.lds"],
+    copts = ["-fvisibility=hidden"],
+    features = ["-legacy_whole_archive"],
+    linkopts = select({
+        "//conditions:default": [
+            "-Wl,--no-undefined",
+            "-Wl,--gc-sections",
+            "-Wl,-Bsymbolic",
+            "-Wl,-rpath,$$ORIGIN",
+            "-Wl,-soname=liblitert-lm.so",
+            "-Wl,--version-script=$(execpath :litert_lm_nvidia_c_api_linux.lds)",
+        ],
+    }) + select({
+        "//build_config:with_keep_symbols": [],
+        "//conditions:default": ["-Wl,--strip-all"],
+    }),
+    linkshared = 1,
+    tags = [
+        "noandroid",
+        "noios",
+        "nomacos",
+        "nowindows",
+    ],
+    target_compatible_with = select({
+        "@platforms//os:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":continuous_batching_registration",
+        "//c:engine",
     ],
 )
