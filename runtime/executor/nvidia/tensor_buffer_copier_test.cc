@@ -16,14 +16,18 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/test/matchers.h"  // from @litert
@@ -348,6 +352,154 @@ TEST(HostCopyLockModeTest, KeepsTheBytesThatAreNotOverwritten) {
 TEST(HostCopyLockModeTest, KeepsTheBytesOfABufferThatIsAlsoRead) {
   EXPECT_EQ(HostCopyLockMode(16, /*is_source=*/true, {{.begin = 0, .end = 16}}),
             TensorBuffer::LockMode::kReadWrite);
+}
+
+TEST(MtpOptInTest, IsOnForOne) { EXPECT_EQ(ParseMtpOptIn("1"), MtpOptIn::kOn); }
+
+TEST(MtpOptInTest, IsOffWhenNotSetEmptyOrZero) {
+  EXPECT_EQ(ParseMtpOptIn(nullptr), MtpOptIn::kOff);
+  EXPECT_EQ(ParseMtpOptIn(""), MtpOptIn::kOff);
+  EXPECT_EQ(ParseMtpOptIn("0"), MtpOptIn::kOff);
+}
+
+TEST(MtpOptInTest, IsMalformedForAnythingElse) {
+  for (const char* value : {"banana", "2", "-1", "01", "10", "00", "1 ", " 1",
+                            " ", "true", "on", "yes", "1\n", "0x1"}) {
+    EXPECT_EQ(ParseMtpOptIn(value), MtpOptIn::kMalformed)
+        << "'" << value << "'";
+  }
+}
+
+void SetTestEnv(const char* name, const char* value) {
+#if defined(_WIN32)
+  _putenv_s(name, value == nullptr ? "" : value);
+#else
+  if (value == nullptr) {
+    unsetenv(name);
+  } else {
+    setenv(name, value, /*overwrite=*/1);
+  }
+#endif
+}
+
+// A variable that nothing but these tests reads, set for the life of the
+// object.
+class ScopedTestVariable {
+ public:
+  static constexpr char kName[] =
+      "LITERT_NVIDIA_MTP_VARIABLE_OF_THE_COPIER_TEST";
+
+  // Null leaves the variable unset.
+  explicit ScopedTestVariable(const char* value) { SetTestEnv(kName, value); }
+  ~ScopedTestVariable() { SetTestEnv(kName, nullptr); }
+  ScopedTestVariable(const ScopedTestVariable&) = delete;
+  ScopedTestVariable& operator=(const ScopedTestVariable&) = delete;
+};
+
+// The messages that ReadMtpOptIn() handed to RecordWarning().
+std::vector<std::string>& Warnings() {
+  static auto* const warnings = new std::vector<std::string>();
+  return *warnings;
+}
+
+void RecordWarning(absl::string_view message) {
+  Warnings().emplace_back(message);
+}
+
+TEST(ReadMtpOptInTest, ReadsOneAsOnWithoutAWarning) {
+  Warnings().clear();
+  const ScopedTestVariable variable("1");
+
+  EXPECT_TRUE(ReadMtpOptIn(ScopedTestVariable::kName, &RecordWarning));
+
+  EXPECT_THAT(Warnings(), ::testing::IsEmpty());
+}
+
+TEST(ReadMtpOptInTest, ReadsNotSetEmptyAndZeroAsOffWithoutAWarning) {
+  Warnings().clear();
+  for (const char* value : {static_cast<const char*>(nullptr), "", "0"}) {
+    const ScopedTestVariable variable(value);
+
+    EXPECT_FALSE(ReadMtpOptIn(ScopedTestVariable::kName, &RecordWarning));
+  }
+
+  EXPECT_THAT(Warnings(), ::testing::IsEmpty());
+}
+
+TEST(ReadMtpOptInTest, ReadsAMalformedValueAsOffWithOneWarningThatNamesIt) {
+  Warnings().clear();
+  const ScopedTestVariable variable("banana");
+
+  EXPECT_FALSE(ReadMtpOptIn(ScopedTestVariable::kName, &RecordWarning));
+
+  EXPECT_THAT(Warnings(),
+              ElementsAre(::testing::AllOf(HasSubstr(ScopedTestVariable::kName),
+                                           HasSubstr("banana"))));
+}
+
+TEST(ReadMtpOptInTest, NeedsNobodyToWarn) {
+  const ScopedTestVariable variable("2");
+
+  EXPECT_FALSE(ReadMtpOptIn(ScopedTestVariable::kName, /*warn=*/nullptr));
+}
+
+TEST(MtpStatsOptedInTest, KeepsWhatItReadFirst) {
+  constexpr char kVariable[] = "LITERT_NVIDIA_MTP_STATS";
+  // Whatever the test runs with: the first call of the process reads it.
+  const char* initial = std::getenv(kVariable);
+  const std::optional<std::string> initial_value =
+      initial != nullptr ? std::optional<std::string>(initial) : std::nullopt;
+  const bool first = MtpStatsOptedIn(&RecordWarning);
+  EXPECT_EQ(first, ParseMtpOptIn(initial) == MtpOptIn::kOn);
+
+  // Neither the opposite value nor a malformed one changes the answer, and
+  // nothing is read, so nothing is warned of.
+  Warnings().clear();
+  SetTestEnv(kVariable, first ? "0" : "1");
+  EXPECT_EQ(MtpStatsOptedIn(&RecordWarning), first);
+  SetTestEnv(kVariable, "banana");
+  EXPECT_EQ(MtpStatsOptedIn(&RecordWarning), first);
+  EXPECT_THAT(Warnings(), ::testing::IsEmpty());
+
+  SetTestEnv(kVariable,
+             initial_value.has_value() ? initial_value->c_str() : nullptr);
+}
+
+TEST(HostTensorBufferCopierTest, DefaultOffHasNoDeferredRuns) {
+  const std::unique_ptr<TensorBufferCopier> copier =
+      CreateHostTensorBufferCopier();
+
+  EXPECT_FALSE(copier->SupportsDeferredRuns());
+  EXPECT_THAT(copier->BeginDeferred(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(copier->EndDeferred(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  // Refusing a scope leaves the copier as it was.
+  TensorBuffer src = MakeBuffer<float>({1.0f, 2.0f});
+  TensorBuffer dst = MakeBuffer<float>({-1.0f, -2.0f});
+  const std::vector<TensorBufferRegionCopy> copies = {
+      {.src = &src, .dst = &dst, .size = 2 * kFloat}};
+  ASSERT_OK(copier->Copy(copies));
+  EXPECT_THAT(Values<float>(dst), ElementsAre(1.0f, 2.0f));
+}
+
+TEST(HostTensorBufferCopierTest, DefaultOffFeedsNoTokenEmbeddings) {
+  const std::unique_ptr<TensorBufferCopier> copier =
+      CreateHostTensorBufferCopier();
+  TensorBuffer embeddings = MakeBuffer<float>({-1.0f, -2.0f, -3.0f, -4.0f});
+  TensorBuffer ids = MakeBuffer<int32_t>({7, 8});
+
+  EXPECT_FALSE(copier->CanFeedTokenEmbeddings(embeddings));
+  // A token of the host, and one of a buffer.
+  EXPECT_THAT(copier->FeedTokenEmbedding(TokenSource{.id = 7}, embeddings,
+                                         /*dst_offset=*/0),
+              StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(copier->FeedTokenEmbedding(TokenSource{.ids = &ids, .index = 1},
+                                         embeddings, /*dst_offset=*/2 * kFloat),
+              StatusIs(absl::StatusCode::kUnimplemented));
+
+  EXPECT_THAT(Values<float>(embeddings),
+              ElementsAre(-1.0f, -2.0f, -3.0f, -4.0f));
 }
 
 }  // namespace

@@ -25,6 +25,7 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "omni/base/litert_lm_runner.h"
 #include "runtime/components/model_resources.h"
 
@@ -84,11 +85,26 @@ class ModelResources {
   // Returns the shared LiteRT Environment.
   std::shared_ptr<Environment> environment() const;
 
+  // Stores a shared TensorBuffer under `key` whose lifetime is bound to this
+  // `ModelResources` (destroyed AFTER all `models_` and `lm_runners_`, and
+  // BEFORE `env_`). Useful for keeping backing allocations alive as long as
+  // long-lived `CompiledModel`s may retain non-owning offset views into them.
+  absl::Status SetSharedBuffer(absl::string_view key, TensorBuffer buffer);
+
+  // Returns a duplicated handle to the shared TensorBuffer registered under
+  // `key`, or `NotFoundError` if unset.
+  absl::StatusOr<TensorBuffer> GetSharedBuffer(absl::string_view key) const;
+
+  // Checks if a shared TensorBuffer exists under `key`.
+  bool HasSharedBuffer(absl::string_view key) const;
+
  private:
-  // Declared first so `env_` and `lm_resources_` outlive `models_` and
-  // `lm_runners_` during destruction.
+  // Declared first so `env_`, `lm_resources_`, and `shared_buffers_` outlive
+  // `models_` and `lm_runners_` during destruction (`shared_buffers_` is
+  // destroyed after `models_` and `lm_runners_`, and before `env_`).
   std::shared_ptr<Environment> absl_nullable env_;
   std::shared_ptr<lm::ModelResources> absl_nullable lm_resources_;
+  absl::flat_hash_map<std::string, TensorBuffer> shared_buffers_;
   absl::flat_hash_map<std::string, std::shared_ptr<CompiledModel>> models_;
   absl::flat_hash_map<std::string, std::shared_ptr<LiteRtLmRunner>> lm_runners_;
 };

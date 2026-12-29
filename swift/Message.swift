@@ -216,6 +216,8 @@ public struct Message {
   /// - "stop": the model finished its response, or the response reached `maxOutputTokens`.
   /// - "max_tokens": the conversation filled the engine's context window
   ///   (`EngineConfig.maxNumTokens`), which cut the response off.
+  /// - "appended": the message was prefilled into the KV cache without running decoding
+  ///   (`hasPendingMessage: true`).
   ///
   /// More values may come; treat unknown values as the end of the turn too. It's never sent back to
   /// the model.

@@ -23,6 +23,8 @@
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/ascii.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_join.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "runtime/conversation/io_types.h"
@@ -182,6 +184,139 @@ absl::string_view GetEmptyBodyChannelEnd(const Channel& channel) {
     return absl::string_view(channel.end).substr(1);
   }
   return {};
+}
+
+std::optional<StrippedClosedChannels> StripTrailingClosedChannels(
+    absl::string_view text, const std::vector<Channel>& channels) {
+  absl::string_view remaining = text;
+  absl::string_view trailing_whitespace;
+  bool stripped_any = false;
+
+  while (true) {
+    size_t best_start = absl::string_view::npos;
+    size_t best_end = absl::string_view::npos;
+    size_t best_start_len = 0;
+
+    for (const auto& channel : channels) {
+      if (channel.channel_name.empty() || channel.start.empty() ||
+          channel.end.empty()) {
+        continue;
+      }
+
+      // Scan left-to-right matching `ExtractChannelContent` semantics so
+      // overlapping/identical delimiters and whitespace-only end delimiters are
+      // parsed consistently.
+      absl::string_view empty_body_end = GetEmptyBodyChannelEnd(channel);
+      size_t pos = 0;
+      size_t last_start = absl::string_view::npos;
+      size_t last_end = absl::string_view::npos;
+      while (pos < remaining.size()) {
+        size_t start = remaining.find(channel.start, pos);
+        if (start == absl::string_view::npos) {
+          break;
+        }
+        size_t body_start = start + channel.start.size();
+        if (!empty_body_end.empty() &&
+            absl::StartsWith(remaining.substr(body_start), empty_body_end)) {
+          last_start = start;
+          last_end = body_start + empty_body_end.size();
+          pos = last_end;
+          continue;
+        }
+        size_t end = remaining.find(channel.end, body_start);
+        if (end == absl::string_view::npos) {
+          // An unclosed start tag leaves this channel open at the end.
+          last_start = absl::string_view::npos;
+          break;
+        }
+        last_start = start;
+        last_end = end + channel.end.size();
+        pos = last_end;
+      }
+
+      if (last_start != absl::string_view::npos &&
+          absl::StripLeadingAsciiWhitespace(remaining.substr(last_end))
+              .empty()) {
+        // Select the rightmost trailing closed channel (breaking ties by
+        // longest start delimiter) so shared end delimiters do not let an
+        // earlier unclosed channel swallow a later closed channel.
+        if (best_start == absl::string_view::npos || last_start > best_start ||
+            (last_start == best_start &&
+             channel.start.size() > best_start_len)) {
+          best_start = last_start;
+          best_end = last_end;
+          best_start_len = channel.start.size();
+        }
+      }
+    }
+
+    if (best_start == absl::string_view::npos) {
+      break;
+    }
+
+    if (!stripped_any) {
+      trailing_whitespace = remaining.substr(best_end);
+    }
+    remaining = remaining.substr(0, best_start);
+    stripped_any = true;
+  }
+
+  if (!stripped_any) {
+    return std::nullopt;
+  }
+  return StrippedClosedChannels{
+      .prefix = remaining,
+      .trailing_whitespace = trailing_whitespace,
+  };
+}
+
+std::optional<std::string> TryGetRefillTextAfterClosedChannelPrompt(
+    absl::string_view old_string, absl::string_view old_base_string,
+    absl::string_view new_string, const std::vector<Channel>& channels) {
+  if (!absl::StartsWith(old_string, old_base_string) ||
+      !absl::StartsWith(new_string, old_base_string)) {
+    return std::nullopt;
+  }
+
+  absl::string_view gen_prompt = old_string.substr(old_base_string.size());
+  auto stripped = StripTrailingClosedChannels(gen_prompt, channels);
+  if (!stripped.has_value()) {
+    return std::nullopt;
+  }
+
+  absl::string_view new_suffix = new_string.substr(old_base_string.size());
+  if (!absl::StartsWith(new_suffix, stripped->prefix)) {
+    return std::nullopt;
+  }
+
+  absl::string_view refill_text = new_suffix.substr(stripped->prefix.size());
+  // Stripping `trailing_whitespace` is intentionally best-effort: when the
+  // template emitted separator whitespace after a closed empty channel block on
+  // `add_generation_prompt=true` (e.g., Qwen's `<think>\n\n</think>\n\n`),
+  // stripping a matching prefix avoids duplicating that whitespace in the KV
+  // cache, while still recovering if the re-rendered turn omitted the separator
+  // whitespace rather than failing the turn.
+  if (!stripped->trailing_whitespace.empty() &&
+      absl::StartsWith(refill_text, stripped->trailing_whitespace)) {
+    refill_text.remove_prefix(stripped->trailing_whitespace.size());
+  }
+
+  // Only recover when the template omitted the channel block from the
+  // re-rendered assistant turn. If `refill_text` starts with a configured
+  // channel block (e.g., a template re-rendering `reasoning_content` via
+  // `preserve_thinking=true`), appending it after the closed channel already in
+  // the KV cache would duplicate channel blocks, so return `std::nullopt`.
+  absl::string_view trimmed_refill_text =
+      absl::StripLeadingAsciiWhitespace(refill_text);
+  for (const auto& channel : channels) {
+    if (!channel.channel_name.empty() && !channel.start.empty() &&
+        (absl::StartsWith(refill_text, channel.start) ||
+         absl::StartsWith(trimmed_refill_text, channel.start))) {
+      return std::nullopt;
+    }
+  }
+
+  return std::string(refill_text);
 }
 
 }  // namespace litert::lm

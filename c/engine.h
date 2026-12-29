@@ -112,8 +112,12 @@ LiteRtLmStatusCode litert_lm_get_api_version(int* out_major, int* out_minor,
 //   `litert_lm_conversation_cancel_process`. Hand any other such work off to
 //   another thread.
 // * After `litert_lm_session_cancel_process` or
-//   `litert_lm_conversation_cancel_process`, the session or conversation MUST
-//   NOT be reused; only delete it.
+//   `litert_lm_conversation_cancel_process` interrupts work, the session or
+//   conversation MUST NOT be reused; only delete it. The interrupted call
+//   returns (or, for a stream, ends with) kLiteRtLmStatusCancelled, and every
+//   later call that runs or changes it (including cloning it) returns
+//   kLiteRtLmStatusFailedPrecondition. A cancellation while nothing is running
+//   does nothing.
 // * The last error is thread-local (see error_reporter.h): read it on the
 //   thread that received the failing status code. Errors that occur after a
 //   stream has started are reported through its chunks instead (see
@@ -1425,9 +1429,12 @@ void litert_lm_session_delete(LiteRtLmSession* session);
 //   caller; release with `litert_lm_session_delete`. Set to NULL on failure.
 // @return kLiteRtLmStatusOk on success, or another LiteRtLmStatusCode on
 //   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if `session`
-//   or `out_session` is NULL.
+//   or `out_session` is NULL; kLiteRtLmStatusFailedPrecondition if
+//   `litert_lm_session_cancel_process` interrupted work of `session`.
 //
 // Added in version 1.0.0.
+// Changed in version 1.2.0: returns kLiteRtLmStatusFailedPrecondition if
+// `litert_lm_session_cancel_process` interrupted work of `session`.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_session_clone(LiteRtLmSession* session,
                                            LiteRtLmSession** out_session);
@@ -1435,9 +1442,28 @@ LiteRtLmStatusCode litert_lm_session_clone(LiteRtLmSession* session,
 // Cancels the current processing in the session.
 //
 // This function only requests cancellation and does not wait for it: the
-// stream callback can still run after this function returns. The session MUST
-// NOT be reused afterwards; only delete it. See "Threading model" at the top of
-// this file.
+// stream callback can still run after this function returns. It may be called
+// from the stream callback while handling a chunk that is not final, and
+// calling it again doesn't change the result. If it interrupts work, the
+// session MUST NOT be reused afterwards; only delete it. See "Threading model"
+// at the top of this file.
+//
+// If nothing is running in the session, this function does nothing and the
+// session stays usable. This includes a cancellation that lands just before a
+// call starts: that call then runs to the end.
+//
+// A blocking call that the cancellation interrupts
+// (`litert_lm_session_run_prefill`, `litert_lm_session_run_decode`,
+// `litert_lm_session_generate_content`, `litert_lm_session_run_text_scoring`)
+// returns kLiteRtLmStatusCancelled without partial output, and a stream that
+// it interrupts ends with a final chunk whose status code is
+// kLiteRtLmStatusCancelled. The session is then cancelled: every later call
+// that runs or changes it (prefill, decode, generate, scoring, clone,
+// checkpoint and rewind functions) returns kLiteRtLmStatusFailedPrecondition.
+// A blocking call that fails because waiting for it timed out also leaves the
+// session cancelled. `litert_lm_session_delete` still works. To try again,
+// clone the session before running the call that may be cancelled, or create a
+// new one.
 //
 // @param session The session to cancel processing on.
 // @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
@@ -1445,6 +1471,10 @@ LiteRtLmStatusCode litert_lm_session_clone(LiteRtLmSession* session,
 //
 // Added in version 0.1.0.
 // Changed in version 1.0.0: returns a status code instead of void.
+// Changed in version 1.2.0: an interrupted blocking call returns
+// kLiteRtLmStatusCancelled instead of kLiteRtLmStatusOk with partial output,
+// and later calls return kLiteRtLmStatusFailedPrecondition. A cancellation
+// while nothing is running still does nothing.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_session_cancel_process(LiteRtLmSession* session);
 
@@ -1454,11 +1484,14 @@ LiteRtLmStatusCode litert_lm_session_cancel_process(LiteRtLmSession* session);
 // @param label Label for the checkpoint.
 // @return kLiteRtLmStatusOk on success, or another LiteRtLmStatusCode on
 //   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if `session`
-//   or `label` is NULL.
+//   or `label` is NULL; kLiteRtLmStatusFailedPrecondition if `session` was
+//   cancelled (see `litert_lm_session_cancel_process`).
 //
 // Added in version 0.1.0.
 // Changed in version 1.0.0: failures return a canonical LiteRtLmStatusCode
 // instead of -1.
+// Changed in version 1.2.0: returns kLiteRtLmStatusFailedPrecondition once
+// `session` was cancelled.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_session_save_checkpoint(LiteRtLmSession* session,
                                                      const char* label);
@@ -1469,12 +1502,15 @@ LiteRtLmStatusCode litert_lm_session_save_checkpoint(LiteRtLmSession* session,
 // @param label Label of the checkpoint to rewind to.
 // @return kLiteRtLmStatusOk on success, or another LiteRtLmStatusCode on
 //   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if `session`
-//   or `label` is NULL; otherwise the runtime error (e.g. if no checkpoint with
-//   `label` exists).
+//   or `label` is NULL; kLiteRtLmStatusFailedPrecondition if `session` was
+//   cancelled (see `litert_lm_session_cancel_process`); otherwise the runtime
+//   error (e.g. if no checkpoint with `label` exists).
 //
 // Added in version 0.1.0.
 // Changed in version 1.0.0: failures return a canonical LiteRtLmStatusCode
 // instead of -1.
+// Changed in version 1.2.0: returns kLiteRtLmStatusFailedPrecondition once
+// `session` was cancelled.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_session_rewind_to_checkpoint(
     LiteRtLmSession* session, const char* label);
@@ -1485,11 +1521,15 @@ LiteRtLmStatusCode litert_lm_session_rewind_to_checkpoint(
 // @param step The step number to rewind to.
 // @return kLiteRtLmStatusOk on success, or another LiteRtLmStatusCode on
 //   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if `session`
-//   is NULL; otherwise the runtime error (e.g. if `step` is invalid).
+//   is NULL; kLiteRtLmStatusFailedPrecondition if `session` was cancelled (see
+//   `litert_lm_session_cancel_process`); otherwise the runtime error (e.g. if
+//   `step` is invalid).
 //
 // Added in version 0.1.0.
 // Changed in version 1.0.0: failures return a canonical LiteRtLmStatusCode
 // instead of -1.
+// Changed in version 1.2.0: returns kLiteRtLmStatusFailedPrecondition once
+// `session` was cancelled.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_session_rewind_to_step(LiteRtLmSession* session,
                                                     int step);
@@ -1504,11 +1544,16 @@ LiteRtLmStatusCode litert_lm_session_rewind_to_step(LiteRtLmSession* session,
 // @param num_inputs The number of InputData structs in the array.
 // @return kLiteRtLmStatusOk on success, or another LiteRtLmStatusCode on
 //   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if `session`
-//   or `inputs` is NULL or `num_inputs` is 0.
+//   or `inputs` is NULL or `num_inputs` is 0; kLiteRtLmStatusCancelled if
+//   `litert_lm_session_cancel_process` interrupts the prefill;
+//   kLiteRtLmStatusFailedPrecondition if `session` was cancelled before.
 //
 // Added in version 0.1.0.
 // Changed in version 1.0.0: failures return a canonical LiteRtLmStatusCode
 // instead of -1.
+// Changed in version 1.2.0: returns kLiteRtLmStatusCancelled instead of
+// kLiteRtLmStatusOk when cancelled, and kLiteRtLmStatusFailedPrecondition
+// once `session` was cancelled.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_session_run_prefill(
     LiteRtLmSession* session, const LiteRtLmInputData* const* inputs,
@@ -1524,11 +1569,17 @@ LiteRtLmStatusCode litert_lm_session_run_prefill(
 //   caller; release with `litert_lm_responses_delete`. Set to NULL on failure.
 // @return kLiteRtLmStatusOk on success, or another LiteRtLmStatusCode on
 //   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if
-//   `session` or `out_responses` is NULL; otherwise the runtime error.
+//   `session` or `out_responses` is NULL; kLiteRtLmStatusCancelled, with no
+//   responses, if `litert_lm_session_cancel_process` interrupts the decode;
+//   kLiteRtLmStatusFailedPrecondition if `session` was cancelled before;
+//   otherwise the runtime error.
 //
 // Added in version 0.1.0.
 // Changed in version 1.0.0: returns a status code; the result is returned
 // through out_responses.
+// Changed in version 1.2.0: returns kLiteRtLmStatusCancelled instead of
+// kLiteRtLmStatusOk with the partial output when cancelled, and
+// kLiteRtLmStatusFailedPrecondition once `session` was cancelled.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_session_run_decode(
     LiteRtLmSession* session, LiteRtLmResponses** out_responses);
@@ -1557,13 +1608,19 @@ LiteRtLmStatusCode litert_lm_session_run_decode(
 //   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if
 //   `session`, `target_text` or `out_responses` is NULL, `num_targets` is 0,
 //   or `num_targets` is greater than 1 and a target text is not a single
-//   token; otherwise the runtime error.
+//   token; kLiteRtLmStatusCancelled, with no responses, if
+//   `litert_lm_session_cancel_process` interrupts the scoring;
+//   kLiteRtLmStatusFailedPrecondition if `session` was cancelled before;
+//   otherwise the runtime error.
 //
 // Added in version 0.1.0.
 // Changed in version 1.0.0: returns a status code; the result is returned
 // through out_responses.
 // Changed in version 1.1.0: accepts several target texts when each one is a
 // single token; previously only one target text was accepted.
+// Changed in version 1.2.0: returns kLiteRtLmStatusCancelled instead of
+// kLiteRtLmStatusOk when cancelled, and kLiteRtLmStatusFailedPrecondition
+// once `session` was cancelled.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_session_run_text_scoring(
     LiteRtLmSession* session, const char** target_text, size_t num_targets,
@@ -1580,12 +1637,18 @@ LiteRtLmStatusCode litert_lm_session_run_text_scoring(
 //   caller; release with `litert_lm_responses_delete`. Set to NULL on failure.
 // @return kLiteRtLmStatusOk on success, or another LiteRtLmStatusCode on
 //   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if
-//   `session` or `out_responses` is NULL; otherwise the code of the error
-//   encountered while copying the inputs or generating content.
+//   `session` or `out_responses` is NULL; kLiteRtLmStatusCancelled, with no
+//   responses, if `litert_lm_session_cancel_process` interrupts the
+//   generation; kLiteRtLmStatusFailedPrecondition if `session` was cancelled
+//   before; otherwise the code of the error encountered while copying the
+//   inputs or generating content.
 //
 // Added in version 0.1.0.
 // Changed in version 1.0.0: returns a status code; the result is returned
 // through out_responses.
+// Changed in version 1.2.0: returns kLiteRtLmStatusCancelled instead of
+// kLiteRtLmStatusOk with the partial output when cancelled, and
+// kLiteRtLmStatusFailedPrecondition once `session` was cancelled.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_session_generate_content(
     LiteRtLmSession* session, const LiteRtLmInputData* const* inputs,
@@ -2106,13 +2169,18 @@ typedef void (*LiteRtLmStreamCallback)(void* callback_data,
 // callback.
 // @return kLiteRtLmStatusOk on success, or another LiteRtLmStatusCode on
 //   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if `session`
-//   or `callback` is NULL; otherwise the code of the error that prevented the
-//   stream from starting. Errors that occur after the stream has started are
-//   reported through the callback.
+//   or `callback` is NULL; kLiteRtLmStatusFailedPrecondition if
+//   `litert_lm_session_cancel_process` interrupted work of `session`;
+//   otherwise the code of the error that prevented the stream from starting.
+//   Errors that occur after the stream has started are reported through the
+//   callback; a stream that `litert_lm_session_cancel_process` interrupts ends
+//   with a final chunk whose status code is kLiteRtLmStatusCancelled.
 //
 // Added in version 0.1.0.
 // Changed in version 1.0.0: failures return a canonical LiteRtLmStatusCode
 // instead of -1.
+// Changed in version 1.2.0: returns kLiteRtLmStatusFailedPrecondition once
+// `session` was cancelled.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_session_run_decode_async(
     LiteRtLmSession* session, LiteRtLmStreamCallback callback,
@@ -2133,13 +2201,18 @@ LiteRtLmStatusCode litert_lm_session_run_decode_async(
 // callback.
 // @return kLiteRtLmStatusOk on success, or another LiteRtLmStatusCode on
 //   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if `session`
-//   or `callback` is NULL; otherwise the code of the error that prevented the
-//   stream from starting. Errors that occur after the stream has started are
-//   reported through the callback.
+//   or `callback` is NULL; kLiteRtLmStatusFailedPrecondition if
+//   `litert_lm_session_cancel_process` interrupted work of `session`;
+//   otherwise the code of the error that prevented the stream from starting.
+//   Errors that occur after the stream has started are reported through the
+//   callback; a stream that `litert_lm_session_cancel_process` interrupts ends
+//   with a final chunk whose status code is kLiteRtLmStatusCancelled.
 //
 // Added in version 0.1.0.
 // Changed in version 1.0.0: failures return a canonical LiteRtLmStatusCode
 // instead of -1.
+// Changed in version 1.2.0: returns kLiteRtLmStatusFailedPrecondition once
+// `session` was cancelled.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_session_generate_content_stream(
     LiteRtLmSession* session, const LiteRtLmInputData* const* inputs,

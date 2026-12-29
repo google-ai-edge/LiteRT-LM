@@ -227,7 +227,7 @@ absl::StatusOr<std::vector<InputData>> ProcessMultimodalPrompt(
           continue;
         }
         ABSL_ASSIGN_OR_RETURN(std::unique_ptr<MemoryMappedFile> mmap_file,
-                              LoadItemData(item));
+                              LoadItemData(item, options.file_path_access));
         if (item["type"] == "image") {
           image_files.push_back(std::move(mmap_file));
         } else if (item["type"] == "audio") {
@@ -394,6 +394,7 @@ absl::StatusOr<std::vector<InputData>> ProcessMultimodalPrompt(
           .base_image_params = *options.image_params,
           .visual_token_budget = options.visual_token_budget,
           .dry_run = options.dry_run,
+          .file_path_access = options.file_path_access,
       };
       ABSL_ASSIGN_OR_RETURN(
           std::vector<InputData> video_inputs,
@@ -437,13 +438,15 @@ absl::StatusOr<std::vector<InputData>> ProcessMultimodalPrompt(
     AudioPreprocessor* audio_preprocessor,
     const MultimodalPromptProcessingConfig& config,
     std::optional<ImagePreprocessParameter> image_params,
-    std::optional<int> visual_token_budget, bool dry_run) {
+    std::optional<int> visual_token_budget, bool dry_run,
+    FilePathAccess file_path_access) {
   return ProcessMultimodalPrompt(rendered_template_prompt, messages,
                                  image_preprocessor, audio_preprocessor, config,
                                  MultimodalPromptProcessingOptions{
                                      .image_params = std::move(image_params),
                                      .visual_token_budget = visual_token_budget,
                                      .dry_run = dry_run,
+                                     .file_path_access = file_path_access,
                                  });
 }
 
@@ -519,7 +522,8 @@ absl::StatusOr<std::vector<VideoFrame>> LoadVideoFrames(
 absl::StatusOr<std::vector<InputImage>> PreprocessVideoFrames(
     ImagePreprocessor& image_preprocessor,
     const std::vector<VideoFrame>& frames,
-    const ImagePreprocessParameter& parameter) {
+    const ImagePreprocessParameter& parameter,
+    FilePathAccess file_path_access) {
   std::optional<ImageSize> video_size;
   // Reused across frames so that only one decoded frame is resident at a time
   // and buffers are allocated once per video, not once per frame.
@@ -557,7 +561,7 @@ absl::StatusOr<std::vector<InputImage>> PreprocessVideoFrames(
       // Encoded frames are preprocessed straight from the loaded (memory
       // mapped or base64 decoded) bytes, without copying them.
       ABSL_ASSIGN_OR_RETURN(std::unique_ptr<MemoryMappedFile> bytes,
-                            LoadMediaBytes(*frame.item));
+                            LoadMediaBytes(*frame.item, file_path_access));
       const InputImage encoded(absl::string_view(
           static_cast<const char*>(bytes->data()), bytes->length()));
       ABSL_ASSIGN_OR_RETURN(
