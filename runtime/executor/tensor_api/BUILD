@@ -39,6 +39,12 @@ _NOT_WINDOWS = select({
     "//conditions:default": [],
 })
 
+config_setting(
+    name = "windows_litert_runtime_link_mode_dynamic",
+    constraint_values = ["@platforms//os:windows"],
+    values = {"define": "litert_runtime_link_mode=dynamic"},
+)
+
 # TAP requests affected targets explicitly, so incompatible targets must also be
 # filtered out of the buildable units of other platforms via tags.
 _TEST_TAGS = [
@@ -61,6 +67,10 @@ cc_library(
         "tensor_api_llm_executor.h",
         "tensor_api_model_resources.h",
     ],
+    # Keep OSS excluded on Windows until
+    # `@litert//tensor/examples/utils:safetensor_loader` gates `@perfetto`
+    # (whose v53.0 `bazel/rules.bzl` passes
+    # `-Wno-pragma-system-header-outside-header`, rejected by MSVC `cl.exe`).
     tags = ["nowindows"],
     target_compatible_with = _NOT_WINDOWS,
     deps = [
