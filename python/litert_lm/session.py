@@ -17,10 +17,11 @@ from __future__ import annotations
 
 import collections.abc
 import ctypes
-import queue
+import functools
+from typing import Any
 
+from . import _lifecycle
 from . import interfaces
-from ._ffi import call_checked
 from ._ffi import check_status
 from ._ffi import create_checked
 from ._ffi import get_checked
@@ -32,30 +33,55 @@ from ._ffi import StatusCode
 from ._ffi import STREAM_CALLBACK_TYPE
 
 
-class Session(interfaces.AbstractSession):
+def _read_stream_chunk(
+    lib: Any, chunk_ptr: Any
+) -> tuple[Exception | str, bool]:
+  """Reads a chunk of `litert_lm_session_run_decode_async`.
+
+  Args:
+    lib: The loaded C library.
+    chunk_ptr: The chunk, only valid during the stream callback.
+
+  Returns:
+    The error or the text of the chunk, and whether it is the final chunk.
+    Errors are always final.
+  """
+  is_final = False
+  try:
+    error = read_stream_chunk_error(lib, chunk_ptr, get_fn=get_checked)
+    if error is not None:
+      return error, True
+    is_final = bool(
+        get_checked(
+            lib, "litert_lm_stream_chunk_is_final", ctypes.c_bool, chunk_ptr
+        )
+    )
+    chunk = get_checked(
+        lib, "litert_lm_stream_chunk_get_text", ctypes.c_char_p, chunk_ptr
+    )
+    return chunk.decode("utf-8") if chunk else "", is_final
+  except Exception as e:  # pylint: disable=broad-exception-caught
+    return e, is_final
+
+
+class Session(interfaces.AbstractSession, _lifecycle.NativeObject):
   """Session wrapper for the LiteRT-LM C API."""
+
+  _kind = "Session"
+  _cancel_fn_name = "litert_lm_session_cancel_process"
+  _delete_fn_name = "litert_lm_session_delete"
 
   def __init__(self, lib, session_ptr, engine=None):
     super().__init__()
-    self._lib = lib
-    self._ptr = session_ptr
-    self._engine = engine  # Keep engine alive
-    # Keep the active ctypes callback alive to prevent SIGSEGV if the C++ thread
-    # calls it after the local variable is garbage collected during
-    # cancellation.
-    self._current_callback = None
+    self._init_native_object(lib, session_ptr, engine)
 
   def close(self):
-    """Deletes the native session. Calling it again has no effect."""
-    if hasattr(self, "_ptr") and self._ptr and self._lib:
-      try:
-        self._lib.litert_lm_session_delete(self._ptr)
-      except Exception:  # pylint: disable=broad-exception-caught
-        pass
-      self._ptr = None
+    """Deletes the native session. Calling it again has no effect.
 
-  def __del__(self):
-    self.close()
+    If a `run_decode_stream` stream is running, it cancels it, and the native
+    session is deleted when the stream ends.
+    """
+    self._close()
 
   def __enter__(self) -> Session:
     return self
@@ -116,55 +142,39 @@ class Session(interfaces.AbstractSession):
     )
     return self._wrap_responses(resp_ptr)
 
-  def run_decode_stream(self) -> collections.abc.Iterator[interfaces.Responses]:
+  def run_decode_stream(
+      self,
+  ) -> collections.abc.Generator[interfaces.Responses, None, None]:
     self._check_open()
-    q = queue.Queue()
-
-    def callback(unused_data, chunk_ptr):
-      # Runs on a C++ thread: report failures through the queue, not by raising.
-      try:
-        error = read_stream_chunk_error(
-            self._lib, chunk_ptr, get_fn=get_checked
-        )
-        if error is not None:
-          q.put(error)
-        else:
-          chunk = get_checked(
-              self._lib,
-              "litert_lm_stream_chunk_get_text",
-              ctypes.c_char_p,
-              chunk_ptr,
-          )
-          is_final = get_checked(
-              self._lib,
-              "litert_lm_stream_chunk_is_final",
-              ctypes.c_bool,
-              chunk_ptr,
-          )
-          q.put((chunk.decode("utf-8") if chunk else "", is_final))
-      except Exception as e:  # pylint: disable=broad-exception-caught
-        q.put(e)
-
-    c_callback = STREAM_CALLBACK_TYPE(callback)
-    self._current_callback = c_callback
-    res = self._lib.litert_lm_session_run_decode_async(
-        self._ptr, c_callback, None
+    stream = self._start_stream(
+        functools.partial(_read_stream_chunk, self._lib),
+        STREAM_CALLBACK_TYPE,
+        self._start_native_decode_stream,
     )
-    check_status(self._lib, "litert_lm_session_run_decode_async", res)
 
-    while True:
-      item = q.get()
-      if isinstance(item, Exception):
-        # A full context window ends the stream like its end. Other errors,
-        # including CANCELLED after `cancel_process()`, are raised.
-        if is_context_limit_error(item):
+    got_final_chunk = False
+    try:
+      while True:
+        item, got_final_chunk = stream.queue.get()
+        if isinstance(item, Exception):
+          # A full context window ends the stream like its end. Other errors,
+          # including CANCELLED after `cancel_process()`, are raised.
+          if is_context_limit_error(item):
+            break
+          raise item
+        if item:
+          yield interfaces.Responses(texts=[item], scores=[], token_lengths=[])
+        if got_final_chunk:
           break
-        raise item
-      chunk, is_final = item
-      if chunk:
-        yield interfaces.Responses(texts=[chunk], scores=[], token_lengths=[])
-      if is_final:
-        break
+    finally:
+      if not got_final_chunk:
+        # The iteration stopped early (e.g. the caller closed the iterator) or
+        # failed: stop the native work, silently.
+        self._stop_stream_early(stream)
+
+  def _start_native_decode_stream(self, ptr: Any, c_callback: Any) -> None:
+    res = self._lib.litert_lm_session_run_decode_async(ptr, c_callback, None)
+    check_status(self._lib, "litert_lm_session_run_decode_async", res)
 
   def run_text_scoring(
       self, target_text: list[str], store_token_lengths: bool = False
@@ -285,8 +295,7 @@ class Session(interfaces.AbstractSession):
       self._lib.litert_lm_benchmark_info_delete(info_ptr)
 
   def cancel(self) -> None:
-    if self._ptr:
-      call_checked(self._lib, "litert_lm_session_cancel_process", self._ptr)
+    self._cancel_process()
 
   def get_debug_artifacts(self) -> interfaces.DebugArtifacts | None:
     """See base class."""

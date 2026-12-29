@@ -866,6 +866,9 @@ class AbstractConversation(abc.ABC):
         automatic tool calling, only the last tool-call round yields one. A
         cancelled or failed turn has no such element. Conversations that can't
         tell how a turn ended (e.g. ADB conversations) don't yield it either.
+        Closing the iterator before its end (e.g. with `close()`, or when it is
+        garbage collected after a `break`) cancels the turn like
+        `cancel_process`, silently, so the conversation can't be used anymore.
 
     Raises:
         LiteRtLmError: While iterating, if the turn fails, with its status code:
@@ -964,15 +967,17 @@ class AbstractConversation(abc.ABC):
   def cancel(self) -> None:
     """Cancels the current inference process.
 
-    The interrupted call or stream (`send_message`, or iterating
-    `send_message_stream`) raises a `LiteRtLmError` with `CANCELLED`, and
-    later calls on this conversation raise one with `FAILED_PRECONDITION`;
-    `close()` still works. Clone the conversation before a call you may cancel
-    to keep its state. A cancel while nothing runs does nothing.
+    It can be called from another thread while `send_message` runs, or while
+    iterating `send_message_stream`. The interrupted call or stream raises a
+    `LiteRtLmError` with `CANCELLED`, and later mutating calls on this
+    conversation raise one with `FAILED_PRECONDITION`; read-only getters and
+    `close()` still work. Clone the conversation before a call you may cancel
+    to keep its state. A cancel while nothing runs, or on a closed
+    conversation, does nothing.
 
     With automatic tool calling, a cancel while the tools run (between native
-    rounds) also makes the turn raise `CANCELLED`, but leaves the conversation
-    usable, as nothing native was interrupted.
+    rounds) also makes the turn raise `CANCELLED`, leaving the conversation
+    usable since nothing native was interrupted.
     """
     if type(self).cancel_process is not AbstractConversation.cancel_process:
       self.cancel_process()
@@ -1263,6 +1268,9 @@ class AbstractSession(abc.ABC):
 
     Returns:
         An iterator yielding chunks of the generated response (Responses).
+        Closing the iterator before its end (e.g. with `close()`, or when it is
+        garbage collected after a `break`) cancels the decoding like
+        `cancel_process`, silently, so the session can't be used anymore.
 
     Raises:
         LiteRtLmError: While iterating, if decoding fails, with its status code:
@@ -1311,11 +1319,12 @@ class AbstractSession(abc.ABC):
   def cancel(self) -> None:
     """Cancels the ongoing inference process.
 
-    The interrupted call or stream (e.g. `run_decode`, or iterating
-    `run_decode_stream`) raises a `LiteRtLmError` with `CANCELLED`, and later
-    calls on this session raise one with `FAILED_PRECONDITION`; `close()`
-    still works. Clone the session before a call you may cancel to keep its
-    state. A cancel while nothing runs does nothing.
+    It can be called from another thread while a blocking call runs, or while
+    iterating `run_decode_stream`. The interrupted call or stream raises a
+    `LiteRtLmError` with `CANCELLED`, and later mutating calls on this session
+    raise one with `FAILED_PRECONDITION`; read-only getters and `close()` still
+    work. Clone the session before a call you may cancel to keep its state. A
+    cancel while nothing runs, or on a closed session, does nothing.
     """
     if type(self).cancel_process is not AbstractSession.cancel_process:
       self.cancel_process()

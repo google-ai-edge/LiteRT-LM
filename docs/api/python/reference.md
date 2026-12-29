@@ -832,15 +832,17 @@ The number of tokens in the KV Cache (prefill + decode).
 
 Cancels the current inference process.
 
-The interrupted call or stream (`send_message`, or iterating
-`send_message_stream`) raises a `LiteRtLmError` with `CANCELLED`, and
-later calls on this conversation raise one with `FAILED_PRECONDITION`;
-`close()` still works. Clone the conversation before a call you may cancel
-to keep its state. A cancel while nothing runs does nothing.
+It can be called from another thread while `send_message` runs, or while
+iterating `send_message_stream`. The interrupted call or stream raises a
+`LiteRtLmError` with `CANCELLED`, and later mutating calls on this
+conversation raise one with `FAILED_PRECONDITION`; read-only getters and
+`close()` still work. Clone the conversation before a call you may cancel
+to keep its state. A cancel while nothing runs, or on a closed
+conversation, does nothing.
 
 With automatic tool calling, a cancel while the tools run (between native
-rounds) also makes the turn raise `CANCELLED`, but leaves the conversation
-usable, as nothing native was interrupted.
+rounds) also makes the turn raise `CANCELLED`, leaving the conversation
+usable since nothing native was interrupted.
 
 <h4 id="litert_lm.AbstractConversation.cancel_process"><code>cancel_process</code></h4>
 
@@ -1389,6 +1391,9 @@ turn ends, the last element is a Message without content whose
 automatic tool calling, only the last tool-call round yields one. A
 cancelled or failed turn has no such element. Conversations that can't
 tell how a turn ended (e.g. ADB conversations) don't yield it either.
+Closing the iterator before its end (e.g. with `close()`, or when it is
+garbage collected after a `break`) cancels the turn like
+`cancel_process`, silently, so the conversation can't be used anymore.
 
 </td>
 </tr>
@@ -2305,11 +2310,12 @@ Abstract base class for managing LiteRT-LM sessions.
 
 Cancels the ongoing inference process.
 
-The interrupted call or stream (e.g. `run_decode`, or iterating
-`run_decode_stream`) raises a `LiteRtLmError` with `CANCELLED`, and later
-calls on this session raise one with `FAILED_PRECONDITION`; `close()`
-still works. Clone the session before a call you may cancel to keep its
-state. A cancel while nothing runs does nothing.
+It can be called from another thread while a blocking call runs, or while
+iterating `run_decode_stream`. The interrupted call or stream raises a
+`LiteRtLmError` with `CANCELLED`, and later mutating calls on this session
+raise one with `FAILED_PRECONDITION`; read-only getters and `close()` still
+work. Clone the session before a call you may cancel to keep its state. A
+cancel while nothing runs, or on a closed session, does nothing.
 
 <h4 id="litert_lm.AbstractSession.cancel_process"><code>cancel_process</code></h4>
 
@@ -2444,6 +2450,9 @@ Runs the decode stage of the session and streams the response.
 <td colspan="2">
 
 An iterator yielding chunks of the generated response (Responses).
+Closing the iterator before its end (e.g. with `close()`, or when it is
+garbage collected after a `break`) cancels the decoding like
+`cancel_process`, silently, so the session can't be used anymore.
 
 </td>
 </tr>
@@ -4204,15 +4213,17 @@ See base class.
 
 Cancels the current inference process.
 
-The interrupted call or stream (`send_message`, or iterating
-`send_message_stream`) raises a `LiteRtLmError` with `CANCELLED`, and
-later calls on this conversation raise one with `FAILED_PRECONDITION`;
-`close()` still works. Clone the conversation before a call you may cancel
-to keep its state. A cancel while nothing runs does nothing.
+It can be called from another thread while `send_message` runs, or while
+iterating `send_message_stream`. The interrupted call or stream raises a
+`LiteRtLmError` with `CANCELLED`, and later mutating calls on this
+conversation raise one with `FAILED_PRECONDITION`; read-only getters and
+`close()` still work. Clone the conversation before a call you may cancel
+to keep its state. A cancel while nothing runs, or on a closed
+conversation, does nothing.
 
 With automatic tool calling, a cancel while the tools run (between native
-rounds) also makes the turn raise `CANCELLED`, but leaves the conversation
-usable, as nothing native was interrupted.
+rounds) also makes the turn raise `CANCELLED`, leaving the conversation
+usable since nothing native was interrupted.
 
 <h4 id="litert_lm.Conversation.cancel_process"><code>cancel_process</code></h4>
 
@@ -4274,6 +4285,9 @@ or cloning fails.
 </code></pre>
 
 Deletes the native conversation. Calling it again has no effect.
+
+If a `send_message_stream` stream is running, it cancels it, and the native
+conversation is deleted when the stream ends.
 
 <h4 id="litert_lm.Conversation.get_benchmark_info"><code>get_benchmark_info</code></h4>
 
@@ -4523,7 +4537,7 @@ The iterator returned by `send_message_stream`.
     thinking_config: (interfaces.ThinkingConfig | None) = None,
     response_format: (interfaces.ResponseFormat | None) = None,
     tool_choice: (str | collections.abc.Mapping[str, Any] | None) = None
-) -> collections.abc.Iterator[Message]
+) -> collections.abc.Generator[Message, None, None]
 </code></pre>
 
 See base class.
@@ -5392,6 +5406,28 @@ smaller one there, select it.
 </code></pre>
 
 Deletes the native engine. Calling it again has no effect.
+
+Close the engine's conversations and sessions (including clones) first. It
+waits for the ones closed during a stream, whose native objects are deleted
+when the stream ends.
+
+<table>
+<tr><th colspan="2">Raises</th></tr>
+
+<tr>
+<td>
+
+`LiteRtLmError`
+
+</td>
+<td>
+
+With status code `FAILED_PRECONDITION`, if a conversation
+or session of the engine is still open. The engine stays open.
+
+</td>
+</tr>
+</table>
 
 <h4 id="litert_lm.Engine.create_conversation"><code>create_conversation</code></h4>
 
@@ -7641,11 +7677,12 @@ Inherits From: [`AbstractSession`](#litert_lm.AbstractSession)
 
 Cancels the ongoing inference process.
 
-The interrupted call or stream (e.g. `run_decode`, or iterating
-`run_decode_stream`) raises a `LiteRtLmError` with `CANCELLED`, and later
-calls on this session raise one with `FAILED_PRECONDITION`; `close()`
-still works. Clone the session before a call you may cancel to keep its
-state. A cancel while nothing runs does nothing.
+It can be called from another thread while a blocking call runs, or while
+iterating `run_decode_stream`. The interrupted call or stream raises a
+`LiteRtLmError` with `CANCELLED`, and later mutating calls on this session
+raise one with `FAILED_PRECONDITION`; read-only getters and `close()` still
+work. Clone the session before a call you may cancel to keep its state. A
+cancel while nothing runs, or on a closed session, does nothing.
 
 <h4 id="litert_lm.Session.cancel_process"><code>cancel_process</code></h4>
 
@@ -7706,6 +7743,9 @@ cloning fails.
 </code></pre>
 
 Deletes the native session. Calling it again has no effect.
+
+If a `run_decode_stream` stream is running, it cancels it, and the native
+session is deleted when the stream ends.
 
 <h4 id="litert_lm.Session.get_benchmark_info"><code>get_benchmark_info</code></h4>
 
@@ -7780,7 +7820,7 @@ The iterator returned by `run_decode_stream`.
 [View source](https://github.com/google-ai-edge/LiteRT-LM/blob/main/python/litert_lm/session.py)
 
 <pre>
-<code>run_decode_stream() -> collections.abc.Iterator[interfaces.Responses]
+<code>run_decode_stream() -> collections.abc.Generator[interfaces.Responses, None, None]
 </code></pre>
 
 Runs the decode stage of the session and streams the response.
@@ -7791,6 +7831,9 @@ Runs the decode stage of the session and streams the response.
 <td colspan="2">
 
 An iterator yielding chunks of the generated response (Responses).
+Closing the iterator before its end (e.g. with `close()`, or when it is
+garbage collected after a `break`) cancels the decoding like
+`cancel_process`, silently, so the session can't be used anymore.
 
 </td>
 </tr>
