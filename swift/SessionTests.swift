@@ -560,6 +560,146 @@ class SessionTests: XCTestCase {
     session.close()
   }
 
+  func testOperationsAfterCancelThrowNotAliveNotCancelled() async throws {
+    // An operation started after the cancellation wasn't interrupted by it: it throws `.notAlive`
+    // (`.failedPrecondition`), not `.cancelled`.
+    let session = try await makeSession()
+    try session.cancel()
+    var errors: [Error?] = []
+    for operation in [
+      { _ = try await session.runPrefill([.text("Hello")]) },
+      { _ = try await session.runDecode() },
+      { _ = try await session.generateContent([.text("Hello")]) },
+      { _ = try await session.runTextScoring(["Hello"]) },
+    ] as [() async throws -> Void] {
+      do {
+        try await operation()
+        errors.append(nil)
+      } catch {
+        errors.append(error)
+      }
+    }
+    for error in errors {
+      XCTAssertEqual(error as? LiteRTLMError, .session(.notAlive))
+      XCTAssertEqual((error as? LiteRTLMError)?.statusCode, .failedPrecondition)
+    }
+    XCTAssertThrowsError(try session.clone()) { error in
+      XCTAssertEqual(error as? LiteRTLMError, .session(.notAlive))
+    }
+    var iterator = session.runDecodeStream().makeAsyncIterator()
+    do {
+      _ = try await iterator.next()
+      XCTFail("Expected the stream to throw.")
+    } catch {
+      XCTAssertEqual(error as? LiteRTLMError, .session(.notAlive))
+    }
+    session.close()
+  }
+
+  func testCancelDuringBlockingOperationThrowsCancelled() async throws {
+    let session = try await makeSession()
+    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(1)) {
+      try? session.cancel()
+    }
+    do {
+      // The operation may finish before `cancel()` runs on a fast machine.
+      _ = try await session.generateContent([.text("Hello")])
+    } catch let error as LiteRTLMError {
+      // A cancelled blocking operation throws `.cancelled`, not `.operationFailed`; one that
+      // starts after the cancellation throws `.notAlive`.
+      XCTAssertTrue(error == .session(.cancelled) || error == .session(.notAlive), "\(error)")
+    }
+  }
+
+  func testBlockingOperationChecksCancellationBeforeReadingItsResult() async throws {
+    // A `cancel()` while the operation runs, before it reads its result, fails it.
+    let cancelled = try await makeSession()
+    XCTAssertThrowsError(
+      try cancelled.withBlockingOperation { _ -> Int in
+        try cancelled.cancel()
+        try cancelled.throwIfCancelled()
+        return 1
+      }
+    ) { error in
+      XCTAssertEqual(error as? LiteRTLMError, .session(.cancelled))
+    }
+
+    // A `cancel()` after the operation read its result doesn't fail it, even before it returns.
+    let completedBeforeCancel = try await makeSession()
+    let result = try completedBeforeCancel.withBlockingOperation { _ -> Int in
+      try completedBeforeCancel.throwIfCancelled()
+      try completedBeforeCancel.cancel()
+      return 2
+    }
+    XCTAssertEqual(result, 2)
+
+    // A `cancel()` after the operation returned doesn't fail it either.
+    let completed = try await makeSession()
+    let laterResult = try completed.withBlockingOperation { _ -> Int in
+      try completed.throwIfCancelled()
+      return 3
+    }
+    try completed.cancel()
+    XCTAssertEqual(laterResult, 3)
+    XCTAssertThrowsError(try completed.withBlockingOperation { _ in 4 }) { error in
+      XCTAssertEqual(error as? LiteRTLMError, .session(.notAlive))
+    }
+  }
+
+  func testBlockingOperationKeepsFailuresWithAnotherStatusCode() async throws {
+    // Runs a blocking operation that throws `error`, after cancelling the session if `cancel`.
+    func failure(of error: LiteRTLMError, cancel: Bool = true) async throws -> LiteRTLMError? {
+      let session = try await makeSession()
+      defer { session.close() }
+      do {
+        _ = try session.withBlockingOperation { _ -> Int in
+          if cancel {
+            try session.cancel()
+          }
+          throw error
+        }
+      } catch let thrown as LiteRTLMError {
+        return thrown
+      }
+      return nil
+    }
+
+    // Failures with a status code other than `.cancelled` are kept, even after a cancellation.
+    let invalidInput = LiteRTLMError.session(.invalidInput("bad input"))
+    let invalidInputValue = try await failure(of: invalidInput)
+    XCTAssertEqual(invalidInputValue, invalidInput)
+    let nativeFailure = LiteRTLMError.session(
+      .operationFailed(LiteRTLMError.failureDetails("litert_lm_fake", .internal, "native error")))
+    let nativeValue = try await failure(of: nativeFailure)
+    XCTAssertEqual(nativeValue, nativeFailure)
+
+    // A failure with the status code `.cancelled`, or without a status code after a
+    // cancellation, is a cancellation.
+    let nativeCancellation = LiteRTLMError.session(
+      .operationFailed(LiteRTLMError.failureDetails("litert_lm_fake", .cancelled, "cancelled")))
+    let cancelledValue = try await failure(of: nativeCancellation, cancel: false)
+    XCTAssertEqual(cancelledValue, .session(.cancelled))
+    let swiftFailure = LiteRTLMError.session(.operationFailed("expected 2 scores but got 1"))
+    let swiftValueAfterCancel = try await failure(of: swiftFailure)
+    XCTAssertEqual(swiftValueAfterCancel, .session(.cancelled))
+    // Without a cancellation, a failure without a status code is kept.
+    let swiftValue = try await failure(of: swiftFailure, cancel: false)
+    XCTAssertEqual(swiftValue, swiftFailure)
+  }
+
+  func testStreamErrorDetectsCancellationByStatusCode() {
+    XCTAssertEqual(
+      sessionStreamError(.cancelled, "Process cancelled.", functionName: "litert_lm_fake"),
+      .session(.cancelled))
+    let error = sessionStreamError(
+      .internal, "CANCELLED: not a cancellation", functionName: "litert_lm_fake")
+    guard case .session(.streamFailed(let details)) = error else {
+      return XCTFail("Unexpected error: \(error)")
+    }
+    XCTAssertEqual(details, "litert_lm_fake failed with status 13: CANCELLED: not a cancellation")
+    XCTAssertEqual(error.statusCode, .internal)
+  }
+
   // MARK: - clone
 
   func testCloneIsIndependent() async throws {

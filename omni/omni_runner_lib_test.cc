@@ -14,19 +14,31 @@
 
 #include "omni/omni_runner_lib.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>  // NOLINT
 #include <fstream>
 #include <ios>
 #include <memory>
 #include <optional>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <system_error>  // NOLINT: Required for std::error_code.
 #include <utility>
 #include <variant>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+#if !defined(_WIN32) && (!defined(__APPLE__) || !TARGET_OS_IPHONE)
+#include <sys/stat.h>
+#endif
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -36,8 +48,11 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
+#include "nlohmann/json.hpp"  // from @nlohmann_json
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
 #include "litert/cc/options/litert_gpu_options.h"  // from @litert
@@ -47,11 +62,13 @@
 #include "omni/omni_registry.h"
 #include "omni/omni_runner_flags.h"
 #include "omni/omni_session.h"
+#include "omni/utils/npy_reader.h"
 #include "runtime/components/model_resources.h"
 #include "runtime/proto/any2any_session_config.pb.h"
 #include "runtime/proto/speech2text_session_config.pb.h"
 #include "runtime/proto/text2image_session_config.pb.h"
 #include "runtime/proto/text2speech_session_config.pb.h"
+#include "runtime/util/nvidia_cache_env.h"
 #include "support/util/test_utils.h"  // IWYU pragma: keep for ASSERT_OK, ASSERT_OK_AND_ASSIGN
 
 namespace litert::omni {
@@ -985,6 +1002,7 @@ TEST(OmniRunnerFlagsTest, BuildsOptionsAndRunsFromFlags) {
   absl::SetFlag(&FLAGS_num_threads, 6);
   absl::SetFlag(&FLAGS_cache_dir, ":nocache");
   absl::SetFlag(&FLAGS_litert_dispatch_lib_dir, "/tmp/dispatch");
+  absl::SetFlag(&FLAGS_npu_allow_cpu_fallback, true);
   absl::SetFlag(&FLAGS_audio_path, "/tmp/in.wav");
   absl::SetFlag(&FLAGS_image_path, "/tmp/in.png");
   absl::SetFlag(&FLAGS_text, "prompt");
@@ -1006,6 +1024,11 @@ TEST(OmniRunnerFlagsTest, BuildsOptionsAndRunsFromFlags) {
   absl::SetFlag(&FLAGS_img_size, 512);
   absl::SetFlag(&FLAGS_steps, 12);
   absl::SetFlag(&FLAGS_seed, 99);
+  absl::SetFlag(&FLAGS_init_latent_path, "/tmp/latents.npy");
+  absl::SetFlag(&FLAGS_final_latent_path, "/tmp/final.npy");
+  absl::SetFlag(&FLAGS_stage_dump_dir, "/tmp/stage_dumps");
+  absl::SetFlag(&FLAGS_num_images, 12);
+  absl::SetFlag(&FLAGS_prompts_file, "/tmp/prompts.txt");
 
   const OmniRunnerOptions opts = BuildOmniRunnerOptionsFromFlags();
   EXPECT_EQ(opts.model_name, "flag-model");
@@ -1015,6 +1038,7 @@ TEST(OmniRunnerFlagsTest, BuildsOptionsAndRunsFromFlags) {
   EXPECT_EQ(opts.num_threads, 6);
   EXPECT_EQ(opts.cache_dir, ":nocache");
   EXPECT_EQ(opts.litert_dispatch_lib_dir, "/tmp/dispatch");
+  EXPECT_TRUE(opts.npu_allow_cpu_fallback);
   EXPECT_EQ(opts.audio_path, "/tmp/in.wav");
   EXPECT_EQ(opts.image_path, "/tmp/in.png");
   EXPECT_EQ(opts.text, "prompt");
@@ -1036,6 +1060,11 @@ TEST(OmniRunnerFlagsTest, BuildsOptionsAndRunsFromFlags) {
   EXPECT_EQ(opts.img_size, 512);
   EXPECT_EQ(opts.steps, 12);
   EXPECT_EQ(opts.seed, 99);
+  EXPECT_EQ(opts.init_latent_path, "/tmp/latents.npy");
+  EXPECT_EQ(opts.final_latent_path, "/tmp/final.npy");
+  EXPECT_EQ(opts.stage_dump_dir, "/tmp/stage_dumps");
+  EXPECT_EQ(opts.num_images, 12);
+  EXPECT_EQ(opts.prompts_file, "/tmp/prompts.txt");
 
   // Failure path returns exit code 1 and prints ERROR to err stream.
   absl::SetFlag(&FLAGS_text, "");
@@ -1063,6 +1092,11 @@ TEST(OmniRunnerFlagsTest, BuildsOptionsAndRunsFromFlags) {
   absl::SetFlag(&FLAGS_output_path, "");
   absl::SetFlag(&FLAGS_generate_audio, false);
   absl::SetFlag(&FLAGS_generate_image, false);
+  absl::SetFlag(&FLAGS_init_latent_path, "");
+  absl::SetFlag(&FLAGS_final_latent_path, "");
+  absl::SetFlag(&FLAGS_stage_dump_dir, "");
+  absl::SetFlag(&FLAGS_num_images, 1);
+  absl::SetFlag(&FLAGS_prompts_file, "");
   out.str("");
   err.str("");
   EXPECT_EQ(RunOmniRunnerFromFlags(out, err), 0);
@@ -1078,8 +1112,908 @@ TEST(OmniRunnerFlagsTest, BuildsOptionsAndRunsFromFlags) {
   EXPECT_THAT(err.str(), HasSubstr("ERROR:"));
 
   absl::SetFlag(&FLAGS_gpu_precision, "");
+  absl::SetFlag(&FLAGS_npu_allow_cpu_fallback, false);
   EXPECT_EQ(RunOmniRunnerFromFlags(), 0);
   EXPECT_EQ(captured.settings.gpu_precision, std::nullopt);
+}
+
+TEST(OmniRunnerLibTest, Text2ImageEmitsFormattedTimingLineWhenPresent) {
+  const std::filesystem::path dir = MakeTestDir("omni_runner_t2i_timing");
+  const std::string png_out = (dir / "timed.png").string();
+
+  ImageGenTiming timing;
+  timing.img_size = 256;
+  timing.steps = 4;
+  timing.seed = 42;
+  timing.text_encode_ms = 12.5;
+  timing.denoise_step_ms = {30.125, 29.875, 30.0, 30.25};
+  timing.vae_decode_ms = 18.75;
+  timing.total_ms = 152.0;
+
+  // Verify exact R4 regex on FormatOmniT2iTimingLine.
+  const std::regex kTimingRegex(
+      R"(^OMNI_T2I_TIMING \{"img_size":\d+,"steps":\d+,"seed":\d+,)"
+      R"("init_ms":[0-9.]+,"text_encode_ms":[0-9.]+,)"
+      R"("denoise_step_ms":\[[0-9.,]+\],"vae_decode_ms":[0-9.]+,)"
+      R"("total_ms":[0-9.]+\}$)");
+  const std::string formatted =
+      FormatOmniT2iTimingLine(timing, /*init_ms=*/456.789);
+  EXPECT_TRUE(std::regex_match(formatted, kTimingRegex)) << formatted;
+  EXPECT_EQ(formatted,
+            "OMNI_T2I_TIMING "
+            "{\"img_size\":256,\"steps\":4,\"seed\":42,\"init_ms\":456.789,"
+            "\"text_encode_ms\":12.500,"
+            "\"denoise_step_ms\":[30.125,29.875,30.000,30.250],"
+            "\"vae_decode_ms\":18.750,\"total_ms\":152.000}");
+
+  CapturedRun captured;
+  ImageOutput timed_image{
+      .rgb_data = std::vector<uint8_t>(2 * 2 * 3, 128),
+      .width = 2,
+      .height = 2,
+      .channels = 3,
+      .timing = timing,
+  };
+  FakeSessionBehavior behavior;
+  behavior.process_results = {timed_image};
+  ASSERT_OK(RegisterFakeModel("runner-t2i-timed-model", "Text2Image", behavior,
+                              &captured));
+  absl::Cleanup cleanup = [] {
+    OmniRegistry::Get().UnregisterModel("runner-t2i-timed-model");
+  };
+
+  OmniRunnerOptions options;
+  options.model_name = "runner-t2i-timed-model";
+  options.text = "a timed cat";
+  options.output_path = png_out;
+  options.cache_dir = ":nocache";
+  std::ostringstream out;
+  ASSERT_OK(RunOmniRunner(options, out));
+
+  std::istringstream lines(out.str());
+  std::string line;
+  std::vector<std::string> timing_lines;
+  while (std::getline(lines, line)) {
+    if (line.rfind("OMNI_T2I_TIMING ", 0) == 0) {
+      timing_lines.push_back(line);
+    }
+  }
+  ASSERT_EQ(timing_lines.size(), 1);
+  EXPECT_TRUE(std::regex_match(timing_lines[0], kTimingRegex))
+      << timing_lines[0];
+  EXPECT_THAT(timing_lines[0], HasSubstr("\"img_size\":256"));
+  EXPECT_THAT(timing_lines[0], HasSubstr("\"steps\":4"));
+  EXPECT_THAT(timing_lines[0], HasSubstr("\"seed\":42"));
+  EXPECT_THAT(timing_lines[0], HasSubstr("\"total_ms\":152.000"));
+}
+
+std::string MakeRunnerTestNpyV1Float32(absl::Span<const int64_t> shape,
+                                       absl::Span<const float> data,
+                                       absl::string_view descr = "<f4") {
+  std::string shape_str = "(";
+  for (size_t i = 0; i < shape.size(); ++i) {
+    if (i > 0) shape_str.append(", ");
+    shape_str.append(std::to_string(shape[i]));
+  }
+  if (shape.size() == 1) shape_str.push_back(',');
+  shape_str.push_back(')');
+  std::string dict = absl::StrCat("{'descr': '", descr,
+                                  "', 'fortran_order': False, 'shape': ",
+                                  shape_str, ", }");
+  const size_t pad = (64 - ((10 + dict.size() + 1) % 64)) % 64;
+  dict.append(pad, ' ');
+  dict.push_back('\n');
+  std::string out("\x93NUMPY\x01\x00", 8);
+  const uint16_t hlen = static_cast<uint16_t>(dict.size());
+  out.push_back(static_cast<char>(hlen & 0xFF));
+  out.push_back(static_cast<char>((hlen >> 8) & 0xFF));
+  out.append(dict);
+  if (!data.empty()) {
+    out.append(reinterpret_cast<const char*>(data.data()),
+               data.size() * sizeof(float));
+  }
+  return out;
+}
+
+TEST(OmniRunnerLibTest, Text2ImageInitLatentPathValidatesAndForwardsSlice) {
+  const std::filesystem::path dir = MakeTestDir("omni_runner_init_latent");
+  const std::string png_out = (dir / "out.png").string();
+  const std::string valid_npy = (dir / "valid_k2_g16.npy").string();
+  const std::string bad_dtype_npy = (dir / "bad_dtype.npy").string();
+
+  constexpr int kK = 2;
+  constexpr int kC = 128;
+  constexpr int kG = 16;
+  constexpr size_t kSliceElems = static_cast<size_t>(kC) * kG * kG;
+  std::vector<float> values(kK * kSliceElems, 0.0f);
+  for (size_t i = 0; i < kSliceElems; ++i) {
+    values[i] = static_cast<float>(i) * 0.5f;
+    values[kSliceElems + i] = -static_cast<float>(i) * 0.5f;
+  }
+  {
+    const std::string bytes =
+        MakeRunnerTestNpyV1Float32({kK, kC, kG, kG}, values);
+    std::ofstream f(valid_npy, std::ios::binary);
+    f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    ASSERT_TRUE(f.good());
+  }
+  {
+    const std::string bytes = MakeRunnerTestNpyV1Float32(
+        {1, kC, kG, kG}, absl::MakeConstSpan(values).subspan(0, kSliceElems),
+        /*descr=*/">f4");
+    std::ofstream f(bad_dtype_npy, std::ios::binary);
+    f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    ASSERT_TRUE(f.good());
+  }
+
+  int engine_creations = 0;
+  CapturedRun captured;
+  ImageOutput valid_image{
+      .rgb_data = std::vector<uint8_t>(2 * 2 * 3, 64),
+      .width = 2,
+      .height = 2,
+      .channels = 3,
+  };
+  FakeSessionBehavior behavior;
+  behavior.process_results = {valid_image};
+
+  ASSERT_OK(OmniRegistry::Get().RegisterSessionFactory(RegistrySpec{
+      .model_names = {"runner-t2i-latent-model"},
+      .get_session_factory =
+          [&](absl::string_view resolved_name,
+              const OmniEngine::Settings& settings,
+              const MessageLite* absl_nullable,
+              const MessageLite* absl_nullable, ::litert::Environment&,
+              ::litert::Options&,
+              std::shared_ptr<lm::ModelResources> absl_nullable)
+          -> absl::StatusOr<std::unique_ptr<OmniSessionFactory>> {
+        ++engine_creations;
+        captured.model_name = std::string(resolved_name);
+        captured.settings = settings;
+        captured.inputs.clear();
+        return std::make_unique<FakeOmniSessionFactory>(behavior, &captured);
+      },
+      .session_config_type_id = "Text2Image",
+  }));
+  ASSERT_OK(RegisterFakeModel("runner-a2a-latent-reject", "Any2Any",
+                              FakeSessionBehavior{}, &captured));
+  absl::Cleanup cleanup = [] {
+    OmniRegistry::Get().UnregisterModel("runner-t2i-latent-model");
+    OmniRegistry::Get().UnregisterModel("runner-a2a-latent-reject");
+  };
+
+  std::ostringstream out;
+  // 1. Rejected on non-T2I model before engine creation.
+  {
+    OmniRunnerOptions options;
+    options.model_name = "runner-a2a-latent-reject";
+    options.text = "hello";
+    options.init_latent_path = valid_npy;
+    options.cache_dir = ":nocache";
+    EXPECT_THAT(RunOmniRunner(options, out),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("only supported for Text-to-Image")));
+  }
+
+  // 2. Bad dtype fails fast with InvalidArgument before engine creation.
+  {
+    OmniRunnerOptions options;
+    options.model_name = "runner-t2i-latent-model";
+    options.text = "a cat";
+    options.img_size = 256;
+    options.init_latent_path = bad_dtype_npy;
+    options.output_path = png_out;
+    options.cache_dir = ":nocache";
+    EXPECT_THAT(RunOmniRunner(options, out),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("<f4")));
+    EXPECT_EQ(engine_creations, 0);
+  }
+
+  // 3. Shape mismatch vs --img_size fails fast before engine creation.
+  {
+    OmniRunnerOptions options;
+    options.model_name = "runner-t2i-latent-model";
+    options.text = "a cat";
+    options.img_size = 512;
+    options.init_latent_path = valid_npy;
+    options.output_path = png_out;
+    options.cache_dir = ":nocache";
+    EXPECT_THAT(RunOmniRunner(options, out),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         testing::AllOf(HasSubstr("(K>=1, 128, 32, 32)"),
+                                        HasSubstr("(2, 128, 16, 16)"))));
+    EXPECT_EQ(engine_creations, 0);
+  }
+
+  // 4. Valid file forwards ImageGenInputMetadata with slice 0 before TextInput.
+  {
+    OmniRunnerOptions options;
+    options.model_name = "runner-t2i-latent-model";
+    options.text = "a cat";
+    options.img_size = 256;
+    options.steps = 4;
+    options.seed = 0;
+    options.init_latent_path = valid_npy;
+    options.output_path = png_out;
+    options.cache_dir = ":nocache";
+    ASSERT_OK(RunOmniRunner(options, out));
+    EXPECT_EQ(engine_creations, 1);
+    ASSERT_EQ(captured.inputs.size(), 3);
+    ASSERT_TRUE(
+        std::holds_alternative<ImageGenInputMetadata>(captured.inputs[0]));
+    const auto& meta = std::get<ImageGenInputMetadata>(captured.inputs[0]);
+    EXPECT_EQ(meta.seed, 0);
+    EXPECT_TRUE(meta.has_explicit_seed);
+    ASSERT_TRUE(meta.init_latent.has_value());
+    EXPECT_EQ(meta.init_latent->source_shape,
+              (std::vector<int64_t>{kK, kC, kG, kG}));
+    EXPECT_EQ(meta.init_latent->channels, kC);
+    EXPECT_EQ(meta.init_latent->grid_h, kG);
+    EXPECT_EQ(meta.init_latent->grid_w, kG);
+    ASSERT_NE(meta.init_latent->nchw_data, nullptr);
+    ASSERT_EQ(meta.init_latent->nchw_data->size(), kSliceElems);
+    EXPECT_FLOAT_EQ((*meta.init_latent->nchw_data)[0], 0.0f);
+    EXPECT_FLOAT_EQ((*meta.init_latent->nchw_data)[17], 8.5f);
+    EXPECT_TRUE(std::holds_alternative<TextInput>(captured.inputs[1]));
+    EXPECT_TRUE(std::holds_alternative<EndOfInput>(captured.inputs[2]));
+  }
+}
+
+class EchoingT2iFakeSession : public OmniSession {
+ public:
+  EchoingT2iFakeSession(
+      std::unique_ptr<OmniSession::InputSource> absl_nonnull input_source,
+      std::vector<ImageGenInputMetadata>* seen_metas,
+      std::vector<std::string>* seen_prompts)
+      : input_source_(std::move(input_source)),
+        seen_metas_(seen_metas),
+        seen_prompts_(seen_prompts) {}
+
+  void Reset() override {}
+
+  absl::StatusOr<Output> ProcessNext() override {
+    while (true) {
+      auto in = input_source_->GetOutput();
+      if (!in.ok()) {
+        return absl::OutOfRangeError("End of fake t2i stream.");
+      }
+      if (std::holds_alternative<EndOfInput>(*in)) {
+        return absl::OutOfRangeError("End of fake t2i stream.");
+      }
+      if (const auto* meta = std::get_if<ImageGenInputMetadata>(&*in)) {
+        current_meta_ = *meta;
+        continue;
+      }
+      if (const auto* text = std::get_if<TextInput>(&*in)) {
+        seen_metas_->push_back(current_meta_);
+        seen_prompts_->push_back(text->text);
+        ImageGenTiming timing;
+        timing.img_size = current_meta_.width > 0 ? current_meta_.width : 256;
+        timing.steps = current_meta_.num_inference_steps > 0
+                           ? current_meta_.num_inference_steps
+                           : 4;
+        timing.seed = current_meta_.seed;
+        timing.text_encode_ms = 5.0;
+        timing.denoise_step_ms.assign(timing.steps, 10.0);
+        timing.vae_decode_ms = 7.0;
+        timing.total_ms = 5.0 + 10.0 * timing.steps + 7.0;
+        ImageOutput out_img{
+            .rgb_data = std::vector<uint8_t>(2 * 2 * 3, 128),
+            .width = 2,
+            .height = 2,
+            .channels = 3,
+            .timing = std::move(timing),
+        };
+        if (current_meta_.capture_final_latent &&
+            current_meta_.init_latent.has_value() &&
+            current_meta_.init_latent->nchw_data != nullptr) {
+          const auto& init = *current_meta_.init_latent;
+          auto packed = TransposeNchwLatentToPacked(
+              *init.nchw_data, init.channels, init.grid_h, init.grid_w);
+          if (!packed.ok()) return packed.status();
+          out_img.final_latent = FinalLatentTensor{
+              .channels = init.channels,
+              .grid_h = init.grid_h,
+              .grid_w = init.grid_w,
+              .packed_data = *std::move(packed),
+          };
+        }
+        return out_img;
+      }
+    }
+  }
+
+  absl::StatusOr<Output> Flush() override { return EndOfOutput{}; }
+
+  absl::Status ProcessAsync(OutputCallback) override {
+    return absl::UnimplementedError("unused");
+  }
+
+ private:
+  std::unique_ptr<OmniSession::InputSource> input_source_;
+  ImageGenInputMetadata current_meta_;
+  std::vector<ImageGenInputMetadata>* seen_metas_;
+  std::vector<std::string>* seen_prompts_;
+};
+
+class CountingT2iSessionFactory : public OmniSessionFactory {
+ public:
+  CountingT2iSessionFactory(int* session_creations,
+                            std::vector<ImageGenInputMetadata>* seen_metas,
+                            std::vector<std::string>* seen_prompts)
+      : session_creations_(session_creations),
+        seen_metas_(seen_metas),
+        seen_prompts_(seen_prompts) {}
+
+  absl::StatusOr<std::unique_ptr<OmniSession>> Create(
+      std::unique_ptr<OmniSession::InputSource> absl_nonnull input_source)
+      override {
+    ++(*session_creations_);
+    return std::make_unique<EchoingT2iFakeSession>(
+        std::move(input_source), seen_metas_, seen_prompts_);
+  }
+
+ private:
+  int* session_creations_;
+  std::vector<ImageGenInputMetadata>* seen_metas_;
+  std::vector<std::string>* seen_prompts_;
+};
+
+TEST(OmniRunnerLibTest, Text2ImageMultiImagePromptsFileAndSingleSessionReuse) {
+  const std::filesystem::path base_dir =
+      std::filesystem::path("/tmp") / "dir";
+  EXPECT_EQ(FormatIndexedOutputPath("/tmp/out.png", 1, 0), "/tmp/out.png");
+  EXPECT_EQ(FormatIndexedOutputPath("", 1, 0), "/tmp/omni_output.png");
+  EXPECT_EQ(FormatIndexedOutputPath((base_dir / "out.png").string(), 12, 0),
+            (base_dir / "out_000.png").string());
+  EXPECT_EQ(FormatIndexedOutputPath((base_dir / "out.png").string(), 12, 11),
+            (base_dir / "out_011.png").string());
+  EXPECT_EQ(FormatIndexedOutputPath((base_dir / "out").string(), 4, 2),
+            (base_dir / "out_002.png").string());
+
+  const std::filesystem::path dir = MakeTestDir("omni_runner_multi_image");
+  // Exact 8-line canonical prompts file (982 bytes, sha256 7f710af8...).
+  const std::vector<std::string> canonical_prompts = {
+      "A red fox sitting in fresh snow at sunrise, soft golden light, shallow "
+      "depth of field, detailed fur",
+      "A portrait photo of an elderly fisherman with a gray beard and a yellow "
+      "raincoat, overcast harbor in the background, natural light",
+      "A hand-painted wooden sign that reads OPEN DAILY in bold white capital "
+      "letters, hanging above a bakery door, morning light",
+      "A wide aerial view of a river winding through an autumn forest, low fog "
+      "in the valley, mountains on the horizon",
+      "A modern glass and concrete library interior with tall bookshelves, a "
+      "spiral staircase and warm reading lamps, wide angle",
+      "A still life of a ceramic bowl of ripe peaches next to a glass of water "
+      "on a linen tablecloth, soft window light, oil painting style",
+      "A vintage blue bicycle leaning against a brick wall covered in ivy, "
+      "rainy street, reflections on wet cobblestones, evening",
+      "An isometric illustration of a tiny floating island with a lighthouse, "
+      "a windmill and a waterfall, flat pastel colors, clean vector style",
+  };
+  const std::string prompts_path = (dir / "prompts.txt").string();
+  {
+    std::string content;
+    for (const std::string& p : canonical_prompts) {
+      content.append(p);
+      content.push_back('\n');
+    }
+    ASSERT_EQ(content.size(), 982);
+    std::ofstream f(prompts_path, std::ios::binary);
+    f.write(content.data(), static_cast<std::streamsize>(content.size()));
+    ASSERT_TRUE(f.good());
+  }
+
+  // K=2 init latents for G=16 (256x256) so image i uses slice i % 2.
+  const std::string latents_path = (dir / "latents_k2.npy").string();
+  constexpr size_t kSliceElems = 128 * 16 * 16;
+  {
+    std::vector<float> vals(2 * kSliceElems);
+    for (size_t i = 0; i < kSliceElems; ++i) {
+      vals[i] = 1.0f;
+      vals[kSliceElems + i] = 2.0f;
+    }
+    const std::string bytes =
+        MakeRunnerTestNpyV1Float32({2, 128, 16, 16}, vals);
+    std::ofstream f(latents_path, std::ios::binary);
+    f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    ASSERT_TRUE(f.good());
+  }
+
+  int engine_creations = 0;
+  int session_creations = 0;
+  std::vector<ImageGenInputMetadata> seen_metas;
+  std::vector<std::string> seen_prompts;
+  ASSERT_OK(OmniRegistry::Get().RegisterSessionFactory(RegistrySpec{
+      .model_names = {"runner-t2i-multi-model"},
+      .get_session_factory =
+          [&](absl::string_view, const OmniEngine::Settings&,
+              const MessageLite* absl_nullable,
+              const MessageLite* absl_nullable, ::litert::Environment&,
+              ::litert::Options&,
+              std::shared_ptr<lm::ModelResources> absl_nullable)
+          -> absl::StatusOr<std::unique_ptr<OmniSessionFactory>> {
+        ++engine_creations;
+        return std::make_unique<CountingT2iSessionFactory>(
+            &session_creations, &seen_metas, &seen_prompts);
+      },
+      .session_config_type_id = "Text2Image",
+  }));
+  CapturedRun dummy_captured;
+  ASSERT_OK(RegisterFakeModel("runner-a2a-multi-reject", "Any2Any",
+                              FakeSessionBehavior{}, &dummy_captured));
+  absl::Cleanup cleanup = [] {
+    OmniRegistry::Get().UnregisterModel("runner-t2i-multi-model");
+    OmniRegistry::Get().UnregisterModel("runner-a2a-multi-reject");
+  };
+
+  std::ostringstream out;
+  // 1. Validation failures fail fast before engine creation.
+  {
+    OmniRunnerOptions bad_num;
+    bad_num.model_name = "runner-t2i-multi-model";
+    bad_num.text = "x";
+    bad_num.num_images = 0;
+    bad_num.cache_dir = ":nocache";
+    EXPECT_THAT(RunOmniRunner(bad_num, out),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("--num_images")));
+
+    OmniRunnerOptions non_t2i;
+    non_t2i.model_name = "runner-a2a-multi-reject";
+    non_t2i.text = "x";
+    non_t2i.num_images = 2;
+    non_t2i.cache_dir = ":nocache";
+    EXPECT_THAT(RunOmniRunner(non_t2i, out),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("only supported for Text-to-Image")));
+
+    const std::string empty_prompts = (dir / "empty.txt").string();
+    std::ofstream(empty_prompts) << "";
+    OmniRunnerOptions empty_opt;
+    empty_opt.model_name = "runner-t2i-multi-model";
+    empty_opt.prompts_file = empty_prompts;
+    empty_opt.cache_dir = ":nocache";
+    EXPECT_THAT(RunOmniRunner(empty_opt, out),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("no prompts")));
+
+    const std::string blank_line_prompts = (dir / "blank_line.txt").string();
+    std::ofstream(blank_line_prompts) << "first prompt\n\nsecond prompt\n";
+    OmniRunnerOptions blank_opt;
+    blank_opt.model_name = "runner-t2i-multi-model";
+    blank_opt.prompts_file = blank_line_prompts;
+    blank_opt.cache_dir = ":nocache";
+    EXPECT_THAT(RunOmniRunner(blank_opt, out),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("empty line")));
+
+    OmniRunnerOptions missing_opt;
+    missing_opt.model_name = "runner-t2i-multi-model";
+    missing_opt.prompts_file = (dir / "no_such_prompts.txt").string();
+    missing_opt.cache_dir = ":nocache";
+    EXPECT_THAT(RunOmniRunner(missing_opt, out),
+                StatusIs(absl::StatusCode::kNotFound));
+
+    OmniRunnerOptions dir_opt;
+    dir_opt.model_name = "runner-t2i-multi-model";
+    dir_opt.prompts_file = dir.string();
+    dir_opt.cache_dir = ":nocache";
+    EXPECT_THAT(RunOmniRunner(dir_opt, out),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("not a regular file")));
+
+#if !defined(_WIN32) && (!defined(__APPLE__) || !TARGET_OS_IPHONE)
+    const std::filesystem::path fifo_path = dir / "prompts.fifo";
+    ASSERT_EQ(mkfifo(fifo_path.c_str(), 0600), 0);
+    OmniRunnerOptions fifo_opt;
+    fifo_opt.model_name = "runner-t2i-multi-model";
+    fifo_opt.prompts_file = fifo_path.string();
+    fifo_opt.cache_dir = ":nocache";
+    EXPECT_THAT(RunOmniRunner(fifo_opt, out),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("not a regular file")));
+#endif
+    EXPECT_EQ(engine_creations, 0);
+  }
+
+  // 2. N=12 with --prompts_file (8 lines), --seed=0, --init_latent_path (K=2):
+  // single engine + single session, i mod 8 prompts, seed 0..11, i mod 2
+  // latents, out_000.png..out_011.png, 12 timing lines with identical init_ms.
+  {
+    const std::string base_png = (dir / "bench.png").string();
+    OmniRunnerOptions options;
+    options.model_name = "runner-t2i-multi-model";
+    options.prompts_file = prompts_path;
+    options.init_latent_path = latents_path;
+    options.img_size = 256;
+    options.steps = 4;
+    options.seed = 0;
+    options.num_images = 12;
+    options.output_path = base_png;
+    options.cache_dir = ":nocache";
+    out.str("");
+    ASSERT_OK(RunOmniRunner(options, out));
+
+    EXPECT_EQ(engine_creations, 1);
+    EXPECT_EQ(session_creations, 1);
+    ASSERT_EQ(seen_prompts.size(), 12);
+    ASSERT_EQ(seen_metas.size(), 12);
+    EXPECT_FALSE(std::filesystem::exists(base_png));
+    for (size_t i = 0; i < 12; ++i) {
+      EXPECT_EQ(seen_prompts[i], canonical_prompts[i % 8]);
+      EXPECT_EQ(seen_metas[i].seed, i);
+      EXPECT_TRUE(seen_metas[i].has_explicit_seed);
+      ASSERT_TRUE(seen_metas[i].init_latent.has_value());
+      ASSERT_NE(seen_metas[i].init_latent->nchw_data, nullptr);
+      EXPECT_FLOAT_EQ((*seen_metas[i].init_latent->nchw_data)[0],
+                      (i % 2 == 0) ? 1.0f : 2.0f);
+      // Repeated images share the immutable slice buffer without deep copies.
+      EXPECT_EQ(seen_metas[i].init_latent->nchw_data.get(),
+                seen_metas[i % 2].init_latent->nchw_data.get());
+      const std::string expected_png =
+          FormatIndexedOutputPath(base_png, 12, i);
+      ASSERT_OK_AND_ASSIGN(const std::string png_bytes, LoadFile(expected_png));
+      ASSERT_GT(png_bytes.size(), 8);
+      EXPECT_EQ(png_bytes.substr(0, 8), "\x89PNG\r\n\x1a\n");
+    }
+
+    const std::regex kTimingRegex(
+        R"(^OMNI_T2I_TIMING \{"img_size":\d+,"steps":\d+,"seed":\d+,)"
+        R"("init_ms":([0-9.]+),"text_encode_ms":[0-9.]+,)"
+        R"("denoise_step_ms":\[[0-9.,]+\],"vae_decode_ms":[0-9.]+,)"
+        R"("total_ms":[0-9.]+\}$)");
+    std::istringstream lines(out.str());
+    std::string line;
+    std::vector<std::string> timing_lines;
+    std::string first_init_ms;
+    while (std::getline(lines, line)) {
+      if (line.rfind("OMNI_T2I_TIMING ", 0) == 0) {
+        std::smatch m;
+        ASSERT_TRUE(std::regex_match(line, m, kTimingRegex)) << line;
+        if (first_init_ms.empty()) {
+          first_init_ms = m[1].str();
+        } else {
+          EXPECT_EQ(m[1].str(), first_init_ms);
+        }
+        timing_lines.push_back(line);
+      }
+    }
+    ASSERT_EQ(timing_lines.size(), 12);
+    for (size_t i = 0; i < 12; ++i) {
+      EXPECT_THAT(timing_lines[i],
+                  HasSubstr(absl::StrCat("\"seed\":", i, ",")));
+    }
+  }
+
+  // 3. N=1 with CRLF / no trailing newline prompts file writes exact
+  // --output_path (not _000).
+  {
+    const std::string crlf_prompts = (dir / "crlf_prompts.txt").string();
+    std::ofstream(crlf_prompts, std::ios::binary) << "prompt one\r\nprompt two";
+    const std::string single_png = (dir / "single.png").string();
+    seen_metas.clear();
+    seen_prompts.clear();
+    OmniRunnerOptions options;
+    options.model_name = "runner-t2i-multi-model";
+    options.prompts_file = crlf_prompts;
+    options.num_images = 1;
+    options.seed = 7;
+    options.output_path = single_png;
+    options.cache_dir = ":nocache";
+    out.str("");
+    ASSERT_OK(RunOmniRunner(options, out));
+    ASSERT_EQ(seen_prompts.size(), 1);
+    EXPECT_EQ(seen_prompts[0], "prompt one");
+    EXPECT_EQ(seen_metas[0].seed, 7);
+    EXPECT_TRUE(std::filesystem::exists(single_png));
+    EXPECT_FALSE(std::filesystem::exists(dir / "single_000.png"));
+  }
+}
+
+TEST(OmniRunnerLibTest, Text2ImageEmitsParsedConfigLineBeforeEngineCreation) {
+  const std::filesystem::path dir = MakeTestDir("omni_runner_t2i_config");
+  const std::string png_out = (dir / "cfg.png").string();
+  const std::string env_z = "LITERT_NVIDIA_TEST_Z_CONFIG";
+  const std::string env_a = "LITERT_NVIDIA_TEST_A_CONFIG";
+  const std::string env_bad_utf8 = "LITERT_NVIDIA_TEST_NON_UTF8";
+  const std::string env_other = "OMNI_NON_NVIDIA_TEST_VAR";
+  lm::SetNvidiaEnvValue(env_z, "quote\"back\\line\ntab\t");
+  lm::SetNvidiaEnvValue(env_a, "alpha_val");
+  lm::SetNvidiaEnvValue(env_bad_utf8, "bad\xFF\xFEutf8");
+  lm::SetNvidiaEnvValue(env_other, "must_not_appear");
+  absl::Cleanup unset_envs = [&] {
+    lm::UnsetNvidiaEnvValue(env_z);
+    lm::UnsetNvidiaEnvValue(env_a);
+    lm::UnsetNvidiaEnvValue(env_bad_utf8);
+    lm::UnsetNvidiaEnvValue(env_other);
+  };
+
+  std::ostringstream out;
+  bool config_printed_before_engine_create = false;
+  CapturedRun captured;
+  ImageOutput valid_image{
+      .rgb_data = std::vector<uint8_t>(2 * 2 * 3, 100),
+      .width = 2,
+      .height = 2,
+      .channels = 3,
+  };
+  FakeSessionBehavior t2i_behavior;
+  t2i_behavior.process_results = {valid_image};
+
+  ASSERT_OK(OmniRegistry::Get().RegisterSessionFactory(RegistrySpec{
+      .model_names = {"runner-t2i-cfg-model"},
+      .get_session_factory =
+          [&](absl::string_view, const OmniEngine::Settings&,
+              const MessageLite* absl_nullable,
+              const MessageLite* absl_nullable, ::litert::Environment&,
+              ::litert::Options&,
+              std::shared_ptr<lm::ModelResources> absl_nullable)
+          -> absl::StatusOr<std::unique_ptr<OmniSessionFactory>> {
+        config_printed_before_engine_create =
+            absl::StrContains(out.str(), "OMNI_T2I_CONFIG {");
+        return std::make_unique<FakeOmniSessionFactory>(t2i_behavior,
+                                                        &captured);
+      },
+      .session_config_type_id = "Text2Image",
+  }));
+  FakeSessionBehavior a2a_behavior;
+  a2a_behavior.process_results = {TextOutput{.confirmed_text = "ok"}};
+  ASSERT_OK(RegisterFakeModel("runner-a2a-no-cfg-line", "Any2Any", a2a_behavior,
+                              &captured));
+  absl::Cleanup cleanup = [] {
+    OmniRegistry::Get().UnregisterModel("runner-t2i-cfg-model");
+    OmniRegistry::Get().UnregisterModel("runner-a2a-no-cfg-line");
+  };
+
+  // 1. T2I emits exactly one flushed OMNI_T2I_CONFIG line before engine
+  // creation with valid RFC 8259 JSON (even with non-UTF-8 env values) and
+  // sorted LITERT_NVIDIA_* env vars.
+  {
+    OmniRunnerOptions options;
+    options.model_name = "runner-t2i-cfg-model";
+    options.backend = "cpu";
+    options.cache_dir = ":nocache";
+    options.litert_dispatch_lib_dir = "/opt/dir\"with\\quotes";
+    options.img_size = 0;
+    options.steps = 4;
+    options.seed = 42;
+    options.num_images = 1;
+    options.text = "a fox";
+    options.npu_allow_cpu_fallback = true;
+    options.output_path = png_out;
+    ASSERT_OK(RunOmniRunner(options, out));
+    EXPECT_TRUE(config_printed_before_engine_create);
+
+    std::istringstream lines(out.str());
+    std::string line;
+    std::vector<std::string> cfg_lines;
+    while (std::getline(lines, line)) {
+      if (line.rfind("OMNI_T2I_CONFIG ", 0) == 0) {
+        cfg_lines.push_back(line);
+      }
+    }
+    ASSERT_EQ(cfg_lines.size(), 1);
+    const absl::string_view json_str =
+        absl::string_view(cfg_lines[0]).substr(std::strlen("OMNI_T2I_CONFIG "));
+    const nlohmann::ordered_json parsed = nlohmann::ordered_json::parse(
+        json_str.begin(), json_str.end(), /*cb=*/nullptr,
+        /*allow_exceptions=*/false);
+    ASSERT_FALSE(parsed.is_discarded()) << json_str;
+    ASSERT_TRUE(parsed.is_object());
+    EXPECT_EQ(parsed.at("model_name").get<std::string>(),
+              "runner-t2i-cfg-model");
+    EXPECT_EQ(parsed.at("model_path").get<std::string>(), "");
+    EXPECT_EQ(parsed.at("backend").get<std::string>(), "cpu");
+    EXPECT_EQ(parsed.at("cache_dir").get<std::string>(), ":nocache");
+    EXPECT_EQ(parsed.at("litert_dispatch_lib_dir").get<std::string>(),
+              "/opt/dir\"with\\quotes");
+    EXPECT_EQ(parsed.at("img_size").get<int64_t>(), 0);
+    EXPECT_EQ(parsed.at("steps").get<int64_t>(), 4);
+    EXPECT_EQ(parsed.at("seed").get<uint64_t>(), 42u);
+    EXPECT_EQ(parsed.at("num_images").get<int64_t>(), 1);
+    EXPECT_EQ(parsed.at("prompts_file").get<std::string>(), "");
+    EXPECT_EQ(parsed.at("init_latent_path").get<std::string>(), "");
+    EXPECT_TRUE(parsed.at("npu_allow_cpu_fallback").get<bool>());
+
+    const auto& env_obj = parsed.at("nvidia_env");
+    ASSERT_TRUE(env_obj.is_object());
+    ASSERT_TRUE(env_obj.contains(env_a));
+    ASSERT_TRUE(env_obj.contains(env_z));
+    ASSERT_TRUE(env_obj.contains(env_bad_utf8));
+    EXPECT_FALSE(env_obj.contains(env_other));
+    EXPECT_EQ(env_obj.at(env_a).get<std::string>(), "alpha_val");
+    EXPECT_EQ(env_obj.at(env_z).get<std::string>(), "quote\"back\\line\ntab\t");
+    EXPECT_EQ(env_obj.at(env_bad_utf8).get<std::string>(),
+              "bad\xEF\xBF\xBD\xEF\xBF\xBDutf8");
+    // Keys in nvidia_env must be emitted in sorted order.
+    std::vector<std::string> key_order;
+    for (const auto& [k, unused] : env_obj.items()) {
+      key_order.push_back(k);
+    }
+    EXPECT_TRUE(std::is_sorted(key_order.begin(), key_order.end()));
+  }
+
+  // 2. Non-T2I models must NOT emit OMNI_T2I_CONFIG.
+  {
+    std::ostringstream a2a_out;
+    OmniRunnerOptions options;
+    options.model_name = "runner-a2a-no-cfg-line";
+    options.text = "hello";
+    options.cache_dir = ":nocache";
+    ASSERT_OK(RunOmniRunner(options, a2a_out));
+    EXPECT_EQ(a2a_out.str(), "ok\n");
+  }
+}
+
+TEST(OmniRunnerLibTest, Text2ImageFinalLatentPathWritesSingleAndIndexedNpy) {
+  const std::filesystem::path dir = MakeTestDir("omni_runner_final_latent");
+  constexpr int kK = 2;
+  constexpr int kC = 128;
+  constexpr int kG = 2;
+  constexpr size_t kSliceElems = static_cast<size_t>(kC) * kG * kG;
+  std::vector<float> init_vals(kK * kSliceElems);
+  for (int k = 0; k < kK; ++k) {
+    for (int p = 0; p < kC; ++p) {
+      for (int i = 0; i < kG; ++i) {
+        for (int j = 0; j < kG; ++j) {
+          const size_t idx =
+              (((static_cast<size_t>(k) * kC + p) * kG + i) * kG) + j;
+          init_vals[idx] =
+              static_cast<float>(k * 524288 + p * 4096 + i * 64 + j);
+        }
+      }
+    }
+  }
+  const std::string init_npy = (dir / "init_k2_g2.npy").string();
+  ASSERT_OK(WriteNpyV1Float32File(init_npy, {kK, kC, kG, kG}, init_vals));
+
+  int session_creations = 0;
+  std::vector<ImageGenInputMetadata> seen_metas;
+  std::vector<std::string> seen_prompts;
+  ASSERT_OK(OmniRegistry::Get().RegisterSessionFactory(RegistrySpec{
+      .model_names = {"runner-t2i-final-lat-model"},
+      .get_session_factory =
+          [&](absl::string_view, const OmniEngine::Settings&,
+              const MessageLite* absl_nullable,
+              const MessageLite* absl_nullable, ::litert::Environment&,
+              ::litert::Options&,
+              std::shared_ptr<lm::ModelResources> absl_nullable)
+          -> absl::StatusOr<std::unique_ptr<OmniSessionFactory>> {
+        return std::make_unique<CountingT2iSessionFactory>(
+            &session_creations, &seen_metas, &seen_prompts);
+      },
+      .session_config_type_id = "Text2Image",
+  }));
+  CapturedRun dummy_captured;
+  ASSERT_OK(RegisterFakeModel("runner-a2a-final-lat-reject", "Any2Any",
+                              FakeSessionBehavior{}, &dummy_captured));
+  absl::Cleanup cleanup = [] {
+    OmniRegistry::Get().UnregisterModel("runner-t2i-final-lat-model");
+    OmniRegistry::Get().UnregisterModel("runner-a2a-final-lat-reject");
+  };
+
+  // 1. Rejected on non-T2I model.
+  {
+    OmniRunnerOptions options;
+    options.model_name = "runner-a2a-final-lat-reject";
+    options.text = "hi";
+    options.final_latent_path = (dir / "bad.npy").string();
+    options.cache_dir = ":nocache";
+    std::ostringstream out;
+    EXPECT_THAT(RunOmniRunner(options, out),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("--final_latent_path")));
+  }
+
+  // 2. N=1 writes exact --final_latent_path matching slice 0.
+  {
+    const std::string fin_single = (dir / "single_final.npy").string();
+    OmniRunnerOptions options;
+    options.model_name = "runner-t2i-final-lat-model";
+    options.text = "a fox";
+    options.img_size = 32;
+    options.init_latent_path = init_npy;
+    options.final_latent_path = fin_single;
+    options.output_path = (dir / "single.png").string();
+    options.cache_dir = ":nocache";
+    std::ostringstream out;
+    ASSERT_OK(RunOmniRunner(options, out));
+    ASSERT_OK_AND_ASSIGN(const NpyFloat32Array loaded,
+                         ReadNpyFloat32File(fin_single));
+    EXPECT_EQ(loaded.shape, (std::vector<int64_t>{1, kC, kG, kG}));
+    EXPECT_EQ(loaded.data, std::vector<float>(init_vals.begin(),
+                                              init_vals.begin() + kSliceElems));
+    EXPECT_FALSE(std::filesystem::exists(dir / "single_final_000.npy"));
+  }
+
+  // 3. N=3 writes <stem>_000.npy.._002.npy matching slices 0, 1, 0.
+  {
+    const std::string fin_multi = (dir / "multi_final.npy").string();
+    OmniRunnerOptions options;
+    options.model_name = "runner-t2i-final-lat-model";
+    options.text = "a fox";
+    options.img_size = 32;
+    options.num_images = 3;
+    options.init_latent_path = init_npy;
+    options.final_latent_path = fin_multi;
+    options.output_path = (dir / "multi.png").string();
+    options.cache_dir = ":nocache";
+    std::ostringstream out;
+    ASSERT_OK(RunOmniRunner(options, out));
+    EXPECT_FALSE(std::filesystem::exists(fin_multi));
+    for (size_t i = 0; i < 3; ++i) {
+      const std::string indexed_path =
+          FormatIndexedOutputPath(fin_multi, 3, i, "", ".npy");
+      ASSERT_OK_AND_ASSIGN(const NpyFloat32Array loaded,
+                           ReadNpyFloat32File(indexed_path));
+      EXPECT_EQ(loaded.shape, (std::vector<int64_t>{1, kC, kG, kG}));
+      const size_t k = i % kK;
+      EXPECT_EQ(loaded.data,
+                std::vector<float>(init_vals.begin() + k * kSliceElems,
+                                   init_vals.begin() + (k + 1) * kSliceElems));
+    }
+  }
+}
+
+TEST(OmniRunnerLibTest, StageDumpDirRejectedOnNonT2iAndForwardedForT2i) {
+  const std::filesystem::path dir = MakeTestDir("omni_runner_stage_dump");
+  int session_creations = 0;
+  std::vector<ImageGenInputMetadata> seen_metas;
+  std::vector<std::string> seen_prompts;
+  ASSERT_OK(OmniRegistry::Get().RegisterSessionFactory(RegistrySpec{
+      .model_names = {"runner-t2i-stage-dump-model"},
+      .get_session_factory =
+          [&](absl::string_view, const OmniEngine::Settings&,
+              const MessageLite* absl_nullable,
+              const MessageLite* absl_nullable, ::litert::Environment&,
+              ::litert::Options&,
+              std::shared_ptr<lm::ModelResources> absl_nullable)
+          -> absl::StatusOr<std::unique_ptr<OmniSessionFactory>> {
+        return std::make_unique<CountingT2iSessionFactory>(
+            &session_creations, &seen_metas, &seen_prompts);
+      },
+      .session_config_type_id = "Text2Image",
+  }));
+  CapturedRun dummy_captured;
+  ASSERT_OK(RegisterFakeModel("runner-a2a-stage-dump-reject", "Any2Any",
+                              FakeSessionBehavior{}, &dummy_captured));
+  absl::Cleanup cleanup = [] {
+    OmniRegistry::Get().UnregisterModel("runner-t2i-stage-dump-model");
+    OmniRegistry::Get().UnregisterModel("runner-a2a-stage-dump-reject");
+  };
+
+  // 1. Rejected on non-T2I model.
+  {
+    OmniRunnerOptions options;
+    options.model_name = "runner-a2a-stage-dump-reject";
+    options.text = "hi";
+    options.stage_dump_dir = (dir / "bad_dump").string();
+    options.cache_dir = ":nocache";
+    std::ostringstream out;
+    EXPECT_THAT(RunOmniRunner(options, out),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("--stage_dump_dir")));
+  }
+
+  // 2. Forwarded per-image with 0-based stage_dump_image_index on T2I.
+  {
+    OmniRunnerOptions options;
+    options.model_name = "runner-t2i-stage-dump-model";
+    options.text = "a fox";
+    options.num_images = 2;
+    options.stage_dump_dir = (dir / "dumps").string();
+    options.output_path = (dir / "out.png").string();
+    options.cache_dir = ":nocache";
+    std::ostringstream out;
+    ASSERT_OK(RunOmniRunner(options, out));
+    ASSERT_EQ(seen_metas.size(), 2);
+    EXPECT_EQ(seen_metas[0].stage_dump_dir, (dir / "dumps").string());
+    EXPECT_EQ(seen_metas[0].stage_dump_image_index, 0);
+    EXPECT_EQ(seen_metas[1].stage_dump_dir, (dir / "dumps").string());
+    EXPECT_EQ(seen_metas[1].stage_dump_image_index, 1);
+  }
 }
 
 }  // namespace

@@ -652,6 +652,7 @@ cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@minizip//:zlib_minizip",
         "@zlib",
@@ -664,9 +665,11 @@ cc_test(
     data = ["//runtime/testdata"],
     deps = [
         ":memory_mapped_file",
+        ":model_asset_bundle_resources",
         ":test_utils",
         ":zip_utils",
         "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings:string_view",
     ],
 )
@@ -676,6 +679,38 @@ cc_library(
     testonly = 1,
     hdrs = ["test_utils.h"],
     deps = [
+        "//support/util:test_utils",
+    ],
+)
+
+cc_library(
+    name = "nvidia_cache_env",
+    srcs = ["nvidia_cache_env.cc"],
+    hdrs = ["nvidia_cache_env.h"],
+    deps = [
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "nvidia_cache_env_test",
+    srcs = ["nvidia_cache_env_test.cc"],
+    deps = [
+        ":nvidia_cache_env",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
         "//support/util:test_utils",
     ],
 )

@@ -231,6 +231,19 @@ LiteRtLmStatusCode litert_lm_conversation_config_set_stream_tool_calls(
     LiteRtLmConversationConfig* config, bool stream_tool_calls,
     const char* channel_name);
 
+// Sets whether loading media from filesystem paths ("path") in messages is
+// allowed. Defaults to true when unset; set to false when processing untrusted
+// messages.
+// @param config The config to modify.
+// @param allow_file_paths Whether to allow loading media from file paths.
+// @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
+//   `config` is NULL.
+//
+// Added in version 1.3.0.
+LITERT_LM_C_API_EXPORT
+LiteRtLmStatusCode litert_lm_conversation_config_set_allow_file_paths(
+    LiteRtLmConversationConfig* config, bool allow_file_paths);
+
 // Creates a default LiteRT LM Thinking Config (enabled with infinite budget
 // -1).
 //
@@ -534,12 +547,16 @@ void litert_lm_conversation_delete(LiteRtLmConversation* conversation);
 //   on failure.
 // @return kLiteRtLmStatusOk on success, or another LiteRtLmStatusCode on
 //   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if
-//   `conversation` or `out_conversation` is NULL; otherwise the code of the
-//   error that prevented the clone.
+//   `conversation` or `out_conversation` is NULL;
+//   kLiteRtLmStatusFailedPrecondition if `conversation` was cancelled (see
+//   `litert_lm_conversation_cancel_process`); otherwise the code of the error
+//   that prevented the clone.
 //
 // Added in version 0.1.0.
 // Changed in version 1.0.0: returns a status code; the clone is returned
 // through out_conversation.
+// Changed in version 1.2.0: returns kLiteRtLmStatusFailedPrecondition if
+// `conversation` was cancelled.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_conversation_clone(
     LiteRtLmConversation* conversation,
@@ -562,14 +579,18 @@ LiteRtLmStatusCode litert_lm_conversation_clone(
 // @return kLiteRtLmStatusOk on success, or another LiteRtLmStatusCode on
 //   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if
 //   `conversation`, `message_json` or `out_response` is NULL or
-//   `message_json` is not valid JSON; otherwise the code of the generation
-//   error.
+//   `message_json` is not valid JSON; kLiteRtLmStatusCancelled if
+//   `litert_lm_conversation_cancel_process` interrupts the message;
+//   kLiteRtLmStatusFailedPrecondition if `conversation` was cancelled before;
+//   otherwise the code of the generation error.
 //
 // Added in version 0.1.0.
 // Changed in version 1.0.0: returns a status code; the response is returned
 // through out_response.
 // Changed in version 1.2.0: the response also holds `finish_reason` and
 // `executor_stats`.
+// Changed in version 1.2.0: returns kLiteRtLmStatusFailedPrecondition instead
+// of kLiteRtLmStatusCancelled once `conversation` was cancelled.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_conversation_send_message(
     LiteRtLmConversation* conversation, const char* message_json,
@@ -622,15 +643,21 @@ LiteRtLmStatusCode litert_lm_json_response_get_string(
 // @return kLiteRtLmStatusOk on success, or another LiteRtLmStatusCode on
 //   failure (see error_reporter.h). kLiteRtLmStatusInvalidArgument if
 //   `conversation`, `message_json`, or `callback` is NULL, or `message_json`
-//   is not valid JSON; otherwise the code of the error that prevented the
-//   stream from starting. Errors that occur after the stream has started are
-//   reported through the callback.
+//   is not valid JSON; kLiteRtLmStatusFailedPrecondition if `conversation`
+//   was cancelled (see `litert_lm_conversation_cancel_process`); otherwise the
+//   code of the error that prevented the stream from starting. Errors that
+//   occur after the stream has started are reported through the callback; a
+//   stream that `litert_lm_conversation_cancel_process` interrupts ends with a
+//   final chunk whose status code is kLiteRtLmStatusCancelled.
 //
 // Added in version 0.1.0.
 // Changed in version 1.0.0: returns LiteRtLmStatusCode and failures return a
 // canonical LiteRtLmStatusCode instead of -1.
 // Changed in version 1.2.0: the final chunk of a turn carries its finish reason
 // and executor stats.
+// Changed in version 1.2.0: returns kLiteRtLmStatusFailedPrecondition once
+// `conversation` was cancelled; previously such a stream started and ended
+// with kLiteRtLmStatusCancelled.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_conversation_send_message_stream(
     LiteRtLmConversation* conversation, const char* message_json,
@@ -755,9 +782,26 @@ LiteRtLmStatusCode litert_lm_conversation_render_preface_to_string(
 // Cancels the ongoing inference process, for asynchronous inference.
 //
 // This function only requests cancellation and does not wait for it: the
-// stream callback can still run after this function returns. The conversation
-// MUST NOT be reused afterwards; only delete it. See "Threading model" in
-// engine.h.
+// stream callback can still run after this function returns. It may be called
+// from the stream callback while handling a chunk that is not final, and
+// calling it again doesn't change the result. If it interrupts a message, the
+// conversation MUST NOT be reused afterwards; only delete it. See "Threading
+// model" in engine.h.
+//
+// If no message is in progress, this function does nothing and the
+// conversation stays usable. This includes a cancellation that lands just
+// before a message is sent: that message then runs to the end.
+//
+// A message that the cancellation interrupts ends with
+// kLiteRtLmStatusCancelled: `litert_lm_conversation_send_message` returns it,
+// and `litert_lm_conversation_send_message_stream` ends with a final chunk
+// whose status code is kLiteRtLmStatusCancelled. The conversation is then
+// cancelled: every later `litert_lm_conversation_send_message`,
+// `litert_lm_conversation_send_message_stream` and
+// `litert_lm_conversation_clone` returns kLiteRtLmStatusFailedPrecondition.
+// `litert_lm_conversation_delete` and the functions that only read its state
+// still work. To try again, clone the conversation before sending the message
+// that may be cancelled, or create a new one.
 //
 // @param conversation The conversation to cancel the inference for.
 // @return kLiteRtLmStatusOk on success, or kLiteRtLmStatusInvalidArgument if
@@ -765,6 +809,9 @@ LiteRtLmStatusCode litert_lm_conversation_render_preface_to_string(
 //
 // Added in version 0.1.0.
 // Changed in version 1.0.0: returns a status code instead of void.
+// Changed in version 1.2.0: after a cancellation that interrupts a message,
+// later calls return kLiteRtLmStatusFailedPrecondition. A cancellation while
+// no message is in progress still does nothing.
 LITERT_LM_C_API_EXPORT
 LiteRtLmStatusCode litert_lm_conversation_cancel_process(
     LiteRtLmConversation* conversation);

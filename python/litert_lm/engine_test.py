@@ -1587,18 +1587,66 @@ class EngineTest(LiteRtLmTestBase):
       stream = conversation.send_message_stream("Hello world!")
 
       text_pieces = []
-      for chunk in stream:
-        if str(chunk):
-          text_pieces.append(str(chunk))
+      error = None
+      try:
+        for chunk in stream:
+          if str(chunk):
+            text_pieces.append(str(chunk))
 
-        # Cancel the process after receiving the first chunk.
-        conversation.cancel_process()
+          # Cancel the process after receiving the first chunk.
+          conversation.cancel_process()
+      except litert_lm.LiteRtLmError as e:
+        error = e
+
+      # The stream reports the cancellation, unless generation completed first.
+      if error is not None:
+        self.assertEqual(error.status_code, litert_lm.StatusCode.CANCELLED)
+        # The interrupted conversation rejects later calls.
+        with self.assertRaises(litert_lm.LiteRtLmError) as cm:
+          conversation.send_message("Hello again!")
+        self.assertEqual(
+            cm.exception.status_code, litert_lm.StatusCode.FAILED_PRECONDITION
+        )
+      else:
+        # Nothing was interrupted, so the conversation stays usable.
+        response = conversation.send_message("Hello again!")
+        self.assertEqual(response.role, litert_lm.Role.MODEL)
 
       # We only expect to receive the first piece before cancellation.
       self.assertNotEmpty(text_pieces)
       # NOTE: We don't assert len(text_pieces) < 6 here because on fast machines
       # (like Mac arm64) the generation might complete before the cancellation
       # signal is processed by the background thread.
+
+  def test_conversation_close_after_ctrl_c_in_stream(self):
+    # What `litert-lm run` does on Ctrl-C: the KeyboardInterrupt closes the
+    # stream's generator, and the conversation is cancelled and closed
+    # without reading the rest of the stream.
+    with self._create_engine(max_num_tokens=256) as engine:
+      conversation = engine.create_conversation()
+      stream = conversation.send_message_stream("Hello world!")
+      next(stream)
+      with self.assertRaises(KeyboardInterrupt):
+        stream.throw(KeyboardInterrupt())
+      self.assertEmpty(list(stream))  # The generator can't be resumed.
+
+      conversation.cancel_process()
+      # Deleting the native conversation waits for its cancelled stream.
+      conversation.close()
+
+      with engine.create_conversation() as other:
+        self.assertEqual(other.send_message("Hi").role, litert_lm.Role.MODEL)
+
+  def test_conversation_cancel_while_idle_does_nothing(self):
+    with (
+        self._create_engine() as engine,
+        engine.create_conversation() as conversation,
+    ):
+      conversation.cancel_process()
+
+      response = conversation.send_message("Hello world!")
+
+      self.assertEqual(response.role, litert_lm.Role.MODEL)
 
   def test_conversation_send_message_async_is_deprecated(self):
     with self._create_engine() as engine:
@@ -2031,6 +2079,22 @@ class EngineTest(LiteRtLmTestBase):
         ) as conversation,
     ):
       self.assertIsNotNone(conversation)
+
+  def test_create_conversation_with_allow_file_paths_false(self):
+    lib = litert_lm._ffi._get_lib()
+    with mock.patch.object(
+        lib,
+        "litert_lm_conversation_config_set_allow_file_paths",
+        autospec=True,
+        side_effect=lib.litert_lm_conversation_config_set_allow_file_paths,
+    ) as mock_setter:
+      with (
+          self._create_engine() as engine,
+          engine.create_conversation(allow_file_paths=False) as conversation,
+      ):
+        self.assertIsNotNone(conversation)
+        mock_setter.assert_called_once()
+        self.assertIs(mock_setter.call_args.args[1], False)
 
   def _mock_speculative_decoding_set_mode(self):
     lib = litert_lm._ffi._get_lib()
@@ -2655,9 +2719,26 @@ class EngineTest(LiteRtLmTestBase):
       stream = session.run_decode_stream()
 
       responses = []
-      for response in stream:
-        responses.append(response)
-        session.cancel_process()
+      error = None
+      try:
+        for response in stream:
+          responses.append(response)
+          session.cancel_process()
+      except litert_lm.LiteRtLmError as e:
+        error = e
+
+      # The stream reports the cancellation, unless decoding completed first.
+      if error is not None:
+        self.assertEqual(error.status_code, litert_lm.StatusCode.CANCELLED)
+        # The interrupted session rejects later calls.
+        with self.assertRaises(litert_lm.LiteRtLmError) as cm:
+          session.run_prefill(["Hello again!"])
+        self.assertEqual(
+            cm.exception.status_code, litert_lm.StatusCode.FAILED_PRECONDITION
+        )
+      else:
+        # Nothing was interrupted, so the session stays usable.
+        session.run_prefill(["Hello again!"])
 
       self.assertNotEmpty(responses)
       # NOTE: We don't assert len(responses) < 6 here because on fast machines
