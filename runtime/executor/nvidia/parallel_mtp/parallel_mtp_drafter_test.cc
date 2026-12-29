@@ -41,6 +41,7 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "litert/cc/litert_common.h"  // from @litert
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
@@ -55,6 +56,7 @@
 #include "runtime/components/constrained_decoding/constraint.h"
 #include "runtime/components/constrained_decoding/logit_mask.h"
 #include "runtime/components/embedding_lookup/embedding_lookup_manager.h"
+#include "runtime/components/model_resources.h"
 #include "runtime/components/random_state.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/litert/state.h"
@@ -74,6 +76,7 @@
 #include "runtime/util/convert_tensor_buffer.h"
 #include "runtime/util/status_macros.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
+#include "tflite/schema/schema_generated.h"  // from @litert  // NOLINT(misc-include-cleaner)
 
 namespace litert::lm::nvidia {
 namespace {
@@ -1774,6 +1777,161 @@ TEST(ParallelMtpDrafterTest, CountsWhatItsRoundsDid) {
               Gt(absl::ZeroDuration()));
   EXPECT_THAT(drafter->last_round_stats().verify_time,
               Gt(absl::ZeroDuration()));
+}
+
+// The bytes of the model `model_buffer` with external buffer groups of the
+// names `groups`: a model that says that weights of it are in sections of the
+// model file.
+std::string WithExternalBufferGroups(absl::string_view model_buffer,
+                                     const std::vector<std::string>& groups) {
+  const std::unique_ptr<tflite::ModelT> model =
+      tflite::UnPackModel(model_buffer.data());
+  for (const std::string& group : groups) {
+    auto external_group = std::make_unique<tflite::ExternalBufferGroupT>();
+    external_group->name = group;
+    model->external_buffer_groups.push_back(std::move(external_group));
+  }
+  flatbuffers::FlatBufferBuilder builder;
+  tflite::FinishModelBuffer(builder, tflite::Model::Pack(builder, model.get()));
+  return std::string(reinterpret_cast<const char*>(builder.GetBufferPointer()),
+                     builder.GetSize());
+}
+
+// The resources of a model file whose drafter model is `drafter_bytes` and
+// which is the file of `inner` otherwise, without weight sections. Records the
+// model types whose weights are asked for, in the order of the calls.
+class WeightRecordingResources : public ModelResources {
+ public:
+  WeightRecordingResources(ModelResources& inner, std::string drafter_bytes)
+      : inner_(inner), drafter_bytes_(std::move(drafter_bytes)) {}
+
+  using ModelResources::HasTFLiteModel;
+  bool HasTFLiteModel(proto::LlmMetadata::TfLiteModelType model_type) override {
+    return inner_.HasTFLiteModel(model_type);
+  }
+
+  using ModelResources::GetTFLiteModel;
+  absl::StatusOr<const Model*> GetTFLiteModel(
+      proto::LlmMetadata::TfLiteModelType model_type) override {
+    return inner_.GetTFLiteModel(model_type);
+  }
+
+  using ModelResources::GetTFLiteModelBuffer;
+  absl::StatusOr<absl::string_view> GetTFLiteModelBuffer(
+      proto::LlmMetadata::TfLiteModelType model_type) override {
+    if (model_type == proto::LlmMetadata::TF_LITE_MTP_DRAFTER) {
+      return absl::string_view(drafter_bytes_);
+    }
+    return inner_.GetTFLiteModelBuffer(model_type);
+  }
+
+  using ModelResources::GetWeightsSectionOffset;
+  absl::StatusOr<std::pair<size_t, size_t>> GetWeightsSectionOffset(
+      absl::string_view model_type_str) override {
+    section_queries_.emplace_back(model_type_str);
+    return absl::NotFoundError("The model file has no weight sections.");
+  }
+
+  using ModelResources::GetWeightInMemoryMap;
+  const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
+  GetWeightInMemoryMap(absl::string_view model_type_str) const override {
+    in_memory_queries_.emplace_back(model_type_str);
+    return nullptr;
+  }
+
+  absl::StatusOr<std::unique_ptr<Tokenizer>> GetTokenizer() override {
+    return inner_.GetTokenizer();
+  }
+  absl::StatusOr<const proto::LlmMetadata*> GetLlmMetadata() override {
+    return inner_.GetLlmMetadata();
+  }
+  absl::StatusOr<const proto::ExecutorMetadata*> GetExecutorMetadata()
+      override {
+    return inner_.GetExecutorMetadata();
+  }
+
+  // The model types whose weight sections were asked for.
+  const std::vector<std::string>& section_queries() const {
+    return section_queries_;
+  }
+  // The model types whose in-memory weights were asked for.
+  const std::vector<std::string>& in_memory_queries() const {
+    return in_memory_queries_;
+  }
+
+ private:
+  ModelResources& inner_;
+  const std::string drafter_bytes_;
+  std::vector<std::string> section_queries_;
+  mutable std::vector<std::string> in_memory_queries_;
+};
+
+// `host` with `resources` in place of its own.
+SpeculativeDrafterHost HostWithResources(const SpeculativeDrafterHost& host,
+                                         ModelResources& resources) {
+  return SpeculativeDrafterHost{
+      .env = host.env,
+      .resources = resources,
+      .executor_settings = host.executor_settings,
+      .base_model = host.base_model,
+      .embedding_lookup = host.embedding_lookup,
+      .per_layer_embedding_lookup = host.per_layer_embedding_lookup,
+      .executor_metadata = host.executor_metadata,
+      .state = host.state,
+      .make_verify_pass_runner = host.make_verify_pass_runner,
+      .copier = host.copier,
+  };
+}
+
+// The drafter gets its weights the way every model of the file does: each of
+// the models that it compiles from the drafter model asks the resources for
+// the weights of the drafter's model type, once for each external buffer
+// group that the model names, and for no other model's. So a drafter whose
+// weights are kept outside of its model, in a section of the model file, needs
+// nothing more to find them.
+TEST(ParallelMtpDrafterCreateTest, AsksForTheWeightsOfTheDrafterModelOnly) {
+  struct Case {
+    Harness::Config config;
+    // The models that the drafter compiles: the drafter, and its head if it
+    // has one.
+    int compiled_models = 0;
+  };
+  const std::vector<Case> cases = {
+      {.config = {}, .compiled_models = 2},
+      {.config = {.family = kFamilyG, .drafter_file = kPlainDrafter},
+       .compiled_models = 1},
+  };
+  for (const Case& test_case : cases) {
+    SCOPED_TRACE(test_case.config.drafter_file);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Harness> harness,
+                         Harness::Create(test_case.config));
+    ASSERT_OK_AND_ASSIGN(const absl::string_view drafter_bytes,
+                         harness->resources->GetTFLiteModelBuffer(
+                             proto::LlmMetadata::TF_LITE_MTP_DRAFTER));
+    const std::vector<std::string> queries(
+        static_cast<size_t>(test_case.compiled_models), "tf_lite_mtp_drafter");
+    {
+      WeightRecordingResources resources(
+          *harness->resources,
+          WithExternalBufferGroups(drafter_bytes,
+                                   {std::string(kModelWeightGroupName)}));
+      ASSERT_OK_AND_ASSIGN(std::unique_ptr<ParallelMtpDrafter> drafter,
+                           ParallelMtpDrafter::Create(HostWithResources(
+                               harness->MakeHost(), resources)));
+      EXPECT_EQ(drafter->has_markov_head(), test_case.compiled_models == 2);
+      EXPECT_EQ(resources.section_queries(), queries);
+      EXPECT_EQ(resources.in_memory_queries(), queries);
+    }
+    {
+      // A model that keeps its weights names no group and asks for no section.
+      WeightRecordingResources resources(
+          *harness->resources, WithExternalBufferGroups(drafter_bytes, {}));
+      ASSERT_OK(ParallelMtpDrafter::Create(
+          HostWithResources(harness->MakeHost(), resources)));
+      EXPECT_THAT(resources.section_queries(), IsEmpty());
+      EXPECT_EQ(resources.in_memory_queries(), queries);
+    }
+  }
 }
 
 }  // namespace

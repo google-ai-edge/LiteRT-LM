@@ -23,7 +23,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>  // NOLINT: Required for path manipulation.
+#include <fstream>
 #include <functional>
+#include <ios>
+#include <iterator>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -40,9 +43,11 @@
 #include "absl/memory/memory.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
@@ -60,11 +65,16 @@
 #include "runtime/executor/llm_executor_processed_tokens.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_litert_compiled_model_executor.h"
+#include "runtime/executor/llm_litert_verifier.h"
 #include "runtime/executor/mtp_gating_policy.h"
 #include "runtime/executor/nvidia/positional_drafter.h"
 #include "runtime/executor/nvidia/scripted_drafter.h"
+#include "runtime/executor/nvidia/speculative_backend.h"
 #include "runtime/executor/nvidia/speculative_drafter.h"
 #include "runtime/executor/nvidia/speculative_drafter_kind.h"
+#include "runtime/executor/nvidia/stateful_mtp/fake_model_test_utils.h"
+#include "runtime/executor/nvidia/stateful_mtp/stateful_mtp_drafter.h"
+#include "runtime/executor/nvidia/stateful_mtp_e2e_test_utils.h"
 #include "runtime/executor/nvidia/tensor_buffer_copier.h"
 #include "runtime/executor/run_options.h"
 #include "runtime/executor/speculative_decoding_mode.h"
@@ -75,6 +85,7 @@
 #include "runtime/util/convert_tensor_buffer.h"
 #include "runtime/util/litert_util.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
+#include "tflite/schema/schema_generated.h"  // from @litert  // NOLINT(misc-include-cleaner)
 
 namespace litert::lm::nvidia {
 namespace {
@@ -1398,6 +1409,301 @@ EXPECT_OVERRIDDEN(GetProfileSummary);
 EXPECT_OVERRIDDEN(GetExecutorStats);
 EXPECT_OVERRIDDEN(ResetExecutorStats);
 EXPECT_OVERRIDDEN(GetCumulativeExecutorStats);
+
+// The tests below run the executor over the stateful MTP drafter and the fake
+// models of `stateful_mtp/testdata`, where the tests above run it over a
+// scripted drafter: they check what the executor and a real drafter have to
+// get right together.
+
+// An executor over the fake base model with the stateful MTP drafter, and
+// the drafter, which the executor owns.
+struct StatefulExecutor {
+  std::unique_ptr<FakeStatefulModelResources> resources;
+  // The passes of the base model that the drafter's verifier started.
+  int verifier_passes = 0;
+  StatefulMtpDrafter* drafter = nullptr;
+  std::unique_ptr<LlmExecutor> executor;
+  SpeculativeDrafterExecutor* speculative = nullptr;
+
+  // The tokens of `num_steps` decode steps that ask for speculative rounds.
+  absl::StatusOr<std::vector<int>> Decode(int num_steps) {
+    ExecutorDecodeParams params;
+    params.SetSpeculativeDecodingConfig(
+        SpeculativeDecodingConfig{.mode = SpeculativeDecodingMode::kOn});
+    std::vector<int> tokens;
+    for (int step = 0; step < num_steps; ++step) {
+      ABSL_ASSIGN_OR_RETURN(auto step_tokens, executor->Decode(params));
+      if (step_tokens.size() != 1 || step_tokens[0].empty()) {
+        return absl::InternalError("Expected one non-empty candidate.");
+      }
+      tokens.insert(tokens.end(), step_tokens[0].begin(), step_tokens[0].end());
+    }
+    return tokens;
+  }
+};
+
+// What a `StatefulExecutor` is created with: the files of the base model and
+// of the drafter model, and the options of the drafter.
+struct StatefulExecutorOptions {
+  std::string base_file = "fake_base.tflite";
+  std::string drafter_file = "fake_drafter_exact.tflite";
+  StatefulMtpDrafterOptions drafter;
+};
+
+// Creates a `StatefulExecutor`. Heap-allocated: the drafter kind keeps
+// pointers into it.
+std::unique_ptr<StatefulExecutor> CreateStatefulExecutor(
+    const StatefulExecutorOptions& options = {}) {
+  auto stateful = std::make_unique<StatefulExecutor>();
+  FakeStatefulModelBundle bundle;
+  bundle.base_model_file = options.base_file;
+  bundle.drafter_file = options.drafter_file;
+  auto resources = FakeStatefulModelResources::Create(bundle);
+  EXPECT_OK(resources);
+  if (!resources.ok()) {
+    return nullptr;
+  }
+  stateful->resources = std::move(*resources);
+  SpeculativeDrafterKind kind =
+      KindWithOptions(options.drafter, &stateful->drafter);
+  // Counts the passes that the drafter starts on the base model.
+  kind.create = [create = kind.create, counter = &stateful->verifier_passes](
+                    const SpeculativeDrafterHost& host)
+      -> absl::StatusOr<std::unique_ptr<SpeculativeDrafter>> {
+    SpeculativeDrafterHost counted = host;
+    counted.make_verify_pass_runner = [make = host.make_verify_pass_runner,
+                                       counter] {
+      return LlmLiteRtVerifier::PassRunner(
+          [runner = make(), counter](
+              absl::string_view signature_key,
+              absl::flat_hash_map<absl::string_view, TensorBuffer>& inputs,
+              absl::flat_hash_map<absl::string_view, TensorBuffer>&
+                  outputs) mutable -> absl::Status {
+            ++*counter;
+            return runner(signature_key, inputs, outputs);
+          });
+    };
+    return create(counted);
+  };
+  const std::vector<SpeculativeDrafterKind> kinds = {kind};
+  auto executor = CreateSpeculativeDrafterExecutor(
+      FakeExecutorSettings(SpeculativeDecodingMode::kOn, AllFakeSignatures()),
+      *stateful->resources, kinds);
+  EXPECT_OK(executor);
+  if (!executor.ok()) {
+    return nullptr;
+  }
+  stateful->executor = std::move(*executor);
+  stateful->speculative =
+      dynamic_cast<SpeculativeDrafterExecutor*>(stateful->executor.get());
+  if (stateful->speculative == nullptr || stateful->drafter == nullptr) {
+    ADD_FAILURE() << "Expected the executor of the stateful MTP drafter.";
+    return nullptr;
+  }
+  return stateful;
+}
+
+// The executor comes with its drafter, and creating the two runs no model:
+// no graph of the base model and none of the drafter. On a device, whatever
+// budgets its memory at the first run of the base model finds the drafter in
+// place, and nothing of the drafter that has run.
+TEST(SpeculativeDrafterExecutorStatefulTest, CreatingTheExecutorRunsNoModel) {
+  const std::unique_ptr<StatefulExecutor> stateful = CreateStatefulExecutor();
+  ASSERT_NE(stateful, nullptr);
+
+  // No prefill or decode graph of the stock executor.
+  const ExecutorStats stats =
+      stateful->executor->GetExecutorStats().value_or(ExecutorStats());
+  EXPECT_EQ(stats.plain_steps(), 0);
+  EXPECT_EQ(stats.mtp_rounds(), 0);
+  EXPECT_THAT(stateful->executor->GetCurrentStep(), IsOkAndHolds(0));
+  const SpeculativeDrafterExecutor::StepStats steps =
+      stateful->speculative->step_stats();
+  EXPECT_EQ(steps.decode_calls, 0);
+  EXPECT_EQ(steps.priming_steps, 0);
+  EXPECT_EQ(steps.rounds, 0);
+  EXPECT_FALSE(stateful->speculative->primed_for_testing());
+  // No verify pass of the base model, and no run of the drafter.
+  EXPECT_EQ(stateful->verifier_passes, 0);
+  EXPECT_EQ(stateful->drafter->timing_stats().prime_runs, 0);
+  EXPECT_EQ(stateful->drafter->timing_stats().step_runs, 0);
+  EXPECT_EQ(stateful->drafter->policy_stats().drafter_runs, 0);
+  EXPECT_EQ(stateful->drafter->policy_stats().verify_passes, 0);
+  EXPECT_THAT(stateful->drafter->slot_positions(), ::testing::Each(-1));
+
+  // The same counters count the runs of the first rounds.
+  const std::vector<int> prompt = PromptOfLength(5);
+  ASSERT_OK(StartContext(*stateful->executor, prompt));
+  ASSERT_OK_AND_ASSIGN(const std::vector<int> tokens, stateful->Decode(3));
+  EXPECT_EQ(tokens, ExpectedTokens(prompt, static_cast<int>(tokens.size())));
+  EXPECT_GT(stateful->verifier_passes, 0);
+  EXPECT_GT(stateful->drafter->policy_stats().drafter_runs, 0);
+  EXPECT_GT(stateful->speculative->step_stats().rounds, 0);
+  EXPECT_GT(stateful->executor->GetExecutorStats()
+                .value_or(ExecutorStats())
+                .mtp_rounds(),
+            0);
+}
+
+// What a conversation does when it filters the channels of a reply: it saves
+// the context before the reply, generates the reply in speculative rounds,
+// restores the saved context, and prefills the filtered reply and then the
+// next turn in its place. The drafter starts over from the restored context:
+// it keeps nothing of the reply that was generated, is primed again, and the
+// executor goes on as one that never generated that reply.
+TEST(SpeculativeDrafterExecutorStatefulTest,
+     RefillingAFilteredReplyStartsTheDrafterOver) {
+  const std::vector<int> prompt = PromptOfLength(6);
+  const std::vector<int> next_turn = {7, 8, 9};
+
+  const std::unique_ptr<StatefulExecutor> stateful = CreateStatefulExecutor();
+  ASSERT_NE(stateful, nullptr);
+  ASSERT_OK(StartContext(*stateful->executor, prompt));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<ProcessedContext> saved_context,
+                       stateful->executor->SaveContext());
+  ASSERT_OK_AND_ASSIGN(const std::vector<int> reply, stateful->Decode(6));
+  ASSERT_EQ(reply, ExpectedTokens(prompt, static_cast<int>(reply.size())));
+  ASSERT_GE(reply.size(), 6);
+  ASSERT_TRUE(stateful->speculative->primed_for_testing());
+  // The rounds left positions of the reply in the drafter's KV cache.
+  ASSERT_THAT(
+      stateful->drafter->slot_positions(),
+      ::testing::Contains(::testing::Ge(static_cast<int>(prompt.size()))));
+
+  ASSERT_OK(stateful->executor->RestoreContext(std::move(saved_context)));
+  // Nothing of before the restore is left: no slot holds a position.
+  EXPECT_FALSE(stateful->speculative->primed_for_testing());
+  EXPECT_THAT(stateful->drafter->slot_positions(), ::testing::Each(-1));
+
+  // The reply without some of its tokens, as a filter leaves it.
+  std::vector<int> filtered_reply;
+  for (size_t i = 0; i < reply.size(); ++i) {
+    if (i % 3 != 1) {
+      filtered_reply.push_back(reply[i]);
+    }
+  }
+  ASSERT_LT(filtered_reply.size(), reply.size());
+  const int64_t priming_steps =
+      stateful->speculative->step_stats().priming_steps;
+  ASSERT_OK(PrefillTokens(*stateful->executor, filtered_reply));
+  ASSERT_OK(PrefillTokens(*stateful->executor, next_turn));
+  ASSERT_OK_AND_ASSIGN(const std::vector<int> tokens, stateful->Decode(4));
+  // The first step after the refill primed the drafter again.
+  EXPECT_EQ(stateful->speculative->step_stats().priming_steps,
+            priming_steps + 1);
+
+  // The tokens of the model after the context that was prefilled in the end.
+  std::vector<int> context = prompt;
+  context.insert(context.end(), filtered_reply.begin(), filtered_reply.end());
+  context.insert(context.end(), next_turn.begin(), next_turn.end());
+  EXPECT_EQ(tokens, ExpectedTokens(context, static_cast<int>(tokens.size())));
+
+  // An executor that prefilled the same context and never generated the reply
+  // gives the same tokens, and its drafter holds the same positions.
+  const std::unique_ptr<StatefulExecutor> fresh = CreateStatefulExecutor();
+  ASSERT_NE(fresh, nullptr);
+  ASSERT_OK(StartContext(*fresh->executor, prompt));
+  ASSERT_OK(PrefillTokens(*fresh->executor, filtered_reply));
+  ASSERT_OK(PrefillTokens(*fresh->executor, next_turn));
+  ASSERT_OK_AND_ASSIGN(const std::vector<int> fresh_tokens, fresh->Decode(4));
+  EXPECT_EQ(tokens, fresh_tokens);
+  EXPECT_THAT(stateful->drafter->slot_positions(),
+              ::testing::ElementsAreArray(fresh->drafter->slot_positions()));
+  // Every position that the drafter holds is one of the refilled context.
+  EXPECT_THAT(stateful->drafter->slot_positions(),
+              ::testing::Each(::testing::AnyOf(
+                  -1, ::testing::Ge(static_cast<int>(prompt.size())))));
+}
+
+// Writes the fake base model without the per-row outputs of its verify
+// signatures to a file of the test, and returns its path: a model whose
+// recurrent states and position ring the verifier has nothing but checkpoint
+// and replay to roll back with.
+std::string WriteFakeBaseWithoutPerRowOutputs() {
+  std::ifstream in(FakeModelPath("fake_base.tflite"), std::ios::binary);
+  const std::string bytes((std::istreambuf_iterator<char>(in)),
+                          std::istreambuf_iterator<char>());
+  ABSL_CHECK(!bytes.empty());
+  const std::unique_ptr<tflite::ModelT> model =
+      tflite::UnPackModel(bytes.data());
+  int num_removed = 0;
+  for (const auto& signature : model->signature_defs) {
+    std::vector<int32_t>& subgraph_outputs =
+        model->subgraphs[signature->subgraph_index]->outputs;
+    auto& outputs = signature->outputs;
+    for (auto output = outputs.begin(); output != outputs.end();) {
+      if (!absl::StartsWith((*output)->name, "kv_cache_vstep")) {
+        ++output;
+        continue;
+      }
+      const int32_t tensor = static_cast<int32_t>((*output)->tensor_index);
+      subgraph_outputs.erase(
+          std::remove(subgraph_outputs.begin(), subgraph_outputs.end(), tensor),
+          subgraph_outputs.end());
+      output = outputs.erase(output);
+      ++num_removed;
+    }
+  }
+  ABSL_CHECK_GT(num_removed, 0);
+  flatbuffers::FlatBufferBuilder builder;
+  tflite::FinishModelBuffer(builder, tflite::Model::Pack(builder, model.get()));
+  const std::string path = (std::filesystem::path(::testing::TempDir()) /
+                            "fake_base_without_per_row_outputs.tflite")
+                               .string();
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  out.write(reinterpret_cast<const char*>(builder.GetBufferPointer()),
+            static_cast<std::streamsize>(builder.GetSize()));
+  out.close();
+  ABSL_CHECK(out.good());
+  return path;
+}
+
+// A base model whose verify signatures have no per-row outputs: the drafter's
+// verifier rolls the states back by checkpoint and replay, with the runner of
+// the stock executor and the windowed per-layer embeddings of the fake model.
+// The executor emits the tokens of plain decoding whatever the drafter gets
+// wrong, and no round is cut short at the end of a micro-block: the replay
+// restores the position ring too.
+TEST(SpeculativeDrafterExecutorStatefulTest, IsExactWithoutPerRowOutputs) {
+  const std::string base_file = WriteFakeBaseWithoutPerRowOutputs();
+  for (const bool exact_drafter : {true, false}) {
+    for (const int drafts : {1, 3}) {
+      SCOPED_TRACE(::testing::Message() << (exact_drafter ? "exact" : "partial")
+                                        << " drafter, " << drafts << " drafts");
+      StatefulExecutorOptions options;
+      options.base_file = base_file;
+      options.drafter_file = exact_drafter ? "fake_drafter_exact.tflite"
+                                           : "fake_drafter_partial.tflite";
+      options.drafter.requested_draft_tokens = drafts;
+      const std::unique_ptr<StatefulExecutor> stateful =
+          CreateStatefulExecutor(options);
+      ASSERT_NE(stateful, nullptr);
+
+      for (const int prompt_length : {1, 4, 7}) {
+        const std::vector<int> prompt = PromptOfLength(prompt_length);
+        ASSERT_OK_AND_ASSIGN(
+            const std::vector<int> tokens,
+            GenerateTokens(*stateful->executor, prompt, /*num_tokens=*/30));
+        EXPECT_EQ(tokens, ExpectedTokens(prompt, 30))
+            << "Prompt of " << prompt_length << " tokens.";
+      }
+
+      // Every round drafted as many tokens as it may: with per-row outputs
+      // of everything but the position ring, the micro-block guard would
+      // have cut some of them short.
+      const StatefulMtpDrafter::PolicyStats& policy =
+          stateful->drafter->policy_stats();
+      ASSERT_THAT(policy.rounds_by_drafts, SizeIs(drafts + 1));
+      EXPECT_GT(policy.rounds, 0);
+      EXPECT_EQ(policy.rounds_by_drafts[drafts], policy.rounds);
+      EXPECT_EQ(stateful->speculative->guard_plain_steps_for_testing(), 0);
+      // The drafter that gets tokens wrong made the verifier roll back.
+      if (!exact_drafter) {
+        EXPECT_GT(stateful->drafter->timing_stats().rollbacks, 0);
+      }
+    }
+  }
+}
 
 }  // namespace
 }  // namespace litert::lm::nvidia
