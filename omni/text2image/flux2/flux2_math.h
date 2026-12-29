@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
@@ -44,6 +45,16 @@ std::vector<float> BuildTextPositionIds(int seq_len);
 
 // Applies per-packed-channel BatchNorm affine transform
 // (`z = lat * bn_scale + bn_shift`) and 2x2 unpatchifies packed latents of
+// shape `[1, grid_h * grid_w, 128]` directly into `out` (NCHW VAE latents of
+// shape `[1, 32, 2 * grid_h, 2 * grid_w]`).
+absl::Status UnpatchifyLatentsInto(absl::Span<const float> packed_latents,
+                                   int grid_h, int grid_w,
+                                   absl::Span<const float> bn_scale,
+                                   absl::Span<const float> bn_shift,
+                                   absl::Span<float> out);
+
+// Applies per-packed-channel BatchNorm affine transform
+// (`z = lat * bn_scale + bn_shift`) and 2x2 unpatchifies packed latents of
 // shape `[1, grid_h * grid_w, 128]` into NCHW VAE latents of shape
 // `[1, 32, 2 * grid_h, 2 * grid_w]`.
 absl::StatusOr<std::vector<float>> UnpatchifyLatents(
@@ -57,11 +68,29 @@ absl::StatusOr<std::vector<float>> UnpatchifyLatents(
 float Fp16ToFp32(uint16_t h);
 
 // Looks up `token_ids` in a little-endian FP16 embedding table of row width
+// `hidden_dim` (`[vocab_size, hidden_dim]`) and writes `float` embeddings
+// directly into `out` (`token_ids.size() * hidden_dim` elements).
+absl::Status LookupFp16TokenEmbeddingsInto(absl::Span<const int32_t> token_ids,
+                                           absl::string_view fp16_table_bytes,
+                                           int hidden_dim,
+                                           absl::Span<float> out);
+
+// Looks up `token_ids` in a little-endian FP16 embedding table of row width
 // `hidden_dim` (`[vocab_size, hidden_dim]`) and returns `float` embeddings of
 // shape `[1, token_ids.size(), hidden_dim]`.
 absl::StatusOr<std::vector<float>> LookupFp16TokenEmbeddings(
     absl::Span<const int32_t> token_ids, absl::string_view fp16_table_bytes,
     int hidden_dim);
+
+// Fills `out` (`num_heads * seq_len * seq_len` elements) with the 4D additive
+// causal + padding attention mask `[1, num_heads, seq_len, seq_len]` where
+// entry `(q, k)` is `(k > q ? neg_inf : 0.0f) + (k >= active_len ? neg_inf :
+// 0.0f)`. Overwrites every element so callers can reuse existing buffers safely
+// across prompts of different lengths.
+absl::Status FillCausalPaddingAttentionMaskInto(int seq_len, int active_len,
+                                                int num_heads,
+                                                absl::Span<float> out,
+                                                float neg_inf = -1e4f);
 
 // Builds a 4D additive causal + padding attention mask of shape
 // `[1, num_heads, seq_len, seq_len]` where entry `(q, k)` is

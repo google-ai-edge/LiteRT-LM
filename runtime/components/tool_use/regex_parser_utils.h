@@ -56,8 +56,8 @@ struct RegexParserOptions {
 // When `regex_options->argument_regex` is null, each matched arguments block is
 // parsed as a JSON object. Otherwise, key/value pairs are extracted repeatedly;
 // parameters typed as `"string"` in `regex_options->tools` are kept as raw
-// strings, and other values are parsed as JSON (falling back to raw strings if
-// JSON parsing fails).
+// strings, and other values are parsed as JSON (falling back to Python-style
+// `True`/`False` booleans, then raw strings if parsing fails).
 //
 // Returns:
 // - `InvalidArgumentError` if `regex_options` or `tool_call_regex` is missing,

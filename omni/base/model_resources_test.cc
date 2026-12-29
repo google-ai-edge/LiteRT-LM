@@ -26,8 +26,12 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "litert/cc/litert_element_type.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
+#include "litert/cc/litert_layout.h"  // from @litert
+#include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
+#include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "omni/base/litert_lm_runner.h"
 #include "runtime/executor/llm_executor_io_types.h"
 #include "support/util/test_utils.h"  // IWYU pragma: keep
@@ -173,6 +177,53 @@ TEST(ModelResourcesTest, MoveAssignmentDestroysOldRunnersBeforeOldEnv) {
   EXPECT_TRUE(runner_b_weak.expired());
   EXPECT_THAT(destroy_order,
               ElementsAre("runner_a", "env_a", "runner_b", "env_b"));
+}
+
+TEST(ModelResourcesTest, SharedBuffersReuseAndDestroyAfterRunnersBeforeEnv) {
+  std::vector<std::string> destroy_order;
+  auto env = Environment::Create({});
+  ASSERT_TRUE(env.HasValue());
+  std::shared_ptr<Environment> shared_env(new Environment(std::move(*env)),
+                                          [&](Environment* ptr) {
+                                            delete ptr;
+                                            destroy_order.push_back("env");
+                                          });
+
+  auto backing = TensorBuffer::CreateManaged(
+      *shared_env, TensorBufferType::kHostMemory,
+      RankedTensorType(ElementType::Float32, Layout(Dimensions({1, 4}))),
+      4 * sizeof(float));
+  ASSERT_TRUE(backing.HasValue());
+  const auto orig_handle = backing->Get();
+
+  {
+    ModelResources resources(shared_env);
+    EXPECT_FALSE(resources.HasSharedBuffer("joint_a"));
+    EXPECT_THAT(resources.GetSharedBuffer("joint_a"),
+                StatusIs(absl::StatusCode::kNotFound));
+    auto dup_empty = backing->Duplicate();
+    ASSERT_TRUE(dup_empty.HasValue());
+    EXPECT_THAT(resources.SetSharedBuffer("", std::move(*dup_empty)),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+
+    ASSERT_OK(resources.SetSharedBuffer("joint_a", std::move(*backing)));
+    EXPECT_TRUE(resources.HasSharedBuffer("joint_a"));
+    ASSERT_OK_AND_ASSIGN(TensorBuffer dup1,
+                         resources.GetSharedBuffer("joint_a"));
+    ASSERT_OK_AND_ASSIGN(TensorBuffer dup2,
+                         resources.GetSharedBuffer("joint_a"));
+    EXPECT_EQ(dup1.Get(), orig_handle);
+    EXPECT_EQ(dup2.Get(), orig_handle);
+
+    ASSERT_OK(resources.AddLmRunner("runner", std::make_shared<TrackingLmRunner>(
+                                                  [&] {
+                                                    destroy_order.push_back(
+                                                        "runner");
+                                                  })));
+    shared_env.reset();
+  }
+  // Runners are destroyed before shared_buffers_ and before Environment.
+  EXPECT_THAT(destroy_order, ElementsAre("runner", "env"));
 }
 
 }  // namespace

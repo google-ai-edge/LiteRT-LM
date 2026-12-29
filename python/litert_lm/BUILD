@@ -77,10 +77,17 @@ py_library(
 )
 
 py_library(
+    name = "_lifecycle",
+    srcs = ["_lifecycle.py"],
+    deps = [":_ffi"],
+)
+
+py_library(
     name = "session",
     srcs = ["session.py"],
     deps = [
         ":_ffi",
+        ":_lifecycle",
         ":interfaces",
     ],
 )
@@ -90,6 +97,7 @@ py_library(
     srcs = ["conversation.py"],
     deps = [
         ":_ffi",
+        ":_lifecycle",
         ":_messages",
         ":interfaces",
         ":utils",
@@ -108,6 +116,7 @@ py_library(
     deps = [
         ":_experimental_flags",
         ":_ffi",
+        ":_lifecycle",
         ":_messages",
         ":conversation",
         ":interfaces",
@@ -249,6 +258,19 @@ py_test(
 )
 
 py_test(
+    name = "aliases_test",
+    srcs = ["aliases_test.py"],
+    data = ["//runtime/testdata"],
+    imports = [".."],
+    tags = ["nowindows"],
+    deps = [
+        ":litert_lm",
+        "@absl_py//absl/flags",
+        "@absl_py//absl/testing:absltest",
+    ],
+)
+
+py_test(
     name = "errors_test",
     srcs = ["errors_test.py"],
     imports = [".."],
@@ -257,6 +279,19 @@ py_test(
         ":litert_lm",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "lifecycle_test",
+    srcs = ["lifecycle_test.py"],
+    data = ["//runtime/testdata"],
+    imports = [".."],
+    tags = ["nowindows"],
+    deps = [
+        ":litert_lm",
+        "@absl_py//absl/flags",
+        "@absl_py//absl/testing:absltest",
     ],
 )
 

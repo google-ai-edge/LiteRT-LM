@@ -78,6 +78,25 @@ of Kotlin. The actual metadata version is 2.4.0, but the compiler version 2.2.0
 can read versions up to 2.3.0`. 0.16.1 carries metadata 2.3.0 and builds with
 Kotlin 2.2 or newer.
 
+Starting in `0.21.0`, `litertlm-android` depends on
+`com.google.ai.edge.litert:litert-ynnpack` (a drop-in replacement for
+`com.google.ai.edge.litert:litert` with YNNPACK CPU acceleration) and
+`litert-gpu`. If your app also depends on `litert` or `litert-gpu`, replace
+`litert` with `litert-ynnpack` and exclude `litert` from `litert-gpu` (or
+exclude `litert-ynnpack` from `litertlm-android` and set
+`ExperimentalFlags.enableYnnpack = false` before creating `Engine` if you prefer
+standard `litert` without YNNPACK):
+
+```kotlin
+dependencies {
+    implementation("com.google.ai.edge.litertlm:litertlm-android:latest.release")
+    implementation("com.google.ai.edge.litert:litert-ynnpack:2.5.0") // instead of litert
+    implementation("com.google.ai.edge.litert:litert-gpu:2.5.0") {
+        exclude(group = "com.google.ai.edge.litert", module = "litert")
+    }
+}
+```
+
 ### 2. Initialize the Engine
 
 The `Engine` is the entry point to the API. Initialize it with the model path
@@ -648,7 +667,7 @@ have a status code too.
 
 Errors detected by the Kotlin API itself are `LiteRtLmIllegalStateException`s:
 `IllegalStateException`s, as before, with a status code. Using an object after
-it was closed (or a session after `cancelProcess()`), before it was initialized,
+it was closed (or a session after `cancel()`), before it was initialized,
 or while a stream is running is `FAILED_PRECONDITION`. A turn whose model calls
 tools in too many rounds is `RESOURCE_EXHAUSTED`. A full context window (KV
 cache) is `RESOURCE_EXHAUSTED` too, as in the C API; its message tells it apart
@@ -672,3 +691,28 @@ try {
 Argument checks done before calling the native layer throw a plain
 `IllegalArgumentException` without a status code, as they report a misuse of the
 API before any LiteRT-LM operation runs.
+
+### Cancellation
+
+`cancel()` interrupts the call or stream that is running on a
+`Conversation` or `Session`. The interrupted call throws a
+`LiteRtLmCancellationException`, a `java.util.concurrent.CancellationException`
+whose `statusCode` is `StatusCode.CANCELLED`: `sendMessage()` and the blocking
+`Session` calls throw it instead of returning partial output, a stream's
+`onError()` receives it, and a `Flow` throws it. Code that checks
+`is CancellationException` keeps working.
+
+The interrupted object can't be reused, but `close()` still works:
+
+-   A `Conversation`'s later messages throw a `LiteRtLmJniException` with
+    `StatusCode.FAILED_PRECONDITION`. A cancel while nothing is running does
+    nothing, and the conversation stays usable. A cancel between two automatic
+    tool calling rounds, e.g. while a tool runs, ends the message with
+    `LiteRtLmCancellationException`; do not reuse the conversation afterwards, as
+    the model's tool call is already in its history.
+-   A `Session` can't be used after any `cancel()`: its later calls throw
+    a `LiteRtLmIllegalStateException` with `StatusCode.FAILED_PRECONDITION`.
+
+A cancel that lands right before a call starts doesn't interrupt it. Clone the
+conversation or session with `clone()` before a call that you may cancel, if
+you need its state afterwards.
