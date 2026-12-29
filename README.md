@@ -126,6 +126,7 @@ Language             | Status          | Best For...             | Documentation
 **Swift**            | 🚀 Early Preview | Native iOS & macOS      | [Swift Guide](https://ai.google.dev/edge/litert-lm/swift)
 **JavaScript (web)** | 🚀 Early Preview | Browser environments    | [JavaScript Guide](https://ai.google.dev/edge/litert-lm/js)
 **Flutter**          | 🚀 Community     | Cross-platform mobile   | [Flutter Guide](https://ai.google.dev/edge/litert-lm/flutter)
+**C# / .NET**        | 🚀 Community     | Unity, .NET & MAUI apps | [UAI.LiteRTLM](https://github.com/Uralstech/UAI.LiteRTLM), [LiteRtLmSharp](https://github.com/OrihuelaConde/LiteRtLmSharp)
 **C++**              | ✅ Stable        | High-performance native | [C++ Guide](https://ai.google.dev/edge/litert-lm/cpp)
 
 #### 🏗️ Build From Source
