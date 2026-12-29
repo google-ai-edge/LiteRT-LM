@@ -188,9 +188,54 @@ class ConversationErrorsTest(parameterized.TestCase):
         conv_ptr=1,
         tools_map={"my_tool": self.mock_tool},
     )
+    self.conv._lib.litert_lm_conversation_cancel_process.return_value = int(
+        _StatusCode.OK
+    )
     self.enter_context(
         mock.patch.object(self.conv, "_create_optional_args", return_value=None)
     )
+
+  def _fake_send_message(
+      self,
+      responses: collections.abc.Sequence[collections.abc.Mapping[str, Any]],
+  ) -> mock.MagicMock:
+    """Makes each round of `send_message` return the next response.
+
+    Args:
+      responses: The responses of the rounds, in order.
+
+    Returns:
+      The mock of `create_checked`, which is called once per round.
+    """
+    remaining_responses = iter(responses)
+    next_response = {}
+
+    def create_checked(lib, name, *args):
+      del lib, args  # Unused.
+      self.assertEqual(name, "litert_lm_conversation_send_message")
+      next_response["json"] = json.dumps(next(remaining_responses)).encode()
+      return 1
+
+    self.enter_context(
+        mock.patch.object(
+            litert_lm.conversation,
+            "get_checked",
+            side_effect=lambda *_: next_response["json"],
+        )
+    )
+    return self.enter_context(
+        mock.patch.object(
+            litert_lm.conversation, "create_checked", side_effect=create_checked
+        )
+    )
+
+  def _cancel_during_the_tools(self) -> None:
+    def execute(args):
+      del args  # Unused.
+      self.conv.cancel_process()
+      return "sunny"
+
+    self.mock_tool.execute.side_effect = execute
 
   def _fake_send_message_stream(
       self,
@@ -285,12 +330,163 @@ class ConversationErrorsTest(parameterized.TestCase):
 
     self.assertEqual([r.to_json() for r in responses], [_ANSWER])
 
-  def test_stream_ends_without_error_when_cancelled(self):
+  def test_stream_cancel_is_cancelled_error(self):
     self._fake_send_message_stream([[{"text": _ANSWER}, _CANCELLED_CHUNK]])
+    stream = self.conv.send_message_stream("Hi")
+
+    self.assertEqual(next(stream).to_json(), _ANSWER)
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
+      next(stream)
+    self.assertEqual(cm.exception.status_code, _StatusCode.CANCELLED)
+
+  def test_stream_stopped_by_the_caller_ends_without_error(self):
+    self._fake_send_message_stream([[{"text": _ANSWER}, _CANCELLED_CHUNK]])
+    responses = []
+
+    for response in self.conv.send_message_stream("Hi"):
+      responses.append(response)
+      break
+
+    self.assertEqual([r.to_json() for r in responses], [_ANSWER])
+
+  def test_cancel_as_a_turn_without_tool_calls_ends_keeps_its_result(self):
+    # The native call completed before the cancel reached it, so the native
+    # conversation ignored the cancel.
+    create_checked = self._fake_send_message([_ANSWER, _ANSWER])
+    original = create_checked.side_effect
+
+    def send_then_cancel(*args):
+      result = original(*args)
+      if create_checked.call_count == 1:
+        self.conv.cancel_process()
+      return result
+
+    create_checked.side_effect = send_then_cancel
+
+    self.assertEqual(self.conv.send_message("Hi").to_json(), _ANSWER)
+    self.assertEqual(self.conv.send_message("Again").to_json(), _ANSWER)
+
+  def test_stream_cancel_as_a_turn_without_tool_calls_ends_keeps_its_result(
+      self,
+  ):
+    self._fake_send_message_stream([
+        [{"text": _ANSWER}, {"is_final": True}],
+        [{"text": _ANSWER}, {"is_final": True}],
+    ])
+    lib = self.conv._lib
+    send_message_stream = lib.litert_lm_conversation_send_message_stream
+    original = send_message_stream.side_effect
+
+    def send_then_cancel(*args):
+      result = original(*args)
+      if send_message_stream.call_count == 1:
+        self.conv.cancel_process()
+      return result
+
+    send_message_stream.side_effect = send_then_cancel
 
     responses = list(self.conv.send_message_stream("Hi"))
 
     self.assertEqual([r.to_json() for r in responses], [_ANSWER])
+    responses = list(self.conv.send_message_stream("Again"))
+    self.assertEqual([r.to_json() for r in responses], [_ANSWER])
+
+  def test_send_message_cancelled_between_tool_call_rounds(self):
+    create_checked = self._fake_send_message([_TOOL_CALL, _ANSWER, _ANSWER])
+    self._cancel_during_the_tools()
+
+    with self.assertRaisesRegex(
+        litert_lm.LiteRtLmError, "cancelled by cancel_process"
+    ) as cm:
+      self.conv.send_message("What's the weather?")
+
+    self.assertEqual(cm.exception.status_code, _StatusCode.CANCELLED)
+    # The tool responses aren't sent back.
+    self.assertEqual(create_checked.call_count, 1)
+    # Nothing native was interrupted, so the next turn runs.
+    self.assertEqual(self.conv.send_message("Hi").to_json(), _ANSWER)
+
+  def test_stream_cancelled_between_tool_call_rounds(self):
+    self._fake_send_message_stream([
+        [{"text": _TOOL_CALL}, {"is_final": True}],
+        [{"text": _ANSWER}, {"is_final": True}],
+    ])
+    self._cancel_during_the_tools()
+
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
+      list(self.conv.send_message_stream("What's the weather?"))
+
+    self.assertEqual(cm.exception.status_code, _StatusCode.CANCELLED)
+    lib = self.conv._lib
+    lib.litert_lm_conversation_send_message_stream.assert_called_once()
+
+  def test_cancel_while_tools_are_rejected_is_cancelled(self):
+    handler = mock.create_autospec(litert_lm.ToolEventHandler, instance=True)
+
+    def approve_tool_call(tool_call):
+      del tool_call  # Unused.
+      self.conv.cancel_process()
+      return False
+
+    handler.approve_tool_call.side_effect = approve_tool_call
+    self.conv.tool_event_handler = handler
+    self._fake_send_message([_TOOL_CALL])
+
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
+      self.conv.send_message("What's the weather?")
+
+    self.assertEqual(cm.exception.status_code, _StatusCode.CANCELLED)
+    self.mock_tool.execute.assert_not_called()
+
+  def test_cancel_from_a_tool_skips_the_rest_of_the_batch(self):
+    other_tool = mock.create_autospec(litert_lm.Tool, instance=True)
+    self.conv._tools_map["other_tool"] = other_tool
+    self._fake_send_message([{
+        "role": "assistant",
+        "tool_calls": [
+            {"function": {"name": "my_tool", "arguments": {}}},
+            {"function": {"name": "other_tool", "arguments": {}}},
+        ],
+    }])
+    self._cancel_during_the_tools()
+
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
+      self.conv.send_message("What's the weather?")
+
+    self.assertEqual(cm.exception.status_code, _StatusCode.CANCELLED)
+    self.mock_tool.execute.assert_called_once()
+    other_tool.execute.assert_not_called()
+
+  def test_cancel_during_tool_execution_skips_process_tool_response(self):
+    handler = mock.create_autospec(litert_lm.ToolEventHandler, instance=True)
+    handler.approve_tool_call.return_value = True
+    self.conv.tool_event_handler = handler
+    self._fake_send_message([_TOOL_CALL])
+    self._cancel_during_the_tools()
+
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
+      self.conv.send_message("What's the weather?")
+
+    self.assertEqual(cm.exception.status_code, _StatusCode.CANCELLED)
+    handler.process_tool_response.assert_not_called()
+
+  def test_cancel_in_the_last_tool_call_round_is_cancelled_not_the_limit(self):
+    create_checked = self._fake_send_message([_TOOL_CALL] * 26)
+    original = create_checked.side_effect
+
+    def cancel_in_round_26(*args):
+      result = original(*args)
+      if create_checked.call_count == 26:
+        self.conv.cancel_process()
+      return result
+
+    create_checked.side_effect = cancel_in_round_26
+
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
+      self.conv.send_message("What's the weather?")
+
+    self.assertEqual(cm.exception.status_code, _StatusCode.CANCELLED)
+    self.assertEqual(self.mock_tool.execute.call_count, 25)
 
   def test_stream_tool_call_round_limit_is_resource_exhausted(self):
     self._fake_send_message_stream(
@@ -388,10 +584,22 @@ class SessionErrorsTest(parameterized.TestCase):
 
     self.assertEqual([r.texts for r in responses], [["Hello"]])
 
-  def test_stream_ends_without_error_when_cancelled(self):
+  def test_stream_cancel_is_cancelled_error(self):
     self._fake_run_decode_stream([{"text": "Hello"}, _CANCELLED_CHUNK])
+    stream = self.session.run_decode_stream()
 
-    responses = list(self.session.run_decode_stream())
+    self.assertEqual(next(stream).texts, ["Hello"])
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
+      next(stream)
+    self.assertEqual(cm.exception.status_code, _StatusCode.CANCELLED)
+
+  def test_stream_stopped_by_the_caller_ends_without_error(self):
+    self._fake_run_decode_stream([{"text": "Hello"}, _CANCELLED_CHUNK])
+    responses = []
+
+    for response in self.session.run_decode_stream():
+      responses.append(response)
+      break
 
     self.assertEqual([r.texts for r in responses], [["Hello"]])
 

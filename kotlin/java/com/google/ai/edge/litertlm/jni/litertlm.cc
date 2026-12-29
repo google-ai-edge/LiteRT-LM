@@ -115,16 +115,50 @@ using litert::lm::jni::ClassAndMethod;
 using litert::lm::jni::GetClassAndMethod;
 using litert::lm::jni::GetJniEnvAndAttach;
 using litert::lm::jni::JStringToStandardUtf8;
-using litert::lm::jni::JStringToString;
 using litert::lm::jni::NewStringStandardUTF;
 using litert::lm::jni::ScopedGlobalRef;
 using litert::lm::jni::ScopedLocalRef;
 using litert::lm::jni::ToJavaFloatArray;
 
+// Throws a Kotlin `LiteRtLmCancellationException`, a `CancellationException`
+// with the status code `CANCELLED`, with `message`.
+void ThrowLiteRtLmCancellationException(JNIEnv* env,
+                                        const std::string& message) {
+  // On failure, each JNI call below leaves a pending exception, e.g. an
+  // OutOfMemoryError, which is thrown instead.
+  ScopedLocalRef<jclass> exception_class(
+      env, env->FindClass(
+               "com/google/ai/edge/litertlm/LiteRtLmCancellationException"));
+  if (exception_class.get() == nullptr) {
+    return;
+  }
+  jmethodID constructor = env->GetMethodID(exception_class.get(), "<init>",
+                                           "(Ljava/lang/String;)V");
+  if (constructor == nullptr) {
+    return;
+  }
+  ScopedLocalRef<jstring> j_message(env, NewStringStandardUTF(env, message));
+  if (j_message.get() == nullptr) {
+    return;
+  }
+  ScopedLocalRef<jthrowable> exception(
+      env, static_cast<jthrowable>(env->NewObject(
+               exception_class.get(), constructor, j_message.get())));
+  if (exception.get() != nullptr) {
+    env->Throw(exception.get());
+  }
+}
+
 // Throws a Kotlin `LiteRtLmJniException` with `message` and the status code
-// `code`, which the exception exposes as its `statusCode`.
+// `code`, which the exception exposes as its `statusCode`. A call interrupted
+// by CancelProcess() (`kCancelled`) throws a `LiteRtLmCancellationException`
+// instead, so that callers can keep detecting it as a `CancellationException`.
 void ThrowLiteRtLmJniException(JNIEnv* env, absl::StatusCode code,
                                const std::string& message) {
+  if (code == absl::StatusCode::kCancelled) {
+    ThrowLiteRtLmCancellationException(env, message);
+    return;
+  }
   // On failure, each JNI call below leaves a pending exception, e.g. an
   // OutOfMemoryError, which is thrown instead.
   ScopedLocalRef<jclass> exception_class(
@@ -282,7 +316,12 @@ absl::AnyInvocable<void(absl::StatusOr<Responses>)> CreateSessionStreamCallback(
         env->DeleteLocalRef(message);
         callback_ref.reset();
       } else if (responses->GetTaskState() ==
-                 litert::lm::TaskState::kCancelled) {
+                     litert::lm::TaskState::kCancelled ||
+                 responses->GetTaskState() ==
+                     litert::lm::TaskState::kDependentTaskCancelled) {
+        // kDependentTaskCancelled too: a decode stream that starts with an
+        // internal prefill task (prompt template applied in the session) ends
+        // that way when the prefill is cancelled, and must also end here.
         jstring message = NewStringStandardUTF(env, "Process cancelled.");
         env->CallVoidMethod(callback_global, on_error_mid,
                             static_cast<jint>(absl::StatusCode::kCancelled),
@@ -332,26 +371,29 @@ std::vector<InputData> GetNativeInputData(JNIEnv* env,
   std::vector<InputData> contents;
   contents.reserve(num_inputs);
   for (jsize i = 0; i < num_inputs; ++i) {
-    jobject input_obj = env->GetObjectArrayElement(input_data, i);
-    if (env->IsInstanceOf(input_obj, text_class)) {
-      jstring text_jstr =
-          (jstring)env->CallObjectMethod(input_obj, text_get_text_mid);
-      const char* text_chars = env->GetStringUTFChars(text_jstr, nullptr);
-      contents.emplace_back(InputText(text_chars));
-      env->ReleaseStringUTFChars(text_jstr, text_chars);
-      env->DeleteLocalRef(text_jstr);
-    } else if (env->IsInstanceOf(input_obj, audio_class)) {
+    ScopedLocalRef<jobject> input_obj(env,
+                                      env->GetObjectArrayElement(input_data, i));
+    if (env->IsInstanceOf(input_obj.get(), text_class)) {
+      ScopedLocalRef<jstring> text_jstr(
+          env, (jstring)env->CallObjectMethod(input_obj.get(), text_get_text_mid));
+      std::string text_str;
+      if (!JStringToStandardUtf8(env, text_jstr.get(), /*allow_nul=*/true,
+                                 &text_str)) {
+        break;
+      }
+      contents.emplace_back(InputText(std::move(text_str)));
+    } else if (env->IsInstanceOf(input_obj.get(), audio_class)) {
       jbyteArray bytes_jarr =
-          (jbyteArray)env->CallObjectMethod(input_obj, audio_get_bytes_mid);
+          (jbyteArray)env->CallObjectMethod(input_obj.get(), audio_get_bytes_mid);
       jsize len = env->GetArrayLength(bytes_jarr);
       jbyte* bytes = env->GetByteArrayElements(bytes_jarr, nullptr);
       contents.emplace_back(
           InputAudio(std::string(reinterpret_cast<char*>(bytes), len)));
       env->ReleaseByteArrayElements(bytes_jarr, bytes, JNI_ABORT);
       env->DeleteLocalRef(bytes_jarr);
-    } else if (env->IsInstanceOf(input_obj, image_class)) {
+    } else if (env->IsInstanceOf(input_obj.get(), image_class)) {
       jbyteArray bytes_jarr =
-          (jbyteArray)env->CallObjectMethod(input_obj, image_get_bytes_mid);
+          (jbyteArray)env->CallObjectMethod(input_obj.get(), image_get_bytes_mid);
       jsize len = env->GetArrayLength(bytes_jarr);
       jbyte* bytes = env->GetByteArrayElements(bytes_jarr, nullptr);
       contents.emplace_back(
@@ -362,7 +404,6 @@ std::vector<InputData> GetNativeInputData(JNIEnv* env,
       ThrowLiteRtLmJniException(env, absl::StatusCode::kInvalidArgument,
                                 "Unsupported InputData type");
     }
-    env->DeleteLocalRef(input_obj);
   }
 
   env->DeleteLocalRef(text_class);
@@ -600,7 +641,12 @@ absl::StatusOr<std::optional<litert::lm::ToolChoice>> CreateToolChoiceFromJni(
       ScopedLocalRef<jstring> name(
           env, static_cast<jstring>(
                    env->GetObjectArrayElement(tool_choice_names, i)));
-      names.push_back(JStringToString(env, name.get()));
+      std::string name_str;
+      if (!JStringToStandardUtf8(env, name.get(), /*allow_nul=*/false,
+                                 &name_str)) {
+        return absl::InvalidArgumentError("Invalid tool choice name.");
+      }
+      names.push_back(std::move(name_str));
     }
   }
   switch (tool_choice_type) {
@@ -631,16 +677,20 @@ absl::StatusOr<std::optional<litert::lm::ToolChoice>> CreateToolChoiceFromJni(
   }
 }
 
-nlohmann::ordered_json GetExtraContextJson(JNIEnv* env,
-                                           jstring extra_context_json_string) {
-  const char* extra_context_chars =
-      env->GetStringUTFChars(extra_context_json_string, nullptr);
-  nlohmann::ordered_json extra_context_json;
-  if (extra_context_chars != nullptr) {
-    extra_context_json = nlohmann::ordered_json::parse(extra_context_chars);
+// Converts `json_string` to standard UTF-8 and parses it as JSON. Returns
+// nullopt if a Java exception is thrown, or a null JSON value if `json_string`
+// is null or empty.
+std::optional<nlohmann::ordered_json> ParseJsonJString(JNIEnv* env,
+                                                       jstring json_string) {
+  std::string json_str;
+  if (!JStringToStandardUtf8(env, json_string, /*allow_nul=*/false,
+                             &json_str)) {
+    return std::nullopt;
   }
-  env->ReleaseStringUTFChars(extra_context_json_string, extra_context_chars);
-  return extra_context_json;
+  if (json_str.empty()) {
+    return nlohmann::ordered_json();
+  }
+  return nlohmann::ordered_json::parse(json_str);
 }
 
 std::optional<int> GetOptionalInt(JNIEnv* env, jobject integer_obj) {
@@ -1694,14 +1744,7 @@ LITERTLM_JNIEXPORT jobject JNICALL JNI_METHOD(nativeRunTextScoring)(
   }
   // A cancelled scoring task ends with an OK status and no scores.
   if (responses->GetTaskState() == litert::lm::TaskState::kCancelled) {
-    ScopedLocalRef<jclass> cancellation_exception_class(
-        env, env->FindClass("java/util/concurrent/CancellationException"));
-    // On failure, FindClass leaves a pending exception, which is thrown
-    // instead.
-    if (cancellation_exception_class.get() != nullptr) {
-      env->ThrowNew(cancellation_exception_class.get(),
-                    "Text scoring was cancelled.");
-    }
+    ThrowLiteRtLmCancellationException(env, "Text scoring was cancelled.");
     return nullptr;
   }
 
@@ -1885,33 +1928,28 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateConversation)(
   // Create the Preface from the system instruction and tools.
   JsonPreface json_preface;
 
-  const char* messages_chars =
-      env->GetStringUTFChars(messages_json_string, nullptr);
-  std::string messages_json_str(messages_chars);
-  env->ReleaseStringUTFChars(messages_json_string, messages_chars);
-  json_preface.messages = nlohmann::ordered_json::parse(messages_json_str);
+  auto messages_json = ParseJsonJString(env, messages_json_string);
+  if (!messages_json.has_value()) return 0;
+  json_preface.messages = std::move(*messages_json);
 
-  const char* tools_description_chars =
-      env->GetStringUTFChars(tools_description_json_string, nullptr);
-  auto tool_json = nlohmann::ordered_json::parse(tools_description_chars);
-  env->ReleaseStringUTFChars(tools_description_json_string,
-                             tools_description_chars);
+  auto tool_json = ParseJsonJString(env, tools_description_json_string);
+  if (!tool_json.has_value()) return 0;
 
-  if (tool_json.is_array()) {
+  if (tool_json->is_array()) {
     nlohmann::ordered_json::array_t tool_json_array =
-        tool_json.get<nlohmann::ordered_json::array_t>();
+        tool_json->get<nlohmann::ordered_json::array_t>();
     json_preface.tools = tool_json_array;
   } else {
     ThrowLiteRtLmJniException(
         env, absl::StatusCode::kInvalidArgument,
-        "tools_json should be a json array. Got: " + tool_json.dump());
+        "tools_json should be a json array. Got: " + tool_json->dump());
     return 0;
   }
 
-  nlohmann::ordered_json extra_context =
-      GetExtraContextJson(env, extra_context_json_string);
-  if (!extra_context.is_null() && !extra_context.empty()) {
-    json_preface.extra_context = extra_context;
+  auto extra_context = ParseJsonJString(env, extra_context_json_string);
+  if (!extra_context.has_value()) return 0;
+  if (!extra_context->is_null() && !extra_context->empty()) {
+    json_preface.extra_context = std::move(*extra_context);
   }
 
   // Create a ConversationConfig::Builder
@@ -1942,15 +1980,12 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateConversation)(
   // the LlmMetadata or the default channels for the model type.
   // If channels is an empty array, channels will be disabled.
   if (channels_json_string != nullptr) {
-    const char* channels_chars =
-        env->GetStringUTFChars(channels_json_string, nullptr);
-    std::string channels_json_str(channels_chars);
-    env->ReleaseStringUTFChars(channels_json_string, channels_chars);
-    auto channels_json = nlohmann::ordered_json::parse(channels_json_str);
+    auto channels_json = ParseJsonJString(env, channels_json_string);
+    if (!channels_json.has_value()) return 0;
 
     std::vector<litert::lm::Channel> channels;
-    if (channels_json.is_array()) {
-      for (const auto& channel_item : channels_json) {
+    if (channels_json->is_array()) {
+      for (const auto& channel_item : *channels_json) {
         channels.push_back({channel_item["channel_name"].get<std::string>(),
                             channel_item["start"].get<std::string>(),
                             channel_item["end"].get<std::string>()});
@@ -1961,11 +1996,12 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateConversation)(
 
   // Set the overwrite prompt template, if provided.
   if (overwrite_prompt_template != nullptr) {
-    const char* overwrite_prompt_template_chars =
-        env->GetStringUTFChars(overwrite_prompt_template, nullptr);
-    std::string overwrite_prompt_template_str(overwrite_prompt_template_chars);
-    env->ReleaseStringUTFChars(overwrite_prompt_template,
-                               overwrite_prompt_template_chars);
+    std::string overwrite_prompt_template_str;
+    if (!JStringToStandardUtf8(env, overwrite_prompt_template,
+                               /*allow_nul=*/false,
+                               &overwrite_prompt_template_str)) {
+      return 0;
+    }
     if (!overwrite_prompt_template_str.empty()) {
       conversation_config_builder.SetOverwritePromptTemplate(
           litert::lm::PromptTemplate(overwrite_prompt_template_str));
@@ -2036,15 +2072,15 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeSendMessageAsync)(
   Conversation* conversation =
       reinterpret_cast<Conversation*>(conversation_pointer);
 
-  const char* json_chars = env->GetStringUTFChars(messageJSONString, nullptr);
-  litert::lm::Message json_message = nlohmann::ordered_json::parse(json_chars);
-  env->ReleaseStringUTFChars(messageJSONString, json_chars);
+  auto parsed_message = ParseJsonJString(env, messageJSONString);
+  if (!parsed_message.has_value()) return;
+  litert::lm::Message json_message = std::move(*parsed_message);
 
   litert::lm::OptionalArgs optional_args;
-  nlohmann::ordered_json extra_context =
-      GetExtraContextJson(env, extraContextJsonString);
-  if (!extra_context.is_null() && !extra_context.empty()) {
-    optional_args.extra_context = extra_context;
+  auto extra_context = ParseJsonJString(env, extraContextJsonString);
+  if (!extra_context.has_value()) return;
+  if (!extra_context->is_null() && !extra_context->empty()) {
+    optional_args.extra_context = std::move(*extra_context);
   }
 
   auto args = GetDataProcessorArguments(env, conversation, visual_token_budget);
@@ -2086,16 +2122,17 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeSendMessageAsync)(
           litert::lm::LlgConstraintType::kJsonSchema;
     }
     if (constraint_string != nullptr) {
-      const char* constraint_chars =
-          env->GetStringUTFChars(constraint_string, nullptr);
-      constraint_arg.constraint_string = constraint_chars;
-      env->ReleaseStringUTFChars(constraint_string, constraint_chars);
+      if (!JStringToStandardUtf8(env, constraint_string, /*allow_nul=*/false,
+                                 &constraint_arg.constraint_string)) {
+        return;
+      }
     }
     optional_args.decoding_constraint = constraint_arg;
   }
 
   auto tool_choice =
       CreateToolChoiceFromJni(env, tool_choice_type, tool_choice_names);
+  if (env->ExceptionCheck()) return;
   if (!tool_choice.ok()) {
     ThrowLiteRtLmJniException(
         env, tool_choice.status(),
@@ -2205,15 +2242,15 @@ LITERTLM_JNIEXPORT jstring JNICALL JNI_METHOD(nativeSendMessage)(
   Conversation* conversation =
       reinterpret_cast<Conversation*>(conversation_pointer);
 
-  const char* json_chars = env->GetStringUTFChars(messageJSONString, nullptr);
-  litert::lm::Message json_message = nlohmann::ordered_json::parse(json_chars);
-  env->ReleaseStringUTFChars(messageJSONString, json_chars);
+  auto parsed_message = ParseJsonJString(env, messageJSONString);
+  if (!parsed_message.has_value()) return nullptr;
+  litert::lm::Message json_message = std::move(*parsed_message);
 
   litert::lm::OptionalArgs optional_args;
-  nlohmann::ordered_json extra_context =
-      GetExtraContextJson(env, extraContextJsonString);
-  if (!extra_context.is_null() && !extra_context.empty()) {
-    optional_args.extra_context = extra_context;
+  auto extra_context = ParseJsonJString(env, extraContextJsonString);
+  if (!extra_context.has_value()) return nullptr;
+  if (!extra_context->is_null() && !extra_context->empty()) {
+    optional_args.extra_context = std::move(*extra_context);
   }
 
   auto args = GetDataProcessorArguments(env, conversation, visual_token_budget);
@@ -2255,16 +2292,17 @@ LITERTLM_JNIEXPORT jstring JNICALL JNI_METHOD(nativeSendMessage)(
           litert::lm::LlgConstraintType::kJsonSchema;
     }
     if (constraint_string != nullptr) {
-      const char* constraint_chars =
-          env->GetStringUTFChars(constraint_string, nullptr);
-      constraint_arg.constraint_string = constraint_chars;
-      env->ReleaseStringUTFChars(constraint_string, constraint_chars);
+      if (!JStringToStandardUtf8(env, constraint_string, /*allow_nul=*/false,
+                                 &constraint_arg.constraint_string)) {
+        return nullptr;
+      }
     }
     optional_args.decoding_constraint = constraint_arg;
   }
 
   auto tool_choice =
       CreateToolChoiceFromJni(env, tool_choice_type, tool_choice_names);
+  if (env->ExceptionCheck()) return nullptr;
   if (!tool_choice.ok()) {
     ThrowLiteRtLmJniException(env, tool_choice.status(),
                               absl::StrCat("Failed to call nativeSendMessage: ",
@@ -2300,15 +2338,15 @@ LITERTLM_JNIEXPORT jstring JNICALL JNI_METHOD(
   Conversation* conversation =
       reinterpret_cast<Conversation*>(conversation_pointer);
 
-  const char* json_chars = env->GetStringUTFChars(messageJSONString, nullptr);
-  litert::lm::Message json_message = nlohmann::ordered_json::parse(json_chars);
-  env->ReleaseStringUTFChars(messageJSONString, json_chars);
+  auto parsed_message = ParseJsonJString(env, messageJSONString);
+  if (!parsed_message.has_value()) return nullptr;
+  litert::lm::Message json_message = std::move(*parsed_message);
 
   litert::lm::OptionalArgs optional_args;
-  nlohmann::ordered_json extra_context =
-      GetExtraContextJson(env, extraContextJsonString);
-  if (!extra_context.is_null() && !extra_context.empty()) {
-    optional_args.extra_context = extra_context;
+  auto extra_context = ParseJsonJString(env, extraContextJsonString);
+  if (!extra_context.has_value()) return nullptr;
+  if (!extra_context->is_null() && !extra_context->empty()) {
+    optional_args.extra_context = std::move(*extra_context);
   }
 
   auto response = conversation->RenderMessageIntoString(

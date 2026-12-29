@@ -374,5 +374,306 @@ TEST(GetOpenChannelNameTest, EmptyChannelSharedNewlineIsClosed) {
   EXPECT_THAT(*open_channel, Eq("thought"));
 }
 
+TEST(StripTrailingClosedChannelsTest, Gemma4EmptyThoughtBlock) {
+  std::vector<Channel> channels = {
+      {"thought", "<|channel>thought\n", "<channel|>"}};
+  auto stripped = StripTrailingClosedChannels(
+      "<|turn>model\n<|channel>thought\n<channel|>", channels);
+  ASSERT_TRUE(stripped.has_value());
+  EXPECT_THAT(stripped->prefix, Eq("<|turn>model\n"));
+  EXPECT_THAT(stripped->trailing_whitespace, IsEmpty());
+}
+
+TEST(StripTrailingClosedChannelsTest,
+     QwenEmptyThoughtBlockWithTrailingNewlines) {
+  std::vector<Channel> channels = {{"thought", "<think>\n", "\n</think>"}};
+  auto stripped = StripTrailingClosedChannels(
+      "<|im_start|>assistant\n<think>\n\n</think>\n\n", channels);
+  ASSERT_TRUE(stripped.has_value());
+  EXPECT_THAT(stripped->prefix, Eq("<|im_start|>assistant\n"));
+  EXPECT_THAT(stripped->trailing_whitespace, Eq("\n\n"));
+
+  // Also verify templates whose end delimiter omits the leading newline.
+  std::vector<Channel> channels_no_leading_nl = {
+      {"thought", "<think>\n", "</think>"}};
+  auto stripped_no_nl = StripTrailingClosedChannels(
+      "<|im_start|>assistant\n<think>\n\n</think>\n\n", channels_no_leading_nl);
+  ASSERT_TRUE(stripped_no_nl.has_value());
+  EXPECT_THAT(stripped_no_nl->prefix, Eq("<|im_start|>assistant\n"));
+  EXPECT_THAT(stripped_no_nl->trailing_whitespace, Eq("\n\n"));
+}
+
+TEST(StripTrailingClosedChannelsTest, SharedNewlineEmptyChannelBlock) {
+  std::vector<Channel> channels = {{"thought", "<think>\n", "\n</think>"}};
+  auto stripped = StripTrailingClosedChannels(
+      "<|im_start|>assistant\n<think>\n</think>\n\n", channels);
+  ASSERT_TRUE(stripped.has_value());
+  EXPECT_THAT(stripped->prefix, Eq("<|im_start|>assistant\n"));
+  EXPECT_THAT(stripped->trailing_whitespace, Eq("\n\n"));
+}
+
+TEST(StripTrailingClosedChannelsTest, ChannelEndWithTrailingWhitespace) {
+  std::vector<Channel> channels_two_nl = {
+      {"thought", "<think>\n", "</think>\n\n"}};
+  auto stripped = StripTrailingClosedChannels(
+      "<|im_start|>assistant\n<think>\n\n</think>\n\n", channels_two_nl);
+  ASSERT_TRUE(stripped.has_value());
+  EXPECT_THAT(stripped->prefix, Eq("<|im_start|>assistant\n"));
+  EXPECT_THAT(stripped->trailing_whitespace, IsEmpty());
+
+  std::vector<Channel> channels_one_nl = {
+      {"thought", "<think>\n", "\n</think>\n"}};
+  auto stripped_one_nl = StripTrailingClosedChannels(
+      "<|im_start|>assistant\n<think>\n\n</think>\n\n", channels_one_nl);
+  ASSERT_TRUE(stripped_one_nl.has_value());
+  EXPECT_THAT(stripped_one_nl->prefix, Eq("<|im_start|>assistant\n"));
+  EXPECT_THAT(stripped_one_nl->trailing_whitespace, Eq("\n"));
+}
+
+TEST(StripTrailingClosedChannelsTest, MultipleTrailingClosedChannels) {
+  std::vector<Channel> channels = {
+      {"thought", "<think>", "</think>"},
+      {"meta", "<meta>", "</meta>"},
+  };
+  auto stripped = StripTrailingClosedChannels(
+      "<|im_start|>assistant\n<think></think>\n<meta></meta>\n\n", channels);
+  ASSERT_TRUE(stripped.has_value());
+  EXPECT_THAT(stripped->prefix, Eq("<|im_start|>assistant\n"));
+  EXPECT_THAT(stripped->trailing_whitespace, Eq("\n\n"));
+}
+
+TEST(StripTrailingClosedChannelsTest, OpenChannelNotStripped) {
+  std::vector<Channel> channels = {{"thought", "<think>\n", "\n</think>"}};
+  EXPECT_FALSE(
+      StripTrailingClosedChannels("<|im_start|>assistant\n<think>\n", channels)
+          .has_value());
+}
+
+TEST(StripTrailingClosedChannelsTest,
+     NonWhitespaceAfterClosedChannelNotStripped) {
+  std::vector<Channel> channels = {
+      {"thought", "<|channel>thought\n", "<channel|>"}};
+  EXPECT_FALSE(StripTrailingClosedChannels(
+                   "<|turn>model\n<|channel>thought\n<channel|>prefix",
+                   channels)
+                   .has_value());
+}
+
+TEST(StripTrailingClosedChannelsTest,
+     StrayEndTagAfterSharedNewlineClosedChannelNotStripped) {
+  std::vector<Channel> channels = {{"thought", "<think>\n", "\n</think>"}};
+  EXPECT_FALSE(
+      StripTrailingClosedChannels("<think>\n</think> text \n</think>", channels)
+          .has_value());
+}
+
+TEST(StripTrailingClosedChannelsTest,
+     StrayEndTagAfterStandardClosedChannelNotStripped) {
+  std::vector<Channel> channels = {{"thought", "<think>", "</think>"}};
+  EXPECT_FALSE(
+      StripTrailingClosedChannels("<think>a</think> text </think>", channels)
+          .has_value());
+}
+
+TEST(StripTrailingClosedChannelsTest, NonEmptyClosedChannelBody) {
+  std::vector<Channel> channels = {
+      {"thought", "<|channel>thought\n", "<channel|>"}};
+  auto stripped = StripTrailingClosedChannels(
+      "<|turn>model\n<|channel>thought\nnotes<channel|>", channels);
+  ASSERT_TRUE(stripped.has_value());
+  EXPECT_THAT(stripped->prefix, Eq("<|turn>model\n"));
+  EXPECT_THAT(stripped->trailing_whitespace, IsEmpty());
+}
+
+TEST(StripTrailingClosedChannelsTest, SharedEndTagSelectsRightmostChannel) {
+  std::vector<Channel> channels = {
+      {"a", "<|channel>a\n", "<channel|>"},
+      {"b", "<|channel>b\n", "<channel|>"},
+  };
+  // Earlier channel `a` is unclosed, while `b` is closed at the end: only `b`
+  // should be stripped.
+  auto partial = StripTrailingClosedChannels(
+      "<|turn>model\n<|channel>a\nopen<|channel>b\n<channel|>", channels);
+  ASSERT_TRUE(partial.has_value());
+  EXPECT_THAT(partial->prefix, Eq("<|turn>model\n<|channel>a\nopen"));
+  EXPECT_THAT(partial->trailing_whitespace, IsEmpty());
+
+  // Two consecutive closed channels sharing an end tag are both stripped.
+  auto both = StripTrailingClosedChannels(
+      "<|turn>model\n<|channel>a\n<channel|><|channel>b\n<channel|>",
+      channels);
+  ASSERT_TRUE(both.has_value());
+  EXPECT_THAT(both->prefix, Eq("<|turn>model\n"));
+  EXPECT_THAT(both->trailing_whitespace, IsEmpty());
+}
+
+TEST(StripTrailingClosedChannelsTest, OverlappingAndIdenticalDelimiters) {
+  // `start` is a prefix of `end`: stray end tag after non-channel text must not
+  // match `start` inside the earlier `end`.
+  std::vector<Channel> prefix_channels = {{"c", "<|>", "<|>end"}};
+  EXPECT_FALSE(StripTrailingClosedChannels("prefix<|>a<|>end text <|>end",
+                                           prefix_channels)
+                   .has_value());
+  auto closed_prefix =
+      StripTrailingClosedChannels("prefix<|>a<|>end", prefix_channels);
+  ASSERT_TRUE(closed_prefix.has_value());
+  EXPECT_THAT(closed_prefix->prefix, Eq("prefix"));
+
+  // `start == end`: closed pair followed by non-channel text and an unclosed
+  // start tag must not strip.
+  std::vector<Channel> same_channels = {{"c", "***", "***"}};
+  EXPECT_FALSE(
+      StripTrailingClosedChannels("prefix***a*** text ***", same_channels)
+          .has_value());
+  auto closed_same =
+      StripTrailingClosedChannels("prefix***a***", same_channels);
+  ASSERT_TRUE(closed_same.has_value());
+  EXPECT_THAT(closed_same->prefix, Eq("prefix"));
+}
+
+TEST(StripTrailingClosedChannelsTest, WhitespaceOnlyEndDelimiter) {
+  std::vector<Channel> newline_end = {{"thought", "Thought: ", "\n"}};
+  auto stripped_empty =
+      StripTrailingClosedChannels("model\nThought: \n", newline_end);
+  ASSERT_TRUE(stripped_empty.has_value());
+  EXPECT_THAT(stripped_empty->prefix, Eq("model\n"));
+  EXPECT_THAT(stripped_empty->trailing_whitespace, IsEmpty());
+
+  std::vector<Channel> shared_nl_end = {{"thought", "<think>\n", "\n\n"}};
+  auto stripped_shared =
+      StripTrailingClosedChannels("model\n<think>\n\n", shared_nl_end);
+  ASSERT_TRUE(stripped_shared.has_value());
+  EXPECT_THAT(stripped_shared->prefix, Eq("model\n"));
+  EXPECT_THAT(stripped_shared->trailing_whitespace, IsEmpty());
+}
+
+TEST(StripTrailingClosedChannelsTest, EmptyInputsAndInvalidChannels) {
+  std::vector<Channel> channels = {
+      {"", "<think>", "</think>"},
+      {"thought", "", "</think>"},
+      {"thought", "<think>", ""},
+      {"thought", "<|channel>thought\n", "<channel|>"},
+  };
+  EXPECT_FALSE(StripTrailingClosedChannels("", channels).has_value());
+  EXPECT_FALSE(StripTrailingClosedChannels("  \n\t", channels).has_value());
+  EXPECT_FALSE(StripTrailingClosedChannels("<|turn>model\n", {}).has_value());
+  EXPECT_FALSE(
+      StripTrailingClosedChannels("<|turn>model\n", channels).has_value());
+  EXPECT_FALSE(
+      StripTrailingClosedChannels("<think></think>", channels).has_value());
+}
+
+TEST(TryGetRefillTextAfterClosedChannelPromptTest, Gemma4ClosedThoughtPrompt) {
+  std::vector<Channel> channels = {
+      {"thought", "<|channel>thought\n", "<channel|>"}};
+  const std::string old_base = "<|turn>user\nHi<turn|>\n";
+  const std::string old_string =
+      old_base + "<|turn>model\n<|channel>thought\n<channel|>";
+  const std::string new_string = old_base + "<|turn>model\nHello!<turn|>\n";
+
+  auto refill = TryGetRefillTextAfterClosedChannelPrompt(old_string, old_base,
+                                                         new_string, channels);
+  ASSERT_TRUE(refill.has_value());
+  EXPECT_THAT(*refill, Eq("Hello!<turn|>\n"));
+}
+
+TEST(TryGetRefillTextAfterClosedChannelPromptTest,
+     QwenClosedThoughtPromptStripsMatchingTrailingWhitespace) {
+  std::vector<Channel> channels = {{"thought", "<think>\n", "\n</think>"}};
+  const std::string old_base = "<|im_start|>user\nHi<|im_end|>\n";
+  const std::string old_string =
+      old_base + "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+  const std::string new_string =
+      old_base + "<|im_start|>assistant\n\n\nHello!<|im_end|>\n";
+
+  auto refill = TryGetRefillTextAfterClosedChannelPrompt(old_string, old_base,
+                                                         new_string, channels);
+  ASSERT_TRUE(refill.has_value());
+  EXPECT_THAT(*refill, Eq("Hello!<|im_end|>\n"));
+}
+
+TEST(TryGetRefillTextAfterClosedChannelPromptTest,
+     BestEffortRecoveryWhenTrailingWhitespaceOmitted) {
+  std::vector<Channel> channels = {{"thought", "<think>\n", "\n</think>"}};
+  const std::string old_base = "<|im_start|>user\nHi<|im_end|>\n";
+  const std::string old_string =
+      old_base + "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+  const std::string new_string =
+      old_base + "<|im_start|>assistant\nHello!<|im_end|>\n";
+
+  auto refill = TryGetRefillTextAfterClosedChannelPrompt(old_string, old_base,
+                                                         new_string, channels);
+  ASSERT_TRUE(refill.has_value());
+  EXPECT_THAT(*refill, Eq("Hello!<|im_end|>\n"));
+}
+
+TEST(TryGetRefillTextAfterClosedChannelPromptTest,
+     RejectsPreservedChannelBlock) {
+  std::vector<Channel> gemma_channels = {
+      {"thought", "<|channel>thought\n", "<channel|>"}};
+  const std::string gemma_base = "<|turn>user\nHi<turn|>\n";
+  const std::string gemma_old =
+      gemma_base + "<|turn>model\n<|channel>thought\n<channel|>";
+  const std::string gemma_new =
+      gemma_base + "<|turn>model\n<|channel>thought\nnotes<channel|>Hello!";
+  EXPECT_FALSE(TryGetRefillTextAfterClosedChannelPrompt(
+                   gemma_old, gemma_base, gemma_new, gemma_channels)
+                   .has_value());
+
+  // Also reject when leading whitespace precedes a preserved channel block.
+  std::vector<Channel> qwen_channels = {{"thought", "<think>\n", "\n</think>"}};
+  const std::string qwen_base = "<|im_start|>user\nHi<|im_end|>\n";
+  const std::string qwen_old =
+      qwen_base + "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+  const std::string qwen_new =
+      qwen_base + "<|im_start|>assistant\n  <think>\nnotes\n</think>\n\nHello!";
+  EXPECT_FALSE(TryGetRefillTextAfterClosedChannelPrompt(qwen_old, qwen_base,
+                                                        qwen_new, qwen_channels)
+                   .has_value());
+}
+
+TEST(TryGetRefillTextAfterClosedChannelPromptTest,
+     ReturnsNulloptOnMismatchedBasePrefixOrNonChannelPrompt) {
+  std::vector<Channel> channels = {
+      {"thought", "<|channel>thought\n", "<channel|>"}};
+  const std::string old_base = "<|turn>user\nHi<turn|>\n";
+  const std::string old_string =
+      old_base + "<|turn>model\n<|channel>thought\n<channel|>";
+  const std::string new_string = old_base + "<|turn>model\nHello!<turn|>\n";
+
+  // `old_string` does not start with `old_base_string`.
+  EXPECT_FALSE(
+      TryGetRefillTextAfterClosedChannelPrompt(
+          old_string, "<|turn>user\nOther<turn|>\n", new_string, channels)
+          .has_value());
+
+  // `new_string` does not start with `old_base_string`.
+  EXPECT_FALSE(TryGetRefillTextAfterClosedChannelPrompt(
+                   old_string, old_base,
+                   "<|turn>user\nOther<turn|>\n<|turn>model\nHello!<turn|>\n",
+                   channels)
+                   .has_value());
+
+  // Generation prompt does not end with a closed channel block.
+  EXPECT_FALSE(TryGetRefillTextAfterClosedChannelPrompt(
+                   old_base + "<|turn>model\n", old_base, new_string, channels)
+                   .has_value());
+  EXPECT_FALSE(TryGetRefillTextAfterClosedChannelPrompt(
+                   old_base + "<|turn>model\n<|channel>thought\n", old_base,
+                   new_string, channels)
+                   .has_value());
+
+  // `new_suffix` does not start with the stripped assistant turn prefix.
+  EXPECT_FALSE(TryGetRefillTextAfterClosedChannelPrompt(
+                   old_string, old_base,
+                   old_base + "<|turn>assistant\nHello!<turn|>\n", channels)
+                   .has_value());
+
+  // No configured channels.
+  EXPECT_FALSE(TryGetRefillTextAfterClosedChannelPrompt(old_string, old_base,
+                                                        new_string, {})
+                   .has_value());
+}
+
 }  // namespace
 }  // namespace litert::lm

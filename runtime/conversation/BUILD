@@ -354,6 +354,7 @@ cc_test(
     size = "medium",
     srcs = ["conversation_test.cc"],
     data = [
+        "//models/gemma4:chat_template.jinja",
         "//runtime/components/testdata",
         "//runtime/testdata",
         "//support/preprocessor/testdata",

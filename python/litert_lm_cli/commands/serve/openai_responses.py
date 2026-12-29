@@ -306,6 +306,7 @@ def handle_post_responses(handler: Any) -> None:
         sampler_config=None,
         thinking_config=thinking_config,
         constrained_decoding_config=constrained_decoding_config,
+        allow_file_paths=False,
     ) as conv:
       now = datetime.datetime.now(datetime.timezone.utc)
       now_str = now.strftime("%Y%m%d%H%M%S%f")

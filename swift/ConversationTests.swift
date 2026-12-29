@@ -37,6 +37,8 @@ private struct NeverCalledTool: Tool {
 class ConversationTests: XCTestCase {
 
   var engine: Engine!
+  var testModelPath: String!
+  var testMultiPrefillModelPath: String!
 
   override func setUp() async throws {
     try await super.setUp()
@@ -44,6 +46,11 @@ class ConversationTests: XCTestCase {
     let modelResource =
       "runtime/testdata/test_lm.litertlm"
     let modelPath = testDataPath(forResource: modelResource)
+    self.testModelPath = modelPath
+    self.testMultiPrefillModelPath = URL(fileURLWithPath: modelPath)
+      .deletingLastPathComponent()
+      .appendingPathComponent("test_lm_multi_prefill.litertlm")
+      .path
     ExperimentalFlags.optIntoExperimentalAPIs()
     ExperimentalFlags.enableBenchmark = true
     ExperimentalFlags.visualTokenBudget = 10
@@ -271,19 +278,41 @@ class ConversationTests: XCTestCase {
     }
 
     XCTAssertNotNil(didReceiveError, "Stream should throw an error when cancelled.")
-    if let error = didReceiveError as? LiteRTLMError,
-      case .conversation(let conversationError) = error,
-      case .invalidResponse(let details) = conversationError
-    {
-      XCTAssertTrue(
-        details.contains("CANCELLED"),
-        "Error details should contain 'CANCELLED', but was: \(details)")
-      XCTAssertEqual(error.statusCode, .cancelled)
-    } else {
-      XCTFail(
-        "Expected LiteRTLMError.conversation(.invalidResponse(...)) containing 'CANCELLED', but got: \(String(describing: didReceiveError))"
-      )
+    let error = didReceiveError as? LiteRTLMError
+    XCTAssertEqual(error, .conversation(.cancelled))
+    XCTAssertEqual(error?.statusCode, .cancelled)
+  }
+
+  func testStreamErrorDetectsCancellationByStatusCode() {
+    XCTAssertEqual(conversationStreamError(.cancelled, "Task cancelled"), .conversation(.cancelled))
+    let error = conversationStreamError(.internal, "CANCELLED: not a cancellation")
+    guard case .conversation(.invalidResponse(let details)) = error else {
+      return XCTFail("Unexpected error: \(error)")
     }
+    XCTAssertEqual(error.statusCode, .internal)
+    XCTAssertTrue(details.hasSuffix("CANCELLED: not a cancellation"), details)
+
+    let cancelled = LiteRTLMError.conversation(.cancelled)
+    XCTAssertEqual(cancelled.statusCode, .cancelled)
+    XCTAssertFalse(cancelled.errorDescription?.isEmpty ?? true)
+    XCTAssertNotEqual(cancelled, .conversation(.invalidResponse("CANCELLED: Task cancelled")))
+  }
+
+  func testSendErrorDetectsCancellationByStatusCode() {
+    let cancelled = LiteRTLMError.failureDetails(
+      "litert_lm_conversation_send_message", .cancelled, "Task cancelled")
+    XCTAssertEqual(conversationSendError(cancelled), .conversation(.cancelled))
+    for code in [LiteRTLMStatusCode.internal, .invalidArgument, .failedPrecondition] {
+      let details = LiteRTLMError.failureDetails(
+        "litert_lm_conversation_send_message", code, "CANCELLED: not a cancellation")
+      let error = conversationSendError(details)
+      XCTAssertEqual(error, .conversation(.invalidResponse(details)))
+      XCTAssertEqual(error.statusCode, code)
+    }
+    // Details without a native status aren't a cancellation either.
+    XCTAssertEqual(
+      conversationSendError("CANCELLED: Task cancelled"),
+      .conversation(.invalidResponse("CANCELLED: Task cancelled")))
   }
 
   func testFailedStreamHasNoEndOfTurn() async throws {
@@ -1166,7 +1195,7 @@ class ConversationTests: XCTestCase {
 
   private func gatedTurn(
     _ s: Scenario, _ conversation: Conversation, _ message: Message,
-    format: ResponseFormat? = nil, seed: Int = 0
+    format: ResponseFormat? = nil, maxOutputTokens: Int? = nil, seed: Int = 0
   ) throws -> (GatedTurn, AsyncThrowingStream<Message, Error>) {
     let (stream, continuation) = AsyncThrowingStream<Message, Error>.makeStream()
     let context = GatedTurn(s, conversation, format, continuation)
@@ -1174,7 +1203,8 @@ class ConversationTests: XCTestCase {
     continuation.onTermination = { _ in s.arrival.resolve(nil); s.release.resolve(0) }
     try s.admit()
     try conversation.sendToStream(
-      messageJson: message.toJson, responseFormat: format, context: context)
+      messageJson: message.toJson, maxOutputTokens: maxOutputTokens,
+      responseFormat: format, context: context)
     return (context, stream)
   }
 
@@ -1237,9 +1267,7 @@ class ConversationTests: XCTestCase {
 
   private func expectCancelledDecode(_ read: () async throws -> Void) async throws {
     do { try await read(); throw TestFailure("Expected cancellation of the active decode") }
-    catch LiteRTLMError.conversation(.invalidResponse(let message)) {
-      try require(message.contains("CANCELLED"), message)
-    }
+    catch LiteRTLMError.conversation(.cancelled) {}
   }
 
   func testUserSendAfterSuccessfulStreamCancel() async {
@@ -1302,10 +1330,9 @@ class ConversationTests: XCTestCase {
     do { for try await _ in stream {} } catch let error as LiteRTLMError { end = error }
     try require(try receipt.runs == 0, "A pending tool ran after cancellation")
     try require(!gate.followup.reached(), "Callback from a subsequent native registration")
-    guard case .conversation(.invalidResponse(let details))? = end else {
-      throw TestFailure("Expected cancellation at handoff, got \(String(describing: end))")
-    }
-    try require(details.contains("CANCELLED"), details)
+    try require(
+      end == .conversation(.cancelled),
+      "Expected cancellation at handoff, got \(String(describing: end))")
     try require(
       end?.statusCode == .cancelled,
       "Expected status code CANCELLED at handoff, got \(String(describing: end?.statusCode))")
@@ -1649,6 +1676,484 @@ class ConversationTests: XCTestCase {
 
     let response = try await cloned.sendMessage(Message("world"), maxOutputTokens: 2)
     XCTAssertFalse(response.contents.isEmpty)
+  }
+
+  /// Multi-prefill Jinja template using `<start_of_turn>`/`<end_of_turn>` markers for
+  /// `test_lm.litertlm`. `test_lm_multi_prefill.litertlm` only exposes a static 160-token prefill
+  /// signature and cannot run a second prefill once KV cache entries are consumed.
+  private static let multiPrefillTemplate = """
+    {%- if not is_appending_to_prefill -%}
+      {%- for msg in messages -%}
+        {{- '<start_of_turn>' + msg.role + '\\n' -}}
+        {%- for item in msg.content -%}
+          {%- if item.type == 'text' -%}{{ item.text }}{%- endif -%}
+        {%- endfor -%}
+        {{- '<end_of_turn>\\n' -}}
+      {%- endfor -%}
+    {%- else -%}
+      {%- if is_first_part -%}{{- '<start_of_turn>' + message.role + '\\n' -}}{%- endif -%}
+      {%- for item in message.content -%}
+        {%- if item.type == 'text' -%}{{ item.text }}{%- endif -%}
+      {%- endfor -%}
+      {%- if is_last_part -%}{{- '<end_of_turn>\\n' -}}{%- endif -%}
+    {%- endif -%}
+    {%- if add_generation_prompt -%}{{- '<start_of_turn>model\\n' -}}{%- endif -%}
+    """
+
+  private func createInitializedEngine(
+    modelPath: String? = nil,
+    maxNumTokens: Int = 64
+  ) async throws -> Engine {
+    let localEngine = Engine(
+      engineConfig: try EngineConfig(
+        modelPath: modelPath ?? testModelPath,
+        maxNumTokens: maxNumTokens,
+        cacheDir: NSTemporaryDirectory()
+      )
+    )
+    try await localEngine.initialize()
+    return localEngine
+  }
+
+  private func createMultiPrefillConversation(
+    systemMessage: Message? = nil,
+    maxNumTokens: Int = 64
+  ) async throws -> Conversation {
+    let localEngine = try await createInitializedEngine(maxNumTokens: maxNumTokens)
+    let config = ConversationConfig(
+      systemMessage: systemMessage,
+      chatTemplate: Self.multiPrefillTemplate
+    )
+    return try await localEngine.createConversation(with: config)
+  }
+
+  private func createEmbeddedMultiPrefillConversation(
+    maxNumTokens: Int = 64
+  ) async throws -> Conversation {
+    let localEngine = try await createInitializedEngine(
+      modelPath: testMultiPrefillModelPath,
+      maxNumTokens: maxNumTokens
+    )
+    return try await localEngine.createConversation(with: ConversationConfig())
+  }
+
+  func testSendMessageWithHasPendingMessageThenDecode() async throws {
+    let conversation = try await createMultiPrefillConversation(
+      systemMessage: Message("You are a helpful assistant.")
+    )
+    XCTAssertEqual(try conversation.getTokenCount(), 0)
+
+    // 1. Append first chunk without decoding.
+    let firstResponse = try await conversation.sendMessage(
+      Message("Hello"), hasPendingMessage: true)
+    XCTAssertEqual(firstResponse.role, .model)
+    XCTAssertTrue(firstResponse.contents.isEmpty)
+    XCTAssertEqual(firstResponse.finishReason, "appended")
+    let tokenCountAfterFirst = try conversation.getTokenCount()
+    XCTAssertGreaterThan(tokenCountAfterFirst, 0)
+    let benchmarkAfterFirst = try conversation.getBenchmarkInfo()
+    XCTAssertGreaterThan(benchmarkAfterFirst.lastPrefillTokenCount, 0)
+    XCTAssertEqual(benchmarkAfterFirst.lastDecodeTokenCount, 0)
+
+    // 2. Append second chunk without decoding.
+    let secondResponse = try await conversation.sendMessage(
+      Message(" world"), hasPendingMessage: true)
+    XCTAssertEqual(secondResponse.role, .model)
+    XCTAssertTrue(secondResponse.contents.isEmpty)
+    XCTAssertEqual(secondResponse.finishReason, "appended")
+    let tokenCountAfterSecond = try conversation.getTokenCount()
+    XCTAssertGreaterThan(tokenCountAfterSecond, tokenCountAfterFirst)
+    let benchmarkAfterSecond = try conversation.getBenchmarkInfo()
+    XCTAssertEqual(benchmarkAfterSecond.lastDecodeTokenCount, 0)
+
+    // 3. Send final chunk with default hasPendingMessage == false to trigger decoding.
+    let response = try await conversation.sendMessage(Message("!"), maxOutputTokens: 4)
+    XCTAssertFalse(response.contents.isEmpty)
+    XCTAssertNotNil(response.finishReason)
+    XCTAssertNotEqual(response.finishReason, "appended")
+    let benchmarkAfterDecode = try conversation.getBenchmarkInfo()
+    XCTAssertGreaterThan(benchmarkAfterDecode.lastDecodeTokenCount, 0)
+  }
+
+  func testSendMessageWithHasPendingMessageThenEmptyDecodeTrigger() async throws {
+    let conversation = try await createMultiPrefillConversation()
+
+    let appended = try await conversation.sendMessage(
+      Message("Hello world"), hasPendingMessage: true)
+    XCTAssertEqual(appended.finishReason, "appended")
+    XCTAssertTrue(appended.contents.isEmpty)
+    XCTAssertEqual(try conversation.getBenchmarkInfo().lastDecodeTokenCount, 0)
+
+    // Sending an empty text message with hasPendingMessage == false triggers decoding.
+    let response = try await conversation.sendMessage(Message(""), maxOutputTokens: 4)
+    XCTAssertFalse(response.contents.isEmpty)
+    XCTAssertNotNil(response.finishReason)
+    XCTAssertNotEqual(response.finishReason, "appended")
+    XCTAssertGreaterThan(try conversation.getBenchmarkInfo().lastDecodeTokenCount, 0)
+  }
+
+  func testSendMessageStreamWithHasPendingMessageThenDecode() async throws {
+    let conversation = try await createMultiPrefillConversation()
+
+    var firstChunks: [Message] = []
+    for try await chunk in conversation.sendMessageStream(
+      Message("Hello"), hasPendingMessage: true)
+    {
+      firstChunks.append(chunk)
+    }
+    XCTAssertEqual(firstChunks.count, 1)
+    let firstEnd = try XCTUnwrap(firstChunks.first)
+    XCTAssertEqual(firstEnd.role, .model)
+    XCTAssertTrue(firstEnd.contents.isEmpty)
+    XCTAssertEqual(firstEnd.finishReason, "appended")
+    let tokenCountAfterFirst = try conversation.getTokenCount()
+    XCTAssertGreaterThan(tokenCountAfterFirst, 0)
+    XCTAssertEqual(try conversation.getBenchmarkInfo().lastDecodeTokenCount, 0)
+
+    var secondChunks: [Message] = []
+    for try await chunk in conversation.sendMessageStream(
+      Message(" world"), hasPendingMessage: true)
+    {
+      secondChunks.append(chunk)
+    }
+    XCTAssertEqual(secondChunks.count, 1)
+    let secondEnd = try XCTUnwrap(secondChunks.first)
+    XCTAssertEqual(secondEnd.role, .model)
+    XCTAssertTrue(secondEnd.contents.isEmpty)
+    XCTAssertEqual(secondEnd.finishReason, "appended")
+    XCTAssertGreaterThan(try conversation.getTokenCount(), tokenCountAfterFirst)
+    XCTAssertEqual(try conversation.getBenchmarkInfo().lastDecodeTokenCount, 0)
+
+    var decodeChunks: [Message] = []
+    for try await chunk in conversation.sendMessageStream(Message("!"), maxOutputTokens: 4) {
+      decodeChunks.append(chunk)
+    }
+    XCTAssertGreaterThan(decodeChunks.count, 1)
+    let endOfTurn = try XCTUnwrap(decodeChunks.last)
+    XCTAssertTrue(endOfTurn.contents.isEmpty)
+    XCTAssertNotNil(endOfTurn.finishReason)
+    XCTAssertNotEqual(endOfTurn.finishReason, "appended")
+    XCTAssertFalse(decodeChunks.dropLast().map(\.toString).joined().isEmpty)
+    XCTAssertGreaterThan(try conversation.getBenchmarkInfo().lastDecodeTokenCount, 0)
+  }
+
+  func testSendMessageStreamWithHasPendingMessageThenEmptyDecodeTrigger() async throws {
+    let conversation = try await createMultiPrefillConversation()
+
+    var prefillChunks: [Message] = []
+    for try await chunk in conversation.sendMessageStream(
+      Message("Hello world"), hasPendingMessage: true)
+    {
+      prefillChunks.append(chunk)
+    }
+    XCTAssertEqual(prefillChunks.count, 1)
+    XCTAssertEqual(prefillChunks.first?.finishReason, "appended")
+    XCTAssertEqual(try conversation.getBenchmarkInfo().lastDecodeTokenCount, 0)
+
+    var decodeChunks: [Message] = []
+    for try await chunk in conversation.sendMessageStream(Message(""), maxOutputTokens: 4) {
+      decodeChunks.append(chunk)
+    }
+    XCTAssertGreaterThan(decodeChunks.count, 1)
+    let endOfTurn = try XCTUnwrap(decodeChunks.last)
+    XCTAssertTrue(endOfTurn.contents.isEmpty)
+    XCTAssertNotNil(endOfTurn.finishReason)
+    XCTAssertNotEqual(endOfTurn.finishReason, "appended")
+    XCTAssertFalse(decodeChunks.dropLast().map(\.toString).joined().isEmpty)
+    XCTAssertGreaterThan(try conversation.getBenchmarkInfo().lastDecodeTokenCount, 0)
+  }
+
+  func testSendMessageWithHasPendingMessageAndExtraContext() async throws {
+    let localEngine = try await createInitializedEngine()
+    let extraPrefixTemplate = """
+      {%- set items = [message] if (is_appending_to_prefill | default(false)) else messages -%}
+      {%- for msg in items -%}
+        {%- if extra_prefix is defined -%}{{ extra_prefix }}{%- endif -%}
+        {{- msg['content'][0]['text'] -}}
+      {%- endfor -%}
+      """
+    let config = ConversationConfig(chatTemplate: extraPrefixTemplate)
+    let withoutContext = try await localEngine.createConversation(with: config)
+    let withoutContextResponse = try await withoutContext.sendMessage(
+      Message("Hi"), hasPendingMessage: true)
+    XCTAssertEqual(withoutContextResponse.finishReason, "appended")
+    let tokensWithoutContext = try withoutContext.getTokenCount()
+    withoutContext.close()
+
+    let withContext = try await localEngine.createConversation(with: config)
+    defer { withContext.close() }
+    let withContextResponse = try await withContext.sendMessage(
+      Message("Hi"),
+      extraContext: ["extra_prefix": "Extra context tokens: "],
+      hasPendingMessage: true
+    )
+    XCTAssertEqual(withContextResponse.finishReason, "appended")
+    let tokensWithContext = try withContext.getTokenCount()
+
+    XCTAssertGreaterThan(tokensWithContext, tokensWithoutContext)
+  }
+
+  func testSendMessageAndStreamWithInvalidExtraContextThrows() async throws {
+    let conversation = try await createMultiPrefillConversation()
+    let invalidContexts: [[String: Any]] = [
+      ["timestamp": Date()],
+      ["url": try XCTUnwrap(URL(string: "https://example.com"))],
+      ["nan": Double.nan],
+    ]
+
+    for extraContext in invalidContexts {
+      do {
+        _ = try await conversation.sendMessage(
+          Message("Hello"), extraContext: extraContext, hasPendingMessage: true)
+        XCTFail("Expected sendMessage(hasPendingMessage: true) to throw for non-JSON extraContext.")
+      } catch LiteRTLMError.conversation(.invalidJson) {
+        // Expected.
+      }
+
+      do {
+        _ = try await conversation.sendMessage(Message("Hello"), extraContext: extraContext)
+        XCTFail("Expected sendMessage to throw for non-JSON extraContext.")
+      } catch LiteRTLMError.conversation(.invalidJson) {
+        // Expected.
+      }
+
+      do {
+        for try await _ in conversation.sendMessageStream(
+          Message("Hello"), extraContext: extraContext, hasPendingMessage: true)
+        {
+          XCTFail(
+            "Expected sendMessageStream(hasPendingMessage: true) to throw for non-JSON extraContext."
+          )
+        }
+        XCTFail(
+          "Expected sendMessageStream(hasPendingMessage: true) to throw for non-JSON extraContext."
+        )
+      } catch LiteRTLMError.conversation(.invalidJson) {
+        // Expected.
+      }
+
+      do {
+        for try await _ in conversation.sendMessageStream(
+          Message("Hello"), extraContext: extraContext)
+        {
+          XCTFail("Expected sendMessageStream to throw for non-JSON extraContext.")
+        }
+        XCTFail("Expected sendMessageStream to throw for non-JSON extraContext.")
+      } catch LiteRTLMError.conversation(.invalidJson) {
+        // Expected.
+      }
+    }
+  }
+
+  func testSendMessageWithNonJsonMessageValueThrows() async throws {
+    let conversation = try await createMultiPrefillConversation()
+    let message = Message(
+      contents: [.toolResponse(name: "tool", response: Date())],
+      role: .tool
+    )
+
+    try await expectError(.conversation(.failedToSerializeMessage)) {
+      _ = try await conversation.sendMessage(message, hasPendingMessage: true)
+    }
+    try await expectError(.conversation(.failedToSerializeMessage)) {
+      for try await _ in conversation.sendMessageStream(message, hasPendingMessage: true) {}
+    }
+    try await expectError(.conversation(.failedToSerializeMessage)) {
+      _ = try conversation.renderMessageIntoString(message)
+    }
+  }
+
+  func testHasPendingMessageDuringActiveStreamThrowsAndSucceedsAfterStreamFinishes() async {
+    await runCloseCase { [self] s in
+      let localEngine = Engine(
+        engineConfig: try EngineConfig(
+          modelPath: testModelPath,
+          maxNumTokens: 64,
+          cacheDir: NSTemporaryDirectory()
+        )
+      )
+      let config = ConversationConfig(chatTemplate: Self.multiPrefillTemplate)
+      let conversation = try await s.conversation(on: localEngine, config: config, initialize: true)
+      defer {
+        s.release.resolve(0)
+        conversation.close()
+      }
+
+      let (_, stream) = try gatedTurn(
+        s, conversation, Message("How are you"), maxOutputTokens: 4)
+      _ = try s.wait(s.arrival, "second stream chunk")
+
+      try await self.expectError(.conversation(.turnInProgress)) {
+        _ = try await conversation.sendMessage(Message("Concurrent"), hasPendingMessage: true)
+      }
+
+      try await self.expectError(.conversation(.turnInProgress)) {
+        _ = try await conversation.sendMessage(Message("Concurrent"))
+      }
+
+      try await self.expectError(.conversation(.turnInProgress)) {
+        for try await _ in conversation.sendMessageStream(
+          Message("Concurrent"), hasPendingMessage: true)
+        {}
+      }
+
+      try await self.expectError(.conversation(.turnInProgress)) {
+        for try await _ in conversation.sendMessageStream(Message("Concurrent")) {}
+      }
+
+      s.release.resolve()
+      for try await chunk in stream where chunk.finishReason != nil {
+        break
+      }
+
+      let tokenCountBefore = try conversation.getTokenCount()
+      let appended = try await conversation.sendMessage(
+        Message("After stream"), hasPendingMessage: true)
+      try self.require(
+        appended.finishReason == "appended",
+        "Expected finishReason == appended, got \(String(describing: appended.finishReason))")
+      let tokenCountAfterSync = try conversation.getTokenCount()
+      try self.require(
+        tokenCountAfterSync > tokenCountBefore,
+        "Expected sendMessage(hasPendingMessage: true) after stream to increase token count.")
+
+      var streamChunks: [Message] = []
+      for try await chunk in conversation.sendMessageStream(
+        Message(" again"), hasPendingMessage: true)
+      {
+        streamChunks.append(chunk)
+      }
+      try self.require(
+        streamChunks.count == 1 && streamChunks.first?.finishReason == "appended",
+        "Expected single appended chunk from sendMessageStream(hasPendingMessage: true).")
+      try self.require(
+        try conversation.getTokenCount() > tokenCountAfterSync,
+        "Expected sendMessageStream(hasPendingMessage: true) to increase token count.")
+    }
+  }
+
+  func testHasPendingMessageDuringExclusiveTurnThrowsAndSucceedsAfterTurnEnds() async throws {
+    let conversation = try await createEmbeddedMultiPrefillConversation()
+    defer { conversation.close() }
+
+    try conversation.nativeHandle.beginExclusiveTurn()
+    try await expectError(.conversation(.turnInProgress)) {
+      _ = try await conversation.sendMessage(Message("Concurrent"), hasPendingMessage: true)
+    }
+    try await expectError(.conversation(.turnInProgress)) {
+      for try await _ in conversation.sendMessageStream(
+        Message("Concurrent"), hasPendingMessage: true)
+      {}
+    }
+    conversation.nativeHandle.endTurn()
+
+    XCTAssertEqual(
+      LiteRTLMError.conversation(.turnInProgress).errorDescription,
+      "Another turn is in progress on the conversation.")
+    XCTAssertEqual(
+      LiteRTLMError.conversation(.turnInProgress).statusCode,
+      .failedPrecondition)
+
+    let appended = try await conversation.sendMessage(
+      Message("After turn"), hasPendingMessage: true)
+    XCTAssertEqual(appended.finishReason, "appended")
+    XCTAssertGreaterThan(try conversation.getTokenCount(), 0)
+  }
+
+  func testConcurrentTurnsThrowImmediatelyWhileNativeCallHoldsCallLock() async {
+    await runCloseCase { [self] s in
+      let conversation = try await s.conversation(
+        on: engine, config: ConversationConfig(chatTemplate: Self.multiPrefillTemplate))
+      defer {
+        s.release.resolve(0)
+        conversation.close()
+      }
+
+      let owner = conversation.nativeHandle
+      let done = try s.start(until: s.arrival) {
+        try owner.beginExclusiveTurn()
+        defer { owner.endTurn() }
+        try owner.withHandle { _ in
+          _ = s.hold("active native turn")
+        }
+      }
+
+      _ = try s.wait(s.arrival, "native turn holding callLock")
+
+      try await self.expectError(.conversation(.turnInProgress)) {
+        _ = try await conversation.sendMessage(Message("Concurrent"), hasPendingMessage: true)
+      }
+      try await self.expectError(.conversation(.turnInProgress)) {
+        _ = try await conversation.sendMessage(Message("Concurrent"))
+      }
+      try await self.expectError(.conversation(.turnInProgress)) {
+        for try await _ in conversation.sendMessageStream(
+          Message("Concurrent"), hasPendingMessage: true)
+        {}
+      }
+      try await self.expectError(.conversation(.turnInProgress)) {
+        for try await _ in conversation.sendMessageStream(Message("Concurrent")) {}
+      }
+
+      s.release.resolve()
+      _ = try s.wait(done, "native turn completed")
+
+      let appended = try await conversation.sendMessage(
+        Message("After native turn"), hasPendingMessage: true)
+      try self.require(
+        appended.finishReason == "appended",
+        "Expected finishReason == appended after native turn.")
+      try self.require(
+        try conversation.getTokenCount() > 0,
+        "Expected sendMessage(hasPendingMessage: true) after turn to increase token count.")
+    }
+  }
+
+  func testHasPendingMessageWithNonSingleTurnTemplateThrows() async throws {
+    let fullHistoryTemplate = """
+      {%- for message in messages -%}
+        {{- message.content[0].text -}}
+      {%- endfor -%}
+      """
+    let config = ConversationConfig(chatTemplate: fullHistoryTemplate)
+    let conversation = try await self.engine.createConversation(with: config)
+
+    do {
+      _ = try await conversation.sendMessage(Message("Hello"), hasPendingMessage: true)
+      XCTFail("Expected sendMessage(hasPendingMessage: true) to throw without single-turn support.")
+    } catch LiteRTLMError.conversation(.invalidResponse(let details)) {
+      XCTAssertTrue(details.contains("has_pending_message"), details)
+      XCTAssertEqual(
+        LiteRTLMError.conversation(.invalidResponse(details)).statusCode, .invalidArgument)
+    }
+
+    do {
+      for try await _ in conversation.sendMessageStream(Message("Hello"), hasPendingMessage: true) {
+        XCTFail("Expected no chunks for a template without single-turn support.")
+      }
+      XCTFail(
+        "Expected sendMessageStream(hasPendingMessage: true) to throw without single-turn support.")
+    } catch LiteRTLMError.conversation(.failedToStartStream(let status, let message)) {
+      XCTAssertTrue(message.contains("has_pending_message"), message)
+      XCTAssertEqual(
+        LiteRTLMError.conversation(.failedToStartStream(status: status, message: message))
+          .statusCode,
+        .invalidArgument)
+    }
+  }
+
+  func testHasPendingMessageAfterCloseThrows() async throws {
+    let conversation = try await createEmbeddedMultiPrefillConversation()
+    conversation.close()
+
+    try await expectError(.conversation(.notAlive)) {
+      _ = try await conversation.sendMessage(Message("Hello"), hasPendingMessage: true)
+    }
+    try await expectError(.conversation(.notAlive)) {
+      for try await _ in conversation.sendMessageStream(Message("Hello"), hasPendingMessage: true) {
+        XCTFail("Expected no chunks after conversation is closed.")
+      }
+    }
   }
 }
 
