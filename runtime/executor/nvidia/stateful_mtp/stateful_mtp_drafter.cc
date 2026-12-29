@@ -669,7 +669,12 @@ absl::StatusOr<std::unique_ptr<StatefulMtpDrafter>> StatefulMtpDrafter::Create(
                  << (prime_buffers.has_value() ? prime_buffers->rows : 0)
                  << " ring=" << step_shape.ring_size
                  << " kv_in_place=" << (kv_in_place ? 1 : 0)
-                 << " prompt_rows=" << options.prompt_rows;
+                 << " prompt_rows=" << options.prompt_rows << " rollback="
+                 << (verifier->rollback_mode() ==
+                             RollingStateVerifier::RollbackMode::kReplay
+                         ? "replay"
+                         : "rows")
+                 << " checkpoint_states=" << verifier->checkpoint_states();
 
   // The prepared verify pass has no option of its own here. It is asked for
   // where the verifier can prepare a pass, and taken where the copier also

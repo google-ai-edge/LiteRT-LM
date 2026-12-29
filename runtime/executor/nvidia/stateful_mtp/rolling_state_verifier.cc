@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -72,6 +73,9 @@ namespace litert::lm::nvidia {
 namespace {
 
 constexpr absl::string_view kDecodeSignature = "decode";
+constexpr absl::string_view kLogitsOutput = "logits";
+// What checkpoint and replay may save before every pass.
+constexpr size_t kMaxCheckpointBytes = size_t{1} << 30;
 constexpr absl::string_view kPrefillPrefix = "prefill";
 constexpr absl::string_view kVerifyPrefix = "verify";
 constexpr absl::string_view kVstepPrefix = "kv_cache_vstep";
@@ -100,6 +104,47 @@ bool PrepareOptedIn() {
   static const bool opted_in =
       ReadMtpOptIn("LITERT_NVIDIA_MTP_VERIFY_PREPARE", &LogWarning);
   return opted_in;
+}
+
+// Whether the environment leaves `Options::allow_checkpoint_replay` on:
+// LITERT_NVIDIA_MTP_CHECKPOINT_REPLAY=0 turns it off, and a malformed value
+// leaves it on. Read once per process.
+bool CheckpointReplayAllowed() {
+  static const bool allowed = [] {
+    constexpr char kVariable[] = "LITERT_NVIDIA_MTP_CHECKPOINT_REPLAY";
+    const char* value = std::getenv(kVariable);
+    if (value == nullptr || value[0] == '\0') {
+      return true;
+    }
+    switch (ParseMtpOptIn(value)) {
+      case MtpOptIn::kOn:
+        return true;
+      case MtpOptIn::kOff:
+        return false;
+      case MtpOptIn::kMalformed:
+        break;
+    }
+    LogWarning(
+        absl::StrCat("Ignoring ", kVariable, "=", value, ": expected 0 or 1."));
+    return true;
+  }();
+  return allowed;
+}
+
+// The buffer of `buffers` that holds the state `name` before a run: its
+// input, or its output for a state whose inputs are not handed out. Null if
+// the state has neither.
+TensorBuffer* FindStateBuffer(LitertState::StateBuffers& buffers,
+                              absl::string_view name) {
+  if (const auto it = buffers.input_buffers.find(name);
+      it != buffers.input_buffers.end()) {
+    return &it->second;
+  }
+  if (const auto it = buffers.output_buffers.find(name);
+      it != buffers.output_buffers.end()) {
+    return &it->second;
+  }
+  return nullptr;
 }
 
 // Whether a pass with `buffers` binds the state buffers of `bound`: the same
@@ -457,6 +502,33 @@ struct RollingStateVerifier::PreparedPass {
   absl::Duration sample_time = absl::ZeroDuration();
 };
 
+// With `RollbackMode::kReplay`: what saves and restores the states, and what
+// runs the kept rows again.
+struct RollingStateVerifier::ReplayContext {
+  // A state that is saved before every pass.
+  struct SavedState {
+    std::string state_name;
+    size_t byte_size = 0;
+    TensorBuffer scratch;
+  };
+
+  CompiledModel& base_model;
+  // Every state that is not indexed by position.
+  std::vector<SavedState> saved_states;
+  EmbeddingLookupManager* per_layer_embedding_lookup = nullptr;
+  // The per-layer embedding input of `decode`, if its embeddings are windowed:
+  // the runner refills it, as the runner of the verify passes does.
+  std::optional<std::string> windowed_ple_input_name;
+  LlmLiteRtVerifier::PassRunner inner_runner;
+
+  // Valid only during one replayed row: its token, and the tokens before it.
+  absl::Span<const int> current_row;
+  absl::Span<const int> current_preceding_tokens;
+
+  // Runs single rows on the `decode` signature. Never samples.
+  std::unique_ptr<LlmLiteRtVerifier> replayer;
+};
+
 absl::StatusOr<SelectedVerifySignature> SelectRollingVerifySignature(
     const Model& base_model, std::optional<int> requested_draft_tokens,
     absl::Span<const std::string> selected_signatures) {
@@ -525,6 +597,7 @@ RollingStateVerifier::RollingStateVerifier(
     bool enable_ring_guard, bool timing_stats, bool prepare,
     StatePlanSummary state_plan_summary, std::vector<int> ring_sizes,
     std::unique_ptr<PassContext> pass_context,
+    std::unique_ptr<ReplayContext> replay, int checkpoint_states,
     std::unique_ptr<LlmLiteRtVerifier> verifier)
     : base_model_(base_model),
       copier_(copier),
@@ -532,6 +605,8 @@ RollingStateVerifier::RollingStateVerifier(
       state_plan_summary_(state_plan_summary),
       ring_sizes_(std::move(ring_sizes)),
       pass_context_(std::move(pass_context)),
+      replay_(std::move(replay)),
+      checkpoint_states_(checkpoint_states),
       verifier_(std::move(verifier)),
       prepare_(prepare) {
   if (timing_stats) {
@@ -653,6 +728,11 @@ RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
   std::vector<RollingStateEntry> rolling_states;
   std::vector<int> ring_sizes;
   StatePlanSummary summary;
+  // The states that are not indexed by position, with their sizes: what
+  // checkpoint and replay saves. And those of them that nothing else can roll
+  // back, which make the verifier use it.
+  std::vector<std::pair<std::string, size_t>> saved_states;
+  std::vector<std::pair<std::string, size_t>> checkpoint_states;
 
   for (const std::string& state_name : state_names) {
     LITERT_ASSIGN_OR_RETURN(RankedTensorType state_type,
@@ -695,6 +775,7 @@ RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
       }
       rolling_states.push_back(std::move(entry));
       ++summary.rolling_states;
+      saved_states.emplace_back(state_name, state_bytes);
       continue;
     }
 
@@ -708,6 +789,7 @@ RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
       }
       ring_sizes.push_back(ring_size);
       ++summary.position_ring_states;
+      saved_states.emplace_back(state_name, state_bytes);
       continue;
     }
 
@@ -717,24 +799,79 @@ RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
     }
 
     // Neither per-row outputs nor a cache that is indexed by position: the
-    // rows of rejected drafts would stay in the state. Fail closed.
-    return absl::FailedPreconditionError(absl::StrCat(
-        "State tensor ", state_name, " (", state_bytes, " bytes) of signature ",
-        selected.key, " has no per-row outputs ", kVstepPrefix, "<t>_",
-        absl::StartsWith(state_name, kStatePrefix)
-            ? absl::string_view(state_name).substr(kStatePrefix.size())
-            : absl::string_view(state_name),
-        " for t in [0, ", width - 2,
-        "] and is not a cache that is indexed by position, so a verify pass "
-        "that rejects a draft could not roll it back; export the per-row "
-        "verify states, or pass --speculative_decoding=off."));
+    // rows of rejected drafts would stay in the state.
+    saved_states.emplace_back(state_name, state_bytes);
+    checkpoint_states.emplace_back(state_name, state_bytes);
+  }
+
+  const bool replay = !checkpoint_states.empty();
+  if (replay) {
+    const auto& [first_name, first_bytes] = checkpoint_states.front();
+    const absl::string_view first_suffix =
+        absl::StartsWith(first_name, kStatePrefix)
+            ? absl::string_view(first_name).substr(kStatePrefix.size())
+            : absl::string_view(first_name);
+    const bool allowed = options.allow_checkpoint_replay.has_value()
+                             ? *options.allow_checkpoint_replay
+                             : CheckpointReplayAllowed();
+    if (!allowed) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "State tensor ", first_name, " (", first_bytes,
+          " bytes) of signature ", selected.key, " has no per-row outputs ",
+          kVstepPrefix, "<t>_", first_suffix, " for t in [0, ", width - 2,
+          "] and is not a cache that is indexed by position, so a verify pass "
+          "that rejects a draft could not roll it back, and checkpoint and "
+          "replay is turned off; export the per-row verify states, or pass "
+          "--speculative_decoding=off."));
+    }
+    LITERT_ASSIGN_OR_RETURN(std::vector<absl::string_view> signature_keys,
+                            host.base_model.GetSignatureKeys());
+    const std::vector<std::string>& selected_signatures =
+        host.executor_settings.GetSelectedSignatures();
+    if (!absl::c_linear_search(signature_keys, kDecodeSignature) ||
+        (!selected_signatures.empty() &&
+         !absl::c_linear_search(selected_signatures, kDecodeSignature))) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "State tensor ", first_name, " of signature ", selected.key,
+          " has no per-row outputs ", kVstepPrefix, "<t>_", first_suffix,
+          " and can only be rolled back by replaying rows on the ",
+          kDecodeSignature,
+          " signature, which is not among the model's selected signatures; "
+          "export the per-row verify states, or pass "
+          "--speculative_decoding=off."));
+    }
+    size_t saved_bytes = 0;
+    for (const auto& [name, bytes] : saved_states) {
+      saved_bytes += bytes;
+    }
+    if (saved_bytes > kMaxCheckpointBytes) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "State tensor ", first_name, " of signature ", selected.key,
+          " has no per-row outputs ", kVstepPrefix, "<t>_", first_suffix,
+          ", and rolling it back by checkpoint and replay would copy ",
+          saved_bytes, " bytes before every verify pass, more than the ",
+          kMaxCheckpointBytes,
+          " allowed; if it is a cache that is indexed by position, declare it "
+          "a global key or value cache in the executor metadata, else export "
+          "the per-row verify states, or pass --speculative_decoding=off."));
+    }
+    for (const auto& [name, bytes] : checkpoint_states) {
+      ABSL_LOG(WARNING)
+          << "RollingStateVerifier (" << selected.key << "): state " << name
+          << " (" << bytes
+          << " bytes) has no per-row outputs and is not known to be indexed "
+             "by position; rolling back by checkpoint and replay, which runs "
+             "the kept rows of every partially accepted pass again.";
+    }
   }
 
   ABSL_LOG(INFO) << "RollingStateVerifier (" << selected.key << ", W=" << width
                  << "): " << summary.rolling_states << " rolling, "
                  << summary.position_ring_states << " position_ring, "
                  << summary.position_indexed_states
-                 << " position_indexed states.";
+                 << " position_indexed states, " << checkpoint_states.size()
+                 << " checkpoint states; rollback by "
+                 << (replay ? "checkpoint and replay." : "rows.");
   if (!options.enable_ring_guard && !ring_sizes.empty()) {
     ABSL_LOG(WARNING)
         << "RollingStateVerifier (" << selected.key
@@ -883,10 +1020,83 @@ RollingStateVerifier::Create(const SpeculativeDrafterHost& host,
           host.embedding_lookup, host.per_layer_embedding_lookup,
           host.executor_metadata, std::move(wrapped_runner)));
 
+  std::unique_ptr<ReplayContext> replay_context;
+  if (replay) {
+    replay_context = std::make_unique<ReplayContext>(ReplayContext{
+        .base_model = host.base_model,
+        .per_layer_embedding_lookup = host.per_layer_embedding_lookup,
+    });
+    replay_context->saved_states.reserve(saved_states.size());
+    for (const auto& [name, bytes] : saved_states) {
+      LITERT_ASSIGN_OR_RETURN(
+          TensorBuffer scratch,
+          host.base_model.CreateInputBuffer(selected.key, name));
+      replay_context->saved_states.push_back(ReplayContext::SavedState{
+          .state_name = name,
+          .byte_size = bytes,
+          .scratch = std::move(scratch),
+      });
+    }
+    LITERT_ASSIGN_OR_RETURN(SimpleSignature decode_sig,
+                            host.base_model.FindSignature(kDecodeSignature));
+    ABSL_ASSIGN_OR_RETURN(ModelSignatures decode_names,
+                          GetModelSignaturesFromInputOutputNames(
+                              decode_sig.InputNames(), decode_sig.OutputNames(),
+                              /*strict=*/false));
+    if (decode_names.input_per_layer_embeddings.has_value() &&
+        host.per_layer_embedding_lookup != nullptr &&
+        host.per_layer_embedding_lookup->GetTextEmbeddingLookup() != nullptr &&
+        host.per_layer_embedding_lookup->GetTextEmbeddingLookup()
+                ->GetTokenWindowSize() > 1) {
+      replay_context->windowed_ple_input_name =
+          decode_names.input_per_layer_embeddings;
+    }
+    if (host.make_verify_pass_runner != nullptr) {
+      replay_context->inner_runner = host.make_verify_pass_runner();
+    }
+    ReplayContext* raw_replay = replay_context.get();
+    LlmLiteRtVerifier::PassRunner replay_runner =
+        [raw_replay](
+            absl::string_view signature_key,
+            absl::flat_hash_map<absl::string_view, TensorBuffer>& input_buffers,
+            absl::flat_hash_map<absl::string_view, TensorBuffer>&
+                output_buffers) -> absl::Status {
+      if (raw_replay->windowed_ple_input_name.has_value()) {
+        auto it = input_buffers.find(*raw_replay->windowed_ple_input_name);
+        if (it == input_buffers.end()) {
+          return absl::InternalError(
+              absl::StrCat("Missing per-layer embedding input buffer: ",
+                           *raw_replay->windowed_ple_input_name, "."));
+        }
+        ABSL_RETURN_IF_ERROR(
+            raw_replay->per_layer_embedding_lookup->LookupPrefill(
+                raw_replay->current_row, &it->second, /*token_offset=*/0,
+                raw_replay->current_preceding_tokens));
+      }
+      if (raw_replay->inner_runner != nullptr) {
+        return raw_replay->inner_runner(signature_key, input_buffers,
+                                        output_buffers);
+      }
+      bool async = true;
+      LITERT_RETURN_IF_ERROR(raw_replay->base_model.RunAsync(
+          signature_key, input_buffers, output_buffers, async));
+      return absl::OkStatus();
+    };
+    ABSL_ASSIGN_OR_RETURN(
+        replay_context->replayer,
+        LlmLiteRtVerifier::Create(
+            host.env, host.base_model, kDecodeSignature, host.executor_settings,
+            host.embedding_lookup, host.per_layer_embedding_lookup,
+            host.executor_metadata, std::move(replay_runner)));
+  }
+
+  // Checkpoint and replay restores and replays the position rings too, so it
+  // needs no micro-block guard.
   return absl::WrapUnique(new RollingStateVerifier(
-      host.base_model, *host.copier, options.enable_ring_guard, timing_stats,
-      prepare, summary, std::move(ring_sizes), std::move(pass_context),
-      std::move(verifier)));
+      host.base_model, *host.copier, options.enable_ring_guard && !replay,
+      timing_stats, prepare, summary, std::move(ring_sizes),
+      std::move(pass_context), std::move(replay_context),
+      static_cast<int>(checkpoint_states.size()), std::move(verifier)));
 }
 
 int RollingStateVerifier::max_draft_tokens(int position) const {
@@ -982,6 +1192,28 @@ absl::StatusOr<RollingStateVerifier::Result> RollingStateVerifier::Verify(
   pass_ids.push_back(pending_token);
   pass_ids.insert(pass_ids.end(), drafts.begin(), drafts.end());
 
+  if (replay_ != nullptr) {
+    // Checkpoint: the states that the pass may leave rows of rejected drafts
+    // in, as they are before it.
+    std::vector<TensorBufferRegionCopy> checkpoint_copies;
+    checkpoint_copies.reserve(replay_->saved_states.size());
+    for (ReplayContext::SavedState& saved : replay_->saved_states) {
+      TensorBuffer* held = FindStateBuffer(state_buffers, saved.state_name);
+      if (held == nullptr) {
+        return absl::FailedPreconditionError(absl::StrCat(
+            "Missing state buffer to checkpoint: ", saved.state_name, "."));
+      }
+      checkpoint_copies.push_back(TensorBufferRegionCopy{
+          .src = held,
+          .src_offset = 0,
+          .dst = &saved.scratch,
+          .dst_offset = 0,
+          .size = saved.byte_size,
+      });
+    }
+    ABSL_RETURN_IF_ERROR(copier_.Copy(checkpoint_copies));
+  }
+
   pass_context_->current_pass_ids = pass_ids;
   pass_context_->current_preceding_tokens = preceding_tokens;
   absl::Cleanup clear_pass_context([this]() {
@@ -1006,7 +1238,37 @@ absl::StatusOr<RollingStateVerifier::Result> RollingStateVerifier::Verify(
 
   const int kept = 1 + pass.outcome.num_accepted;
   int64_t rollback_bytes = 0;
-  if (kept < width() && !pass_context_->rolling_states.empty()) {
+  bool replayed = false;
+  if (kept < width() && replay_ != nullptr) {
+    std::vector<TensorBufferRegionCopy> restore_copies;
+    restore_copies.reserve(replay_->saved_states.size());
+    for (ReplayContext::SavedState& saved : replay_->saved_states) {
+      TensorBuffer* held = FindStateBuffer(state_buffers, saved.state_name);
+      RET_CHECK(held != nullptr);
+      restore_copies.push_back(TensorBufferRegionCopy{
+          .src = &saved.scratch,
+          .src_offset = 0,
+          .dst = held,
+          .dst_offset = 0,
+          .size = saved.byte_size,
+      });
+      rollback_bytes += static_cast<int64_t>(saved.byte_size);
+    }
+    const absl::Time rollback_start = absl::Now();
+    ABSL_RETURN_IF_ERROR(copier_.Copy(restore_copies));
+    const absl::Time replay_start = absl::Now();
+    rollback_time_ += replay_start - rollback_start;
+    ++rollbacks_;
+    // The pass is not committed: the buffers that it read stay the state,
+    // with the contents that they had before it, and the kept rows run again.
+    // The entries that the pass wrote to the caches that are indexed by
+    // position are written again or never read.
+    ABSL_RETURN_IF_ERROR(ReplayRows(position,
+                                    absl::MakeConstSpan(pass_ids).first(kept),
+                                    *litert_state, preceding_tokens));
+    replay_time_ += absl::Now() - replay_start;
+    replayed = true;
+  } else if (kept < width() && !pass_context_->rolling_states.empty()) {
     std::vector<TensorBufferRegionCopy> rollback_copies;
     rollback_copies.reserve(pass_context_->rolling_states.size());
     for (RollingStateEntry& entry : pass_context_->rolling_states) {
@@ -1031,9 +1293,11 @@ absl::StatusOr<RollingStateVerifier::Result> RollingStateVerifier::Verify(
   }
 
   // The rollback wrote into the buffers of the pass, so they become the state
-  // only now.
+  // only now. A replay committed its own runs.
   const absl::Time commit_start = timed ? absl::Now() : absl::UnixEpoch();
-  litert_state->CommitRun();
+  if (!replayed) {
+    litert_state->CommitRun();
+  }
   if (timed) {
     ++timing_->passes;
     if (kept == width()) {
@@ -1087,6 +1351,41 @@ absl::StatusOr<RollingStateVerifier::Result> RollingStateVerifier::Verify(
   };
 }
 
+absl::Status RollingStateVerifier::ReplayRows(
+    int position, absl::Span<const int> rows, LitertState& state,
+    absl::Span<const int> preceding_tokens) {
+  ReplayContext& replay = *replay_;
+  // The tokens before each row, for windowed per-layer embeddings.
+  std::vector<int> preceding;
+  preceding.reserve(preceding_tokens.size() + rows.size());
+  preceding.assign(preceding_tokens.begin(), preceding_tokens.end());
+  const absl::Cleanup clear_replay = [&replay] {
+    replay.current_row = {};
+    replay.current_preceding_tokens = {};
+  };
+  for (size_t i = 0; i < rows.size(); ++i) {
+    ABSL_ASSIGN_OR_RETURN(LitertState::StateBuffers raw_state_buffers,
+                          state.GetStateBuffers(base_model_, kDecodeSignature));
+    const LitertState::StateBuffers state_buffers =
+        RekeyStateBuffers(owned_state_keys_, std::move(raw_state_buffers));
+    replay.current_row = rows.subspan(i, 1);
+    replay.current_preceding_tokens = preceding;
+    ABSL_RETURN_IF_ERROR(replay.replayer->Run(
+        position + static_cast<int>(i), rows.subspan(i, 1), state_buffers));
+    state.CommitRun();
+    ++replay_rows_;
+    preceding.push_back(rows[i]);
+  }
+  // Waits for the last run, so that a replay that fails does so here.
+  ABSL_ASSIGN_OR_RETURN(TensorBuffer * logits,
+                        replay.replayer->GetOutputBuffer(kLogitsOutput));
+  LITERT_ASSIGN_OR_RETURN(
+      auto lock_and_address,
+      TensorBufferScopedLock::Create(*logits, TensorBuffer::LockMode::kRead));
+  (void)lock_and_address;
+  return absl::OkStatus();
+}
+
 absl::StatusOr<TensorBuffer*> RollingStateVerifier::GetOutputBuffer(
     absl::string_view name) {
   return verifier_->GetOutputBuffer(name);
@@ -1094,7 +1393,7 @@ absl::StatusOr<TensorBuffer*> RollingStateVerifier::GetOutputBuffer(
 
 bool RollingStateVerifier::CanPrepare() const {
   const PassContext& context = *pass_context_;
-  return prepare_ && !context.copy_rolling_inputs &&
+  return prepare_ && replay_ == nullptr && !context.copy_rolling_inputs &&
          context.embeddings_input_name.has_value() &&
          context.embedding_lookup != nullptr &&
          (!context.ple_input_name.has_value() ||

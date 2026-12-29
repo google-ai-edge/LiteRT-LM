@@ -160,14 +160,31 @@ struct RollingStateVerifierTimingStats {
 //     `kv_cache_v_`, `k_cache_`, `v_cache_`, `kv_cache_idx_k_`,
 //     `kv_cache_idx_blk_`, `kv_cache_idx_block_k_`. The entries that rejected
 //     rows wrote are never read.
-// `Create()` fails with FailedPrecondition, naming the tensor, for a state
-// that is none of these: the verifier could not take the rows of rejected
-// drafts out of it again.
+//   - a checkpoint state: any other state. Nothing says that it is safe to
+//     leave the rows of rejected drafts in it, and it has no per-row outputs to
+//     take them out with.
 //
-// Rolling state rollbacks go through `TensorBufferCopier` (one batched copy per
-// non-full pass). Position rings lacking step outputs are protected without
-// extra copies by `max_draft_tokens(position)`, which ensures a draft row never
-// completes a micro-block.
+// Without a checkpoint state, the verifier rolls back by rows
+// (`RollbackMode::kRows`): rolling state rollbacks go through
+// `TensorBufferCopier` (one batched copy per non-full pass). Position rings
+// lacking step outputs are protected without extra copies by
+// `max_draft_tokens(position)`, which ensures a draft row never completes a
+// micro-block.
+//
+// With a checkpoint state, it rolls back by checkpoint and replay
+// (`RollbackMode::kReplay`), which is exact for every state and costs more:
+// before every pass, one batched copy saves every state that is not indexed
+// by position (the rolling states and the position rings too). A pass that
+// keeps every row is committed as it is. Any other pass is not committed: one
+// batched copy restores the saved states, and the `decode` signature runs
+// the kept rows again, one row at a time (`replay_rows()`), without sampling.
+// So a partially accepted round costs as many extra decode passes as it keeps
+// rows; per-row outputs in the model remove that cost. The micro-block guard
+// is off in this mode (`max_draft_tokens()` is `width() - 1`), and nothing is
+// prepared ahead (`CanPrepare()` is false). `Create()` fails with
+// FailedPrecondition, naming the tensor, if a checkpoint state exists and
+// `Options::allow_checkpoint_replay` is off, the `decode` signature is not
+// among the selected ones, or the saved states exceed 1 GiB.
 class RollingStateVerifier {
  public:
   // Creation options for `RollingStateVerifier`.
@@ -189,6 +206,18 @@ class RollingStateVerifier {
     // LITERT_NVIDIA_MTP_VERIFY_PREPARE=1 asks for, which is read once per
     // process. Without it, `Prepare()` does nothing.
     std::optional<bool> prepare;
+    // Lets a verifier with a checkpoint state (see the class comment) roll
+    // back by checkpoint and replay. Off: `Create()` fails for such a model.
+    // Unset: on, unless LITERT_NVIDIA_MTP_CHECKPOINT_REPLAY=0 turns it off,
+    // which is read once per process.
+    std::optional<bool> allow_checkpoint_replay;
+  };
+
+  // How the verifier takes the rows of rejected drafts out of the states; see
+  // the class comment.
+  enum class RollbackMode {
+    kRows,
+    kReplay,
   };
 
   // Counts of each state class discovered in the verify signature.
@@ -226,6 +255,17 @@ class RollingStateVerifier {
   }
   int64_t rollbacks() const { return rollbacks_; }
   absl::Duration rollback_time() const { return rollback_time_; }
+  RollbackMode rollback_mode() const {
+    return replay_ != nullptr ? RollbackMode::kReplay : RollbackMode::kRows;
+  }
+  // The number of checkpoint states of the signature; 0 with
+  // `RollbackMode::kRows`. `state_plan_summary()` does not count them.
+  int checkpoint_states() const { return checkpoint_states_; }
+  // The rows that the passes so far ran again on the `decode` signature, and
+  // the time that took, which `rollback_time()` and the timing statistics
+  // leave out. Zero with `RollbackMode::kRows`.
+  int64_t replay_rows() const { return replay_rows_; }
+  absl::Duration replay_time() const { return replay_time_; }
   // The step-state outputs that the passes bound so far: all of them in every
   // pass.
   int64_t step_output_binds() const;
@@ -244,9 +284,9 @@ class RollingStateVerifier {
 
   // Returns the maximum number of draft tokens a round starting at `position`
   // may verify (`0 .. width() - 1`). Equals `width() - 1` when no unstepped
-  // position ring exists or the micro-block guard is disabled; otherwise caps
-  // real rows so no draft row completes a micro-block (0 at `position % R == R
-  // - 2`).
+  // position ring exists, the micro-block guard is disabled, or the verifier
+  // rolls back by checkpoint and replay; otherwise caps real rows so no draft
+  // row completes a micro-block (0 at `position % R == R - 2`).
   int max_draft_tokens(int position) const;
 
   absl::Status UpdateSamplerConfig(const proto::SamplerParameters& params);
@@ -256,7 +296,10 @@ class RollingStateVerifier {
 
   // Verifies `drafts` (holding `0 .. max_draft_tokens(position)` tokens) after
   // `pending_token` at `position`, samples with the configured session
-  // sampler, and rolls rolling states back to the accepted prefix.
+  // sampler, and leaves the states with the rows of the pending token and of
+  // the accepted drafts only: by rolling the rolling states back to the
+  // accepted prefix or, with `RollbackMode::kReplay`, by restoring the saved
+  // states and running those rows again.
   absl::StatusOr<Result> Verify(
       int position, int pending_token, absl::Span<const int> drafts,
       StateInterface& state,
@@ -266,9 +309,10 @@ class RollingStateVerifier {
 
   // Whether `Prepare()` does anything: with `Options::prepare`, for a verify
   // signature that takes embeddings (one that takes token ids is never
-  // prepared), and without `Options::copy_rolling_inputs`: the scratch copies
-  // of the rolling states would be taken at `Prepare()`, before the state has
-  // the contents that the `Verify()` call finds.
+  // prepared), without checkpoint and replay (the checkpoint would be taken at
+  // `Prepare()`), and without `Options::copy_rolling_inputs`: the scratch
+  // copies of the rolling states would be taken at `Prepare()`, before the
+  // state has the contents that the `Verify()` call finds.
   bool CanPrepare() const;
 
   // Prepares the pass that the next `Verify()` call runs, without running the
@@ -300,6 +344,14 @@ class RollingStateVerifier {
  private:
   struct PassContext;
   struct PreparedPass;
+  struct ReplayContext;
+
+  // With `RollbackMode::kReplay`: runs `rows`, the kept tokens of a pass that
+  // started at `position`, on the `decode` signature again, one committed run
+  // each, and waits for the last one.
+  absl::Status ReplayRows(int position, absl::Span<const int> rows,
+                          LitertState& state,
+                          absl::Span<const int> preceding_tokens);
 
   // Completes `prepared` for `drafts`, which it was prepared for: fills in the
   // rows of the drafts that `Prepare()` did not know, runs the pass, samples
@@ -314,6 +366,8 @@ class RollingStateVerifier {
                        StatePlanSummary state_plan_summary,
                        std::vector<int> ring_sizes,
                        std::unique_ptr<PassContext> pass_context,
+                       std::unique_ptr<ReplayContext> replay,
+                       int checkpoint_states,
                        std::unique_ptr<LlmLiteRtVerifier> verifier);
 
   CompiledModel& base_model_;
@@ -325,6 +379,13 @@ class RollingStateVerifier {
   // pass runner wrapper always see live state-key storage and `PassContext`.
   std::set<std::string, std::less<>> owned_state_keys_;
   std::unique_ptr<PassContext> pass_context_;
+  // With `RollbackMode::kReplay`: the saved states and the verifier of the
+  // `decode` signature that replays rows. Declared after `owned_state_keys_`
+  // for the same reason as `verifier_`.
+  std::unique_ptr<ReplayContext> replay_;
+  int checkpoint_states_ = 0;
+  int64_t replay_rows_ = 0;
+  absl::Duration replay_time_ = absl::ZeroDuration();
   std::unique_ptr<LlmLiteRtVerifier> verifier_;
   // `Options::prepare`.
   bool prepare_ = false;
