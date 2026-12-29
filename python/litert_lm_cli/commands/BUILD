@@ -174,6 +174,20 @@ py_test(
 )
 
 py_test(
+    name = "run_test",
+    srcs = ["run_test.py"],
+    tags = [
+        "nomacos",
+        "nowindows",
+    ],
+    deps = [
+        ":run",
+        "//python/litert_lm",
+        "@absl_py//absl/testing:absltest",
+    ],
+)
+
+py_test(
     name = "describe_test",
     srcs = ["describe_test.py"],
     tags = [

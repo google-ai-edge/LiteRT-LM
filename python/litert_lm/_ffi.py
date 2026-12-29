@@ -234,6 +234,10 @@ class LiteRtLmError(RuntimeError):
       calls than allowed in one call.
   *   `INTERNAL`: the runtime returned an invalid result, e.g. a null handle.
 
+  `cancel_process()` makes the call or stream that it interrupts raise this
+  error with `CANCELLED`, and later calls on that object raise it with
+  `FAILED_PRECONDITION`.
+
   Invalid Python arguments still raise `ValueError` or `TypeError`.
 
   Attributes:
@@ -716,6 +720,11 @@ def _setup_lib_signatures(lib):
       ctypes.c_int
   )
   lib.litert_lm_conversation_config_set_filter_channel_content_from_kv_cache.argtypes = [
+      ctypes.c_void_p,
+      ctypes.c_bool,
+  ]
+  lib.litert_lm_conversation_config_set_allow_file_paths.restype = ctypes.c_int
+  lib.litert_lm_conversation_config_set_allow_file_paths.argtypes = [
       ctypes.c_void_p,
       ctypes.c_bool,
   ]

@@ -551,6 +551,7 @@ class AbstractEngine(abc.ABC):
       chat_template: str | None = None,
       enable_speculative_decoding: bool | None = None,
       speculative_decoding_config: SpeculativeDecodingConfig | None = None,
+      allow_file_paths: bool | None = None,
   ) -> AbstractConversation:
     """Creates a new conversation for this engine.
 
@@ -584,6 +585,9 @@ class AbstractEngine(abc.ABC):
         speculative_decoding_config: The speculative decoding configuration for
           this conversation, which overrides the engine's. Fields left None (or
           a None config, the default) inherit the engine's configuration.
+        allow_file_paths: Whether loading media from filesystem paths ("path")
+          in messages is allowed. If None, uses the underlying C++ conversation
+          default (True). Set to False when processing untrusted messages.
     """
 
   @abc.abstractmethod
@@ -646,16 +650,21 @@ class ResponseFormat:
   Attributes:
     type: The kind of constraint, a `ResponseFormat.Type` value.
     schema_or_pattern: The JSON schema string if `type` is
-      `ResponseFormat.Type.JSON_OBJECT`, or the regex pattern if `type` is
+      `ResponseFormat.Type.JSON_SCHEMA`, or the regex pattern if `type` is
       `ResponseFormat.Type.REGEX`.
   """
 
   class Type:
-    """The kinds of response format constraints."""
+    """The kinds of response format constraints.
+
+    `JSON_OBJECT` is a deprecated alias of `JSON_SCHEMA`, with the same value.
+    """
 
     NONE = 0
     REGEX = 1
-    JSON_OBJECT = 2
+    JSON_SCHEMA = 2
+    # Deprecated: use JSON_SCHEMA.
+    JSON_OBJECT = JSON_SCHEMA
 
   type: int
   schema_or_pattern: str
@@ -674,7 +683,7 @@ class ResponseFormat:
         json.loads(schema)
       except json.JSONDecodeError as e:
         raise ValueError(f"Invalid JSON schema string: {e}") from e
-    return cls(type=cls.Type.JSON_OBJECT, schema_or_pattern=schema)
+    return cls(type=cls.Type.JSON_SCHEMA, schema_or_pattern=schema)
 
   @classmethod
   def regex(cls, pattern: str) -> ResponseFormat:
@@ -857,6 +866,15 @@ class AbstractConversation(abc.ABC):
         automatic tool calling, only the last tool-call round yields one. A
         cancelled or failed turn has no such element. Conversations that can't
         tell how a turn ended (e.g. ADB conversations) don't yield it either.
+        Closing the iterator before its end (e.g. with `close()`, or when it is
+        garbage collected after a `break`) cancels the turn like
+        `cancel_process`, silently, so the conversation can't be used anymore.
+
+    Raises:
+        LiteRtLmError: While iterating, if the turn fails, with its status code:
+          `CANCELLED` if `cancel_process()` interrupts it. A turn that fills the
+          context window ends without an error. Stopping the iteration early
+          (e.g. `break`) doesn't raise.
     """
 
   def send_message_async(
@@ -946,8 +964,28 @@ class AbstractConversation(abc.ABC):
   def get_benchmark_info(self) -> BenchmarkInfo:
     """Returns the benchmark info of the conversation."""
 
+  def cancel(self) -> None:
+    """Cancels the current inference process.
+
+    It can be called from another thread while `send_message` runs, or while
+    iterating `send_message_stream`. The interrupted call or stream raises a
+    `LiteRtLmError` with `CANCELLED`, and later mutating calls on this
+    conversation raise one with `FAILED_PRECONDITION`; read-only getters and
+    `close()` still work. Clone the conversation before a call you may cancel
+    to keep its state. A cancel while nothing runs, or on a closed
+    conversation, does nothing.
+
+    With automatic tool calling, a cancel while the tools run (between native
+    rounds) also makes the turn raise `CANCELLED`, leaving the conversation
+    usable since nothing native was interrupted.
+    """
+    if type(self).cancel_process is not AbstractConversation.cancel_process:
+      self.cancel_process()
+
   def cancel_process(self) -> None:
-    """Cancels the current inference process."""
+    """Deprecated: use `cancel()`, which has the same behavior."""
+    if type(self).cancel is not AbstractConversation.cancel:
+      self.cancel()
 
   def get_debug_artifacts(self) -> DebugArtifacts | None:
     """Retrieves intermediate tensor dumps and execution trace logs.
@@ -1230,6 +1268,15 @@ class AbstractSession(abc.ABC):
 
     Returns:
         An iterator yielding chunks of the generated response (Responses).
+        Closing the iterator before its end (e.g. with `close()`, or when it is
+        garbage collected after a `break`) cancels the decoding like
+        `cancel_process`, silently, so the session can't be used anymore.
+
+    Raises:
+        LiteRtLmError: While iterating, if decoding fails, with its status code:
+          `CANCELLED` if `cancel_process()` interrupts it. Decoding that fills
+          the context window ends without an error. Stopping the iteration
+          early (e.g. `break`) doesn't raise.
     """
 
   def run_decode_async(self) -> collections.abc.Iterator[Responses]:
@@ -1269,9 +1316,28 @@ class AbstractSession(abc.ABC):
   def get_benchmark_info(self) -> BenchmarkInfo:
     """Returns the benchmark info of the session."""
 
-  @abc.abstractmethod
+  def cancel(self) -> None:
+    """Cancels the ongoing inference process.
+
+    It can be called from another thread while a blocking call runs, or while
+    iterating `run_decode_stream`. The interrupted call or stream raises a
+    `LiteRtLmError` with `CANCELLED`, and later mutating calls on this session
+    raise one with `FAILED_PRECONDITION`; read-only getters and `close()` still
+    work. Clone the session before a call you may cancel to keep its state. A
+    cancel while nothing runs, or on a closed session, does nothing.
+    """
+    if type(self).cancel_process is not AbstractSession.cancel_process:
+      self.cancel_process()
+      return
+    raise NotImplementedError("Subclasses must implement cancel().")
+
   def cancel_process(self) -> None:
-    """Cancels the ongoing inference process."""
+    """Deprecated: use `cancel()`, which has the same behavior."""
+    if type(self).cancel is not AbstractSession.cancel:
+      self.cancel()
+      return
+    if type(self).cancel_process is AbstractSession.cancel_process:
+      raise NotImplementedError("Subclasses must implement cancel().")
 
   def get_debug_artifacts(self) -> DebugArtifacts | None:
     """Retrieves intermediate tensor dumps and execution trace logs.

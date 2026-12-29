@@ -393,9 +393,13 @@ class ConversationEndOfTurnTest(absltest.TestCase):
             "status_code": int(litert_lm.StatusCode.CANCELLED),
         },
     ]])
+    responses = []
 
-    responses = list(self.conv.send_message_stream("Hi"))
+    with self.assertRaises(litert_lm.LiteRtLmError) as cm:
+      for response in self.conv.send_message_stream("Hi"):
+        responses.append(response)
 
+    self.assertEqual(cm.exception.status_code, litert_lm.StatusCode.CANCELLED)
     self.assertEqual([r.to_json() for r in responses], [_ANSWER])
 
   def test_send_message_stream_prefill_context_overflow_raises(self):

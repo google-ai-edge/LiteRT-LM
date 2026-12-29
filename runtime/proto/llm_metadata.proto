@@ -175,7 +175,8 @@ message ToolCallConfig {
     //   (1) parameter key
     //   (2) parameter value (kept as a raw string when the tool schema declares
     //       the parameter as `string`; otherwise parsed as a JSON value if
-    //       valid, or kept as a raw string)
+    //       valid, then as a Python-style `True`/`False` boolean, or kept as a
+    //       raw string)
     //
     // For the captured arguments block above with
     // `argument_regex = "(?s)<parameter=([^>]+)>\\s*(.*?)\\s*</parameter>"`:

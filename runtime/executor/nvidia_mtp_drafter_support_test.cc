@@ -27,6 +27,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <system_error>  // NOLINT
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -69,6 +70,11 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#else
+#include <sys/stat.h>
+#if defined(__APPLE__)
+#include <unistd.h>
+#endif
 #endif
 
 namespace litert::lm {
@@ -419,7 +425,14 @@ std::optional<std::string> EnvironmentValue(const char* name) {
 class NvidiaCacheLocationsTest : public ::testing::Test {
  protected:
   void SetUp() override { ClearCacheVariables(); }
-  void TearDown() override { ClearCacheVariables(); }
+  void TearDown() override {
+    ClearCacheVariables();
+    std::error_code ec;
+    for (const auto& dir : temp_dirs_) {
+      std::filesystem::remove_all(dir, ec);
+    }
+    temp_dirs_.clear();
+  }
 
   static void ClearCacheVariables() {
     for (const char* name : kCacheVariables) {
@@ -428,15 +441,33 @@ class NvidiaCacheLocationsTest : public ::testing::Test {
   }
 
   // The path of a new empty file model.litertlm in the new folder `name`
-  // under the test's temporary directory.
-  static std::filesystem::path CreateModelFile(absl::string_view name) {
-    const std::filesystem::path dir =
-        std::filesystem::path(::testing::TempDir()) / std::string(name);
-    std::filesystem::create_directories(dir);
+  // under a safe temporary directory.
+  std::filesystem::path CreateModelFile(absl::string_view name) {
+    std::filesystem::path dir;
+#if defined(__APPLE__)
+    // On macOS/iOS Forge, ::testing::TempDir() lives under
+    // /private/var/netboot, which is non-sticky group-writable and rejected by
+    // ancestor checks. /private/tmp is root-owned with mode 01777.
+    std::string tmpl = absl::StrCat("/private/tmp/", name, "_XXXXXX");
+    if (char* created = mkdtemp(tmpl.data()); created != nullptr) {
+      dir = std::filesystem::path(created);
+    }
+#endif
+    if (dir.empty()) {
+      dir = (std::filesystem::path(::testing::TempDir()) / std::string(name))
+                .lexically_normal();
+      std::filesystem::create_directories(dir);
+    }
+#if !defined(_WIN32)
+    chmod(dir.c_str(), 0700);
+#endif
+    temp_dirs_.push_back(dir);
     const std::filesystem::path path = dir / "model.litertlm";
     std::ofstream(path).close();
     return path;
   }
+
+  std::vector<std::filesystem::path> temp_dirs_;
 };
 
 TEST_F(NvidiaCacheLocationsTest, DefaultsAreFoldersNextToTheModelFile) {
