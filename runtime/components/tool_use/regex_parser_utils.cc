@@ -132,6 +132,12 @@ absl::StatusOr<nlohmann::ordered_json> ParseRegexExpression(
             param_value, nullptr, /*allow_exceptions=*/false);
         if (!parsed_val.is_discarded()) {
           tool_call["arguments"][key] = std::move(parsed_val);
+        } else if (absl::string_view trimmed =
+                       absl::StripAsciiWhitespace(param_value);
+                   trimmed == "True" || trimmed == "False") {
+          // JSON parsing already handles lowercase `true`/`false`; this only
+          // adds the Python-style literals that some models emit.
+          tool_call["arguments"][key] = (trimmed == "True");
         } else {
           tool_call["arguments"][key] = param_value;
         }

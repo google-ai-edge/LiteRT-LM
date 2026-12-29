@@ -475,5 +475,62 @@ TEST(BufferedStreamingDetokenizerTest,
               IsOkAndHolds(std::vector<DetokenizedStep>{{"!", {3}}}));
 }
 
+TEST(BufferedStreamingDetokenizerTest, ResetDiscardsPendingStateMidstream) {
+  MockTokenizer tokenizer;
+  BufferedStreamingDetokenizer detokenizer(&tokenizer, /*output_heads=*/1);
+
+  // Release prior text while leaving incomplete token [4] buffered.
+  EXPECT_THAT(detokenizer.ProcessStep({{1}}),
+              IsOkAndHolds(std::vector<DetokenizedStep>{{"", {}}}));
+  EXPECT_THAT(detokenizer.ProcessStep({{4}}),
+              IsOkAndHolds(std::vector<DetokenizedStep>{{"Hello", {1}}}));
+
+  detokenizer.Reset();
+
+  // Restart with a multi-token step sharing the prior prefix ("Hello") so any
+  // unreset decoded text, lengths, tokens, or token indices are detected.
+  EXPECT_THAT(detokenizer.ProcessStep({{1, 5}}),
+              IsOkAndHolds(std::vector<DetokenizedStep>{{"", {}}}));
+  EXPECT_THAT(detokenizer.ProcessStep({{3}}),
+              IsOkAndHolds(std::vector<DetokenizedStep>{{"Hello5", {1, 5}}}));
+  EXPECT_THAT(detokenizer.Flush(),
+              IsOkAndHolds(std::vector<DetokenizedStep>{{"!", {3}}}));
+}
+
+TEST(BufferedStreamingDetokenizerTest, FlushThenReuse) {
+  MockTokenizer tokenizer;
+  BufferedStreamingDetokenizer detokenizer(&tokenizer, /*output_heads=*/1);
+
+  EXPECT_THAT(detokenizer.ProcessStep({{1}}),
+              IsOkAndHolds(std::vector<DetokenizedStep>{{"", {}}}));
+  EXPECT_THAT(detokenizer.ProcessStep({{2}}),
+              IsOkAndHolds(std::vector<DetokenizedStep>{{"Hello", {1}}}));
+  EXPECT_THAT(detokenizer.Flush(),
+              IsOkAndHolds(std::vector<DetokenizedStep>{{" World", {2}}}));
+
+  // Reuse with a multi-token step.
+  EXPECT_THAT(detokenizer.ProcessStep({{1, 3}}),
+              IsOkAndHolds(std::vector<DetokenizedStep>{{"", {}}}));
+  EXPECT_THAT(detokenizer.ProcessStep({{2}}),
+              IsOkAndHolds(std::vector<DetokenizedStep>{{"Hello!", {1, 3}}}));
+  EXPECT_THAT(detokenizer.Flush(),
+              IsOkAndHolds(std::vector<DetokenizedStep>{{" World", {2}}}));
+}
+
+TEST(BufferedStreamingDetokenizerTest, RepeatedFlushReturnsEmpty) {
+  MockTokenizer tokenizer;
+  BufferedStreamingDetokenizer detokenizer(&tokenizer, /*output_heads=*/2);
+
+  EXPECT_THAT(detokenizer.Flush(),
+              IsOkAndHolds(std::vector<DetokenizedStep>{{"", {}}, {"", {}}}));
+
+  EXPECT_THAT(detokenizer.ProcessStep({{1}, {2}}),
+              IsOkAndHolds(std::vector<DetokenizedStep>{{"", {}}, {"", {}}}));
+  EXPECT_THAT(detokenizer.Flush(), IsOkAndHolds(std::vector<DetokenizedStep>{
+                                       {"Hello", {1}}, {" World", {2}}}));
+  EXPECT_THAT(detokenizer.Flush(),
+              IsOkAndHolds(std::vector<DetokenizedStep>{{"", {}}, {"", {}}}));
+}
+
 }  // namespace
 }  // namespace litert::support

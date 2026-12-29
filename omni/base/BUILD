@@ -68,6 +68,8 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@litert//litert/cc:litert_compiled_model",
         "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_macros",
+        "@litert//litert/cc:litert_tensor_buffer",
         "//runtime/components:model_resources",
     ],
 )
@@ -82,8 +84,12 @@ cc_test(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
+        "@litert//litert/cc:litert_element_type",
         "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_layout",
+        "@litert//litert/cc:litert_ranked_tensor_type",
         "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/cc:litert_tensor_buffer_types",
         "//runtime/executor:llm_executor_io_types",
         "//support/util:test_utils",
     ],
@@ -129,6 +135,85 @@ cc_test(
 )
 
 cc_library(
+    name = "nvidia_npu",
+    srcs = ["nvidia_npu.cc"],
+    hdrs = ["nvidia_npu.h"],
+    deps = [
+        ":model_cache",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/util:nvidia_cache_env",
+        "//runtime/util:nvidia_dispatch_library",
+    ],
+)
+
+cc_test(
+    name = "nvidia_npu_test",
+    srcs = ["nvidia_npu_test.cc"],
+    deps = [
+        ":model_cache",
+        ":nvidia_npu",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/util:nvidia_cache_env",
+        "//support/util:test_utils",
+    ],
+)
+
+cc_library(
+    name = "nvidia_cuda_copy",
+    srcs = ["nvidia_cuda_copy.cc"],
+    hdrs = ["nvidia_cuda_copy.h"],
+    linkopts = select({
+        "@platforms//os:linux": ["-ldl"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/c:litert_tensor_buffer_types",
+        "@litert//litert/cc:litert_layout",
+        "@litert//litert/cc:litert_macros",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/vendors/nvidia:cache_layout",
+    ],
+)
+
+cc_test(
+    name = "nvidia_cuda_copy_test",
+    srcs = ["nvidia_cuda_copy_test.cc"],
+    deps = [
+        ":nvidia_cuda_copy",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/c:litert_tensor_buffer_types",
+        "@litert//litert/cc:litert_element_type",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_layout",
+        "@litert//litert/cc:litert_ranked_tensor_type",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/cc:litert_tensor_buffer_types",
+        "@litert//litert/vendors/nvidia:cache_layout",
+        "//support/util:test_utils",
+    ],
+)
+
+cc_library(
     name = "model_utils",
     srcs = ["model_utils.cc"],
     hdrs = ["model_utils.h"],
@@ -141,6 +226,7 @@ cc_library(
         ":litert_lm_runner",
         ":model_cache",
         ":model_resources",
+        ":nvidia_npu",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/memory",
@@ -159,6 +245,7 @@ cc_library(
         "@litert//litert/cc:litert_model",
         "@litert//litert/cc:litert_options",
         "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/cc/options:litert_compiler_options",
         "@litert//litert/cc/options:litert_cpu_options",
         "@litert//litert/cc/options:litert_gpu_options",
         "@litert//litert/cc/options:litert_runtime_options",
