@@ -221,6 +221,8 @@ set(LITERTLM_PROTO_FILES
   "${LITERTLM_PROJECT_ROOT}/runtime/proto/litert_lm_metrics.proto"
   "${LITERTLM_PROJECT_ROOT}/runtime/proto/llm_metadata.proto"
   "${LITERTLM_PROJECT_ROOT}/runtime/proto/llm_model_type.proto"
+  "${LITERTLM_PROJECT_ROOT}/runtime/proto/omni_engine_settings.proto"
+  "${LITERTLM_PROJECT_ROOT}/runtime/proto/omni_io.proto"
   "${LITERTLM_PROJECT_ROOT}/runtime/proto/sampler_params.proto"
   "${LITERTLM_PROJECT_ROOT}/runtime/proto/speech2text_metadata.proto"
   "${LITERTLM_PROJECT_ROOT}/runtime/proto/speech2text_model_type.proto"

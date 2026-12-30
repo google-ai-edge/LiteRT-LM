@@ -1,0 +1,86 @@
+// Copyright 2026 The ODML Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package litert.lm.proto;
+
+option java_multiple_files = true;
+option java_outer_classname = "OmniIoOuterClass";
+
+// Audio stream metadata applied to subsequent audio chunks pushed into a
+// LiteRT-Omni input source. Unset fields keep runtime defaults
+// (`sample_rate_hz = 16000`, `num_channels = 1`).
+message OmniAudioInputMetadata {
+  // Positive sample rate in Hz (`> 0`).
+  optional int32 sample_rate_hz = 1;
+  // Positive channel count (`> 0`).
+  optional int32 num_channels = 2;
+}
+
+// Image payload metadata describing image bytes pushed into a LiteRT-Omni
+// input source. When both `width` and `height` are unset or `0`, the payload
+// is interpreted as encoded image bytes (e.g., PNG/JPEG). When `width > 0` and
+// `height > 0`, the payload is interpreted as row-major interleaved raw pixels
+// (`height x width x channels`, defaulting `channels = 3` for RGB888 when
+// unset).
+message OmniImageInputMetadata {
+  // Image width in pixels (`0` or unset for encoded bytes; `> 0` for raw).
+  optional int32 width = 1;
+  // Image height in pixels (`0` or unset for encoded bytes; `> 0` for raw).
+  optional int32 height = 2;
+  // Positive channel count (`> 0`; defaults to `3` when unset).
+  optional int32 channels = 3;
+}
+
+// Image generation metadata applied to subsequent text prompts pushed into a
+// LiteRT-Omni input source. Unset fields keep runtime defaults (`width = 512`,
+// `height = 512`, `num_inference_steps = 4`, `seed = 42`). C++-only internal
+// debug and evaluation fields (`init_latent`, `capture_final_latent`,
+// `stage_dump_dir`, `stage_dump_image_index`) are intentionally omitted from
+// this C API proto.
+message OmniImageGenInputMetadata {
+  // Positive target output image width in pixels (`> 0`).
+  optional int32 width = 1;
+  // Positive target output image height in pixels (`> 0`).
+  optional int32 height = 2;
+  // Positive number of denoising inference steps (`> 0`).
+  optional int32 num_inference_steps = 3;
+  // Non-negative random seed (`>= 0`).
+  optional int64 seed = 4;
+}
+
+// Audio output metadata describing the mono float32 PCM buffer returned by
+// `litert_omni_output_get_audio`.
+message OmniAudioOutputMetadata {
+  // Output audio sample rate in Hz (e.g., 24000).
+  optional int32 sample_rate_hz = 1;
+  // Number of float32 PCM samples in the output buffer.
+  optional uint64 num_samples = 2;
+}
+
+// Image output metadata describing the row-major interleaved RGB888 pixel
+// buffer returned by `litert_omni_output_get_image`. C++-only internal
+// profiling and latent-capture fields (`timing`, `final_latent`) are
+// intentionally omitted from this C API proto.
+message OmniImageOutputMetadata {
+  // Image width in pixels.
+  optional int32 width = 1;
+  // Image height in pixels.
+  optional int32 height = 2;
+  // Number of channels per pixel (e.g., 3 for RGB888).
+  optional int32 channels = 3;
+  // Byte length of the pixel buffer.
+  optional uint64 num_bytes = 4;
+}

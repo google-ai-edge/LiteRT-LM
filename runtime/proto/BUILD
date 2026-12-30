@@ -480,3 +480,43 @@ alias(
     name = "any2any_session_config_py_pb2",
     actual = ":any2any_session_config_py_proto",
 )
+
+tf_proto_library(
+    name = "omni_engine_settings",
+    srcs = ["omni_engine_settings.proto"],
+)
+
+alias(
+    name = "omni_engine_settings_proto",
+    actual = ":omni_engine_settings",
+)
+
+alias(
+    name = "omni_engine_settings_cc_proto",
+    actual = ":omni_engine_settings_cc",
+)
+
+alias(
+    name = "omni_engine_settings_py_pb2",
+    actual = ":omni_engine_settings_py_proto",
+)
+
+tf_proto_library(
+    name = "omni_io",
+    srcs = ["omni_io.proto"],
+)
+
+alias(
+    name = "omni_io_proto",
+    actual = ":omni_io",
+)
+
+alias(
+    name = "omni_io_cc_proto",
+    actual = ":omni_io_cc",
+)
+
+alias(
+    name = "omni_io_py_pb2",
+    actual = ":omni_io_py_proto",
+)
