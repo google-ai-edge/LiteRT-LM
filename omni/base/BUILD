@@ -26,6 +26,7 @@ cc_library(
     name = "custom_model_utils",
     hdrs = ["custom_model_utils.h"],
     deps = [
+        "@com_google_protobuf//:any_cc_proto",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",

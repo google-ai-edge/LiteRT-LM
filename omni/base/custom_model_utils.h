@@ -19,6 +19,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "google/protobuf/any.pb.h"
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
