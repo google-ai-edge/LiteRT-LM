@@ -122,6 +122,22 @@ EXPERIMENTAL_DEPS = [
     ":experimental_internal",
 ]
 
+# Standalone .tflite text-embedding runner (see tflite_embed.h). Runs
+# self-contained embedding graphs (EmbeddingGemma published tflites) through
+# LiteRT directly, with SentencePiece tokenization.
+TFLITE_EMBED_DEPS = [
+    "@com_google_absl//absl/log:absl_log",
+    "@com_google_absl//absl/status",
+    "@com_google_absl//absl/status:statusor",
+    "@com_google_absl//absl/strings:strings",
+    "@com_google_absl//absl/types:span",
+    "@litert//litert/cc:litert_compiled_model",
+    "@litert//litert/cc:litert_environment",
+    "@litert//litert/cc:litert_model",
+    "@litert//litert/cc:litert_options",
+    "//support/tokenizer:sentencepiece_tokenizer",
+]
+
 ENGINE_COMMON_DEPS = (
     ENGINE_LITE_COMMON_DEPS +
     CONVERSATION_DEPS +
@@ -727,6 +743,7 @@ cc_binary(
         "experimental.cc",
         "model_info.cc",
         "model_sync.cc",
+        "tflite_embed.cc",
     ],
     # Used only on Linux and Android; see the default branch of `linkopts`.
     additional_linker_inputs = [":litert_lm_c_api_linux.lds"],
@@ -791,9 +808,17 @@ cc_binary(
         ":experimental_headers",
         ":model_info_headers",
         ":model_sync_headers",
+        ":tflite_embed_internal",
         "//runtime/engine:engine_impl_selected",
         "//sync:model_sync",
     ] + select({
         "//conditions:default": [],
     }),
+)
+
+cc_library(
+    name = "tflite_embed_internal",
+    hdrs = ["tflite_embed.h"],
+    visibility = ["//visibility:public"],
+    deps = [":engine_headers"] + TFLITE_EMBED_DEPS,
 )

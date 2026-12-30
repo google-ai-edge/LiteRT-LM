@@ -319,7 +319,14 @@ absl::StatusOr<litert::Options> CreateCompilationOptions(
       if (advanced_settings.enable_profiling) {
         gpu_compilation_options.EnableOpProfiling(true);
       }
-      compilation_options.SetHardwareAccelerators(HwAccelerators::kGpu);
+      // LOCAL PATCH (kawai fork, not upstream): include CPU in the accelerator
+      // set so ops without a GPU kernel fall back to CPU instead of failing
+      // compiled-model creation with "Some ops are not accelerated". Phone
+      // OpenCL runtimes do not cover every op of the plain Gemma .litertlm,
+      // which made Backend::GPU unloadable on Android. Same partitioning
+      // pattern the NPU branch below uses (kNpu | kCpu).
+      compilation_options.SetHardwareAccelerators(HwAccelerators::kGpu |
+                                                  HwAccelerators::kCpu);
       break;
     }
     case Backend::NPU: {

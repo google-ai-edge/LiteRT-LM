@@ -1,0 +1,299 @@
+name: kawai-native-release
+
+# Builds the LiteRT-LM native libraries once per fork commit and publishes
+# them as public GitHub release assets keyed by the LiteRT-LM SHA:
+#
+#   tag litert-native-<sha12>
+#     native-macos-arm64.tar.gz
+#     native-linux-x86_64.tar.gz
+#     native-windows-x86_64.zip
+#     native-android-arm64.tar.gz
+#     SHA256SUMS
+#
+# This fork is always public (free GitHub Actions minutes + unauthenticated
+# release downloads), so cognee-litert-lm can stay private with no visibility
+# toggling. kawai (`scripts/fetch-litert-dylibs.sh`) downloads these into its
+# cognee-litert-lm/native/ directory so consumer workflows do not need a
+# multi-GB bazel build; a missing asset simply falls back to building bazel
+# locally in that consumer workflow.
+#
+# Keeper #7 of this fork (see tools/update-litert-lm.sh): survives rebase onto
+# google-ai-edge main.
+
+on:
+  push:
+    branches: [fix/macos-sentencepiece-hdrs-check]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kawai-native-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    outputs:
+      vendor_sha: ${{ steps.sha.outputs.vendor_sha }}
+      tag: ${{ steps.sha.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve LiteRT-LM commit
+        id: sha
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          short="${sha:0:12}"
+          echo "vendor_sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=litert-native-$short" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macos-15 (arm64, Xcode 16) instead of macos-26: the hosted
+          # macos-26 arm64 pool repeatedly fails runner acquisition during the
+          # Dec 2026 crunch ("The job was not acquired by Runner of type hosted
+          # even after multiple attempts"). Xcode 16's libc++ still has the
+          # cxx contiguous_range support that broke on macos-14/Xcode 15.4.
+          - platform: macos-arm64
+            runner: macos-15
+            timeout: 120
+          # ubuntu-22.04 (glibc 2.35) so the published .so loads on kawai's
+          # ubuntu-22.04 CI jobs (evals/portable-smoke/linux-build); a
+          # ubuntu-24.04 build requires GLIBC_2.38 + GLIBCXX_3.4.31 and fails
+          # at dlopen time on jammy. clang-18 comes from apt.llvm.org/jammy.
+          - platform: linux-x86_64
+            runner: ubuntu-22.04
+            timeout: 150
+          - platform: windows-x86_64
+            runner: windows-latest
+            timeout: 180
+          - platform: android-arm64
+            runner: ubuntu-24.04
+            timeout: 90
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      # ── Bazel caches ─────────────────────────────────────────────────────
+      # Fresh repo, so these have their own quota. Keys follow the WORKSPACE
+      # + bazelrc shape used by kawai, prefix-restored for incremental runs.
+      - name: Cache bazel (macOS)
+        if: matrix.platform == 'macos-arm64'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/bazel
+            /private/var/tmp/_bazel_runner
+          key: bazel-macos26-arm64-${{ hashFiles('WORKSPACE', '.bazelrc') }}
+          restore-keys: bazel-macos26-arm64-
+
+      # Separate cache namespace for jammy: the old `bazel-linux-x86_64-`
+      # entry holds action outputs linked on ubuntu-24.04 (GLIBC_2.38), and
+      # Bazel would replay those outputs on 22.04 with zero compile actions
+      # (the exact 57s / 1-internal-action trap from 2026-12-27).
+      - name: Cache bazel (Linux 22.04)
+        if: matrix.platform == 'linux-x86_64'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/bazel
+          key: bazel-linux22-x86_64-${{ hashFiles('WORKSPACE', '.bazelrc') }}
+          restore-keys: bazel-linux22-x86_64-
+
+      - name: Cache bazel (Android)
+        if: matrix.platform == 'android-arm64'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/bazel
+          key: bazel-android_arm64-${{ hashFiles('WORKSPACE', '.bazelrc') }}
+          restore-keys: bazel-android_arm64-
+
+      - name: Cache bazel (Windows)
+        if: matrix.platform == 'windows-x86_64'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/bazel
+            C:\_b
+          key: bazel-windows-x86_64-${{ hashFiles('WORKSPACE', '.bazelrc') }}
+          restore-keys: bazel-windows-x86_64-
+
+      # ── macOS arm64 ──────────────────────────────────────────────────────
+      - name: Build macOS arm64
+        if: matrix.platform == 'macos-arm64'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_arm64"
+          bazel build //c:litert-lm //omni/c:litert-omni --config=macos_arm64 --jobs=6
+          bash tools/kawai-package-native.sh macos-arm64 dist
+
+      # ── Linux x86_64 ─────────────────────────────────────────────────────
+      - name: Install clang-18 (Linux)
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          set -euo pipefail
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" | sudo tee /etc/apt/sources.list.d/llvm18.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-18
+          sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-18 1000
+          sudo update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-18 1000
+          clang --version
+
+      - name: Build Linux x86_64
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          set -euo pipefail
+          bazel build //c:litert-lm //omni/c:litert-omni --config=linux_x86_64 --jobs=6
+          bash tools/kawai-package-native.sh linux-x86_64 dist
+          # Gate the ABI: kawai's Linux CI runs on ubuntu-22.04 (glibc 2.35,
+          # libstdc++ GLIBCXX_3.4.30), so any higher version requirement in
+          # the built .so makes the asset unusable there. Fail here, before
+          # publishing a broken release.
+          mkdir -p abi-check && tar -xzf dist/native-linux-x86_64.tar.gz -C abi-check
+          bad="$(objdump -T abi-check/liblitert-lm.so abi-check/liblitert-omni.so \
+            | grep -oE 'GLIBC_2\.([0-9]+)|GLIBCXX_3\.4\.([0-9]+)' | sort -u | awk '
+              /^GLIBC_2\./ { v=$0; sub("GLIBC_2\.", "", v); if (v+0 > 35) print $0 }
+              /^GLIBCXX_3\.4\./ { v=$0; sub("GLIBCXX_3\.4\.", "", v); if (v+0 > 30) print $0 }
+            ' || true)"
+          if [ -n "$bad" ]; then
+            echo "::error::Linux asset requires glibc/libstdc++ newer than ubuntu-22.04: $bad"
+            exit 1
+          fi
+          echo "ABI OK: no GLIBC > 2.35 / GLIBCXX > 3.4.30 required"
+
+      # ── Windows x86_64 ───────────────────────────────────────────────────
+      - name: Install bazelisk (Windows)
+        if: matrix.platform == 'windows-x86_64'
+        shell: pwsh
+        run: choco install bazelisk --confirm --no-progress
+
+      # Upstream ml-ci-build-win recipe: the runner's TEMP is the 8.3 short
+      # form (C:\Users\RUNNER~1\...); rustc's msvc link inside bazel fails
+      # there (LNK1181 on .rcgu.o). Remap TMP/TEMP to a short plain path and
+      # pass them through to bazel actions.
+      - name: Remap TMP/TEMP for rustc/msvc linking (Windows)
+        if: matrix.platform == 'windows-x86_64'
+        shell: pwsh
+        run: |
+          $newTemp = "C:\_w\_tmp"
+          New-Item -ItemType Directory -Path $newTemp -Force | Out-Null
+          "TMP=$newTemp" >> $env:GITHUB_ENV
+          "TEMP=$newTemp" >> $env:GITHUB_ENV
+
+      - name: Build Windows x86_64
+        if: matrix.platform == 'windows-x86_64'
+        shell: bash
+        env:
+          MSYS_NO_PATHCONV: 1
+          MSYS2_ARG_CONV_EXCL: "*"
+          ANDROID_NDK_HOME: ""
+        run: |
+          set -euo pipefail
+          bazel --output_base=C:/_b build //c:litert-lm //omni/c:litert-omni --config=windows \
+            --jobs=4 --action_env=TMP --action_env=TEMP
+          BZ_BIN="$(bazel --output_base=C:/_b info bazel-bin)"
+          BAZEL_BIN="$BZ_BIN" bash tools/kawai-package-native.sh windows-x86_64 dist
+
+      # ── Android arm64 ────────────────────────────────────────────────────
+      - name: Set up Android SDK (Android)
+        if: matrix.platform == 'android-arm64'
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'cmdline-tools;latest'
+
+      - name: Install Android NDK (Android)
+        if: matrix.platform == 'android-arm64'
+        run: |
+          set -euo pipefail
+          SDKM="$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 4 -path '*/bin/sdkmanager' | sort -V | tail -n1)"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" --install "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Install bazelisk (Android)
+        if: matrix.platform == 'android-arm64'
+        run: |
+          set -euo pipefail
+          sudo wget -q --tries=10 --timeout=30 --waitretry=5 -O /usr/local/bin/bazelisk \
+            https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64
+          sudo chmod +x /usr/local/bin/bazelisk
+
+      - name: Build Android arm64
+        if: matrix.platform == 'android-arm64'
+        run: |
+          set -euo pipefail
+          # TWO invocations on purpose: `--linkopt` is global, and
+          # `-Wl,-soname,liblitert-lm.so` must reach ONLY //c:litert-lm. The
+          # Omni shim sets its own soname in omni/c/BUILD, and a global
+          # -soname would clobber it — bionic keys the loaded-library map by
+          # DT_SONAME, so liblitert-omni.so would collide with liblitert-lm.so.
+          bazelisk build //c:litert-lm --config=android_arm64 --jobs=6 \
+            --linkopt=-Wl,-soname,liblitert-lm.so \
+            --linkopt=-Wl,-z,max-page-size=16384
+          bazelisk build //omni/c:litert-omni --config=android_arm64 --jobs=6 \
+            --linkopt=-Wl,-z,max-page-size=16384
+          bash tools/kawai-package-native.sh android-arm64 dist
+
+      # ── Upload package ───────────────────────────────────────────────────
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.platform }}
+          path: dist/native-${{ matrix.platform }}.*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [meta, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum native-macos-arm64.tar.gz \
+            native-linux-x86_64.tar.gz \
+            native-windows-x86_64.zip \
+            native-android-arm64.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VENDOR_SHA: ${{ needs.meta.outputs.vendor_sha }}
+        run: |
+          set -euo pipefail
+          notes="$(mktemp)"
+          cat > "$notes" <<EOF
+          Prebuilt LiteRT-LM native libraries (//c:litert-lm + //omni/c:litert-omni)
+          for LiteRT-LM commit $VENDOR_SHA.
+
+          Assets:
+          - native-macos-arm64.tar.gz
+          - native-linux-x86_64.tar.gz
+          - native-windows-x86_64.zip
+          - native-android-arm64.tar.gz
+          - SHA256SUMS
+          EOF
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target "$GITHUB_SHA" \
+              --title "LiteRT-LM native $TAG" \
+              --notes-file "$notes"
+          fi
+          gh release upload "$TAG" dist/* --clobber
