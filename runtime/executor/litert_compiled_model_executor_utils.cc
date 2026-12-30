@@ -1402,24 +1402,14 @@ absl::Status SetQualcommOptions(const QualcommNpuOptions& qualcomm_options,
   return absl::OkStatus();
 }
 
-}  // namespace
-
-absl::Status SetQualcommNpuOptions(const NpuOptions& npu_options,
-                                   litert::Options& options) {
-  ABSL_RETURN_IF_ERROR(
-      SetQualcommPerformanceMode(npu_options.performance_mode, options));
-  ABSL_RETURN_IF_ERROR(
-      SetNpuPerformanceControl(npu_options.performance_control, options));
-  return SetQualcommOptions(npu_options.qualcomm_options, options);
-}
-
-absl::Status SetGoogleTensorNpuOptions(const NpuOptions& npu_options,
-                                       litert::Options& options) {
+// Applies `mode` to the Google Tensor NPU performance mode.
+absl::Status SetGoogleTensorPerformanceMode(NpuPerformanceMode mode,
+                                            litert::Options& options) {
   using GoogleTensorPerfMode =
       google_tensor::GoogleTensorOptions::PerformanceMode;
 
   GoogleTensorPerfMode google_tensor_mode;
-  switch (npu_options.performance_mode) {
+  switch (mode) {
     case NpuPerformanceMode::kVendorDefault:
       return absl::OkStatus();
     case NpuPerformanceMode::kExtremePowerSaver:
@@ -1442,14 +1432,34 @@ absl::Status SetGoogleTensorNpuOptions(const NpuOptions& npu_options,
       break;
     default:
       return absl::InvalidArgumentError(absl::StrCat(
-          "Unsupported NPU performance mode: ",
-          static_cast<int>(npu_options.performance_mode)));
+          "Unsupported NPU performance mode: ", static_cast<int>(mode)));
   }
 
   LITERT_ASSIGN_OR_RETURN(
       auto& google_tensor_options,
       options.GetOptions<google_tensor::GoogleTensorOptions>());
   google_tensor_options.SetPerformanceMode(google_tensor_mode);
+  return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::Status SetQualcommNpuOptions(const NpuOptions& npu_options,
+                                   litert::Options& options) {
+  ABSL_RETURN_IF_ERROR(
+      SetQualcommPerformanceMode(npu_options.performance_mode, options));
+  ABSL_RETURN_IF_ERROR(
+      SetNpuPerformanceControl(npu_options.performance_control, options));
+  return SetQualcommOptions(npu_options.qualcomm_options, options);
+}
+
+absl::Status SetGoogleTensorNpuOptions(const NpuOptions& npu_options,
+                                       litert::Options& options,
+                                       bool set_performance_mode) {
+  if (set_performance_mode) {
+    ABSL_RETURN_IF_ERROR(
+        SetGoogleTensorPerformanceMode(npu_options.performance_mode, options));
+  }
   return absl::OkStatus();
 }
 

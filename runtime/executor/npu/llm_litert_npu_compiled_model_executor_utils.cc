@@ -454,13 +454,12 @@ litert::Expected<litert::Options> CreateLiteRtNpuOptions(
   // directly in the graph bytecode. Setting PerformanceMode here causes
   // SouthBound to reject execution due to mutual exclusivity (Cannot mix
   // PerformanceMode with EdgetpuMemoryPowerState).
-  if (!is_dynamic_model) {
-    if (auto status =
-            SetGoogleTensorNpuOptions(settings.GetNpuOptions(), options);
-        !status.ok()) {
-      return litert::Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                                std::string(status.message()));
-    }
+  if (auto status = SetGoogleTensorNpuOptions(
+          settings.GetNpuOptions(), options,
+          /*set_performance_mode=*/!is_dynamic_model);
+      !status.ok()) {
+    return litert::Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                              std::string(status.message()));
   }
 #endif
 #if defined(LITERT_LM_APPLE_COREAI_ENABLED)

@@ -503,7 +503,8 @@ std::ostream& operator<<(std::ostream& os, const NpuOptions& npu_options) {
   return os << "NpuOptions{performance_mode: " << npu_options.performance_mode
             << ", performance_control: " << npu_options.performance_control
             << ", mediatek_options: " << npu_options.mediatek_options
-            << ", qualcomm_options: " << npu_options.qualcomm_options << "}";
+            << ", qualcomm_options: " << npu_options.qualcomm_options
+            << "}";
 }
 
 // static

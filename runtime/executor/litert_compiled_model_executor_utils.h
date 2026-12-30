@@ -373,10 +373,14 @@ absl::Status SetCommonGpuOptions(
 absl::Status SetQualcommNpuOptions(const NpuOptions& npu_options,
                                    litert::Options& options);
 
-// Applies Google Tensor-specific fields of `npu_options` (`performance_mode`)
-// to `google_tensor::GoogleTensorOptions`.
+// Applies Google Tensor-specific fields of `npu_options` to `options`.
+//
+// Set `set_performance_mode` to false when the model already embeds its own
+// power-state directives (for example, dynamic NPU models), which are mutually
+// exclusive with `GoogleTensorOptions::PerformanceMode`.
 absl::Status SetGoogleTensorNpuOptions(const NpuOptions& npu_options,
-                                       litert::Options& options);
+                                       litert::Options& options,
+                                       bool set_performance_mode = true);
 
 // Applies MediaTek-specific fields of `npu_options` (`mediatek_options`) to
 // `mediatek::MediatekOptions`.
