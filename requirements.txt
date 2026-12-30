@@ -57,7 +57,7 @@ pandas==3.0.2
 pathvalidate==3.3.1
 portalocker==3.2.0
 propcache==0.5.4
-pyarrow==23.0.1
+pyarrow==26.0.1
 pytablewriter==1.2.1
 python-dateutil==2.9.0.post0
 pytz==2026.1.post1
