@@ -1,0 +1,56 @@
+# Copyright 2026 The ODML Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Exported litert_omni_* symbols of the LiteRT-Omni C API shared library.
+#
+# omni_c_api_abi_test and omni_c_api_so_symbols_test fail if the public headers
+# or linked Linux shared library export a different set. Keep one symbol per
+# line, sorted with LC_ALL=C sort.
+litert_omni_clear_last_error
+litert_omni_engine_create
+litert_omni_engine_create_session
+litert_omni_engine_delete
+litert_omni_engine_get_model_name
+litert_omni_get_api_version
+litert_omni_get_last_error_message
+litert_omni_input_source_create
+litert_omni_input_source_delete
+litert_omni_input_source_push_audio
+litert_omni_input_source_push_audio_metadata
+litert_omni_input_source_push_end_of_input
+litert_omni_input_source_push_end_of_input_turn
+litert_omni_input_source_push_image
+litert_omni_input_source_push_image_gen_metadata
+litert_omni_input_source_push_text
+litert_omni_input_source_reset
+litert_omni_is_model_registered
+litert_omni_list_registered_models
+litert_omni_output_delete
+litert_omni_output_get_audio
+litert_omni_output_get_image
+litert_omni_output_get_text
+litert_omni_output_get_type
+litert_omni_session_delete
+litert_omni_session_flush
+litert_omni_session_process_async
+litert_omni_session_process_next
+litert_omni_session_reset
+litert_omni_set_min_log_level
+litert_omni_stream_chunk_get_error
+litert_omni_stream_chunk_get_output
+litert_omni_stream_chunk_get_status_code
+litert_omni_stream_chunk_is_final
+litert_omni_string_list_delete
+litert_omni_string_list_get_at
+litert_omni_string_list_get_count
