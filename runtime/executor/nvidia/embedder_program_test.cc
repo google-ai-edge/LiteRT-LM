@@ -15,6 +15,8 @@
 #include "runtime/executor/nvidia/embedder_program.h"
 
 #include <algorithm>
+#include <cfloat>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1467,12 +1469,12 @@ TEST(EmbedderProgramTest, RefusesEmbeddersOfAnotherStructure) {
                          testing::HasSubstr("without an EMBEDDING_LOOKUP")));
   }
   {
-    // A multiply after the lookup.
+    // An addition after the lookup.
     EmbedderGraph graph;
     const int ids = graph.Input({1});
     const int rows = graph.Lookup(ids, tiny.AddTo(graph), {1, tiny.columns});
     EXPECT_THAT(EmbedderStatus(graph.Finish(graph.Arithmetic(
-                    tflite::BuiltinOperator_MUL, rows, graph.Floats({}, {2.0f}),
+                    tflite::BuiltinOperator_ADD, rows, graph.Floats({}, {2.0f}),
                     {1, tiny.columns}, tflite::ActivationFunctionType_NONE,
                     tflite::TensorType_FLOAT32))),
                 StatusIs(absl::StatusCode::kUnimplemented,
@@ -1504,6 +1506,146 @@ TEST(EmbedderProgramTest, RefusesEmbeddersOfAnotherStructure) {
                 StatusIs(absl::StatusCode::kUnimplemented,
                          testing::HasSubstr("several inputs")));
   }
+}
+
+// A tiny text embedder whose rows are multiplied by `factor`: before the
+// reshape of the rows or after it, with the rows as the first operand or as
+// the second.
+std::vector<uint8_t> BuildScaledTextEmbedder(
+    const TinyTable& table, const std::vector<float>& factor,
+    bool after_the_reshape = false, bool rows_first = true,
+    tflite::ActivationFunctionType activation =
+        tflite::ActivationFunctionType_NONE,
+    int num_multiplications = 1) {
+  EmbedderGraph graph;
+  const int tokens = graph.Input({1, 1});
+  const int row_id =
+      graph.Reshape(graph.Plain(tflite::BuiltinOperator_MAXIMUM,
+                                {tokens, graph.Int32s({1, 1}, {0})}, {1, 1}),
+                    {1});
+  int rows = graph.Lookup(row_id, table.AddTo(graph), {1, table.columns});
+  const int constant =
+      factor.size() == 1
+          ? graph.Floats({}, factor)
+          : graph.Floats({static_cast<int32_t>(factor.size())}, factor);
+  const auto multiply = [&](int input, std::vector<int32_t> shape) {
+    for (int i = 0; i < num_multiplications; ++i) {
+      input = graph.Arithmetic(tflite::BuiltinOperator_MUL,
+                               rows_first ? input : constant,
+                               rows_first ? constant : input, shape, activation,
+                               tflite::TensorType_FLOAT32);
+    }
+    return input;
+  };
+  if (!after_the_reshape) {
+    rows = multiply(rows, {1, table.columns});
+  }
+  rows = graph.Reshape(rows, {1, 1, table.columns}, tflite::TensorType_FLOAT32);
+  if (after_the_reshape) {
+    rows = multiply(rows, {1, 1, table.columns});
+  }
+  return graph.Finish(rows);
+}
+
+TEST(EmbedderProgramTest, MultipliesTheRowsByAConstant) {
+  // Scales of 1 to 4, so that no product is near the ends of the floats.
+  const TinyTable table{.small_integers = true};
+  std::vector<std::vector<int>> tokens;
+  for (int token = 0; token < table.rows; ++token) {
+    tokens.push_back({token});
+  }
+  for (const float factor : {2.0f, 50.596443f, -0.37f, 1e-10f, 3e20f}) {
+    for (const bool after_the_reshape : {false, true}) {
+      for (const bool rows_first : {false, true}) {
+        SCOPED_TRACE(absl::StrCat(
+            "By ", factor, after_the_reshape ? " after" : " before",
+            " the reshape, the rows ", rows_first ? "first" : "second"));
+        ExpectTheStockLookupsEmbeddings(
+            BuildScaledTextEmbedder(table, {factor}, after_the_reshape,
+                                    rows_first),
+            tokens);
+      }
+    }
+  }
+}
+
+TEST(EmbedderProgramTest, LeavesAProductThatKernelsDisagreeOnToTheInterpreter) {
+  // Scales of many magnitudes. With the smallest normal float as the factor,
+  // a float of the table below 1 gives a subnormal product. With a large
+  // factor, a float of the table above 2 gives an infinity. The program
+  // computes the rows that have no such product, and those bit for bit.
+  const TinyTable table;
+  for (const float factor : {FLT_MIN, 2e38f}) {
+    SCOPED_TRACE(absl::StrCat("By ", factor));
+    Interpreter interpreter(BuildScaledTextEmbedder(table, {factor}));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<EmbedderProgram> program,
+                         EmbedderProgram::Create(interpreter.model()));
+    Interpreter unscaled_interpreter(BuildTinyTextEmbedder(table));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<EmbedderProgram> unscaled,
+                         EmbedderProgram::Create(unscaled_interpreter.model()));
+    int num_computed = 0;
+    int num_left = 0;
+    for (int token = 0; token < table.rows; ++token) {
+      std::vector<float> row(unscaled->num_floats());
+      ASSERT_TRUE(unscaled->Run({token}, absl::MakeSpan(row)));
+      bool every_product_is_normal_or_a_zero_of_the_table = true;
+      for (const float value : row) {
+        const float size = std::fabs(value * factor);
+        every_product_is_normal_or_a_zero_of_the_table &=
+            (size > FLT_MIN && size <= FLT_MAX) || value == 0.0f;
+      }
+      std::vector<float> output(program->num_floats(), -1.0f);
+      const bool computed = program->Run({token}, absl::MakeSpan(output));
+      EXPECT_EQ(computed, every_product_is_normal_or_a_zero_of_the_table)
+          << "The token " << token;
+      if (!computed) {
+        ++num_left;
+        continue;
+      }
+      ++num_computed;
+      const std::optional<std::vector<uint8_t>> expected =
+          interpreter.Run({{token}});
+      ASSERT_TRUE(expected.has_value());
+      ASSERT_EQ(expected->size(), output.size() * sizeof(float));
+      EXPECT_EQ(std::memcmp(expected->data(), output.data(), expected->size()),
+                0)
+          << "The token " << token;
+    }
+    EXPECT_GT(num_computed, 0);
+    EXPECT_GT(num_left, 0);
+  }
+}
+
+TEST(EmbedderProgramTest, RefusesOtherMultiplicationsOfTheRows) {
+  const TinyTable table{.small_integers = true};
+  // A fused activation.
+  EXPECT_THAT(EmbedderStatus(BuildScaledTextEmbedder(
+                  table, {2.0f}, /*after_the_reshape=*/false,
+                  /*rows_first=*/true, tflite::ActivationFunctionType_RELU)),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       testing::HasSubstr("with a fused activation")));
+  // A factor for each column.
+  EXPECT_THAT(EmbedderStatus(BuildScaledTextEmbedder(
+                  table, std::vector<float>(table.columns, 2.0f))),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       testing::HasSubstr("one FLOAT32 constant")));
+  // Factors with which the kernels of the interpreter differ, or may.
+  for (const float factor :
+       {0.0f, -0.0f, 1e-40f, std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity(),
+        std::numeric_limits<float>::quiet_NaN()}) {
+    SCOPED_TRACE(absl::StrCat("By ", factor));
+    EXPECT_THAT(EmbedderStatus(BuildScaledTextEmbedder(table, {factor})),
+                StatusIs(absl::StatusCode::kUnimplemented,
+                         testing::HasSubstr("by zero, by a subnormal number")));
+  }
+  // Two multiplications.
+  EXPECT_THAT(
+      EmbedderStatus(BuildScaledTextEmbedder(
+          table, {2.0f}, /*after_the_reshape=*/false, /*rows_first=*/true,
+          tflite::ActivationFunctionType_NONE, /*num_multiplications=*/2)),
+      StatusIs(absl::StatusCode::kUnimplemented,
+               testing::HasSubstr("after the lookup")));
 }
 
 TEST(EmbedderProgramTest, RefusesTablesOfAnotherKind) {

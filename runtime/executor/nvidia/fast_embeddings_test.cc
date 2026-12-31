@@ -175,7 +175,8 @@ uint16_t HalfBits(int value) {
 // exercise the program path unless testing the threshold).
 std::vector<uint8_t> BuildFakeTextEmbedder(
     bool external = false, std::vector<uint8_t>* external_bytes = nullptr,
-    bool older_notation = false, int num_instructions = 16) {
+    bool older_notation = false, int num_instructions = 16,
+    std::optional<float> factor = std::nullopt) {
   constexpr int32_t kColumns = kFakeEmbedDim;
   std::vector<uint16_t> scales;
   for (int token = 0; token < kFakeVocabSize; ++token) {
@@ -198,9 +199,16 @@ std::vector<uint8_t> BuildFakeTextEmbedder(
       kFakeVocabSize, kColumns, /*bits=*/4, /*block=*/1,
       std::vector<uint8_t>(kFakeVocabSize * kColumns / 2, 0x11), scales,
       /*block_size_only=*/older_notation, /*with_zero_points=*/false, external);
-  std::vector<uint8_t> bytes =
-      graph.Finish(graph.Reshape(graph.Lookup(row_id, table, {1, kColumns}),
-                                 {1, 1, kColumns}, tflite::TensorType_FLOAT32));
+  int rows = graph.Lookup(row_id, table, {1, kColumns});
+  if (factor.has_value()) {
+    // The rows times `factor`, as the text embedder of Gemma 4 has it.
+    rows = graph.Arithmetic(tflite::BuiltinOperator_MUL, rows,
+                            graph.Floats({}, {*factor}), {1, kColumns},
+                            tflite::ActivationFunctionType_NONE,
+                            tflite::TensorType_FLOAT32);
+  }
+  std::vector<uint8_t> bytes = graph.Finish(
+      graph.Reshape(rows, {1, 1, kColumns}, tflite::TensorType_FLOAT32));
   if (external_bytes != nullptr) {
     *external_bytes = graph.ExternalBytes();
   }
@@ -1399,6 +1407,132 @@ TEST_F(FastEmbeddingsTest, AWholePrefillCallThatFailsIsThatOfTheStockLookup) {
             stock_lookup->LookupPrefill(tokens, /*prefill_output=*/nullptr,
                                         /*byte_offset=*/0,
                                         /*preceding_tokens=*/{}));
+}
+
+TEST_F(FastEmbeddingsTest,
+       AWholePrefillCallWithARowLeftToTheGraphIsThatOfTheStockLookup) {
+  // A text embedder that multiplies its rows by 2e37. Its table holds the
+  // integers 0 to 31, and a float from 18 on gives an infinity, a product
+  // that the kernels of the interpreter do not agree on: the program leaves
+  // such a row to the embedder's own graph, which computes it.
+  ASSERT_OK_AND_ASSIGN(
+      auto resources,
+      TestModelResources::Create(
+          {.text = BuildFakeTextEmbedder(/*external=*/false,
+                                         /*external_bytes=*/nullptr,
+                                         /*older_notation=*/false,
+                                         /*num_instructions=*/16,
+                                         /*factor=*/2e37f),
+           .per_layer = BuildTinyWindowedEmbedder(PerLayerEmbedder())}));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> stock_executor,
+                       CreateLlmLiteRtCompiledModelExecutor(FakeBaseSettings(),
+                                                            env, *resources));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> fast_executor,
+                       CreateLlmLiteRtCompiledModelExecutor(FakeBaseSettings(),
+                                                            env, *resources));
+  auto* stock =
+      dynamic_cast<LlmLiteRtCompiledModelExecutorBase*>(stock_executor.get());
+  auto* fast =
+      dynamic_cast<LlmLiteRtCompiledModelExecutorBase*>(fast_executor.get());
+  ASSERT_NE(stock, nullptr);
+  ASSERT_NE(fast, nullptr);
+  ASSERT_TRUE(ApplyFastEmbeddings(*fast, *resources).text);
+  EmbeddingLookupText* stock_lookup =
+      ExecutorInternals::embedding_lookup(*stock)->GetTextEmbeddingLookup();
+  EmbeddingLookupText* fast_lookup =
+      ExecutorInternals::embedding_lookup(*fast)->GetTextEmbeddingLookup();
+
+  // Tokens whose rows hold no float above 17, which the program computes.
+  constexpr int kComputed[] = {0, 1, 2, 3, 13, 14, 15};
+  std::vector<int> tokens;
+  for (int i = 0; i < 200; ++i) {
+    tokens.push_back(kComputed[i % 7]);
+  }
+  absl::Status stock_status;
+  absl::Status fast_status;
+  {
+    const std::optional<std::string> expected =
+        PrefillCall(*stock_lookup, tokens, {}, tokens.size(), 0, stock_status);
+    const int runs_before = FastEmbeddingsModelRunsForTesting();
+    const int stock_windows_before = FastEmbeddingsStockWindowsForTesting();
+    const std::optional<std::string> actual =
+        PrefillCall(*fast_lookup, tokens, {}, tokens.size(), 0, fast_status);
+    ASSERT_OK(stock_status);
+    ASSERT_OK(fast_status);
+    EXPECT_TRUE(*actual == *expected);
+    EXPECT_EQ(FastEmbeddingsModelRunsForTesting() - runs_before, 1);
+    EXPECT_EQ(FastEmbeddingsStockWindowsForTesting(), stock_windows_before);
+  }
+  // The token 4 has the float 22 in its row. In the middle of the call, it
+  // leaves the whole call to the stock loop: one run of the model for the
+  // last token, which the stock lookup gets first, and one for every token.
+  // The embedder's own graph computes the row of the token 4, once.
+  tokens[70] = 4;
+  const std::optional<std::string> expected =
+      PrefillCall(*stock_lookup, tokens, {}, tokens.size(), 0, stock_status);
+  const int runs_before = FastEmbeddingsModelRunsForTesting();
+  const int stock_windows_before = FastEmbeddingsStockWindowsForTesting();
+  const std::optional<std::string> actual =
+      PrefillCall(*fast_lookup, tokens, {}, tokens.size(), 0, fast_status);
+  ASSERT_OK(stock_status);
+  ASSERT_OK(fast_status);
+  EXPECT_TRUE(*actual == *expected);
+  EXPECT_EQ(FastEmbeddingsModelRunsForTesting() - runs_before, 201);
+  EXPECT_EQ(FastEmbeddingsStockWindowsForTesting(), stock_windows_before + 1);
+}
+
+TEST_F(FastEmbeddingsTest,
+       ALookupOfOneEmbeddingWithARowLeftToTheGraphIsTheStockLookups) {
+  // The text embedder that multiplies its rows by 2e37, as above: the program
+  // leaves a row with a float from 18 on to the embedder's own graph.
+  ASSERT_OK_AND_ASSIGN(
+      auto resources,
+      TestModelResources::Create(
+          {.text = BuildFakeTextEmbedder(/*external=*/false,
+                                         /*external_bytes=*/nullptr,
+                                         /*older_notation=*/false,
+                                         /*num_instructions=*/16,
+                                         /*factor=*/2e37f),
+           .per_layer = BuildTinyWindowedEmbedder(PerLayerEmbedder())}));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> stock_executor,
+                       CreateLlmLiteRtCompiledModelExecutor(FakeBaseSettings(),
+                                                            env, *resources));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> fast_executor,
+                       CreateLlmLiteRtCompiledModelExecutor(FakeBaseSettings(),
+                                                            env, *resources));
+  auto* stock =
+      dynamic_cast<LlmLiteRtCompiledModelExecutorBase*>(stock_executor.get());
+  auto* fast =
+      dynamic_cast<LlmLiteRtCompiledModelExecutorBase*>(fast_executor.get());
+  ASSERT_NE(stock, nullptr);
+  ASSERT_NE(fast, nullptr);
+  ASSERT_TRUE(ApplyFastEmbeddings(*fast, *resources).text);
+  EmbeddingLookupText* stock_lookup =
+      ExecutorInternals::embedding_lookup(*stock)->GetTextEmbeddingLookup();
+  EmbeddingLookupText* fast_lookup =
+      ExecutorInternals::embedding_lookup(*fast)->GetTextEmbeddingLookup();
+
+  // The program computes the row of the token 1 without a run of the model.
+  // The token 4 has the float 22 in its row: the model runs, and the
+  // embedder's own graph computes the row.
+  for (const int token : {1, 4}) {
+    SCOPED_TRACE(absl::StrCat("The token ", token));
+    std::vector<float> expected(kFakeEmbedDim);
+    std::vector<float> actual(kFakeEmbedDim);
+    ASSERT_OK(stock_lookup->LookupDecode(token, expected));
+    const int runs_before = FastEmbeddingsModelRunsForTesting();
+    const int stock_windows_before = FastEmbeddingsStockWindowsForTesting();
+    ASSERT_OK(fast_lookup->LookupDecode(token, actual));
+    EXPECT_EQ(std::memcmp(actual.data(), expected.data(),
+                          kFakeEmbedDim * sizeof(float)),
+              0);
+    EXPECT_EQ(FastEmbeddingsModelRunsForTesting() - runs_before,
+              token == 4 ? 1 : 0);
+    EXPECT_EQ(FastEmbeddingsStockWindowsForTesting() - stock_windows_before,
+              token == 4 ? 1 : 0);
+  }
 }
 
 TEST_F(FastEmbeddingsTest, LeavesAWindowThatFailsToTheEmbeddersGraph) {

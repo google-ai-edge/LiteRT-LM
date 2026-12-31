@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -156,7 +157,16 @@ class EmbedderIntegerProgram {
 
 // An embedder: integer operators from the token ids to row ids, the lookup
 // of those rows in a table of INT4 or INT2 values with a FLOAT16 scale per
-// block of columns, and reshapes of the result.
+// block of columns, and after it reshapes of the result and at most one
+// multiplication of it by a FLOAT32 constant, without a fused activation.
+//
+// The kernels of the interpreter do not agree on every product of two
+// floats. One of them flushes a subnormal product to zero, and another one
+// does not. One returns an infinity where another one returns the largest
+// float. So the program computes a product only where it is a normal float,
+// or zero because the float of the table is zero. That holds for a factor
+// that is a normal float, and for every float of the row. A row with another
+// product is one that `Run()` does not compute.
 //
 // The interpreter reads a table whose blocks split a byte (an odd number of
 // INT4 values, or a number of INT2 values that is not a multiple of four) in
@@ -208,8 +218,9 @@ class EmbedderProgram {
   // Computes the output of the embedder for `tokens` into `output`.
   //
   // Returns false, with `output` unspecified, where the interpreter fails or
-  // is undefined: see `EmbedderIntegerProgram::Run()`, and a row id outside
-  // of the table. Not thread-safe.
+  // is undefined: see `EmbedderIntegerProgram::Run()`, a row id outside of
+  // the table, and a product that the kernels of the interpreter do not agree
+  // on (see above). Not thread-safe.
   bool Run(absl::Span<const int32_t> tokens, absl::Span<float> output);
 
   // The row ids alone, for tests.
@@ -238,6 +249,10 @@ class EmbedderProgram {
   int bits_ = 0;
   const uint8_t* table_ = nullptr;
   const uint8_t* scales_ = nullptr;
+
+  // What the embedder multiplies the floats of its rows by, if it does: a
+  // normal float.
+  std::optional<float> factor_;
 };
 
 }  // namespace litert::lm::nvidia

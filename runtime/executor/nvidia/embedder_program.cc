@@ -15,6 +15,8 @@
 #include "runtime/executor/nvidia/embedder_program.h"
 
 #include <algorithm>
+#include <cfloat>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1208,6 +1210,38 @@ int32_t TableValue(const uint8_t* table, size_t index, int bits) {
          6;
 }
 
+// The factor of `mul`, a MUL of the rows of the lookup and `constant`: one
+// FLOAT32 constant, without a fused activation. `bytes_of` gives the bytes of
+// a constant.
+template <typename BytesOf>
+absl::StatusOr<float> FactorOf(LiteRtOp mul, LiteRtTensor constant,
+                               const BytesOf& bytes_of) {
+  uint32_t fused_activation = 0;
+  if (LiteRtGetMulFusedActivationOption(mul, &fused_activation) !=
+      kLiteRtStatusOk) {
+    return Unreadable("operator options");
+  }
+  if (fused_activation != 0) {
+    return NotComputed("a multiplication of the rows with a fused activation");
+  }
+  ABSL_ASSIGN_OR_RETURN(const TensorInfo info, InfoOf(constant));
+  const absl::Span<const uint8_t> bytes = bytes_of(constant);
+  if (info.type != kLiteRtElementTypeFloat32 || info.size != 1 ||
+      bytes.size() != sizeof(float)) {
+    return NotComputed(
+        "a multiplication of the rows by something else than one FLOAT32 "
+        "constant");
+  }
+  float factor;
+  std::memcpy(&factor, bytes.data(), sizeof(factor));
+  if (!std::isnormal(factor)) {
+    return NotComputed(
+        "a multiplication of the rows by zero, by a subnormal number, by an "
+        "infinity or by a NaN");
+  }
+  return factor;
+}
+
 }  // namespace
 
 absl::StatusOr<std::unique_ptr<EmbedderProgram>> EmbedderProgram::Create(
@@ -1236,10 +1270,21 @@ absl::StatusOr<std::unique_ptr<EmbedderProgram>> EmbedderProgram::Create(
     return NotComputed("an embedder that does not turn INT32 into FLOAT32");
   }
 
-  // The one lookup, and after it nothing but reshapes up to the output.
+  // The bytes of a constant: in the model's memory, or else from the caller.
+  const auto bytes_of = [&](LiteRtTensor tensor) {
+    absl::Span<const uint8_t> bytes = WeightBytes(tensor);
+    if (bytes.empty() && external_weights != nullptr) {
+      bytes = external_weights(tensor);
+    }
+    return bytes;
+  };
+
+  // The one lookup, and after it nothing but reshapes and one multiplication
+  // by a constant up to the output.
   ABSL_ASSIGN_OR_RETURN(const std::vector<LiteRtOp> ops, OpsOf(subgraph));
   LiteRtOp lookup = nullptr;
   LiteRtTensor floats = nullptr;
+  std::optional<float> factor;
   for (const LiteRtOp op : ops) {
     ABSL_ASSIGN_OR_RETURN(const LiteRtOpCode code, CodeOf(op));
     if (lookup == nullptr) {
@@ -1250,11 +1295,20 @@ absl::StatusOr<std::unique_ptr<EmbedderProgram>> EmbedderProgram::Create(
       continue;
     }
     ABSL_ASSIGN_OR_RETURN(const std::vector<LiteRtTensor> inputs, InputsOf(op));
+    if (code == kLiteRtOpCodeTflMul && !factor.has_value() &&
+        inputs.size() == 2 && (inputs[0] == floats) != (inputs[1] == floats)) {
+      ABSL_ASSIGN_OR_RETURN(
+          factor,
+          FactorOf(op, inputs[0] == floats ? inputs[1] : inputs[0], bytes_of));
+      ABSL_ASSIGN_OR_RETURN(floats, OnlyOutputOf(op));
+      continue;
+    }
     if (code != kLiteRtOpCodeTflReshape || inputs.empty() ||
         inputs[0] != floats) {
       return NotComputed(absl::StrCat(
           "the operator of code ", static_cast<int>(code),
-          " after the lookup, where only reshapes of its rows are known"));
+          " after the lookup, where only reshapes of its rows and one "
+          "multiplication by a constant are known"));
     }
     ABSL_ASSIGN_OR_RETURN(floats, OnlyOutputOf(op));
   }
@@ -1326,14 +1380,7 @@ absl::StatusOr<std::unique_ptr<EmbedderProgram>> EmbedderProgram::Create(
     return NotComputed("scales that are not one FLOAT16 per row and block");
   }
 
-  // The table and its scales: in the model's memory, or else from the caller.
-  const auto bytes_of = [&](LiteRtTensor tensor) {
-    absl::Span<const uint8_t> bytes = WeightBytes(tensor);
-    if (bytes.empty() && external_weights != nullptr) {
-      bytes = external_weights(tensor);
-    }
-    return bytes;
-  };
+  // The table and its scales.
   const absl::Span<const uint8_t> table_bytes = bytes_of(table);
   const absl::Span<const uint8_t> scales_bytes = bytes_of(blockwise.scales);
   // A row is whole bytes, 8 / bits values in each. The scales are no more
@@ -1354,6 +1401,7 @@ absl::StatusOr<std::unique_ptr<EmbedderProgram>> EmbedderProgram::Create(
   program->bits_ = bits;
   program->table_ = table_bytes.data();
   program->scales_ = scales_bytes.data();
+  program->factor_ = factor;
   return program;
 }
 
@@ -1422,7 +1470,38 @@ bool EmbedderProgram::Run(absl::Span<const int32_t> tokens,
     ReadRow(row, out);
     out += columns_;
   }
-  return true;
+  if (!factor_.has_value()) {
+    return true;
+  }
+  // The products that every kernel of the interpreter gives alike: see
+  // `factor_`. Such a product is a float above FLT_MIN and at most FLT_MAX in
+  // size, or a zero from a zero. The loop reads the bits of the floats and
+  // has no branch, so that the compiler computes several floats at a time.
+  constexpr uint32_t kSizeBits = 0x7FFFFFFFu;
+  constexpr uint32_t kAboveMinBits = 0x00800001u;
+  constexpr uint32_t kMaxBits = 0x7F7FFFFFu;
+  const float factor = *factor_;
+  float* const values = output.data();
+  const size_t count = output.size();
+  uint32_t unlike = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const float value = values[i];
+    const float product = value * factor;
+    uint32_t value_bits;
+    uint32_t product_bits;
+    std::memcpy(&value_bits, &value, sizeof(value_bits));
+    std::memcpy(&product_bits, &product, sizeof(product_bits));
+    const uint32_t size = product_bits & kSizeBits;
+    // A size from that of the float after FLT_MIN to that of FLT_MAX: one
+    // comparison of unsigned numbers, in which a smaller size wraps around.
+    const uint32_t in_range =
+        static_cast<uint32_t>(size - kAboveMinBits <= kMaxBits - kAboveMinBits);
+    const uint32_t zero_of_zero =
+        static_cast<uint32_t>((size | (value_bits & kSizeBits)) == 0);
+    unlike |= (in_range | zero_of_zero) ^ 1u;
+    values[i] = product;
+  }
+  return unlike == 0;
 }
 
 }  // namespace litert::lm::nvidia
