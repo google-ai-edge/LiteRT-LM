@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
@@ -36,6 +37,8 @@
 #include "litert/cc/litert_common.h"  // from @litert
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_element_type.h"  // from @litert
+#include "litert/cc/litert_environment.h"  // from @litert
+#include "litert/cc/litert_environment_options.h"  // from @litert
 #include "litert/cc/litert_expected.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
@@ -45,12 +48,16 @@
 #include "runtime/components/embedding_lookup/embedding_lookup_manager.h"
 #include "runtime/components/model_resources.h"
 #include "runtime/executor/cancellation_latch.h"
+#include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/executor_stats.h"
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
 #include "runtime/executor/llm_executor_io_types.h"
+#include "runtime/executor/nvidia_vision_init_order_latch.h"
 #include "runtime/executor/vision_litert_compiled_model_executor.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/util/convert_tensor_buffer.h"
+#include "runtime/util/nvidia_cache_env.h"
+#include "runtime/util/nvidia_dispatch_library.h"
 #include "runtime/util/status_macros.h"  // NOLINT
 
 namespace litert::lm {
@@ -200,11 +207,110 @@ absl::StatusOr<absl::Span<const int32_t>> ReadTokenLayout(
   return absl::Span<const int32_t>(ids);
 }
 
+// The directory `env` takes its dispatch library from, or nullopt if it names
+// none.
+std::optional<std::string> DispatchLibraryDir(const Environment& env) {
+  auto options = env.GetOptions();
+  if (!options.HasValue()) {
+    return std::nullopt;
+  }
+  auto directory =
+      options->GetOption(EnvironmentOptions::Tag::kDispatchLibraryDir);
+  if (!directory.HasValue()) {
+    return std::nullopt;
+  }
+  const auto* directory_string = std::get_if<const char*>(&directory.Value());
+  if (directory_string == nullptr || *directory_string == nullptr) {
+    return std::nullopt;
+  }
+  return std::string(*directory_string);
+}
+
+// Whether an executor with an encoder on `encoder_backend` in `env` prewarms.
+bool PrewarmsOnCreate(Backend encoder_backend, const Environment& env) {
+  const std::optional<std::string> value =
+      GetNvidiaEnvValue(kNvidiaVisionPrewarmEnvVar);
+  if (value == "1") {
+    return true;
+  }
+  if (value == "0") {
+    return false;
+  }
+  const std::optional<std::string> dispatch_lib_dir = DispatchLibraryDir(env);
+  return dispatch_lib_dir.has_value() &&
+         ShouldPrewarmNvidiaVision(encoder_backend, HasNvidiaLlmModel(),
+                                   *dispatch_lib_dir);
+}
+
 }  // namespace
+
+bool ShouldPrewarmNvidiaVision(Backend encoder_backend, bool nvidia_llm,
+                               absl::string_view dispatch_lib_dir) {
+  return encoder_backend == Backend::NPU && nvidia_llm &&
+         !dispatch_lib_dir.empty() &&
+         HasNvidiaDispatchLibrary(dispatch_lib_dir);
+}
 
 absl::Status NvidiaVisionExecutorSupport::Initialize(
     VisionLiteRtCompiledModelExecutor& executor, ModelResources& resources) {
   executor.nvidia_support_.resources = &resources;
+  if (PrewarmsOnCreate(executor.vision_executor_settings_.GetEncoderBackend(),
+                       executor.env_)) {
+    ABSL_RETURN_IF_ERROR(PrewarmEncoder(executor));
+  }
+  return absl::OkStatus();
+}
+
+absl::Span<const std::string> NvidiaVisionExecutorSupport::PrewarmedSignatures(
+    const VisionLiteRtCompiledModelExecutor& executor) {
+  return executor.nvidia_support_.prewarmed_signatures;
+}
+
+absl::Status NvidiaVisionExecutorSupport::PrewarmEncoder(
+    VisionLiteRtCompiledModelExecutor& executor) {
+  const Model& model = executor.vision_encoder_->GetModel();
+  const auto& selected =
+      executor.vision_executor_settings_.GetEncoderSelectedSignatures();
+  struct Run {
+    int index;
+    size_t elements;
+  };
+  std::vector<Run> runs;
+  for (int i = 0; i < model.GetNumSignatures(); ++i) {
+    LITERT_ASSIGN_OR_RETURN(auto sig, model.GetSignature(i));
+    if (!selected.empty() && !absl::c_linear_search(selected, sig.Key())) {
+      continue;
+    }
+    auto image_type = sig.InputTensorType(kImages);
+    if (!image_type.HasValue()) image_type = sig.InputTensorType(0);
+    if (!image_type.HasValue()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("No input for vision prewarm signature ", sig.Key()));
+    }
+    LITERT_ASSIGN_OR_RETURN(size_t elements,
+                            image_type->Layout().NumElements());
+    runs.push_back({i, elements});
+  }
+  if (runs.empty()) {
+    return absl::InvalidArgumentError(
+        "No selected vision signatures to prewarm");
+  }
+  absl::c_stable_sort(
+      runs, [](const Run& a, const Run& b) { return a.elements > b.elements; });
+  for (const auto& run : runs) {
+    // First access to each signature creates and zeroes all its input buffers.
+    LITERT_ASSIGN_OR_RETURN(
+        auto& inputs,
+        executor.vision_encoder_->GetOrCreateInputBuffers(run.index));
+    LITERT_ASSIGN_OR_RETURN(
+        auto& outputs,
+        executor.vision_encoder_->GetOrCreateOutputBuffers(run.index));
+    ABSL_RETURN_IF_ERROR(executor.RunCompiledModel(
+        executor.vision_encoder_->GetCompiledModel(), run.index, inputs,
+        outputs, kVisionEncoderInferenceLatency, /*latch=*/nullptr));
+    LITERT_ASSIGN_OR_RETURN(auto sig, model.GetSignature(run.index));
+    executor.nvidia_support_.prewarmed_signatures.emplace_back(sig.Key());
+  }
   return absl::OkStatus();
 }
 

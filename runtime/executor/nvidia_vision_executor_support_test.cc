@@ -16,6 +16,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>  // NOLINT: Required for path manipulation.
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -28,6 +31,7 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "flatbuffers/buffer.h"  // from @flatbuffers
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
@@ -45,6 +49,7 @@
 #include "runtime/executor/vision/vision_executor_settings.h"
 #include "runtime/executor/vision_litert_compiled_model_executor.h"
 #include "runtime/proto/llm_metadata.pb.h"
+#include "runtime/util/nvidia_cache_env.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 #include "tflite/schema/schema_generated.h"  // from @litert
 
@@ -60,8 +65,31 @@ using ::litert::TensorBuffer;
 using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::status::IsOkAndHolds;
 using ::testing::status::StatusIs;
+
+// Sets the switch of the vision prewarm to `value`, or unsets it for nullopt,
+// until the end of the scope.
+class ScopedPrewarmSwitch {
+ public:
+  explicit ScopedPrewarmSwitch(std::optional<std::string> value)
+      : original_(GetNvidiaEnvValue(kNvidiaVisionPrewarmEnvVar)) {
+    Set(value);
+  }
+  ~ScopedPrewarmSwitch() { Set(original_); }
+
+ private:
+  static void Set(const std::optional<std::string>& value) {
+    if (value.has_value()) {
+      SetNvidiaEnvValue(kNvidiaVisionPrewarmEnvVar, *value);
+    } else {
+      UnsetNvidiaEnvValue(kNvidiaVisionPrewarmEnvVar);
+    }
+  }
+
+  const std::optional<std::string> original_;
+};
 
 // The two helpers of vision_litert_compiled_model_executor_test.cc.
 template <typename T>
@@ -237,7 +265,8 @@ class BucketEncoderTest : public ::testing::Test {
   }
 
   absl::StatusOr<std::unique_ptr<VisionLiteRtCompiledModelExecutor>>
-  CreateExecutor(bool with_embedder = false) {
+  CreateExecutor(bool with_embedder = false, bool prewarm = false,
+                 std::vector<std::string> selected = {}) {
     auto resources = std::make_shared<BucketResources>();
     ABSL_RETURN_IF_ERROR(resources->Add(
         proto::LlmMetadata::TF_LITE_VISION_ENCODER, BuildBucketEncoder()));
@@ -249,7 +278,13 @@ class BucketEncoderTest : public ::testing::Test {
     ABSL_ASSIGN_OR_RETURN(auto settings,
                           VisionExecutorSettings::CreateDefault(
                               assets, Backend::CPU, Backend::CPU));
+    settings.SetEncoderSelectedSignatures(std::move(selected));
     settings.SetCacheDir(":nocache");
+    // The switch is on while a prewarmed executor is created.
+    std::optional<ScopedPrewarmSwitch> prewarm_switch;
+    if (prewarm) {
+      prewarm_switch.emplace("1");
+    }
     return VisionLiteRtCompiledModelExecutor::Create(settings, *env_,
                                                      resources);
   }
@@ -277,6 +312,109 @@ absl::StatusOr<absl::flat_hash_map<std::string, TensorBuffer>> MakeBucketInputs(
   ABSL_RETURN_IF_ERROR(add("patch_attention_mask", mask, ElementType::Float32));
   ABSL_RETURN_IF_ERROR(add("token_layout", layout, ElementType::Int32));
   return inputs;
+}
+
+TEST_F(BucketEncoderTest, PrewarmsLargestFirstWithoutChangingOutput) {
+  ASSERT_OK_AND_ASSIGN(auto cold, CreateExecutor());
+  ASSERT_OK_AND_ASSIGN(auto warm, CreateExecutor(/*with_embedder=*/false,
+                                                 /*prewarm=*/true));
+  EXPECT_THAT(NvidiaVisionExecutorSupport::PrewarmedSignatures(*cold),
+              IsEmpty());
+  EXPECT_THAT(NvidiaVisionExecutorSupport::PrewarmedSignatures(*warm),
+              ElementsAre("second", "first"));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto inputs,
+      MakeBucketInputs({2, 1, 2, 3}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}));
+  ASSERT_OK_AND_ASSIGN(auto before, cold->Encode(inputs));
+  ASSERT_OK_AND_ASSIGN(auto after, warm->Encode(inputs));
+  ASSERT_OK_AND_ASSIGN(auto* expected, before.GetMutableEmbeddingsPtr());
+  ASSERT_OK_AND_ASSIGN(auto* actual, after.GetMutableEmbeddingsPtr());
+  ASSERT_OK_AND_ASSIGN(auto expected_values,
+                       ReadTensorBuffer<float>(*expected));
+  ASSERT_OK_AND_ASSIGN(auto actual_values, ReadTensorBuffer<float>(*actual));
+  ASSERT_EQ(expected_values.size(), 12);
+  ASSERT_EQ(actual_values.size(), expected_values.size());
+  EXPECT_EQ(std::memcmp(actual_values.data(), expected_values.data(),
+                        actual_values.size() * sizeof(float)),
+            0);
+}
+
+TEST_F(BucketEncoderTest, OnlyPrewarmsAndEncodesSelectedBuckets) {
+  ASSERT_OK_AND_ASSIGN(auto executor, CreateExecutor(/*with_embedder=*/false,
+                                                     /*prewarm=*/true,
+                                                     /*selected=*/{"second"}));
+  EXPECT_THAT(NvidiaVisionExecutorSupport::PrewarmedSignatures(*executor),
+              ElementsAre("second"));
+  ASSERT_OK_AND_ASSIGN(auto small,
+                       MakeBucketInputs({1, 1, 2, 3}, std::vector<float>(6)));
+  EXPECT_THAT(executor->Encode(small),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  ASSERT_OK_AND_ASSIGN(auto large,
+                       MakeBucketInputs({1, 2, 3, 3}, std::vector<float>(18)));
+  EXPECT_OK(executor->Encode(large));
+}
+
+TEST_F(BucketEncoderTest, PrewarmIsOffByDefaultAndFollowsTheSwitch) {
+  {
+    // A CPU encoder does not prewarm by the rule.
+    ScopedPrewarmSwitch unset(std::nullopt);
+    ASSERT_OK_AND_ASSIGN(auto executor, CreateExecutor());
+    EXPECT_THAT(NvidiaVisionExecutorSupport::PrewarmedSignatures(*executor),
+                IsEmpty());
+  }
+  {
+    ScopedPrewarmSwitch off("0");
+    ASSERT_OK_AND_ASSIGN(auto executor, CreateExecutor());
+    EXPECT_THAT(NvidiaVisionExecutorSupport::PrewarmedSignatures(*executor),
+                IsEmpty());
+  }
+  {
+    ScopedPrewarmSwitch on("1");
+    ASSERT_OK_AND_ASSIGN(auto executor, CreateExecutor());
+    EXPECT_THAT(NvidiaVisionExecutorSupport::PrewarmedSignatures(*executor),
+                ElementsAre("second", "first"));
+  }
+}
+
+TEST(ShouldPrewarmNvidiaVisionTest, OnlyWhenBothBackendsUseNvidiaDispatch) {
+  const auto dir = std::filesystem::path(testing::TempDir()) / "prewarm";
+  const auto nvidia = dir / "nvidia";
+  const auto other = dir / "other";
+  std::filesystem::create_directories(nvidia);
+  std::filesystem::create_directories(other);
+  ASSERT_TRUE(std::ofstream(nvidia / "libLiteRtDispatch_Nvidia.so").good());
+  ASSERT_TRUE(std::ofstream(other / "libLiteRtDispatch_Other.so").good());
+
+  // The rows of the engine settings that the rule replaces: the backend of the
+  // vision encoder, whether the LLM runs on NVIDIA's backend, and the
+  // directory that the environment takes its dispatch library from.
+  struct TestCase {
+    Backend encoder_backend;
+    bool nvidia_llm;
+    std::filesystem::path dispatch_dir;
+    bool prewarm;
+  };
+  const TestCase cases[] = {
+      {Backend::NPU, true, nvidia, true},
+      {Backend::NPU, true, nvidia, true},
+      {Backend::NPU, false, other, false},
+      {Backend::NPU, false, other, false},
+      {Backend::CPU, true, nvidia, false},
+      {Backend::GPU, true, nvidia, false},
+      {Backend::NPU, false, nvidia, false},
+      {Backend::NPU, false, nvidia, false},
+  };
+  for (const auto& test : cases) {
+    SCOPED_TRACE(absl::StrCat(
+        "encoder=", static_cast<int>(test.encoder_backend), " nvidia_llm=",
+        test.nvidia_llm, " dispatch=", test.dispatch_dir.string()));
+    EXPECT_EQ(ShouldPrewarmNvidiaVision(test.encoder_backend, test.nvidia_llm,
+                                        test.dispatch_dir.string()),
+              test.prewarm);
+  }
+  // An environment that names no directory does not prewarm.
+  EXPECT_FALSE(ShouldPrewarmNvidiaVision(Backend::NPU, true, ""));
 }
 
 TEST_F(BucketEncoderTest, SelectsBucketByShapeAndConcatenatesTilesInOrder) {

@@ -23,23 +23,44 @@
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "runtime/components/embedding_lookup/embedding_lookup_manager.h"
 #include "runtime/components/model_resources.h"
 #include "runtime/executor/cancellation_latch.h"
+#include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/llm_executor_io_types.h"
 
 // What VisionLiteRtCompiledModelExecutor needs for the vision front ends whose
 // encoders take pixels instead of patches (nvidia_pixtral_image_preprocess.h,
-// nvidia_radio_image_preprocess.h). The executor only calls Initialize() when
-// it is created and EncodePixelImages() for an input map with rank-4 images.
+// nvidia_radio_image_preprocess.h), and for an encoder on NVIDIA's backend. The
+// executor only calls Initialize() when it is created and EncodePixelImages()
+// for an input map with rank-4 images.
+//
+// On NVIDIA's backend the first invocation of the LLM budgets the device
+// memory that is left for its cache. A vision encoder that runs first has its
+// activations allocated by then, so Initialize() prewarms it: it runs the
+// selected encoder signatures once, with zero inputs.
 //
 // The pixel-map path is backend-neutral. It sits in a file that the owner of
 // NVIDIA's backend maintains because the bundles that carry these front ends
 // run on NVIDIA's backend today.
 namespace litert::lm {
+
+// The environment variable that switches the prewarm of the vision encoder.
+// "1": every vision executor prewarms. "0": none does. Unset, or any other
+// value: the rule of ShouldPrewarmNvidiaVision.
+inline constexpr char kNvidiaVisionPrewarmEnvVar[] =
+    "LITERT_LM_NVIDIA_VISION_PREWARM";
+
+// The rule: the encoder runs on NPU, this process compiles an LLM for NVIDIA's
+// backend (`nvidia_llm`, HasNvidiaLlmModel() of
+// nvidia_vision_init_order_latch.h), and `dispatch_lib_dir` holds NVIDIA's
+// dispatch library.
+bool ShouldPrewarmNvidiaVision(Backend encoder_backend, bool nvidia_llm,
+                               absl::string_view dispatch_lib_dir);
 
 // Defined in vision_litert_compiled_model_executor.h, which includes this
 // header: do not include it here.
@@ -56,12 +77,22 @@ class NvidiaVisionExecutorSupport {
     ModelResources* resources = nullptr;
     // Loaded by the first token layout that holds text ids.
     std::unique_ptr<EmbeddingLookupManager> text_embedder;
+    // The signatures that the prewarm ran, in invocation order.
+    std::vector<std::string> prewarmed_signatures;
   };
 
   // Called once, when `executor` is created with `resources`. `resources` must
-  // outlive the executor.
+  // outlive the executor. Prewarms the encoder when the switch
+  // kNvidiaVisionPrewarmEnvVar or the rule of ShouldPrewarmNvidiaVision says
+  // so; the rule takes the dispatch library directory from the options of the
+  // executor's environment, and an environment without one does not prewarm.
   static absl::Status Initialize(VisionLiteRtCompiledModelExecutor& executor,
                                  ModelResources& resources);
+
+  // Successful initialization runs, in invocation order. Empty when prewarm
+  // was disabled. These runs precede profiling of normal Encode calls.
+  static absl::Span<const std::string> PrewarmedSignatures(
+      const VisionLiteRtCompiledModelExecutor& executor);
 
   // In addition to patchified inputs, the executor accepts pixel maps with
   // float images [N,H,W,3]. Each tile runs the matching [1,H,W,3] fused
@@ -77,6 +108,10 @@ class NvidiaVisionExecutorSupport {
       const RankedTensorType& image_type, CancellationLatch* latch);
 
  private:
+  // Allocates encoder activations before the first LLM run budgets its cache.
+  static absl::Status PrewarmEncoder(
+      VisionLiteRtCompiledModelExecutor& executor);
+
   // Fills the text rows of output and records the destination of each feature.
   static absl::Status PrepareTokenLayout(
       VisionLiteRtCompiledModelExecutor& executor,

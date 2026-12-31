@@ -457,6 +457,7 @@ target_link_libraries(runtime_executor_llm_litert_compiled_model_executor
     LiteRTLM::Runtime::Executor::MtpGatingPolicy
     LiteRTLM::Runtime::Executor::NvidiaMtpDrafterSupport
     LiteRTLM::Runtime::Executor::NvidiaTokenTableSupport
+    LiteRTLM::Runtime::Executor::NvidiaVisionInitOrderLatch
     LiteRTLM::Runtime::Executor::NvidiaWeightStreamingSupport
     LiteRTLM::Runtime::Executor::SpeculativeDecodingController
     LiteRTLM::Runtime::Executor::MagicNumberConfigsHelper
@@ -605,6 +606,7 @@ target_include_directories(runtime_executor_vision_litert_compiled_model_executo
 target_link_libraries(runtime_executor_vision_litert_compiled_model_executor
   PUBLIC
     LiteRTLM::Runtime::Components::EmbeddingLookup::Manager
+    LiteRTLM::Runtime::Executor::NvidiaVisionInitOrderLatch
     LiteRTLM::Runtime::Executor::VisionExecutorUtils
     LiteRTLM::Runtime::Executor::CancellationLatch
     LiteRTLM::Runtime::Executor::ExecutorSettingsBase
@@ -614,6 +616,8 @@ target_link_libraries(runtime_executor_vision_litert_compiled_model_executor
     LiteRTLM::Runtime::Executor::LitertCompiledModelExecutorUtils
     LiteRTLM::Runtime::Components::ModelResourcesInterface
     LiteRTLM::Runtime::Executor::VisionExecutorInterface
+    LiteRTLM::Runtime::Util::FileUtil
+    LiteRTLM::Runtime::Util::NvidiaCacheEnv
     LITERTLM_DEPS
 )
 
