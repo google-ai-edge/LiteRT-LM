@@ -46,6 +46,7 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/strings/strip.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "flatbuffers/verifier.h"  // from @flatbuffers
 #include "litert/c/litert_any.h"  // from @litert
 #include "litert/c/litert_common.h"  // from @litert
 #include "litert/c/litert_compiled_model.h"  // from @litert
@@ -372,6 +373,15 @@ void FillRingBufferDecodeAttentionMask(litert::ElementType elem_type,
 std::vector<std::string> GetExternalBufferGroupNames(
     absl::string_view model_buffer) {
   std::vector<std::string> names;
+  flatbuffers::Verifier::Options verifier_options;
+  // Offset-backed TFLiteModel sections can exceed the default 2 GiB cap.
+  verifier_options.max_size = std::numeric_limits<size_t>::max();
+  flatbuffers::Verifier verifier(
+      reinterpret_cast<const uint8_t*>(model_buffer.data()),
+      model_buffer.size(), verifier_options);
+  if (!tflite::VerifyModelBuffer(verifier)) {
+    return names;
+  }
   const tflite::Model* model = tflite::GetModel(model_buffer.data());
   if (model == nullptr || model->external_buffer_groups() == nullptr) {
     return names;

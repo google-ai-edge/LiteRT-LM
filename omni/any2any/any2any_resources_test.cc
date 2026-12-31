@@ -21,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -31,7 +32,9 @@
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "litert/cc/litert_buffer_ref.h"  // from @litert
+#include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
 #include "omni/any2any/any2any_test_utils.h"
@@ -554,6 +557,157 @@ TEST(Any2AnyResourcesTest,
     EXPECT_TRUE(resources.HasCompiledModel("tts_decoder"));
     EXPECT_TRUE(resources.HasCompiledModel("audio_vocoder"));
   }
+}
+
+// Builds a minimal `ADD(input, ext_bias)` TFLite FlatBuffer whose constant
+// `ext_bias` tensor lives in the `tflite_weights` external buffer group,
+// returning `{tflite_model_bytes, external_weights_bytes}`.
+std::pair<std::string, std::string> BuildExternalWeightAddModel(
+    absl::Span<const float> bias_values) {
+  std::string external_bytes(
+      reinterpret_cast<const char*>(bias_values.data()),
+      bias_values.size() * sizeof(float));
+
+  flatbuffers::FlatBufferBuilder builder;
+  auto opcode =
+      tflite::CreateOperatorCode(builder, tflite::BuiltinOperator_ADD);
+  auto opcodes_vec = builder.CreateVector({opcode});
+  auto buffers_vec = builder.CreateVector({tflite::CreateBuffer(builder)});
+
+  const std::vector<int32_t> dims = {1, static_cast<int32_t>(bias_values.size())};
+  auto input_tensor = tflite::CreateTensor(
+      builder, builder.CreateVector(dims), tflite::TensorType_FLOAT32,
+      /*buffer=*/0, builder.CreateString("input"));
+  auto bias_tensor = tflite::CreateTensor(
+      builder, builder.CreateVector(dims), tflite::TensorType_FLOAT32,
+      /*buffer=*/0, builder.CreateString("ext_bias"), /*quantization=*/0,
+      /*is_variable=*/false, /*sparsity=*/0, /*shape_signature=*/0,
+      /*has_rank=*/false, /*variant_tensors=*/0, /*external_buffer=*/1);
+  auto output_tensor = tflite::CreateTensor(
+      builder, builder.CreateVector(dims), tflite::TensorType_FLOAT32,
+      /*buffer=*/0, builder.CreateString("output"));
+  auto tensors_vec =
+      builder.CreateVector({input_tensor, bias_tensor, output_tensor});
+
+  auto op = tflite::CreateOperator(
+      builder, /*opcode_index=*/0,
+      builder.CreateVector(std::vector<int32_t>{0, 1}),
+      builder.CreateVector(std::vector<int32_t>{2}));
+  auto subgraph = tflite::CreateSubGraph(
+      builder, tensors_vec, builder.CreateVector(std::vector<int32_t>{0}),
+      builder.CreateVector(std::vector<int32_t>{2}), builder.CreateVector({op}),
+      builder.CreateString("main"));
+  auto sig_def = tflite::CreateSignatureDef(
+      builder,
+      builder.CreateVector(
+          {tflite::CreateTensorMap(builder, builder.CreateString("input"), 0)}),
+      builder.CreateVector(
+          {tflite::CreateTensorMap(builder, builder.CreateString("output"), 2)}),
+      builder.CreateString("serving_default"), /*subgraph_index=*/0);
+  auto ext_groups = builder.CreateVector({tflite::CreateExternalBufferGroup(
+      builder, builder.CreateString("tflite_weights"))});
+  auto ext_buffers = builder.CreateVector({tflite::CreateExternalBuffer(
+      builder, /*id=*/1, /*group=*/0, /*offset=*/0,
+      /*length=*/external_bytes.size())});
+  auto model = tflite::CreateModel(
+      builder, /*version=*/3, opcodes_vec, builder.CreateVector({subgraph}),
+      builder.CreateString("ext_weight_test_model"), buffers_vec,
+      /*metadata_buffer=*/0, /*metadata=*/0, builder.CreateVector({sig_def}),
+      ext_groups, ext_buffers);
+  tflite::FinishModelBuffer(builder, model);
+
+  return {std::string(reinterpret_cast<const char*>(builder.GetBufferPointer()),
+                      builder.GetSize()),
+          std::move(external_bytes)};
+}
+
+TEST(Any2AnyResourcesTest,
+     TryCompileSectionBindsExternalWeightsFromLitertLmBundle) {
+  const std::vector<float> bias = {1.5f, 2.5f, 3.5f, 4.5f};
+  auto [model_bytes, weight_bytes] = BuildExternalWeightAddModel(bias);
+
+  Any2AnyBundleOptions bundle_opts{
+      .tokenizer_json = std::string(kMinimalTokenizerJson),
+      .extra_sections =
+          {
+              BundleSectionPayload{
+                  .data_type = lm::schema::AnySectionDataType_TFLiteModel,
+                  .model_type = "tf_lite_vision_encoder",
+                  .bytes = std::move(model_bytes),
+              },
+              BundleSectionPayload{
+                  .data_type = lm::schema::AnySectionDataType_TFLiteWeights,
+                  .model_type = "tf_lite_vision_encoder",
+                  .bytes = std::move(weight_bytes),
+              },
+          },
+  };
+  ASSERT_OK_AND_ASSIGN(
+      std::string bundle_path,
+      WriteAny2AnyTestBundle("any2any_external_weights_test.litertlm",
+                             std::move(bundle_opts)));
+
+  auto env = Environment::Create({});
+  ASSERT_TRUE(env.HasValue());
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<lm::ModelResources> lm_resources,
+                       CreateLmModelResources(bundle_path));
+
+  const ModelOptions opts = MakeModelOptions(
+      bundle_path, ":nocache", lm::Backend::CPU, /*num_threads=*/1);
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<CompiledModel> compiled,
+      TryCompileSection(*env, *lm_resources,
+                        lm::proto::Any2AnyMetadata::TF_LITE_VISION_ENCODER,
+                        "vision_encoder", opts, /*required=*/true));
+  ASSERT_NE(compiled, nullptr);
+
+  auto input_buffers = compiled->CreateInputBuffers();
+  ASSERT_TRUE(input_buffers.HasValue());
+  auto output_buffers = compiled->CreateOutputBuffers();
+  ASSERT_TRUE(output_buffers.HasValue());
+  const std::vector<float> input_vals = {10.0f, 20.0f, 30.0f, 40.0f};
+  ASSERT_TRUE((*input_buffers)[0]
+                  .Write<float>(absl::MakeConstSpan(input_vals))
+                  .HasValue());
+  ASSERT_TRUE(compiled->Run(*input_buffers, *output_buffers).HasValue());
+
+  std::vector<float> output_vals(4, 0.0f);
+  ASSERT_TRUE((*output_buffers)[0]
+                  .Read<float>(absl::MakeSpan(output_vals))
+                  .HasValue());
+  EXPECT_THAT(output_vals,
+              ::testing::ElementsAre(11.5f, 22.5f, 33.5f, 44.5f));
+}
+
+TEST(Any2AnyResourcesTest, TryCompileSectionRejectsMalformedFlatBuffer) {
+  Any2AnyBundleOptions bundle_opts{
+      .tokenizer_json = std::string(kMinimalTokenizerJson),
+      .extra_sections =
+          {
+              BundleSectionPayload{
+                  .data_type = lm::schema::AnySectionDataType_TFLiteModel,
+                  .model_type = "tf_lite_vision_encoder",
+                  .bytes = std::string("\xff\xff\xff\x7f\x00\x00\x00\x00", 8),
+              },
+          },
+  };
+  ASSERT_OK_AND_ASSIGN(
+      std::string bundle_path,
+      WriteAny2AnyTestBundle("any2any_malformed_model_test.litertlm",
+                             std::move(bundle_opts)));
+
+  auto env = Environment::Create({});
+  ASSERT_TRUE(env.HasValue());
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<lm::ModelResources> lm_resources,
+                       CreateLmModelResources(bundle_path));
+
+  const ModelOptions opts = MakeModelOptions(
+      bundle_path, ":nocache", lm::Backend::CPU, /*num_threads=*/1);
+  EXPECT_FALSE(
+      TryCompileSection(*env, *lm_resources,
+                        lm::proto::Any2AnyMetadata::TF_LITE_VISION_ENCODER,
+                        "vision_encoder", opts, /*required=*/true)
+          .ok());
 }
 
 }  // namespace

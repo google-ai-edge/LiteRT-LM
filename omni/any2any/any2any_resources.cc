@@ -15,6 +15,7 @@
 #include "omni/any2any/any2any_resources.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -31,15 +32,18 @@
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "litert/cc/litert_buffer_ref.h"  // from @litert
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
+#include "litert/cc/litert_options.h"  // from @litert
 #include "omni/base/litert_lm_runner.h"
 #include "omni/base/model_resources.h"
 #include "omni/base/model_utils.h"
 #include "runtime/components/model_resources.h"
 #include "runtime/executor/executor_settings_base.h"
+#include "runtime/executor/litert_compiled_model_executor_utils.h"
 #include "runtime/executor/llm_executor.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_litert_compiled_model_executor_factory.h"
@@ -256,8 +260,17 @@ absl::StatusOr<std::shared_ptr<CompiledModel> absl_nullable> TryCompileSection(
     return buf.status();
   }
   ABSL_ASSIGN_OR_RETURN(
-      CompiledModel compiled,
-      CreateCompiledModelFromBuffer(env, options, *buf, model_name));
+      Options comp_options,
+      CreateCompilationOptions(options, model_name,
+                               ResolveLitertLmPath(options.model_dir)));
+  // Bind any external TFLiteWeights section referenced by this sub-model.
+  ABSL_RETURN_IF_ERROR(lm::SetExternalWeightOptions(
+      lm_resources, lm::TfLiteModelTypeToWireString(section_type),
+      comp_options));
+  BufferRef<uint8_t> buffer_ref(
+      reinterpret_cast<const uint8_t*>(buf->data()), buf->size());
+  LITERT_ASSIGN_OR_RETURN(CompiledModel compiled,
+                          CompiledModel::Create(env, buffer_ref, comp_options));
   return std::make_shared<CompiledModel>(std::move(compiled));
 }
 
