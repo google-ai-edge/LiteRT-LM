@@ -80,6 +80,7 @@
 #include "runtime/executor/llm_litert_verifier.h"
 #include "runtime/executor/nvidia_mtp_drafter_support.h"
 #include "runtime/executor/nvidia_token_table_support.h"
+#include "runtime/executor/nvidia_weight_streaming_support.h"
 #include "runtime/executor/run_options.h"
 #include "runtime/executor/speculative_decoding_controller.h"
 #include "runtime/executor/speculative_decoding_mode.h"
@@ -2864,6 +2865,8 @@ LlmLiteRtCompiledModelExecutorStatic::Create(
       CreateCompilationOptions(executor_settings, activation_data_type,
                                &signatures, /*cache_suffix=*/std::nullopt,
                                &resources));
+  ABSL_RETURN_IF_ERROR(AddNvidiaWeightStreamingOptions(
+      executor_settings, resources, compilation_options));
 
   ABSL_RETURN_IF_ERROR(SetExternalWeightOptions(
       resources, proto::LlmMetadata::TF_LITE_PREFILL_DECODE,

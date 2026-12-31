@@ -43,11 +43,14 @@
 #include "litert/test/matchers.h"  // from @litert
 #include "weight_loader/streaming/stream_packing.h"  // from @litert
 #include "runtime/components/model_resources.h"
+#include "runtime/components/model_resources_litert_lm.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_executor_settings_utils.h"
+#include "runtime/executor/llm_litert_compiled_model_executor.h"
 #include "runtime/proto/llm_metadata.pb.h"
+#include "runtime/util/litert_lm_loader.h"
 #include "runtime/util/scoped_file.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
 #include "support/tokenizer/tokenizer.h"
@@ -565,6 +568,45 @@ TEST(NvidiaWeightStreamingSupportTest, InvalidStreamedGroupIndexIsAnError) {
   EXPECT_THAT(
       AddNvidiaWeightStreamingOptions(settings, resources, options),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("index 1")));
+}
+
+TEST(NvidiaWeightStreamingSupportTest,
+     SettingsReachTheModelThatTheExecutorCompiles) {
+  const std::string model_path =
+      (std::filesystem::path(::testing::SrcDir()) /
+       "litert_lm/runtime/testdata/test_lm.litertlm")
+          .string();
+  ASSERT_OK_AND_ASSIGN(auto scoped_file, ScopedFile::Open(model_path));
+  ASSERT_OK_AND_ASSIGN(auto loader,
+                       LitertLmLoader::Create(std::move(scoped_file)));
+  ASSERT_OK_AND_ASSIGN(auto model_resources,
+                       ModelResourcesLitertLm::Create(std::move(loader)));
+  ASSERT_OK_AND_ASSIGN(auto model_assets, ModelAssets::Create(model_path));
+  ASSERT_OK_AND_ASSIGN(
+      auto executor_settings,
+      LlmExecutorSettings::CreateDefault(model_assets, Backend::CPU));
+  executor_settings.SetCacheDir(":nocache");
+  executor_settings.SetMaxNumTokens(32);
+  CpuConfig config;
+  config.number_of_threads = 4;
+  executor_settings.SetBackendConfig(config);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, Environment::Create(std::vector<Environment::Option>()));
+
+  // The executor asks for the settings of its model file when it compiles: a
+  // value that LiteRT refuses fails the creation.
+  {
+    ScopedWeightStreamingSettings scoped(model_path, {.io_threads = 0});
+    EXPECT_THAT(LlmLiteRtCompiledModelExecutorStatic::Create(
+                    executor_settings, env, *model_resources),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Without settings the same model compiles.
+  ASSERT_OK_AND_ASSIGN(auto executor,
+                       LlmLiteRtCompiledModelExecutorStatic::Create(
+                           executor_settings, env, *model_resources));
+  EXPECT_NE(executor, nullptr);
 }
 
 }  // namespace
