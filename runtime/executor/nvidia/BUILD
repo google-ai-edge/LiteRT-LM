@@ -260,6 +260,7 @@ cc_test(
         ":embedder_test_util",
         ":executor_internals",
         ":fast_embeddings",
+        ":fast_embeddings_test_util",
         ":host_test_util",
         ":prefill_host_executor",
         ":speculative_backend",
@@ -304,6 +305,33 @@ cc_test(
         "//runtime/proto:llm_metadata_cc_proto",
         "//runtime/util:scoped_file",
         "//runtime/util:test_utils",
+        "@litert//tflite/schema:schema_fbs",
+    ],
+)
+
+# Embedders that the embedder program computes, and the resources of a model
+# with them.
+cc_library(
+    name = "fast_embeddings_test_util",
+    testonly = True,
+    hdrs = ["fast_embeddings_test_util.h"],
+    deps = [
+        ":embedder_test_util",
+        "@com_google_googletest//:gtest_for_library",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@litert//litert/cc:litert_buffer_ref",
+        "@litert//litert/cc:litert_macros",
+        "@litert//litert/cc:litert_model",
+        "//runtime/components:model_resources",
+        "//runtime/executor/nvidia/stateful_mtp:fake_model_test_utils",
+        "//runtime/proto:executor_metadata_cc_proto",
+        "//runtime/proto:llm_metadata_cc_proto",
+        "//runtime/util:scoped_file",
+        "//support/tokenizer",
         "@litert//tflite/schema:schema_fbs",
     ],
 )
@@ -742,6 +770,54 @@ cc_test(
         "@platforms//os:linux": [":continuous_batching_backend"],
         "//conditions:default": [],
     }),
+)
+
+# The views of a model's file that the package maps: none of them is
+# copy-on-write, which Windows charges against the commit limit.
+cc_test(
+    name = "speculative_backend_mapping_test",
+    srcs = ["speculative_backend_mapping_test.cc"],
+    data = [
+        "//runtime/executor/nvidia/stateful_mtp/testdata:fake_models",
+    ],
+    tags = [
+        "noandroid",
+        "noios",
+        "nomacos",
+    ],
+    target_compatible_with = select({
+        "@platforms//os:linux": [],
+        "@platforms//os:windows": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":fast_embeddings",
+        ":fast_embeddings_test_util",
+        ":host_test_util",
+        ":prefill_host",
+        ":speculative_backend",
+        ":speculative_drafter_kind",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/test:matchers",
+        "//runtime/components:model_resources",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/executor:litert_compiled_model_executor_utils",
+        "//runtime/executor:llm_executor",
+        "//runtime/executor:llm_litert_compiled_model_executor",
+        "//runtime/executor:llm_litert_compiled_model_executor_factory",
+        "//runtime/executor:speculative_decoding_mode",
+        "//runtime/executor/nvidia/stateful_mtp:fake_model_test_utils",
+        "//runtime/proto:llm_metadata_cc_proto",
+        "//runtime/util:scoped_file",
+        "//runtime/util:test_utils",
+        "//schema/core:litertlm_header_schema",
+        "//schema/core:litertlm_writer",
+    ],
 )
 
 # The registration of a binary that is loaded with the package turned off.

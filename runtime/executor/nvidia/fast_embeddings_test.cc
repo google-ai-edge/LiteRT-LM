@@ -64,6 +64,7 @@
 #include "runtime/executor/llm_litert_compiled_model_executor_factory.h"
 #include "runtime/executor/nvidia/embedder_test_util.h"
 #include "runtime/executor/nvidia/executor_internals.h"
+#include "runtime/executor/nvidia/fast_embeddings_test_util.h"
 #include "runtime/executor/nvidia/host_test_util.h"
 #include "runtime/executor/nvidia/prefill_host_executor.h"
 #include "runtime/executor/nvidia/speculative_backend.h"
@@ -154,68 +155,6 @@ std::vector<uint8_t> BuildMagicWindowPerLayerEmbedder(int32_t window_size) {
       {1, 1, 2, 2}, tflite::TensorType_FLOAT32));
 }
 
-// The bits of the FLOAT16 of a small integer, 0 to 2047.
-uint16_t HalfBits(int value) {
-  if (value == 0) {
-    return 0;
-  }
-  int exponent = 0;
-  while ((value >> (exponent + 1)) != 0) {
-    ++exponent;
-  }
-  const int mantissa = (value << (10 - exponent)) & 0x3ff;
-  return static_cast<uint16_t>(((exponent + 15) << 10) | mantissa);
-}
-
-// A text embedder of the program's structure that gives what
-// fake_embedder.tflite gives: for the token t the four floats t,
-// (3 t + 1) mod 32, (5 t + 2) mod 32 and 1, as the scales of a table whose
-// values are all 1. With `external` the table is not in the model's bytes;
-// `external_bytes` gets it. `num_instructions` sets how many integer
-// instructions precede the lookup (at least 1; defaults to 16 so tests
-// exercise the program path unless testing the threshold).
-std::vector<uint8_t> BuildFakeTextEmbedder(
-    bool external = false, std::vector<uint8_t>* external_bytes = nullptr,
-    bool older_notation = false, int num_instructions = 16,
-    std::optional<float> factor = std::nullopt) {
-  constexpr int32_t kColumns = kFakeEmbedDim;
-  std::vector<uint16_t> scales;
-  for (int token = 0; token < kFakeVocabSize; ++token) {
-    scales.push_back(HalfBits(token));
-    scales.push_back(HalfBits((3 * token + 1) % kFakeVocabSize));
-    scales.push_back(HalfBits((5 * token + 2) % kFakeVocabSize));
-    scales.push_back(HalfBits(1));
-  }
-  EmbedderGraph graph;
-  const int tokens = graph.Input({1, 1});
-  const int zero = graph.Int32s({1, 1}, {0});
-  int clamped =
-      graph.Plain(tflite::BuiltinOperator_MAXIMUM, {tokens, zero}, {1, 1});
-  for (int i = 1; i < num_instructions; ++i) {
-    clamped =
-        graph.Plain(tflite::BuiltinOperator_MAXIMUM, {clamped, zero}, {1, 1});
-  }
-  const int row_id = graph.Reshape(clamped, {1});
-  const int table = graph.Table(
-      kFakeVocabSize, kColumns, /*bits=*/4, /*block=*/1,
-      std::vector<uint8_t>(kFakeVocabSize * kColumns / 2, 0x11), scales,
-      /*block_size_only=*/older_notation, /*with_zero_points=*/false, external);
-  int rows = graph.Lookup(row_id, table, {1, kColumns});
-  if (factor.has_value()) {
-    // The rows times `factor`, as the text embedder of Gemma 4 has it.
-    rows = graph.Arithmetic(tflite::BuiltinOperator_MUL, rows,
-                            graph.Floats({}, {*factor}), {1, kColumns},
-                            tflite::ActivationFunctionType_NONE,
-                            tflite::TensorType_FLOAT32);
-  }
-  std::vector<uint8_t> bytes = graph.Finish(
-      graph.Reshape(rows, {1, 1, kColumns}, tflite::TensorType_FLOAT32));
-  if (external_bytes != nullptr) {
-    *external_bytes = graph.ExternalBytes();
-  }
-  return bytes;
-}
-
 // The text embedder above over a table of INT8 values with one FLOAT32 scale
 // for each row. The floats of the token t are the same: its row holds them
 // as they are with the scale 1, and twice them with the scale 0.5 if t is
@@ -250,15 +189,6 @@ std::vector<uint8_t> BuildFakeRowScaledTextEmbedder(
   }
   return bytes;
 }
-
-// A per-layer embedder of the program's structure for the fake base model:
-// two rows of two small integers for a window of three tokens.
-TinyWindowedEmbedder PerLayerEmbedder() {
-  return {
-      .table = {.rows = 64, .columns = 2, .block = 1, .small_integers = true},
-      .layers = 2};
-}
-
 // A text embedder whose row id is 96 / (token - 3) mod 32: the interpreter
 // fails for the token 3, which divides by zero. Padded to 16 integer
 // instructions so the program threshold activates.
@@ -282,174 +212,6 @@ std::vector<uint8_t> BuildDividingTextEmbedder() {
   return graph.Finish(graph.Reshape(
       graph.Lookup(row_id, table.AddTo(graph), {1, table.columns}),
       {1, 1, table.columns}, tflite::TensorType_FLOAT32));
-}
-
-// The models of a test: the fake base model, embedders built in the test,
-// and a drafter of the stateful MTP kind if asked for.
-struct TestModels {
-  // The bytes of the embedders' models.
-  std::vector<uint8_t> text;
-  std::vector<uint8_t> per_layer;
-  // The section of the model's file for the text embedder's weights, if its
-  // model keeps its table there.
-  std::vector<uint8_t> text_external_bytes;
-  std::optional<std::string> drafter_file;
-  // The resources do not give the bytes of the embedders' models.
-  bool without_bytes = false;
-};
-
-class TestModelResources : public ModelResources {
- public:
-  static absl::StatusOr<std::unique_ptr<TestModelResources>> Create(
-      TestModels models) {
-    auto resources = absl::WrapUnique(new TestModelResources());
-    resources->models_ = std::move(models);
-    const TestModels& kept = resources->models_;
-    LITERT_ASSIGN_OR_RETURN(
-        resources->base_,
-        Model::CreateFromFile(FakeModelPath("fake_base.tflite")));
-    LITERT_ASSIGN_OR_RETURN(resources->text_,
-                            Model::CreateFromBuffer(BufferRef<uint8_t>(
-                                kept.text.data(), kept.text.size())));
-    LITERT_ASSIGN_OR_RETURN(resources->per_layer_,
-                            Model::CreateFromBuffer(BufferRef<uint8_t>(
-                                kept.per_layer.data(), kept.per_layer.size())));
-    if (kept.drafter_file.has_value()) {
-      const std::string path = FakeModelPath(*kept.drafter_file);
-      LITERT_ASSIGN_OR_RETURN(resources->drafter_, Model::CreateFromFile(path));
-      std::ifstream in(path, std::ios::binary);
-      resources->drafter_bytes_.assign(std::istreambuf_iterator<char>(in),
-                                       std::istreambuf_iterator<char>());
-    }
-    if (!kept.text_external_bytes.empty()) {
-      // The file of the model: the weights of the text embedder after a page
-      // of other bytes.
-      const std::string path =
-          (std::filesystem::path(::testing::TempDir()) /
-           absl::StrCat("fast_embeddings_test_",
-                        reinterpret_cast<uintptr_t>(resources.get())))
-              .string();
-      std::ofstream out(path, std::ios::binary);
-      out << std::string(kSectionOffset, 'x');
-      out.write(reinterpret_cast<const char*>(kept.text_external_bytes.data()),
-                kept.text_external_bytes.size());
-      out.close();
-      LITERT_ASSIGN_OR_RETURN(resources->file_, ScopedFile::Open(path));
-    }
-    return resources;
-  }
-
-  using ModelResources::HasTFLiteModel;
-  bool HasTFLiteModel(proto::LlmMetadata::TfLiteModelType type) override {
-    return type == proto::LlmMetadata::TF_LITE_PREFILL_DECODE ||
-           type == proto::LlmMetadata::TF_LITE_EMBEDDER ||
-           type == proto::LlmMetadata::TF_LITE_PER_LAYER_EMBEDDER ||
-           (type == proto::LlmMetadata::TF_LITE_MTP_DRAFTER &&
-            drafter_.has_value());
-  }
-
-  void SetTextModelError(absl::Status error) {
-    text_model_error_ = std::move(error);
-  }
-
-  using ModelResources::GetTFLiteModel;
-  absl::StatusOr<const Model*> GetTFLiteModel(
-      proto::LlmMetadata::TfLiteModelType type) override {
-    switch (type) {
-      case proto::LlmMetadata::TF_LITE_PREFILL_DECODE:
-        return &*base_;
-      case proto::LlmMetadata::TF_LITE_EMBEDDER:
-        if (!text_model_error_.ok()) {
-          return text_model_error_;
-        }
-        return &*text_;
-      case proto::LlmMetadata::TF_LITE_PER_LAYER_EMBEDDER:
-        return &*per_layer_;
-      case proto::LlmMetadata::TF_LITE_MTP_DRAFTER:
-        if (drafter_.has_value()) {
-          return &*drafter_;
-        }
-        break;
-      default:
-        break;
-    }
-    return absl::NotFoundError("The test has no such model.");
-  }
-
-  using ModelResources::GetTFLiteModelBuffer;
-  absl::StatusOr<absl::string_view> GetTFLiteModelBuffer(
-      proto::LlmMetadata::TfLiteModelType type) override {
-    if (models_.without_bytes) {
-      return absl::NotFoundError("The test has no bytes of a model.");
-    }
-    switch (type) {
-      case proto::LlmMetadata::TF_LITE_EMBEDDER:
-        return absl::string_view(
-            reinterpret_cast<const char*>(models_.text.data()),
-            models_.text.size());
-      case proto::LlmMetadata::TF_LITE_PER_LAYER_EMBEDDER:
-        return absl::string_view(
-            reinterpret_cast<const char*>(models_.per_layer.data()),
-            models_.per_layer.size());
-      case proto::LlmMetadata::TF_LITE_MTP_DRAFTER:
-        if (drafter_.has_value()) {
-          return absl::string_view(drafter_bytes_);
-        }
-        break;
-      default:
-        break;
-    }
-    return absl::NotFoundError("The test has no bytes of such a model.");
-  }
-
-  using ModelResources::GetWeightsSectionOffset;
-  absl::StatusOr<std::pair<size_t, size_t>> GetWeightsSectionOffset(
-      proto::LlmMetadata::TfLiteModelType type) override {
-    if (type == proto::LlmMetadata::TF_LITE_EMBEDDER && file_.has_value()) {
-      return std::pair<size_t, size_t>(
-          kSectionOffset, kSectionOffset + models_.text_external_bytes.size());
-    }
-    return absl::NotFoundError("The test has no weights of such a model.");
-  }
-
-  absl::StatusOr<std::reference_wrapper<ScopedFile>> GetScopedFile() override {
-    if (!file_.has_value()) {
-      return absl::NotFoundError("The test has no file.");
-    }
-    return std::ref(*file_);
-  }
-
-  absl::StatusOr<std::unique_ptr<Tokenizer>> GetTokenizer() override {
-    return absl::UnimplementedError("The test has no tokenizer.");
-  }
-  absl::StatusOr<const proto::LlmMetadata*> GetLlmMetadata() override {
-    return absl::UnimplementedError("The test has no LLM metadata.");
-  }
-  absl::StatusOr<const proto::ExecutorMetadata*> GetExecutorMetadata()
-      override {
-    return &executor_metadata_;
-  }
-
- private:
-  static constexpr size_t kSectionOffset = 4096;
-
-  TestModelResources() = default;
-
-  TestModels models_;
-  std::optional<Model> base_;
-  std::optional<Model> text_;
-  absl::Status text_model_error_;
-  std::optional<Model> per_layer_;
-  std::optional<Model> drafter_;
-  std::string drafter_bytes_;
-  std::optional<ScopedFile> file_;
-  const proto::ExecutorMetadata executor_metadata_ = FakeBaseExecutorMetadata();
-};
-
-// The two embedders of the program's structure.
-TestModels FastModels() {
-  return {.text = BuildFakeTextEmbedder(),
-          .per_layer = BuildTinyWindowedEmbedder(PerLayerEmbedder())};
 }
 
 // What a stock executor gave its model in the prefills of a run, and what it

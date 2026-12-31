@@ -188,8 +188,12 @@ class ExternalEmbedderWeights {
         length > section->second.length - offset) {
       return {};
     }
+    // The table is only read. A view of the default access is copy-on-write,
+    // and Windows charges such a view its whole size against the commit limit
+    // when it is mapped.
     auto mapping = MemoryMappedFile::Create(
-        files_.scoped_file->file(), section->second.offset + offset, length);
+        files_.scoped_file->file(), section->second.offset + offset, length,
+        /*key=*/"", MemoryMappedFile::Access::kRead);
     if (!mapping.ok() || (*mapping)->length() < length) {
       return {};
     }
