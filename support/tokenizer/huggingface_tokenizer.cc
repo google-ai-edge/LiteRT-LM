@@ -89,6 +89,9 @@ absl::StatusOr<int> HuggingFaceTokenizer::TokenToId(absl::string_view token) {
 // Decodes the given TensorBuffer of token ids into a vector of strings.
 absl::StatusOr<std::string> HuggingFaceTokenizer::TokenIdsToText(
     absl::Span<const int> token_ids, bool skip_special_tokens) {
+  if (token_ids.empty()) {
+    return std::string();
+  }
   absl::MutexLock lock(mutex_);
   absl::LeakCheckDisabler disabler;
   // Disable leak check as Google's default leak checker does not properly

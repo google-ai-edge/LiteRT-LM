@@ -132,6 +132,16 @@ TEST(HuggingFaceTokenizerTest, TokenToIdEmpty) {
   EXPECT_THAT(tokenizer->TokenToId(""), StatusIs(absl::StatusCode::kNotFound));
 }
 
+TEST(HuggingFaceTokenizerTest, TokenIdsToTextEmpty) {
+  ASSERT_OK_AND_ASSIGN(auto tokenizer, HuggingFaceTokenizer::CreateFromFile(
+                                           GetHuggingFaceModelPath()));
+  const std::vector<int> empty_ids;
+  EXPECT_THAT(tokenizer->TokenIdsToText(empty_ids), IsOkAndHolds(""));
+  EXPECT_THAT(
+      tokenizer->TokenIdsToText(empty_ids, /*skip_special_tokens=*/true),
+      IsOkAndHolds(""));
+}
+
 TEST(HuggingFaceTokenizerTest, TokenIdsToText) {
   auto tokenizer_or =
       HuggingFaceTokenizer::CreateFromFile(GetHuggingFaceModelPath());
