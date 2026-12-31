@@ -756,6 +756,31 @@ target_link_libraries(runtime_executor_nvidia_token_table_support
 )
 
 # ==============================================================================
+# NVIDIA Weight Streaming Support
+# ==============================================================================
+add_litertlm_library(runtime_executor_nvidia_weight_streaming_support STATIC
+  nvidia_weight_streaming_support.cc
+)
+add_library(LiteRTLM::Runtime::Executor::NvidiaWeightStreamingSupport
+  ALIAS runtime_executor_nvidia_weight_streaming_support)
+
+target_include_directories(runtime_executor_nvidia_weight_streaming_support
+  PUBLIC
+    ${LITERTLM_GENERATED_SRC_DIR}
+    ${LITERT_INCLUDE_DIR}
+    ${LITERTLM_INCLUDE_PATHS}
+)
+
+target_link_libraries(runtime_executor_nvidia_weight_streaming_support
+  PUBLIC
+    LiteRTLM::Runtime::Executor::LlmExecutorSettings
+    LiteRTLM::Runtime::Components::ModelResourcesInterface
+    LiteRTLM::Runtime::Util::Logging
+    LiteRTLM::Generated::Protobuf
+    LITERTLM_DEPS
+)
+
+# ==============================================================================
 # LLM LiteRT Verifier
 # ==============================================================================
 add_litertlm_library(runtime_executor_llm_litert_verifier STATIC

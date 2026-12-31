@@ -1884,6 +1884,55 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "nvidia_weight_streaming_support",
+    srcs = ["nvidia_weight_streaming_support.cc"],
+    hdrs = ["nvidia_weight_streaming_support.h"],
+    deps = [
+        ":llm_executor_settings",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@litert//litert/cc:litert_macros",
+        "@litert//litert/cc:litert_options",
+        "@litert//litert/cc/options:litert_weight_streaming_options",
+        "//runtime/components:model_resources",
+        "//runtime/util:litert_status_util",
+        "//runtime/util:logging",
+    ],
+)
+
+cc_test(
+    name = "nvidia_weight_streaming_support_test",
+    srcs = ["nvidia_weight_streaming_support_test.cc"],
+    deps = [
+        ":executor_settings_base",
+        ":llm_executor_settings",
+        ":llm_executor_settings_utils",
+        ":nvidia_weight_streaming_support",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@litert//litert/c:litert_common",
+        "@litert//litert/c:litert_opaque_options",
+        "@litert//litert/c:litert_options",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_options",
+        "@litert//litert/cc/options:litert_weight_streaming_options",
+        "@litert//litert/test:matchers",
+        "//runtime/components:model_resources",
+        "//runtime/proto:llm_metadata_cc_proto",
+        "//runtime/util:scoped_file",
+        "//runtime/util:test_utils",
+        "//support/tokenizer",
+    ],
+)
+
 cc_test(
     name = "nvidia_token_table_support_test",
     srcs = ["nvidia_token_table_support_test.cc"],
