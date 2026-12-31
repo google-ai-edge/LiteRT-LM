@@ -92,6 +92,10 @@
 #include "tensorflow/compiler/mlir/lite/schema/schema_generated.h"  // from @org_tensorflow
 #include "tflite/types/half.h"  // from @litert
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 namespace litert::lm {
 namespace {
 
@@ -2228,6 +2232,43 @@ TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
                            proto::LlmMetadata::TF_LITE_PREFILL_DECODE));
   EXPECT_FALSE(IsFileBacked(*model));
 }
+
+#if defined(_WIN32)
+// The protection that the file view holding the prefill and decode model of
+// `model_resources` was mapped with: PAGE_READONLY or PAGE_WRITECOPY.
+DWORD ModelFileViewProtection(ModelResources& model_resources) {
+  const auto model_buffer = model_resources.GetTFLiteModelBuffer(
+      proto::LlmMetadata::TF_LITE_PREFILL_DECODE);
+  MEMORY_BASIC_INFORMATION region{};
+  if (!model_buffer.ok() ||
+      VirtualQuery(model_buffer->data(), &region, sizeof(region)) !=
+          sizeof(region) ||
+      region.Type != MEM_MAPPED) {
+    ADD_FAILURE() << "The model is not in a view of the model file.";
+    return 0;
+  }
+  return region.AllocationProtect;
+}
+
+// On Windows an NPU run maps the whole file as one view. Windows charges a
+// copy-on-write view its whole size against the commit limit when it is
+// mapped, so the view is read-only.
+TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
+     NpuMapsTheModelFileReadOnlyOnWindows) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  ASSERT_OK_AND_ASSIGN(auto model_assets,
+                       ModelAssets::Create(model_path.string()));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto model_resources,
+      BuildLiteRtCompiledModelResources(
+          model_assets, /*enable_file_backed_model_loading=*/false,
+          /*enable_file_backed_for_aot_npu=*/true));
+  EXPECT_EQ(ModelFileViewProtection(*model_resources), PAGE_READONLY);
+}
+#endif  // defined(_WIN32)
 
 TEST(LlmLiteRTCompiledModelExecutorUtilsTest,
      BuildModelResourcesTaskBundleFromScopedFile) {

@@ -178,8 +178,15 @@ BuildModelResourcesFromLitertLmFormat(const ModelAssets& model_assets,
   } else if (map_whole_file) {
     ABSL_ASSIGN_OR_RETURN(auto scoped_file,
                           model_assets.GetOrCreateScopedFile());
-    ABSL_ASSIGN_OR_RETURN(std::shared_ptr<MemoryMappedFile> whole_file,
-                          MemoryMappedFile::Create(scoped_file->file()));
+    // The view is read-only. Windows charges a copy-on-write view its whole
+    // size against the commit limit when it is mapped, and this view has the
+    // size of the model file. LiteRT makes the ranges of a model that it
+    // writes to copy-on-write (MakeModelBufferWritable).
+    ABSL_ASSIGN_OR_RETURN(
+        std::shared_ptr<MemoryMappedFile> whole_file,
+        MemoryMappedFile::Create(scoped_file->file(), /*offset=*/0,
+                                 /*length=*/0, /*key=*/"",
+                                 MemoryMappedFile::Access::kRead));
     ABSL_ASSIGN_OR_RETURN(
         loader,
         LitertLmLoader::Create(std::move(whole_file), std::move(scoped_file)));
