@@ -272,7 +272,9 @@ cc_library(
     name = "model_data_processor_factory",
     srcs = ["model_data_processor_factory.cc"],
     hdrs = ["model_data_processor_factory.h"],
-    deps = MODEL_DATA_PROCESSOR_FACTORY_COMMON_DEPS + select({
+    deps = MODEL_DATA_PROCESSOR_FACTORY_COMMON_DEPS + [
+        "//runtime/executor:nvidia_vision_frontend_metadata",
+    ] + select({
         "//build_config:enable_gemma_processors_setting": [
             ":function_gemma_data_processor",
             ":gemma3_data_processor",

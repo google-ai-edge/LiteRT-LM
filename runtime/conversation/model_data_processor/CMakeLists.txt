@@ -416,6 +416,7 @@ target_link_libraries(runtime_conversation_model_data_processor_factory
     LiteRTLM::Runtime::Conversation::ModelDataProcessor::Qwen3Config
     LiteRTLM::Runtime::Conversation::ModelDataProcessor::Qwen4Config
     LiteRTLM::Runtime::Conversation::IoTypes
+    LiteRTLM::Runtime::Executor::NvidiaVisionFrontendMetadata
     LITERTLM_DEPS
 )
 if(LITERT_LM_ENABLE_GEMMA_PROCESSORS)

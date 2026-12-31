@@ -538,11 +538,16 @@ absl::StatusOr<ConversationConfig> ConversationConfig::CreateInternal(
     if (metadata.has_value() && metadata->has_text_content_config()) {
       text_content_config = metadata->text_content_config();
     }
+    std::optional<proto::VisionFrontendConfig> vision_frontend_config =
+        std::nullopt;
+    if (metadata.has_value() && metadata->has_vision_frontend_config()) {
+      vision_frontend_config = metadata->vision_frontend_config();
+    }
     ABSL_ASSIGN_OR_RETURN(
         processor_config,
         CreateDataProcessorConfigFromLlmModelType(
             session_config_copy.GetLlmModelType(), tool_call_config, channels,
-            text_content_config));
+            text_content_config, vision_frontend_config));
   }
 
   const bool resolved_enable_rewinding = enable_rewinding.value_or(

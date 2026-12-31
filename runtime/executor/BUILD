@@ -2078,6 +2078,31 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "nvidia_vision_frontend_metadata_test",
+    srcs = ["nvidia_vision_frontend_metadata_test.cc"],
+    deps = [
+        ":nvidia_vision_frontend_metadata",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@nlohmann_json//:json",
+        "@litert//litert/cc:litert_layout",
+        "//runtime/conversation:io_types",
+        "//runtime/conversation/model_data_processor:generic_data_processor",
+        "//runtime/conversation/model_data_processor:generic_data_processor_config",
+        "//runtime/conversation/model_data_processor:model_data_processor_factory",
+        "//runtime/conversation/model_data_processor:multimodal_processor_helper",
+        "//runtime/conversation/model_data_processor:processor_test_utils",
+        "//runtime/engine:io_types",
+        "//runtime/proto:llm_metadata_cc_proto",
+        "//runtime/proto:llm_model_type_cc_proto",
+        "//runtime/util:convert_tensor_buffer",
+        "//runtime/util:test_utils",
+    ],
+)
+
 cc_library(
     name = "nvidia_vision_init_order_latch",
     srcs = ["nvidia_vision_init_order_latch.cc"],

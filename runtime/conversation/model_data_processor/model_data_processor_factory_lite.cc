@@ -53,7 +53,8 @@ absl::StatusOr<DataProcessorConfig> CreateDataProcessorConfigFromLlmModelType(
     const proto::LlmModelType& model_type,
     const std::optional<proto::ToolCallConfig>& tool_call_config,
     const std::vector<Channel>& channels,
-    const std::optional<proto::TextContentConfig>& text_content_config) {
+    const std::optional<proto::TextContentConfig>& text_content_config,
+    const std::optional<proto::VisionFrontendConfig>& vision_frontend_config) {
   if (tool_call_config.has_value() && !model_type.has_generic_model() &&
       !model_type.has_qwen4()) {
     return absl::InvalidArgumentError(
@@ -63,6 +64,10 @@ absl::StatusOr<DataProcessorConfig> CreateDataProcessorConfigFromLlmModelType(
     return absl::InvalidArgumentError(
         "text_content_config is only supported for generic_model.");
   }
+  if (vision_frontend_config.has_value() && !model_type.has_generic_model()) {
+    return absl::InvalidArgumentError(
+        "vision_frontend_config is only supported for generic_model.");
+  }
   switch (model_type.model_type_case()) {
     case proto::LlmModelType::kGemma3:
     case proto::LlmModelType::kGemma3N:
@@ -70,6 +75,11 @@ absl::StatusOr<DataProcessorConfig> CreateDataProcessorConfigFromLlmModelType(
     case proto::LlmModelType::kGemma4:
       return CreateGemma4DataProcessorConfig(model_type, channels);
     case proto::LlmModelType::kGenericModel:
+      if (vision_frontend_config.has_value()) {
+        return absl::UnimplementedError(
+            "vision_frontend_config is not supported in "
+            "model_data_processor_factory_lite.");
+      }
       return CreateGenericDataProcessorConfig(model_type, tool_call_config,
                                               text_content_config);
     case proto::LlmModelType::kQwen4:

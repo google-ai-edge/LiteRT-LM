@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/base/call_once.h"  // from @com_google_absl
@@ -66,6 +67,7 @@
 #include "runtime/conversation/model_data_processor/qwen4_data_processor.h"
 #endif
 #include "runtime/conversation/model_data_processor/qwen4_data_processor_config.h"
+#include "runtime/executor/nvidia_vision_frontend_metadata.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/proto/llm_model_type.pb.h"
 
@@ -327,7 +329,8 @@ absl::StatusOr<DataProcessorConfig> CreateDataProcessorConfigFromLlmModelType(
     const proto::LlmModelType& model_type,
     const std::optional<proto::ToolCallConfig>& tool_call_config,
     const std::vector<Channel>& channels,
-    const std::optional<proto::TextContentConfig>& text_content_config) {
+    const std::optional<proto::TextContentConfig>& text_content_config,
+    const std::optional<proto::VisionFrontendConfig>& vision_frontend_config) {
   if (tool_call_config.has_value() && !model_type.has_generic_model() &&
       !model_type.has_qwen4()) {
     return absl::InvalidArgumentError(
@@ -336,6 +339,10 @@ absl::StatusOr<DataProcessorConfig> CreateDataProcessorConfigFromLlmModelType(
   if (text_content_config.has_value() && !model_type.has_generic_model()) {
     return absl::InvalidArgumentError(
         "text_content_config is only supported for generic_model.");
+  }
+  if (vision_frontend_config.has_value() && !model_type.has_generic_model()) {
+    return absl::InvalidArgumentError(
+        "vision_frontend_config is only supported for generic_model.");
   }
   switch (model_type.model_type_case()) {
     case proto::LlmModelType::kGemma3:
@@ -354,9 +361,23 @@ absl::StatusOr<DataProcessorConfig> CreateDataProcessorConfigFromLlmModelType(
     case proto::LlmModelType::kQwen3:
     case proto::LlmModelType::kQwen2P5:
       return CreateQwen3DataProcessorConfig(model_type);
-    case proto::LlmModelType::kGenericModel:
-      return CreateGenericDataProcessorConfig(model_type, tool_call_config,
-                                              text_content_config);
+    case proto::LlmModelType::kGenericModel: {
+      ABSL_ASSIGN_OR_RETURN(
+          DataProcessorConfig config,
+          CreateGenericDataProcessorConfig(model_type, tool_call_config,
+                                           text_content_config));
+      if (vision_frontend_config.has_value()) {
+        auto& generic_config = std::get<GenericDataProcessorConfig>(config);
+        if (generic_config.multimodal.has_value()) {
+          ABSL_ASSIGN_OR_RETURN(
+              generic_config.multimodal->image_frontend,
+              CreateImageFrontendFactory(
+                  model_type.generic_model(), *vision_frontend_config,
+                  generic_config.multimodal->image_preprocess_parameter));
+        }
+      }
+      return config;
+    }
     case proto::LlmModelType::kFastVlm:
       return CreateFastVlmDataProcessorConfig(model_type);
     case proto::LlmModelType::kFunctionGemma:

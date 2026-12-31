@@ -133,6 +133,19 @@ TEST(ConversationLiteTest,
                   /*channels=*/{}, text_content_config),
               StatusIs(absl::StatusCode::kInvalidArgument));
 
+  proto::VisionFrontendConfig vision_frontend_config;
+  vision_frontend_config.mutable_pixtral();
+  EXPECT_THAT(CreateDataProcessorConfigFromLlmModelType(
+                  generic_type, /*tool_call_config=*/std::nullopt,
+                  /*channels=*/{}, /*text_content_config=*/std::nullopt,
+                  vision_frontend_config),
+              StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(CreateDataProcessorConfigFromLlmModelType(
+                  gemma3_type, /*tool_call_config=*/std::nullopt,
+                  /*channels=*/{}, /*text_content_config=*/std::nullopt,
+                  vision_frontend_config),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
   proto::LlmModelType qwen3_type;
   qwen3_type.mutable_qwen3();
   EXPECT_THAT(CreateDataProcessorConfigFromLlmModelType(qwen3_type),
