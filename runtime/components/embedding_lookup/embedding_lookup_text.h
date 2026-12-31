@@ -97,8 +97,9 @@ class EmbeddingLookupText : public EmbeddingLookup {
       int token, std::vector<float>& prefill_output_vector) override;
   // Windowed overload: `tokens` is `[preceding..., current_token]` (non-empty,
   // left-padded with `-1` when shorter than `GetTokenWindowSize()`).
-  absl::Status LookupPrefill(absl::Span<const int> tokens,
-                             std::vector<float>& prefill_output_vector);
+  // Virtual, so that a subclass can compute the embedding without the model.
+  virtual absl::Status LookupPrefill(absl::Span<const int> tokens,
+                                     std::vector<float>& prefill_output_vector);
 
   // For a given list of tokens, looks up the embeddings, concatenates them and
   // returns the result through the output tensor.
@@ -116,10 +117,11 @@ class EmbeddingLookupText : public EmbeddingLookup {
   absl::Status LookupPrefill(absl::Span<const int> tokens,
                              litert::TensorBuffer* prefill_output,
                              size_t byte_offset) override;
-  absl::Status LookupPrefill(absl::Span<const int> tokens,
-                             litert::TensorBuffer* prefill_output,
-                             size_t byte_offset,
-                             absl::Span<const int> preceding_tokens);
+  // Virtual, so that a subclass can compute the tokens of a call together.
+  virtual absl::Status LookupPrefill(absl::Span<const int> tokens,
+                                     litert::TensorBuffer* prefill_output,
+                                     size_t byte_offset,
+                                     absl::Span<const int> preceding_tokens);
 
   // Returns number of floats per token in the output tensor.
   size_t GetFloatsPerToken();
