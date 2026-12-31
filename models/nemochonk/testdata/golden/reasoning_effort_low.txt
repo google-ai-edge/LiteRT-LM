@@ -1,0 +1,1 @@
+[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]2 + 2 = ?[/INST]

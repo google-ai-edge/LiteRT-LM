@@ -1,0 +1,79 @@
+{%- macro format_content(content, allow_thinking) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is iterable -%}
+        {%- for item in content -%}
+            {%- if item['type'] == 'text' -%}
+                {{- item['text'] -}}
+            {%- elif item['type'] == 'image' or item['type'] == 'image_url' -%}
+                {{- '[IMG]' -}}
+            {%- elif item['type'] == 'tool_response' -%}
+                {%- if item['response'] is mapping or (item['response'] is sequence and item['response'] is not string) -%}
+                    {{- item['response'] | tojson -}}
+                {%- else -%}
+                    {{- item['response'] | string -}}
+                {%- endif -%}
+            {%- elif allow_thinking and item['type'] == 'thinking' and 'thinking' in item and item['thinking'] is string and item['thinking'] -%}
+                {{- '[THINK]' + item['thinking'] + '[/THINK]' -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+{%- set ns = namespace(first_user=true) -%}
+{%- set preserve = preserve_thinking | default(false) -%}
+{%- if reasoning_effort is defined and reasoning_effort -%}
+    {%- set effort = reasoning_effort -%}
+{%- elif enable_thinking is defined and not enable_thinking -%}
+    {%- set effort = 'low' -%}
+{%- else -%}
+    {%- set effort = 'high' -%}
+{%- endif -%}
+{%- if effort not in ('low', 'high', 'max') -%}
+    {{- raise_exception('Unexpected reasoning_effort ' ~ effort ~ '. Supported values are low, high, and max.') -}}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- if message['role'] == 'system' -%}
+        {{- '[SYSTEM_PROMPT]' + format_content(message['content'], false) + '[/SYSTEM_PROMPT]' -}}
+    {%- elif message['role'] == 'user' -%}
+        {%- if ns.first_user -%}
+            {%- set ns.first_user = false -%}
+            {%- if tools -%}
+                {{- '[AVAILABLE_TOOLS][' -}}
+                {%- for tool in tools -%}
+                    {%- set fn = tool['function'] if 'function' in tool else tool -%}
+                    {{- {'type': 'function', 'function': {'name': fn['name'], 'description': fn['description'] | default(''), 'parameters': fn['parameters'] | default({})}} | tojson -}}
+                    {%- if not loop.last -%}{{- ', ' -}}{%- endif -%}
+                {%- endfor -%}
+                {{- '][/AVAILABLE_TOOLS]' -}}
+            {%- endif -%}
+            {{- '[MODEL_SETTINGS]' + ({'reasoning_effort': effort} | tojson) + '[/MODEL_SETTINGS]' -}}
+        {%- endif -%}
+        {{- '[INST]' + format_content(message['content'], false) + '[/INST]' -}}
+    {%- elif message['role'] == 'assistant' -%}
+        {%- if preserve and 'reasoning_content' in message and message['reasoning_content'] is string and message['reasoning_content'] -%}
+            {{- '[THINK]' + message['reasoning_content'] + '[/THINK]' -}}
+        {%- endif -%}
+        {%- if 'content' in message and message['content'] -%}
+            {{- format_content(message['content'], preserve) -}}
+        {%- endif -%}
+        {%- if 'tool_calls' in message and message['tool_calls'] -%}
+            {%- for call in message['tool_calls'] -%}
+                {%- set fn = call['function'] if 'function' in call else call -%}
+                {%- set args = fn['arguments'] if 'arguments' in fn and fn['arguments'] is not none else {} -%}
+                {{- '[TOOL_CALLS]' + fn['name'] + '[ARGS]' -}}
+                {{- args if args is string else (args | tojson) -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '</s>' -}}
+    {%- elif message['role'] == 'tool' -%}
+        {%- if message['content'] is string -%}
+            {{- '[TOOL_RESULTS]' + message['content'] + '[/TOOL_RESULTS]' -}}
+        {%- else -%}
+            {%- for item in message['content'] -%}
+                {{- '[TOOL_RESULTS]' + format_content([item], false) + '[/TOOL_RESULTS]' -}}
+            {%- endfor -%}
+        {%- endif -%}
+    {%- else -%}
+        {{- raise_exception('Unsupported role: ' ~ message['role']) -}}
+    {%- endif -%}
+{%- endfor -%}

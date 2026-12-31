@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NemoChonk chat template inputs after merging extra_context",
+  "type": "object",
+  "properties": {
+    "messages": {"$ref": "../../chat_template_input_schema.json#/properties/messages"},
+    "tools": {"$ref": "../../chat_template_input_schema.json#/properties/tools"},
+    "enable_thinking": {"type": "boolean"},
+    "preserve_thinking": {"type": "boolean", "default": false},
+    "reasoning_effort": {"enum": ["low", "high", "max"]}
+  },
+  "required": ["messages"]
+}

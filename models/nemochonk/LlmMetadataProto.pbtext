@@ -1,0 +1,113 @@
+# proto-file: runtime/proto/llm_metadata.proto
+# proto-message: LlmMetadata
+
+start_token {
+  token_str: "<s>"
+}
+stop_tokens {
+  token_str: "</s>"
+}
+pad_token {
+  token_str: "<pad>"
+}
+sampler_params {
+  type: TOP_P
+  k: 40
+  p: 0.95
+  temperature: 0.7
+}
+max_num_tokens: 2048
+llm_model_type {
+  generic_model {}
+}
+supports_thinking: true
+supports_function_calling: false
+jinja_prompt_template:
+  "{%- macro format_content(content, allow_thinking) -%}\n"
+  "    {%- if content is string -%}\n"
+  "        {{- content -}}\n"
+  "    {%- elif content is iterable -%}\n"
+  "        {%- for item in content -%}\n"
+  "            {%- if item['type'] == 'text' -%}\n"
+  "                {{- item['text'] -}}\n"
+  "            {%- elif item['type'] == 'image' or item['type'] == 'image_url' -%}\n"
+  "                {{- '[IMG]' -}}\n"
+  "            {%- elif item['type'] == 'tool_response' -%}\n"
+  "                {%- if item['response'] is mapping or (item['response'] is sequence and item['response'] is not string) -%}\n"
+  "                    {{- item['response'] | tojson -}}\n"
+  "                {%- else -%}\n"
+  "                    {{- item['response'] | string -}}\n"
+  "                {%- endif -%}\n"
+  "            {%- elif allow_thinking and item['type'] == 'thinking' and 'thinking' in item and item['thinking'] is string and item['thinking'] -%}\n"
+  "                {{- '[THINK]' + item['thinking'] + '[/THINK]' -}}\n"
+  "            {%- endif -%}\n"
+  "        {%- endfor -%}\n"
+  "    {%- endif -%}\n"
+  "{%- endmacro -%}\n"
+  "{%- set ns = namespace(first_user=true) -%}\n"
+  "{%- set preserve = preserve_thinking | default(false) -%}\n"
+  "{%- if reasoning_effort is defined and reasoning_effort -%}\n"
+  "    {%- set effort = reasoning_effort -%}\n"
+  "{%- elif enable_thinking is defined and not enable_thinking -%}\n"
+  "    {%- set effort = 'low' -%}\n"
+  "{%- else -%}\n"
+  "    {%- set effort = 'high' -%}\n"
+  "{%- endif -%}\n"
+  "{%- if effort not in ('low', 'high', 'max') -%}\n"
+  "    {{- raise_exception('Unexpected reasoning_effort ' ~ effort ~ '. Supported values are low, high, and max.') -}}\n"
+  "{%- endif -%}\n"
+  "{%- for message in messages -%}\n"
+  "    {%- if message['role'] == 'system' -%}\n"
+  "        {{- '[SYSTEM_PROMPT]' + format_content(message['content'], false) + '[/SYSTEM_PROMPT]' -}}\n"
+  "    {%- elif message['role'] == 'user' -%}\n"
+  "        {%- if ns.first_user -%}\n"
+  "            {%- set ns.first_user = false -%}\n"
+  "            {%- if tools -%}\n"
+  "                {{- '[AVAILABLE_TOOLS][' -}}\n"
+  "                {%- for tool in tools -%}\n"
+  "                    {%- set fn = tool['function'] if 'function' in tool else tool -%}\n"
+  "                    {{- {'type': 'function', 'function': {'name': fn['name'], 'description': fn['description'] | default(''), 'parameters': fn['parameters'] | default({})}} | tojson -}}\n"
+  "                    {%- if not loop.last -%}{{- ', ' -}}{%- endif -%}\n"
+  "                {%- endfor -%}\n"
+  "                {{- '][/AVAILABLE_TOOLS]' -}}\n"
+  "            {%- endif -%}\n"
+  "            {{- '[MODEL_SETTINGS]' + ({'reasoning_effort': effort} | tojson) + '[/MODEL_SETTINGS]' -}}\n"
+  "        {%- endif -%}\n"
+  "        {{- '[INST]' + format_content(message['content'], false) + '[/INST]' -}}\n"
+  "    {%- elif message['role'] == 'assistant' -%}\n"
+  "        {%- if preserve and 'reasoning_content' in message and message['reasoning_content'] is string and message['reasoning_content'] -%}\n"
+  "            {{- '[THINK]' + message['reasoning_content'] + '[/THINK]' -}}\n"
+  "        {%- endif -%}\n"
+  "        {%- if 'content' in message and message['content'] -%}\n"
+  "            {{- format_content(message['content'], preserve) -}}\n"
+  "        {%- endif -%}\n"
+  "        {%- if 'tool_calls' in message and message['tool_calls'] -%}\n"
+  "            {%- for call in message['tool_calls'] -%}\n"
+  "                {%- set fn = call['function'] if 'function' in call else call -%}\n"
+  "                {%- set args = fn['arguments'] if 'arguments' in fn and fn['arguments'] is not none else {} -%}\n"
+  "                {{- '[TOOL_CALLS]' + fn['name'] + '[ARGS]' -}}\n"
+  "                {{- args if args is string else (args | tojson) -}}\n"
+  "            {%- endfor -%}\n"
+  "        {%- endif -%}\n"
+  "        {{- '</s>' -}}\n"
+  "    {%- elif message['role'] == 'tool' -%}\n"
+  "        {%- if message['content'] is string -%}\n"
+  "            {{- '[TOOL_RESULTS]' + message['content'] + '[/TOOL_RESULTS]' -}}\n"
+  "        {%- else -%}\n"
+  "            {%- for item in message['content'] -%}\n"
+  "                {{- '[TOOL_RESULTS]' + format_content([item], false) + '[/TOOL_RESULTS]' -}}\n"
+  "            {%- endfor -%}\n"
+  "        {%- endif -%}\n"
+  "    {%- else -%}\n"
+  "        {{- raise_exception('Unsupported role: ' ~ message['role']) -}}\n"
+  "    {%- endif -%}\n"
+  "{%- endfor -%}\n"
+
+channels {
+  channel_name: "thought"
+  start: "[THINK]"
+  end: "[/THINK]"
+  is_reasoning_channel: true
+}
+
+min_runtime_version: "0.21.0"

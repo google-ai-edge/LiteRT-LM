@@ -1,0 +1,1 @@
+[SYSTEM_PROMPT]You are a concise assistant.[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]Hello![/INST]
