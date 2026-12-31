@@ -589,6 +589,7 @@ target_link_libraries(runtime_executor_cancellation_latch
 # Vision LiteRT Compiled Model Executor
 # ==============================================================================
 add_litertlm_library(runtime_executor_vision_litert_compiled_model_executor STATIC
+  nvidia_vision_executor_support.cc
   vision_litert_compiled_model_executor.cc
 )
 add_library(LiteRTLM::Runtime::Executor::VisionLitertCompiledModelExecutor
@@ -603,6 +604,8 @@ target_include_directories(runtime_executor_vision_litert_compiled_model_executo
 
 target_link_libraries(runtime_executor_vision_litert_compiled_model_executor
   PUBLIC
+    LiteRTLM::Runtime::Components::EmbeddingLookup::Manager
+    LiteRTLM::Runtime::Executor::VisionExecutorUtils
     LiteRTLM::Runtime::Executor::CancellationLatch
     LiteRTLM::Runtime::Executor::ExecutorSettingsBase
     LiteRTLM::Runtime::Executor::LlmExecutorIoTypes

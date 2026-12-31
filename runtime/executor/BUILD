@@ -1238,8 +1238,14 @@ cc_library(
 
 cc_library(
     name = "vision_litert_compiled_model_executor",
-    srcs = ["vision_litert_compiled_model_executor.cc"],
-    hdrs = ["vision_litert_compiled_model_executor.h"],
+    srcs = [
+        "nvidia_vision_executor_support.cc",
+        "vision_litert_compiled_model_executor.cc",
+    ],
+    hdrs = [
+        "nvidia_vision_executor_support.h",
+        "vision_litert_compiled_model_executor.h",
+    ],
     deps = [
         ":cancellation_latch",
         ":executor_settings_base",
@@ -1280,6 +1286,7 @@ cc_library(
         "@litert//litert/cc/options:litert_gpu_options",
         "@litert//litert/cc/options:litert_qualcomm_options",
         "//runtime/components:model_resources",
+        "//runtime/components/embedding_lookup:embedding_lookup_manager",
         "//runtime/engine:io_types",
         "//runtime/proto:llm_metadata_cc_proto",
         "//runtime/util:convert_tensor_buffer",
@@ -2071,6 +2078,36 @@ cc_test(
         "@com_google_absl//absl/status",
         "//runtime/util:nvidia_cache_env",
         "//runtime/util:test_utils",
+    ],
+)
+
+cc_test(
+    name = "nvidia_vision_executor_support_test",
+    srcs = ["nvidia_vision_executor_support_test.cc"],
+    deps = [
+        ":executor_settings_base",
+        ":llm_executor_io_types",
+        ":vision_executor_settings",
+        ":vision_litert_compiled_model_executor",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@flatbuffers//:runtime_cc",
+        "@litert//litert/cc:litert_element_type",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_layout",
+        "@litert//litert/cc:litert_macros",
+        "@litert//litert/cc:litert_model",
+        "@litert//litert/cc:litert_ranked_tensor_type",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/test:matchers",
+        "//runtime/components:model_resources",
+        "//runtime/proto:llm_metadata_cc_proto",
+        "//runtime/util:test_utils",
+        "@litert//tflite/schema:schema_fbs",
     ],
 )
 

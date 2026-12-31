@@ -132,9 +132,18 @@ absl::StatusOr<SelectedVisionSignaturePair> SelectMaxBudgetSignaturePair(
     bool has_prefixed_sig = false;
     for (size_t i = 0; i < num_encoder_sigs; ++i) {
       LITERT_ASSIGN_OR_RETURN(auto sig, vision_encoder_model.GetSignature(i));
+      // Pixel buckets are selected by shape, not by signature name. Include
+      // every bucket even if only some keys have a vision_ prefix.
+      auto input = sig.InputTensorType(kImages);
+      if (!input.HasValue()) {
+        input = sig.InputTensorType(0);
+      }
+      if (input.HasValue() && input->Layout().Rank() == 4) {
+        has_prefixed_sig = false;
+        break;
+      }
       if (ExtractEncoderBudgetSuffix(sig.Key()).has_value()) {
         has_prefixed_sig = true;
-        break;
       }
     }
     std::optional<SelectedVisionSignaturePair> best;
@@ -315,8 +324,12 @@ GetVisionExecutorPropertiesFromModelResources(ModelResources& model_resources) {
         return absl::FailedPreconditionError(
             "Vision encoder input tensor must have at least 2 dimensions.");
       }
+      // Rank-4 encoders consume pixels, not patches. Their projected output
+      // rows are already in token space, so the width is not a patch count.
       properties.patch_num_shrink_factor =
-          dims[dims.size() - 2] / properties.num_tokens_per_image;
+          dims.size() == 4
+              ? 1
+              : dims[dims.size() - 2] / properties.num_tokens_per_image;
     }
   }
   return properties;

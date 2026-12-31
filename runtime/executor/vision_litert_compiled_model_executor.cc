@@ -48,6 +48,7 @@
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "runtime/engine/io_types.h"
 #include "runtime/executor/executor_stats.h"
+#include "runtime/executor/nvidia_vision_executor_support.h"
 #include "runtime/executor/run_options.h"
 #include "runtime/executor/vision/vision_executor_utils.h"
 #if !defined(LITERT_DISABLE_NPU)
@@ -516,10 +517,13 @@ litert::lm::VisionLiteRtCompiledModelExecutor::Create(
     expected_input_dimension.assign(dimensions.begin(), dimensions.end());
   }
 
-  return absl::WrapUnique(new VisionLiteRtCompiledModelExecutor(
+  auto executor = absl::WrapUnique(new VisionLiteRtCompiledModelExecutor(
       vision_executor_settings, env, /*resources=*/nullptr,
       std::move(vision_encoder), std::move(vision_adapter),
       std::move(expected_input_dimension), vision_executor_properties));
+  ABSL_RETURN_IF_ERROR(
+      NvidiaVisionExecutorSupport::Initialize(*executor, resources));
+  return executor;
 }
 
 absl::StatusOr<std::unique_ptr<VisionLiteRtCompiledModelExecutor>>
@@ -693,6 +697,10 @@ VisionLiteRtCompiledModelExecutor::EncodeInputMaps(
   LITERT_ASSIGN_OR_RETURN(auto images_tensor_type,
                           input_maps.at(kImages).TensorType());
   const auto& images_dimensions = images_tensor_type.Layout().Dimensions();
+  if (images_dimensions.size() == 4) {
+    return NvidiaVisionExecutorSupport::EncodePixelImages(
+        *this, input_maps, images_tensor_type, latch);
+  }
   RET_CHECK_GE(images_dimensions.size(), 2);
   const int num_patches_from_input = images_dimensions[1];
   ABSL_ASSIGN_OR_RETURN(

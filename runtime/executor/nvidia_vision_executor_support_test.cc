@@ -46,7 +46,6 @@
 #include "runtime/executor/vision_litert_compiled_model_executor.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
-#include "support/tokenizer/tokenizer.h"
 #include "tflite/schema/schema_generated.h"  // from @litert
 
 namespace litert::lm {

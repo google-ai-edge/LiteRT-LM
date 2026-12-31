@@ -436,6 +436,106 @@ TEST(VisionExecutorUtilsTest, MultiSignatureWithoutAdapter) {
   EXPECT_EQ(properties.patch_num_shrink_factor, 9);
 }
 
+std::vector<uint8_t> BuildMultiSigPixelEncoderBuffer(
+    const std::vector<std::string>& signature_keys,
+    const std::vector<int32_t>& spatial_sizes,
+    const std::vector<int32_t>& token_counts) {
+  flatbuffers::FlatBufferBuilder builder;
+  auto opcode =
+      tflite::CreateOperatorCode(builder, tflite::BuiltinOperator_ABS);
+  auto opcodes_vec = builder.CreateVector({opcode});
+  std::vector<flatbuffers::Offset<tflite::SubGraph>> subgraphs;
+  std::vector<flatbuffers::Offset<tflite::SignatureDef>> sig_defs;
+
+  for (size_t i = 0; i < signature_keys.size(); ++i) {
+    // Place `patch_attention_mask` (rank 2) at index 0 and `images` (rank 4) at
+    // index 1 so rank-4 detection must resolve `images` by name.
+    auto mask_tensor = tflite::CreateTensor(
+        builder, builder.CreateVector<int32_t>({1, token_counts[i]}),
+        tflite::TensorType_FLOAT32, /*buffer=*/0,
+        builder.CreateString(absl::StrCat("mask_", i)));
+    auto images_tensor = tflite::CreateTensor(
+        builder,
+        builder.CreateVector<int32_t>(
+            {1, spatial_sizes[i], spatial_sizes[i], 3}),
+        tflite::TensorType_FLOAT32, /*buffer=*/0,
+        builder.CreateString(absl::StrCat("images_", i)));
+    auto features_tensor = tflite::CreateTensor(
+        builder, builder.CreateVector<int32_t>({1, token_counts[i], 16}),
+        tflite::TensorType_FLOAT32, /*buffer=*/0,
+        builder.CreateString(absl::StrCat("features_", i)));
+    auto op = tflite::CreateOperator(builder, /*opcode_index=*/0,
+                                     builder.CreateVector<int32_t>({1}),
+                                     builder.CreateVector<int32_t>({2}));
+    subgraphs.push_back(tflite::CreateSubGraph(
+        builder,
+        builder.CreateVector({mask_tensor, images_tensor, features_tensor}),
+        builder.CreateVector<int32_t>({0, 1}),
+        builder.CreateVector<int32_t>({2}), builder.CreateVector({op}),
+        builder.CreateString(absl::StrCat("subgraph_", i))));
+    auto mask_map = tflite::CreateTensorMap(
+        builder, builder.CreateString("patch_attention_mask"), 0);
+    auto images_map =
+        tflite::CreateTensorMap(builder, builder.CreateString("images"), 1);
+    auto features_map =
+        tflite::CreateTensorMap(builder, builder.CreateString("features"), 2);
+    sig_defs.push_back(tflite::CreateSignatureDef(
+        builder, builder.CreateVector({mask_map, images_map}),
+        builder.CreateVector({features_map}),
+        builder.CreateString(signature_keys[i]), /*subgraph_index=*/i));
+  }
+
+  auto buffer = tflite::CreateBuffer(builder);
+  auto model = tflite::CreateModel(
+      builder, /*version=*/3, opcodes_vec, builder.CreateVector(subgraphs),
+      builder.CreateString("multi_sig_pixel_encoder"),
+      builder.CreateVector({buffer}),
+      /*metadata_buffer=*/0, /*metadata=*/0, builder.CreateVector(sig_defs));
+  tflite::FinishModelBuffer(builder, model);
+  return std::vector<uint8_t>(builder.GetBufferPointer(),
+                              builder.GetBufferPointer() + builder.GetSize());
+}
+
+TEST(VisionExecutorUtilsTest, MultiSignatureRank4MixedPrefixAndNamedImages) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, ::litert::Environment::Create(
+                    std::vector<::litert::Environment::Option>()));
+  auto enc_buf = BuildMultiSigPixelEncoderBuffer({"vision_4", "bucket_8x8"},
+                                                 {4, 8}, {4, 16});
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto enc_model,
+      ::litert::Model::CreateFromBuffer(
+          env, ::litert::BufferRef<uint8_t>(enc_buf.data(), enc_buf.size())));
+
+  FakeModelResources fake_resources(&enc_model, nullptr);
+  ASSERT_OK_AND_ASSIGN(
+      auto properties,
+      GetVisionExecutorPropertiesFromModelResources(fake_resources));
+  EXPECT_EQ(properties.num_tokens_per_image, 16);
+  EXPECT_EQ(properties.patch_num_shrink_factor, 1);
+}
+
+TEST(VisionExecutorUtilsTest, SingleSignatureRank4SetsShrinkFactorOne) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, ::litert::Environment::Create(
+                    std::vector<::litert::Environment::Option>()));
+  auto enc_buf =
+      BuildMultiSigPixelEncoderBuffer({"serving_default"}, {8}, {4});
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto enc_model,
+      ::litert::Model::CreateFromBuffer(
+          env, ::litert::BufferRef<uint8_t>(enc_buf.data(), enc_buf.size())));
+
+  FakeModelResources fake_resources(&enc_model, nullptr);
+  ASSERT_OK_AND_ASSIGN(
+      auto properties,
+      GetVisionExecutorPropertiesFromModelResources(fake_resources));
+  EXPECT_EQ(properties.num_tokens_per_image, 4);
+  EXPECT_EQ(properties.patch_num_shrink_factor, 1);
+}
+
 TEST(VisionExecutorUtilsTest,
      MultiSignatureNoMatchingSignatureNameReturnsError) {
   LITERT_ASSERT_OK_AND_ASSIGN(

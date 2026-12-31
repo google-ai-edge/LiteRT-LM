@@ -243,7 +243,7 @@ absl::Status NvidiaVisionExecutorSupport::PrepareTokenLayout(
       return absl::FailedPreconditionError(
           "Incompatible vision and text embedding widths");
     }
-    std::copy(embedding.begin(), embedding.end(), output + i * dim);
+    absl::c_copy(embedding, output + i * dim);
   }
   return absl::OkStatus();
 }
@@ -271,14 +271,18 @@ NvidiaVisionExecutorSupport::EncodePixelImages(
           height, width));
   LITERT_ASSIGN_OR_RETURN(auto signature, model.GetSignature(index));
   LITERT_ASSIGN_OR_RETURN(
-      auto& in, executor.vision_encoder_->GetOrCreateInputBuffers(index));
+      auto& initial_in,
+      executor.vision_encoder_->GetOrCreateInputBuffers(index));
   LITERT_ASSIGN_OR_RETURN(
-      auto& out, executor.vision_encoder_->GetOrCreateOutputBuffers(index));
+      auto& initial_out,
+      executor.vision_encoder_->GetOrCreateOutputBuffers(index));
+  std::vector<TensorBuffer>* in = &initial_in;
+  std::vector<TensorBuffer>* out = &initial_out;
   const auto& compiled = executor.vision_encoder_->GetCompiledModel();
   LITERT_ASSIGN_OR_RETURN(auto feature_index,
                           FindOutputIndex(compiled, index, kFeatures));
-  auto& features = out[feature_index];
-  LITERT_ASSIGN_OR_RETURN(auto type, features.TensorType());
+  TensorBuffer* features = &(*out)[feature_index];
+  LITERT_ASSIGN_OR_RETURN(auto type, features->TensorType());
   const auto shape = type.Layout().Dimensions();
   if (type.ElementType() != ElementType::Float32 || shape.size() != 3 ||
       shape[0] != 1 || shape[1] <= 0 || shape[2] <= 0) {
@@ -288,7 +292,7 @@ NvidiaVisionExecutorSupport::EncodePixelImages(
   ABSL_ASSIGN_OR_RETURN(auto grid,
                         GetFeatureGrid(inputs, height, width, tokens));
   const int valid = grid.rows * grid.cols;
-  ABSL_RETURN_IF_ERROR(SetPatchMask(inputs, valid < tokens, signature, in));
+  ABSL_RETURN_IF_ERROR(SetPatchMask(inputs, valid < tokens, signature, *in));
   constexpr int kMaxFloats = std::numeric_limits<int>::max() / sizeof(float);
   if (tiles > kMaxFloats / valid || tokens > kMaxFloats / dim ||
       static_cast<int64_t>(height) * width > kMaxFloats / 3 / tiles) {
@@ -316,18 +320,33 @@ NvidiaVisionExecutorSupport::EncodePixelImages(
     ABSL_RETURN_IF_ERROR(
         PrepareTokenLayout(executor, layout, dim, dst.second, feature_rows));
     for (int tile = 0; tile < tiles; ++tile) {
+      if (tile > 0) {
+        // Re-acquire through the buffer cache so non-reusable WebGPU/Metal
+        // buffers are replaced between tile runs (b/457483190).
+        LITERT_ASSIGN_OR_RETURN(
+            auto& tile_in,
+            executor.vision_encoder_->GetOrCreateInputBuffers(index));
+        LITERT_ASSIGN_OR_RETURN(
+            auto& tile_out,
+            executor.vision_encoder_->GetOrCreateOutputBuffers(index));
+        in = &tile_in;
+        out = &tile_out;
+        features = &(*out)[feature_index];
+        ABSL_RETURN_IF_ERROR(
+            SetPatchMask(inputs, valid < tokens, signature, *in));
+      }
       LITERT_RETURN_IF_ERROR(
-          in[0].Write<float>(pixels.subspan(tile * tile_size, tile_size)));
+          (*in)[0].Write<float>(pixels.subspan(tile * tile_size, tile_size)));
       ABSL_RETURN_IF_ERROR(executor.RunCompiledModel(
-          compiled, index, in, out, kVisionEncoderInferenceLatency, latch));
+          compiled, index, *in, *out, kVisionEncoderInferenceLatency, latch));
       if (layout.empty() && valid == tokens) {
-        LITERT_RETURN_IF_ERROR(features.Read<float>(
+        LITERT_RETURN_IF_ERROR(features->Read<float>(
             absl::MakeSpan(dst.second + tile * valid * dim, valid * dim)));
         continue;
       }
       LITERT_ASSIGN_OR_RETURN(auto src,
                               TensorBufferScopedLock::Create<float>(
-                                  features, TensorBuffer::LockMode::kRead));
+                                  *features, TensorBuffer::LockMode::kRead));
       for (int i = 0; i < valid; ++i) {
         const int from = (i / grid.cols) * grid.stride + i % grid.cols;
         const int feature = tile * valid + i;

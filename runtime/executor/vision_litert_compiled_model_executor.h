@@ -39,6 +39,7 @@
 #include "runtime/executor/cancellation_latch.h"
 #include "runtime/executor/executor_stats.h"
 #include "runtime/executor/llm_executor_io_types.h"
+#include "runtime/executor/nvidia_vision_executor_support.h"
 #include "runtime/executor/run_options.h"
 #include "runtime/executor/vision/vision_executor.h"
 #include "runtime/executor/vision/vision_executor_settings.h"
@@ -115,9 +116,11 @@ class VisionLiteRtCompiledModelExecutor : public VisionExecutor {
   // `env` must outlive the executor.
   //
   // Note: `ModelResources` is not thread-safe, and `Create()` mutates
-  // `*resources` (e.g. it lazily loads the models). It must not be called
-  // concurrently with other users of the same `ModelResources` instance across
-  // threads without external synchronization.
+  // `*resources` (e.g. it lazily loads the models). In addition, map-based
+  // `Encode()` with rank-4 pixel images and a `token_layout` containing text
+  // token IDs lazily loads `TF_LITE_EMBEDDER` from `*resources` on first use.
+  // Neither may run concurrently with other users of the same `ModelResources`
+  // instance across threads without external synchronization.
   static absl::StatusOr<std::unique_ptr<VisionLiteRtCompiledModelExecutor>>
   Create(const VisionExecutorSettings& vision_executor_settings,
          Environment& env, std::shared_ptr<ModelResources> resources);
@@ -190,6 +193,8 @@ class VisionLiteRtCompiledModelExecutor : public VisionExecutor {
       absl::FunctionRef<bool()> should_cancel);
 
  private:
+  // Pixel maps and the encoder prewarm: nvidia_vision_executor_support.h.
+  friend class NvidiaVisionExecutorSupport;
   // Caches the input and output buffers of each signature across Encode()
   // calls.
   class SignatureBufferCache {
@@ -337,6 +342,7 @@ class VisionLiteRtCompiledModelExecutor : public VisionExecutor {
   // The factory of the LiteRT options of every model run (see
   // SetRunOptions()), or empty to use the compile-time options.
   RunOptionsFactory run_options_factory_;
+  NvidiaVisionExecutorSupport::State nvidia_support_;
 };
 
 // Extracts the merged 2D vision token grid size `(height, width)` from a
