@@ -15,7 +15,6 @@
 #include "runtime/executor/nvidia/embedder_program.h"
 
 #include <algorithm>
-#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1213,9 +1212,22 @@ int32_t TableValue(const uint8_t* table, size_t index, int bits) {
 // Whether the floats of a row of INT8 values with the FLOAT32 scale `scale`
 // are all zero or normal floats (see `EmbedderProgram`): a scale that is
 // zero, or above FLT_MIN and at most FLT_MAX / 128 in size. A NaN is neither.
+//
+// It reads the bits of the scale and compares no floats. A thread that takes
+// subnormal operands for zero finds a subnormal scale equal to zero, and the
+// rows of such a scale are among those that the program must not read.
 bool GivesZeroOrNormalFloats(float scale) {
-  const float size = std::fabs(scale);
-  return size == 0.0f || (size > FLT_MIN && size <= FLT_MAX / 128);
+  // The bits of FLT_MIN and of FLT_MAX / 128. Positive floats are in the
+  // order of their bits.
+  constexpr uint32_t kMinBits = 0x00800000u;
+  constexpr uint32_t kLargestBits = 0x7BFFFFFFu;
+  uint32_t bits;
+  std::memcpy(&bits, &scale, sizeof(bits));
+  const uint32_t size = bits & 0x7FFFFFFFu;
+  // Above FLT_MIN, or zero, which wraps around to the largest number. This
+  // has no test for zero alone, on purpose: Clang compiles
+  // `(bits & 0x7FFFFFFF) == 0` back into a comparison of floats.
+  return size - 1 >= kMinBits && size <= kLargestBits;
 }
 
 // The factor of `mul`, a MUL of the rows of the lookup and `constant`: one

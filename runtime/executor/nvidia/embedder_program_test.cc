@@ -53,6 +53,10 @@
 #include "tflite/schema/schema_generated.h"  // from @litert  // NOLINT(misc-include-cleaner)
 #include "tflite/types/half.h"  // from @litert
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
+
 namespace litert::lm::nvidia {
 namespace {
 
@@ -1269,16 +1273,19 @@ TEST(EmbedderProgramTest, ReadsEveryInt8ValueWithScalesOfEveryExponent) {
                               AllRows(kRows));
 }
 
-TEST(EmbedderProgramTest, LeavesAnInt8RowWithAnotherScaleToTheInterpreter) {
-  // A float of a row can be subnormal with a scale of FLT_MIN or below, and
-  // it can overflow with a scale above FLT_MAX / 128. The program reads the
-  // rows between those.
+// A row of a table of INT8 values: the scale of the row, and whether the
+// program reads the row.
+struct ScaledRow {
+  float scale;
+  bool read;
+};
+
+// Rows with scales of every kind. A float of a row can be subnormal with a
+// scale of FLT_MIN or below, and it can overflow with a scale above
+// FLT_MAX / 128. The program reads the rows between those.
+std::vector<ScaledRow> RowsWithScalesOfEveryKind() {
   constexpr float kInfinity = std::numeric_limits<float>::infinity();
-  struct Row {
-    float scale;
-    bool read;
-  };
-  const std::vector<Row> rows = {
+  return {
       {1.5f, true},
       {FLT_MIN, false},
       {FloatOfBits(0x00800001), true},
@@ -1286,6 +1293,8 @@ TEST(EmbedderProgramTest, LeavesAnInt8RowWithAnotherScaleToTheInterpreter) {
       {FloatOfBits(0x00000001), false},
       {-FLT_MIN, false},
       {FloatOfBits(0x80800001), true},
+      {FloatOfBits(0x807FFFFF), false},
+      {FloatOfBits(0x80000001), false},
       {FLT_MAX / 128, true},
       {FloatOfBits(0x7C000000), false},
       {-FLT_MAX / 128, true},
@@ -1298,20 +1307,30 @@ TEST(EmbedderProgramTest, LeavesAnInt8RowWithAnotherScaleToTheInterpreter) {
       {-0.0f, true},
       {-2.5f, true},
   };
+}
+
+// A model that looks one row up in a table of INT8 values whose rows have
+// the scales of `rows`, with the 256 values of INT8 in each row.
+std::vector<uint8_t> BuildLookupOfScaledRows(
+    const std::vector<ScaledRow>& rows) {
   std::vector<float> scales;
-  for (const Row& row : rows) {
+  for (const ScaledRow& row : rows) {
     scales.push_back(row.scale);
   }
   const int32_t num_rows = static_cast<int32_t>(rows.size());
   EmbedderGraph graph;
   const int table = graph.RowScaledTable(
       num_rows, 256, EveryInt8ValueInEveryRow(num_rows), scales);
-  const std::vector<uint8_t> bytes = FinishLookup(graph, table, 1, 256);
-  Interpreter interpreter(bytes);
+  return FinishLookup(graph, table, 1, 256);
+}
+
+TEST(EmbedderProgramTest, LeavesAnInt8RowWithAnotherScaleToTheInterpreter) {
+  const std::vector<ScaledRow> rows = RowsWithScalesOfEveryKind();
+  Interpreter interpreter(BuildLookupOfScaledRows(rows));
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<EmbedderProgram> program,
                        EmbedderProgram::Create(interpreter.model()));
   std::vector<float> output(program->num_floats());
-  for (int32_t row = 0; row < num_rows; ++row) {
+  for (int32_t row = 0; row < static_cast<int32_t>(rows.size()); ++row) {
     SCOPED_TRACE(absl::StrCat("The row ", row));
     EXPECT_EQ(program->Run({row}, absl::MakeSpan(output)), rows[row].read);
     if (rows[row].read) {
@@ -1741,6 +1760,97 @@ TEST(EmbedderProgramTest, LeavesAProductThatKernelsDisagreeOnToTheInterpreter) {
     EXPECT_GT(num_left, 0);
   }
 }
+
+#if defined(__x86_64__) || defined(_M_X64)
+
+// While it lives, the calling thread computes as the threads of XNNPACK's
+// pool do: a subnormal result becomes zero (FTZ of MXCSR), and a subnormal
+// operand counts as zero (DAZ).
+class ScopedFlushToZero {
+ public:
+  ScopedFlushToZero() : before_(_mm_getcsr()) { _mm_setcsr(before_ | 0x8040); }
+  ~ScopedFlushToZero() { _mm_setcsr(before_); }
+  ScopedFlushToZero(const ScopedFlushToZero&) = delete;
+  ScopedFlushToZero& operator=(const ScopedFlushToZero&) = delete;
+
+ private:
+  const unsigned int before_;
+};
+
+// Whether the calling thread computes so now, measured with operands that
+// the compiler does not know: the half of FLT_MIN is then zero, and so is a
+// product of the smallest subnormal number.
+bool ThreadFlushesToZero() {
+  volatile float smallest_normal = FLT_MIN;
+  volatile float half = 0.5f;
+  volatile float smallest = FloatOfBits(0x00000001);
+  volatile float large = 1e30f;
+  const float result = smallest_normal * half;
+  const float of_operand = smallest * large;
+  uint32_t result_bits;
+  uint32_t of_operand_bits;
+  std::memcpy(&result_bits, &result, sizeof(result_bits));
+  std::memcpy(&of_operand_bits, &of_operand, sizeof(of_operand_bits));
+  return result_bits == 0 && of_operand_bits == 0;
+}
+
+TEST(EmbedderProgramTest, DoesTheSameOnAThreadThatFlushesToZero) {
+  // The threads of XNNPACK's pool flush to zero, and a caller of the lookup
+  // may do so as well. Neither what the program leaves to the interpreter nor
+  // the floats that it gives may depend on that. A comparison of floats does:
+  // on such a thread a subnormal scale is equal to zero.
+  struct Embedder {
+    std::string name;
+    std::vector<uint8_t> bytes;
+    int32_t num_inputs;
+    // Whether the program leaves some of the inputs to the interpreter.
+    bool leaves_some;
+  };
+  const TinyTable table;
+  const std::vector<ScaledRow> rows = RowsWithScalesOfEveryKind();
+  const std::vector<Embedder> embedders = {
+      {"INT8 rows with scales of every kind", BuildLookupOfScaledRows(rows),
+       static_cast<int32_t>(rows.size()), true},
+      {"INT4 rows times FLT_MIN", BuildScaledTextEmbedder(table, {FLT_MIN}),
+       table.rows, true},
+      {"INT4 rows times 2e38", BuildScaledTextEmbedder(table, {2e38f}),
+       table.rows, true},
+      {"INT4 rows", BuildTinyTextEmbedder(table), table.rows, false},
+  };
+  ASSERT_FALSE(ThreadFlushesToZero());
+  for (const Embedder& embedder : embedders) {
+    SCOPED_TRACE(embedder.name);
+    Interpreter interpreter(embedder.bytes);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<EmbedderProgram> program,
+                         EmbedderProgram::Create(interpreter.model()));
+    int num_computed = 0;
+    int num_left = 0;
+    for (int32_t input = 0; input < embedder.num_inputs; ++input) {
+      SCOPED_TRACE(absl::StrCat("The input ", input));
+      std::vector<float> as_usual(program->num_floats(), -1.0f);
+      std::vector<float> flushing(program->num_floats(), -2.0f);
+      const bool computed = program->Run({input}, absl::MakeSpan(as_usual));
+      bool computed_flushing = false;
+      {
+        const ScopedFlushToZero flush;
+        ASSERT_TRUE(ThreadFlushesToZero());
+        computed_flushing = program->Run({input}, absl::MakeSpan(flushing));
+      }
+      ASSERT_FALSE(ThreadFlushesToZero());
+      EXPECT_EQ(computed_flushing, computed);
+      if (computed && computed_flushing) {
+        EXPECT_EQ(std::memcmp(as_usual.data(), flushing.data(),
+                              as_usual.size() * sizeof(float)),
+                  0);
+      }
+      ++(computed ? num_computed : num_left);
+    }
+    EXPECT_GT(num_computed, 0);
+    EXPECT_EQ(num_left > 0, embedder.leaves_some);
+  }
+}
+
+#endif  // defined(__x86_64__) || defined(_M_X64)
 
 TEST(EmbedderProgramTest, RefusesOtherMultiplicationsOfTheRows) {
   const TinyTable table{.small_integers = true};
