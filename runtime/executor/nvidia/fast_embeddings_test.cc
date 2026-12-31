@@ -215,6 +215,41 @@ std::vector<uint8_t> BuildFakeTextEmbedder(
   return bytes;
 }
 
+// The text embedder above over a table of INT8 values with one FLOAT32 scale
+// for each row. The floats of the token t are the same: its row holds them
+// as they are with the scale 1, and twice them with the scale 0.5 if t is
+// odd. With `external` the table is not in the model's bytes;
+// `external_bytes` gets it.
+std::vector<uint8_t> BuildFakeRowScaledTextEmbedder(
+    bool external = false, std::vector<uint8_t>* external_bytes = nullptr) {
+  constexpr int32_t kColumns = kFakeEmbedDim;
+  std::vector<int8_t> values;
+  std::vector<float> scales;
+  for (int token = 0; token < kFakeVocabSize; ++token) {
+    const int doubled = token % 2 == 1 ? 2 : 1;
+    for (const int value : {token, (3 * token + 1) % kFakeVocabSize,
+                            (5 * token + 2) % kFakeVocabSize, 1}) {
+      values.push_back(static_cast<int8_t>(value * doubled));
+    }
+    scales.push_back(1.0f / doubled);
+  }
+  EmbedderGraph graph;
+  const int tokens = graph.Input({1, 1});
+  const int row_id =
+      graph.Reshape(graph.Plain(tflite::BuiltinOperator_MAXIMUM,
+                                {tokens, graph.Int32s({1, 1}, {0})}, {1, 1}),
+                    {1});
+  const int table = graph.RowScaledTable(kFakeVocabSize, kColumns, values,
+                                         scales, /*zero_points=*/{}, external);
+  std::vector<uint8_t> bytes =
+      graph.Finish(graph.Reshape(graph.Lookup(row_id, table, {1, kColumns}),
+                                 {1, 1, kColumns}, tflite::TensorType_FLOAT32));
+  if (external_bytes != nullptr) {
+    *external_bytes = graph.ExternalBytes();
+  }
+  return bytes;
+}
+
 // A per-layer embedder of the program's structure for the fake base model:
 // two rows of two small integers for a window of three tokens.
 TinyWindowedEmbedder PerLayerEmbedder() {
@@ -1633,6 +1668,42 @@ TEST_F(FastEmbeddingsTest, ReadsATableInASectionOfTheModelsFile) {
   const StockRun fast_in_memory =
       RunStockExecutor(*in_memory, /*fast=*/true, turns);
   EXPECT_EQ(fast.embeddings, fast_in_memory.embeddings);
+}
+
+TEST_F(FastEmbeddingsTest, ComputesATextTableOfInt8ValuesWithAScalePerRow) {
+  for (const bool external : {false, true}) {
+    SCOPED_TRACE(external ? "The table in a section of the model's file"
+                          : "The table in the model");
+    TestModels models = FastModels();
+    models.text = BuildFakeRowScaledTextEmbedder(
+        external, external ? &models.text_external_bytes : nullptr);
+    ASSERT_EQ(models.text_external_bytes.empty(), !external);
+    ASSERT_OK_AND_ASSIGN(auto resources,
+                         TestModelResources::Create(std::move(models)));
+    // The floats are those of the text embedder with the INT4 table.
+    ASSERT_OK_AND_ASSIGN(auto with_int4,
+                         TestModelResources::Create(FastModels()));
+    for (const auto& turns : Prompts()) {
+      SCOPED_TRACE(absl::StrCat(turns.size(), " turns, the first of ",
+                                turns[0].size(), " tokens"));
+      const StockRun stock =
+          RunStockExecutor(*resources, /*fast=*/false, turns);
+      ASSERT_OK(stock.status);
+      LoggedLines log(kFastPrefix);
+      const int stock_windows_before = FastEmbeddingsStockWindowsForTesting();
+      const StockRun fast = RunStockExecutor(*resources, /*fast=*/true, turns);
+      ASSERT_OK(fast.status);
+      EXPECT_TRUE(fast.fast.text) << testing::PrintToString(log.lines());
+      EXPECT_TRUE(fast.fast.per_layer);
+      // The program computed every window: none was left to a graph.
+      EXPECT_EQ(FastEmbeddingsStockWindowsForTesting(), stock_windows_before);
+      EXPECT_THAT(stock.embeddings, Not(IsEmpty()));
+      ExpectTheSameRun(fast, stock);
+      const StockRun fast_with_int4 =
+          RunStockExecutor(*with_int4, /*fast=*/true, turns);
+      EXPECT_EQ(fast.embeddings, fast_with_int4.embeddings);
+    }
+  }
 }
 
 // The run of the command line tool on the CPU test route: the executor that

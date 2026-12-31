@@ -195,6 +195,29 @@ class EmbedderGraph {
                : Tensor({rows, columns}, type, values, quantization);
   }
 
+  // A table of `rows` rows and `columns` columns of INT8 values, `values`,
+  // with the quantization of `quantized_dimension`: one FLOAT32 scale for each
+  // row, `scales`, if that is 0. Its zero points are `zero_points`, or all 0
+  // without them. With `external` the model does not hold the values: they
+  // are in `ExternalBytes()`, as in a section of the model's file.
+  int RowScaledTable(int32_t rows, int32_t columns,
+                     const std::vector<int8_t>& values,
+                     const std::vector<float>& scales,
+                     std::vector<int64_t> zero_points = {},
+                     bool external = false, int32_t quantized_dimension = 0) {
+    if (zero_points.empty()) {
+      zero_points.assign(scales.size(), 0);
+    }
+    const auto quantization = tflite::CreateQuantizationParameters(
+        builder_, /*min=*/0, /*max=*/0, builder_.CreateVector(scales),
+        builder_.CreateVector(zero_points), tflite::QuantizationDetails_NONE,
+        /*details=*/0, quantized_dimension);
+    return external ? ExternalTensor({rows, columns}, tflite::TensorType_INT8,
+                                     BytesOf(values), quantization)
+                    : Tensor({rows, columns}, tflite::TensorType_INT8,
+                             BytesOf(values), quantization);
+  }
+
   // The bytes of the constants that the model keeps out of its own bytes, one
   // after the other: the section of the model's file for its weights.
   const std::vector<uint8_t>& ExternalBytes() const { return external_bytes_; }
@@ -522,6 +545,35 @@ inline std::vector<uint8_t> BuildTinyTextEmbedder(const TinyTable& table = {}) {
   return graph.Finish(graph.Reshape(
       graph.Lookup(row_id, table.AddTo(graph), {1, table.columns}),
       {1, 1, table.columns}, tflite::TensorType_FLOAT32));
+}
+
+// A tiny embedder of the structure of the text embedders, as above, over a
+// table of INT8 values with one FLOAT32 scale for each row: values of the
+// whole range of INT8, and scales of either sign from 1 / 65536 to 1.
+inline std::vector<uint8_t> BuildTinyRowScaledTextEmbedder(
+    int32_t rows = 64, int32_t columns = 8) {
+  std::vector<int8_t> values(static_cast<size_t>(rows) * columns);
+  std::vector<float> scales(rows);
+  uint32_t state = 2468;
+  for (int8_t& value : values) {
+    state = state * 1664525u + 1013904223u;
+    value = static_cast<int8_t>(static_cast<uint8_t>(state >> 24));
+  }
+  for (int32_t row = 0; row < rows; ++row) {
+    state = state * 1664525u + 1013904223u;
+    scales[row] = static_cast<float>((state >> 16) + 1) / 65536.0f *
+                  (row % 2 == 1 ? -1.0f : 1.0f);
+  }
+  EmbedderGraph graph;
+  const int tokens = graph.Input({1, 1});
+  const int row_id =
+      graph.Reshape(graph.Plain(tflite::BuiltinOperator_MAXIMUM,
+                                {tokens, graph.Int32s({1, 1}, {0})}, {1, 1}),
+                    {1});
+  const int table = graph.RowScaledTable(rows, columns, values, scales);
+  return graph.Finish(graph.Reshape(graph.Lookup(row_id, table, {1, columns}),
+                                    {1, 1, columns},
+                                    tflite::TensorType_FLOAT32));
 }
 
 // NOLINTEND(misc-include-cleaner)

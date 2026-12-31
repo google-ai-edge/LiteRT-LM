@@ -1210,6 +1210,14 @@ int32_t TableValue(const uint8_t* table, size_t index, int bits) {
          6;
 }
 
+// Whether the floats of a row of INT8 values with the FLOAT32 scale `scale`
+// are all zero or normal floats (see `EmbedderProgram`): a scale that is
+// zero, or above FLT_MIN and at most FLT_MAX / 128 in size. A NaN is neither.
+bool GivesZeroOrNormalFloats(float scale) {
+  const float size = std::fabs(scale);
+  return size == 0.0f || (size > FLT_MIN && size <= FLT_MAX / 128);
+}
+
 // The factor of `mul`, a MUL of the rows of the lookup and `constant`: one
 // FLOAT32 constant, without a fused activation. `bytes_of` gives the bytes of
 // a constant.
@@ -1330,13 +1338,14 @@ absl::StatusOr<std::unique_ptr<EmbedderProgram>> EmbedderProgram::Create(
   ABSL_ASSIGN_OR_RETURN(const TensorInfo ids_info, InfoOf(ids));
   ABSL_ASSIGN_OR_RETURN(const TensorInfo table_info, InfoOf(table));
   ABSL_ASSIGN_OR_RETURN(const TensorInfo rows_info, InfoOf(rows));
-  const int bits = table_info.type == kLiteRtElementTypeInt4   ? 4
+  const int bits = table_info.type == kLiteRtElementTypeInt8   ? 8
+                   : table_info.type == kLiteRtElementTypeInt4 ? 4
                    : table_info.type == kLiteRtElementTypeInt2 ? 2
                                                                : 0;
   if (bits == 0 || table_info.dims.size() != 2 ||
       (static_cast<size_t>(table_info.dims[1]) * bits) % 8 != 0) {
     return NotComputed(
-        "a table that is not INT4 or INT2 [rows, columns] "
+        "a table that is not INT8, INT4 or INT2 [rows, columns] "
         "with whole bytes per row");
   }
   const size_t columns = static_cast<size_t>(table_info.dims[1]);
@@ -1357,38 +1366,68 @@ absl::StatusOr<std::unique_ptr<EmbedderProgram>> EmbedderProgram::Create(
   if (LiteRtGetQuantizationTypeId(table, &quantization) != kLiteRtStatusOk) {
     return Unreadable("table");
   }
-  if (quantization != kLiteRtQuantizationBlockWise) {
-    return NotComputed("a table without a scale per block of columns");
-  }
-  LiteRtQuantizationBlockWise blockwise;
-  if (LiteRtGetBlockWiseQuantization(table, &blockwise) != kLiteRtStatusOk) {
-    return Unreadable("table");
-  }
-  if (blockwise.scales == nullptr || blockwise.zero_points != nullptr ||
-      blockwise.block_size <= 0 ||
-      columns % static_cast<size_t>(blockwise.block_size) != 0) {
-    return NotComputed(
-        "a table with zero points, or with blocks that are "
-        "not runs of its columns");
-  }
-  const size_t block = static_cast<size_t>(blockwise.block_size);
-  ABSL_ASSIGN_OR_RETURN(const TensorInfo scales_info, InfoOf(blockwise.scales));
-  const size_t num_scales =
-      static_cast<size_t>(table_info.dims[0]) * (columns / block);
-  if (scales_info.type != kLiteRtElementTypeFloat16 ||
-      scales_info.size != num_scales) {
-    return NotComputed("scales that are not one FLOAT16 per row and block");
-  }
-
-  // The table and its scales.
+  // The table: a row is whole bytes, 8 / bits values in each.
   const absl::Span<const uint8_t> table_bytes = bytes_of(table);
-  const absl::Span<const uint8_t> scales_bytes = bytes_of(blockwise.scales);
-  // A row is whole bytes, 8 / bits values in each. The scales are no more
-  // than the values, so their bytes are counted without wrapping once the
-  // table's bytes are known to be in memory.
-  if (table_bytes.size() != table_info.size / (8 / bits) ||
-      scales_bytes.size() != num_scales * sizeof(uint16_t)) {
-    return NotComputed("a table whose bytes are not at hand");
+  const bool table_at_hand = table_bytes.size() == table_info.size / (8 / bits);
+  size_t block = columns;
+  const float* row_scales = nullptr;
+  absl::Span<const uint8_t> scales_bytes;
+  if (bits == 8) {
+    // One FLOAT32 scale for each row, and no zero point but 0: the table
+    // that the interpreter reads row by row, each value times the scale of
+    // its row.
+    if (quantization != kLiteRtQuantizationPerChannel) {
+      return NotComputed("an INT8 table without a scale per row");
+    }
+    LiteRtQuantizationPerChannel per_row;
+    if (LiteRtGetPerChannelQuantization(table, &per_row) != kLiteRtStatusOk) {
+      return Unreadable("table");
+    }
+    if (per_row.quantized_dimension != 0 || per_row.scales == nullptr ||
+        per_row.zero_points == nullptr ||
+        per_row.num_channels != static_cast<uint64_t>(table_info.dims[0])) {
+      return NotComputed("an INT8 table whose scales are not one per row");
+    }
+    for (uint64_t row = 0; row < per_row.num_channels; ++row) {
+      if (per_row.zero_points[row] != 0) {
+        return NotComputed("an INT8 table with a zero point that is not 0");
+      }
+    }
+    if (!table_at_hand) {
+      return NotComputed("a table whose bytes are not at hand");
+    }
+    row_scales = per_row.scales;
+  } else {
+    if (quantization != kLiteRtQuantizationBlockWise) {
+      return NotComputed("a table without a scale per block of columns");
+    }
+    LiteRtQuantizationBlockWise blockwise;
+    if (LiteRtGetBlockWiseQuantization(table, &blockwise) != kLiteRtStatusOk) {
+      return Unreadable("table");
+    }
+    if (blockwise.scales == nullptr || blockwise.zero_points != nullptr ||
+        blockwise.block_size <= 0 ||
+        columns % static_cast<size_t>(blockwise.block_size) != 0) {
+      return NotComputed(
+          "a table with zero points, or with blocks that are "
+          "not runs of its columns");
+    }
+    block = static_cast<size_t>(blockwise.block_size);
+    ABSL_ASSIGN_OR_RETURN(const TensorInfo scales_info,
+                          InfoOf(blockwise.scales));
+    const size_t num_scales =
+        static_cast<size_t>(table_info.dims[0]) * (columns / block);
+    if (scales_info.type != kLiteRtElementTypeFloat16 ||
+        scales_info.size != num_scales) {
+      return NotComputed("scales that are not one FLOAT16 per row and block");
+    }
+    // The scales are no more than the values, so their bytes are counted
+    // without wrapping once the table's bytes are known to be in memory.
+    scales_bytes = bytes_of(blockwise.scales);
+    if (!table_at_hand ||
+        scales_bytes.size() != num_scales * sizeof(uint16_t)) {
+      return NotComputed("a table whose bytes are not at hand");
+    }
   }
 
   ABSL_ASSIGN_OR_RETURN(EmbedderIntegerProgram ids_program,
@@ -1401,11 +1440,23 @@ absl::StatusOr<std::unique_ptr<EmbedderProgram>> EmbedderProgram::Create(
   program->bits_ = bits;
   program->table_ = table_bytes.data();
   program->scales_ = scales_bytes.data();
+  program->row_scales_ = row_scales;
   program->factor_ = factor;
   return program;
 }
 
 void EmbedderProgram::ReadRow(int32_t row, float* output) const {
+  if (bits_ == 8) {
+    // As the interpreter: each value as a float, times the scale of its row.
+    const size_t columns = columns_;
+    const float scale = row_scales_[row];
+    const int8_t* values = reinterpret_cast<const int8_t*>(table_) +
+                           static_cast<size_t>(row) * columns;
+    for (size_t i = 0; i < columns; ++i) {
+      output[i] = static_cast<float>(values[i]) * scale;
+    }
+    return;
+  }
   const size_t blocks = columns_ / block_;
   const uint8_t* scales =
       scales_ + static_cast<size_t>(row) * blocks * sizeof(uint16_t);
@@ -1461,7 +1512,9 @@ bool EmbedderProgram::Run(absl::Span<const int32_t> tokens,
     return false;
   }
   for (const int32_t row : row_ids_) {
-    if (row < 0 || row >= table_rows_) {
+    if (row < 0 || row >= table_rows_ ||
+        (row_scales_ != nullptr &&
+         !GivesZeroOrNormalFloats(row_scales_[row]))) {
       return false;
     }
   }

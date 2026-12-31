@@ -156,9 +156,10 @@ class EmbedderIntegerProgram {
 };
 
 // An embedder: integer operators from the token ids to row ids, the lookup
-// of those rows in a table of INT4 or INT2 values with a FLOAT16 scale per
-// block of columns, and after it reshapes of the result and at most one
-// multiplication of it by a FLOAT32 constant, without a fused activation.
+// of those rows in a table, and after it reshapes of the result and at most
+// one multiplication of it by a FLOAT32 constant, without a fused activation.
+// The table has INT4 or INT2 values with a FLOAT16 scale per block of
+// columns, or INT8 values with one FLOAT32 scale for each row.
 //
 // The kernels of the interpreter do not agree on every product of two
 // floats. One of them flushes a subnormal product to zero, and another one
@@ -167,6 +168,13 @@ class EmbedderIntegerProgram {
 // or zero because the float of the table is zero. That holds for a factor
 // that is a normal float, and for every float of the row. A row with another
 // product is one that `Run()` does not compute.
+//
+// A float of an INT8 table is such a product too: a value times the FLOAT32
+// scale of its row, which a thread that flushes subnormal numbers to zero
+// computes otherwise than a thread that does not. So the program reads a row
+// of an INT8 table only if every float of it is zero or a normal float: if
+// its scale is zero, or above FLT_MIN and at most FLT_MAX / 128 in size.
+// `Run()` does not compute another row.
 //
 // The interpreter reads a table whose blocks split a byte (an odd number of
 // INT4 values, or a number of INT2 values that is not a multiple of four) in
@@ -242,13 +250,16 @@ class EmbedderProgram {
   std::vector<int32_t> row_ids_;
 
   // The table: `table_rows_` rows of `columns_` values of `bits_` bits, packed
-  // low bits first, and for each row one FLOAT16 scale per `block_` columns.
+  // low bits first. A table of 4 or 2 bits has for each row one FLOAT16 scale
+  // per `block_` columns, in `scales_`. A table of 8 bits has one FLOAT32
+  // scale for each row, in `row_scales_`, and its `block_` is a whole row.
   int32_t table_rows_ = 0;
   size_t columns_ = 0;
   size_t block_ = 0;
   int bits_ = 0;
   const uint8_t* table_ = nullptr;
   const uint8_t* scales_ = nullptr;
+  const float* row_scales_ = nullptr;
 
   // What the embedder multiplies the floats of its rows by, if it does: a
   // normal float.

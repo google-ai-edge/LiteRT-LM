@@ -1223,6 +1223,108 @@ TEST(EmbedderProgramTest, ReadsBlocksOfOneColumnAndOfAllColumns) {
   }
 }
 
+// The 256 values of INT8 in each of `rows` rows, the first row from -128 and
+// each next row from one value further.
+std::vector<int8_t> EveryInt8ValueInEveryRow(int32_t rows) {
+  std::vector<int8_t> values(static_cast<size_t>(rows) * 256);
+  for (size_t index = 0; index < values.size(); ++index) {
+    values[index] = static_cast<int8_t>(
+        static_cast<uint8_t>(128 + index % 256 + index / 256));
+  }
+  return values;
+}
+
+// The FLOAT32 of the bits `bits`.
+float FloatOfBits(uint32_t bits) {
+  float value;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+
+TEST(EmbedderProgramTest, ReadsEveryInt8ValueWithScalesOfEveryExponent) {
+  // 1,024 rows with the 256 values of INT8 each. The sizes of their scales go
+  // from the float after FLT_MIN to FLT_MAX / 128 in equal steps of their
+  // bits, which gives every exponent between them and many mantissas, and
+  // every other scale is negative. The last two rows have the two zeros.
+  constexpr int32_t kRows = 1024;
+  constexpr int32_t kColumns = 256;
+  constexpr uint32_t kSmallest = 0x00800001;
+  constexpr uint32_t kLargest = 0x7BFFFFFF;
+  std::vector<float> scales(kRows);
+  for (int32_t row = 0; row < kRows - 2; ++row) {
+    const uint32_t size =
+        kSmallest +
+        static_cast<uint32_t>(static_cast<uint64_t>(kLargest - kSmallest) *
+                              row / (kRows - 3));
+    scales[row] = FloatOfBits(size | (row % 2 == 1 ? 0x80000000u : 0u));
+  }
+  scales[kRows - 2] = 0.0f;
+  scales[kRows - 1] = -0.0f;
+  ASSERT_GT(scales[0], FLT_MIN);
+  ASSERT_EQ(std::fabs(scales[kRows - 3]), FLT_MAX / 128);
+  EmbedderGraph graph;
+  const int table = graph.RowScaledTable(
+      kRows, kColumns, EveryInt8ValueInEveryRow(kRows), scales);
+  ExpectTheInterpretersFloats(FinishLookup(graph, table, kRows, kColumns),
+                              AllRows(kRows));
+}
+
+TEST(EmbedderProgramTest, LeavesAnInt8RowWithAnotherScaleToTheInterpreter) {
+  // A float of a row can be subnormal with a scale of FLT_MIN or below, and
+  // it can overflow with a scale above FLT_MAX / 128. The program reads the
+  // rows between those.
+  constexpr float kInfinity = std::numeric_limits<float>::infinity();
+  struct Row {
+    float scale;
+    bool read;
+  };
+  const std::vector<Row> rows = {
+      {1.5f, true},
+      {FLT_MIN, false},
+      {FloatOfBits(0x00800001), true},
+      {FloatOfBits(0x007FFFFF), false},
+      {FloatOfBits(0x00000001), false},
+      {-FLT_MIN, false},
+      {FloatOfBits(0x80800001), true},
+      {FLT_MAX / 128, true},
+      {FloatOfBits(0x7C000000), false},
+      {-FLT_MAX / 128, true},
+      {FLT_MAX, false},
+      {-FLT_MAX, false},
+      {kInfinity, false},
+      {-kInfinity, false},
+      {std::numeric_limits<float>::quiet_NaN(), false},
+      {0.0f, true},
+      {-0.0f, true},
+      {-2.5f, true},
+  };
+  std::vector<float> scales;
+  for (const Row& row : rows) {
+    scales.push_back(row.scale);
+  }
+  const int32_t num_rows = static_cast<int32_t>(rows.size());
+  EmbedderGraph graph;
+  const int table = graph.RowScaledTable(
+      num_rows, 256, EveryInt8ValueInEveryRow(num_rows), scales);
+  const std::vector<uint8_t> bytes = FinishLookup(graph, table, 1, 256);
+  Interpreter interpreter(bytes);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<EmbedderProgram> program,
+                       EmbedderProgram::Create(interpreter.model()));
+  std::vector<float> output(program->num_floats());
+  for (int32_t row = 0; row < num_rows; ++row) {
+    SCOPED_TRACE(absl::StrCat("The row ", row));
+    EXPECT_EQ(program->Run({row}, absl::MakeSpan(output)), rows[row].read);
+    if (rows[row].read) {
+      const std::optional<std::vector<uint8_t>> expected =
+          interpreter.Run({{row}});
+      ASSERT_TRUE(expected.has_value());
+      ASSERT_EQ(expected->size(), output.size() * sizeof(float));
+      EXPECT_EQ(std::memcmp(expected->data(), output.data(), expected->size()),
+                0);
+    }
+  }
+}
+
 TEST(EmbedderProgramTest, ReadsTheRowsInTheOrderOfTheirIds) {
   EmbedderGraph graph;
   const TinyTable tiny;
@@ -1380,6 +1482,30 @@ TEST(EmbedderProgramTest, ComputesATinyTextEmbedder) {
   EXPECT_EQ(output, row_0);
   EXPECT_FALSE(program->Run({table.rows}, absl::MakeSpan(output)));
   EXPECT_FALSE(interpreter.Run({{table.rows}}).has_value());
+}
+
+TEST(EmbedderProgramTest, ComputesATinyTextEmbedderOfInt8Rows) {
+  constexpr int32_t kRows = 64;
+  std::vector<std::vector<int>> tokens;
+  for (int token = 0; token < kRows; ++token) {
+    tokens.push_back({token});
+  }
+  ExpectTheStockLookupsEmbeddings(BuildTinyRowScaledTextEmbedder(kRows),
+                                  tokens);
+
+  // A negative id is row 0, and an id beyond the table is left to the stock
+  // lookup, as with the other tables.
+  const std::vector<uint8_t> bytes = BuildTinyRowScaledTextEmbedder(kRows);
+  Interpreter interpreter(bytes);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<EmbedderProgram> program,
+                       EmbedderProgram::Create(interpreter.model()));
+  EXPECT_FALSE(program->blocks_split_bytes());
+  std::vector<float> row_0(program->num_floats());
+  std::vector<float> output(program->num_floats());
+  ASSERT_TRUE(program->Run({0}, absl::MakeSpan(row_0)));
+  ASSERT_TRUE(program->Run({-5}, absl::MakeSpan(output)));
+  EXPECT_EQ(output, row_0);
+  EXPECT_FALSE(program->Run({kRows}, absl::MakeSpan(output)));
 }
 
 TEST(EmbedderProgramTest, GivesTheRowIdsOfAWindow) {
@@ -1700,6 +1826,45 @@ TEST(EmbedderProgramTest, RefusesTablesOfAnotherKind) {
     EXPECT_THAT(EmbedderStatus(graph.Finish(graph.Lookup(ids, table, {1, 3}))),
                 StatusIs(absl::StatusCode::kUnimplemented,
                          testing::HasSubstr("whole bytes")));
+  }
+  {
+    // INT8 values with one scale for the whole table.
+    EmbedderGraph graph;
+    const int ids = graph.Input({1});
+    const int table =
+        graph.RowScaledTable(4, 2, std::vector<int8_t>(8, 3), {0.5f});
+    EXPECT_THAT(EmbedderStatus(graph.Finish(graph.Lookup(ids, table, {1, 2}))),
+                StatusIs(absl::StatusCode::kUnimplemented,
+                         testing::HasSubstr("a scale per row")));
+  }
+  {
+    // INT8 values with a zero point that is not 0. The interpreter looks at
+    // the first zero point alone.
+    EmbedderGraph graph;
+    const int ids = graph.Input({1});
+    const int table = graph.RowScaledTable(4, 2, std::vector<int8_t>(8, 3),
+                                           {0.5f, 0.25f, 2.0f, 1.0f},
+                                           /*zero_points=*/{0, 0, 1, 0});
+    EXPECT_THAT(EmbedderStatus(graph.Finish(graph.Lookup(ids, table, {1, 2}))),
+                StatusIs(absl::StatusCode::kUnimplemented,
+                         testing::HasSubstr("zero point")));
+  }
+  {
+    // INT8 values with a scale for each column. The interpreter does not
+    // take such a table, so the program is asked without it.
+    EmbedderGraph graph;
+    const int ids = graph.Input({1});
+    const int table = graph.RowScaledTable(
+        2, 2, std::vector<int8_t>(4, 3), {0.5f, 0.25f}, /*zero_points=*/{},
+        /*external=*/false, /*quantized_dimension=*/1);
+    const std::vector<uint8_t> bytes =
+        graph.Finish(graph.Lookup(ids, table, {1, 2}));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        Model model, Model::CreateFromBuffer(
+                         BufferRef<uint8_t>(bytes.data(), bytes.size())));
+    EXPECT_THAT(EmbedderProgram::Create(model).status(),
+                StatusIs(absl::StatusCode::kUnimplemented,
+                         testing::HasSubstr("one per row")));
   }
 }
 
