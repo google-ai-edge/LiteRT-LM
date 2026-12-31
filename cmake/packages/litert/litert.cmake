@@ -23,7 +23,7 @@ include("${LITERTLM_SENTENCEPIECE_CONFIG_PATH}")
 
 set(LITERTLM_LITERT_EXTERNAL_DONE ${LITERTLM_LITERT_STAMP_DIR}/litert_external-done CACHE INTERNAL "")
 # Keep in sync with `LITERT_REF` in the Bazel WORKSPACE for reproducible builds.
-set(LITERTLM_LITERT_TAG "144111505ca2b0d3c88f139d33315f13361d5739" CACHE STRING "LiteRT git tag")
+set(LITERTLM_LITERT_TAG "6797eb16f0ccef40230d39d14901b7891433f0ae" CACHE STRING "LiteRT git tag")
 
 # --- Platform arguments (empty unless noted) ---
 set(LITERTLM_LITERT_PLATFORM_ARGS "")
