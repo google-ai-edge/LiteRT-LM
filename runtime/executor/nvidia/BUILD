@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Speculative decoding with drafter models on NVIDIA's backend. Only the
-# desktop command line tools link these targets: nothing here is a dependency
-# of the core runtime libraries.
+# Speculative decoding with drafter models on NVIDIA's backend. The desktop
+# command line tool and the C API shared library link these targets on Linux
+# and Windows, through :speculative_backend_registration: nothing here is a
+# dependency of the core runtime libraries.
 
 # [Google-internal load of `cc_binary`]
 # [Google-internal load of `cc_library`]
@@ -424,6 +425,19 @@ cc_test(
         "//runtime/util:convert_tensor_buffer",
         "//runtime/util:test_utils",
     ],
+)
+
+# Loads the C API shared library by its path and generates a text through the
+# C API alone. Links nothing of LiteRT-LM.
+cc_binary(
+    name = "litert_lm_shared_library_probe",
+    testonly = True,
+    srcs = ["litert_lm_shared_library_probe.cc"],
+    linkopts = select({
+        "@platforms//os:windows": [],
+        "//conditions:default": ["-ldl"],
+    }),
+    deps = ["//c:engine_headers"],
 )
 
 cc_library(
