@@ -862,6 +862,32 @@ target_link_libraries(runtime_executor_nvidia_vision_frontend_image_preprocessor
 )
 
 # ==============================================================================
+# Vision Frontend Metadata
+# ==============================================================================
+add_litertlm_library(runtime_executor_nvidia_vision_frontend_metadata STATIC
+  nvidia_vision_frontend_metadata.cc
+)
+add_library(LiteRTLM::Runtime::Executor::NvidiaVisionFrontendMetadata
+  ALIAS runtime_executor_nvidia_vision_frontend_metadata)
+
+target_include_directories(runtime_executor_nvidia_vision_frontend_metadata
+  PUBLIC
+    ${LITERTLM_GENERATED_SRC_DIR}
+    ${LITERT_INCLUDE_DIR}
+    ${LITERTLM_INCLUDE_PATHS}
+)
+
+target_link_libraries(runtime_executor_nvidia_vision_frontend_metadata
+  PUBLIC
+    LiteRTLM::Runtime::Components::Preprocessor::ImageInterface
+    LiteRTLM::Runtime::Executor::NvidiaPixtralImagePreprocess
+    LiteRTLM::Runtime::Executor::NvidiaRadioImagePreprocess
+    LiteRTLM::Runtime::Executor::NvidiaVisionFrontendImagePreprocessor
+    LiteRTLM::Generated::Protobuf
+    LITERTLM_DEPS
+)
+
+# ==============================================================================
 # NVIDIA Vision Init Order Latch
 # ==============================================================================
 add_litertlm_library(runtime_executor_nvidia_vision_init_order_latch STATIC

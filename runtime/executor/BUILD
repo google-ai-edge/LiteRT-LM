@@ -2062,6 +2062,23 @@ cc_test(
 )
 
 cc_library(
+    name = "nvidia_vision_frontend_metadata",
+    srcs = ["nvidia_vision_frontend_metadata.cc"],
+    hdrs = ["nvidia_vision_frontend_metadata.h"],
+    deps = [
+        ":nvidia_pixtral_image_preprocess",
+        ":nvidia_radio_image_preprocess",
+        ":nvidia_vision_frontend_image_preprocessor",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "//runtime/components/preprocessor:image_preprocessor",
+        "//runtime/proto:llm_metadata_cc_proto",
+        "//runtime/proto:llm_model_type_cc_proto",
+    ],
+)
+
+cc_library(
     name = "nvidia_vision_init_order_latch",
     srcs = ["nvidia_vision_init_order_latch.cc"],
     hdrs = ["nvidia_vision_init_order_latch.h"],
