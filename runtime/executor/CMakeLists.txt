@@ -457,6 +457,7 @@ target_link_libraries(runtime_executor_llm_litert_compiled_model_executor
     LiteRTLM::Runtime::Executor::MtpGatingPolicy
     LiteRTLM::Runtime::Executor::NvidiaMtpDrafterSupport
     LiteRTLM::Runtime::Executor::NvidiaTokenTableSupport
+    LiteRTLM::Runtime::Executor::NvidiaWeightStreamingSupport
     LiteRTLM::Runtime::Executor::SpeculativeDecodingController
     LiteRTLM::Runtime::Executor::MagicNumberConfigsHelper
     LiteRTLM::Runtime::Components::ModelResourcesInterface

@@ -493,6 +493,7 @@ cc_library(
         ":mtp_gating_policy",
         ":nvidia_mtp_drafter_support",
         ":nvidia_token_table_support",
+        ":nvidia_weight_streaming_support",
         ":run_options",
         ":speculative_decoding_controller",
         ":speculative_decoding_mode",
