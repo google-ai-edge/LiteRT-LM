@@ -1336,6 +1336,64 @@ TEST(SlotExecutorTest, OutOfScopeOperationsFailNamingEnvVar) {
                        HasSubstr("LITERT_NVIDIA_EXECUTOR_SLOTS")));
 }
 
+TEST(SlotExecutorTest, HostProfilingSerializesWithConcurrentDecode) {
+  const std::string model_path = TestdataPath("checksum_fake_lm.tflite");
+  LlmExecutorSettings settings = MakeCpuSettings(model_path);
+  AdvancedSettings advanced =
+      settings.GetAdvancedSettings().value_or(AdvancedSettings());
+  advanced.enable_profiling = true;
+  settings.SetAdvancedSettings(advanced);
+
+  ASSERT_OK_AND_ASSIGN(auto resources, FakeLmResources::Create(model_path));
+  ASSERT_OK_AND_ASSIGN(auto pool, SlotPool::CreateStandalone(
+                                      settings, *resources, /*max_slots=*/2));
+  ASSERT_OK_AND_ASSIGN(int slot0, pool->AcquireSlot());
+  ASSERT_OK_AND_ASSIGN(int slot1, pool->AcquireSlot());
+  SlotExecutor exec0(pool, slot0);
+  SlotExecutor exec1(pool, slot1);
+
+  absl::Notification profiler_ready;
+  std::atomic<bool> decode_done{false};
+  absl::StatusOr<std::vector<int>> decode_result;
+  std::thread decoder([&] {
+    profiler_ready.WaitForNotification();
+    decode_result = RunOnSlotExecutor(exec0, {1, 2, 3}, /*num_decode_steps=*/16,
+                                      SamplingMode::kGreedy, /*seed=*/0);
+    decode_done.store(true, std::memory_order_release);
+  });
+
+  int concurrent_iterations = 0;
+  absl::Status profiling_status;
+  profiler_ready.Notify();
+  do {
+    profiling_status = exec1.StartProfiling();
+    if (!profiling_status.ok()) {
+      break;
+    }
+    profiling_status = exec1.StopProfiling();
+    if (!profiling_status.ok()) {
+      break;
+    }
+    auto summary = exec1.GetProfileSummary();
+    if (!summary.ok()) {
+      profiling_status = summary.status();
+      break;
+    }
+    ++concurrent_iterations;
+    std::this_thread::yield();
+  } while (!decode_done.load(std::memory_order_acquire));
+  decoder.join();
+
+  ASSERT_OK(profiling_status);
+  EXPECT_GT(concurrent_iterations, 0);
+  ASSERT_OK(decode_result);
+  EXPECT_THAT(*decode_result, SizeIs(16));
+  EXPECT_OK(exec1.StartProfiling());
+  EXPECT_OK(exec1.StopProfiling());
+  ASSERT_OK_AND_ASSIGN(std::string summary, exec1.GetProfileSummary());
+  EXPECT_THAT(summary, Not(IsEmpty()));
+}
+
 // Compile-time check that `SlotExecutor` overrides all key `LlmExecutor`
 // virtual methods instead of silently inheriting base defaults.
 template <typename T>

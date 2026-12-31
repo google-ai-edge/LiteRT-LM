@@ -312,36 +312,64 @@ class SlotPool : public std::enable_shared_from_this<SlotPool> {
       std::unique_ptr<ModelResources> owned_resources,
       ModelResources& resources, int max_slots, Options options);
 
+  // Conditionally locks `mu` when `enabled` is true (`use_host_model_mu_`),
+  // while exposing a scoped-lockable contract to Clang thread-safety analysis
+  // with zero locking overhead on NVIDIA (`enabled == false`).
+  class ABSL_SCOPED_LOCKABLE OptionalHostModelLock {
+   public:
+    OptionalHostModelLock(absl::Mutex& mu, bool enabled)
+        ABSL_EXCLUSIVE_LOCK_FUNCTION(mu) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+      if (enabled) {
+        lock_.emplace(mu);
+      }
+    }
+    ~OptionalHostModelLock()
+        ABSL_UNLOCK_FUNCTION() ABSL_NO_THREAD_SAFETY_ANALYSIS {}
+
+    OptionalHostModelLock(const OptionalHostModelLock&) = delete;
+    OptionalHostModelLock& operator=(const OptionalHostModelLock&) = delete;
+
+   private:
+    std::optional<absl::MutexLock> lock_;
+  };
+
   // Runs `fn` with `slot_id`'s `LlmContext` and `StateInterface` swapped into
   // `stock_`. Caller must hold `stock_mu_`.
   template <typename Fn>
   auto WithStockActivationLocked(int slot_id, Fn&& fn)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(stock_mu_);
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(stock_mu_)
+          ABSL_LOCKS_EXCLUDED(host_model_mu_);
 
   // Allocates KV cache state, `LlmContext`, and decode I/O buffers for
   // `slot_id` (slot 0 reuses `stock_`'s initial state). Caller must hold
   // `stock_mu_`.
-  absl::Status InitializeSlotLocked(int slot_id,
-                                    std::unique_ptr<StateInterface> initial_state)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(stock_mu_);
+  absl::Status InitializeSlotLocked(
+      int slot_id, std::unique_ptr<StateInterface> initial_state)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(stock_mu_)
+          ABSL_LOCKS_EXCLUDED(host_model_mu_);
 
   // Resets an already-initialized slot before handing it to a new handle.
   absl::Status ResetSlotForReuseLocked(int slot_id)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(stock_mu_);
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(stock_mu_)
+          ABSL_LOCKS_EXCLUDED(host_model_mu_);
 
   // Binds `slot_id`'s decode buffers with `runner_` and records the bound
-  // state buffer handles. Caller must hold `stock_mu_`.
+  // state buffer handles. Caller must hold `stock_mu_` (and `host_model_mu_`
+  // via `OptionalHostModelLock` when `use_host_model_mu_` is true).
   absl::Status BindSlotLocked(int slot_id)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(stock_mu_);
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(stock_mu_, host_model_mu_);
 
   // Rebinds `slot_id` if any state buffer handle changed (e.g. after a context
   // restore). Caller must hold `stock_mu_`.
   absl::Status RebindIfStateHandlesChangedLocked(int slot_id)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(stock_mu_);
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(stock_mu_)
+          ABSL_LOCKS_EXCLUDED(host_model_mu_);
 
+  // Caller must hold `stock_mu_` (and `host_model_mu_` via
+  // `OptionalHostModelLock` when `use_host_model_mu_` is true).
   absl::StatusOr<std::vector<std::pair<std::string, LiteRtTensorBuffer>>>
   SnapshotStateHandlesLocked(int slot_id)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(stock_mu_);
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(stock_mu_, host_model_mu_);
 
   // Looks up decode embeddings for `token` using the pool's dedicated decode
   // embedding lookup managers (never touching `stock_mu_`).
@@ -400,8 +428,9 @@ class SlotPool : public std::enable_shared_from_this<SlotPool> {
   std::list<std::string> owned_decode_buffer_names_ ABSL_GUARDED_BY(stock_mu_);
 
   // Used only with `HostSlotStepRunner` (CPU tests) to serialize TFLite
-  // `CompiledModel::Run` between CPU prefill and CPU decode steps. Never locked
-  // on NVIDIA (`use_host_model_mu_ == false`).
+  // `CompiledModel` access across prefill, slot initialization/rebind,
+  // profiling, and CPU decode steps. Always acquired after `stock_mu_` when
+  // both are held. Never locked on NVIDIA (`use_host_model_mu_ == false`).
   const bool use_host_model_mu_;
   absl::Mutex host_model_mu_;
 

@@ -958,10 +958,7 @@ SlotPool::~SlotPool() {
 
 template <typename Fn>
 auto SlotPool::WithStockActivationLocked(int slot_id, Fn&& fn) {
-  std::optional<absl::MutexLock> host_lock;
-  if (use_host_model_mu_) {
-    host_lock.emplace(&host_model_mu_);
-  }
+  OptionalHostModelLock host_lock(host_model_mu_, use_host_model_mu_);
   Slot& s = slots_[slot_id];
   std::swap(Internals::context_ptr(*stock_), s.context);
   std::swap(Internals::state_ptr(*stock_), s.state);
@@ -978,6 +975,7 @@ absl::Status SlotPool::InitializeSlotLocked(
   if (s.initialized) {
     return absl::OkStatus();
   }
+  OptionalHostModelLock host_lock(host_model_mu_, use_host_model_mu_);
   CompiledModel& compiled_model = Internals::compiled_model(*stock_);
   if (initial_state != nullptr) {
     s.state = std::move(initial_state);
@@ -1086,6 +1084,9 @@ absl::Status SlotPool::ResetSlotForReuseLocked(int slot_id) {
 
 absl::StatusOr<std::vector<std::pair<std::string, LiteRtTensorBuffer>>>
 SlotPool::SnapshotStateHandlesLocked(int slot_id) {
+  if (use_host_model_mu_) {
+    host_model_mu_.AssertHeld();
+  }
   Slot& s = slots_[slot_id];
   auto* litert_state = dynamic_cast<LitertState*>(s.state.get());
   RET_CHECK(litert_state != nullptr);
@@ -1107,9 +1108,8 @@ SlotPool::SnapshotStateHandlesLocked(int slot_id) {
 }
 
 absl::Status SlotPool::BindSlotLocked(int slot_id) {
-  std::optional<absl::MutexLock> host_lock;
   if (use_host_model_mu_) {
-    host_lock.emplace(&host_model_mu_);
+    host_model_mu_.AssertHeld();
   }
   ABSL_ASSIGN_OR_RETURN(auto handles, SnapshotStateHandlesLocked(slot_id));
 
@@ -1158,6 +1158,7 @@ absl::Status SlotPool::BindSlotLocked(int slot_id) {
 }
 
 absl::Status SlotPool::RebindIfStateHandlesChangedLocked(int slot_id) {
+  OptionalHostModelLock host_lock(host_model_mu_, use_host_model_mu_);
   ABSL_ASSIGN_OR_RETURN(auto current_handles,
                         SnapshotStateHandlesLocked(slot_id));
   if (!slots_[slot_id].bound ||
@@ -1721,26 +1722,26 @@ absl::StatusOr<LlmExecutorSettings> SlotPool::GetExecutorSettings() {
 }
 
 absl::Status SlotPool::SetRunOptions(RunOptionsFactory run_options_factory) {
-  absl::MutexLock stock_lock(&stock_mu_);
-  std::optional<absl::MutexLock> host_lock;
-  if (use_host_model_mu_) {
-    host_lock.emplace(&host_model_mu_);
-  }
+  absl::MutexLock stock_lock(stock_mu_);
+  OptionalHostModelLock host_lock(host_model_mu_, use_host_model_mu_);
   return stock_->SetRunOptions(std::move(run_options_factory));
 }
 
 absl::Status SlotPool::StartProfiling() {
-  absl::MutexLock stock_lock(&stock_mu_);
+  absl::MutexLock stock_lock(stock_mu_);
+  OptionalHostModelLock host_lock(host_model_mu_, use_host_model_mu_);
   return stock_->StartProfiling();
 }
 
 absl::Status SlotPool::StopProfiling() {
-  absl::MutexLock stock_lock(&stock_mu_);
+  absl::MutexLock stock_lock(stock_mu_);
+  OptionalHostModelLock host_lock(host_model_mu_, use_host_model_mu_);
   return stock_->StopProfiling();
 }
 
 absl::StatusOr<std::string> SlotPool::GetProfileSummary() {
-  absl::MutexLock stock_lock(&stock_mu_);
+  absl::MutexLock stock_lock(stock_mu_);
+  OptionalHostModelLock host_lock(host_model_mu_, use_host_model_mu_);
   return stock_->GetProfileSummary();
 }
 
