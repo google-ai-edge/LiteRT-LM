@@ -1813,6 +1813,7 @@ cc_library(
         ":executor_settings_base",
         ":litert_compiled_model_executor_utils",
         ":llm_executor_settings",
+        ":nvidia_vision_init_order_latch",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:core_headers",
@@ -2044,6 +2045,31 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "nvidia_vision_init_order_latch",
+    srcs = ["nvidia_vision_init_order_latch.cc"],
+    hdrs = ["nvidia_vision_init_order_latch.h"],
+    deps = [
+        ":executor_settings_base",
+        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status",
+    ],
+)
+
+cc_test(
+    name = "nvidia_vision_init_order_latch_test",
+    srcs = ["nvidia_vision_init_order_latch_test.cc"],
+    deps = [
+        ":executor_settings_base",
+        ":nvidia_vision_init_order_latch",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/status",
+        "//runtime/util:nvidia_cache_env",
+        "//runtime/util:test_utils",
+    ],
+)
+
 cc_test(
     name = "nvidia_token_table_support_test",
     srcs = ["nvidia_token_table_support_test.cc"],
@@ -2067,6 +2093,7 @@ cc_test(
         ":executor_settings_base",
         ":llm_executor_settings",
         ":nvidia_mtp_drafter_support",
+        ":nvidia_vision_init_order_latch",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",

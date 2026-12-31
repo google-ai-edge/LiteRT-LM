@@ -81,7 +81,8 @@ absl::StatusOr<std::optional<SharedLibrary>> LoadedDispatchLibrary(
 //
 // An executor on NVIDIA's backend also gets the cache locations of
 // SetDefaultNvidiaCacheLocations, whether or not its caller selected
-// signatures.
+// signatures, and is noted with NoteNvidiaLlmModel
+// (nvidia_vision_init_order_latch.h).
 absl::Status SelectDefaultNvidiaSignatures(
     const Environment& env, const Model& model,
     absl::string_view input_positions_name,

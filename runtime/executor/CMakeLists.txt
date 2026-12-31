@@ -719,6 +719,7 @@ target_link_libraries(runtime_executor_nvidia_mtp_drafter_support
     LiteRTLM::Runtime::Executor::ExecutorSettingsBase
     LiteRTLM::Runtime::Executor::LitertCompiledModelExecutorUtils
     LiteRTLM::Runtime::Executor::LlmExecutorSettings
+    LiteRTLM::Runtime::Executor::NvidiaVisionInitOrderLatch
     LiteRTLM::Runtime::Components::SamplerInterface
     LiteRTLM::Runtime::Components::SamplerFactory
     LiteRTLM::Runtime::Components::SamplerParamsUtil
@@ -849,6 +850,28 @@ target_link_libraries(runtime_executor_nvidia_vision_frontend_image_preprocessor
     LiteRTLM::Runtime::Executor::NvidiaRadioImagePreprocess
     LiteRTLM::Runtime::Util::ConvertTensorBuffer
     LiteRTLM::Support::Util::IoTypes
+    LITERTLM_DEPS
+)
+
+# ==============================================================================
+# NVIDIA Vision Init Order Latch
+# ==============================================================================
+add_litertlm_library(runtime_executor_nvidia_vision_init_order_latch STATIC
+  nvidia_vision_init_order_latch.cc
+)
+add_library(LiteRTLM::Runtime::Executor::NvidiaVisionInitOrderLatch
+  ALIAS runtime_executor_nvidia_vision_init_order_latch)
+
+target_include_directories(runtime_executor_nvidia_vision_init_order_latch
+  PUBLIC
+    ${LITERTLM_GENERATED_SRC_DIR}
+    ${LITERT_INCLUDE_DIR}
+    ${LITERTLM_INCLUDE_PATHS}
+)
+
+target_link_libraries(runtime_executor_nvidia_vision_init_order_latch
+  PUBLIC
+    LiteRTLM::Runtime::Executor::ExecutorSettingsBase
     LITERTLM_DEPS
 )
 

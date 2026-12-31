@@ -62,6 +62,7 @@
 #include "runtime/components/top_p_cpu_sampler.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/llm_executor_settings.h"
+#include "runtime/executor/nvidia_vision_init_order_latch.h"
 #include "runtime/util/convert_tensor_buffer.h"
 #include "runtime/util/scoped_file.h"
 #include "runtime/util/status_macros.h"
@@ -424,9 +425,13 @@ std::optional<std::string> EnvironmentValue(const char* name) {
 // names no cache location.
 class NvidiaCacheLocationsTest : public ::testing::Test {
  protected:
-  void SetUp() override { ClearCacheVariables(); }
+  void SetUp() override {
+    ClearCacheVariables();
+    ResetVisionInitOrderForTest();
+  }
   void TearDown() override {
     ClearCacheVariables();
+    ResetVisionInitOrderForTest();
     std::error_code ec;
     for (const auto& dir : temp_dirs_) {
       std::filesystem::remove_all(dir, ec);
@@ -658,8 +663,10 @@ TEST_F(NvidiaCacheLocationsTest, AnExecutorOnNvidiasBackendGetsTheDefaults) {
   // A caller that selected its signatures gets the cache locations too.
   settings.SetSelectedSignatures({"prefill_67", "decode"});
 
+  EXPECT_FALSE(HasNvidiaLlmModel());
   ASSERT_OK(SelectDefaultNvidiaSignatures(env, model, "input_pos", settings));
 
+  EXPECT_TRUE(HasNvidiaLlmModel());
   EXPECT_THAT(settings.GetSelectedSignatures(),
               ElementsAre("prefill_67", "decode"));
   EXPECT_EQ(EnvironmentValue(kAotModelPathVariable), model_path.string());
@@ -692,8 +699,10 @@ TEST_F(NvidiaCacheLocationsTest, AnExecutorOffNvidiasBackendGetsNoDefaults) {
 
   ASSERT_OK(SelectDefaultNvidiaSignatures(other_vendor_env, model, "input_pos",
                                           npu_settings));
+  EXPECT_FALSE(HasNvidiaLlmModel());
   ASSERT_OK(SelectDefaultNvidiaSignatures(nvidia_env, model, "input_pos",
                                           cpu_settings));
+  EXPECT_FALSE(HasNvidiaLlmModel());
 
   for (const char* name : kCacheVariables) {
     EXPECT_EQ(EnvironmentValue(name), std::nullopt) << name;

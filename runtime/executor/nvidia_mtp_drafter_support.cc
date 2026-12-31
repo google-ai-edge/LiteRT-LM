@@ -74,6 +74,7 @@
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/litert_compiled_model_executor_utils.h"
 #include "runtime/executor/llm_executor_settings.h"
+#include "runtime/executor/nvidia_vision_init_order_latch.h"
 #include "runtime/proto/sampler_params.pb.h"
 #include "runtime/util/nvidia_cache_env.h"
 #include "runtime/util/nvidia_dispatch_library.h"
@@ -452,6 +453,9 @@ absl::Status SelectDefaultNvidiaSignatures(
       !HasNvidiaDispatchLibrary(*dispatch_lib_dir)) {
     return absl::OkStatus();
   }
+  // A vision encoder that is created afterwards can tell that the LLM of this
+  // process runs on NVIDIA's backend.
+  NoteNvidiaLlmModel();
   SetDefaultNvidiaCacheLocations(executor_settings.GetModelAssets());
   if (!executor_settings.GetSelectedSignatures().empty()) {
     return absl::OkStatus();
