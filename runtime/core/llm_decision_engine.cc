@@ -106,8 +106,8 @@ using Json = nlohmann::ordered_json;
 constexpr double kNegInf = -std::numeric_limits<double>::infinity();
 // Maximum number of options per question. Each option is labeled with one
 // uppercase letter `'A'..'Z'` (the MMLU layout), and each label must be a
-// single token so that every option costs one decode step and the label
-// log-probabilities are directly comparable. More options would need
+// single token so that all options can be scored in one decode step and the
+// label log-probabilities are directly comparable. More options would need
 // multi-token labels such as `"AA"`, whose scores are not comparable with
 // single-token ones and would invalidate the calibration.
 constexpr size_t kMaxChoicesPerBranch = 26;
@@ -762,27 +762,35 @@ LlmDecisionEngine::ExecuteAndScoreBranches(
 
 absl::StatusOr<std::vector<double>> LlmDecisionEngine::ScoreLabels(
     SessionInterface& session, size_t num_options) {
-  std::vector<double> label_log_probs(num_options, kNegInf);
+  std::vector<absl::string_view> labels;
+  labels.reserve(num_options);
   for (size_t i = 0; i < num_options; ++i) {
     const absl::StatusOr<std::string>& label = label_texts_[i];
     if (!label.ok()) {
       return label.status();
     }
-    // `RunTextScoring` decodes the scored token into the session, so score on
-    // a clone and keep `session` at the end of the prompt.
-    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<SessionInterface> clone,
-                          session.Clone());
-    ABSL_ASSIGN_OR_RETURN(
-        Responses responses,
-        clone->RunTextScoring({*label}, /*store_token_lengths=*/false));
-    if (responses.GetScores().size() != 1) {
-      return absl::InternalError(absl::StrCat("RunTextScoring returned ",
-                                              responses.GetScores().size(),
-                                              " scores, expected 1."));
-    }
-    // `RunTextScoring` returns the log-likelihood (<= 0) of the target text,
-    // computed at temperature 1.
-    label_log_probs[i] = static_cast<double>(responses.GetScores()[0]);
+    labels.push_back(*label);
+  }
+  // `RunTextScoring` consumes the pending token on the session, so score all
+  // single-token labels in one decode step on a clone and keep `session` at
+  // the end of the prompt.
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<SessionInterface> clone,
+                        session.Clone());
+  ABSL_ASSIGN_OR_RETURN(
+      Responses responses,
+      clone->RunTextScoring(labels, /*store_token_lengths=*/false));
+  if (responses.GetScores().size() != num_options) {
+    return absl::InternalError(absl::StrCat("RunTextScoring returned ",
+                                            responses.GetScores().size(),
+                                            " scores, expected ", num_options,
+                                            "."));
+  }
+  // `RunTextScoring` returns the log-likelihood (<= 0) of each target text,
+  // computed at temperature 1.
+  std::vector<double> label_log_probs;
+  label_log_probs.reserve(num_options);
+  for (float score : responses.GetScores()) {
+    label_log_probs.push_back(static_cast<double>(score));
   }
   return label_log_probs;
 }

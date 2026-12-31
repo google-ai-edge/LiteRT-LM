@@ -194,6 +194,8 @@ class ScriptedScoringFakeEngine : public Engine {
   // Number of sessions created with `CreateSession` (clones not included).
   int sessions_created() const { return next_session_id_; }
   int clones_created() const { return clones_created_; }
+  // Number of `RunTextScoring` calls received across all sessions.
+  int scoring_calls() const { return scoring_calls_; }
   // Number of `RunTextScoring` calls on sessions that are not clones.
   int scorings_on_original_sessions() const {
     return scorings_on_original_sessions_;
@@ -337,14 +339,19 @@ class ScriptedScoringFakeEngine : public Engine {
       return clone;
     }
 
-    // Returns `log P(target | prompt)` for a single-token `target`, and
-    // appends the target token like the real `RunTextScoring`.
+    // Returns `log P(target | prompt)` for one or more single-token `target`s
+    // from one decode step, matching `SessionInterface::RunTextScoring`.
     absl::StatusOr<Responses> RunTextScoring(
         const std::vector<absl::string_view>& target_text,
         bool store_token_lengths) override {
-      if (target_text.size() != 1) {
-        return absl::InvalidArgumentError("Target text size should be 1.");
+      if (target_text.empty()) {
+        return absl::InvalidArgumentError("Target text must not be empty.");
       }
+      if (target_text.size() > 1 && config_.GetNumOutputCandidates() != 1) {
+        return absl::InvalidArgumentError(
+            "Multi-target scoring requires num_output_candidates == 1.");
+      }
+      ++parent_.scoring_calls_;
       if (!is_clone_) {
         ++parent_.scorings_on_original_sessions_;
       }
@@ -358,12 +365,6 @@ class ScriptedScoringFakeEngine : public Engine {
       }
       const std::vector<float>& logits =
           parent_.prompt_logits_[parent_.prompt_index_];
-      ABSL_ASSIGN_OR_RETURN(std::vector<int> ids,
-                            parent_.tokenizer_->TextToTokenIds(target_text[0]));
-      if (ids.size() != 1 || ids[0] < 0 ||
-          static_cast<size_t>(ids[0]) >= logits.size()) {
-        return absl::InvalidArgumentError("Expected one in-vocab token.");
-      }
       double max_logit = -std::numeric_limits<double>::infinity();
       for (float v : logits) {
         max_logit = std::max(max_logit, static_cast<double>(v));
@@ -373,10 +374,22 @@ class ScriptedScoringFakeEngine : public Engine {
         sum_exp += std::exp(static_cast<double>(v) - max_logit);
       }
       const double log_z = max_logit + std::log(sum_exp);
-      tokens_.push_back(ids[0]);
-      return Responses(
-          TaskState::kDone, /*response_texts=*/{},
-          std::vector<float>{static_cast<float>(logits[ids[0]] - log_z)});
+      std::vector<float> scores;
+      scores.reserve(target_text.size());
+      for (absl::string_view target : target_text) {
+        ABSL_ASSIGN_OR_RETURN(std::vector<int> ids,
+                              parent_.tokenizer_->TextToTokenIds(target));
+        if (ids.size() != 1 || ids[0] < 0 ||
+            static_cast<size_t>(ids[0]) >= logits.size()) {
+          return absl::InvalidArgumentError("Expected one in-vocab token.");
+        }
+        scores.push_back(static_cast<float>(logits[ids[0]] - log_z));
+      }
+      // Real single-token RunTextScoring consumes the pending token (mutating
+      // the session step) without decoding any specific candidate into KV.
+      tokens_.push_back(-1);
+      return Responses(TaskState::kDone, /*response_texts=*/{},
+                       std::move(scores));
     }
 
    private:
@@ -396,6 +409,7 @@ class ScriptedScoringFakeEngine : public Engine {
   TaskState prefill_task_state_ = TaskState::kDone;
   int next_session_id_ = 0;
   int clones_created_ = 0;
+  int scoring_calls_ = 0;
   int scorings_on_original_sessions_ = 0;
   int prompt_index_ = -1;
   std::vector<int> last_scored_prompt_;
@@ -667,10 +681,11 @@ TEST(LlmDecisionEngineTest,
   EXPECT_EQ(fake_engine->prefill_records()[2].start_step, prefix_len);
   EXPECT_EQ(fake_engine->prefill_records()[3].start_step, prefix_len);
 
-  // Each label is scored once, on a clone; the prefilled session itself is
-  // never scored.
+  // All labels for each branch are scored in one batched call on one clone;
+  // the prefilled session itself is never scored.
   EXPECT_EQ(fake_engine->scorings_on_original_sessions(), 0);
-  EXPECT_EQ(fake_engine->clones_created(), 2 + 3 + 3);
+  EXPECT_EQ(fake_engine->clones_created(), 3);
+  EXPECT_EQ(fake_engine->scoring_calls(), 3);
 }
 
 TEST(LlmDecisionEngineTest, NoulWithDescriptionsAndVerbalScoreLevels) {
@@ -857,6 +872,8 @@ TEST(LlmDecisionEngineTest, VocabularyRangeAndUnmappedLetterErrors) {
       engine2->Decide({.input = MakeTextContents({"Hi"}), .questions = q}),
       StatusIs(absl::StatusCode::kFailedPrecondition,
                HasSubstr("Choice label 'B'")));
+  EXPECT_EQ(unmapped_engine->clones_created(), 0);
+  EXPECT_EQ(unmapped_engine->scoring_calls(), 0);
 }
 
 TEST(LlmDecisionEngineTest, RealModelCreateFromSettingsAndSharedEngine) {

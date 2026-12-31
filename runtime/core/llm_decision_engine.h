@@ -55,12 +55,11 @@ struct LlmDecisionModelConfig;
 //      is rewound to it with `RewindToStep` before each branch. Other models,
 //      and Gemma 4 sessions that cannot be rewound, use a fresh session per
 //      branch.
-//   3. Each label is scored as `log P(label | branch prompt)` with
-//      `RunTextScoring` on a `Clone()` of the prefilled session, the same way
-//      `Conversation::RunTextScoring` scores text without changing the
-//      conversation. This costs one decode step per label. The label text
-//      is `" A"` after the assistant prefix (`"Answer:"`), or `"A"` if there is
-//      no prefix.
+//   3. All labels for a branch are scored as `log P(label | branch prompt)`
+//      from one decode step using multi-target `RunTextScoring` on a single
+//      `Clone()` of the prefilled session, keeping the prefilled session
+//      unchanged. The label text is `" A"` after the assistant prefix
+//      (`"Answer:"`), or `"A"` if there is no prefix.
 //   4. A temperature-scaled softmax over the labels gives the option
 //      probabilities, the typed answer and its `confidence`. The temperature
 //      is `DecisionRequest::temperature` if set, else calibrated per model.
