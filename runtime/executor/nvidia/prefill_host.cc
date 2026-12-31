@@ -53,6 +53,13 @@ bool IsOn(const char* name) {
          absl::string_view(value) != "0";
 }
 
+// Whether the environment variable `name` is not set, or has a value other
+// than 0.
+bool IsNotOff(const char* name) {
+  const char* value = std::getenv(name);
+  return value == nullptr || absl::string_view(value) != "0";
+}
+
 // The tokens of a prefill turn with `inputs`: those of one batch element, as
 // the stock executor prefills them.
 size_t NumTokens(const ExecutorInputs& inputs) {
@@ -80,7 +87,7 @@ size_t NumTokens(const ExecutorInputs& inputs) {
 PrefillHostOptions PrefillHostOptions::FromEnvironment() {
   return PrefillHostOptions{
       .digest = IsOn("LITERT_NVIDIA_PREFILL_DIGEST"),
-      .fast_embeddings = IsOn("LITERT_NVIDIA_FAST_EMBEDDINGS"),
+      .fast_embeddings = IsNotOff("LITERT_NVIDIA_FAST_EMBEDDINGS"),
       .fast_prefill_mask = IsOn("LITERT_NVIDIA_FAST_PREFILL_MASK"),
   };
 }

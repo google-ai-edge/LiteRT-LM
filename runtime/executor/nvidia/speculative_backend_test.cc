@@ -171,9 +171,27 @@ SpeculativeBackendRequest NvidiaRequest() {
                                    .has_nvidia_dispatch_library = true};
 }
 
+// Sets the variable of the fast embeddings, or removes it for null.
+void SetFastEmbeddingsVariable(const char* value) {
+  constexpr char kName[] = "LITERT_NVIDIA_FAST_EMBEDDINGS";
+#if defined(_WIN32)
+  ABSL_CHECK_EQ(_putenv_s(kName, value == nullptr ? "" : value), 0);
+#else
+  if (value == nullptr) {
+    ABSL_CHECK_EQ(unsetenv(kName), 0);
+  } else {
+    ABSL_CHECK_EQ(setenv(kName, value, /*overwrite=*/1), 0);
+  }
+#endif
+}
+
 class SpeculativeBackendTest : public ::testing::Test {
  protected:
   void SetUp() override {
+    // The fast embeddings are on unless their variable is 0, and a run on the
+    // route without a drafter then gets the prefill host executor. With them
+    // off, these tests see which runs the drafters take.
+    SetFastEmbeddingsVariable("0");
     ASSERT_FALSE(Registry().IsRegistered(Backend::NPU));
     ASSERT_FALSE(Registry().IsRegistered(Backend::CPU));
   }
@@ -184,6 +202,7 @@ class SpeculativeBackendTest : public ::testing::Test {
                                          /*resources=*/nullptr, /*kinds=*/{});
     EXPECT_FALSE(Registry().IsRegistered(Backend::NPU));
     EXPECT_FALSE(Registry().IsRegistered(Backend::CPU));
+    SetFastEmbeddingsVariable(nullptr);
   }
 
   static ExecutorBackendRegistry& Registry() {

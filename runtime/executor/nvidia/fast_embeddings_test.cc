@@ -1243,13 +1243,13 @@ TEST_F(FastEmbeddingsTest, TheDigestOfARunIsThatOfARunWithoutIt) {
                          TestModelResources::Create(std::move(models)));
     const ScopedEnvironmentVariable digest(kDigestVariable, "1");
     ToolRun stock;
-    RunAsTheTool(*resources, with_drafter, prompt, stock);
+    {
+      const ScopedEnvironmentVariable variable(kFastVariable, "0");
+      RunAsTheTool(*resources, with_drafter, prompt, stock);
+    }
     ASSERT_FALSE(HasFatalFailure());
     ToolRun fast;
-    {
-      const ScopedEnvironmentVariable variable(kFastVariable, "1");
-      RunAsTheTool(*resources, with_drafter, prompt, fast);
-    }
+    RunAsTheTool(*resources, with_drafter, prompt, fast);
     ASSERT_FALSE(HasFatalFailure());
 
     EXPECT_THAT(stock.fast_lines, IsEmpty());
@@ -1285,22 +1285,28 @@ TEST_F(FastEmbeddingsTest, TheDigestOfARunIsThatOfARunWithoutIt) {
   }
 }
 
-TEST_F(FastEmbeddingsTest, TheVariableAloneRegistersTheExecutor) {
+TEST_F(FastEmbeddingsTest, AreOnAndRegisterTheExecutorUnlessTheVariableIsZero) {
   ASSERT_OK_AND_ASSIGN(auto resources,
                        TestModelResources::Create(FastModels()));
   const SpeculativeBackendRequest request{.backend = Backend::CPU,
                                           .test_on_cpu = true};
-  EXPECT_FALSE(UpdatePrefillHostBackendRegistration(request));
-  for (const char* value : {"", "0"}) {
-    const ScopedEnvironmentVariable variable(kFastVariable, value);
+  {
+    const ScopedEnvironmentVariable variable(kFastVariable, "0");
+    EXPECT_FALSE(PrefillHostOptions::FromEnvironment().fast_embeddings);
+    EXPECT_FALSE(PrefillHostOptions::FromEnvironment().Any());
     EXPECT_FALSE(UpdatePrefillHostBackendRegistration(request));
   }
-  const ScopedEnvironmentVariable variable(kFastVariable, "1");
-  ToolRun fast;
-  RunAsTheTool(*resources, /*with_drafter=*/false, FakePrompt(9), fast);
-  ASSERT_FALSE(HasFatalFailure());
-  EXPECT_THAT(fast.fast_lines, SizeIs(2));
-  EXPECT_THAT(fast.digest_lines, IsEmpty());
+  for (const char* value : {static_cast<const char*>(nullptr), "", "1"}) {
+    SCOPED_TRACE(value == nullptr ? std::string("unset")
+                                  : absl::StrCat("'", value, "'"));
+    const ScopedEnvironmentVariable variable(kFastVariable, value);
+    EXPECT_TRUE(PrefillHostOptions::FromEnvironment().fast_embeddings);
+    ToolRun fast;
+    RunAsTheTool(*resources, /*with_drafter=*/false, FakePrompt(9), fast);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_THAT(fast.fast_lines, SizeIs(2));
+    EXPECT_THAT(fast.digest_lines, IsEmpty());
+  }
 }
 
 }  // namespace

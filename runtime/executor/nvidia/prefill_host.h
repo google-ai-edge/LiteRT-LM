@@ -40,7 +40,8 @@
 // `ExecutorInternals`.
 namespace litert::lm::nvidia {
 
-// What the environment asks for. Each variable is on with any value but 0.
+// What the environment asks for. LITERT_NVIDIA_FAST_EMBEDDINGS is on unless
+// its value is 0. Each other variable is on with any value but 0.
 struct PrefillHostOptions {
   // LITERT_NVIDIA_PREFILL_DIGEST: log a digest of the inputs that the host
   // computes for every prefill turn (see `PrefillDigest`).
@@ -48,7 +49,8 @@ struct PrefillHostOptions {
 
   // LITERT_NVIDIA_FAST_EMBEDDINGS: compute the embeddings of the tokens with
   // an embedder program in place of the embedders' graphs (see
-  // fast_embeddings.h).
+  // fast_embeddings.h). `FromEnvironment()` turns it on unless the variable
+  // is 0.
   bool fast_embeddings = false;
 
   // LITERT_NVIDIA_FAST_PREFILL_MASK: fill the attention mask of a prefill
@@ -97,6 +99,15 @@ class PrefillHost {
   // The call finds the stock executor as without this object. The executor
   // that holds the stock executor runs every such call through this.
   absl::Status RunWithStockMasks(absl::FunctionRef<absl::Status()> call);
+
+  // Whether `OnGraphRunStart()` has anything to do: for the digest and for
+  // the masks. The fast embeddings alone need no look at a model run. The
+  // executor that holds the stock executor sets the stock executor's pre-run
+  // callback only then, because the stock executor may take a slower way to
+  // bind a run while a callback is set.
+  bool SeesGraphRuns() const {
+    return options_.digest || fast_mask_ != nullptr;
+  }
 
   // What fills the masks of the prefill signatures, or null.
   const FastPrefillMask* fast_prefill_mask_for_testing() const {

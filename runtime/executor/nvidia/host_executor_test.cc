@@ -101,10 +101,33 @@ class PrefillHostExecutorTest : public ::testing::Test {
         /*test_on_cpu=*/true);
   }
 
+  // The fast embeddings are on unless their variable is 0, and a run on the
+  // route then gets the executor. With them off, these tests see what the
+  // other options ask for.
+  const ScopedEnvironmentVariable fast_embeddings_off_{
+      "LITERT_NVIDIA_FAST_EMBEDDINGS", "0"};
   std::unique_ptr<FakeStatefulModelResources> resources_;
 };
 
 // When the executor is registered.
+
+TEST_F(PrefillHostExecutorTest, IsRegisteredUnlessTheFastEmbeddingsAreOff) {
+  RegisterAsTheTool(SpeculativeDecodingMode::kOff);
+  EXPECT_FALSE(Registry().IsRegistered(Backend::CPU));
+  for (const char* value : {static_cast<const char*>(nullptr), "", "1"}) {
+    SCOPED_TRACE(value == nullptr ? std::string("unset")
+                                  : absl::StrCat("'", value, "'"));
+    const ScopedEnvironmentVariable variable("LITERT_NVIDIA_FAST_EMBEDDINGS",
+                                             value);
+    EXPECT_TRUE(PrefillHostOptions::FromEnvironment().fast_embeddings);
+    RegisterAsTheTool(SpeculativeDecodingMode::kOff);
+    ASSERT_TRUE(Registry().IsRegistered(Backend::CPU));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<LlmExecutor> executor,
+        Registry().Create(Backend::CPU, FakeBaseSettings(), *resources_));
+    EXPECT_NE(dynamic_cast<PrefillHostExecutor*>(executor.get()), nullptr);
+  }
+}
 
 TEST_F(PrefillHostExecutorTest, IsNotRegisteredWithoutAVariable) {
   LoggedLines log(kHostPrefix);
@@ -351,6 +374,38 @@ TEST_F(PrefillHostExecutorTest, CreatesTheSamplerWhenTheStatisticsAreReset) {
   host->ResetExecutorStats();
   EXPECT_EQ(num_samplers, 1);
   EXPECT_FALSE(host->GetExecutorStats().has_value());
+}
+
+TEST_F(PrefillHostExecutorTest,
+       SetsNoGraphRunCallbackForTheFastEmbeddingsAlone) {
+  // The fast embeddings are what every run on the route has. The stock
+  // executor may bind a run more slowly while a graph run callback is set, so
+  // the executor sets one only for an option that looks at the model runs.
+  for (const bool digest : {false, true}) {
+    SCOPED_TRACE(digest ? "With the digest" : "The fast embeddings alone");
+    LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> stock,
+                         CreateLlmLiteRtCompiledModelExecutor(
+                             FakeBaseSettings(), env, *resources_));
+    auto* base = dynamic_cast<LlmLiteRtCompiledModelExecutorBase*>(stock.get());
+    ASSERT_NE(base, nullptr);
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<PrefillHost> prefill_host,
+        PrefillHost::Create(
+            PrefillHostOptions{.digest = digest, .fast_embeddings = true},
+            *base, *resources_));
+    EXPECT_EQ(prefill_host->SeesGraphRuns(), digest);
+    ASSERT_FALSE(base->HasGraphRunCallbacks());
+    {
+      ASSERT_OK_AND_ASSIGN(
+          std::unique_ptr<PrefillHostExecutor> executor,
+          PrefillHostExecutor::Create(/*owned_env=*/nullptr, std::move(stock),
+                                      std::move(prefill_host)));
+      EXPECT_EQ(base->HasGraphRunCallbacks(), digest);
+      // `base` is alive until the executor is gone.
+      ASSERT_OK(executor->Reset());
+    }
+  }
 }
 
 TEST_F(PrefillHostExecutorTest, NeedsAStockExecutorForAPrefillHost) {

@@ -72,7 +72,7 @@ PrefillHostExecutor::PrefillHostExecutor(
       inner_(std::move(inner)),
       stock_(stock),
       prefill_host_(std::move(prefill_host)) {
-  if (prefill_host_ != nullptr) {
+  if (prefill_host_ != nullptr && prefill_host_->SeesGraphRuns()) {
     stock_->UpdatePreGraphRunCallback(
         [this](absl::string_view signature, int /*current_step*/,
                absl::flat_hash_map<absl::string_view, TensorBuffer>& buffers) {
@@ -82,7 +82,7 @@ PrefillHostExecutor::PrefillHostExecutor(
 }
 
 PrefillHostExecutor::~PrefillHostExecutor() {
-  if (prefill_host_ != nullptr) {
+  if (prefill_host_ != nullptr && prefill_host_->SeesGraphRuns()) {
     stock_->UpdatePreGraphRunCallback(nullptr);
   }
 }

@@ -1440,6 +1440,9 @@ TEST_F(FastPrefillMaskTest, TheDigestsOfARunAreThoseOfARunWithoutIt) {
 }
 
 TEST_F(FastPrefillMaskTest, TheVariableAloneRegistersTheExecutor) {
+  // Without the fast embeddings, which are on unless their variable is 0.
+  const ScopedEnvironmentVariable fast_embeddings_off(
+      "LITERT_NVIDIA_FAST_EMBEDDINGS", "0");
   const SpeculativeBackendRequest request{.backend = Backend::CPU,
                                           .test_on_cpu = true};
   EXPECT_FALSE(UpdatePrefillHostBackendRegistration(request));
