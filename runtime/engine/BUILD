@@ -450,10 +450,6 @@ cc_binary(
         "@platforms//os:android": ["-lEGL", "-lGLESv3"],
         "//conditions:default": [],
     }),
-    local_defines = select({
-        "//build_config:enable_nvidia_speculative": ["LITERT_LM_NVIDIA_SPECULATIVE_BACKEND"],
-        "//conditions:default": [],
-    }),
     deps = [
         ":litert_lm_lib",
         ":shared_flags",
@@ -484,7 +480,7 @@ cc_binary(
         ],
     }) + select({
         "//build_config:enable_nvidia_speculative": [
-            "//runtime/executor/nvidia:speculative_backend",
+            "//runtime/executor/nvidia:speculative_backend_registration",
         ],
         "//conditions:default": [],
     }),
