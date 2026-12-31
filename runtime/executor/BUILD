@@ -2003,6 +2003,47 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "nvidia_vision_frontend_image_preprocessor",
+    srcs = ["nvidia_vision_frontend_image_preprocessor.cc"],
+    hdrs = ["nvidia_vision_frontend_image_preprocessor.h"],
+    deps = [
+        ":nvidia_pixtral_image_preprocess",
+        ":nvidia_radio_image_preprocess",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_layout",
+        "@litert//litert/cc:litert_macros",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "//runtime/components/preprocessor:image_preprocessor",
+        "//runtime/util:convert_tensor_buffer",
+        "//support/util:io_types",
+    ],
+)
+
+cc_test(
+    name = "nvidia_vision_frontend_image_preprocessor_test",
+    srcs = ["nvidia_vision_frontend_image_preprocessor_test.cc"],
+    deps = [
+        ":nvidia_pixtral_image_preprocess",
+        ":nvidia_radio_image_preprocess",
+        ":nvidia_vision_frontend_image_preprocessor",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@litert//litert/cc:litert_ranked_tensor_type",
+        "@litert//litert/test:matchers",
+        "//runtime/components/preprocessor:image_preprocessor",
+        "//runtime/components/preprocessor:image_preprocessor_impl",
+        "//runtime/util:convert_tensor_buffer",
+        "//runtime/util:test_utils",
+        "//support/util:io_types",
+    ],
+)
+
 cc_test(
     name = "nvidia_token_table_support_test",
     srcs = ["nvidia_token_table_support_test.cc"],
