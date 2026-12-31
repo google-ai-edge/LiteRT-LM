@@ -121,6 +121,13 @@ void PrefillHostExecutor::ResetExecutorStats() {
 
 absl::StatusOr<std::unique_ptr<LlmExecutor>> CreatePrefillHostExecutor(
     const LlmExecutorSettings& executor_settings, ModelResources& resources) {
+  return CreatePrefillHostExecutor(executor_settings, resources,
+                                   PrefillHostOptions::FromEnvironment());
+}
+
+absl::StatusOr<std::unique_ptr<LlmExecutor>> CreatePrefillHostExecutor(
+    const LlmExecutorSettings& executor_settings, ModelResources& resources,
+    const PrefillHostOptions& options) {
   // The engine creates the LiteRT environment of the stock executor from its
   // settings. A registered executor gets none, so it creates its own the same
   // way, from engine settings that hold the executor's.
@@ -137,7 +144,6 @@ absl::StatusOr<std::unique_ptr<LlmExecutor>> CreatePrefillHostExecutor(
                         CreateLlmLiteRtCompiledModelExecutor(
                             executor_settings, owned_env->env, resources));
   std::unique_ptr<PrefillHost> prefill_host;
-  const PrefillHostOptions options = PrefillHostOptions::FromEnvironment();
   if (auto* stock = dynamic_cast<LlmLiteRtCompiledModelExecutorBase*>(
           stock_executor.get());
       stock != nullptr && options.Any()) {
@@ -148,8 +154,11 @@ absl::StatusOr<std::unique_ptr<LlmExecutor>> CreatePrefillHostExecutor(
                         PrefillHostExecutor::Create(std::move(owned_env),
                                                     std::move(stock_executor),
                                                     std::move(prefill_host)));
-  ABSL_LOG(INFO) << "NVIDIA prefill host: running the stock executor with the "
-                    "prefill options of the environment.";
+  // A run that asks for nothing is the stock run, and logs what that logs.
+  if (options.Any()) {
+    ABSL_LOG(INFO) << "NVIDIA prefill host: running the stock executor with "
+                      "the prefill options of the environment.";
+  }
   return executor;
 }
 

@@ -24,22 +24,60 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "runtime/components/model_resources.h"
+#include "runtime/executor/executor_backend_registry.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/llm_executor.h"
 #include "runtime/executor/llm_executor_settings.h"
+#include "runtime/executor/nvidia/prefill_host.h"
 #include "runtime/executor/nvidia/speculative_drafter_kind.h"
 #include "runtime/executor/speculative_decoding_mode.h"
 
 // Speculative decoding on NVIDIA's backend for models whose drafter the stock
-// executor does not run.
+// executor does not run, and the prefill options of that backend.
 //
 // NVIDIA's backend is LiteRT's generic NPU route (`Backend::NPU` with NVIDIA's
 // dispatch library). The stock executor of that route decodes speculatively
 // with one kind of drafter model, and fails to load a model with a drafter of
-// another kind when speculative decoding is asked for. For such a model, and
-// only for it, a command line tool registers the executor of this package for
-// the backend before it creates the engine:
-// `MaybeRegisterSpeculativeBackend()`. Every other run never sees this package.
+// another kind when speculative decoding is asked for.
+//
+// A binary or a shared library that links `:speculative_backend_registration`
+// registers the creator of this package for `Backend::NPU` when it is loaded:
+// `RegisterSpeculativeBackend()`. The engine has no executor of its own for a
+// backend that a creator is registered for, so the creator creates the
+// executor of every engine on that backend, and decides for each engine, from
+// the settings of its executor and the resources of its model alone, which
+// one: `CreateSpeculativeBackendExecutor()`. A run that is not this package's
+// (another vendor's NPU route, say) gets the stock executor, created as the
+// engine creates it. Nothing is kept from one engine to the next, so engines
+// of different models can be created at the same time on different threads.
+//
+// What turns this package off, or parts of it:
+//
+//   --//build_config:enable_nvidia_speculative_backend=false
+//     At build time: the package is not linked.
+//   LITERT_NVIDIA_SPECULATIVE_BACKEND=0
+//     Read once, when the binary or shared library is loaded: nothing is
+//     registered, and the engine takes its own stock path for every backend.
+//     The only switch that takes the whole package out of a run. Off only if
+//     the value is exactly 0.
+//   The speculative decoding mode of the engine settings
+//     Per engine: without it, or with it off, no drafter is run.
+//   LITERT_NVIDIA_FAST_EMBEDDINGS=0
+//     Per engine: the embeddings come from the stock lookups (see
+//     prefill_host.h, which also has LITERT_NVIDIA_PREFILL_DIGEST and
+//     LITERT_NVIDIA_FAST_PREFILL_MASK, both off unless set).
+//   LITERT_NVIDIA_EXECUTOR_SLOTS
+//     Read once, when the binary or shared library is loaded, on Linux: a
+//     value that asks for continuous batching leaves `Backend::NPU` to the
+//     executor of continuous batching, and nothing is registered here.
+//   LITERT_NVIDIA_MTP_TEST_BACKEND=cpu
+//     Read once. For tests only: the CPU backend is taken in place of the NPU
+//     route (`test_on_cpu`), and the creator is registered for it too.
+//
+// The environment is read when the binary or shared library is loaded and
+// when an engine is created. Changing it while an engine is being created is
+// not supported, and a process on Windows must set the variables before it
+// loads the library.
 namespace litert::lm::nvidia {
 
 // The drafter kinds that the backend runs.
@@ -84,6 +122,105 @@ const SpeculativeDrafterKind* ShouldUseSpeculativeBackend(
 absl::StatusOr<std::unique_ptr<LlmExecutor>> CreateSpeculativeDrafterExecutor(
     const LlmExecutorSettings& executor_settings, ModelResources& resources,
     absl::Span<const SpeculativeDrafterKind> kinds);
+
+// As above, with `host_options` in place of the prefill host options of the
+// environment (see prefill_host.h).
+absl::StatusOr<std::unique_ptr<LlmExecutor>> CreateSpeculativeDrafterExecutor(
+    const LlmExecutorSettings& executor_settings, ModelResources& resources,
+    absl::Span<const SpeculativeDrafterKind> kinds,
+    const PrefillHostOptions& host_options);
+
+// The executor of this package that runs an engine.
+enum class SpeculativeBackendChoice {
+  // Not a run of this package: the stock executor, unchanged.
+  kStockExecutor,
+  // The stock executor with a `PrefillHost` (prefill_host_executor.h).
+  kPrefillHostExecutor,
+  // The executor of a drafter kind (speculative_drafter_executor.h).
+  kSpeculativeDrafterExecutor,
+};
+
+// Whether LITERT_NVIDIA_MTP_TEST_BACKEND asks for the CPU in place of the NPU
+// route. Read once. For tests only.
+bool TestsOnCpuFromEnvironment();
+
+// The traits that the creator is registered with: those of the stock NPU and
+// CPU routes, so that the engine and its sessions are configured as without
+// the registration. The executor samples itself, on the CPU by default, and
+// takes none of the common options of custom backends.
+BackendTraits SpeculativeBackendTraits();
+
+// Whether `request` is on the route of this package: the NPU route with
+// NVIDIA's dispatch library, or the CPU with `test_on_cpu`.
+bool OnSpeculativeBackendRoute(const SpeculativeBackendRequest& request);
+
+// What a run asks for, from the settings of its executor: the backend, the
+// effective speculative decoding mode, and for the NPU route whether the
+// directory that LiteRT loads its dispatch library from (the one that the
+// settings name, else the directory of the model file) holds NVIDIA's. Looks
+// at no more than the names of two files, and never at the model.
+SpeculativeBackendRequest SpeculativeBackendRequestOf(
+    const LlmExecutorSettings& settings, bool test_on_cpu);
+
+// Which executor runs the model of `resources` for `request` with the prefill
+// host options `host_options`. In this order:
+//   - a run that is not on the route of this package: the stock executor;
+//   - speculative decoding is asked for and the model has a drafter model
+//     that one of `kinds` matches: the executor of the first such kind;
+//   - `host_options` ask for anything: the prefill host executor;
+//   - otherwise the stock executor.
+// Looks at `resources` only for a run on the route that asks for speculative
+// decoding.
+SpeculativeBackendChoice ChooseSpeculativeBackendExecutor(
+    const SpeculativeBackendRequest& request,
+    const PrefillHostOptions& host_options, ModelResources& resources,
+    absl::Span<const SpeculativeDrafterKind> kinds);
+
+// The creator that `RegisterSpeculativeBackend()` registers: decides for the
+// engine that is being created (see `ChooseSpeculativeBackendExecutor()`),
+// with the built-in drafter kinds and what the environment asks for, and
+// creates its executor. The stock executor is created as the engine creates
+// it for a backend that no executor is registered for, in a LiteRT
+// environment of its own, behind a `PrefillHostExecutor` that only forwards,
+// and logs nothing of this package.
+//
+// Uses nothing but its arguments and the environment: thread-safe, and
+// engines created at the same time share nothing. `resources` must outlive
+// the executor.
+absl::StatusOr<std::unique_ptr<LlmExecutor>> CreateSpeculativeBackendExecutor(
+    const LlmExecutorSettings& settings, ModelResources& resources);
+
+// As above, with what the creator reads from the process given: `kinds` in
+// place of the built-in drafter kinds, `test_on_cpu` in place of
+// LITERT_NVIDIA_MTP_TEST_BACKEND, and `host_options` in place of the prefill
+// host options of the environment. For tests.
+absl::StatusOr<std::unique_ptr<LlmExecutor>> CreateSpeculativeBackendExecutor(
+    const LlmExecutorSettings& settings, ModelResources& resources,
+    absl::Span<const SpeculativeDrafterKind> kinds, bool test_on_cpu,
+    const PrefillHostOptions& host_options);
+
+// Whether `value`, the value of LITERT_NVIDIA_EXECUTOR_SLOTS (null if it is
+// not set), asks for continuous batching: it has a character other than '0'.
+// These are the values for which the executor of continuous batching
+// registers itself for `Backend::NPU` (a number of slots, or an invalid value
+// whose error it reports at the creation of an engine). Unset, empty and
+// zeros do not.
+bool ExecutorSlotsAskForContinuousBatching(const char* value);
+
+// Registers the creator for `Backend::NPU` (and for the CPU, with
+// LITERT_NVIDIA_MTP_TEST_BACKEND=cpu), unless
+//   - LITERT_NVIDIA_SPECULATIVE_BACKEND is 0, or
+//   - on Linux, LITERT_NVIDIA_EXECUTOR_SLOTS asks for continuous batching,
+// which both leave the registry alone. Never replaces the executor that is
+// registered for a backend: that backend is left to it, with a warning.
+// Returns whether this call registered the creator for `Backend::NPU`.
+//
+// `:speculative_backend_registration` calls it once, when the binary or the
+// shared library is loaded, so it does no more than read the environment and
+// add to the registry: no file is looked at, no library loaded, and nothing
+// is logged unless a backend is taken. Tests that removed the registration
+// (speculative_backend_testing.h) call it again.
+bool RegisterSpeculativeBackend();
 
 // Registers the backend's executor with `ExecutorBackendRegistry`, for the
 // backend named `backend`, if the run asks for speculative decoding of a model

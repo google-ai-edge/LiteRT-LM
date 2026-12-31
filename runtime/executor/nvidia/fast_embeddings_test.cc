@@ -1706,6 +1706,88 @@ TEST_F(FastEmbeddingsTest, ComputesATextTableOfInt8ValuesWithAScalePerRow) {
   }
 }
 
+// The creator that a binary registers when it is loaded, for a model whose
+// embedders the probe refuses: the run is the stock run, and says so once for
+// each embedder.
+TEST_F(FastEmbeddingsTest, TheCreatorKeepsTheStockLookupsThatTheProbeRefuses) {
+  ASSERT_OK_AND_ASSIGN(auto resources,
+                       TestModelResources::Create(FastModels()));
+  const std::vector<int> prompt = FakePrompt(20);
+  const std::vector<SpeculativeDrafterKind> kinds =
+      BuiltinSpeculativeDrafterKinds();
+  const auto generate = [&](LlmExecutor& executor, std::vector<int>& tokens) {
+    ASSERT_OK(StartGreedyContext(executor));
+    ASSERT_OK(PrefillTokens(executor, prompt));
+    ASSERT_OK_AND_ASSIGN(tokens, DecodeTokens(executor, 12));
+  };
+  // The tokens of the executor that the creator creates for a run on the CPU
+  // test route with the fast embeddings on.
+  const auto generate_with_the_creator = [&](std::vector<int>& tokens) {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<LlmExecutor> executor,
+        CreateSpeculativeBackendExecutor(
+            FakeBaseSettings(), *resources, kinds, /*test_on_cpu=*/true,
+            PrefillHostOptions{.fast_embeddings = true}));
+    ASSERT_NE(dynamic_cast<PrefillHostExecutor*>(executor.get()), nullptr);
+    generate(*executor, tokens);
+  };
+
+  // The tokens of the stock executor.
+  std::vector<int> stock;
+  {
+    LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> executor,
+                         CreateLlmLiteRtCompiledModelExecutor(
+                             FakeBaseSettings(), env, *resources));
+    ASSERT_NO_FATAL_FAILURE(generate(*executor, stock));
+  }
+
+  // The kernels change one bit of what they compute for the windows that end
+  // in the token 1, the second window of both probes.
+  std::vector<int> refused;
+  {
+    LoggedEntries log(kFastPrefix);
+    SetFastEmbeddingsFaultForTesting(1);
+    generate_with_the_creator(refused);
+    SetFastEmbeddingsFaultForTesting(std::nullopt);
+    ASSERT_FALSE(HasFatalFailure());
+    // One warning for each embedder, of one line, and no line that says that
+    // the program computes it.
+    EXPECT_THAT(log.lines(absl::LogSeverity::kInfo), IsEmpty());
+    EXPECT_THAT(log.lines(absl::LogSeverity::kWarning), SizeIs(2));
+    EXPECT_THAT(log.all_lines(), SizeIs(2));
+    for (const absl::string_view embedder : {"text", "per-layer"}) {
+      EXPECT_THAT(
+          log.lines(absl::LogSeverity::kWarning),
+          testing::Contains(testing::AllOf(
+              testing::StartsWith(absl::StrCat(
+                  "NVIDIA fast embeddings: the ", embedder,
+                  " embedder keeps the stock lookup: the probe found another "
+                  "embedding for window ")),
+              Not(HasSubstr("\n")), Not(HasSubstr("\r")))));
+    }
+    EXPECT_THAT(
+        log.all_lines(),
+        testing::Each(Not(HasSubstr("is computed by the embedder program"))));
+  }
+  EXPECT_EQ(refused, stock);
+
+  // Without the fault the same creation computes both embedders with the
+  // program, and gives the same tokens.
+  std::vector<int> fast;
+  {
+    LoggedEntries log(kFastPrefix);
+    ASSERT_NO_FATAL_FAILURE(generate_with_the_creator(fast));
+    EXPECT_THAT(log.lines(absl::LogSeverity::kWarning), IsEmpty());
+    EXPECT_THAT(
+        log.lines(absl::LogSeverity::kInfo),
+        ElementsAre(HasSubstr("the text embedder is computed by the embedder "
+                              "program"),
+                    HasSubstr("the per-layer embedder is computed by the "
+                              "embedder program")));
+  }
+  EXPECT_EQ(fast, stock);
+}
 // The run of the command line tool on the CPU test route: the executor that
 // the registration creates, for the variables of the environment.
 struct ToolRun {

@@ -215,6 +215,14 @@ class PrefillHostExecutor : public LlmExecutor {
 absl::StatusOr<std::unique_ptr<LlmExecutor>> CreatePrefillHostExecutor(
     const LlmExecutorSettings& executor_settings, ModelResources& resources);
 
+// As above, with `options` in place of those of the environment. With options
+// that ask for nothing, the executor only forwards to the stock executor,
+// which it creates as the engine creates it for a backend that no executor is
+// registered for, and nothing is logged: that is the stock run.
+absl::StatusOr<std::unique_ptr<LlmExecutor>> CreatePrefillHostExecutor(
+    const LlmExecutorSettings& executor_settings, ModelResources& resources,
+    const PrefillHostOptions& options);
+
 }  // namespace litert::lm::nvidia
 
 #endif  // THIRD_PARTY_ODML_LITERT_LM_RUNTIME_EXECUTOR_NVIDIA_PREFILL_HOST_EXECUTOR_H_

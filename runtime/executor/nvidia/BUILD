@@ -614,6 +614,238 @@ cc_library(
     }),
 )
 
+# Registers the executors of this package when the binary or the shared library
+# that depends on it is loaded. The initializer is the only content of the
+# library, and nothing refers to it: `alwayslink` is what keeps it in a binary
+# that is linked without `--whole-archive` (`-legacy_whole_archive`).
+cc_library(
+    name = "speculative_backend_registration",
+    srcs = ["speculative_backend_registration.cc"],
+    visibility = [
+        "//c:__pkg__",
+        "//runtime/engine:__pkg__",
+    ],
+    deps = [":speculative_backend"],
+    alwayslink = True,
+)
+
+# The creator on the fake model families, through the registration of the
+# binary on the CPU test route.
+cc_test(
+    name = "speculative_backend_creator_test",
+    srcs = ["speculative_backend_creator_test.cc"],
+    data = [
+        "//runtime/executor/nvidia/parallel_mtp/testdata:fake_models",
+        "//runtime/executor/nvidia/stateful_mtp/testdata:fake_models",
+    ],
+    env = {"LITERT_NVIDIA_MTP_TEST_BACKEND": "cpu"},
+    tags = [
+        "noandroid",
+        "noios",
+        "nomacos",
+        "nowindows",
+    ],
+    deps = [
+        ":host_test_util",
+        ":prefill_host",
+        ":prefill_host_executor",
+        ":speculative_backend",
+        ":speculative_backend_registration",
+        ":speculative_backend_test_util",
+        ":speculative_drafter_executor",
+        ":speculative_drafter_kind",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_macros",
+        "@litert//litert/test:matchers",
+        "//runtime/components:model_resources",
+        "//runtime/executor:executor_backend_registry",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/executor:executor_stats",
+        "//runtime/executor:llm_executor",
+        "//runtime/executor:llm_executor_settings",
+        "//runtime/executor:llm_litert_compiled_model_executor_factory",
+        "//runtime/executor:speculative_decoding_mode",
+        "//runtime/executor/nvidia/parallel_mtp/testing:fake_model_test_utils",
+        "//runtime/executor/nvidia/stateful_mtp:fake_model_test_utils",
+        "//runtime/util:nvidia_dispatch_library",
+        "//runtime/util:test_utils",
+    ],
+)
+
+# Engines on the CPU test route of a binary with the registration.
+cc_test(
+    name = "speculative_backend_cpu_route_test",
+    srcs = ["speculative_backend_cpu_route_test.cc"],
+    data = [
+        "//runtime/testdata",
+    ],
+    env = {"LITERT_NVIDIA_MTP_TEST_BACKEND": "cpu"},
+    tags = [
+        "noandroid",
+        "noios",
+        "nomacos",
+    ],
+    deps = [
+        ":host_test_util",
+        ":prefill_host_executor",
+        ":speculative_backend",
+        ":speculative_backend_registration",
+        ":speculative_backend_test_util",
+        ":speculative_backend_testing",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "//runtime/components:model_resources",
+        "//runtime/components:sampler_params_util",
+        "//runtime/core:engine_advanced_impl",  # buildcleaner: keep
+        "//runtime/engine:engine_factory",
+        "//runtime/engine:engine_interface",
+        "//runtime/engine:engine_settings",
+        "//runtime/engine:io_types",
+        "//runtime/executor:executor_backend_registry",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/executor:litert_compiled_model_executor_utils",
+        "//runtime/executor:llm_executor",
+        "//runtime/util:test_utils",
+    ],
+)
+
+# The registration of a binary that is loaded with LITERT_NVIDIA_EXECUTOR_SLOTS.
+cc_test(
+    name = "speculative_backend_slots_test",
+    srcs = ["speculative_backend_slots_test.cc"],
+    env = {"LITERT_NVIDIA_EXECUTOR_SLOTS": "4"},
+    tags = [
+        "noandroid",
+        "noios",
+        "nomacos",
+    ],
+    deps = [
+        ":speculative_backend",
+        ":speculative_backend_registration",
+        "@com_google_googletest//:gtest_main",
+        "//runtime/executor:executor_backend_registry",
+        "//runtime/executor:executor_settings_base",
+    ] + select({
+        "@platforms//os:linux": [":continuous_batching_backend"],
+        "//conditions:default": [],
+    }),
+)
+
+# The registration of a binary that is loaded with the package turned off.
+cc_test(
+    name = "speculative_backend_opt_out_test",
+    srcs = ["speculative_backend_opt_out_test.cc"],
+    env = {"LITERT_NVIDIA_SPECULATIVE_BACKEND": "0"},
+    tags = [
+        "noandroid",
+        "noios",
+        "nomacos",
+    ],
+    deps = [
+        ":speculative_backend",
+        ":speculative_backend_registration",
+        "@com_google_googletest//:gtest_main",
+        "//runtime/executor:executor_backend_registry",
+        "//runtime/executor:executor_settings_base",
+    ],
+)
+
+# The registration of a binary that is loaded with nothing in its environment.
+cc_test(
+    name = "speculative_backend_registration_test",
+    srcs = ["speculative_backend_registration_test.cc"],
+    data = [
+        "//runtime/executor/nvidia/stateful_mtp/testdata:fake_models",
+    ],
+    tags = [
+        "noandroid",
+        "noios",
+        "nomacos",
+    ],
+    deps = [
+        ":host_test_util",
+        ":prefill_host",
+        ":prefill_host_executor",
+        ":speculative_backend",
+        ":speculative_backend_registration",
+        ":speculative_backend_test_util",
+        ":speculative_backend_testing",
+        ":speculative_drafter_kind",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "//runtime/components:model_resources",
+        "//runtime/engine:engine_settings",
+        "//runtime/executor:executor_backend_registry",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/executor:llm_executor",
+        "//runtime/executor:llm_executor_settings",
+        "//runtime/executor:llm_litert_compiled_model_executor_factory",
+        "//runtime/executor:speculative_decoding_mode",
+        "//runtime/executor/nvidia/stateful_mtp:fake_model_test_utils",
+        "//runtime/util:litert_util",
+        "//runtime/util:test_utils",
+    ],
+)
+
+# What the tests of the registration and of the creator share.
+cc_library(
+    name = "speculative_backend_test_util",
+    testonly = True,
+    hdrs = ["speculative_backend_test_util.h"],
+    deps = [
+        ":speculative_drafter_kind",
+        "@com_google_googletest//:gtest_for_library",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/log:log_entry",
+        "@com_google_absl//absl/log:log_sink",
+        "@com_google_absl//absl/log:log_sink_registry",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_model",
+        "//runtime/components:model_resources",
+        "//runtime/engine:engine_settings",
+        "//runtime/executor:executor_settings_base",
+        "//runtime/proto:executor_metadata_cc_proto",
+        "//runtime/proto:llm_metadata_cc_proto",
+        "//runtime/proto:token_cc_proto",
+        "//runtime/util:test_utils",
+        "//support/tokenizer",
+    ],
+)
+
+# Removes the registration of :speculative_backend_registration, for tests.
+cc_library(
+    name = "speculative_backend_testing",
+    testonly = True,
+    srcs = ["speculative_backend_testing.cc"],
+    hdrs = ["speculative_backend_testing.h"],
+    deps = [
+        ":speculative_backend",
+        "//runtime/executor:executor_backend_registry",
+        "//runtime/executor:executor_settings_base",
+    ],
+)
+
 cc_test(
     name = "speculative_backend_test",
     srcs = ["speculative_backend_test.cc"],
@@ -632,6 +864,7 @@ cc_test(
     deps = [
         ":scripted_drafter",
         ":speculative_backend",
+        ":speculative_backend_test_util",
         ":speculative_drafter_executor",
         ":speculative_drafter_kind",
         "@com_google_googletest//:gtest_main",

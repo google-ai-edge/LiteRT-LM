@@ -20,7 +20,6 @@
 #include <memory>
 #include <numeric>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -50,6 +49,7 @@
 #include "runtime/executor/llm_litert_compiled_model_executor_factory.h"
 #include "runtime/executor/nvidia/parallel_mtp/testing/fake_model_test_utils.h"
 #include "runtime/executor/nvidia/scripted_drafter.h"
+#include "runtime/executor/nvidia/speculative_backend_test_util.h"
 #include "runtime/executor/nvidia/speculative_drafter_executor.h"
 #include "runtime/executor/nvidia/speculative_drafter_kind.h"
 #include "runtime/executor/nvidia/stateful_mtp/fake_model_test_utils.h"
@@ -67,7 +67,6 @@ namespace {
 
 using ::testing::IsEmpty;
 using ::testing::Not;
-using ::testing::Return;
 using ::testing::SizeIs;
 using ::testing::UnorderedElementsAre;
 using ::testing::status::StatusIs;
@@ -137,20 +136,6 @@ class FakeLmModelResources : public ModelResources {
 
   Model model_;
   const bool has_drafter_;
-};
-
-class MockTokenizer : public Tokenizer {
- public:
-  MOCK_METHOD(absl::StatusOr<std::string>, TokenIdsToText,
-              (absl::Span<const int> token_ids, bool skip_special_tokens),
-              (override));
-  MOCK_METHOD(absl::StatusOr<std::vector<int>>, TextToTokenIds,
-              (absl::string_view text), (const, override));
-  MOCK_METHOD(absl::StatusOr<int>, TokenToId, (absl::string_view token),
-              (override));
-  MOCK_METHOD(support::TokenizerType, GetTokenizerType, (), (const, override));
-  MOCK_METHOD(std::vector<std::string>, GetTokens, (), (const, override));
-  MOCK_METHOD(int, GetVocabSize, (), (const, override));
 };
 
 // A drafter kind that matches every model, or none, and creates no drafter.
@@ -549,34 +534,6 @@ TEST_F(SpeculativeBackendTest, LeavesWhatItCannotInspectToTheStockExecutor) {
 
 // The engine and its sessions are configured the same with the registration
 // as without it.
-
-// The engine settings and the session configuration of a default engine on
-// `backend`, as text.
-std::string DefaultEngineAndSessionSettings(Backend backend) {
-  auto model_assets = ModelAssets::Create("model_path");
-  ABSL_CHECK_OK(model_assets);
-  auto engine_settings = EngineSettings::CreateDefault(*model_assets, backend);
-  ABSL_CHECK_OK(engine_settings);
-  MockTokenizer tokenizer;
-  EXPECT_CALL(tokenizer, TokenIdsToText).WillRepeatedly(Return("fake_text"));
-  EXPECT_CALL(tokenizer, TokenToId).WillRepeatedly(Return(1));
-  EXPECT_CALL(tokenizer, TextToTokenIds)
-      .WillRepeatedly(Return(std::vector<int>{1}));
-  // Metadata with what a session needs and without sampler parameters, so
-  // that the engine picks the defaults of the backend.
-  proto::LlmMetadata metadata;
-  metadata.mutable_start_token()->mutable_token_ids()->add_ids(2);
-  metadata.mutable_stop_tokens()->Add()->set_token_str("<eos>");
-  EXPECT_OK(engine_settings->MaybeUpdateAndValidate(&tokenizer, &metadata));
-  SessionConfig session_config = SessionConfig::CreateDefault();
-  EXPECT_OK(session_config.MaybeUpdateAndValidate(*engine_settings));
-  std::ostringstream text;
-  text << *engine_settings << "\n--- session ---\n"
-       << session_config << "\nsampler backend: "
-       << static_cast<int>(session_config.GetSamplerBackend())
-       << "\nexternal sampler: " << session_config.UseExternalSampler();
-  return text.str();
-}
 
 TEST_F(SpeculativeBackendTest, TheRegistrationChangesNoSettings) {
   for (const Backend backend : {Backend::NPU, Backend::CPU}) {

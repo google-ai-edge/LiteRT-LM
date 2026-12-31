@@ -70,15 +70,6 @@ std::optional<Backend>& RegisteredBackend() {
   return *backend;
 }
 
-// Whether LITERT_NVIDIA_MTP_TEST_BACKEND asks for the CPU. Read once.
-bool TestOnCpu() {
-  static const bool test_on_cpu = [] {
-    const char* value = std::getenv("LITERT_NVIDIA_MTP_TEST_BACKEND");
-    return value != nullptr && absl::EqualsIgnoreCase(value, "cpu");
-  }();
-  return test_on_cpu;
-}
-
 bool SpeculationRequested(const SpeculativeBackendRequest& request) {
   if (request.mode.has_value()) {
     return *request.mode != SpeculativeDecodingMode::kOff;
@@ -86,14 +77,10 @@ bool SpeculationRequested(const SpeculativeBackendRequest& request) {
   return request.deprecated_enable;
 }
 
-// The traits of the stock NPU and CPU routes, so that the engine and its
-// sessions are configured as without the registration: the executor samples
-// itself, on the CPU by default, and takes none of the common options of
-// custom backends.
-BackendTraits StockRouteTraits() {
-  return BackendTraits{.use_external_sampler = false,
-                       .default_sampler_backend = Backend::CPU,
-                       .accepted_common_options = {}};
+// Whether `value`, the value of an environment variable or null, is exactly
+// "0".
+bool IsZero(const char* value) {
+  return value != nullptr && value[0] == '0' && value[1] == '\0';
 }
 
 // The directory that LiteRT loads its dispatch library from for the executor
@@ -159,7 +146,48 @@ bool RegisterForDrafter(const SpeculativeBackendRequest& request,
   return registered;
 }
 
+// Registers the creator for `backend` unless an executor is registered for
+// it, which is left there. Whether the creator is registered by this call.
+bool TryRegisterCreator(Backend backend, absl::string_view backend_name) {
+  // The creator of this package: a function, so that the registry holds no
+  // state of the package.
+  absl::StatusOr<std::unique_ptr<LlmExecutor>> (*const creator)(
+      const LlmExecutorSettings&, ModelResources&) =
+      &CreateSpeculativeBackendExecutor;
+  const absl::Status status = ExecutorBackendRegistry::Instance().TryRegister(
+      backend, creator, SpeculativeBackendTraits());
+  if (!status.ok()) {
+    ABSL_LOG(WARNING) << "NVIDIA speculative backend: another executor is "
+                         "registered for "
+                      << backend_name << "; not registered.";
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
+
+bool TestsOnCpuFromEnvironment() {
+  static const bool test_on_cpu = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_MTP_TEST_BACKEND");
+    return value != nullptr && absl::EqualsIgnoreCase(value, "cpu");
+  }();
+  return test_on_cpu;
+}
+
+BackendTraits SpeculativeBackendTraits() {
+  return BackendTraits{.use_external_sampler = false,
+                       .default_sampler_backend = Backend::CPU,
+                       .accepted_common_options = {}};
+}
+
+bool OnSpeculativeBackendRoute(const SpeculativeBackendRequest& request) {
+  const bool on_nvidia_route =
+      request.backend == Backend::NPU && request.has_nvidia_dispatch_library;
+  const bool on_test_route =
+      request.test_on_cpu && request.backend == Backend::CPU;
+  return on_nvidia_route || on_test_route;
+}
 
 std::vector<SpeculativeDrafterKind> BuiltinSpeculativeDrafterKinds() {
   // No drafter model is of both kinds: each kind tells its drafters by what
@@ -170,11 +198,7 @@ std::vector<SpeculativeDrafterKind> BuiltinSpeculativeDrafterKinds() {
 const SpeculativeDrafterKind* ShouldUseSpeculativeBackend(
     const SpeculativeBackendRequest& request, ModelResources& resources,
     absl::Span<const SpeculativeDrafterKind> kinds) {
-  const bool on_nvidia_route =
-      request.backend == Backend::NPU && request.has_nvidia_dispatch_library;
-  const bool on_test_route =
-      request.test_on_cpu && request.backend == Backend::CPU;
-  if (!(on_nvidia_route || on_test_route) || !SpeculationRequested(request) ||
+  if (!OnSpeculativeBackendRoute(request) || !SpeculationRequested(request) ||
       !resources.HasTFLiteModel(proto::LlmMetadata::TF_LITE_MTP_DRAFTER)) {
     return nullptr;
   }
@@ -189,6 +213,15 @@ const SpeculativeDrafterKind* ShouldUseSpeculativeBackend(
 absl::StatusOr<std::unique_ptr<LlmExecutor>> CreateSpeculativeDrafterExecutor(
     const LlmExecutorSettings& executor_settings, ModelResources& resources,
     absl::Span<const SpeculativeDrafterKind> kinds) {
+  return CreateSpeculativeDrafterExecutor(
+      executor_settings, resources, kinds,
+      PrefillHostOptions::FromEnvironment());
+}
+
+absl::StatusOr<std::unique_ptr<LlmExecutor>> CreateSpeculativeDrafterExecutor(
+    const LlmExecutorSettings& executor_settings, ModelResources& resources,
+    absl::Span<const SpeculativeDrafterKind> kinds,
+    const PrefillHostOptions& host_options) {
   const SpeculativeDrafterKind* kind = nullptr;
   for (const SpeculativeDrafterKind& candidate : kinds) {
     if (candidate.matches != nullptr && candidate.matches(resources)) {
@@ -242,7 +275,6 @@ absl::StatusOr<std::unique_ptr<LlmExecutor>> CreateSpeculativeDrafterExecutor(
   // What the environment asks of the stock executor's prefill is applied
   // before the drafter is created with the stock executor's parts.
   std::unique_ptr<PrefillHost> prefill_host;
-  const PrefillHostOptions host_options = PrefillHostOptions::FromEnvironment();
   if (auto* stock = dynamic_cast<LlmLiteRtCompiledModelExecutorBase*>(
           stock_executor.get());
       stock != nullptr && host_options.Any()) {
@@ -267,13 +299,112 @@ absl::StatusOr<std::unique_ptr<LlmExecutor>> CreateSpeculativeDrafterExecutor(
   return executor;
 }
 
+SpeculativeBackendRequest SpeculativeBackendRequestOf(
+    const LlmExecutorSettings& settings, bool test_on_cpu) {
+  SpeculativeBackendRequest request{
+      .backend = settings.GetBackend(),
+      .mode = settings.GetEffectiveSpeculativeDecodingMode(),
+      .test_on_cpu = test_on_cpu};
+  // Only the NPU route is asked whose dispatch library it loads.
+  request.has_nvidia_dispatch_library =
+      request.backend == Backend::NPU &&
+      HasNvidiaDispatchLibrary(DispatchLibraryDir(settings));
+  return request;
+}
+
+SpeculativeBackendChoice ChooseSpeculativeBackendExecutor(
+    const SpeculativeBackendRequest& request,
+    const PrefillHostOptions& host_options, ModelResources& resources,
+    absl::Span<const SpeculativeDrafterKind> kinds) {
+  // The cheap condition first: a run of another backend or of another
+  // vendor's NPU route ends here, without a look at the model.
+  if (!OnSpeculativeBackendRoute(request)) {
+    return SpeculativeBackendChoice::kStockExecutor;
+  }
+  if (ShouldUseSpeculativeBackend(request, resources, kinds) != nullptr) {
+    return SpeculativeBackendChoice::kSpeculativeDrafterExecutor;
+  }
+  // A run that asks for prefill host options gets them with or without a
+  // drafter: the executor of a drafter applies them itself.
+  return host_options.Any() ? SpeculativeBackendChoice::kPrefillHostExecutor
+                            : SpeculativeBackendChoice::kStockExecutor;
+}
+
+absl::StatusOr<std::unique_ptr<LlmExecutor>> CreateSpeculativeBackendExecutor(
+    const LlmExecutorSettings& settings, ModelResources& resources) {
+  // What the creator reads from the process is read here, once per engine,
+  // and kept in locals: nothing is shared between engines.
+  const std::vector<SpeculativeDrafterKind> kinds =
+      BuiltinSpeculativeDrafterKinds();
+  return CreateSpeculativeBackendExecutor(
+      settings, resources, kinds, TestsOnCpuFromEnvironment(),
+      PrefillHostOptions::FromEnvironment());
+}
+
+absl::StatusOr<std::unique_ptr<LlmExecutor>> CreateSpeculativeBackendExecutor(
+    const LlmExecutorSettings& settings, ModelResources& resources,
+    absl::Span<const SpeculativeDrafterKind> kinds, bool test_on_cpu,
+    const PrefillHostOptions& host_options) {
+  const SpeculativeBackendRequest request =
+      SpeculativeBackendRequestOf(settings, test_on_cpu);
+  switch (ChooseSpeculativeBackendExecutor(request, host_options, resources,
+                                           kinds)) {
+    case SpeculativeBackendChoice::kSpeculativeDrafterExecutor:
+      return CreateSpeculativeDrafterExecutor(settings, resources, kinds,
+                                              host_options);
+    case SpeculativeBackendChoice::kPrefillHostExecutor:
+      return CreatePrefillHostExecutor(settings, resources, host_options);
+    case SpeculativeBackendChoice::kStockExecutor:
+      break;
+  }
+  // Not a run of this package. The engine has no executor of its own for a
+  // backend that a creator is registered for, so the stock executor is
+  // created here as the engine creates it, behind an executor that only
+  // forwards.
+  return CreatePrefillHostExecutor(settings, resources, PrefillHostOptions());
+}
+
+bool ExecutorSlotsAskForContinuousBatching(const char* value) {
+  if (value == nullptr) {
+    return false;
+  }
+  for (; *value != '\0'; ++value) {
+    if (*value != '0') {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool RegisterSpeculativeBackend() {
+  // This runs while the binary or the shared library is loaded: it reads the
+  // environment and adds to the registry, and does nothing else.
+  if (IsZero(std::getenv("LITERT_NVIDIA_SPECULATIVE_BACKEND"))) {
+    return false;
+  }
+#if defined(__linux__) && !defined(__ANDROID__)
+  // One owner of the backend, chosen by the variable that both read: the
+  // executor of continuous batching, which is linked on Linux only, registers
+  // itself for exactly these values, whichever of the two is loaded first.
+  if (ExecutorSlotsAskForContinuousBatching(
+          std::getenv("LITERT_NVIDIA_EXECUTOR_SLOTS"))) {
+    return false;
+  }
+#endif  // defined(__linux__) && !defined(__ANDROID__)
+  const bool registered = TryRegisterCreator(Backend::NPU, "NPU");
+  if (TestsOnCpuFromEnvironment()) {
+    TryRegisterCreator(Backend::CPU, "CPU");
+  }
+  return registered;
+}
+
 void MaybeRegisterSpeculativeBackend(
     absl::string_view backend, const std::string& model_path,
     const std::string& dispatch_lib_dir,
     std::optional<SpeculativeDecodingMode> mode, bool deprecated_enable) {
   MaybeRegisterSpeculativeBackendWithKinds(
       backend, model_path, dispatch_lib_dir, mode, deprecated_enable,
-      BuiltinSpeculativeDrafterKinds(), TestOnCpu());
+      BuiltinSpeculativeDrafterKinds(), TestsOnCpuFromEnvironment());
 }
 
 void MaybeRegisterSpeculativeBackendWithKinds(
@@ -344,7 +475,7 @@ bool UpdatePrefillHostBackendRegistration(
          ModelResources& model_resources) {
         return CreatePrefillHostExecutor(executor_settings, model_resources);
       },
-      StockRouteTraits());
+      SpeculativeBackendTraits());
   if (!status.ok()) {
     ABSL_LOG(WARNING) << "NVIDIA prefill host: not registered: " << status;
     return false;
@@ -377,7 +508,7 @@ bool UpdateSpeculativeBackendRegistration(
         return CreateSpeculativeDrafterExecutor(executor_settings,
                                                 model_resources, kinds);
       },
-      StockRouteTraits());
+      SpeculativeBackendTraits());
   if (!status.ok()) {
     ABSL_LOG(WARNING) << "NVIDIA speculative backend: not registered: "
                       << status;
