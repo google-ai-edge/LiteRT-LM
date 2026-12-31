@@ -1,0 +1,4 @@
+<|startoftext|><|im_start|>user
+<|vision_start|><|image|><|vision_end|><|vision_start|><|video|><|vision_end|>Compare the image and the video.<|im_end|>
+<|im_start|>assistant
+<think></think>
