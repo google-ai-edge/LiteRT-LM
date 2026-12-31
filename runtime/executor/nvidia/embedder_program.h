@@ -183,6 +183,12 @@ class EmbedderProgram {
       const litert::Model& embedder,
       const ExternalWeights& external_weights = nullptr);
 
+  // A program that computes the same from the same table, in memory of its
+  // own: for another thread.
+  std::unique_ptr<EmbedderProgram> Clone() const {
+    return std::make_unique<EmbedderProgram>(*this);
+  }
+
   // The token ids that the embedder takes.
   size_t num_tokens() const { return ids_.num_inputs(); }
 

@@ -33,19 +33,20 @@ struct FastEmbeddings {
 // embedders of `resources` with an `EmbedderProgram` (embedder_program.h), in
 // place of the embedders' graphs in the interpreter.
 //
-// The stock executor looks the tokens of a prefill up one by one, with one
-// run of the interpreter each, through a stock `EmbeddingLookupText`. That
-// stays: what changes is the model that the lookup runs. It becomes a model
-// of the embedder's signature with a single custom operator, whose kernel is
-// the program. The loop over the tokens, the padding of a window, the checks
-// and the other kinds of tokens are the stock lookup's as before.
+// The stock executor looks the tokens up through a stock `EmbeddingLookupText`,
+// with one run of the interpreter for each token. The lookup that takes its
+// place is a stock lookup too, over another model: one of the embedder's
+// signature with a single custom operator, whose kernel is the program. The
+// padding of a window, the checks and the other kinds of tokens are the stock
+// lookup's as before. A prefill call does not run that model for each token:
+// the program computes the tokens of the call together, on several threads
+// when the call is long, and the stock lookup gets the last token alone, with
+// which it checks the call and pads the output as before. A lookup of one
+// embedding, which a decode step makes, does not run the model either: the
+// program computes its window directly.
 //
-// An embedder whose integer program has fewer than 16 instructions keeps the
-// stock lookup with one INFO line (no synthetic model, no probe, no WARNING),
-// because the custom-operator dispatch outweighs a small builtin graph.
-//
-// Otherwise, an embedder is left as it is, with one single-line WARNING that
-// says why (and what its probe did),
+// An embedder is left as it is, with one single-line WARNING that says why
+// (and what its probe did),
 //   - if it is not of the structure that the program computes,
 //   - if its table has blocks that split a byte and the bytes of its model
 //     do not say that it is in the newer notation of blocks (see
@@ -56,7 +57,9 @@ struct FastEmbeddings {
 //     bit for bit: those of a sequence of the first token ids, of the ids at
 //     and next to the constants of the embedder's integer operators (where
 //     what they give is most likely to change), and of ids over the rows of
-//     the table. The new lookup must also fail a run when its kernel says so.
+//     the table, each through the model of the operator and without it. A
+//     prefill call of that sequence is compared in the same way. The new
+//     lookup must also fail a run when its kernel says so.
 // When an embedder uses the program, one INFO line says so and what its probe
 // compared.
 // Where the program does not compute a window (a row id outside of the table,
@@ -76,6 +79,10 @@ void SetFastEmbeddingsFaultForTesting(std::optional<int32_t> last_token);
 // For tests: how many windows the kernels have left to the embedders' own
 // graphs since the process started.
 int FastEmbeddingsStockWindowsForTesting();
+
+// For tests: how many times the models of the custom operator have run since
+// the process started.
+int FastEmbeddingsModelRunsForTesting();
 
 }  // namespace litert::lm::nvidia
 

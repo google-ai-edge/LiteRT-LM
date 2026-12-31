@@ -31,6 +31,7 @@
 #include <gtest/gtest.h>
 #include "absl/base/log_severity.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/log/log_entry.h"  // from @com_google_absl
 #include "absl/log/log_sink.h"  // from @com_google_absl
 #include "absl/log/log_sink_registry.h"  // from @com_google_absl
@@ -42,14 +43,18 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/litert_environment_options.h"  // from @litert
 #include "litert/cc/litert_buffer_ref.h"  // from @litert
+#include "litert/cc/litert_element_type.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_environment_options.h"  // from @litert
+#include "litert/cc/litert_layout.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
+#include "litert/cc/litert_model_types.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "litert/cc/options/litert_magic_number_options.h"  // from @litert
 #include "litert/test/matchers.h"  // from @litert
 #include "runtime/components/embedding_lookup/embedding_lookup_manager.h"
+#include "runtime/components/embedding_lookup/embedding_lookup_text.h"
 #include "runtime/components/model_resources.h"
 #include "runtime/executor/executor_backend_registry.h"
 #include "runtime/executor/executor_settings_base.h"
@@ -585,9 +590,10 @@ TEST_F(FastEmbeddingsTest, SaysWhichLookupComputesAnEmbedderAndWhatItProbed) {
             "lookup bit for bit (0 more fail in both): a sequence from its "
             "start of the ids 0 to 3, 2 ids at and next to the constants of "
             "the embedder's integer operators, the middle and the last row of "
-            "its table and 48 pseudo-random ids below its rows. The errors of "
-            "one cancelled run before this line are from its check that the "
-            "program can fail a run.");
+            "its table and 48 pseudo-random ids below its rows. It compared a "
+            "prefill call of 56 tokens of that sequence in the same way. The "
+            "errors of one cancelled run before this line are from its check "
+            "that the program can fail a run.");
   EXPECT_THAT(
       log.lines()[1],
       testing::AllOf(
@@ -810,48 +816,19 @@ TEST_F(FastEmbeddingsTest, FallbackLogsOneSingleLineWarningAndNoInfoLine) {
                                     "embedder program.")));
 }
 
-TEST_F(FastEmbeddingsTest, KeepsTheStockLookupBelowTheInstructionThreshold) {
+TEST_F(FastEmbeddingsTest, ComputesAnEmbedderOfFewInstructionsToo) {
+  // Such an embedder kept its stock lookup while every token of a prefill
+  // call ran the model of the custom operator, which costs more than a graph
+  // of few operators. A prefill call runs that model once now.
   const std::vector<std::vector<int>> turns = {FakePrompt(20)};
-  // 1 and 15 integer instructions stay on stock with one INFO line, no WARNING,
-  // and no probe (even with older_notation=true, showing the threshold skips
-  // before synthetic model creation and probing).
-  for (const int count : {1, 15}) {
+  for (const int count : {1, 15, 16}) {
     SCOPED_TRACE(absl::StrCat("num_instructions=", count));
-    ASSERT_OK_AND_ASSIGN(
-        auto resources,
-        TestModelResources::Create(
-            {.text =
-                 BuildFakeTextEmbedder(/*external=*/false,
-                                       /*external_bytes=*/nullptr,
-                                       /*older_notation=*/count == 1, count),
-             .per_layer = BuildTinyWindowedEmbedder(PerLayerEmbedder())}));
-    const StockRun stock = RunStockExecutor(*resources, /*fast=*/false, turns);
-    LoggedEntries log(kFastPrefix);
-    const StockRun fast = RunStockExecutor(*resources, /*fast=*/true, turns);
-    ASSERT_OK(fast.status);
-    EXPECT_FALSE(fast.fast.text);
-    EXPECT_TRUE(fast.fast.per_layer);
-    ExpectTheSameRun(fast, stock);
-    EXPECT_THAT(log.lines(absl::LogSeverity::kWarning), IsEmpty());
-    EXPECT_THAT(
-        log.lines(absl::LogSeverity::kInfo),
-        ElementsAre(
-            absl::StrCat("NVIDIA fast embeddings: the text embedder keeps the "
-                         "stock lookup (",
-                         count,
-                         " integer instructions, below the threshold of 16)."),
-            HasSubstr("the per-layer embedder is computed by the embedder "
-                      "program.")));
-  }
-  // At 16 integer instructions the program activates.
-  {
-    SCOPED_TRACE("num_instructions=16");
     ASSERT_OK_AND_ASSIGN(
         auto resources,
         TestModelResources::Create(
             {.text = BuildFakeTextEmbedder(/*external=*/false,
                                            /*external_bytes=*/nullptr,
-                                           /*older_notation=*/false, 16),
+                                           /*older_notation=*/false, count),
              .per_layer = BuildTinyWindowedEmbedder(PerLayerEmbedder())}));
     const StockRun stock = RunStockExecutor(*resources, /*fast=*/false, turns);
     LoggedEntries log(kFastPrefix);
@@ -1086,6 +1063,342 @@ TEST_F(FastEmbeddingsTest, GivesTheStockEmbeddingsOfWindowsOfEdgeIds) {
   }
   // Only the two ids after the table were left to an embedder's graph.
   EXPECT_EQ(FastEmbeddingsStockWindowsForTesting(), stock_windows_before + 2);
+}
+
+// The bytes of the output of a prefill call of `lookup` for `tokens` after
+// `preceding`: an output of `capacity` tokens, written from its token
+// `offset` and `extra_offset_bytes` further, whose bytes are all 0x5A before
+// the call. Nothing for a call that fails, with its status in `status`.
+std::optional<std::string> PrefillCall(EmbeddingLookupText& lookup,
+                                       const std::vector<int>& tokens,
+                                       const std::vector<int>& preceding,
+                                       size_t capacity, size_t offset,
+                                       absl::Status& status,
+                                       size_t extra_offset_bytes = 0) {
+  const auto type = lookup.GetOutputBufferType();
+  ABSL_CHECK(type.has_value());
+  const auto dimensions = type->Layout().Dimensions();
+  std::vector<int32_t> call_dimensions(dimensions.begin(), dimensions.end());
+  call_dimensions[1] = static_cast<int32_t>(capacity);
+  const size_t row_bytes = lookup.GetFloatsPerToken() * sizeof(float);
+  auto buffer = TensorBuffer::CreateManagedHostMemory(
+      RankedTensorType(
+          ElementType::Float32,
+          Layout(Dimensions(call_dimensions.begin(), call_dimensions.end()))),
+      capacity * row_bytes);
+  ABSL_CHECK(buffer.HasValue());
+  {
+    auto bytes =
+        TensorBufferScopedLock::Create(*buffer, TensorBuffer::LockMode::kWrite);
+    ABSL_CHECK(bytes.HasValue());
+    std::memset(bytes->second, 0x5A, capacity * row_bytes);
+  }
+  status = lookup.LookupPrefill(
+      tokens, &*buffer, offset * row_bytes + extra_offset_bytes, preceding);
+  if (!status.ok()) {
+    return std::nullopt;
+  }
+  auto bytes =
+      TensorBufferScopedLock::Create(*buffer, TensorBuffer::LockMode::kRead);
+  ABSL_CHECK(bytes.HasValue());
+  return std::string(static_cast<const char*>(bytes->second),
+                     capacity * row_bytes);
+}
+
+TEST_F(FastEmbeddingsTest, AWholePrefillCallIsThatOfTheStockLookup) {
+  ASSERT_OK_AND_ASSIGN(auto resources,
+                       TestModelResources::Create(FastModels()));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> stock_executor,
+                       CreateLlmLiteRtCompiledModelExecutor(FakeBaseSettings(),
+                                                            env, *resources));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> fast_executor,
+                       CreateLlmLiteRtCompiledModelExecutor(FakeBaseSettings(),
+                                                            env, *resources));
+  auto* stock =
+      dynamic_cast<LlmLiteRtCompiledModelExecutorBase*>(stock_executor.get());
+  auto* fast =
+      dynamic_cast<LlmLiteRtCompiledModelExecutorBase*>(fast_executor.get());
+  ASSERT_NE(stock, nullptr);
+  ASSERT_NE(fast, nullptr);
+  const FastEmbeddings replaced = ApplyFastEmbeddings(*fast, *resources);
+  ASSERT_TRUE(replaced.text);
+  ASSERT_TRUE(replaced.per_layer);
+
+  // Ids of the vocabulary, with the padding id and another negative id among
+  // them: a token for which the lookup of single tokens runs no model, and a
+  // part of the windows of the other one.
+  std::vector<int> ids;
+  for (int i = 0; i < 300; ++i) {
+    ids.push_back((3 + 7 * i) % kFakeVocabSize);
+  }
+  ids[1] = -1;
+  ids[40] = -2;
+  ids[298] = -1;
+  for (const bool per_layer : {false, true}) {
+    SCOPED_TRACE(per_layer ? "The per-layer embedder" : "The text embedder");
+    EmbeddingLookupText* stock_lookup =
+        (per_layer ? ExecutorInternals::per_layer_embedding_lookup(*stock)
+                   : ExecutorInternals::embedding_lookup(*stock))
+            ->GetTextEmbeddingLookup();
+    EmbeddingLookupText* fast_lookup =
+        (per_layer ? ExecutorInternals::per_layer_embedding_lookup(*fast)
+                   : ExecutorInternals::embedding_lookup(*fast))
+            ->GetTextEmbeddingLookup();
+    ASSERT_NE(fast_lookup, stock_lookup);
+    // From a call of one token, which is the stock lookup's as before, to
+    // calls that several threads compute.
+    for (const size_t num_tokens : {1, 2, 3, 31, 64, 65, 299, 300}) {
+      for (const size_t offset : {0, 2}) {
+        for (const size_t unused : {0, 3}) {
+          for (const std::vector<int>& preceding :
+               {std::vector<int>{}, std::vector<int>{4},
+                std::vector<int>{9, -1, 4, 2}}) {
+            SCOPED_TRACE(absl::StrCat(num_tokens, " tokens from the token ",
+                                      offset, " of an output with ", unused,
+                                      " more, after ", preceding.size()));
+            const std::vector<int> tokens(ids.begin(),
+                                          ids.begin() + num_tokens);
+            const size_t capacity = offset + num_tokens + unused;
+            absl::Status stock_status;
+            absl::Status fast_status;
+            const std::optional<std::string> expected =
+                PrefillCall(*stock_lookup, tokens, preceding, capacity, offset,
+                            stock_status);
+            const int runs_before = FastEmbeddingsModelRunsForTesting();
+            const std::optional<std::string> actual = PrefillCall(
+                *fast_lookup, tokens, preceding, capacity, offset, fast_status);
+            ASSERT_OK(stock_status);
+            ASSERT_OK(fast_status);
+            EXPECT_TRUE(*actual == *expected);
+            // The model of the custom operator ran for the last token alone,
+            // and not at all for a padding id of the lookup of single tokens.
+            EXPECT_EQ(FastEmbeddingsModelRunsForTesting() - runs_before,
+                      !per_layer && tokens.back() < 0 ? 0 : 1);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(FastEmbeddingsTest, ManyPrefillCallsInARowAreThoseOfTheStockLookup) {
+  ASSERT_OK_AND_ASSIGN(auto resources,
+                       TestModelResources::Create(FastModels()));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> stock_executor,
+                       CreateLlmLiteRtCompiledModelExecutor(FakeBaseSettings(),
+                                                            env, *resources));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> fast_executor,
+                       CreateLlmLiteRtCompiledModelExecutor(FakeBaseSettings(),
+                                                            env, *resources));
+  auto* stock =
+      dynamic_cast<LlmLiteRtCompiledModelExecutorBase*>(stock_executor.get());
+  auto* fast =
+      dynamic_cast<LlmLiteRtCompiledModelExecutorBase*>(fast_executor.get());
+  ASSERT_NE(stock, nullptr);
+  ASSERT_NE(fast, nullptr);
+  const FastEmbeddings replaced = ApplyFastEmbeddings(*fast, *resources);
+  ASSERT_TRUE(replaced.text);
+  ASSERT_TRUE(replaced.per_layer);
+
+  // Calls that several threads compute, one right after the other. A call
+  // does not wait for a thread of the pool that starts late, and such a
+  // thread must leave the calls after its own alone.
+  std::vector<int> tokens;
+  for (int i = 0; i < 300; ++i) {
+    tokens.push_back((5 + 11 * i) % kFakeVocabSize);
+  }
+  for (const bool per_layer : {false, true}) {
+    SCOPED_TRACE(per_layer ? "The per-layer embedder" : "The text embedder");
+    EmbeddingLookupText* stock_lookup =
+        (per_layer ? ExecutorInternals::per_layer_embedding_lookup(*stock)
+                   : ExecutorInternals::embedding_lookup(*stock))
+            ->GetTextEmbeddingLookup();
+    EmbeddingLookupText* fast_lookup =
+        (per_layer ? ExecutorInternals::per_layer_embedding_lookup(*fast)
+                   : ExecutorInternals::embedding_lookup(*fast))
+            ->GetTextEmbeddingLookup();
+    const size_t row_bytes = stock_lookup->GetFloatsPerToken() * sizeof(float);
+    absl::Status stock_status;
+    const std::optional<std::string> expected =
+        PrefillCall(*stock_lookup, tokens, {}, tokens.size(), 0, stock_status);
+    ASSERT_OK(stock_status);
+    for (int call = 0; call < 400; ++call) {
+      // Of two lengths in turns, so that a call has other chunks than the
+      // call before it. The rows of the tokens of the shorter call are those
+      // of the longer one.
+      const size_t num_tokens = call % 2 == 0 ? tokens.size() : 150;
+      absl::Status fast_status;
+      const std::optional<std::string> actual = PrefillCall(
+          *fast_lookup,
+          std::vector<int>(tokens.begin(), tokens.begin() + num_tokens), {},
+          tokens.size(), 0, fast_status);
+      ASSERT_OK(fast_status);
+      ASSERT_EQ(actual->compare(0, num_tokens * row_bytes, *expected, 0,
+                                num_tokens * row_bytes),
+                0)
+          << "The call " << call;
+    }
+  }
+}
+
+TEST_F(FastEmbeddingsTest,
+       ALookupOfOneEmbeddingIsTheStockLookupsWithoutAModelRun) {
+  ASSERT_OK_AND_ASSIGN(auto resources,
+                       TestModelResources::Create(FastModels()));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> stock_executor,
+                       CreateLlmLiteRtCompiledModelExecutor(FakeBaseSettings(),
+                                                            env, *resources));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> fast_executor,
+                       CreateLlmLiteRtCompiledModelExecutor(FakeBaseSettings(),
+                                                            env, *resources));
+  auto* stock =
+      dynamic_cast<LlmLiteRtCompiledModelExecutorBase*>(stock_executor.get());
+  auto* fast =
+      dynamic_cast<LlmLiteRtCompiledModelExecutorBase*>(fast_executor.get());
+  ASSERT_NE(stock, nullptr);
+  ASSERT_NE(fast, nullptr);
+  const FastEmbeddings replaced = ApplyFastEmbeddings(*fast, *resources);
+  ASSERT_TRUE(replaced.text);
+  ASSERT_TRUE(replaced.per_layer);
+
+  // What a decode step gives the lookup: the token alone, and the token after
+  // those before it, which are fewer than the window of the per-layer
+  // embedder, as many, or more. The padding id and another negative id are
+  // among them.
+  const std::vector<std::vector<int>> windows = {{5},
+                                                 {0},
+                                                 {kFakeVocabSize - 1},
+                                                 {3, 9},
+                                                 {-1, 4},
+                                                 {4, -1},
+                                                 {9, -1, 4},
+                                                 {-2, 4, 7},
+                                                 {4, 2, 9, 11},
+                                                 {1, 2, 3, 4, 5, 6}};
+  for (const bool per_layer : {false, true}) {
+    SCOPED_TRACE(per_layer ? "The per-layer embedder" : "The text embedder");
+    EmbeddingLookupText* stock_lookup =
+        (per_layer ? ExecutorInternals::per_layer_embedding_lookup(*stock)
+                   : ExecutorInternals::embedding_lookup(*stock))
+            ->GetTextEmbeddingLookup();
+    EmbeddingLookupText* fast_lookup =
+        (per_layer ? ExecutorInternals::per_layer_embedding_lookup(*fast)
+                   : ExecutorInternals::embedding_lookup(*fast))
+            ->GetTextEmbeddingLookup();
+    ASSERT_NE(fast_lookup, stock_lookup);
+    const size_t num_floats = stock_lookup->GetFloatsPerToken();
+    ASSERT_EQ(fast_lookup->GetFloatsPerToken(), num_floats);
+    for (const std::vector<int>& window : windows) {
+      SCOPED_TRACE(absl::StrCat("A window of ", window.size(),
+                                " tokens that ends in ", window.back()));
+      std::vector<float> expected(num_floats, 1.0f);
+      std::vector<float> actual(num_floats, 2.0f);
+      ASSERT_OK(stock_lookup->LookupDecode(window, expected));
+      const int runs_before = FastEmbeddingsModelRunsForTesting();
+      ASSERT_OK(fast_lookup->LookupDecode(window, actual));
+      EXPECT_EQ(FastEmbeddingsModelRunsForTesting(), runs_before);
+      EXPECT_EQ(std::memcmp(actual.data(), expected.data(),
+                            num_floats * sizeof(float)),
+                0);
+    }
+    // A call that is not valid is the stock lookup's, with its error: one
+    // without a token, and one whose output is not of the size of an
+    // embedding.
+    std::vector<float> expected(num_floats);
+    std::vector<float> actual(num_floats);
+    const absl::Status no_token =
+        stock_lookup->LookupDecode(std::vector<int>(), expected);
+    EXPECT_FALSE(no_token.ok());
+    EXPECT_EQ(fast_lookup->LookupDecode(std::vector<int>(), actual), no_token);
+    expected.resize(num_floats + 1);
+    actual.resize(num_floats + 1);
+    const absl::Status another_size =
+        stock_lookup->LookupDecode(windows[0], expected);
+    EXPECT_FALSE(another_size.ok());
+    EXPECT_EQ(fast_lookup->LookupDecode(windows[0], actual), another_size);
+  }
+}
+
+TEST_F(FastEmbeddingsTest, AWholePrefillCallThatFailsIsThatOfTheStockLookup) {
+  ASSERT_OK_AND_ASSIGN(auto resources,
+                       TestModelResources::Create(FastModels()));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> stock_executor,
+                       CreateLlmLiteRtCompiledModelExecutor(FakeBaseSettings(),
+                                                            env, *resources));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> fast_executor,
+                       CreateLlmLiteRtCompiledModelExecutor(FakeBaseSettings(),
+                                                            env, *resources));
+  auto* stock =
+      dynamic_cast<LlmLiteRtCompiledModelExecutorBase*>(stock_executor.get());
+  auto* fast =
+      dynamic_cast<LlmLiteRtCompiledModelExecutorBase*>(fast_executor.get());
+  ASSERT_NE(stock, nullptr);
+  ASSERT_NE(fast, nullptr);
+  ASSERT_TRUE(ApplyFastEmbeddings(*fast, *resources).text);
+  EmbeddingLookupText* stock_lookup =
+      ExecutorInternals::embedding_lookup(*stock)->GetTextEmbeddingLookup();
+  EmbeddingLookupText* fast_lookup =
+      ExecutorInternals::embedding_lookup(*fast)->GetTextEmbeddingLookup();
+
+  // An id after the table, which the program leaves to the embedder's graph
+  // and the graph fails for: as the first token, in the middle and as the
+  // last token of a call that several threads compute.
+  for (const size_t at : {0, 70, 199}) {
+    SCOPED_TRACE(absl::StrCat("The id after the table is the token ", at));
+    std::vector<int> tokens;
+    for (int i = 0; i < 200; ++i) {
+      tokens.push_back((3 + 7 * i) % kFakeVocabSize);
+    }
+    tokens[at] = kFakeVocabSize;
+    absl::Status stock_status;
+    absl::Status fast_status;
+    const int stock_windows_before = FastEmbeddingsStockWindowsForTesting();
+    EXPECT_FALSE(
+        PrefillCall(*stock_lookup, tokens, {}, tokens.size(), 0, stock_status)
+            .has_value());
+    EXPECT_FALSE(
+        PrefillCall(*fast_lookup, tokens, {}, tokens.size(), 0, fast_status)
+            .has_value());
+    EXPECT_EQ(fast_status.code(), stock_status.code());
+    // The embedder's own graph was asked for that id: once by the stock loop
+    // of the whole call, and before that once more if it is the last token,
+    // which the stock lookup gets first.
+    EXPECT_EQ(FastEmbeddingsStockWindowsForTesting(),
+              stock_windows_before + (at == 199 ? 2 : 1));
+  }
+  // An output that the tokens do not fit into, from its start and from its
+  // second token, an offset that is not a whole number of tokens, and no
+  // output: what the stock lookup says.
+  const std::vector<int> tokens = {3, 4, 5, 6};
+  absl::Status stock_status;
+  absl::Status fast_status;
+  EXPECT_FALSE(
+      PrefillCall(*stock_lookup, tokens, {}, 3, 0, stock_status).has_value());
+  EXPECT_FALSE(
+      PrefillCall(*fast_lookup, tokens, {}, 3, 0, fast_status).has_value());
+  EXPECT_EQ(fast_status, stock_status);
+  EXPECT_FALSE(
+      PrefillCall(*stock_lookup, tokens, {}, 4, 1, stock_status).has_value());
+  EXPECT_FALSE(
+      PrefillCall(*fast_lookup, tokens, {}, 4, 1, fast_status).has_value());
+  EXPECT_EQ(fast_status, stock_status);
+  EXPECT_FALSE(PrefillCall(*stock_lookup, tokens, {}, 4, 0, stock_status,
+                           /*extra_offset_bytes=*/1)
+                   .has_value());
+  EXPECT_FALSE(PrefillCall(*fast_lookup, tokens, {}, 4, 0, fast_status,
+                           /*extra_offset_bytes=*/1)
+                   .has_value());
+  EXPECT_EQ(fast_status, stock_status);
+  EXPECT_EQ(fast_lookup->LookupPrefill(tokens, /*prefill_output=*/nullptr,
+                                       /*byte_offset=*/0,
+                                       /*preceding_tokens=*/{}),
+            stock_lookup->LookupPrefill(tokens, /*prefill_output=*/nullptr,
+                                        /*byte_offset=*/0,
+                                        /*preceding_tokens=*/{}));
 }
 
 TEST_F(FastEmbeddingsTest, LeavesAWindowThatFailsToTheEmbeddersGraph) {
