@@ -15,6 +15,8 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LM_RUNTIME_CONVERSATION_MODEL_DATA_PROCESSOR_GENERIC_DATA_PROCESSOR_CONFIG_H_
 #define THIRD_PARTY_ODML_LITERT_LM_RUNTIME_CONVERSATION_MODEL_DATA_PROCESSOR_GENERIC_DATA_PROCESSOR_CONFIG_H_
 
+#include <functional>
+#include <memory>
 #include <optional>
 
 #include "runtime/conversation/model_data_processor/multimodal_processor_helper.h"
@@ -44,6 +46,13 @@ struct MultimodalConfig {
 
   // Configuration for prompt processing.
   MultimodalPromptProcessingConfig processing_config;
+
+  // Wraps the image decoder with the vision front end that the bundle selects
+  // (LlmMetadata.vision_frontend_config). Empty keeps the standard resize and
+  // patchify preprocessor.
+  std::function<std::unique_ptr<::litert::support::ImagePreprocessor>(
+      std::unique_ptr<::litert::support::ImagePreprocessor>)>
+      image_frontend;
 };
 
 struct GenericDataProcessorConfig {

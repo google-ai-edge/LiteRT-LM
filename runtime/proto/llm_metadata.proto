@@ -240,6 +240,46 @@ message TextContentConfig {
   optional string end = 2;
 }
 
+// Configuration for a vision frontend used instead of fixed resize or patchify
+// when image input is enabled. Unset options use frontend defaults. An explicit
+// normalization must use the frontend's fixed 1/255 rescale factor.
+message VisionFrontendConfig {
+  message PixtralImage {
+    message Bucket {
+      int32 height = 1;
+      int32 width = 2;
+    }
+    repeated Bucket buckets = 1;
+    bool pad_to_bucket = 2;
+    optional int32 longest_edge = 3;
+    optional int32 patch_size = 4;
+    optional int32 spatial_merge_size = 5;
+    optional int32 image_token_id = 6;
+    optional int32 image_break_token_id = 7;
+    optional int32 image_end_token_id = 8;
+  }
+
+  // Use image_prefix and image_suffix for the single pair of text delimiters
+  // around all tiles. Token IDs describe the equivalent expanded sequence.
+  message RadioImage {
+    optional int32 tile_size = 1;
+    optional int32 patch_size = 2;
+    optional double downsample_ratio = 3;
+    optional int32 min_tiles = 4;
+    optional int32 max_tiles = 5;
+    optional bool use_thumbnail = 6;
+    optional int32 start_token_id = 7;
+    optional int32 context_token_id = 8;
+    optional int32 end_token_id = 9;
+  }
+
+  // The vision frontend configuration applied to decoded images.
+  oneof frontend {
+    PixtralImage pixtral = 1;
+    RadioImage radio = 2;
+  }
+}
+
 // Parameters for Large Language Models (LLM).
 message LlmMetadata {
   enum TfLiteModelType {
@@ -350,4 +390,9 @@ message LlmMetadata {
   // tokens (e.g., `<|message_model|><|content_text|>...<|end_message|>`).
   // Currently only supported when `llm_model_type` is `generic_model`.
   optional TextContentConfig text_content_config = 16;
+
+  // Configuration for a vision frontend (such as Pixtral or RADIO) used instead
+  // of fixed resize or patchify. Currently only supported when `llm_model_type`
+  // is `generic_model` (not supported in `model_data_processor_factory_lite`).
+  optional VisionFrontendConfig vision_frontend_config = 17;
 }

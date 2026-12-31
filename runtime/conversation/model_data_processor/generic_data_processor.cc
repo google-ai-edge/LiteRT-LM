@@ -150,6 +150,10 @@ GenericDataProcessor::Create(GenericDataProcessorConfig config,
   if (config.multimodal.has_value()) {
     if (config.multimodal->image_enabled) {
       image_preprocessor = ImagePreprocessor::Create();
+      if (config.multimodal->image_frontend) {
+        image_preprocessor =
+            config.multimodal->image_frontend(std::move(image_preprocessor));
+      }
     }
     if (config.multimodal->audio_enabled) {
       ABSL_ASSIGN_OR_RETURN(audio_preprocessor,
