@@ -781,6 +781,29 @@ target_link_libraries(runtime_executor_nvidia_weight_streaming_support
 )
 
 # ==============================================================================
+# Pixtral Image Preprocess
+# ==============================================================================
+add_litertlm_library(runtime_executor_nvidia_pixtral_image_preprocess STATIC
+  nvidia_pixtral_image_preprocess.cc
+)
+add_library(LiteRTLM::Runtime::Executor::NvidiaPixtralImagePreprocess
+  ALIAS runtime_executor_nvidia_pixtral_image_preprocess)
+
+target_include_directories(runtime_executor_nvidia_pixtral_image_preprocess
+  PUBLIC
+    ${LITERTLM_GENERATED_SRC_DIR}
+    ${LITERT_INCLUDE_DIR}
+    ${LITERTLM_INCLUDE_PATHS}
+)
+
+target_link_libraries(runtime_executor_nvidia_pixtral_image_preprocess
+  PUBLIC
+    LiteRTLM::Runtime::Components::Preprocessor::PilResize
+    LiteRTLM::Runtime::Components::Preprocessor::ImageInterface
+    LITERTLM_DEPS
+)
+
+# ==============================================================================
 # LLM LiteRT Verifier
 # ==============================================================================
 add_litertlm_library(runtime_executor_llm_litert_verifier STATIC
