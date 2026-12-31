@@ -1973,6 +1973,36 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "nvidia_radio_image_preprocess",
+    srcs = ["nvidia_radio_image_preprocess.cc"],
+    hdrs = ["nvidia_radio_image_preprocess.h"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "//runtime/components/preprocessor:image_preprocessor",
+        "//runtime/components/preprocessor:pil_resize",
+    ],
+)
+
+cc_test(
+    name = "nvidia_radio_image_preprocess_test",
+    srcs = ["nvidia_radio_image_preprocess_test.cc"],
+    deps = [
+        ":nvidia_radio_image_preprocess",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "//runtime/components/preprocessor:image_preprocessor",
+        "//runtime/util:test_utils",
+    ],
+)
+
 cc_test(
     name = "nvidia_token_table_support_test",
     srcs = ["nvidia_token_table_support_test.cc"],
