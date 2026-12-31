@@ -85,10 +85,21 @@ absl::Status SetWeightStreamingOptions(const WeightStreamingSettings& settings,
                                        litert::Options& options);
 
 // Adds to `compilation_options` the weight streaming settings that were set
-// for the model file of `executor_settings`. The LLM executor calls it for its
-// prefill-decode model, between CreateCompilationOptions() and
-// SetExternalWeightOptions(). A model without settings gets no weight
-// streaming options.
+// for the model file of `executor_settings`, and checks the streamed weights of
+// the prefill-decode model of `resources`. The LLM executor calls it for that
+// model, between CreateCompilationOptions() and SetExternalWeightOptions().
+//
+// An external buffer group that holds streamed buffers needs a source: a
+// sidecar bank of its name in the settings, or a TFLiteWeights section of the
+// container, which SetExternalWeightOptions() attaches. LiteRT reads the
+// streamed buffers of a group from its bank when it has one; the section stays
+// attached for the plain buffers of the group. A streamed group without either
+// source is an error here, and so is a streamed buffer without a named group.
+//
+// A model with streamed buffers gets weight streaming options whether or not
+// it has settings. A model without streamed buffers and without settings gets
+// none, and neither does a resource format that does not expose its model
+// buffer.
 absl::Status AddNvidiaWeightStreamingOptions(
     const LlmExecutorSettings& executor_settings, ModelResources& resources,
     litert::Options& compilation_options);
