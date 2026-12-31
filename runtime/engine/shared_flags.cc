@@ -34,9 +34,10 @@
 #include "runtime/executor/ynnpack_mode.h"
 
 ABSL_FLAG(std::optional<std::string>, vision_backend, std::nullopt,
-          "Backend to use for the vision model (cpu, gpu, or npu). If not "
-          "specified, the vision backend will be chosen based on the main "
-          "backend.");
+          "Backend for the vision encoder (cpu, gpu, or npu). If omitted, "
+          "litert_lm_advanced_main disables vision and the embedding engine "
+          "uses the main backend. With NVIDIA dispatch and both backends set "
+          "to npu, litert_lm_advanced_main prewarms the vision encoder.");
 ABSL_FLAG(std::optional<std::string>, audio_backend, std::nullopt,
           "Backend to use for the audio model (cpu or gpu). If not specified, "
           "the audio backend will be chosen based on the main backend.");

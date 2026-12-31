@@ -311,6 +311,16 @@ TEST(EngineSettingsTest, CreateDefaultWithVisionSetsDefaultMaxNumImages) {
             kDefaultMaxNumImages);
 }
 
+TEST(EngineSettingsTest, NpuVisionEncoderDefaultsToCpuAdapter) {
+  ASSERT_OK_AND_ASSIGN(auto assets, ModelAssets::Create("model.litertlm"));
+  ASSERT_OK_AND_ASSIGN(auto settings, EngineSettings::CreateDefault(
+                                          assets, Backend::NPU, Backend::NPU));
+  const auto& vision = settings.GetVisionExecutorSettings();
+  ASSERT_TRUE(vision.has_value());
+  EXPECT_EQ(vision->GetEncoderBackend(), Backend::NPU);
+  EXPECT_EQ(vision->GetAdapterBackend(), Backend::CPU);
+}
+
 TEST(EngineSettingsTest, VisionExecutorSettingsSetAndGetBackend) {
   auto model_assets = ModelAssets::Create("test_model_path_1");
   ASSERT_OK(model_assets);

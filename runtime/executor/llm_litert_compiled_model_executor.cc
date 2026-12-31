@@ -80,6 +80,7 @@
 #include "runtime/executor/llm_litert_verifier.h"
 #include "runtime/executor/nvidia_mtp_drafter_support.h"
 #include "runtime/executor/nvidia_token_table_support.h"
+#include "runtime/executor/nvidia_vision_init_order_latch.h"
 #include "runtime/executor/nvidia_weight_streaming_support.h"
 #include "runtime/executor/run_options.h"
 #include "runtime/executor/speculative_decoding_controller.h"
@@ -1209,6 +1210,7 @@ absl::Status LlmLiteRtCompiledModelExecutorBase::RunSignature(
   if (!run_options.has_value()) {
     run_options.emplace(GetRunOptions());
   }
+  NotifyLlmGraphRun(executor_settings_.GetBackend());
   if (async) {
     LITERT_RETURN_IF_ERROR(compiled_model_->RunAsync(
         signature, input_buffers, output_buffers, async, &*run_options));

@@ -44,6 +44,10 @@ TEST(VisionInitOrderLatchTest, OnlyStrictModeRejectsLateNpuVision) {
   EXPECT_OK(CheckVisionInitOrder(Backend::NPU));
 
   NotifyLlmGraphRun(Backend::NPU);
+  // Non-NVIDIA NPU backends have not called NoteNvidiaLlmModel().
+  EXPECT_OK(CheckVisionInitOrder(Backend::NPU));
+
+  NoteNvidiaLlmModel();
   EXPECT_OK(CheckVisionInitOrder(Backend::CPU));
   EXPECT_OK(CheckVisionInitOrder(Backend::GPU));
   EXPECT_THAT(CheckVisionInitOrder(Backend::NPU),

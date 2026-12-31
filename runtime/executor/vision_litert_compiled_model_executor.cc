@@ -49,6 +49,7 @@
 #include "runtime/engine/io_types.h"
 #include "runtime/executor/executor_stats.h"
 #include "runtime/executor/nvidia_vision_executor_support.h"
+#include "runtime/executor/nvidia_vision_init_order_latch.h"
 #include "runtime/executor/run_options.h"
 #include "runtime/executor/vision/vision_executor_utils.h"
 #if !defined(LITERT_DISABLE_NPU)
@@ -459,6 +460,8 @@ absl::StatusOr<std::unique_ptr<VisionLiteRtCompiledModelExecutor>>
 litert::lm::VisionLiteRtCompiledModelExecutor::Create(
     const VisionExecutorSettings& vision_executor_settings, Environment& env,
     ModelResources& resources) {
+  ABSL_RETURN_IF_ERROR(
+      CheckVisionInitOrder(vision_executor_settings.GetEncoderBackend()));
   ABSL_ASSIGN_OR_RETURN(
       auto vision_encoder_model,
       resources.GetTFLiteModel(proto::LlmMetadata::TF_LITE_VISION_ENCODER));

@@ -2069,6 +2069,7 @@ cc_library(
         ":executor_settings_base",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",
+        "//runtime/util:nvidia_cache_env",
     ],
 )
 

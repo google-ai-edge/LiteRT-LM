@@ -67,6 +67,10 @@ TEST(ParseSpeculativeDecodingFlagTest, RejectsOtherValues) {
   }
 }
 
+TEST(VisionBackendFlagTest, DoesNotEnableVisionByDefault) {
+  EXPECT_EQ(absl::GetFlag(FLAGS_vision_backend), std::nullopt);
+}
+
 TEST(BenchmarkAppendChunksFlagTest, DefaultsToZeroAndSupportsOverride) {
   EXPECT_EQ(absl::GetFlag(FLAGS_benchmark_append_chunks), 0);
   absl::SetFlag(&FLAGS_benchmark_append_chunks, 4);

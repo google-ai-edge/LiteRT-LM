@@ -15,12 +15,11 @@
 #include "runtime/executor/nvidia_vision_init_order_latch.h"
 
 #include <atomic>
-#include <cstdlib>
-#include <cstring>
 
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "runtime/executor/executor_settings_base.h"
+#include "runtime/util/nvidia_cache_env.h"
 
 namespace litert::lm {
 namespace {
@@ -42,15 +41,14 @@ void NotifyLlmGraphRun(Backend backend) {
 }
 
 absl::Status CheckVisionInitOrder(Backend encoder_backend) {
-  if (encoder_backend != Backend::NPU ||
+  if (encoder_backend != Backend::NPU || !HasNvidiaLlmModel() ||
       !npu_llm_started.load(std::memory_order_relaxed)) {
     return absl::OkStatus();
   }
   constexpr char kMessage[] =
       "An NPU LLM graph has already run in this process. Initialize NPU vision "
       "before the first LLM invocation so its cache leaves room for vision.";
-  const char* strict = std::getenv("LITERT_LM_STRICT_VISION_ORDER");
-  if (strict != nullptr && std::strcmp(strict, "1") == 0) {
+  if (GetNvidiaEnvValue("LITERT_LM_STRICT_VISION_ORDER") == "1") {
     return absl::FailedPreconditionError(kMessage);
   }
   ABSL_LOG(WARNING) << kMessage;

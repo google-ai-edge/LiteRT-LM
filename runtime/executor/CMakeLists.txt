@@ -880,6 +880,7 @@ target_include_directories(runtime_executor_nvidia_vision_init_order_latch
 target_link_libraries(runtime_executor_nvidia_vision_init_order_latch
   PUBLIC
     LiteRTLM::Runtime::Executor::ExecutorSettingsBase
+    LiteRTLM::Runtime::Util::NvidiaCacheEnv
     LITERTLM_DEPS
 )
 

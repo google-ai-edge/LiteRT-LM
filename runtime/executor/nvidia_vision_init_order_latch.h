@@ -24,8 +24,9 @@ namespace litert::lm {
 // not a barrier: callers still need to initialize vision before running text.
 void NotifyLlmGraphRun(Backend backend);
 
-// Warns if an NPU vision encoder is created after an NPU LLM invocation, or
-// returns FailedPrecondition when LITERT_LM_STRICT_VISION_ORDER=1.
+// Warns if an NPU vision encoder is created after an NVIDIA NPU LLM invocation
+// (i.e. `HasNvidiaLlmModel()` is true), or returns FailedPrecondition when
+// LITERT_LM_STRICT_VISION_ORDER=1. Non-NVIDIA NPU backends are unaffected.
 absl::Status CheckVisionInitOrder(Backend encoder_backend);
 
 // Notes that this process compiles an LLM for NVIDIA's backend.
