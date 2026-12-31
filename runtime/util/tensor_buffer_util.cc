@@ -21,13 +21,17 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "litert/cc/litert_common.h"  // from @litert
 #include "litert/cc/litert_element_type.h"  // from @litert
 #include "litert/cc/litert_environment.h"  // from @litert
+#include "litert/cc/litert_expected.h"  // from @litert
 #include "litert/cc/litert_layout.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_ranked_tensor_type.h"  // from @litert
@@ -36,6 +40,25 @@
 
 namespace litert::lm {
 namespace {
+
+template <typename T, typename = void>
+struct HasCopyFrom : std::false_type {};
+
+template <typename T>
+struct HasCopyFrom<
+    T, std::void_t<decltype(std::declval<T&>().CopyFrom(
+           std::declval<const T&>()))>> : std::true_type {};
+
+template <typename BufferT>
+::litert::Expected<void> TryCopyTensorBufferFrom(BufferT& dst,
+                                                 const BufferT& src) {
+  if constexpr (HasCopyFrom<BufferT>::value) {
+    return dst.CopyFrom(src);
+  } else {
+    return ::litert::Unexpected(::litert::Status::kErrorUnsupported,
+                                "TensorBuffer::CopyFrom is not available.");
+  }
+}
 
 // Returns true when `TensorBuffer::Lock()` maps raw linear buffer memory
 // directly (where `Layout::Strides()` addresses elements across a strided byte
@@ -335,6 +358,15 @@ absl::Status CopyTensorBufferContentsImpl(const ::litert::Environment* env,
       return absl::OkStatus();
     }
   }
+  if (dst_buffer_type == src_buffer_type && dst_type == src_type) {
+    ::litert::Expected<void> copy_status = TryCopyTensorBufferFrom(dst, src);
+    if (copy_status.HasValue()) {
+      return absl::OkStatus();
+    }
+    if (copy_status.Error().StatusCC() != ::litert::Status::kErrorUnsupported) {
+      LITERT_RETURN_IF_ERROR(copy_status);
+    }
+  }
   LITERT_ASSIGN_OR_RETURN(auto src_lock_and_addr,
                           ::litert::TensorBufferScopedLock::Create(
                               src, ::litert::TensorBuffer::LockMode::kRead));
@@ -371,19 +403,78 @@ absl::StatusOr<std::vector<int>> TensorBufferDims(
 }
 
 absl::StatusOr<::litert::TensorBuffer> CopyTensorBuffer(
-    ::litert::Environment& env, const ::litert::TensorBuffer& tensor_buffer) {
-  LITERT_ASSIGN_OR_RETURN(auto tensor_type, tensor_buffer.TensorType());
-  LITERT_ASSIGN_OR_RETURN(auto buffer_type, tensor_buffer.BufferType());
-  LITERT_ASSIGN_OR_RETURN(auto buffer_size, tensor_buffer.Size());
-  LITERT_ASSIGN_OR_RETURN(auto packed_size, tensor_buffer.PackedSize());
+    ::litert::Environment& env, const ::litert::TensorBuffer& tensor_buffer,
+    std::optional<::litert::TensorBufferType> dst_buffer_type) {
+  LITERT_ASSIGN_OR_RETURN(::litert::RankedTensorType tensor_type,
+                          tensor_buffer.TensorType());
+  LITERT_ASSIGN_OR_RETURN(::litert::TensorBufferType src_buffer_type,
+                          tensor_buffer.BufferType());
+  LITERT_ASSIGN_OR_RETURN(size_t buffer_size, tensor_buffer.Size());
+  LITERT_ASSIGN_OR_RETURN(size_t packed_size, tensor_buffer.PackedSize());
+
   absl::StatusOr<size_t> copy_bytes =
-      LockedByteSpan(tensor_type, buffer_type, packed_size, buffer_size);
+      LockedByteSpan(tensor_type, src_buffer_type, packed_size, buffer_size);
   if (!copy_bytes.ok()) {
     return copy_bytes.status();
   }
-  return CopyTensorBufferImpl(env, tensor_buffer, tensor_type, buffer_type,
-                              buffer_size, *copy_bytes,
-                              /*zero_tail_padding=*/false);
+
+  const ::litert::TensorBufferType target_buffer_type =
+      dst_buffer_type.value_or(src_buffer_type);
+  if (target_buffer_type == src_buffer_type) {
+    LITERT_ASSIGN_OR_RETURN(
+        ::litert::TensorBuffer output_tensor_buffer,
+        ::litert::TensorBuffer::CreateManaged(env, target_buffer_type,
+                                              tensor_type, buffer_size));
+    if (*copy_bytes == 0) {
+      return output_tensor_buffer;
+    }
+    if (!UsesRawLinearLockMemory(target_buffer_type)) {
+      ABSL_ASSIGN_OR_RETURN(
+          bool copied_on_device,
+          TryCopyTensorBufferOnDevice(env, output_tensor_buffer,
+                                      tensor_buffer));
+      if (copied_on_device) {
+        return output_tensor_buffer;
+      }
+    }
+    ::litert::Expected<void> copy_status =
+        TryCopyTensorBufferFrom(output_tensor_buffer, tensor_buffer);
+    if (copy_status.HasValue()) {
+      return output_tensor_buffer;
+    }
+    if (copy_status.Error().StatusCC() != ::litert::Status::kErrorUnsupported) {
+      LITERT_RETURN_IF_ERROR(copy_status);
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto dst_lock,
+        ::litert::TensorBufferScopedLock::Create(
+            output_tensor_buffer, ::litert::TensorBuffer::LockMode::kWrite));
+    LITERT_ASSIGN_OR_RETURN(
+        auto src_lock,
+        ::litert::TensorBufferScopedLock::Create(
+            tensor_buffer, ::litert::TensorBuffer::LockMode::kRead));
+    std::memcpy(dst_lock.second, src_lock.second, *copy_bytes);
+    return output_tensor_buffer;
+  }
+
+  if (UsesRawLinearLockMemory(src_buffer_type) &&
+      !UsesRawLinearLockMemory(target_buffer_type) &&
+      tensor_type.Layout().HasStrides()) {
+    return absl::InvalidArgumentError(
+        "Cannot copy strided linear TensorBuffer to non-linear device "
+        "TensorBuffer.");
+  }
+
+  const ::litert::RankedTensorType dst_tensor_type =
+      (UsesRawLinearLockMemory(src_buffer_type) &&
+       UsesRawLinearLockMemory(target_buffer_type))
+          ? tensor_type
+          : StripStridesIfNeeded(tensor_type);
+  const size_t dst_buffer_size = std::max(packed_size, *copy_bytes);
+  const bool zero_tail_padding = UsesRawLinearLockMemory(target_buffer_type);
+  return CopyTensorBufferImpl(env, tensor_buffer, dst_tensor_type,
+                              target_buffer_type, dst_buffer_size, *copy_bytes,
+                              zero_tail_padding);
 }
 
 absl::StatusOr<::litert::TensorBuffer> CopyTensorBufferToHostMemory(
