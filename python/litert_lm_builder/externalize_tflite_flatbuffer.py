@@ -46,6 +46,7 @@ import logging
 import mmap
 import pathlib
 import shutil
+import struct
 
 import flatbuffers
 
@@ -261,20 +262,26 @@ def _shareable_weight_tensor_indices(
     externalize_moe_weights: Whether to include the quantized expert weights and
       block scales of CUSTOM "moe" ops. See `externalize`.
   """
+  conv_2d = _enum_value(schema.BuiltinOperator, "CONV_2D")
   depthwise_conv = _enum_value(schema.BuiltinOperator, "DEPTHWISE_CONV_2D")
   custom_op = _enum_value(schema.BuiltinOperator, "CUSTOM")
   stablehlo_composite = _enum_value(
       schema.BuiltinOperator, "STABLEHLO_COMPOSITE"
   )
+  int8_types = {
+      _enum_value(schema.TensorType, "INT8"),
+      _enum_value(schema.TensorType, "UINT8"),
+  }
   weight_ops = {
       _enum_value(schema.BuiltinOperator, "EMBEDDING_LOOKUP"),
       _enum_value(schema.BuiltinOperator, "FULLY_CONNECTED"),
-      _enum_value(schema.BuiltinOperator, "CONV_2D"),
+      conv_2d,
       depthwise_conv,
   }
   weight_tensors: set[tuple[int, int]] = set()
   inline_weight_tensors: set[tuple[int, int]] = set()
   for sg_idx, subgraph in enumerate(model.subgraphs or []):
+    tensors = subgraph.tensors or []
     for op in subgraph.operators or []:
       if op.inputs is None or len(op.inputs) <= 1:
         continue
@@ -290,6 +297,22 @@ def _shareable_weight_tensor_indices(
             # The GPU parser transposes these weights on the CPU. Keep them
             # inline even if another supported operator shares the tensor.
             inline_weight_tensors.add((sg_idx, weight_idx))
+          if builtin_code in (conv_2d, depthwise_conv) and weight_idx < len(
+              tensors
+          ):
+            weight_tensor = tensors[weight_idx]
+            quant = getattr(weight_tensor, "quantization", None)
+            scales = getattr(quant, "scale", None)
+            if (
+                int(weight_tensor.type) in int8_types
+                and scales is not None
+                and len(scales) > 1
+            ):
+              # ML Drift GPU Conv2D/DepthwiseConv2D parsers call
+              # `PreCheckReadValue` on non-constant (externalized) weights,
+              # which rejects per-channel INT8/UINT8 quantization
+              # (`scale->size > 1`). Keep them inline.
+              inline_weight_tensors.add((sg_idx, weight_idx))
       elif builtin_code == stablehlo_composite:
         comp_name = getattr(op.builtinOptions2, "name", None)
         if isinstance(comp_name, bytes):
@@ -482,6 +505,109 @@ def _write_model(
     output_model.write_bytes(packed_fb)
 
 
+def _float_vector_digest(values) -> bytes:
+  if values is None or len(values) == 0:
+    return b""
+  if np is not None and isinstance(values, np.ndarray):
+    raw = np.ascontiguousarray(values, dtype=np.float32).tobytes()
+  else:
+    raw = struct.pack(f"<{len(values)}f", *(float(v) for v in values))
+  return hashlib.sha256(raw).digest()
+
+
+def _int_vector_digest(values) -> bytes:
+  if values is None or len(values) == 0:
+    return b""
+  if np is not None and isinstance(values, np.ndarray):
+    raw = np.ascontiguousarray(values, dtype=np.int64).tobytes()
+  else:
+    raw = struct.pack(f"<{len(values)}q", *(int(v) for v in values))
+  return hashlib.sha256(raw).digest()
+
+
+def _int_tuple(values) -> tuple[int, ...]:
+  if values is None:
+    return ()
+  return tuple(int(d) for d in values)
+
+
+def _subgraph_tensor_digest(
+    model, subgraph, tensor_idx: int, tensor_key: tuple[int, int]
+):
+  """Returns a hashable identity for a helper tensor referenced by index."""
+  tensors = subgraph.tensors or []
+  if tensor_idx < 0 or tensor_idx >= len(tensors):
+    return ("none", tensor_idx)
+  helper = tensors[tensor_idx]
+  shape = _int_tuple(helper.shape)
+  buf_idx = int(helper.buffer)
+  if 0 < buf_idx < len(model.buffers or []):
+    raw = _buffer_bytes(model.buffers[buf_idx])
+    payload = _weight_digest(raw) if raw is not None else None
+  else:
+    payload = None
+  ext_buf = int(helper.externalBuffer or 0)
+  if helper.isVariable or (payload is None and ext_buf == 0):
+    return ("unkeyed", tensor_key, tensor_idx)
+  return (int(helper.type), shape, payload, ext_buf)
+
+
+def _quantization_key(model, subgraph, tensor, tensor_key: tuple[int, int]):
+  """Returns a hashable key for a tensor's quantization parameters."""
+  quant = tensor.quantization
+  if quant is None:
+    return None
+  details_type = int(quant.detailsType or 0)
+  details = quant.details
+  if details_type == 0:
+    details_key = None
+  elif details is not None and details_type == _enum_value(
+      schema.QuantizationDetails, "BlockwiseQuantization"
+  ):
+    details_key = (
+        "blockwise",
+        int(details.blockSize or 0),
+        _int_tuple(details.blockShape),
+        _subgraph_tensor_digest(
+            model, subgraph, int(details.scales), tensor_key
+        ),
+        _subgraph_tensor_digest(
+            model, subgraph, int(details.zeroPoints), tensor_key
+        ),
+    )
+  elif details is not None and details_type == _enum_value(
+      schema.QuantizationDetails, "MultiAxisQuantization"
+  ):
+    details_key = (
+        "multi_axis",
+        int(details.blockSize or 0),
+        _int_tuple(details.quantizedDimensions),
+        _subgraph_tensor_digest(
+            model, subgraph, int(details.scales), tensor_key
+        ),
+        _subgraph_tensor_digest(
+            model, subgraph, int(details.zeroPoints), tensor_key
+        ),
+    )
+  elif details is not None and details_type == _enum_value(
+      schema.QuantizationDetails, "CustomQuantization"
+  ):
+    custom = details.custom
+    custom_bytes = bytes(custom) if custom is not None else b""
+    details_key = ("custom", hashlib.sha256(custom_bytes).digest())
+  else:
+    # Conservative fallback: never deduplicate unknown or malformed
+    # quantization details.
+    details_key = ("unknown", details_type, tensor_key)
+  return (
+      _float_vector_digest(quant.scale),
+      _int_vector_digest(quant.zeroPoint),
+      int(quant.quantizedDimension or 0),
+      details_type,
+      details_key,
+  )
+
+
 def externalize(
     input_model: pathlib.Path,
     output_dir: pathlib.Path,
@@ -532,7 +658,7 @@ def externalize(
   input_tensors = _subgraph_input_indices(model)
   externalized_tensors: set[tuple[int, int]] = set()
   candidate_buffers: set[int] = set()
-  bytes_cache: dict[tuple[int, bytes], tuple[int, int]] = {}
+  bytes_cache: dict[tuple[object, ...], tuple[int, int]] = {}
   total_externalized_bytes = 0
 
   with output_weights.open("wb") as weights_file:
@@ -562,7 +688,20 @@ def externalize(
           continue
 
         digest = hashlib.sha256(data).digest()
-        cache_key = (len(data), digest)
+        # Both LiteRT's ExternalWeightLoader (canonical slice IDs -> ML Drift
+        # SharedMemoryManager) and XNNPACK's MMapWeightCacheProvider identify
+        # shared external weights by their `(group, offset, length)` slice.
+        # Two tensors with identical raw bytes can still differ in shape,
+        # dtype, or quantization parameters (for example, per-channel INT8
+        # weights scaled by different constants), so only deduplicate slices
+        # when tensor metadata also matches.
+        cache_key = (
+            len(data),
+            digest,
+            int(tensor.type),
+            _int_tuple(tensor.shape),
+            _quantization_key(model, subgraph, tensor, tensor_key),
+        )
         if cache_key in bytes_cache:
           offset, length = bytes_cache[cache_key]
         else:
@@ -741,8 +880,9 @@ def redirect_external_weights(
     copies of the inputs.
 
   Raises:
-    ValueError: If a redirect target group equals `group_name` or has a
-      mismatched payload length.
+    ValueError: If an external buffer range exceeds `input_weights`, or a
+      redirect target group equals `group_name` or has a mismatched payload
+      length.
   """
   output_dir.mkdir(parents=True, exist_ok=True)
   output_model = output_dir / "model.tflite"
@@ -763,11 +903,38 @@ def redirect_external_weights(
   with _map_weights(input_weights) as blob:
     kept = []
     redirected = 0
+    # Never collapse two distinct source slices `(offset, length)` onto the
+    # same target `(target_group, target_offset, target_length)`, because
+    # `externalize()` keeps distinct slices when tensors share raw bytes but
+    # differ in shape, dtype, or quantization parameters. Pre-populate with
+    # slices already referenced by other groups so repeated calls cannot alias
+    # a remaining distinct slice onto an existing target slice.
+    group_names: list[str] = []
+    for group in model.externalBufferGroups or []:
+      name = (
+          group.name.decode("utf-8")
+          if isinstance(group.name, bytes)
+          else (group.name or "")
+      )
+      group_names.append(name)
+    claimed_targets: dict[tuple[str, int, int], tuple[int, int]] = {}
+    for buf in model.externalBuffers or []:
+      buf_group = int(buf.group)
+      if buf_group != group_idx and 0 <= buf_group < len(group_names):
+        claimed_targets[
+            (group_names[buf_group], int(buf.offset), int(buf.length))
+        ] = (-1, -1)
     for external_buffer in model.externalBuffers or []:
       if int(external_buffer.group) != group_idx:
         continue
       offset = int(external_buffer.offset)
       length = int(external_buffer.length)
+      if offset < 0 or length < 0 or offset + length > len(blob):
+        raise ValueError(
+            f"External buffer {external_buffer.id} [{offset},"
+            f" {offset + length}) exceeds weight file {input_weights}"
+            f" ({len(blob)} bytes)"
+        )
       target = redirects.get(_weight_digest(blob[offset : offset + length]))
       if target is None:
         kept.append(external_buffer)
@@ -781,6 +948,12 @@ def redirect_external_weights(
         raise ValueError(
             f"Redirect length {target_length} != payload length {length}"
         )
+      source_slice = (offset, length)
+      existing_source = claimed_targets.get(target)
+      if existing_source is not None and existing_source != source_slice:
+        kept.append(external_buffer)
+        continue
+      claimed_targets[target] = source_slice
       external_buffer.group = _ensure_group(model, target_group)
       external_buffer.offset = target_offset
       redirected += 1

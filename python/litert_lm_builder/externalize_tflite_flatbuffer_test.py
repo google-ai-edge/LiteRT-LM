@@ -947,6 +947,481 @@ class ExternalizeTfliteFlatbufferTest(absltest.TestCase):
       self._assert_inline(tensors, idx)
     self.assertEqual((output_dir / "tflite_weights").read_bytes(), weight_data)
 
+  def test_per_channel_int8_and_uint8_conv_weights_stay_inline(self):
+    weight_data = bytes([i % 251 for i in range(64)])
+    bias_data = b"\x00" * 16
+    per_channel = [0.1, 0.2, 0.3, 0.4]
+    cases = (
+        ("conv2d_int8_per_channel", "CONV_2D", "INT8", per_channel, False),
+        ("conv2d_uint8_per_channel", "CONV_2D", "UINT8", per_channel, False),
+        (
+            "depthwise_int8_per_channel",
+            "DEPTHWISE_CONV_2D",
+            "INT8",
+            per_channel,
+            False,
+        ),
+        ("conv2d_int8_per_tensor", "CONV_2D", "INT8", [0.1], True),
+    )
+    for name, op_name, dtype_name, scales, expect_externalized in cases:
+      with self.subTest(case=name):
+        root = pathlib.Path(self.create_tempdir().full_path)
+        model = schema.ModelT()
+        model.version = 3
+        code = schema.OperatorCodeT()
+        builtin = externalize_tflite_flatbuffer._enum_value(
+            schema.BuiltinOperator, op_name
+        )
+        code.deprecatedBuiltinCode = builtin
+        code.builtinCode = builtin
+        model.operatorCodes = [code]
+        model.buffers = [schema.BufferT(), schema.BufferT(), schema.BufferT()]
+        model.buffers[1].data = weight_data
+        model.buffers[2].data = bias_data
+
+        w_tensor = schema.TensorT()
+        if op_name == "DEPTHWISE_CONV_2D":
+          w_tensor.shape = [1, 4, 4, 4]
+        else:
+          w_tensor.shape = [4, 2, 2, 4]
+        w_tensor.type = externalize_tflite_flatbuffer._enum_value(
+            schema.TensorType, dtype_name
+        )
+        w_tensor.buffer = 1
+        w_tensor.name = b"conv_w"
+        q = schema.QuantizationParametersT()
+        q.scale = scales
+        q.zeroPoint = [0] * len(scales)
+        q.quantizedDimension = 3 if op_name == "DEPTHWISE_CONV_2D" else 0
+        w_tensor.quantization = q
+
+        subgraph = schema.SubGraphT()
+        subgraph.tensors = [
+            _make_float32_tensor([1, 4, 4, 4], 0),  # input
+            w_tensor,
+            _make_float32_tensor([4], 2),  # bias
+            _make_float32_tensor([1, 2, 2, 4], 0),  # output
+        ]
+        subgraph.inputs = [0]
+        subgraph.outputs = [3]
+        op = schema.OperatorT()
+        op.opcodeIndex = 0
+        op.inputs = [0, 1, 2]
+        op.outputs = [3]
+        if op_name == "DEPTHWISE_CONV_2D":
+          op.builtinOptionsType = schema.BuiltinOptions.DepthwiseConv2DOptions
+          options = schema.DepthwiseConv2DOptionsT()
+          options.depthMultiplier = 1
+          options.padding = schema.Padding.VALID
+          options.strideH = options.strideW = 1
+          options.dilationHFactor = options.dilationWFactor = 1
+          op.builtinOptions = options
+        subgraph.operators = [op]
+        model.subgraphs = [subgraph]
+
+        builder = flatbuffers.Builder(1024)
+        builder.Finish(model.Pack(builder), file_identifier=b"TFL3")
+        input_model = root / "input.tflite"
+        input_model.write_bytes(bytes(builder.Output()))
+
+        output_dir = root / "output"
+        externalize_tflite_flatbuffer.externalize(
+            input_model=input_model,
+            output_dir=output_dir,
+            group_name="tflite_weights",
+            num_elements_threshold=1,
+        )
+        processed = schema.ModelT.InitFromPackedBuf(
+            (output_dir / "model.tflite").read_bytes(), 0
+        )
+        if expect_externalized:
+          self._assert_externalized(processed.subgraphs[0].tensors, 1)
+          self.assertEqual(
+              (output_dir / "tflite_weights").read_bytes(), weight_data
+          )
+        else:
+          self._assert_inline(processed.subgraphs[0].tensors, 1)
+          self.assertEqual(
+              bytes(
+                  processed.buffers[processed.subgraphs[0].tensors[1].buffer]
+                  .data
+              ),
+              weight_data,
+          )
+          self.assertEqual((output_dir / "tflite_weights").read_bytes(), b"")
+
+  def test_does_not_deduplicate_identical_bytes_with_different_scales(self):
+    root = pathlib.Path(self.create_tempdir().full_path)
+    weight_data = bytes([i % 127 for i in range(64)])
+
+    def make_quant_fc_weight(buffer_index: int, scales: list[float]):
+      tensor = schema.TensorT()
+      tensor.shape = [4, 16]
+      tensor.type = externalize_tflite_flatbuffer._enum_value(
+          schema.TensorType, "INT8"
+      )
+      tensor.buffer = buffer_index
+      quant = schema.QuantizationParametersT()
+      quant.scale = scales
+      quant.zeroPoint = [0, 0, 0, 0]
+      quant.quantizedDimension = 0
+      tensor.quantization = quant
+      return tensor
+
+    model = schema.ModelT()
+    model.version = 3
+    code = schema.OperatorCodeT()
+    code.deprecatedBuiltinCode = schema.BuiltinOperator.FULLY_CONNECTED
+    code.builtinCode = schema.BuiltinOperator.FULLY_CONNECTED
+    model.operatorCodes = [code]
+    model.buffers = [schema.BufferT() for _ in range(4)]
+    model.buffers[1].data = weight_data
+    model.buffers[2].data = weight_data
+    model.buffers[3].data = weight_data
+
+    scales_a = [0.1, 0.2, 0.3, 0.4]
+    scales_b = [0.24, 0.48, 0.72, 0.96]
+    subgraph = schema.SubGraphT()
+    subgraph.tensors = [
+        _make_float32_tensor([1, 16], 0),  # 0: input
+        make_quant_fc_weight(1, scales_a),  # 1: weight A
+        make_quant_fc_weight(2, scales_b),  # 2: same bytes, different scales
+        make_quant_fc_weight(3, scales_a),  # 3: same bytes, same scales as A
+        _make_float32_tensor([1, 4], 0),  # 4: out A
+        _make_float32_tensor([1, 4], 0),  # 5: out B
+        _make_float32_tensor([1, 4], 0),  # 6: out A2
+    ]
+    subgraph.inputs = [0]
+    subgraph.outputs = [4, 5, 6]
+    subgraph.operators = []
+    for weight_idx, out_idx in ((1, 4), (2, 5), (3, 6)):
+      op = schema.OperatorT()
+      op.opcodeIndex = 0
+      op.inputs = [0, weight_idx]
+      op.outputs = [out_idx]
+      subgraph.operators.append(op)
+    model.subgraphs = [subgraph]
+
+    builder = flatbuffers.Builder(1024)
+    builder.Finish(model.Pack(builder), file_identifier=b"TFL3")
+    input_model = root / "input.tflite"
+    input_model.write_bytes(bytes(builder.Output()))
+
+    for use_numpy in (True, False):
+      with self.subTest(use_numpy=use_numpy):
+        output_dir = root / f"output_np_{use_numpy}"
+        if use_numpy:
+          externalize_tflite_flatbuffer.externalize(
+              input_model=input_model,
+              output_dir=output_dir,
+              group_name="tflite_weights",
+              num_elements_threshold=1,
+          )
+        else:
+          with mock.patch.object(externalize_tflite_flatbuffer, "np", None):
+            externalize_tflite_flatbuffer.externalize(
+                input_model=input_model,
+                output_dir=output_dir,
+                group_name="tflite_weights",
+                num_elements_threshold=1,
+            )
+        processed = schema.ModelT.InitFromPackedBuf(
+            (output_dir / "model.tflite").read_bytes(), 0
+        )
+        by_id = {b.id: b for b in processed.externalBuffers}
+        tensors = processed.subgraphs[0].tensors
+        ref_a = by_id[tensors[1].externalBuffer]
+        ref_b = by_id[tensors[2].externalBuffer]
+        ref_a2 = by_id[tensors[3].externalBuffer]
+        # Identical bytes + identical scales share a slice; different scales do
+        # not.
+        self.assertEqual(ref_a.offset, ref_a2.offset)
+        self.assertNotEqual(ref_a.offset, ref_b.offset)
+
+    # Redirecting to another group must also preserve distinctness between
+    # `ref_a` and `ref_b` rather than collapsing both onto one target slice.
+    output_dir = root / "output_np_True"
+    redirects = {
+        externalize_tflite_flatbuffer._weight_digest(weight_data): (
+            "tflite_weights:other",
+            256,
+            len(weight_data),
+        )
+    }
+    redirected_dir = root / "redirected"
+    result = externalize_tflite_flatbuffer.redirect_external_weights(
+        input_model=output_dir / "model.tflite",
+        input_weights=output_dir / "tflite_weights",
+        output_dir=redirected_dir,
+        group_name="tflite_weights",
+        redirects=redirects,
+    )
+    self.assertEqual(result.redirected_buffers, 2)
+    redirected = schema.ModelT.InitFromPackedBuf(
+        (redirected_dir / "model.tflite").read_bytes(), 0
+    )
+    r_by_id = {b.id: b for b in redirected.externalBuffers}
+    r_tensors = redirected.subgraphs[0].tensors
+    r_a = r_by_id[r_tensors[1].externalBuffer]
+    r_b = r_by_id[r_tensors[2].externalBuffer]
+    r_a2 = r_by_id[r_tensors[3].externalBuffer]
+    self.assertEqual((r_a.group, r_a.offset), (r_a2.group, r_a2.offset))
+    self.assertNotEqual((r_a.group, r_a.offset), (r_b.group, r_b.offset))
+
+    # A second redirect pass must keep `r_b` separate rather than collapsing it
+    # onto the target slice already claimed by `r_a` / `r_a2`.
+    redirected_again_dir = root / "redirected_again"
+    result_again = externalize_tflite_flatbuffer.redirect_external_weights(
+        input_model=redirected_dir / "model.tflite",
+        input_weights=redirected_dir / "tflite_weights",
+        output_dir=redirected_again_dir,
+        group_name="tflite_weights",
+        redirects=redirects,
+    )
+    self.assertEqual(result_again.redirected_buffers, 0)
+    redirected_again = schema.ModelT.InitFromPackedBuf(
+        (redirected_again_dir / "model.tflite").read_bytes(), 0
+    )
+    ra_by_id = {b.id: b for b in redirected_again.externalBuffers}
+    ra_tensors = redirected_again.subgraphs[0].tensors
+    ra_a = ra_by_id[ra_tensors[1].externalBuffer]
+    ra_b = ra_by_id[ra_tensors[2].externalBuffer]
+    self.assertNotEqual((ra_a.group, ra_a.offset), (ra_b.group, ra_b.offset))
+
+  def test_redirect_rejects_out_of_bounds_external_buffer(self):
+    root = pathlib.Path(self.create_tempdir().full_path)
+    payload = b"A" * 64
+    model, _ = self._externalize(root, "m", (payload,))
+    truncated_weights = root / "truncated_weights"
+    truncated_weights.write_bytes(payload[:16])
+    with self.assertRaisesRegex(ValueError, "exceeds weight file"):
+      externalize_tflite_flatbuffer.redirect_external_weights(
+          input_model=model,
+          input_weights=truncated_weights,
+          output_dir=root / "out",
+          group_name="tflite_weights",
+          redirects={
+              externalize_tflite_flatbuffer._weight_digest(payload): (
+                  "tflite_weights:other",
+                  0,
+                  64,
+              )
+          },
+      )
+
+  def _externalize_quant_fc_weights(
+      self,
+      weights: list[tuple[bytes, schema.QuantizationParametersT]],
+      extra_tensors: list[schema.TensorT] | None = None,
+      extra_buffers: list[schema.BufferT] | None = None,
+  ) -> list[tuple[int, int]]:
+    """Externalizes INT8 FC weights and returns each weight's `(offset, len)`."""
+    root = pathlib.Path(self.create_tempdir().full_path)
+    model = schema.ModelT()
+    model.version = 3
+    code = schema.OperatorCodeT()
+    code.deprecatedBuiltinCode = schema.BuiltinOperator.FULLY_CONNECTED
+    code.builtinCode = schema.BuiltinOperator.FULLY_CONNECTED
+    model.operatorCodes = [code]
+    model.buffers = [schema.BufferT()]
+    if extra_buffers:
+      model.buffers.extend(extra_buffers)
+
+    subgraph = schema.SubGraphT()
+    subgraph.tensors = [_make_float32_tensor([1, 16], 0)]
+    if extra_tensors:
+      subgraph.tensors.extend(extra_tensors)
+    subgraph.inputs = [0]
+    subgraph.outputs = []
+    subgraph.operators = []
+    weight_indices: list[int] = []
+    for data, quant in weights:
+      buf = schema.BufferT()
+      buf.data = data
+      model.buffers.append(buf)
+      w_tensor = schema.TensorT()
+      w_tensor.shape = [4, 16]
+      w_tensor.type = externalize_tflite_flatbuffer._enum_value(
+          schema.TensorType, "INT8"
+      )
+      w_tensor.buffer = len(model.buffers) - 1
+      w_tensor.quantization = quant
+      w_idx = len(subgraph.tensors)
+      subgraph.tensors.append(w_tensor)
+      out_idx = len(subgraph.tensors)
+      subgraph.tensors.append(_make_float32_tensor([1, 4], 0))
+      subgraph.outputs.append(out_idx)
+      op = schema.OperatorT()
+      op.opcodeIndex = 0
+      op.inputs = [0, w_idx]
+      op.outputs = [out_idx]
+      subgraph.operators.append(op)
+      weight_indices.append(w_idx)
+    model.subgraphs = [subgraph]
+
+    builder = flatbuffers.Builder(1024)
+    builder.Finish(model.Pack(builder), file_identifier=b"TFL3")
+    input_model = root / "input.tflite"
+    input_model.write_bytes(bytes(builder.Output()))
+
+    output_dir = root / "output"
+    externalize_tflite_flatbuffer.externalize(
+        input_model=input_model,
+        output_dir=output_dir,
+        group_name="tflite_weights",
+        num_elements_threshold=1,
+    )
+    processed = schema.ModelT.InitFromPackedBuf(
+        (output_dir / "model.tflite").read_bytes(), 0
+    )
+    by_id = {b.id: b for b in processed.externalBuffers}
+    tensors = processed.subgraphs[0].tensors
+    return [
+        (by_id[tensors[idx].externalBuffer].offset,
+         by_id[tensors[idx].externalBuffer].length)
+        for idx in weight_indices
+    ]
+
+  def test_dedup_keys_blockwise_multi_axis_custom_and_unknown_quantization(
+      self,
+  ):
+    weight_data = bytes([i % 127 for i in range(64)])
+    scales_a_bytes = np.array([0.1, 0.2, 0.3, 0.4], dtype=np.float32).tobytes()
+    scales_b_bytes = np.array([0.5, 0.6, 0.7, 0.8], dtype=np.float32).tobytes()
+
+    # Extra buffers: 1 = scales_a, 2 = scales_b, 3 = empty buffer.
+    buf_a = schema.BufferT()
+    buf_a.data = scales_a_bytes
+    buf_b = schema.BufferT()
+    buf_b.data = scales_b_bytes
+    buf_empty = schema.BufferT()
+
+    # Extra tensors (indices 1..6 in subgraph):
+    # 1: const scales_a, 2: const scales_b, 3: unbacked (buf=0),
+    # 4: variable tensor with buf_a, 5: const scales_a duplicate,
+    # 6: tensor backed by empty buffer (buf=3).
+    t_scale_a = _make_float32_tensor([4], 1)
+    t_scale_b = _make_float32_tensor([4], 2)
+    t_unbacked = _make_float32_tensor([4], 0)
+    t_variable = _make_float32_tensor([4], 1)
+    t_variable.isVariable = True
+    t_scale_a2 = _make_float32_tensor([4], 1)
+    t_empty_buf = _make_float32_tensor([4], 3)
+    extra_buffers = [buf_a, buf_b, buf_empty]
+    extra_tensors = [
+        t_scale_a,
+        t_scale_b,
+        t_unbacked,
+        t_variable,
+        t_scale_a2,
+        t_empty_buf,
+    ]
+
+    # 1. BlockwiseQuantization: matching scales dedup; differing/unbacked/
+    #    variable/empty-buffer helper tensors stay distinct.
+    def make_blockwise(scale_idx: int, zp_idx: int = -1, block_shape=None):
+      q = schema.QuantizationParametersT()
+      q.detailsType = schema.QuantizationDetails.BlockwiseQuantization
+      d = schema.BlockwiseQuantizationT()
+      d.scales = scale_idx
+      d.zeroPoints = zp_idx
+      d.blockSize = 16
+      d.blockShape = block_shape
+      q.details = d
+      return q
+
+    bw_slices = self._externalize_quant_fc_weights(
+        weights=[
+            (weight_data, make_blockwise(1, -1, None)),
+            (weight_data, make_blockwise(5, -1, None)),
+            (weight_data, make_blockwise(2, -1, None)),
+            (weight_data, make_blockwise(3, -1, [1, 16])),
+            (weight_data, make_blockwise(3, -1, [1, 16])),
+            (weight_data, make_blockwise(4, -1, [1, 16])),
+            (weight_data, make_blockwise(4, -1, [1, 16])),
+            (weight_data, make_blockwise(6, -1, [1, 16])),
+            (weight_data, make_blockwise(6, -1, [1, 16])),
+        ],
+        extra_tensors=extra_tensors,
+        extra_buffers=extra_buffers,
+    )
+    self.assertEqual(bw_slices[0], bw_slices[1])
+    self.assertNotEqual(bw_slices[0], bw_slices[2])
+    self.assertNotEqual(bw_slices[3], bw_slices[4])
+    self.assertNotEqual(bw_slices[5], bw_slices[6])
+    self.assertNotEqual(bw_slices[7], bw_slices[8])
+
+    # 2. MultiAxisQuantization: matching dedup; differing scales or dimensions
+    #    stay distinct.
+    def make_multi_axis(scale_idx: int, dims: list[int]):
+      q = schema.QuantizationParametersT()
+      q.detailsType = schema.QuantizationDetails.MultiAxisQuantization
+      d = schema.MultiAxisQuantizationT()
+      d.scales = scale_idx
+      d.zeroPoints = 999  # Out-of-range optional tensor index.
+      d.blockSize = 16
+      d.quantizedDimensions = dims
+      q.details = d
+      return q
+
+    ma_slices = self._externalize_quant_fc_weights(
+        weights=[
+            (weight_data, make_multi_axis(1, [0, 1])),
+            (weight_data, make_multi_axis(5, [0, 1])),
+            (weight_data, make_multi_axis(2, [0, 1])),
+            (weight_data, make_multi_axis(1, [1, 0])),
+        ],
+        extra_tensors=extra_tensors,
+        extra_buffers=extra_buffers,
+    )
+    self.assertEqual(ma_slices[0], ma_slices[1])
+    self.assertNotEqual(ma_slices[0], ma_slices[2])
+    self.assertNotEqual(ma_slices[0], ma_slices[3])
+
+    # 3. CustomQuantization: matching custom bytes dedup; differing do not.
+    def make_custom(payload: bytes | None):
+      q = schema.QuantizationParametersT()
+      q.detailsType = schema.QuantizationDetails.CustomQuantization
+      d = schema.CustomQuantizationT()
+      d.custom = payload
+      q.details = d
+      return q
+
+    custom_slices = self._externalize_quant_fc_weights(
+        weights=[
+            (weight_data, make_custom(b"abc")),
+            (weight_data, make_custom(b"abc")),
+            (weight_data, make_custom(b"xyz")),
+        ],
+    )
+    self.assertEqual(custom_slices[0], custom_slices[1])
+    self.assertNotEqual(custom_slices[0], custom_slices[2])
+
+    # 4. Unknown or malformed QuantizationDetails (non-zero detailsType with
+    #    details=None, as unpacked by FlatBuffers for unrecognized union tags)
+    #    must fail closed and never deduplicate.
+    model = schema.ModelT()
+    model.buffers = [schema.BufferT()]
+    subgraph = schema.SubGraphT()
+    subgraph.tensors = []
+    t_unknown_a = _make_float32_tensor([4, 16], 0)
+    t_unknown_a.quantization = schema.QuantizationParametersT()
+    t_unknown_a.quantization.detailsType = 99
+    t_unknown_a.quantization.details = None
+    t_unknown_b = _make_float32_tensor([4, 16], 0)
+    t_unknown_b.quantization = schema.QuantizationParametersT()
+    t_unknown_b.quantization.detailsType = 99
+    t_unknown_b.quantization.details = None
+    key_a = externalize_tflite_flatbuffer._quantization_key(
+        model, subgraph, t_unknown_a, (0, 1)
+    )
+    key_b = externalize_tflite_flatbuffer._quantization_key(
+        model, subgraph, t_unknown_b, (0, 2)
+    )
+    self.assertNotEqual(key_a, key_b)
+    self.assertEqual(key_a[4], ("unknown", 99, (0, 1)))
+    self.assertEqual(key_b[4], ("unknown", 99, (0, 2)))
+
 
 if __name__ == "__main__":
   absltest.main()
