@@ -22,15 +22,12 @@
 #include <utility>
 #include <vector>
 
-#include "absl/base/no_destructor.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
-#include "absl/time/clock.h"  // from @com_google_absl
-#include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
@@ -63,13 +60,6 @@ namespace {
 
 constexpr absl::string_view kDecodeSignature = "decode";
 
-// The backend that `MaybeRegisterSpeculativeBackend()` registered the executor
-// for and has not unregistered since, if any.
-std::optional<Backend>& RegisteredBackend() {
-  static absl::NoDestructor<std::optional<Backend>> backend;
-  return *backend;
-}
-
 bool SpeculationRequested(const SpeculativeBackendRequest& request) {
   if (request.mode.has_value()) {
     return *request.mode != SpeculativeDecodingMode::kOff;
@@ -92,58 +82,6 @@ std::string DispatchLibraryDir(const LlmExecutorSettings& settings) {
   const std::string model_path(
       settings.GetModelAssets().GetPath().value_or(""));
   return std::filesystem::path(model_path).parent_path().string();
-}
-
-// Removes the registration of an earlier call, if it is still there.
-void RemoveOwnRegistration() {
-  std::optional<Backend>& registered = RegisteredBackend();
-  if (!registered.has_value()) {
-    return;
-  }
-  if (const absl::Status status =
-          ExecutorBackendRegistry::Instance().Unregister(*registered);
-      !status.ok()) {
-    ABSL_LOG(WARNING) << "NVIDIA speculative backend: its registration was "
-                         "gone already: "
-                      << status;
-  }
-  registered.reset();
-}
-
-// Opens the model file as the engine does, for a look at its drafter model.
-// Null for a file of a format that a custom loader reads: those have no
-// drafter model of the kinds here.
-absl::StatusOr<std::unique_ptr<ModelResources>> OpenModel(
-    const std::string& model_path) {
-  ABSL_ASSIGN_OR_RETURN(ModelAssets model_assets,
-                        ModelAssets::Create(model_path));
-  if (ModelResourcesRegistry::Instance().CanLoad(model_assets)) {
-    return nullptr;
-  }
-  return BuildLiteRtCompiledModelResources(model_assets);
-}
-
-// Opens the model at `model_path` and registers the executor of its drafter
-// for `request`, if one of `kinds` runs it. Whether it is registered now.
-bool RegisterForDrafter(const SpeculativeBackendRequest& request,
-                        const std::string& model_path,
-                        std::vector<SpeculativeDrafterKind> kinds) {
-  const absl::Time start = absl::Now();
-  absl::StatusOr<std::unique_ptr<ModelResources>> resources =
-      OpenModel(model_path);
-  if (!resources.ok()) {
-    ABSL_LOG(WARNING) << "NVIDIA speculative backend: cannot inspect the "
-                         "model, which is left to the stock executor: "
-                      << resources.status();
-    return false;
-  }
-  const bool registered = UpdateSpeculativeBackendRegistration(
-      request, resources->get(), std::move(kinds));
-  ABSL_LOG(INFO) << "NVIDIA speculative backend: inspected the model's "
-                    "drafter in "
-                 << absl::ToDoubleMilliseconds(absl::Now() - start) << " ms: "
-                 << (registered ? "registered" : "left to the stock executor");
-  return registered;
 }
 
 // Registers the creator for `backend` unless an executor is registered for
@@ -396,126 +334,6 @@ bool RegisterSpeculativeBackend() {
     TryRegisterCreator(Backend::CPU, "CPU");
   }
   return registered;
-}
-
-void MaybeRegisterSpeculativeBackend(
-    absl::string_view backend, const std::string& model_path,
-    const std::string& dispatch_lib_dir,
-    std::optional<SpeculativeDecodingMode> mode, bool deprecated_enable) {
-  MaybeRegisterSpeculativeBackendWithKinds(
-      backend, model_path, dispatch_lib_dir, mode, deprecated_enable,
-      BuiltinSpeculativeDrafterKinds(), TestsOnCpuFromEnvironment());
-}
-
-void MaybeRegisterSpeculativeBackendWithKinds(
-    absl::string_view backend, const std::string& model_path,
-    const std::string& dispatch_lib_dir,
-    std::optional<SpeculativeDecodingMode> mode, bool deprecated_enable,
-    std::vector<SpeculativeDrafterKind> kinds, bool test_on_cpu) {
-  RemoveOwnRegistration();
-
-  // The cheap conditions first: most runs end here, without opening the
-  // model.
-  SpeculativeBackendRequest request{.mode = mode,
-                                    .deprecated_enable = deprecated_enable,
-                                    .test_on_cpu = test_on_cpu};
-  const absl::StatusOr<Backend> parsed_backend = GetBackendFromString(backend);
-  const bool speculation = !kinds.empty() && SpeculationRequested(request);
-  // A run that asks for prefill host options gets the executor of this
-  // package too, with or without a drafter.
-  const bool prefill_host = PrefillHostOptions::FromEnvironment().Any();
-  if (!parsed_backend.ok() || !(speculation || prefill_host)) {
-    return;
-  }
-  request.backend = *parsed_backend;
-  if (request.backend == Backend::NPU) {
-    // LiteRT loads the dispatch library from the model's directory unless it
-    // is given another.
-    request.has_nvidia_dispatch_library = HasNvidiaDispatchLibrary(
-        dispatch_lib_dir.empty()
-            ? std::filesystem::path(model_path).parent_path().string()
-            : dispatch_lib_dir);
-    if (!request.has_nvidia_dispatch_library) {
-      return;
-    }
-  } else if (!(test_on_cpu && request.backend == Backend::CPU)) {
-    return;
-  }
-
-  if (speculation &&
-      RegisterForDrafter(request, model_path, std::move(kinds))) {
-    return;
-  }
-  if (prefill_host && UpdatePrefillHostBackendRegistration(request)) {
-    ABSL_LOG(INFO) << "NVIDIA prefill host: registered for the prefill "
-                      "options of the environment.";
-  }
-}
-
-bool UpdatePrefillHostBackendRegistration(
-    const SpeculativeBackendRequest& request) {
-  RemoveOwnRegistration();
-  const bool on_nvidia_route =
-      request.backend == Backend::NPU && request.has_nvidia_dispatch_library;
-  const bool on_test_route =
-      request.test_on_cpu && request.backend == Backend::CPU;
-  if (!(on_nvidia_route || on_test_route) ||
-      !PrefillHostOptions::FromEnvironment().Any()) {
-    return false;
-  }
-  ExecutorBackendRegistry& registry = ExecutorBackendRegistry::Instance();
-  if (registry.IsRegistered(request.backend)) {
-    ABSL_LOG(WARNING) << "NVIDIA prefill host: another executor is registered "
-                         "for the backend; not used.";
-    return false;
-  }
-  const absl::Status status = registry.TryRegister(
-      request.backend,
-      [](const LlmExecutorSettings& executor_settings,
-         ModelResources& model_resources) {
-        return CreatePrefillHostExecutor(executor_settings, model_resources);
-      },
-      SpeculativeBackendTraits());
-  if (!status.ok()) {
-    ABSL_LOG(WARNING) << "NVIDIA prefill host: not registered: " << status;
-    return false;
-  }
-  RegisteredBackend() = request.backend;
-  return true;
-}
-
-bool UpdateSpeculativeBackendRegistration(
-    const SpeculativeBackendRequest& request, ModelResources* resources,
-    std::vector<SpeculativeDrafterKind> kinds) {
-  RemoveOwnRegistration();
-  const SpeculativeDrafterKind* kind =
-      resources == nullptr
-          ? nullptr
-          : ShouldUseSpeculativeBackend(request, *resources, kinds);
-  if (kind == nullptr) {
-    return false;
-  }
-  ExecutorBackendRegistry& registry = ExecutorBackendRegistry::Instance();
-  if (registry.IsRegistered(request.backend)) {
-    ABSL_LOG(WARNING) << "NVIDIA speculative backend: another executor is "
-                         "registered for the backend; not used.";
-    return false;
-  }
-  const absl::Status status = registry.TryRegister(
-      request.backend,
-      [kinds = std::move(kinds)](const LlmExecutorSettings& executor_settings,
-                                 ModelResources& model_resources) {
-        return CreateSpeculativeDrafterExecutor(executor_settings,
-                                                model_resources, kinds);
-      },
-      SpeculativeBackendTraits());
-  if (!status.ok()) {
-    ABSL_LOG(WARNING) << "NVIDIA speculative backend: not registered: "
-                      << status;
-    return false;
-  }
-  RegisteredBackend() = request.backend;
-  return true;
 }
 
 }  // namespace litert::lm::nvidia

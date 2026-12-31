@@ -43,13 +43,16 @@
 #include "runtime/executor/executor_backend_registry.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/executor_stats.h"
+#include "runtime/executor/litert_compiled_model_executor_utils.h"
 #include "runtime/executor/llm_executor.h"
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/executor/llm_executor_settings.h"
 #include "runtime/executor/llm_litert_compiled_model_executor_factory.h"
 #include "runtime/executor/nvidia/parallel_mtp/testing/fake_model_test_utils.h"
+#include "runtime/executor/nvidia/prefill_host.h"
 #include "runtime/executor/nvidia/scripted_drafter.h"
 #include "runtime/executor/nvidia/speculative_backend_test_util.h"
+#include "runtime/executor/nvidia/speculative_backend_testing.h"
 #include "runtime/executor/nvidia/speculative_drafter_executor.h"
 #include "runtime/executor/nvidia/speculative_drafter_kind.h"
 #include "runtime/executor/nvidia/stateful_mtp/fake_model_test_utils.h"
@@ -168,6 +171,31 @@ void SetFastEmbeddingsVariable(const char* value) {
     ABSL_CHECK_EQ(setenv(kName, value, /*overwrite=*/1), 0);
   }
 #endif
+}
+
+// The executor that the creator decides on for a run of the command line: the
+// model file `file_name` of the test data on `backend` with speculative
+// decoding on, `dispatch_lib_dir` for LiteRT's dispatch library (empty for
+// the directory of the model), and the prefill host options of the
+// environment. The model is opened as the engine opens it.
+SpeculativeBackendChoice ChoiceForTheModelFile(
+    Backend backend, absl::string_view file_name,
+    const std::string& dispatch_lib_dir,
+    absl::Span<const SpeculativeDrafterKind> kinds, bool test_on_cpu) {
+  auto model_assets = ModelAssets::Create(TestdataPath(file_name));
+  ABSL_CHECK_OK(model_assets);
+  auto settings = LlmExecutorSettings::CreateDefault(*model_assets, backend);
+  ABSL_CHECK_OK(settings);
+  settings->SetSpeculativeDecodingConfig(
+      SpeculativeDecodingConfig{.mode = SpeculativeDecodingMode::kOn});
+  if (!dispatch_lib_dir.empty()) {
+    settings->SetLitertDispatchLibDir(dispatch_lib_dir);
+  }
+  auto resources = BuildLiteRtCompiledModelResources(*model_assets);
+  ABSL_CHECK_OK(resources);
+  return ChooseSpeculativeBackendExecutor(
+      SpeculativeBackendRequestOf(*settings, test_on_cpu),
+      PrefillHostOptions::FromEnvironment(), **resources, kinds);
 }
 
 class SpeculativeBackendTest : public ::testing::Test {
@@ -357,7 +385,7 @@ TEST_F(SpeculativeBackendTest, LeavesTheExecutorOfSomeoneElseRegistered) {
   ASSERT_OK(Registry().Unregister(Backend::NPU));
 }
 
-// The command line's entry point, which opens the model file itself.
+// What the creator decides for the model files of the command line.
 
 TEST_F(SpeculativeBackendTest, IncludesTheBuiltinMtpDrafterKinds) {
   const std::vector<SpeculativeDrafterKind> kinds =
@@ -371,11 +399,12 @@ TEST_F(SpeculativeBackendTest, IncludesTheBuiltinMtpDrafterKinds) {
     EXPECT_NE(kind.create, nullptr);
   }
 
-  MaybeRegisterSpeculativeBackend("npu", TestdataPath("test_lm.litertlm"),
-                                  ::testing::TempDir(),
-                                  SpeculativeDecodingMode::kOn,
-                                  /*deprecated_enable=*/false);
-
+  // A run on the NPU route whose dispatch library is not NVIDIA's is the
+  // stock run, with the built-in kinds too.
+  EXPECT_EQ(ChoiceForTheModelFile(Backend::NPU, "test_lm.litertlm",
+                                  ::testing::TempDir(), kinds,
+                                  /*test_on_cpu=*/false),
+            SpeculativeBackendChoice::kStockExecutor);
   EXPECT_FALSE(Registry().IsRegistered(Backend::NPU));
 }
 
@@ -422,10 +451,10 @@ TEST_F(SpeculativeBackendTest,
     EXPECT_FALSE(Registry().IsRegistered(Backend::CPU));
   }
 
-  MaybeRegisterSpeculativeBackendWithKinds(
-      "cpu", TestdataPath("test_lm.litertlm"), /*dispatch_lib_dir=*/"",
-      SpeculativeDecodingMode::kOn, /*deprecated_enable=*/false,
-      BuiltinSpeculativeDrafterKinds(), /*test_on_cpu=*/true);
+  EXPECT_EQ(ChoiceForTheModelFile(Backend::CPU, "test_lm.litertlm",
+                                  /*dispatch_lib_dir=*/"", builtin,
+                                  /*test_on_cpu=*/true),
+            SpeculativeBackendChoice::kStockExecutor);
   EXPECT_FALSE(Registry().IsRegistered(Backend::CPU));
 
   // Contrast: a stateful MTP drafter registers, and a later sequential drafter
@@ -499,34 +528,28 @@ TEST_F(SpeculativeBackendTest,
 
 TEST_F(SpeculativeBackendTest, LeavesAModelWithoutDrafterToTheStockExecutor) {
   // A bundle that opens, and has no drafter model.
-  MaybeRegisterSpeculativeBackendWithKinds(
-      "cpu", TestdataPath("test_lm.litertlm"), /*dispatch_lib_dir=*/"",
-      SpeculativeDecodingMode::kOn, /*deprecated_enable=*/false,
-      {KindThatMatches(true)}, /*test_on_cpu=*/true);
+  EXPECT_EQ(
+      ChoiceForTheModelFile(Backend::CPU, "test_lm.litertlm",
+                            /*dispatch_lib_dir=*/"", {KindThatMatches(true)},
+                            /*test_on_cpu=*/true),
+      SpeculativeBackendChoice::kStockExecutor);
 
   EXPECT_FALSE(Registry().IsRegistered(Backend::CPU));
 }
 
-TEST_F(SpeculativeBackendTest, LeavesWhatItCannotInspectToTheStockExecutor) {
+TEST_F(SpeculativeBackendTest, LeavesRunsOffItsRouteToTheStockExecutor) {
   const std::vector<SpeculativeDrafterKind> kinds = {KindThatMatches(true)};
-  // A model file that does not exist, a file that is no bundle, a backend
-  // name that nobody knows, the CPU outside tests, and an NPU route without
-  // NVIDIA's dispatch library.
-  MaybeRegisterSpeculativeBackendWithKinds(
-      "cpu", TestdataPath("no_such_model.litertlm"), "",
-      SpeculativeDecodingMode::kOn, false, kinds, /*test_on_cpu=*/true);
-  MaybeRegisterSpeculativeBackendWithKinds(
-      "cpu", TestdataPath("checksum_fake_lm.tflite"), "",
-      SpeculativeDecodingMode::kOn, false, kinds, /*test_on_cpu=*/true);
-  MaybeRegisterSpeculativeBackendWithKinds(
-      "no_such_backend", TestdataPath("test_lm.litertlm"), "",
-      SpeculativeDecodingMode::kOn, false, kinds, /*test_on_cpu=*/true);
-  MaybeRegisterSpeculativeBackendWithKinds(
-      "cpu", TestdataPath("test_lm.litertlm"), "", SpeculativeDecodingMode::kOn,
-      false, kinds, /*test_on_cpu=*/false);
-  MaybeRegisterSpeculativeBackendWithKinds(
-      "npu", TestdataPath("test_lm.litertlm"), ::testing::TempDir(),
-      SpeculativeDecodingMode::kOn, false, kinds, /*test_on_cpu=*/false);
+  // The CPU outside tests, and an NPU route without NVIDIA's dispatch
+  // library. (A model file that does not exist or is no bundle, and a backend
+  // name that nobody knows, fail the engine before it asks for an executor.)
+  EXPECT_EQ(ChoiceForTheModelFile(Backend::CPU, "test_lm.litertlm",
+                                  /*dispatch_lib_dir=*/"", kinds,
+                                  /*test_on_cpu=*/false),
+            SpeculativeBackendChoice::kStockExecutor);
+  EXPECT_EQ(ChoiceForTheModelFile(Backend::NPU, "test_lm.litertlm",
+                                  ::testing::TempDir(), kinds,
+                                  /*test_on_cpu=*/false),
+            SpeculativeBackendChoice::kStockExecutor);
 
   EXPECT_FALSE(Registry().IsRegistered(Backend::CPU));
   EXPECT_FALSE(Registry().IsRegistered(Backend::NPU));

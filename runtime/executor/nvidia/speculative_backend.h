@@ -17,11 +17,9 @@
 
 #include <memory>
 #include <optional>
-#include <string>
 #include <vector>
 
 #include "absl/status/statusor.h"  // from @com_google_absl
-#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "runtime/components/model_resources.h"
 #include "runtime/executor/executor_backend_registry.h"
@@ -221,62 +219,6 @@ bool ExecutorSlotsAskForContinuousBatching(const char* value);
 // is logged unless a backend is taken. Tests that removed the registration
 // (speculative_backend_testing.h) call it again.
 bool RegisterSpeculativeBackend();
-
-// Registers the backend's executor with `ExecutorBackendRegistry`, for the
-// backend named `backend`, if the run asks for speculative decoding of a model
-// that only it runs (see `ShouldUseSpeculativeBackend()`), so that the engine
-// created next uses it. Otherwise does nothing, except to remove a
-// registration that an earlier call made. Never fails a run: a model that
-// cannot be inspected, or a backend that another executor is registered for,
-// leaves the run to the stock executor.
-//
-// A run on the backend whose environment asks for prefill host options (see
-// prefill_host.h) gets them from that executor, or from the prefill host
-// executor, which is registered for it if the run has no such drafter (see
-// `UpdatePrefillHostBackendRegistration()`).
-//
-// The arguments are those of the command line: the backend name, the path of
-// the model file, the directory of LiteRT's dispatch library (empty for the
-// model's directory), the speculative decoding mode and the deprecated switch
-// for it.
-//
-// With the environment variable LITERT_NVIDIA_MTP_TEST_BACKEND=cpu, the CPU
-// backend is taken in place of the NPU route (`test_on_cpu`). For tests only.
-//
-// Not thread-safe with respect to the creation of engines.
-void MaybeRegisterSpeculativeBackend(
-    absl::string_view backend, const std::string& model_path,
-    const std::string& dispatch_lib_dir,
-    std::optional<SpeculativeDecodingMode> mode, bool deprecated_enable);
-
-// As above, with `kinds` in place of the built-in drafter kinds and
-// `test_on_cpu` in place of the environment variable. For tests.
-void MaybeRegisterSpeculativeBackendWithKinds(
-    absl::string_view backend, const std::string& model_path,
-    const std::string& dispatch_lib_dir,
-    std::optional<SpeculativeDecodingMode> mode, bool deprecated_enable,
-    std::vector<SpeculativeDrafterKind> kinds, bool test_on_cpu);
-
-// The part of the above that follows the opening of the model: removes the
-// registration of an earlier call, and registers the executor for the backend
-// of `request` if `ShouldUseSpeculativeBackend()` gives a kind for the model
-// of `resources` (null for a model that is not a bundle of LiteRT models) and
-// no other executor is registered for that backend. Returns whether the
-// executor is registered now. For tests.
-bool UpdateSpeculativeBackendRegistration(
-    const SpeculativeBackendRequest& request, ModelResources* resources,
-    std::vector<SpeculativeDrafterKind> kinds);
-
-// For a run whose environment asks for prefill host options (see
-// prefill_host.h) and that the executor of a drafter does not take: removes
-// the registration of an earlier call, and registers the prefill host
-// executor (prefill_host_executor.h) for the backend of `request`, if that is
-// the NPU route with NVIDIA's dispatch library (or the CPU with
-// `test_on_cpu`), the environment asks for such an option, and no other
-// executor is registered for the backend. Returns whether the executor is
-// registered now. `MaybeRegisterSpeculativeBackend()` calls it; for tests.
-bool UpdatePrefillHostBackendRegistration(
-    const SpeculativeBackendRequest& request);
 
 }  // namespace litert::lm::nvidia
 

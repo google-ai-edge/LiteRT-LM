@@ -46,6 +46,7 @@
 #include "runtime/executor/nvidia/prefill_host.h"
 #include "runtime/executor/nvidia/prefill_host_executor.h"
 #include "runtime/executor/nvidia/speculative_backend.h"
+#include "runtime/executor/nvidia/speculative_backend_testing.h"
 #include "runtime/executor/nvidia/speculative_drafter_executor.h"
 #include "runtime/executor/nvidia/stateful_mtp/fake_model_test_utils.h"
 #include "runtime/executor/run_options.h"
@@ -92,13 +93,26 @@ class PrefillHostExecutorTest : public ::testing::Test {
     EXPECT_FALSE(Registry().IsRegistered(Backend::CPU));
   }
 
-  // Registers as the command line tool does for a run on the CPU test route
-  // of the fake base model, with the mode `mode`.
-  static void RegisterAsTheTool(SpeculativeDecodingMode mode) {
-    MaybeRegisterSpeculativeBackendWithKinds(
-        "cpu", FakeModelPath("fake_base.tflite"), /*dispatch_lib_dir=*/"", mode,
-        /*deprecated_enable=*/false, BuiltinSpeculativeDrafterKinds(),
-        /*test_on_cpu=*/true);
+  // What the creator decides for a run of the command line tool on the CPU
+  // test route of the fake base model, with the mode `mode` and the prefill
+  // host options of the environment.
+  SpeculativeBackendChoice ChoiceForTheTool(SpeculativeDecodingMode mode) {
+    const std::vector<SpeculativeDrafterKind> kinds =
+        BuiltinSpeculativeDrafterKinds();
+    return ChooseSpeculativeBackendExecutor(
+        SpeculativeBackendRequestOf(FakeBaseSettings(mode),
+                                    /*test_on_cpu=*/true),
+        PrefillHostOptions::FromEnvironment(), *resources_, kinds);
+  }
+
+  // The executor that the creator creates for such a run.
+  absl::StatusOr<std::unique_ptr<LlmExecutor>> CreateForTheTool(
+      SpeculativeDecodingMode mode) {
+    const std::vector<SpeculativeDrafterKind> kinds =
+        BuiltinSpeculativeDrafterKinds();
+    return CreateSpeculativeBackendExecutor(
+        FakeBaseSettings(mode), *resources_, kinds, /*test_on_cpu=*/true,
+        PrefillHostOptions::FromEnvironment());
   }
 
   // The fast embeddings are on unless their variable is 0, and a run on the
@@ -109,72 +123,84 @@ class PrefillHostExecutorTest : public ::testing::Test {
   std::unique_ptr<FakeStatefulModelResources> resources_;
 };
 
-// When the executor is registered.
+// When the executor runs a run.
 
-TEST_F(PrefillHostExecutorTest, IsRegisteredUnlessTheFastEmbeddingsAreOff) {
-  RegisterAsTheTool(SpeculativeDecodingMode::kOff);
-  EXPECT_FALSE(Registry().IsRegistered(Backend::CPU));
+TEST_F(PrefillHostExecutorTest, IsChosenUnlessTheFastEmbeddingsAreOff) {
+  EXPECT_EQ(ChoiceForTheTool(SpeculativeDecodingMode::kOff),
+            SpeculativeBackendChoice::kStockExecutor);
   for (const char* value : {static_cast<const char*>(nullptr), "", "1"}) {
     SCOPED_TRACE(value == nullptr ? std::string("unset")
                                   : absl::StrCat("'", value, "'"));
     const ScopedEnvironmentVariable variable("LITERT_NVIDIA_FAST_EMBEDDINGS",
                                              value);
     EXPECT_TRUE(PrefillHostOptions::FromEnvironment().fast_embeddings);
-    RegisterAsTheTool(SpeculativeDecodingMode::kOff);
-    ASSERT_TRUE(Registry().IsRegistered(Backend::CPU));
-    ASSERT_OK_AND_ASSIGN(
-        std::unique_ptr<LlmExecutor> executor,
-        Registry().Create(Backend::CPU, FakeBaseSettings(), *resources_));
+    ASSERT_EQ(ChoiceForTheTool(SpeculativeDecodingMode::kOff),
+              SpeculativeBackendChoice::kPrefillHostExecutor);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> executor,
+                         CreateForTheTool(SpeculativeDecodingMode::kOff));
     EXPECT_NE(dynamic_cast<PrefillHostExecutor*>(executor.get()), nullptr);
   }
 }
 
-TEST_F(PrefillHostExecutorTest, IsNotRegisteredWithoutAVariable) {
+TEST_F(PrefillHostExecutorTest, IsNotChosenWithoutAVariable) {
   LoggedLines log(kHostPrefix);
   for (const char* value : {static_cast<const char*>(nullptr), "", "0"}) {
     SCOPED_TRACE(value == nullptr ? std::string("unset")
                                   : absl::StrCat("'", value, "'"));
     const ScopedEnvironmentVariable variable(kDigestVariable, value);
-    RegisterAsTheTool(SpeculativeDecodingMode::kOff);
-    EXPECT_FALSE(Registry().IsRegistered(Backend::CPU));
+    EXPECT_EQ(ChoiceForTheTool(SpeculativeDecodingMode::kOff),
+              SpeculativeBackendChoice::kStockExecutor);
     EXPECT_FALSE(UpdatePrefillHostBackendRegistration(PlainTestRequest()));
     EXPECT_FALSE(Registry().IsRegistered(Backend::CPU));
+    // The stock executor of such a run logs nothing of the prefill host.
+    ASSERT_OK(CreateForTheTool(SpeculativeDecodingMode::kOff));
   }
   EXPECT_THAT(log.lines(), IsEmpty());
 }
 
-TEST_F(PrefillHostExecutorTest, IsRegisteredForARunThatAsksForAnOption) {
+TEST_F(PrefillHostExecutorTest, IsChosenForARunThatAsksForAnOption) {
   const ScopedEnvironmentVariable variable(kDigestVariable, "1");
   LoggedLines log(kHostPrefix);
-  RegisterAsTheTool(SpeculativeDecodingMode::kOff);
-  ASSERT_TRUE(Registry().IsRegistered(Backend::CPU));
-  EXPECT_THAT(log.lines(),
-              ElementsAre("NVIDIA prefill host: registered for the prefill "
-                          "options of the environment."));
+  ASSERT_EQ(ChoiceForTheTool(SpeculativeDecodingMode::kOff),
+            SpeculativeBackendChoice::kPrefillHostExecutor);
+  EXPECT_THAT(log.lines(), IsEmpty());
 
-  ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<LlmExecutor> executor,
-      Registry().Create(Backend::CPU, FakeBaseSettings(), *resources_));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LlmExecutor> executor,
+                       CreateForTheTool(SpeculativeDecodingMode::kOff));
   EXPECT_NE(dynamic_cast<PrefillHostExecutor*>(executor.get()), nullptr);
+  EXPECT_THAT(log.lines(),
+              ElementsAre("NVIDIA prefill host: running the stock executor "
+                          "with the prefill options of the environment."));
 
-  // A later run without the variable removes the registration.
+  // A later run without the variable is the stock run: nothing is kept.
   {
     const ScopedEnvironmentVariable unset(kDigestVariable, nullptr);
-    RegisterAsTheTool(SpeculativeDecodingMode::kOff);
-    EXPECT_FALSE(Registry().IsRegistered(Backend::CPU));
+    EXPECT_EQ(ChoiceForTheTool(SpeculativeDecodingMode::kOff),
+              SpeculativeBackendChoice::kStockExecutor);
   }
 }
 
-TEST_F(PrefillHostExecutorTest, IsRegisteredForAModelWithoutADrafterToRun) {
+TEST_F(PrefillHostExecutorTest, IsChosenForAModelWithoutADrafterToRun) {
   // The fake base model has no drafter: a run that asks for speculative
   // decoding is left to the stock executor, and with an option to this one.
   const ScopedEnvironmentVariable variable(kDigestVariable, "1");
-  RegisterAsTheTool(SpeculativeDecodingMode::kOn);
-  ASSERT_TRUE(Registry().IsRegistered(Backend::CPU));
+  ASSERT_EQ(ChoiceForTheTool(SpeculativeDecodingMode::kOn),
+            SpeculativeBackendChoice::kPrefillHostExecutor);
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<LlmExecutor> executor,
-      Registry().Create(Backend::CPU, FakeBaseSettings(), *resources_));
+      CreatePrefillHostExecutor(FakeBaseSettings(), *resources_));
   EXPECT_NE(dynamic_cast<PrefillHostExecutor*>(executor.get()), nullptr);
+
+  // With the mode of the run, the stock executor fails to load the model, and
+  // so does the creation of this executor, with the stock executor's error.
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+  const absl::Status stock_status =
+      CreateLlmLiteRtCompiledModelExecutor(
+          FakeBaseSettings(SpeculativeDecodingMode::kOn), env, *resources_)
+          .status();
+  EXPECT_FALSE(stock_status.ok());
+  EXPECT_EQ(CreateForTheTool(SpeculativeDecodingMode::kOn).status(),
+            stock_status);
 }
 
 TEST_F(PrefillHostExecutorTest, LeavesARunWithADrafterToItsExecutor) {

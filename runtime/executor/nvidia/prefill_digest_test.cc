@@ -31,6 +31,7 @@
 #include "runtime/executor/nvidia/host_test_util.h"
 #include "runtime/executor/nvidia/prefill_host_executor.h"
 #include "runtime/executor/nvidia/speculative_backend.h"
+#include "runtime/executor/nvidia/speculative_backend_testing.h"
 #include "runtime/executor/nvidia/speculative_drafter_executor.h"
 #include "runtime/executor/nvidia/stateful_mtp/fake_model_test_utils.h"
 #include "runtime/executor/speculative_decoding_mode.h"

@@ -166,6 +166,7 @@ cc_test(
         ":prefill_host",
         ":prefill_host_executor",
         ":speculative_backend",
+        ":speculative_backend_testing",
         ":speculative_drafter_executor",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/status",
@@ -262,6 +263,7 @@ cc_test(
         ":host_test_util",
         ":prefill_host_executor",
         ":speculative_backend",
+        ":speculative_backend_testing",
         ":speculative_drafter_executor",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/base:log_severity",
@@ -356,6 +358,7 @@ cc_test(
         ":prefill_host",
         ":prefill_host_executor",
         ":speculative_backend",
+        ":speculative_backend_testing",
         ":speculative_drafter_executor",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/container:flat_hash_map",
@@ -466,6 +469,7 @@ cc_test(
         ":prefill_digest",
         ":prefill_host_executor",
         ":speculative_backend",
+        ":speculative_backend_testing",
         ":speculative_drafter_executor",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/strings:string_view",
@@ -572,7 +576,6 @@ cc_library(
     name = "speculative_backend",
     srcs = ["speculative_backend.cc"],
     hdrs = ["speculative_backend.h"],
-    visibility = ["//runtime/engine:__pkg__"],
     deps = [
         ":nvidia_tensor_buffer_copier",
         ":prefill_host",
@@ -580,14 +583,12 @@ cc_library(
         ":speculative_drafter_executor",
         ":speculative_drafter_kind",
         ":tensor_buffer_copier",
-        "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@litert//litert/cc:litert_macros",
         "@litert//litert/cc:litert_model",
@@ -833,16 +834,25 @@ cc_library(
     ],
 )
 
-# Removes the registration of :speculative_backend_registration, for tests.
+# For tests: removes the registration of :speculative_backend_registration, and
+# registers single executors of the package for one model.
 cc_library(
     name = "speculative_backend_testing",
     testonly = True,
     srcs = ["speculative_backend_testing.cc"],
     hdrs = ["speculative_backend_testing.h"],
     deps = [
+        ":prefill_host",
+        ":prefill_host_executor",
         ":speculative_backend",
+        ":speculative_drafter_kind",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status",
+        "//runtime/components:model_resources",
         "//runtime/executor:executor_backend_registry",
         "//runtime/executor:executor_settings_base",
+        "//runtime/executor:llm_executor_settings",
     ],
 )
 
@@ -862,9 +872,11 @@ cc_test(
         "nowindows",
     ],
     deps = [
+        ":prefill_host",
         ":scripted_drafter",
         ":speculative_backend",
         ":speculative_backend_test_util",
+        ":speculative_backend_testing",
         ":speculative_drafter_executor",
         ":speculative_drafter_kind",
         "@com_google_googletest//:gtest_main",
@@ -885,6 +897,7 @@ cc_test(
         "//runtime/executor:executor_backend_registry",
         "//runtime/executor:executor_settings_base",
         "//runtime/executor:executor_stats",
+        "//runtime/executor:litert_compiled_model_executor_utils",
         "//runtime/executor:llm_executor",
         "//runtime/executor:llm_executor_io_types",
         "//runtime/executor:llm_executor_settings",
