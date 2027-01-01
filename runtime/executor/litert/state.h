@@ -62,6 +62,8 @@ class LitertState : public StateInterface {
 
   int GetBatchSize() const override { return batch_size_; }
 
+  AllocationPolicy GetAllocationPolicy() const { return allocation_policy_; }
+
   absl::StatusOr<std::string> Serialize() const override {
     return absl::UnimplementedError("Not implemented");
   }
