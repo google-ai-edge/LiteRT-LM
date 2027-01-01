@@ -19,6 +19,7 @@
 
 # [Google-internal load of `cc_binary`]
 # [Google-internal load of `cc_library`]
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 package(
     default_hdrs_check = "strict",
@@ -438,6 +439,63 @@ cc_binary(
         "//conditions:default": ["-ldl"],
     }),
     deps = ["//c:engine_headers"],
+)
+
+# The C API shared library, linked as for the Python package, registers the
+# executors of this package when a program loads it. A sanitizer build links
+# the library without its link options, so the test is not for those.
+sh_test(
+    name = "litert_lm_shared_library_test",
+    srcs = ["litert_lm_shared_library_test.sh"],
+    args = [
+        "$(rootpath :litert_lm_shared_library_probe)",
+        "$(rootpath //c:litert-lm)",
+        "$(rootpath //runtime/testdata:test_lm.litertlm)",
+    ],
+    data = [
+        ":litert_lm_shared_library_probe",
+        "//c:litert-lm",
+        "//runtime/testdata:test_lm.litertlm",
+    ],
+    tags = [
+        "noandroid",
+        "noasan",
+        "noios",
+        "nomacos",
+        "nomsan",
+        "notsan",
+        "nowindows",
+    ],
+    target_compatible_with = select({
+        "//build_config:nvidia_speculative_enabled_linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+# The same for the DLL, on Windows only.
+cc_test(
+    name = "litert_lm_shared_library_windows_test",
+    srcs = ["litert_lm_shared_library_windows_test.cc"],
+    data = [
+        ":litert_lm_shared_library_probe",
+        "//c:litert-lm",
+        "//runtime/testdata:test_lm.litertlm",
+    ],
+    env = {"LITERT_NVIDIA_MTP_TEST_BACKEND": "cpu"},
+    tags = [
+        "noandroid",
+        "noios",
+        "nolinux",
+        "nomacos",
+    ],
+    target_compatible_with = select({
+        "//build_config:nvidia_speculative_enabled_windows": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/strings",
+    ],
 )
 
 cc_library(

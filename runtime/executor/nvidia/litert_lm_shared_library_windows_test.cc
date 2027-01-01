@@ -75,8 +75,15 @@ std::string ContentOf(const std::string& path) {
 TEST(LitertLmSharedLibraryWindowsTest,
      TheDllRegistersTheCreatorWhenItIsLoaded) {
   ASSERT_STREQ(std::getenv("LITERT_NVIDIA_MTP_TEST_BACKEND"), "cpu");
-  const std::string built_probe =
+  std::string built_probe =
       Runfile("runtime/executor/nvidia/litert_lm_shared_library_probe");
+  std::error_code probe_error;
+  if (!std::filesystem::exists(built_probe, probe_error)) {
+    const std::string exe_probe = absl::StrCat(built_probe, ".exe");
+    if (std::filesystem::exists(exe_probe, probe_error)) {
+      built_probe = exe_probe;
+    }
+  }
   const std::string library = Runfile("c/litert-lm.dll");
   const std::string model = Runfile("runtime/testdata/test_lm.litertlm");
   for (const std::string& file : {built_probe, library, model}) {

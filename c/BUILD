@@ -795,5 +795,10 @@ cc_binary(
         "//sync:model_sync",
     ] + select({
         "//conditions:default": [],
+    }) + select({
+        "//build_config:enable_nvidia_speculative": [
+            "//runtime/executor/nvidia:speculative_backend_registration",
+        ],
+        "//conditions:default": [],
     }),
 )

@@ -483,7 +483,8 @@ selects.config_setting_group(
     visibility = ["//visibility:public"],
 )
 
-# Links the NVIDIA speculative decoding backend into litert_lm_advanced_main.
+# Links the NVIDIA speculative decoding backend into litert_lm_advanced_main
+# and the C API shared library (//c:litert-lm, which the Python package loads).
 # Enabled by default on Linux and Windows (including OSS) so NVIDIA MTP works
 # out of the box; no other platform ever links it. Pass
 # --//build_config:enable_nvidia_speculative_backend=false
