@@ -414,8 +414,10 @@ cc_test(
         "@litert//litert/cc/internal:litert_logging",
         "//runtime/proto:llm_metadata_cc_proto",
         "//runtime/util:litert_lm_loader",
+        "//runtime/util:memory_mapped_file",
         "//runtime/util:scoped_file",
         "//runtime/util:test_utils",
+        "//schema/core:litertlm_header_schema",
     ],
 )
 

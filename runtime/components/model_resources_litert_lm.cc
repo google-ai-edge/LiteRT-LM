@@ -233,10 +233,11 @@ absl::StatusOr<std::unique_ptr<Tokenizer>> ModelResourcesLitertLm::GetTokenizer(
 absl::StatusOr<std::unique_ptr<Tokenizer>> ModelResourcesLitertLm::GetTokenizer(
     absl::string_view model_type_str) {
   auto sp_tokenizer =
-      litert_lm_loader_->GetSentencePieceTokenizer(model_type_str);
+      litert_lm_loader_->GetScopedSentencePieceTokenizer(model_type_str);
 #ifdef ENABLE_SENTENCEPIECE_TOKENIZER
   if (sp_tokenizer) {
-    return SentencePieceTokenizer::CreateFromBuffer(sp_tokenizer->StrView());
+    return SentencePieceTokenizer::CreateFromBuffer(
+        sp_tokenizer->Buffer().StrView());
   }
 #endif  // ENABLE_SENTENCEPIECE_TOKENIZER
 
@@ -283,8 +284,7 @@ ModelResourcesLitertLm::GetLlmMetadata() {
     }
     auto buffer_ref = litert_lm_loader_->GetLlmMetadata();
     auto llm_metadata = std::make_unique<proto::LlmMetadata>();
-    if (!llm_metadata->ParseFromString(
-            std::string(buffer_ref.StrView()))) {  // NOLINT
+    if (!llm_metadata->ParseFromArray(buffer_ref.Data(), buffer_ref.Size())) {
       return absl::InternalError("Failed to parse LlmMetadata");
     }
     llm_metadata_ = std::move(llm_metadata);
@@ -301,8 +301,8 @@ ModelResourcesLitertLm::GetExecutorMetadata() {
           "ExecutorMetadata not found in the model file.");
     }
     auto executor_metadata = std::make_unique<proto::ExecutorMetadata>();
-    if (!executor_metadata->ParseFromString(
-            std::string(buffer_ref_or->StrView()))) {  // NOLINT
+    if (!executor_metadata->ParseFromArray(buffer_ref_or->Data(),
+                                           buffer_ref_or->Size())) {
       return absl::InternalError("Failed to parse ExecutorMetadata");
     }
     executor_metadata_ = std::move(executor_metadata);
@@ -318,8 +318,8 @@ ModelResourcesLitertLm::GetEmbeddingMetadata() {
       return absl::NotFoundError("No EmbeddingMetadata found in the model.");
     }
     auto embedding_metadata = std::make_unique<proto::EmbeddingMetadata>();
-    if (!embedding_metadata->ParseFromString(
-            std::string(buffer_ref->StrView()))) {  // NOLINT
+    if (!embedding_metadata->ParseFromArray(buffer_ref->Data(),
+                                            buffer_ref->Size())) {
       return absl::InternalError("Failed to parse EmbeddingMetadata");
     }
     embedding_metadata_ = std::move(embedding_metadata);
