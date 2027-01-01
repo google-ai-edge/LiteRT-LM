@@ -382,6 +382,14 @@ bool LitertLmLoader::HasSection(const BufferKey& buffer_key) const {
   return it != section_locations_.end() && it->second.second > it->second.first;
 }
 
+bool LitertLmLoader::IsSectionMapped(const BufferKey& buffer_key) {
+  if (std::holds_alternative<std::shared_ptr<MemoryMappedFile>>(model_source_)) {
+    return HasSection(buffer_key);
+  }
+  absl::ReaderMutexLock lock(section_buffers_mutex_);
+  return section_buffers_.find(buffer_key) != section_buffers_.end();
+}
+
 bool LitertLmLoader::HasTFLiteModel(
     proto::LlmMetadata::TfLiteModelType model_type) const {
   return HasTFLiteModel(TfLiteModelTypeToWireString(model_type));

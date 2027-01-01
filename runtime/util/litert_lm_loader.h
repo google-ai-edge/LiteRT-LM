@@ -130,6 +130,9 @@ class LitertLmLoader {
   // model header.
   bool HasSection(const BufferKey& buffer_key) const;
 
+    bool IsSectionMapped(const BufferKey& buffer_key)
+            ABSL_LOCKS_EXCLUDED(section_buffers_mutex_);
+
   // Returns true if a TFLite model section for the given model type is
   // declared in the model header.
   bool HasTFLiteModel(proto::LlmMetadata::TfLiteModelType model_type) const;

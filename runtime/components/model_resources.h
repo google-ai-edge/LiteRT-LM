@@ -119,6 +119,7 @@ absl::StatusOr<litert::Model> CreateLiteRtModelFromFd(int fd, size_t offset,
 struct FileRegion {
   size_t offset;
   size_t size;
+  bool is_mapped = false;
 };
 
 // External buffer group name of a model's own TFLiteWeights section. The same

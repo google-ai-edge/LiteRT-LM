@@ -84,6 +84,16 @@ TEST(MemoryMappedFile, SucceedsMappingReadOnlyAccess) {
   CheckContents(**slice, "foo bar");
 }
 
+TEST(MemoryMappedFileDeathTest, ReadOnlyMappingRejectsWrites) {
+  const auto path = std::filesystem::path(::testing::TempDir()) / "readonly.bin";
+  WriteFile(path.string(), "abc");
+  auto mapping =
+      MemoryMappedFile::Create(path.string(), MemoryMappedFile::Access::kRead);
+  ASSERT_OK(mapping);
+  auto* data = static_cast<volatile char*>((*mapping)->data());
+  EXPECT_DEATH_IF_SUPPORTED(data[0] = 'x', "");
+}
+
 TEST(MemoryMappedFile, SucceedsMappingOpenFile) {
   auto path = std::filesystem::path(::testing::TempDir()) / "file.txt";
   WriteFile(path.string(), "foo bar");
