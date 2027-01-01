@@ -3595,5 +3595,416 @@ TEST_F(LlmLiteRtNpuDecodeStepTest,
               ElementsAre(1, 2, 3, 6, 7));
 }
 
+TEST_F(ExecutorUtilsTest, EnableConvStatePingPongSwapsInputAndOutputBuffers) {
+  NpuContextGroup group;
+  auto& ctx = group.text_decoder_inference_context;
+
+  std::vector<float> initial_cache = {1.0f, 2.0f, 3.0f, 4.0f};
+  std::vector<float> initial_slice = {5.0f, 6.0f, 7.0f, 8.0f};
+  std::vector<float> initial_prefill_slice = {9.0f, 10.0f, 11.0f, 12.0f};
+
+  TensorBuffer cache_buf = CreateTensorBufferWithDims(
+      initial_cache, ElementType::Float32, {1, 2, 2});
+  TensorBuffer decode_slice_buf = CreateTensorBufferWithDims(
+      initial_slice, ElementType::Float32, {1, 2, 2});
+  TensorBuffer prefill_slice_buf = CreateTensorBufferWithDims(
+      initial_prefill_slice, ElementType::Float32, {1, 2, 2});
+
+  const LiteRtTensorBuffer orig_cache_handle = cache_buf.Get();
+  const LiteRtTensorBuffer orig_slice_handle = decode_slice_buf.Get();
+
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer dec_in, cache_buf.Duplicate());
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer pre_in, cache_buf.Duplicate());
+  ctx.decode_input_buffers.emplace("kv_cache_c_0", std::move(dec_in));
+  ctx.prefill_input_buffers.emplace("kv_cache_c_0", std::move(pre_in));
+  group.input_kv_cache_buffers.emplace("kv_cache_c_0", std::move(cache_buf));
+  ctx.decode_output_buffers.emplace("kv_slice_c_0",
+                                    std::move(decode_slice_buf));
+  ctx.prefill_output_buffers.emplace("kv_slice_c_0",
+                                     std::move(prefill_slice_buf));
+
+  ASSERT_TRUE(EnableConvStatePingPong(group).ok());
+  ASSERT_EQ(group.conv_ping_pong_pairs.size(), 1);
+  // Prefill output should now alias decode output before any swap.
+  EXPECT_EQ(ctx.prefill_output_buffers.at("kv_slice_c_0").Get(),
+            orig_slice_handle);
+
+  // First swap: previous output becomes next input across all maps.
+  ASSERT_TRUE(SwapConvStateBuffers(group).ok());
+  EXPECT_EQ(group.input_kv_cache_buffers.at("kv_cache_c_0").Get(),
+            orig_slice_handle);
+  EXPECT_EQ(ctx.decode_input_buffers.at("kv_cache_c_0").Get(),
+            orig_slice_handle);
+  EXPECT_EQ(ctx.prefill_input_buffers.at("kv_cache_c_0").Get(),
+            orig_slice_handle);
+  EXPECT_EQ(ctx.decode_output_buffers.at("kv_slice_c_0").Get(),
+            orig_cache_handle);
+  EXPECT_EQ(ctx.prefill_output_buffers.at("kv_slice_c_0").Get(),
+            orig_cache_handle);
+
+  // Second swap: returns to original handle assignment.
+  ASSERT_TRUE(SwapConvStateBuffers(group).ok());
+  EXPECT_EQ(group.input_kv_cache_buffers.at("kv_cache_c_0").Get(),
+            orig_cache_handle);
+  EXPECT_EQ(ctx.decode_input_buffers.at("kv_cache_c_0").Get(),
+            orig_cache_handle);
+  EXPECT_EQ(ctx.prefill_input_buffers.at("kv_cache_c_0").Get(),
+            orig_cache_handle);
+  EXPECT_EQ(ctx.decode_output_buffers.at("kv_slice_c_0").Get(),
+            orig_slice_handle);
+  EXPECT_EQ(ctx.prefill_output_buffers.at("kv_slice_c_0").Get(),
+            orig_slice_handle);
+}
+
+TEST_F(ExecutorUtilsTest, EnableConvStatePingPongSkippedOnShapeMismatch) {
+  NpuContextGroup group;
+  auto& ctx = group.text_decoder_inference_context;
+
+  TensorBuffer cache_buf = CreateTensorBufferWithDims(
+      std::vector<float>(4, 0.0f), ElementType::Float32, {1, 2, 2});
+  TensorBuffer mismatched_slice = CreateTensorBufferWithDims(
+      std::vector<float>(6, 0.0f), ElementType::Float32, {1, 3, 2});
+
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer dec_in, cache_buf.Duplicate());
+  ctx.decode_input_buffers.emplace("kv_cache_c_0", std::move(dec_in));
+  group.input_kv_cache_buffers.emplace("kv_cache_c_0", std::move(cache_buf));
+  ctx.decode_output_buffers.emplace("kv_slice_c_0",
+                                    std::move(mismatched_slice));
+
+  ASSERT_TRUE(EnableConvStatePingPong(group).ok());
+  EXPECT_TRUE(group.conv_ping_pong_pairs.empty());
+}
+
+TEST_F(ExecutorUtilsTest, EnableConvStatePingPongRequiresAllConvLayers) {
+  NpuContextGroup group;
+  auto& ctx = group.text_decoder_inference_context;
+
+  // Layer 0 qualifies; layer 1 has a mismatched slice shape.
+  TensorBuffer cache0 = CreateTensorBufferWithDims(
+      std::vector<float>(4, 0.0f), ElementType::Float32, {1, 2, 2});
+  TensorBuffer slice0 = CreateTensorBufferWithDims(
+      std::vector<float>(4, 1.0f), ElementType::Float32, {1, 2, 2});
+  TensorBuffer prefill_slice0 = CreateTensorBufferWithDims(
+      std::vector<float>(4, 2.0f), ElementType::Float32, {1, 2, 2});
+  const LiteRtTensorBuffer orig_prefill_slice0_handle = prefill_slice0.Get();
+
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer dec_in0, cache0.Duplicate());
+  ctx.decode_input_buffers.emplace("kv_cache_c_0", std::move(dec_in0));
+  group.input_kv_cache_buffers.emplace("kv_cache_c_0", std::move(cache0));
+  ctx.decode_output_buffers.emplace("kv_slice_c_0", std::move(slice0));
+  ctx.prefill_output_buffers.emplace("kv_slice_c_0", std::move(prefill_slice0));
+
+  TensorBuffer cache1 = CreateTensorBufferWithDims(
+      std::vector<float>(4, 0.0f), ElementType::Float32, {1, 2, 2});
+  TensorBuffer mismatched_slice1 = CreateTensorBufferWithDims(
+      std::vector<float>(6, 0.0f), ElementType::Float32, {1, 3, 2});
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer dec_in1, cache1.Duplicate());
+  ctx.decode_input_buffers.emplace("kv_cache_c_1", std::move(dec_in1));
+  group.input_kv_cache_buffers.emplace("kv_cache_c_1", std::move(cache1));
+  ctx.decode_output_buffers.emplace("kv_slice_c_1",
+                                    std::move(mismatched_slice1));
+
+  ASSERT_TRUE(EnableConvStatePingPong(group).ok());
+  EXPECT_TRUE(group.conv_ping_pong_pairs.empty());
+  EXPECT_EQ(ctx.prefill_output_buffers.at("kv_slice_c_0").Get(),
+            orig_prefill_slice0_handle);
+}
+
+TEST_F(ExecutorUtilsTest, EnableConvStatePingPongSkippedOnSizeMismatch) {
+  NpuContextGroup group;
+  auto& ctx = group.text_decoder_inference_context;
+
+  RankedTensorType type = MakeType(ElementType::Float32, {1, 2, 2});
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer cache_buf,
+      TensorBuffer::CreateManagedHostMemory(type, /*buffer_size=*/16));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer oversized_slice,
+      TensorBuffer::CreateManagedHostMemory(type, /*buffer_size=*/64));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer dec_in, cache_buf.Duplicate());
+  ctx.decode_input_buffers.emplace("kv_cache_c_0", std::move(dec_in));
+  group.input_kv_cache_buffers.emplace("kv_cache_c_0", std::move(cache_buf));
+  ctx.decode_output_buffers.emplace("kv_slice_c_0", std::move(oversized_slice));
+
+  ASSERT_TRUE(EnableConvStatePingPong(group).ok());
+  EXPECT_TRUE(group.conv_ping_pong_pairs.empty());
+}
+
+TEST_F(ExecutorUtilsTest,
+       EnableConvStatePingPongWithCompiledModelPreRegistersBuffers) {
+  const std::vector<uint8_t> model_buffer = BuildDecodeTextDecoderModelBuffer();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto compiled_model,
+      ::litert::CompiledModel::Create(
+          *env_,
+          ::litert::BufferRef<uint8_t>(model_buffer.data(),
+                                       model_buffer.size()),
+          ::litert::HwAccelerators::kCpu));
+
+  NpuContextGroup group;
+  auto& ctx = group.text_decoder_inference_context;
+  TensorBuffer cache_buf = CreateTensorBufferWithDims(
+      std::vector<float>(4, 0.0f), ElementType::Float32, {1, 2, 2});
+  TensorBuffer slice_buf = CreateTensorBufferWithDims(
+      std::vector<float>(4, 1.0f), ElementType::Float32, {1, 2, 2});
+  LITERT_ASSERT_OK_AND_ASSIGN(TensorBuffer dec_in, cache_buf.Duplicate());
+  ctx.decode_input_buffers.emplace("kv_cache_c_0", std::move(dec_in));
+  group.input_kv_cache_buffers.emplace("kv_cache_c_0", std::move(cache_buf));
+  ctx.decode_output_buffers.emplace("kv_slice_c_0", std::move(slice_buf));
+
+  ASSERT_OK(EnableConvStatePingPong(group, &compiled_model));
+  EXPECT_EQ(group.conv_ping_pong_pairs.size(), 1);
+}
+
+TEST_F(ExecutorUtilsTest,
+       ConvStatePingPongOddStepsSaveResetRestoreMatchesCopyPath) {
+  constexpr int kConvElems = 4;
+  constexpr int kKvSeq = 8;
+  constexpr int kKvHidden = 2;
+
+  struct Pipeline {
+    NpuContextGroup group;
+    absl::flat_hash_map<absl::string_view, TensorBuffer> cache_update_in;
+    absl::flat_hash_map<absl::string_view, TensorBuffer> cache_update_out;
+    NpuGraphLayout layout;
+    bool ping_pong = false;
+    LiteRtTensorBuffer orig_cache_handle = nullptr;
+    LiteRtTensorBuffer orig_slice_handle = nullptr;
+  };
+
+  auto make_pipeline = [&](bool enable_ping_pong,
+                           ::litert::CompiledModel* compiled_model) {
+    Pipeline p;
+    p.ping_pong = enable_ping_pong;
+    auto& ctx = p.group.text_decoder_inference_context;
+
+    // Conv state buffers.
+    TensorBuffer conv_cache = CreateTensorBufferWithDims(
+        std::vector<float>(kConvElems, 0.0f), ElementType::Float32, {1, 2, 2});
+    TensorBuffer conv_dec_slice = CreateTensorBufferWithDims(
+        std::vector<float>(kConvElems, 0.0f), ElementType::Float32, {1, 2, 2});
+    TensorBuffer conv_pre_slice = CreateTensorBufferWithDims(
+        std::vector<float>(kConvElems, 0.0f), ElementType::Float32, {1, 2, 2});
+    p.orig_cache_handle = conv_cache.Get();
+    p.orig_slice_handle = conv_dec_slice.Get();
+
+    // K/V cache buffers to verify combined KV + conv cache update behavior.
+    TensorBuffer k_cache = CreateTensorBufferWithDims(
+        std::vector<float>(kKvSeq * kKvHidden, 0.0f), ElementType::Float32,
+        {1, 1, kKvSeq, kKvHidden});
+    TensorBuffer v_cache = CreateTensorBufferWithDims(
+        std::vector<float>(kKvSeq * kKvHidden, 0.0f), ElementType::Float32,
+        {1, 1, kKvSeq, kKvHidden});
+    TensorBuffer k_slice = CreateTensorBufferWithDims(
+        std::vector<float>(kKvHidden, 0.0f), ElementType::Float32,
+        {1, 1, 1, kKvHidden});
+    TensorBuffer v_slice = CreateTensorBufferWithDims(
+        std::vector<float>(kKvHidden, 0.0f), ElementType::Float32,
+        {1, 1, 1, kKvHidden});
+    TensorBuffer input_pos = CreateTensorBufferWithDims(
+        std::vector<int32_t>{0}, ElementType::Int32, {1});
+
+    auto dup = [](const TensorBuffer& b) {
+      auto d = b.Duplicate();
+      ABSL_CHECK(d.HasValue());
+      return std::move(*d);
+    };
+
+    p.group.input_kv_cache_buffers.emplace("kv_cache_c_0", dup(conv_cache));
+    p.group.input_kv_cache_buffers.emplace("kv_cache_k_0", dup(k_cache));
+    p.group.input_kv_cache_buffers.emplace("kv_cache_v_0", dup(v_cache));
+
+    ctx.decode_input_buffers.emplace("kv_cache_c_0", dup(conv_cache));
+    ctx.prefill_input_buffers.emplace("kv_cache_c_0", dup(conv_cache));
+    ctx.decode_output_buffers.emplace("kv_slice_c_0",
+                                      std::move(conv_dec_slice));
+    ctx.prefill_output_buffers.emplace("kv_slice_c_0",
+                                       std::move(conv_pre_slice));
+
+    if (enable_ping_pong) {
+      ABSL_CHECK_OK(EnableConvStatePingPong(p.group, compiled_model));
+      ABSL_CHECK_EQ(p.group.conv_ping_pong_pairs.size(), 1u);
+    }
+
+    p.cache_update_in.emplace("input_pos", std::move(input_pos));
+    p.cache_update_in.emplace("kv_cache_k_0", dup(k_cache));
+    p.cache_update_in.emplace("kv_cache_v_0", dup(v_cache));
+    p.cache_update_in.emplace("kv_slice_k_0", dup(k_slice));
+    p.cache_update_in.emplace("kv_slice_v_0", dup(v_slice));
+    p.cache_update_in.emplace("kv_cache_c_0", std::move(conv_cache));
+    p.cache_update_in.emplace(
+        "kv_slice_c_0", dup(ctx.decode_output_buffers.at("kv_slice_c_0")));
+    p.cache_update_out.emplace("kv_cache_k_0", std::move(k_cache));
+    p.cache_update_out.emplace("kv_cache_v_0", std::move(v_cache));
+
+    p.layout.kv_cache_buffers["kv_cache_k_0"] = {/*sequence_axis=*/2,
+                                                 /*is_local=*/false};
+    p.layout.kv_cache_buffers["kv_cache_v_0"] = {/*sequence_axis=*/2,
+                                                 /*is_local=*/false};
+    p.layout.kv_cache_buffers["kv_slice_k_0"] = {/*sequence_axis=*/2,
+                                                 /*is_local=*/false};
+    p.layout.kv_cache_buffers["kv_slice_v_0"] = {/*sequence_axis=*/2,
+                                                 /*is_local=*/false};
+    return p;
+  };
+
+  auto read_floats = [](TensorBuffer& buf, int count) {
+    std::vector<float> vals(count);
+    ABSL_CHECK(buf.Read<float>(absl::MakeSpan(vals)));
+    return vals;
+  };
+
+  // Simulates one prefill or decode step: reads active conv input, writes
+  // recurrent conv output slice, runs HWKVCacheUpdate, and swaps on success.
+  auto run_step = [&](Pipeline& p, bool is_prefill, int pos,
+                      float step_val) -> absl::Status {
+    auto& ctx = p.group.text_decoder_inference_context;
+    TensorBuffer& conv_in = is_prefill
+                                ? ctx.prefill_input_buffers.at("kv_cache_c_0")
+                                : ctx.decode_input_buffers.at("kv_cache_c_0");
+    TensorBuffer& conv_out = is_prefill
+                                 ? ctx.prefill_output_buffers.at("kv_slice_c_0")
+                                 : ctx.decode_output_buffers.at("kv_slice_c_0");
+
+    std::vector<float> in_vals = read_floats(conv_in, kConvElems);
+    std::vector<float> out_vals(kConvElems);
+    for (int i = 0; i < kConvElems; ++i) {
+      out_vals[i] = in_vals[i] * 0.5f + step_val + static_cast<float>(i);
+    }
+    ABSL_CHECK(conv_out.Write<float>(absl::MakeConstSpan(out_vals)));
+
+    // Keep copy-path cache_update_in slice pointing to the stage's conv output.
+    if (!p.ping_pong) {
+      auto slice_dup = conv_out.Duplicate();
+      ABSL_CHECK(slice_dup.HasValue());
+      p.cache_update_in.insert_or_assign("kv_slice_c_0", std::move(*slice_dup));
+    }
+    ABSL_CHECK(p.cache_update_in.at("input_pos")
+                   .Write<int32_t>(absl::MakeConstSpan(std::vector<int32_t>{pos})));
+
+    absl::Status status = HWKVCacheUpdate(
+        p.cache_update_in, p.cache_update_out, &p.layout, /*quant_params=*/{},
+        /*num_valid_tokens=*/-1, /*skip_conv_state_copy=*/p.ping_pong);
+    if (!status.ok()) {
+      return status;
+    }
+    if (p.ping_pong) {
+      return SwapConvStateBuffers(p.group);
+    }
+    return absl::OkStatus();
+  };
+
+  const std::vector<uint8_t> model_buffer = BuildDecodeTextDecoderModelBuffer();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto compiled_model,
+      ::litert::CompiledModel::Create(
+          *env_,
+          ::litert::BufferRef<uint8_t>(model_buffer.data(),
+                                       model_buffer.size()),
+          ::litert::HwAccelerators::kCpu));
+
+  Pipeline copy_pipe = make_pipeline(/*enable_ping_pong=*/false, nullptr);
+  Pipeline pp_pipe = make_pipeline(/*enable_ping_pong=*/true, &compiled_model);
+
+  // Run an odd number of steps (1 prefill + 2 decode = 3 steps) so ping-pong
+  // buffers end in the swapped handle assignment.
+  ASSERT_OK(run_step(copy_pipe, /*is_prefill=*/true, /*pos=*/0, 1.0f));
+  ASSERT_OK(run_step(pp_pipe, /*is_prefill=*/true, /*pos=*/0, 1.0f));
+  ASSERT_OK(run_step(copy_pipe, /*is_prefill=*/false, /*pos=*/1, 2.0f));
+  ASSERT_OK(run_step(pp_pipe, /*is_prefill=*/false, /*pos=*/1, 2.0f));
+  ASSERT_OK(run_step(copy_pipe, /*is_prefill=*/false, /*pos=*/2, 3.0f));
+  ASSERT_OK(run_step(pp_pipe, /*is_prefill=*/false, /*pos=*/2, 3.0f));
+
+  // Verify ping-pong is in the swapped state after 3 (odd) steps and matches
+  // the copy path bit-for-bit.
+  EXPECT_EQ(pp_pipe.group.input_kv_cache_buffers.at("kv_cache_c_0").Get(),
+            pp_pipe.orig_slice_handle);
+  const std::vector<float> saved_expected = read_floats(
+      copy_pipe.group.input_kv_cache_buffers.at("kv_cache_c_0"), kConvElems);
+  EXPECT_EQ(
+      read_floats(pp_pipe.group.input_kv_cache_buffers.at("kv_cache_c_0"),
+                  kConvElems),
+      saved_expected);
+
+  // Verify a failed cache update does not swap conv state buffers.
+  EXPECT_THAT(run_step(copy_pipe, /*is_prefill=*/false, /*pos=*/kKvSeq + 1,
+                       99.0f),
+              StatusIs(absl::StatusCode::kOutOfRange));
+  EXPECT_THAT(
+      run_step(pp_pipe, /*is_prefill=*/false, /*pos=*/kKvSeq + 1, 99.0f),
+      StatusIs(absl::StatusCode::kOutOfRange));
+  EXPECT_EQ(pp_pipe.group.input_kv_cache_buffers.at("kv_cache_c_0").Get(),
+            pp_pipe.orig_slice_handle);
+  EXPECT_EQ(
+      read_floats(pp_pipe.group.input_kv_cache_buffers.at("kv_cache_c_0"),
+                  kConvElems),
+      saved_expected);
+
+  // Save snapshots from `input_kv_cache_buffers` (matching CloneContext()).
+  auto save_conv = [&](Pipeline& p) {
+    auto& src = p.group.input_kv_cache_buffers.at("kv_cache_c_0");
+    TensorBuffer snap = CreateTensorBufferWithDims(
+        read_floats(src, kConvElems), ElementType::Float32, {1, 2, 2});
+    return snap;
+  };
+  TensorBuffer copy_snapshot = save_conv(copy_pipe);
+  TensorBuffer pp_snapshot = save_conv(pp_pipe);
+
+  // Advance both pipelines 2 more steps so live state diverges from snapshot.
+  ASSERT_OK(run_step(copy_pipe, /*is_prefill=*/false, /*pos=*/3, 10.0f));
+  ASSERT_OK(run_step(pp_pipe, /*is_prefill=*/false, /*pos=*/3, 10.0f));
+  ASSERT_OK(run_step(copy_pipe, /*is_prefill=*/false, /*pos=*/4, 20.0f));
+  ASSERT_OK(run_step(pp_pipe, /*is_prefill=*/false, /*pos=*/4, 20.0f));
+  EXPECT_NE(
+      read_floats(pp_pipe.group.input_kv_cache_buffers.at("kv_cache_c_0"),
+                  kConvElems),
+      saved_expected);
+
+  // Reset both pipelines (matching LlmLiteRtNpuCompiledModelExecutor::Reset()).
+  auto reset_pipeline = [](Pipeline& p) {
+    auto& ctx = p.group.text_decoder_inference_context;
+    ASSERT_OK(ClearKVCacheBuffers(ctx.decode_input_buffers));
+    ASSERT_OK(ClearKVCacheBuffers(ctx.prefill_input_buffers));
+  };
+  reset_pipeline(copy_pipe);
+  reset_pipeline(pp_pipe);
+  EXPECT_EQ(
+      read_floats(copy_pipe.group.input_kv_cache_buffers.at("kv_cache_c_0"),
+                  kConvElems),
+      std::vector<float>(kConvElems, 0.0f));
+  EXPECT_EQ(
+      read_floats(pp_pipe.group.input_kv_cache_buffers.at("kv_cache_c_0"),
+                  kConvElems),
+      std::vector<float>(kConvElems, 0.0f));
+
+  // Restore saved snapshots into `input_kv_cache_buffers` (matching
+  // RestoreContext()).
+  ASSERT_OK(NpuKVCache::CopySingleKVCacheBuffer(
+      copy_snapshot, copy_pipe.group.input_kv_cache_buffers.at("kv_cache_c_0"),
+      /*active_seq_len=*/3, /*kv_cache_init_value=*/0, /*sequence_axis=*/1));
+  ASSERT_OK(NpuKVCache::CopySingleKVCacheBuffer(
+      pp_snapshot, pp_pipe.group.input_kv_cache_buffers.at("kv_cache_c_0"),
+      /*active_seq_len=*/3, /*kv_cache_init_value=*/0, /*sequence_axis=*/1));
+
+  // Continue running decode and prefill from the restored state and verify
+  // exact parity between ping-pong and copy paths.
+  ASSERT_OK(run_step(copy_pipe, /*is_prefill=*/false, /*pos=*/3, 7.0f));
+  ASSERT_OK(run_step(pp_pipe, /*is_prefill=*/false, /*pos=*/3, 7.0f));
+  EXPECT_EQ(
+      read_floats(pp_pipe.group.input_kv_cache_buffers.at("kv_cache_c_0"),
+                  kConvElems),
+      read_floats(copy_pipe.group.input_kv_cache_buffers.at("kv_cache_c_0"),
+                  kConvElems));
+
+  ASSERT_OK(run_step(copy_pipe, /*is_prefill=*/true, /*pos=*/4, 11.0f));
+  ASSERT_OK(run_step(pp_pipe, /*is_prefill=*/true, /*pos=*/4, 11.0f));
+  EXPECT_EQ(
+      read_floats(pp_pipe.group.input_kv_cache_buffers.at("kv_cache_c_0"),
+                  kConvElems),
+      read_floats(copy_pipe.group.input_kv_cache_buffers.at("kv_cache_c_0"),
+                  kConvElems));
+}
+
 }  // namespace
 }  // namespace litert::lm

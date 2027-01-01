@@ -2196,6 +2196,10 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::PrefillCommonPipeline(
         absl::ToInt64Microseconds(absl::Now() - start);
   }
 
+  if (!ActiveContextGroup().conv_ping_pong_pairs.empty()) {
+    LITERT_RETURN_IF_ERROR(SwapConvStateBuffers(ActiveContextGroup()));
+  }
+
   return absl::OkStatus();
 }
 
@@ -2284,6 +2288,10 @@ absl::Status LlmLiteRtNpuCompiledModelExecutor::DecodeInternal(
         ActiveContextGroup().decode_aux_signatures.cache_update));
     latency_stats_.decode_cache_update_inference_latency_us +=
         absl::ToInt64Microseconds(absl::Now() - start);
+  }
+
+  if (!ActiveContextGroup().conv_ping_pong_pairs.empty()) {
+    LITERT_RETURN_IF_ERROR(SwapConvStateBuffers(ActiveContextGroup()));
   }
   return absl::OkStatus();
 }
@@ -3935,6 +3943,14 @@ LlmLiteRtNpuCompiledModelExecutor::Create(
                       first_verify_aux_sigs.rope, first_prefill_in,
                       first_decode_in, first_verify_in));
 
+  if (cache_update_method == KVCacheUpdateMethod::kWH &&
+      context_groups.size() == 1 && !is_dynamic_model &&
+      !text_decoder_compiled_model.FindSignature(
+          context_groups[0].verify_signature)) {
+    LITERT_RETURN_IF_ERROR(EnableConvStatePingPong(
+        context_groups[0], &text_decoder_compiled_model));
+  }
+
   LITERT_ASSIGN_OR_RETURN(
       auto main_cache,
       NpuKVCache::Create(
@@ -3950,6 +3966,11 @@ LlmLiteRtNpuCompiledModelExecutor::Create(
           context_groups[0]
               .text_decoder_inference_context.verify_output_buffers,
           kv_quant_params, &context_groups[0].layout, kv_cache_init_value));
+
+  if (!context_groups.empty() &&
+      !context_groups[0].conv_ping_pong_pairs.empty()) {
+    main_cache.SetSkipConvStateCopy(true);
+  }
 
   // Initialize NpuEmbedder (encapsulating all PLE parsing and embedding lookup
   // manager).
