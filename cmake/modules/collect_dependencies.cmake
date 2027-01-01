@@ -51,7 +51,6 @@ target_link_libraries(LITERTLM_DEPS INTERFACE
     kissfft_lib
     miniaudio_lib
     minizip_lib
-    minja_lib
     antlr_lib
     stb_impl
     highway_lib

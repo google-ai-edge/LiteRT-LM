@@ -139,7 +139,6 @@ target_include_directories(litert_support
     "${LITERTLM_TOKENIZERS_INCLUDE_DIR}"
     "${LITERTLM_MINIAUDIO_SRC_DIR}"
     "${LITERTLM_MINIZIP_SRC_DIR}/minizip"
-    "${LITERTLM_MINJA_SRC_DIR}/include"
     "${LITERTLM_JSON_SRC_DIR}/include"
     "${LITERTLM_STB_SRC_DIR}"
     "${LITERTLM_KISSFFT_SRC_DIR}"

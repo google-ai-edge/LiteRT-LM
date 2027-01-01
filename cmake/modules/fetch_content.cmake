@@ -193,28 +193,6 @@ if(TARGET minizip)
   add_library(minizip_lib ALIAS minizip)
 endif()
 
-# --- Minja ---
-set(LITERTLM_MINJA_SRC_DIR ${LITERTLM_THIRD_PARTY_DIR}/minja CACHE PATH "Path to minja source directory")
-set(LITERTLM_MINJA_TAG "021c2293c187789ef13d56c6cfd89c9b134fd80f" CACHE STRING "Minja git tag")
-FetchContent_Declare(
-  minja_lib
-  GIT_REPOSITORY https://github.com/google/minja
-  GIT_TAG ${LITERTLM_MINJA_TAG}
-  SOURCE_DIR ${LITERTLM_MINJA_SRC_DIR}
-  PATCH_COMMAND ${CMAKE_COMMAND} -DTARGET_FILE=${LITERTLM_MINJA_SRC_DIR}/CMakeLists.txt -P${LITERTLM_PATCHES_DIR}/minja_patch.cmake
-)
-  # Turn off tests and examples
-set(MINJA_TEST_ENABLED OFF CACHE BOOL "")
-set(MINJA_EXAMPLE_ENABLED OFF CACHE BOOL "")
-set(MINJA_FUZZTEST_ENABLED OFF CACHE BOOL "")
-set(MINJA_FUZZTEST_FUZZING_MODE OFF CACHE BOOL "")
-
-FetchContent_MakeAvailable(minja_lib)
-
-if(TARGET minja)
-  add_library(minja_lib ALIAS minja)
-endif()
-
 # --- JSON (Header Only - Populated) ---
 set(LITERTLM_JSON_SRC_DIR ${LITERTLM_THIRD_PARTY_DIR}/json CACHE PATH "Path to json headers")
 set(LITERTLM_JSON_TAG "v3.12.0" CACHE STRING "JSON git tag")
@@ -308,7 +286,6 @@ set(LITERTLM_FETCHCONTENT_MODULE_SRC_DIRS
   ${LITERTLM_LLGUIDANCE_SRC_DIR}/parser
   ${LITERTLM_MINIAUDIO_SRC_DIR}
   ${LITERTLM_MINIZIP_SRC_DIR}
-  ${LITERTLM_MINJA_SRC_DIR}
   ${LITERTLM_JSON_SRC_DIR}
   ${LITERTLM_STB_SRC_DIR}
   ${LITERTLM_HIGHWAY_SRC_DIR}
@@ -322,7 +299,6 @@ set(LITERTLM_FETCHCONTENT_MODULE_INCLUDE_DIR
   ${LITERTLM_LLGUIDANCE_SRC_DIR}/parser
   ${LITERTLM_MINIAUDIO_SRC_DIR}
   ${LITERTLM_MINIZIP_SRC_DIR}/minizip
-  ${LITERTLM_MINJA_SRC_DIR}/include
   ${LITERTLM_JSON_SRC_DIR}/include
   ${LITERTLM_STB_SRC_DIR}
   ${LITERTLM_HIGHWAY_SRC_DIR}
@@ -337,7 +313,6 @@ add_dependencies(fetch_content_complete
     kissfft_lib
     miniaudio_lib
     minizip_lib
-    minja_lib
     json_lib
     stb_impl
     highway_lib

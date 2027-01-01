@@ -77,7 +77,6 @@ include(ExternalProject)
         kissfft_lib
         miniaudio_lib
         minizip_lib
-        minja_lib
         json_lib
         stb_impl
         highway_lib

@@ -28,6 +28,8 @@ if(NOT EXISTS "${SPEC_FILE}")
     message(FATAL_ERROR "[LiteRTLM] Link spec not found: ${SPEC_FILE}")
 endif()
 
+get_filename_component(_rsp_dir "${RSP_FILE}" DIRECTORY)
+
 function(_litertlm_lib_candidates OUT_VAR LIB_PATH)
     get_filename_component(_dir "${LIB_PATH}" DIRECTORY)
     get_filename_component(_name "${LIB_PATH}" NAME)
@@ -89,11 +91,16 @@ foreach(_line IN LISTS _spec_lines)
     endif()
     list(APPEND _seen "${_key}")
 
+    # Relative to the rsp directory (== link working directory): absolute paths
+    # make vs_link_exe exceed the CreateProcess limit (32767) on many-archive links.
+    get_filename_component(_resolved_abs "${_resolved}" ABSOLUTE)
+    file(RELATIVE_PATH _rel "${_rsp_dir}" "${_resolved_abs}")
+
     if(_mode STREQUAL "WHOLE")
-        string(APPEND _rsp_content "\"/WHOLEARCHIVE:${_resolved}\"\n")
+        string(APPEND _rsp_content "\"/WHOLEARCHIVE:${_rel}\"\n")
         math(EXPR _whole_count "${_whole_count} + 1")
     else()
-        string(APPEND _rsp_content "\"${_resolved}\"\n")
+        string(APPEND _rsp_content "\"${_rel}\"\n")
         math(EXPR _lib_count "${_lib_count} + 1")
     endif()
 
