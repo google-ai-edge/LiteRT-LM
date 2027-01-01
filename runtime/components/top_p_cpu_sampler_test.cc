@@ -746,5 +746,98 @@ TEST(TopPSamplerTest, UpdateConfigSupportsGreedyAndTopKAndValidatesBounds) {
   EXPECT_THAT(*preserved_ids, ElementsAre(0));
 }
 
+TEST(TopPSamplerTest, LargeKRepeatedCallsAndUpdateConfig) {
+  constexpr int kVocab = 2048;
+  ASSERT_OK_AND_ASSIGN(
+      auto sampler,
+      TopPSampler::Create(/*k=*/kVocab, /*p=*/0.95f, /*temperature=*/0.8f,
+                          /*batch_size=*/2, /*sequence_size=*/1));
+
+  // Step 1: large k (> 1024) across batch=2 with distinct peaks.
+  std::vector<float> logits(2 * kVocab, -20.0f);
+  // Row 0: token 1500 dominates, token 1501 is second.
+  logits[1500] = 10.0f;
+  logits[1501] = 9.5f;
+  // Row 1: token 1900 dominates, plus a tile-head NaN at index 1792 (= 14*128).
+  logits[kVocab + 1792] = std::numeric_limits<float>::quiet_NaN();
+  logits[kVocab + 1900] = 100.0f;
+
+  auto logits_tensor = CopyToTensorBuffer<float>(logits, {2, 1, kVocab});
+  ASSERT_TRUE(logits_tensor.HasValue());
+  auto ids_tensor = CopyToTensorBuffer<int>(std::vector<int>{-1, -1}, {2, 1});
+  ASSERT_TRUE(ids_tensor.HasValue());
+  auto scores_tensor =
+      CopyToTensorBuffer<float>(std::vector<float>{0.0f, 0.0f}, {2, 1});
+  ASSERT_TRUE(scores_tensor.HasValue());
+
+  ASSERT_OK(sampler->SampleToIdAndScoreBuffer(
+      *logits_tensor, *ids_tensor, &(*scores_tensor), {0.0f, 0.5f}));
+  auto ids = CopyFromTensorBuffer<int>(*ids_tensor);
+  ASSERT_TRUE(ids.HasValue());
+  EXPECT_THAT(*ids, ElementsAre(1500, 1900));
+  auto scores = CopyFromTensorBuffer<float>(*scores_tensor);
+  ASSERT_TRUE(scores.HasValue());
+  EXPECT_TRUE(std::isfinite((*scores)[0]));
+  EXPECT_LE((*scores)[0], 0.0f);
+  // Row 1 must not produce log(+inf) from the tile-head NaN.
+  EXPECT_TRUE(std::isfinite((*scores)[1]));
+  EXPECT_NEAR((*scores)[1], 0.0f, 1e-5f);
+
+  // Step 2: repeated call reusing scratch with different uniform picking token
+  // 1501 in row 0.
+  ASSERT_OK(sampler->SampleToIdAndScoreBuffer(
+      *logits_tensor, *ids_tensor, &(*scores_tensor), {0.9f, 0.5f}));
+  ids = CopyFromTensorBuffer<int>(*ids_tensor);
+  ASSERT_TRUE(ids.HasValue());
+  EXPECT_THAT(*ids, ElementsAre(1501, 1900));
+  scores = CopyFromTensorBuffer<float>(*scores_tensor);
+  ASSERT_TRUE(scores.HasValue());
+  EXPECT_TRUE(std::isfinite((*scores)[0]));
+  EXPECT_TRUE(std::isfinite((*scores)[1]));
+
+  // Step 3: UpdateConfig from large k (2048) -> small k (32) and sample again.
+  proto::SamplerParameters small_k_params;
+  small_k_params.set_type(proto::SamplerParameters::TOP_P);
+  small_k_params.set_k(32);
+  small_k_params.set_p(0.95f);
+  small_k_params.set_temperature(0.8f);
+  ASSERT_OK(sampler->UpdateConfig(small_k_params, /*batch_size=*/2));
+  ASSERT_OK(sampler->SampleToIdAndScoreBuffer(
+      *logits_tensor, *ids_tensor, &(*scores_tensor), {0.9f, 0.5f}));
+  ids = CopyFromTensorBuffer<int>(*ids_tensor);
+  ASSERT_TRUE(ids.HasValue());
+  EXPECT_THAT(*ids, ElementsAre(1501, 1900));
+
+  // Step 4: UpdateConfig from small k -> large k with batch_size=1, T=1.0,
+  // p=0.95 on a wide distribution where all tokens survive the cutoff.
+  proto::SamplerParameters large_k_params;
+  large_k_params.set_type(proto::SamplerParameters::TOP_P);
+  large_k_params.set_k(kVocab);
+  large_k_params.set_p(0.95f);
+  large_k_params.set_temperature(1.0f);
+  ASSERT_OK(sampler->UpdateConfig(large_k_params, /*batch_size=*/1));
+
+  std::vector<float> wide_logits(kVocab, 0.0f);
+  wide_logits[777] = 8.0f;
+  wide_logits[888] = 7.5f;
+  auto wide_tensor = CopyToTensorBuffer<float>(wide_logits, {1, 1, kVocab});
+  ASSERT_TRUE(wide_tensor.HasValue());
+  auto single_id = CopyToTensorBuffer<int>(std::vector<int>{-1}, {1, 1});
+  ASSERT_TRUE(single_id.HasValue());
+  auto single_score =
+      CopyToTensorBuffer<float>(std::vector<float>{0.0f}, {1, 1});
+  ASSERT_TRUE(single_score.HasValue());
+
+  ASSERT_OK(sampler->SampleToIdAndScoreBuffer(*wide_tensor, *single_id,
+                                              &(*single_score), {0.0f}));
+  ids = CopyFromTensorBuffer<int>(*single_id);
+  ASSERT_TRUE(ids.HasValue());
+  EXPECT_THAT(*ids, ElementsAre(777));
+  scores = CopyFromTensorBuffer<float>(*single_score);
+  ASSERT_TRUE(scores.HasValue());
+  EXPECT_TRUE(std::isfinite((*scores)[0]));
+  EXPECT_LE((*scores)[0], 0.0f);
+}
+
 }  // namespace
 }  // namespace litert::lm

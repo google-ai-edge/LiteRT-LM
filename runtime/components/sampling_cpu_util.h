@@ -68,6 +68,29 @@ absl::StatusOr<std::vector<std::vector<float>>> Softmax(
     float temperature, int batch_size, int sequence_size,
     std::vector<std::vector<float>>& max_logit_values);
 
+// Reusable scratch buffers for TopKTopPSampling to avoid per-step heap
+// allocations for candidate/probability buffers across decode iterations.
+class TopKTopPSamplingScratch {
+ public:
+  TopKTopPSamplingScratch() = default;
+  ~TopKTopPSamplingScratch() = default;
+  TopKTopPSamplingScratch(const TopKTopPSamplingScratch&) = default;
+  TopKTopPSamplingScratch& operator=(const TopKTopPSamplingScratch&) = default;
+  TopKTopPSamplingScratch(TopKTopPSamplingScratch&&) noexcept = default;
+  TopKTopPSamplingScratch& operator=(TopKTopPSamplingScratch&&) noexcept =
+      default;
+
+ private:
+  friend struct TopKTopPSamplingScratchAccess;
+
+  struct LogitIndex {
+    float logit;
+    int index;
+  };
+  std::vector<LogitIndex> candidates_;
+  std::vector<float> probs_;
+};
+
 // Samples a batch of token ids from the given probabilities.
 //   - logits: a 3D tensor (in a flattened buffer) of shape
 //     [batch_size, sequence_size, vocab_size].
@@ -90,6 +113,14 @@ absl::StatusOr<std::vector<std::vector<int>>> TopKTopPSampling(
     absl::Span<const float> logits, int k, float p, float temperature,
     absl::Span<const float> uniforms, int batch_size, int sequence_size,
     std::vector<std::vector<float>>& sampled_scores);
+
+// Overload of TopKTopPSampling that reuses caller-owned scratch buffers across
+// calls to avoid per-step candidate and probability buffer allocations.
+absl::StatusOr<std::vector<std::vector<int>>> TopKTopPSampling(
+    absl::Span<const float> logits, int k, float p, float temperature,
+    absl::Span<const float> uniforms, int batch_size, int sequence_size,
+    std::vector<std::vector<float>>& sampled_scores,
+    TopKTopPSamplingScratch& scratch);
 
 }  // namespace litert::lm
 
