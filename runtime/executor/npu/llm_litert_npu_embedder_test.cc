@@ -20,6 +20,14 @@
 #include <utility>
 #include <vector>
 
+#if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <cstdlib>
+#endif
+
 #include <gtest/gtest.h>
 #include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
@@ -354,6 +362,213 @@ TEST_F(NpuEmbedderTest, HWPerLayerEmbeddingLookupLargeRowOffsetNoOverflow) {
     EXPECT_NEAR(output[i], 7.0f, 1e-5) << "Index " << i;
   }
 }
+
+TEST_F(NpuEmbedderTest, HWPerLayerEmbeddingLookupZeroTokensIsNoOp) {
+  constexpr int kNumTables = 2;
+  constexpr int kColSize = 4;
+  std::vector<uint8_t> table(8, 0);
+  std::vector<const uint8_t*> table_ptrs = {table.data(), table.data()};
+  HWQuantizationParams qp[kNumTables] = {};
+  float dummy_out = 42.0f;
+
+  auto status = HWPerLayerEmbeddingLookup(
+      nullptr, 0, table_ptrs.data(), qp, kNumTables, kColSize, &dummy_out,
+      litert::ElementType::Float32, litert::ElementType::Int4);
+  ASSERT_TRUE(status.ok());
+  EXPECT_EQ(dummy_out, 42.0f);
+}
+
+#if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)
+TEST_F(NpuEmbedderTest, HWPerLayerEmbeddingLookupMultiPageMmapCoalesced) {
+  // Exercise multi-page mmap'd tables with unsorted, duplicate, contiguous,
+  // scattered, and out-of-bounds token IDs plus per-channel scales.
+  constexpr int kNumTables = 3;
+  constexpr int kColSize = 256;
+  constexpr size_t kRowBytes = kColSize / 2;  // 128 B/row (Int4)
+  constexpr int kNumRows = 256;  // 32 KB per table (multiple pages)
+  constexpr size_t kTableBytes = kNumRows * kRowBytes;
+  constexpr size_t kUnalignedOffset = 128;
+  constexpr size_t kTotalBytes = kNumTables * kTableBytes + kUnalignedOffset;
+
+  void* mapping = mmap(nullptr, kTotalBytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(mapping, MAP_FAILED);
+
+  auto* raw = static_cast<uint8_t*>(mapping);
+  std::vector<const uint8_t*> table_ptrs(kNumTables);
+  std::vector<std::vector<float>> scales(kNumTables,
+                                         std::vector<float>(kNumRows));
+  HWQuantizationParams qp[kNumTables];
+  for (int tbl = 0; tbl < kNumTables; ++tbl) {
+    // Offset table 1+ by 128 bytes so table bases are not page-aligned.
+    uint8_t* tbl_base =
+        raw + tbl * kTableBytes + (tbl > 0 ? kUnalignedOffset : 0);
+    table_ptrs[tbl] = tbl_base;
+    for (int r = 0; r < kNumRows; ++r) {
+      scales[tbl][r] = 0.25f * static_cast<float>((tbl + r) % 7 + 1);
+      int8_t lo = static_cast<int8_t>(((r + tbl) % 7) - 3);
+      int8_t hi = static_cast<int8_t>(((r * 3 + tbl) % 7) - 3);
+      uint8_t packed = static_cast<uint8_t>((lo & 0x0F) | ((hi & 0x0F) << 4));
+      std::memset(tbl_base + r * kRowBytes, packed, kRowBytes);
+    }
+    qp[tbl].scales = scales[tbl].data();
+    qp[tbl].is_per_channel = true;
+  }
+
+  // Unsorted, duplicate, contiguous (63, 64, 65 crossing a 4 KB boundary),
+  // scattered (200, 12), and out-of-bounds (-5, 300000 -> clamped to 0).
+  std::vector<int32_t> token_ids = {200, 64, 63, 65, 64, -5, 12, 300000, 0};
+  const int num_tokens = static_cast<int>(token_ids.size());
+  std::vector<float> output(num_tokens * kNumTables * kColSize, 0.0f);
+
+  auto status = HWPerLayerEmbeddingLookup(
+      token_ids.data(), num_tokens, table_ptrs.data(), qp, kNumTables, kColSize,
+      output.data(), litert::ElementType::Float32, litert::ElementType::Int4);
+  ASSERT_TRUE(status.ok());
+
+  for (int t = 0; t < num_tokens; ++t) {
+    int id = (token_ids[t] >= 0 && token_ids[t] < 262144) ? token_ids[t] : 0;
+    for (int tbl = 0; tbl < kNumTables; ++tbl) {
+      int8_t lo = static_cast<int8_t>(((id + tbl) % 7) - 3);
+      int8_t hi = static_cast<int8_t>(((id * 3 + tbl) % 7) - 3);
+      float scale = scales[tbl][id];
+      const float* got =
+          output.data() + t * kNumTables * kColSize + tbl * kColSize;
+      EXPECT_NEAR(got[0], static_cast<float>(lo) * scale, 1e-5)
+          << "t=" << t << " tbl=" << tbl;
+      EXPECT_NEAR(got[1], static_cast<float>(hi) * scale, 1e-5)
+          << "t=" << t << " tbl=" << tbl;
+      EXPECT_NEAR(got[kColSize - 2], static_cast<float>(lo) * scale, 1e-5);
+      EXPECT_NEAR(got[kColSize - 1], static_cast<float>(hi) * scale, 1e-5);
+    }
+  }
+
+  // Also exercise single-token lookup (decode path) on the same mmap'd tables.
+  int32_t single_token = 64;
+  std::vector<float> single_output(kNumTables * kColSize, 0.0f);
+  ASSERT_TRUE(HWPerLayerEmbeddingLookup(
+                  &single_token, 1, table_ptrs.data(), qp, kNumTables, kColSize,
+                  single_output.data(), litert::ElementType::Float32,
+                  litert::ElementType::Int4)
+                  .ok());
+  for (int tbl = 0; tbl < kNumTables; ++tbl) {
+    int8_t lo = static_cast<int8_t>(((single_token + tbl) % 7) - 3);
+    int8_t hi = static_cast<int8_t>(((single_token * 3 + tbl) % 7) - 3);
+    float scale = scales[tbl][single_token];
+    const float* got = single_output.data() + tbl * kColSize;
+    EXPECT_NEAR(got[0], static_cast<float>(lo) * scale, 1e-5);
+    EXPECT_NEAR(got[1], static_cast<float>(hi) * scale, 1e-5);
+  }
+
+  munmap(mapping, kTotalBytes);
+}
+
+TEST_F(NpuEmbedderTest, HWPerLayerEmbeddingLookupColdFileBackedMmap) {
+  // Exercise the cold mincore()==0 -> MADV_WILLNEED path on a file-backed
+  // mapping for both multi-token prefill and single-token decode.
+  constexpr int kNumTables = 3;
+  constexpr int kColSize = 256;
+  constexpr size_t kRowBytes = kColSize / 2;  // 128 B/row (Int4)
+  constexpr int kNumRows = 256;               // 32 KB per table
+  constexpr size_t kTableBytes = kNumRows * kRowBytes;
+  constexpr size_t kTotalBytes = kNumTables * kTableBytes;
+
+  std::vector<uint8_t> file_bytes(kTotalBytes, 0);
+  std::vector<std::vector<float>> scales(kNumTables,
+                                         std::vector<float>(kNumRows));
+  for (int tbl = 0; tbl < kNumTables; ++tbl) {
+    uint8_t* tbl_base = file_bytes.data() + tbl * kTableBytes;
+    for (int r = 0; r < kNumRows; ++r) {
+      scales[tbl][r] = 0.5f * static_cast<float>((tbl + r) % 5 + 1);
+      int8_t lo = static_cast<int8_t>(((r + tbl) % 7) - 3);
+      int8_t hi = static_cast<int8_t>(((r * 2 + tbl) % 7) - 3);
+      uint8_t packed = static_cast<uint8_t>((lo & 0x0F) | ((hi & 0x0F) << 4));
+      std::memset(tbl_base + r * kRowBytes, packed, kRowBytes);
+    }
+  }
+
+  std::string tmpl = ::testing::TempDir() + "/ple_cold_test_XXXXXX";
+  std::vector<char> path_buf(tmpl.begin(), tmpl.end());
+  path_buf.push_back('\0');
+  int fd = mkstemp(path_buf.data());
+  ASSERT_GE(fd, 0);
+  unlink(path_buf.data());
+
+  size_t written = 0;
+  while (written < kTotalBytes) {
+    ssize_t n = write(fd, file_bytes.data() + written, kTotalBytes - written);
+    ASSERT_GT(n, 0);
+    written += static_cast<size_t>(n);
+  }
+  ASSERT_EQ(fsync(fd), 0);
+
+  void* mapping = mmap(nullptr, kTotalBytes, PROT_READ, MAP_PRIVATE, fd, 0);
+  ASSERT_NE(mapping, MAP_FAILED);
+
+  auto* raw = static_cast<const uint8_t*>(mapping);
+  std::vector<const uint8_t*> table_ptrs(kNumTables);
+  HWQuantizationParams qp[kNumTables];
+  for (int tbl = 0; tbl < kNumTables; ++tbl) {
+    table_ptrs[tbl] = raw + tbl * kTableBytes;
+    qp[tbl].scales = scales[tbl].data();
+    qp[tbl].is_per_channel = true;
+  }
+
+  auto evict = [&]() {
+    (void)madvise(mapping, kTotalBytes, MADV_DONTNEED);
+#if defined(POSIX_FADV_DONTNEED)
+    (void)posix_fadvise(fd, 0, kTotalBytes, POSIX_FADV_DONTNEED);
+#endif
+  };
+
+  // Cold then warm multi-token lookup.
+  std::vector<int32_t> token_ids = {220, 64, 15, 65, 220};
+  std::vector<float> output(token_ids.size() * kNumTables * kColSize, 0.0f);
+  for (bool cold : {true, false}) {
+    if (cold) evict();
+    ASSERT_TRUE(HWPerLayerEmbeddingLookup(
+                    token_ids.data(), static_cast<int>(token_ids.size()),
+                    table_ptrs.data(), qp, kNumTables, kColSize, output.data(),
+                    litert::ElementType::Float32, litert::ElementType::Int4)
+                    .ok());
+    for (size_t t = 0; t < token_ids.size(); ++t) {
+      int id = token_ids[t];
+      for (int tbl = 0; tbl < kNumTables; ++tbl) {
+        int8_t lo = static_cast<int8_t>(((id + tbl) % 7) - 3);
+        int8_t hi = static_cast<int8_t>(((id * 2 + tbl) % 7) - 3);
+        const float* got =
+            output.data() + t * kNumTables * kColSize + tbl * kColSize;
+        EXPECT_NEAR(got[0], static_cast<float>(lo) * scales[tbl][id], 1e-5);
+        EXPECT_NEAR(got[1], static_cast<float>(hi) * scales[tbl][id], 1e-5);
+      }
+    }
+  }
+
+  // Cold then warm single-token decode lookup.
+  int32_t decode_tok = 190;
+  std::vector<float> decode_out(kNumTables * kColSize, 0.0f);
+  for (bool cold : {true, false}) {
+    if (cold) evict();
+    ASSERT_TRUE(HWPerLayerEmbeddingLookup(
+                    &decode_tok, 1, table_ptrs.data(), qp, kNumTables, kColSize,
+                    decode_out.data(), litert::ElementType::Float32,
+                    litert::ElementType::Int4)
+                    .ok());
+    for (int tbl = 0; tbl < kNumTables; ++tbl) {
+      int8_t lo = static_cast<int8_t>(((decode_tok + tbl) % 7) - 3);
+      int8_t hi = static_cast<int8_t>(((decode_tok * 2 + tbl) % 7) - 3);
+      const float* got = decode_out.data() + tbl * kColSize;
+      EXPECT_NEAR(got[0], static_cast<float>(lo) * scales[tbl][decode_tok],
+                  1e-5);
+      EXPECT_NEAR(got[1], static_cast<float>(hi) * scales[tbl][decode_tok],
+                  1e-5);
+    }
+  }
+
+  munmap(mapping, kTotalBytes);
+  close(fd);
+}
+#endif
 
 TEST_F(NpuEmbedderTest, WritePleEmbeddingsFloat32) {
   std::vector<float> ple_embeddings = {1.0f, 2.0f, 3.0f, 4.0f};
