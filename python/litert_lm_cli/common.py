@@ -16,7 +16,9 @@
 
 import collections.abc
 import http.client
+import os
 import pathlib
+import shutil
 import tempfile
 import textwrap
 from typing import Any
@@ -137,11 +139,24 @@ def parse_speculative_decoding(ctx, unused_param, value):
   return normalize_speculative_decoding(value)
 
 
-def cache_dir_value_from_cache_mode(cache: str | None) -> str:
+def _has_room_for_copy(directory: str, path: str) -> bool:
+  """Returns whether `directory` has free space for a copy of file `path`."""
+  try:
+    return shutil.disk_usage(directory).free >= os.path.getsize(path)
+  except OSError:
+    return False
+
+
+def cache_dir_value_from_cache_mode(
+    cache: str | None, model_path: str | None = None
+) -> str:
   """Returns the cache directory value for the given cache mode.
 
   Args:
     cache: The cache mode. Valid values are "disk", "memory", "no", or None.
+    model_path: The path of a model that runs on this machine. With "disk" or
+      None, its directory is returned if it is writable. Leave it unset for a
+      model that runs on another device.
 
   Returns:
     The cache directory value as a string.
@@ -149,9 +164,18 @@ def cache_dir_value_from_cache_mode(cache: str | None) -> str:
   Raises:
     ValueError: If the cache mode is invalid.
   """
-  if cache is None:
-    return ""
-  if cache == "disk":
+  if cache is None or cache == "disk":
+    # An empty value also caches next to the model, except on the Apple
+    # CoreAI backend, which keeps its compiled model only when given an
+    # explicit directory. It also keeps a copy of the model's CoreAI bundle
+    # there and fails to load if that copy does not fit, so the directory
+    # must have room for the model file.
+    if model_path:
+      model_dir = os.path.dirname(os.path.abspath(model_path))
+      if os.access(model_dir, os.W_OK) and _has_room_for_copy(
+          model_dir, model_path
+      ):
+        return model_dir
     return ""
   elif cache == "memory":
     return ":memory"

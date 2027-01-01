@@ -285,7 +285,9 @@ def get_or_initialize_server_engine(
       label="audio",
   )
   cache = model.resolve_config_option(None, m, "cache")
-  cache_dir_val = common.cache_dir_value_from_cache_mode(cache)
+  cache_dir_val = common.cache_dir_value_from_cache_mode(
+      cache, model_path=m.model_path
+  )
   speculative_decoding = common.normalize_speculative_decoding(
       model.resolve_config_option(None, m, "speculative_decoding")
   )
@@ -422,7 +424,9 @@ def get_or_initialize_server_embedding_engine(
       label="audio",
   )
   cache = model.resolve_config_option(None, m, "cache")
-  cache_dir_val = common.cache_dir_value_from_cache_mode(cache)
+  cache_dir_val = common.cache_dir_value_from_cache_mode(
+      cache, model_path=m.model_path
+  )
 
   click.echo(
       click.style(

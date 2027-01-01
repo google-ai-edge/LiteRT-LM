@@ -14,6 +14,7 @@
 
 """Unit tests for the main litert-lm CLI."""
 
+import contextlib
 import os
 import unittest.mock
 
@@ -24,6 +25,7 @@ from prompt_toolkit import key_binding
 import litert_lm
 from litert_lm_cli import common
 from litert_lm_cli import main
+from litert_lm_cli.commands import benchmark as benchmark_cmd
 from litert_lm_cli.commands import run as run_cmd
 
 # The weight placement arguments `litert-lm pack` passes to the builder by
@@ -300,7 +302,12 @@ class MainTest(absltest.TestCase):
     self.assertNotEqual(result.exit_code, 0)
     self.assertIn("Invalid value for '--activation-data-type'", result.output)
 
-  def _setup_mock_model(self, *, is_gpu_artisan: bool = True) -> None:
+  def _setup_mock_model(
+      self,
+      *,
+      is_gpu_artisan: bool = True,
+      model_path: str = "/path/to/my-model/model.litertlm",
+  ) -> None:
     mock_from_model_ref = self.enter_context(
         unittest.mock.patch.object(
             run_cmd.model.Model, "from_model_reference", autospec=True
@@ -310,7 +317,7 @@ class MainTest(absltest.TestCase):
         run_cmd.model.Model,
         instance=True,
         model_id="my-model",
-        model_path="/path/to/my-model/model.litertlm",
+        model_path=model_path,
     )
     mock_model.exists.return_value = True
     mock_from_model_ref.return_value = mock_model
@@ -396,6 +403,89 @@ class MainTest(absltest.TestCase):
           self.assertIsNone(
               litert_lm.ExperimentalFlags.gpu_enable_metal_residency_set
           )
+
+  def test_run_and_benchmark_cache_dir(self):
+    model_path = self.create_tempfile("model.litertlm", content="m").full_path
+    model_dir = os.path.dirname(model_path)
+    self._setup_mock_model(model_path=model_path)
+    mock_engine_cls = self.enter_context(
+        unittest.mock.patch.object(litert_lm, "Engine", autospec=True)
+    )
+    mock_engine = mock_engine_cls.return_value
+    mock_engine.__enter__.return_value = mock_engine
+    mock_benchmark_cls = self.enter_context(
+        unittest.mock.patch.object(litert_lm, "Benchmark", autospec=True)
+    )
+    mock_benchmark = mock_benchmark_cls.return_value
+    mock_benchmark.__enter__.return_value = mock_benchmark
+    mock_benchmark.run.return_value = litert_lm.interfaces.BenchmarkInfo(
+        init_time_in_second=0.1,
+        time_to_first_token_in_second=0.05,
+        last_prefill_token_count=10,
+        last_prefill_tokens_per_second=100.0,
+        last_decode_token_count=10,
+        last_decode_tokens_per_second=50.0,
+    )
+
+    runner = testing.CliRunner()
+    for cache_flags, expected_cache_dir in (
+        ([], model_dir),
+        (["--cache=disk"], model_dir),
+        (["--cache=no"], ":nocache"),
+    ):
+      with self.subTest(cache_flags=cache_flags):
+        mock_engine_cls.reset_mock()
+        result = runner.invoke(
+            main.cli, ["run", "my-model", "--prompt=hi", *cache_flags]
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(
+            mock_engine_cls.call_args.kwargs["cache_dir"], expected_cache_dir
+        )
+
+        mock_benchmark_cls.reset_mock()
+        result = runner.invoke(
+            main.cli, ["benchmark", "my-model", "--skip-warmup", *cache_flags]
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(
+            mock_benchmark_cls.call_args.kwargs["cache_dir"],
+            expected_cache_dir,
+        )
+
+  def test_android_cache_dir_is_not_a_host_path(self):
+    self._setup_mock_model(
+        model_path=self.create_tempfile("model.litertlm", content="m").full_path
+    )
+    model_obj = run_cmd.model.Model.from_model_reference("my-model")
+    for cmd, module_name, class_name, run_on_android in (
+        (
+            run_cmd,
+            "adb_engine",
+            "AdbEngine",
+            lambda: run_cmd.run_interactive(
+                model_obj, is_android=True, prompt="hi"
+            ),
+        ),
+        (
+            benchmark_cmd,
+            "adb_benchmark",
+            "AdbBenchmark",
+            lambda: benchmark_cmd.run_benchmark(model_obj, is_android=True),
+        ),
+    ):
+      with self.subTest(class_name=class_name):
+        self.enter_context(unittest.mock.patch.object(cmd, "_HAS_ADB", True))
+        mock_module = self.enter_context(
+            unittest.mock.patch.object(cmd, module_name, create=True)
+        )
+        adb_class = getattr(mock_module, class_name)
+        # Only the constructor arguments matter here, so stop right after it.
+        adb_class.side_effect = RuntimeError("stop")
+        with contextlib.suppress(RuntimeError):
+          run_on_android()
+        adb_class.assert_called_once()
+        self.assertEqual(adb_class.call_args.kwargs["cache_dir"], "")
 
   def test_benchmark_gpu_artisan_flags_and_config_forwarding(self):
     self._setup_mock_model(is_gpu_artisan=True)
