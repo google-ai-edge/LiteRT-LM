@@ -21,6 +21,12 @@ option java_outer_classname = "SamplerParametersProto";
 
 // Sampling parameters used to configure the decoding strategy.
 message SamplerParameters {
+  // partial overrides need more than one candidate for sampling
+  enum SamplingDefaults {
+    SAMPLING_DEFAULT_UNSPECIFIED = 0;
+    DEFAULT_TOP_K = 40;
+  }
+
   enum Type {
     TYPE_UNSPECIFIED = 0;
     // Probabilistically pick among the top k tokens.

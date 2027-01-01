@@ -68,6 +68,7 @@ class ServeOpenAIStreamingTest(absltest.TestCase):
     )
 
   def tearDown(self):
+    self.server.close_conversation()
     if (
         hasattr(self.server, "litert_lm_engine")
         and self.server.litert_lm_engine is not None
@@ -332,6 +333,42 @@ class ServeOpenAIStreamingTest(absltest.TestCase):
 
     with urllib.request.urlopen(req) as response:
       self.assertEqual(response.getcode(), 200)
+
+  def test_chat_completions_repeats_seed_without_top_k(self):
+    mock_from_id = self.enter_context(
+        mock.patch.object(model.Model, "from_model_id", autospec=True)
+    )
+    mock_from_id.return_value = model.Model(
+        model_id="gemma3", model_path=str(self.model_path)
+    )
+
+    def complete(**options):
+      data = {
+          "model": "gemma3,cpu",
+          "messages": [{"role": "user", "content": "Invent an island name."}],
+          "max_completion_tokens": 16,
+          "reasoning_effort": "none",
+          "temperature": 1.5,
+          "seed": 7,
+          **options,
+      }
+      req = urllib.request.Request(
+          f"http://localhost:{self.port}/v1/chat/completions",
+          data=json.dumps(data).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+      )
+      with urllib.request.urlopen(req) as response:
+        return json.load(response)["choices"][0]["message"]["content"]
+
+    with litert_lm.ModelInfo(str(self.model_path)) as info:
+      self.assertIsNotNone(info.llm)
+      top_k = info.llm.default_sampler_params.top_k
+
+    expected = complete()
+    self.assertTrue(expected)
+    self.assertEqual(complete(), expected)
+    if top_k is not None and top_k > 1:
+      self.assertEqual(complete(top_k=top_k), expected)
 
   def test_openai_chat_completions_usage(self):
     mock_from_id = self.enter_context(
