@@ -41,7 +41,7 @@ class HuggingFaceTokenizer : public Tokenizer {
 
   // Creates a HuggingFaceTokenizer from a JSON string.
   static absl::StatusOr<std::unique_ptr<HuggingFaceTokenizer>> CreateFromJson(
-      const std::string& json);
+      absl::string_view json);
 
   ~HuggingFaceTokenizer() override;
 

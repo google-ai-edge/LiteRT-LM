@@ -74,6 +74,17 @@ TEST(HuggingFaceTokenizerTtest, CreateFromBuffer) {
   EXPECT_TRUE(tokenizer_or.ok());
 }
 
+TEST(HuggingFaceTokenizerTest, CreateFromNonNullTerminatedStringView) {
+  ASSERT_OK_AND_ASSIGN(auto json, GetContents(GetHuggingFaceModelPath()));
+  constexpr absl::string_view kPrefix = "PREFIX_GARBAGE";
+  std::string padded = absl::StrCat(kPrefix, json, "SUFFIX_GARBAGE");
+  absl::string_view slice(padded.data() + kPrefix.size(), json.size());
+  ASSERT_OK_AND_ASSIGN(auto tokenizer,
+                       HuggingFaceTokenizer::CreateFromJson(slice));
+  EXPECT_THAT(tokenizer->TextToTokenIds("How's it going?"),
+              IsOkAndHolds(::testing::ElementsAre(2020, 506, 357, 2045, 47)));
+}
+
 TEST(HuggingFaceTokenizerTtest, Create) {
   auto tokenizer_or =
       HuggingFaceTokenizer::CreateFromFile(GetHuggingFaceModelPath());

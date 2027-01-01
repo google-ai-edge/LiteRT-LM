@@ -106,7 +106,7 @@ Qwen3TtsFrontendStage::Create(
                           LoadFile(model_dir, stage->config_.tokenizer_file));
     ABSL_ASSIGN_OR_RETURN(
         stage->tokenizer_,
-        support::HuggingFaceTokenizer::CreateFromJson(std::move(tok_json)));
+        support::HuggingFaceTokenizer::CreateFromJson(tok_json));
   }
 
   LITERT_ASSIGN_OR_RETURN(
