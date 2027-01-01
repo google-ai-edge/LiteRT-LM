@@ -724,7 +724,8 @@ class LlmLiteRtNpuCompiledModelExecutorTest : public ::testing::Test {
   }
 
   absl::StatusOr<std::unique_ptr<LlmLiteRtNpuCompiledModelExecutor>>
-  CreateExecutor(ModelResources& resources, int max_num_tokens = kContextLen) {
+  CreateExecutor(ModelResources& resources, int max_num_tokens = kContextLen,
+                 bool use_hw_masking = true, bool use_hw_cache_update = true) {
     ABSL_ASSIGN_OR_RETURN(ModelAssets model_assets,
                           ModelAssets::Create("dummy_model"));
     ABSL_ASSIGN_OR_RETURN(LlmExecutorSettings settings,
@@ -732,11 +733,16 @@ class LlmLiteRtNpuCompiledModelExecutorTest : public ::testing::Test {
                               std::move(model_assets), Backend::NPU));
     settings.SetMaxNumTokens(max_num_tokens);
     NpuConfig npu_config;
-    npu_config.use_hw_masking_for_npu = true;
-    npu_config.use_hw_cache_update_for_npu = true;
+    npu_config.use_hw_masking_for_npu = use_hw_masking;
+    npu_config.use_hw_cache_update_for_npu = use_hw_cache_update;
     settings.SetBackendConfig(npu_config);
     return LlmLiteRtNpuCompiledModelExecutor::Create(settings, resources,
                                                      *env_);
+  }
+
+  const ::litert::CompiledModel& AuxCompiledModel(
+      const LlmLiteRtNpuCompiledModelExecutor& executor) {
+    return executor.npu_auxiliary_context_.npu_auxiliary_compiled_model;
   }
 
   std::vector<float> ReadKvCacheSlot(
@@ -1049,6 +1055,67 @@ TEST_F(LlmLiteRtNpuCompiledModelExecutorTest,
   EXPECT_THAT(decoded, ElementsAre(ElementsAre(2)));
   EXPECT_THAT(ReadKvCacheSlot(*executor, 6),
               ElementsAre(-4.f, -4.f, -4.f, -4.f));
+}
+
+TEST_F(LlmLiteRtNpuCompiledModelExecutorTest,
+       AuxSignatureSelectionRejectsBypassedSubgraphsAndRunsPrefillDecode) {
+  struct ModeCase {
+    std::string name;
+    bool uses_ringbuffer;
+    bool use_hw_masking;
+    bool use_hw_cache_update;
+    bool expect_mask_selected;
+    bool expect_cache_selected;
+  };
+  const std::vector<ModeCase> cases = {
+      {"BothKModel", /*uses_ringbuffer=*/false, /*use_hw_masking=*/false,
+       /*use_hw_cache_update=*/false, /*expect_mask_selected=*/true,
+       /*expect_cache_selected=*/true},
+      {"MaskOnlyKWH", /*uses_ringbuffer=*/false, /*use_hw_masking=*/true,
+       /*use_hw_cache_update=*/false, /*expect_mask_selected=*/false,
+       /*expect_cache_selected=*/true},
+      {"CacheOnlyKWH", /*uses_ringbuffer=*/false, /*use_hw_masking=*/false,
+       /*use_hw_cache_update=*/true, /*expect_mask_selected=*/true,
+       /*expect_cache_selected=*/false},
+      {"BothKWH", /*uses_ringbuffer=*/false, /*use_hw_masking=*/true,
+       /*use_hw_cache_update=*/true, /*expect_mask_selected=*/false,
+       /*expect_cache_selected=*/false},
+      {"RingbufferForcesCacheKWH", /*uses_ringbuffer=*/true,
+       /*use_hw_masking=*/false, /*use_hw_cache_update=*/false,
+       /*expect_mask_selected=*/true, /*expect_cache_selected=*/false},
+  };
+
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    auto resources = MakeSyntheticNpuModel(*env_, kContextLen,
+                                           /*with_audio=*/false,
+                                           c.uses_ringbuffer);
+    ASSERT_OK_AND_ASSIGN(
+        auto executor,
+        CreateExecutor(*resources, kContextLen, c.use_hw_masking,
+                       c.use_hw_cache_update));
+
+    const auto& aux = AuxCompiledModel(*executor);
+    // RoPE signatures are always selected.
+    EXPECT_TRUE(aux.CreateInputBuffer("prefill_rope_4", "input_pos").HasValue());
+    EXPECT_TRUE(aux.CreateInputBuffer("decode_rope", "input_pos").HasValue());
+    // Mask signatures are selected iff mask update is kModel.
+    EXPECT_EQ(aux.CreateInputBuffer("prefill_mask_4", "time_step").HasValue(),
+              c.expect_mask_selected);
+    EXPECT_EQ(aux.CreateInputBuffer("decode_mask", "time_step").HasValue(),
+              c.expect_mask_selected);
+    // Cache update signatures are selected iff cache update is kModel.
+    EXPECT_EQ(
+        aux.CreateInputBuffer("prefill_cache_update_4", "input_pos").HasValue(),
+        c.expect_cache_selected);
+    EXPECT_EQ(
+        aux.CreateInputBuffer("decode_cache_update", "input_pos").HasValue(),
+        c.expect_cache_selected);
+
+    ASSERT_OK(executor->Prefill(MakeTextInputs(*env_, {1, 2, 3, 4})));
+    ASSERT_OK_AND_ASSIGN(auto decoded, executor->Decode());
+    EXPECT_EQ(decoded.size(), 1u);
+  }
 }
 
 }  // namespace litert::lm

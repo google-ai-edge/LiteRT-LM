@@ -3595,5 +3595,518 @@ TEST_F(LlmLiteRtNpuDecodeStepTest,
               ElementsAre(1, 2, 3, 6, 7));
 }
 
+TEST(SelectActiveAuxiliarySignaturesTest, SkipsUnusedMaskAndCacheSignatures) {
+  const std::vector<absl::string_view> all_sigs = {
+      "prefill_rope_128",
+      "decode_rope",
+      "verify_rope",
+      "prefill_mask_128_cache_1024",
+      "decode_mask_cache_1024",
+      "verify_mask_cache_1024",
+      "prefill_cache_update_128_cache_1024",
+      "decode_cache_update_cache_1024",
+      "verify_cache_update_cache_1024",
+  };
+  NpuContextGroup group;
+  group.context_size = 1024;
+  group.prefill_signatures = BuildResolvedPrefillSignatures(
+      /*prefill_size=*/128, /*context_size=*/1024);
+  group.decode_aux_signatures = {
+      .mask = "decode_mask_cache_1024",
+      .rope = "decode_rope",
+      .cache_update = "decode_cache_update_cache_1024",
+  };
+  group.verify_aux_signatures = {
+      .mask = "verify_mask_cache_1024",
+      .rope = "verify_rope",
+      .cache_update = "verify_cache_update_cache_1024",
+  };
+  std::vector<NpuContextGroup> groups;
+  groups.push_back(std::move(group));
+
+  // Neither skipped -> empty (compile all).
+  EXPECT_THAT(
+      SelectActiveAuxiliarySignatures(all_sigs, groups,
+                                      /*skip_mask_signatures=*/false,
+                                      /*skip_cache_update_signatures=*/false),
+      testing::IsEmpty());
+
+  // Skip mask only.
+  EXPECT_THAT(
+      SelectActiveAuxiliarySignatures(all_sigs, groups,
+                                      /*skip_mask_signatures=*/true,
+                                      /*skip_cache_update_signatures=*/false),
+      testing::ElementsAre("prefill_rope_128", "decode_rope", "verify_rope",
+                           "prefill_cache_update_128_cache_1024",
+                           "decode_cache_update_cache_1024",
+                           "verify_cache_update_cache_1024"));
+
+  // Skip cache_update only.
+  EXPECT_THAT(
+      SelectActiveAuxiliarySignatures(all_sigs, groups,
+                                      /*skip_mask_signatures=*/false,
+                                      /*skip_cache_update_signatures=*/true),
+      testing::ElementsAre("prefill_rope_128", "decode_rope", "verify_rope",
+                           "prefill_mask_128_cache_1024",
+                           "decode_mask_cache_1024", "verify_mask_cache_1024"));
+
+  // Skip both -> only RoPE signatures compiled.
+  EXPECT_THAT(
+      SelectActiveAuxiliarySignatures(all_sigs, groups,
+                                      /*skip_mask_signatures=*/true,
+                                      /*skip_cache_update_signatures=*/true),
+      testing::ElementsAre("prefill_rope_128", "decode_rope", "verify_rope"));
+}
+
+TEST(SelectActiveAuxiliarySignaturesTest,
+     UsesExactResolvedNamesNotSubstringMatching) {
+  // Even if a resolved RoPE signature contains the substring "mask", exact
+  // selection keeps it while skipping the resolved mask/cache signatures.
+  const std::vector<absl::string_view> all_sigs = {
+      "prefill_rope_128", "rope_mask_tag", "prefill_mask_128",
+      "decode_mask",      "cache_update",  "unused_extra_sig",
+  };
+  NpuContextGroup group;
+  group.prefill_signatures.rope = "prefill_rope_128";
+  group.prefill_signatures.mask = "prefill_mask_128";
+  group.decode_aux_signatures = {
+      .mask = "decode_mask",
+      .rope = "rope_mask_tag",
+      .cache_update = "cache_update",
+  };
+  std::vector<NpuContextGroup> groups;
+  groups.push_back(std::move(group));
+
+  EXPECT_THAT(
+      SelectActiveAuxiliarySignatures(all_sigs, groups,
+                                      /*skip_mask_signatures=*/true,
+                                      /*skip_cache_update_signatures=*/true),
+      testing::ElementsAre("prefill_rope_128", "rope_mask_tag"));
+  EXPECT_THAT(
+      SelectActiveAuxiliarySignatures(all_sigs, groups,
+                                      /*skip_mask_signatures=*/true,
+                                      /*skip_cache_update_signatures=*/false),
+      testing::ElementsAre("prefill_rope_128", "rope_mask_tag",
+                           "cache_update"));
+}
+
+TEST(SelectActiveAuxiliarySignaturesTest, ReturnsEmptyWhenAllOrNoneFiltered) {
+  NpuContextGroup group;
+  group.prefill_signatures =
+      BuildResolvedPrefillSignatures(/*prefill_size=*/128, /*context_size=*/0);
+  group.decode_aux_signatures = {
+      .mask = "decode_mask",
+      .rope = "decode_rope",
+      .cache_update = "decode_cache_update",
+  };
+  std::vector<NpuContextGroup> groups;
+  groups.push_back(std::move(group));
+
+  const std::vector<absl::string_view> mask_only = {"prefill_mask_128",
+                                                    "decode_mask"};
+  // Would filter out all signatures -> return empty to avoid invalid empty
+  // SetSelectedSignatures call.
+  EXPECT_THAT(
+      SelectActiveAuxiliarySignatures(mask_only, groups,
+                                      /*skip_mask_signatures=*/true,
+                                      /*skip_cache_update_signatures=*/true),
+      testing::IsEmpty());
+
+  const std::vector<absl::string_view> rope_only = {"prefill_rope_128",
+                                                    "decode_rope"};
+  // Nothing filtered out -> return empty (default compile all).
+  EXPECT_THAT(
+      SelectActiveAuxiliarySignatures(rope_only, groups,
+                                      /*skip_mask_signatures=*/true,
+                                      /*skip_cache_update_signatures=*/true),
+      testing::IsEmpty());
+}
+
+struct AuxTestTensorSpec {
+  std::string name;
+  std::vector<int32_t> dims;
+  tflite::TensorType type = tflite::TensorType_FLOAT32;
+};
+
+struct AuxTestSigSpec {
+  std::string key;
+  std::vector<AuxTestTensorSpec> inputs;
+  std::vector<AuxTestTensorSpec> outputs;
+};
+
+// Builds a valid FlatBuffer TFLite model containing one subgraph per entry of
+// `sigs`, each computing a trivial ADD of zero constants for its outputs.
+std::vector<uint8_t> BuildAuxTestModelBuffer(
+    const std::vector<AuxTestSigSpec>& sigs) {
+  flatbuffers::FlatBufferBuilder builder;
+  auto opcodes = builder.CreateVector(
+      {tflite::CreateOperatorCode(builder, tflite::BuiltinOperator_ADD)});
+  std::vector<flatbuffers::Offset<tflite::Buffer>> buffers = {
+      tflite::CreateBuffer(builder)};
+  std::vector<flatbuffers::Offset<tflite::SubGraph>> subgraphs;
+  std::vector<flatbuffers::Offset<tflite::SignatureDef>> sig_defs;
+
+  auto elem_bytes = [](tflite::TensorType type) -> size_t {
+    switch (type) {
+      case tflite::TensorType_BOOL:
+        return sizeof(bool);
+      case tflite::TensorType_INT32:
+        return sizeof(int32_t);
+      default:
+        return sizeof(float);
+    }
+  };
+
+  for (size_t s = 0; s < sigs.size(); ++s) {
+    const auto& spec = sigs[s];
+    std::vector<flatbuffers::Offset<tflite::Tensor>> tensors;
+    std::vector<int32_t> sg_inputs;
+    std::vector<int32_t> sg_outputs;
+    std::vector<flatbuffers::Offset<tflite::Operator>> ops;
+    std::vector<flatbuffers::Offset<tflite::TensorMap>> in_maps;
+    std::vector<flatbuffers::Offset<tflite::TensorMap>> out_maps;
+
+    for (const auto& in : spec.inputs) {
+      const int32_t tid = static_cast<int32_t>(tensors.size());
+      tensors.push_back(tflite::CreateTensor(
+          builder, builder.CreateVector(in.dims), in.type, 0,
+          builder.CreateString(in.name)));
+      sg_inputs.push_back(tid);
+      in_maps.push_back(
+          tflite::CreateTensorMap(builder, builder.CreateString(in.name), tid));
+    }
+    for (const auto& out : spec.outputs) {
+      size_t count = 1;
+      for (int32_t d : out.dims) count *= static_cast<size_t>(d);
+      std::vector<uint8_t> zeros(count * elem_bytes(out.type), 0);
+      const uint32_t buf_idx = static_cast<uint32_t>(buffers.size());
+      buffers.push_back(
+          tflite::CreateBuffer(builder, builder.CreateVector(zeros)));
+      const int32_t const_tid = static_cast<int32_t>(tensors.size());
+      tensors.push_back(tflite::CreateTensor(
+          builder, builder.CreateVector(out.dims), out.type, buf_idx,
+          builder.CreateString(absl::StrCat("zero_", out.name))));
+      const int32_t out_tid = static_cast<int32_t>(tensors.size());
+      tensors.push_back(tflite::CreateTensor(
+          builder, builder.CreateVector(out.dims), out.type, 0,
+          builder.CreateString(out.name)));
+      ops.push_back(tflite::CreateOperator(
+          builder, /*opcode_index=*/0,
+          builder.CreateVector<int32_t>({const_tid, const_tid}),
+          builder.CreateVector<int32_t>({out_tid})));
+      sg_outputs.push_back(out_tid);
+      out_maps.push_back(tflite::CreateTensorMap(
+          builder, builder.CreateString(out.name), out_tid));
+    }
+    auto key_str = builder.CreateString(spec.key);
+    subgraphs.push_back(tflite::CreateSubGraph(
+        builder, builder.CreateVector(tensors), builder.CreateVector(sg_inputs),
+        builder.CreateVector(sg_outputs), builder.CreateVector(ops), key_str));
+    sig_defs.push_back(tflite::CreateSignatureDef(
+        builder, builder.CreateVector(in_maps), builder.CreateVector(out_maps),
+        key_str, static_cast<uint32_t>(s)));
+  }
+
+  tflite::FinishModelBuffer(
+      builder, tflite::CreateModel(builder, /*version=*/3, opcodes,
+                                   builder.CreateVector(subgraphs),
+                                   builder.CreateString("aux_test"),
+                                   builder.CreateVector(buffers), 0, 0,
+                                   builder.CreateVector(sig_defs)));
+  return {builder.GetBufferPointer(),
+          builder.GetBufferPointer() + builder.GetSize()};
+}
+
+TEST_F(DrafterContextTest,
+       AuxSnapshotSupportsPrunedModelAndCreatesRealMaskAndKVCache) {
+  constexpr int kPrefillLen = 4;
+  constexpr int kVerifyLen = 2;
+  constexpr int kLocalCap = 8;
+  constexpr int kGlobalCap = 16;
+  constexpr int kDim = 4;
+
+  auto make_rope_sig = [&](std::string key, int seq_len) {
+    return AuxTestSigSpec{
+        std::move(key),
+        {{"input_pos", {seq_len}, tflite::TensorType_INT32}},
+        {{"pos_emb_cos", {1, seq_len, 1, kDim}},
+         {"pos_emb_sin", {1, seq_len, 1, kDim}}},
+    };
+  };
+  auto make_mask_sig = [&](std::string key, int seq_len) {
+    return AuxTestSigSpec{
+        std::move(key),
+        {{"time_step", {1}, tflite::TensorType_INT32},
+         {"input_tokens", {1, seq_len}, tflite::TensorType_INT32},
+         {"valid_mask", {seq_len}, tflite::TensorType_BOOL}},
+        {{"mask_local", {1, 1, seq_len, kLocalCap + seq_len}},
+         {"mask_global", {1, 1, seq_len, kGlobalCap + seq_len}}},
+    };
+  };
+  auto make_cache_sig = [&](std::string key, int seq_len) {
+    return AuxTestSigSpec{
+        std::move(key),
+        {{"input_pos", {seq_len}, tflite::TensorType_INT32},
+         {"valid_mask", {seq_len}, tflite::TensorType_BOOL},
+         {"kv_cache_k_0", {1, 1, kLocalCap, kDim}},
+         {"kv_cache_v_0", {1, 1, kDim, kLocalCap}},
+         {"kv_slice_k_0", {1, 1, seq_len, kDim}},
+         {"kv_slice_v_0", {1, 1, kDim, seq_len}}},
+        {{"kv_cache_k_0", {1, 1, kLocalCap, kDim}},
+         {"kv_cache_v_0", {1, 1, kDim, kLocalCap}}},
+    };
+  };
+
+  const std::vector<AuxTestSigSpec> rope_sigs = {
+      make_rope_sig("prefill_rope_4", kPrefillLen),
+      make_rope_sig("decode_rope", 1),
+      make_rope_sig("verify_rope", kVerifyLen),
+  };
+  std::vector<AuxTestSigSpec> all_sigs = rope_sigs;
+  all_sigs.push_back(make_mask_sig("prefill_mask_4_cache_16", kPrefillLen));
+  all_sigs.push_back(make_mask_sig("decode_mask_cache_16", 1));
+  all_sigs.push_back(make_mask_sig("verify_mask_cache_16", kVerifyLen));
+  all_sigs.push_back(
+      make_cache_sig("prefill_cache_update_4_cache_16", kPrefillLen));
+  all_sigs.push_back(make_cache_sig("decode_cache_update_cache_16", 1));
+  all_sigs.push_back(
+      make_cache_sig("verify_cache_update_cache_16", kVerifyLen));
+
+  const std::vector<uint8_t> full_buffer = BuildAuxTestModelBuffer(all_sigs);
+  ResolvedAuxiliarySignatures decode_aux;
+  ResolvedAuxiliarySignatures verify_aux;
+  std::optional<AuxSignatureMetadataMap> aux_metadata;
+
+  // Scope the full Model so it is destroyed before NpuMask::Create and
+  // NpuKVCache::Create run, proving neither holds references to the Model or
+  // queries unselected/pruned signatures after compilation.
+  {
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto full_model,
+        ::litert::Model::CreateFromBuffer(
+            *env_, ::litert::BufferRef<uint8_t>(full_buffer.data(),
+                                                full_buffer.size())));
+    decode_aux =
+        BuildResolvedDecodeAuxiliarySignatures(full_model, kGlobalCap);
+    verify_aux =
+        BuildResolvedVerifyAuxiliarySignatures(full_model, kGlobalCap);
+    EXPECT_EQ(decode_aux.mask, "decode_mask_cache_16");
+    EXPECT_EQ(decode_aux.rope, "decode_rope");
+    EXPECT_EQ(decode_aux.cache_update, "decode_cache_update_cache_16");
+    EXPECT_EQ(verify_aux.mask, "verify_mask_cache_16");
+    EXPECT_EQ(verify_aux.rope, "verify_rope");
+    EXPECT_EQ(verify_aux.cache_update, "verify_cache_update_cache_16");
+
+    ASSERT_OK_AND_ASSIGN(aux_metadata,
+                         SnapshotAuxSignatureMetadata(full_model));
+
+    // Compile the SAME shared Model via CreateNpuAuxiliaryContext with
+    // selected_signatures selecting only RoPE, and verify LiteRT actually
+    // rejects unselected signatures.
+    ASSERT_OK_AND_ASSIGN(ModelAssets assets, ModelAssets::Create("dummy"));
+    ASSERT_OK_AND_ASSIGN(
+        LlmExecutorSettings settings,
+        LlmExecutorSettings::CreateDefault(std::move(assets), Backend::NPU));
+    const std::vector<std::string> selected = {"prefill_rope_4", "decode_rope",
+                                               "verify_rope"};
+    ASSERT_OK_AND_ASSIGN(
+        auto aux_context,
+        CreateNpuAuxiliaryContext(*env_, full_model, settings,
+                                  /*is_dynamic_model=*/false, selected));
+    const auto& selected_compiled = aux_context.npu_auxiliary_compiled_model;
+    EXPECT_TRUE(
+        selected_compiled.CreateInputBuffer("prefill_rope_4", "input_pos")
+            .HasValue());
+    EXPECT_FALSE(selected_compiled
+                     .CreateInputBuffer("prefill_mask_4_cache_16", "time_step")
+                     .HasValue());
+    EXPECT_FALSE(
+        selected_compiled.CreateInputBuffer("decode_mask_cache_16", "time_step")
+            .HasValue());
+    EXPECT_FALSE(
+        selected_compiled.CreateInputBuffer("verify_mask_cache_16", "time_step")
+            .HasValue());
+    EXPECT_FALSE(
+        selected_compiled
+            .CreateInputBuffer("prefill_cache_update_4_cache_16", "input_pos")
+            .HasValue());
+    EXPECT_FALSE(selected_compiled
+                     .CreateInputBuffer("decode_cache_update_cache_16",
+                                        "input_pos")
+                     .HasValue());
+    EXPECT_FALSE(selected_compiled
+                     .CreateInputBuffer("verify_cache_update_cache_16",
+                                        "input_pos")
+                     .HasValue());
+  }
+
+  // Simulate JIT signature pruning (`PruneModelToSignatures`), where the
+  // compiled model only contains the 3 selected RoPE signatures and no longer
+  // has mask or cache_update signatures in its signature table at all.
+  const std::vector<uint8_t> pruned_buffer = BuildAuxTestModelBuffer(rope_sigs);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto pruned_compiled,
+      ::litert::CompiledModel::Create(
+          *env_, ::litert::BufferRef<uint8_t>(pruned_buffer.data(),
+                                              pruned_buffer.size()),
+          ::litert::HwAccelerators::kCpu));
+  ASSERT_FALSE(pruned_compiled.FindSignature("prefill_mask_4_cache_16"));
+  ASSERT_FALSE(pruned_compiled.FindSignature("decode_mask_cache_16"));
+  ASSERT_FALSE(
+      pruned_compiled.FindSignature("prefill_cache_update_4_cache_16"));
+
+  auto make_f32_buf = [&](std::vector<int32_t> dims) {
+    size_t count = 1;
+    for (int32_t d : dims) count *= static_cast<size_t>(d);
+    auto type = ::litert::RankedTensorType(
+        ::litert::ElementType::Float32,
+        ::litert::Layout(::litert::Dimensions(dims.begin(), dims.end())));
+    auto buf = ::litert::TensorBuffer::CreateManaged(
+        *env_, ::litert::TensorBufferType::kHostMemory, type,
+        count * sizeof(float));
+    ABSL_CHECK(buf.HasValue()) << buf.Error().Message();
+    ABSL_CHECK(buf->Clear().HasValue());
+    return std::move(*buf);
+  };
+
+  // Dual-mask SWA decoder buffers (both mask_local and mask_global bound).
+  absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>
+      prefill_dec_in, decode_dec_in, verify_dec_in;
+  prefill_dec_in.emplace(
+      MaskSignatures::kMaskLocal,
+      make_f32_buf({1, 1, kPrefillLen, kLocalCap + kPrefillLen}));
+  prefill_dec_in.emplace(
+      MaskSignatures::kMaskGlobal,
+      make_f32_buf({1, 1, kPrefillLen, kGlobalCap + kPrefillLen}));
+  decode_dec_in.emplace(MaskSignatures::kMaskLocal,
+                        make_f32_buf({1, 1, 1, kLocalCap + 1}));
+  decode_dec_in.emplace(MaskSignatures::kMaskGlobal,
+                        make_f32_buf({1, 1, 1, kGlobalCap + 1}));
+  verify_dec_in.emplace(
+      MaskSignatures::kMaskLocal,
+      make_f32_buf({1, 1, kVerifyLen, kLocalCap + kVerifyLen}));
+  verify_dec_in.emplace(
+      MaskSignatures::kMaskGlobal,
+      make_f32_buf({1, 1, kVerifyLen, kGlobalCap + kVerifyLen}));
+
+  // KV cache + slice buffers for NpuKVCache::Create.
+  absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer> kv_cache_in,
+      prefill_kv_slices, decode_kv_slices, verify_kv_slices;
+  kv_cache_in.emplace("kv_cache_k_0", make_f32_buf({1, 1, kLocalCap, kDim}));
+  kv_cache_in.emplace("kv_cache_v_0", make_f32_buf({1, 1, kDim, kLocalCap}));
+  kv_cache_in.emplace("kv_cache_k_1", make_f32_buf({1, 1, kGlobalCap, kDim}));
+  kv_cache_in.emplace("kv_cache_v_1", make_f32_buf({1, 1, kDim, kGlobalCap}));
+  prefill_kv_slices.emplace("kv_slice_k_0",
+                            make_f32_buf({1, 1, kPrefillLen, kDim}));
+  prefill_kv_slices.emplace("kv_slice_v_0",
+                            make_f32_buf({1, 1, kDim, kPrefillLen}));
+  prefill_kv_slices.emplace("kv_slice_k_1",
+                            make_f32_buf({1, 1, kPrefillLen, kDim}));
+  prefill_kv_slices.emplace("kv_slice_v_1",
+                            make_f32_buf({1, 1, kDim, kPrefillLen}));
+  decode_kv_slices.emplace("kv_slice_k_0", make_f32_buf({1, 1, 1, kDim}));
+  decode_kv_slices.emplace("kv_slice_v_0", make_f32_buf({1, 1, kDim, 1}));
+  decode_kv_slices.emplace("kv_slice_k_1", make_f32_buf({1, 1, 1, kDim}));
+  decode_kv_slices.emplace("kv_slice_v_1", make_f32_buf({1, 1, kDim, 1}));
+  verify_kv_slices.emplace("kv_slice_k_0",
+                           make_f32_buf({1, 1, kVerifyLen, kDim}));
+  verify_kv_slices.emplace("kv_slice_v_0",
+                           make_f32_buf({1, 1, kDim, kVerifyLen}));
+  verify_kv_slices.emplace("kv_slice_k_1",
+                           make_f32_buf({1, 1, kVerifyLen, kDim}));
+  verify_kv_slices.emplace("kv_slice_v_1",
+                           make_f32_buf({1, 1, kDim, kVerifyLen}));
+
+  NpuGraphLayout layout = NpuGraphLayout::Resolve(
+      kPrefillLen, kGlobalCap, kv_cache_in, /*executor_metadata=*/nullptr);
+  ASSERT_TRUE(layout.uses_ringbuffer);
+
+  const ResolvedPrefillSignatures prefill_sigs =
+      BuildResolvedPrefillSignatures(kPrefillLen, kGlobalCap);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto dual_mask,
+      NpuMask::Create(MaskUpdateMethod::kWH, *env_, &pruned_compiled,
+                      *aux_metadata, prefill_sigs.mask, decode_aux.mask,
+                      verify_aux.mask, prefill_dec_in, decode_dec_in,
+                      verify_dec_in, &layout));
+
+  // Single-mask decoder (binds only mask_global while aux signature outputs
+  // both mask_local and mask_global): unconsumed mask_local is not allocated,
+  // and HWMaskUpdate still runs cleanly via layout.uses_ringbuffer.
+  absl::flat_hash_map<absl::string_view, ::litert::TensorBuffer>
+      single_prefill_in, single_decode_in, single_verify_in;
+  single_prefill_in.emplace(
+      MaskSignatures::kMaskGlobal,
+      make_f32_buf({1, 1, kPrefillLen, kGlobalCap + kPrefillLen}));
+  single_decode_in.emplace(MaskSignatures::kMaskGlobal,
+                           make_f32_buf({1, 1, 1, kGlobalCap + 1}));
+  single_verify_in.emplace(
+      MaskSignatures::kMaskGlobal,
+      make_f32_buf({1, 1, kVerifyLen, kGlobalCap + kVerifyLen}));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto single_mask,
+      NpuMask::Create(MaskUpdateMethod::kWH, *env_, &pruned_compiled,
+                      *aux_metadata, prefill_sigs.mask, decode_aux.mask,
+                      verify_aux.mask, single_prefill_in, single_decode_in,
+                      single_verify_in, &layout));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto kv_cache,
+      NpuKVCache::Create(KVCacheUpdateMethod::kWH, *env_, &pruned_compiled,
+                         *aux_metadata, prefill_sigs.cache_update,
+                         decode_aux.cache_update, verify_aux.cache_update,
+                         kv_cache_in, prefill_kv_slices, decode_kv_slices,
+                         verify_kv_slices, /*kv_quant_params=*/{}, &layout));
+
+  // Destroy the metadata snapshot before running to verify no dangling
+  // string_view keys remain inside NpuMask or NpuKVCache.
+  aux_metadata.reset();
+
+  // Verify dual-mask prefill, decode, and verify buffers and execution.
+  EXPECT_TRUE(dual_mask.Context().prefill_input_buffers.contains(
+      MaskSignatures::kMaskInputValidMask));
+  EXPECT_TRUE(dual_mask.Context().verify_input_buffers.contains(
+      MaskSignatures::kMaskInputTimeStep));
+  EXPECT_EQ(dual_mask.Context().prefill_output_buffers.size(), 2u);
+  EXPECT_EQ(dual_mask.Context().verify_output_buffers.size(), 2u);
+  ASSERT_OK(dual_mask.SetPrefillInput(/*start_step=*/0, {1, 2, 3}));
+  ASSERT_OK(dual_mask.RunPrefill(prefill_sigs.mask));
+  ASSERT_OK(dual_mask.SetDecodeInput(/*step=*/3, /*token_id=*/4));
+  ASSERT_OK(dual_mask.RunDecode(decode_aux.mask));
+  ASSERT_OK(dual_mask.SetVerifyInput(/*start_step=*/4, {5, 6}));
+  ASSERT_OK(dual_mask.RunVerify(verify_aux.mask));
+
+  // Verify single-mask decoder did not allocate unused mask_local and still
+  // writes mask_global cleanly.
+  EXPECT_EQ(single_mask.Context().decode_output_buffers.size(), 1u);
+  EXPECT_TRUE(single_mask.Context().decode_output_buffers.contains(
+      MaskSignatures::kMaskGlobal));
+  EXPECT_FALSE(single_mask.Context().decode_output_buffers.contains(
+      MaskSignatures::kMaskLocal));
+  ASSERT_OK(single_mask.SetDecodeInput(/*step=*/3, /*token_id=*/4));
+  ASSERT_OK(single_mask.RunDecode(decode_aux.mask));
+
+  // Verify NpuKVCache allocated input_pos + valid_mask for prefill, decode,
+  // and verify even on a pruned compiled model, and runs all 3 stages without
+  // failing "Missing input_pos buffer".
+  EXPECT_TRUE(kv_cache.Context().prefill_input_buffers.contains(
+      CacheUpdateSignatures::kInputPos));
+  EXPECT_TRUE(kv_cache.Context().prefill_input_buffers.contains(
+      CacheUpdateSignatures::kInputValidMask));
+  EXPECT_TRUE(kv_cache.Context().decode_input_buffers.contains(
+      CacheUpdateSignatures::kInputPos));
+  EXPECT_TRUE(kv_cache.Context().verify_input_buffers.contains(
+      CacheUpdateSignatures::kInputPos));
+  ASSERT_OK(kv_cache.SetPrefillPositions({0, 1, 2}));
+  ASSERT_OK(kv_cache.RunPrefill(prefill_sigs.cache_update));
+  ASSERT_OK(kv_cache.SetDecodePosition(3));
+  ASSERT_OK(kv_cache.RunDecode(decode_aux.cache_update));
+  ASSERT_OK(kv_cache.CommitVerifiedKVCache(/*start_step=*/4,
+                                           /*num_valid_tokens=*/2,
+                                           verify_aux.cache_update));
+}
+
 }  // namespace
 }  // namespace litert::lm
