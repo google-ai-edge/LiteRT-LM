@@ -217,10 +217,12 @@ inline constexpr absl::string_view kVerifyCacheUpdateBase =
 inline constexpr absl::string_view kKvCacheKRootName = "kv_cache_k_";
 inline constexpr absl::string_view kKvCacheVRootName = "kv_cache_v_";
 inline constexpr absl::string_view kKvCacheCRootName = "kv_cache_c_";
+inline constexpr absl::string_view kKvCacheRRootName = "kv_cache_r_";
 
 inline constexpr absl::string_view kKvCacheSliceKRootName = "kv_slice_k_";
 inline constexpr absl::string_view kKvCacheSliceVRootName = "kv_slice_v_";
 inline constexpr absl::string_view kKvCacheSliceCRootName = "kv_slice_c_";
+inline constexpr absl::string_view kKvCacheSliceRRootName = "kv_slice_r_";
 
 bool IsNpuSyncWorkaroundEnabled();
 

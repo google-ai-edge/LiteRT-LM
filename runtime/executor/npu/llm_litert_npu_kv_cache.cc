@@ -169,7 +169,8 @@ absl::Status ClearKVCacheBuffers(
   for (auto& [buffer_name, buffer] : buffers) {
     if (buffer_name.starts_with(kKvCacheKRootName) ||
         buffer_name.starts_with(kKvCacheVRootName) ||
-        buffer_name.starts_with(kKvCacheCRootName)) {
+        buffer_name.starts_with(kKvCacheCRootName) ||
+        buffer_name.starts_with(kKvCacheRRootName)) {
       LITERT_RETURN_IF_ERROR(FillKVCacheBuffer(buffer, init_value));
     }
   }
@@ -723,6 +724,33 @@ absl::Status HWKVCacheUpdate(
     }
   }
 
+  // Update R (recurrent state) caches if exists. Like C caches, this is a
+  // whole-state replace (not an incremental slice), so a plain copy suffices.
+  for (const auto& [name, buffer] : in_buffers) {
+    if (name.starts_with("kv_cache_r_")) {
+      int layer_id = std::stoi(std::string(name).substr(11));
+      char r_slice_name[32];
+      snprintf(r_slice_name, sizeof(r_slice_name), "kv_slice_r_%d", layer_id);
+
+      if (!in_buffers.contains(r_slice_name)) {
+        return absl::FailedPreconditionError(absl::StrCat(
+            "Missing matching R slice buffer for layer ", layer_id));
+      }
+
+      auto& in_r_cache = in_buffers.at(name);
+      const auto& r_slice = in_buffers.at(r_slice_name);
+
+      LITERT_RETURN_IF_ERROR(perform_copy(in_r_cache, r_slice));
+
+      if (out_buffers.contains(name)) {
+        auto& out_r_cache = out_buffers.at(name);
+        if (in_r_cache.Get() != out_r_cache.Get()) {
+          LITERT_RETURN_IF_ERROR(perform_copy(out_r_cache, r_slice));
+        }
+      }
+    }
+  }
+
   return absl::OkStatus();
 }
 
@@ -1187,7 +1215,8 @@ absl::Status NpuKVCache::CopyKVCache(
   for (const auto& [name, src_buf] : src_buffers) {
     if (!name.starts_with(kKvCacheKRootName) &&
         !name.starts_with(kKvCacheVRootName) &&
-        !name.starts_with(kKvCacheCRootName)) {
+        !name.starts_with(kKvCacheCRootName) &&
+        !name.starts_with(kKvCacheRRootName)) {
       continue;
     }
     auto dst_it = dst_buffers.find(name);
