@@ -506,7 +506,7 @@ TEST_F(NpuMaskTest, HWMaskUpdateSWADecode_TimestepSmallerLocalWindow) {
   int seq_k_global = 4097;  // capacity 4096 + 1 batch
   int time_step = 300;
   float valid_val = 0.0f;
-  float masked_val = -1e9f;
+  float masked_val = -1e4f;
 
   absl::flat_hash_map<absl::string_view, TensorBuffer> in_buffers;
   std::vector<int32_t> time_step_data = {time_step};
@@ -562,7 +562,7 @@ TEST_F(NpuMaskTest, HWMaskUpdateSWADecode_TimestepLargerLocalWindow) {
   int seq_k_global = 4097;  // capacity 4096 + 1 batch
   int time_step = 1000;
   float valid_val = 0.0f;
-  float masked_val = -1e9f;
+  float masked_val = -1e4f;
 
   absl::flat_hash_map<absl::string_view, TensorBuffer> in_buffers;
   std::vector<int32_t> time_step_data = {time_step};
@@ -623,7 +623,7 @@ TEST_F(NpuMaskTest, HWMaskUpdateCapacity4096Uses512AsWindow) {
   int seq_k_global = 4097;  // capacity 4096 + 1 batch
   int time_step = 1000;
   float valid_val = 0.0f;
-  float masked_val = -1e9f;
+  float masked_val = -1e4f;
 
   absl::flat_hash_map<absl::string_view, TensorBuffer> in_buffers;
   std::vector<int32_t> time_step_data = {time_step};
@@ -665,7 +665,7 @@ TEST_F(NpuMaskTest, HWMaskUpdateSWAPrefill) {
   int seq_k_global = 4224;  // capacity 4096 + 128 batch
   int time_step = 0;
   float valid_val = 0.0f;
-  float masked_val = -1e9f;
+  float masked_val = -1e4f;
 
   absl::flat_hash_map<absl::string_view, TensorBuffer> in_buffers;
   std::vector<int32_t> time_step_data = {time_step};
@@ -733,7 +733,7 @@ TEST_F(NpuMaskTest, HWMaskUpdateSWAPrefill_TimestepSmallerLocalWindow) {
   int seq_k_global = 4224;  // capacity 4096 + 128 batch
   int time_step = 300;
   float valid_val = 0.0f;
-  float masked_val = -1e9f;
+  float masked_val = -1e4f;
 
   absl::flat_hash_map<absl::string_view, TensorBuffer> in_buffers;
   std::vector<int32_t> time_step_data = {time_step};
@@ -810,7 +810,7 @@ TEST_F(NpuMaskTest, HWMaskUpdateSWAPrefill_TimestepLargerLocalWindow) {
   int seq_k_global = 4224;  // capacity 4096 + 128 batch
   int time_step = 1000;
   float valid_val = 0.0f;
-  float masked_val = -1e9f;
+  float masked_val = -1e4f;
 
   absl::flat_hash_map<absl::string_view, TensorBuffer> in_buffers;
   std::vector<int32_t> time_step_data = {time_step};
@@ -1011,7 +1011,7 @@ TEST_F(NpuMaskTest, HWMaskUpdateCustomSlidingWindowSize) {
 // =============================================================================
 
 constexpr float kValidMaskValue = 0.0f;
-constexpr float kMaskedMaskValue = -1e9f;
+constexpr float kMaskedMaskValue = -1e4f;
 
 // Returns the logical token index held in physical ring slot `slot` after
 // tokens [0, time_step) have been written to a ring of `capacity` slots, or -1
@@ -2100,6 +2100,71 @@ TEST_F(NpuDrafterMaskTest,
   for (int k = 0; k < kLinearCap; ++k) {
     EXPECT_EQ(local_lock->second[k] == 0.0f, k <= kLinearStep) << "k=" << k;
   }
+}
+
+TEST_F(NpuMaskTest, Float32SlidingWindowPrefillMaskedValueIsFiniteInFp16) {
+  // When seq_q > sliding_window_size and valid_tokens <= seq_q - window_size,
+  // padded tail rows mask every historical and batch key. Using a value that
+  // fits in IEEE 754 FP16 (max finite magnitude 65504) prevents -inf rows that
+  // turn softmax outputs into NaN on FP16 accelerators.
+  constexpr int kSeqQ = 512;
+  constexpr int kLocalCap = 512;
+  constexpr int kWindowSize = 256;
+  constexpr int kGlobalCap = 2048;
+  constexpr int kValidTokens = 15;
+
+  absl::flat_hash_map<absl::string_view, TensorBuffer> in_buffers;
+  in_buffers.emplace("time_step",
+                     CreateTensorBufferWithDims(std::vector<int32_t>{0},
+                                                ElementType::Int32, {1}));
+  in_buffers.emplace("input_tokens",
+                     CreateTensorBufferWithDims(
+                         std::vector<int32_t>(kSeqQ, 1), ElementType::Int32,
+                         {1, kSeqQ}));
+  std::vector<uint8_t> valid_mask(kSeqQ, 0);
+  for (int i = 0; i < kValidTokens; ++i) {
+    valid_mask[i] = 1;
+  }
+  in_buffers.emplace(
+      "valid_mask",
+      CreateTensorBufferWithDims(valid_mask, ElementType::Bool, {1, kSeqQ}));
+
+  absl::flat_hash_map<absl::string_view, TensorBuffer> out_buffers;
+  out_buffers.emplace(
+      "mask_local",
+      CreateTensorBufferWithDims(
+          std::vector<float>(kSeqQ * (kLocalCap + kSeqQ), 0.0f),
+          ElementType::Float32, {1, 1, kSeqQ, kLocalCap + kSeqQ}));
+  out_buffers.emplace(
+      "mask_global",
+      CreateTensorBufferWithDims(
+          std::vector<float>(kSeqQ * (kGlobalCap + kSeqQ), 0.0f),
+          ElementType::Float32, {1, 1, kSeqQ, kGlobalCap + kSeqQ}));
+
+  NpuGraphLayout layout;
+  layout.uses_ringbuffer = true;
+  layout.local_cache_length = kLocalCap;
+  layout.sliding_window_size = kWindowSize;
+  layout.global_cache_length = kGlobalCap;
+  LITERT_ASSERT_OK(HWMaskUpdate(in_buffers, out_buffers, layout));
+
+  constexpr float kFp16MaxFinite = 65504.0f;
+  auto local_lock = TensorBufferScopedLock::Create<float>(
+      out_buffers.at("mask_local"), TensorBuffer::LockMode::kRead);
+  ASSERT_TRUE(local_lock.HasValue());
+  const int seq_k_local = kLocalCap + kSeqQ;
+  const int padded_tail_row = kValidTokens + kWindowSize;
+  for (int k = 0; k < seq_k_local; ++k) {
+    const float v = local_lock->second[padded_tail_row * seq_k_local + k];
+    EXPECT_FLOAT_EQ(v, -1e4f) << "k=" << k;
+    EXPECT_LE(std::abs(v), kFp16MaxFinite);
+  }
+
+  auto global_lock = TensorBufferScopedLock::Create<float>(
+      out_buffers.at("mask_global"), TensorBuffer::LockMode::kRead);
+  ASSERT_TRUE(global_lock.HasValue());
+  EXPECT_FLOAT_EQ(global_lock->second[0], -1e4f);
+  EXPECT_LE(std::abs(global_lock->second[0]), kFp16MaxFinite);
 }
 
 }  // namespace
