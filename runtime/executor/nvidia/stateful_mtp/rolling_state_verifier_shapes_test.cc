@@ -37,6 +37,8 @@
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "third_party/gloop/util/gtl/c_memcmp.h"
+#include "third_party/gloop/util/gtl/c_memcpy.h"
 #include "litert/cc/litert_buffer_ref.h"  // from @litert
 #include "litert/cc/litert_common.h"  // from @litert
 #include "litert/cc/litert_compiled_model.h"  // from @litert
@@ -162,10 +164,10 @@ class Simulator {
     const std::vector<int32_t>& values = values_[index];
     std::vector<uint8_t> bytes(values.size() * sizeof(int32_t));
     if (model_.states[index].is_int32) {
-      std::memcpy(bytes.data(), values.data(), bytes.size());
+      gtl::c_memcpy(bytes, values, bytes.size());
     } else {
       const std::vector<float> floats(values.begin(), values.end());
-      std::memcpy(bytes.data(), floats.data(), bytes.size());
+      gtl::c_memcpy(bytes, floats, bytes.size());
     }
     return bytes;
   }
@@ -215,7 +217,7 @@ bool SameStateBytes(const SyntheticState& state,
     return false;
   }
   if (state.kind != SyntheticStateKind::kPositionIndexed) {
-    return std::memcmp(actual.data(), expected.data(), actual.size()) == 0;
+    return gtl::c_memcmp(actual, expected, actual.size()) == 0;
   }
   size_t outer = 1;
   size_t inner = sizeof(int32_t);
@@ -229,8 +231,9 @@ bool SameStateBytes(const SyntheticState& state,
   const size_t block =
       static_cast<size_t>(state.shape[static_cast<size_t>(state.axis)]) * inner;
   for (size_t o = 0; o < outer; ++o) {
-    if (std::memcmp(actual.data() + o * block, expected.data() + o * block,
-                    static_cast<size_t>(num_entries) * inner) != 0) {
+    if (gtl::c_memcmp(absl::MakeConstSpan(actual).subspan(o * block),
+                      absl::MakeConstSpan(expected).subspan(o * block),
+                      static_cast<size_t>(num_entries) * inner) != 0) {
       return false;
     }
   }
@@ -491,8 +494,7 @@ void RunRound(const Round& round, RoundOutcome* outcome) {
                          twin->Decode(at, next));
     next = simulator.Feed(next);
     ASSERT_EQ(logits.size(), twin_logits.size());
-    EXPECT_EQ(std::memcmp(logits.data(), twin_logits.data(),
-                          logits.size() * sizeof(float)),
+    EXPECT_EQ(gtl::c_memcmp(logits, twin_logits, logits.size() * sizeof(float)),
               0)
         << "decode step " << step;
     EXPECT_EQ(logits, simulator.Logits()) << "decode step " << step;

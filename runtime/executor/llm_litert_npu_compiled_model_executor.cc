@@ -43,6 +43,7 @@
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "third_party/gloop/util/gtl/c_memcpy.h"
 #include "litert/c/litert_common.h"  // from @litert
 #include "litert/c/litert_model_types.h"  // from @litert
 #include "litert/cc/litert_common.h"  // from @litert
@@ -1690,10 +1691,10 @@ LlmLiteRtNpuCompiledModelExecutor::Decode(
     size_t dratfer_seq_len = draft_tokens.size() + 1;
     size_t hidden_size_in_bytes = full_activations.size() / dratfer_seq_len;
     last_verify_activations_.resize(hidden_size_in_bytes);
-    memcpy(
-        last_verify_activations_.data(),
-        full_activations.data() + rs_result.num_accepted * hidden_size_in_bytes,
-        hidden_size_in_bytes);
+    gtl::c_memcpy(last_verify_activations_,
+                  absl::MakeConstSpan(full_activations)
+                      .subspan(rs_result.num_accepted * hidden_size_in_bytes),
+                  hidden_size_in_bytes);
     has_valid_verify_activations_ = true;
     latency_stats_.decode_mtp_activation_copy_latency_us +=
         absl::ToInt64Microseconds(absl::Now() - start_act_copy);
