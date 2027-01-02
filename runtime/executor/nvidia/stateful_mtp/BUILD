@@ -257,6 +257,8 @@ cc_test(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
+        "//third_party/gloop/util/gtl:c_memcmp",
+        "//third_party/gloop/util/gtl:c_memcpy",
         "@litert//litert/cc:litert_buffer_ref",
         "@litert//litert/cc:litert_common",
         "@litert//litert/cc:litert_compiled_model",
